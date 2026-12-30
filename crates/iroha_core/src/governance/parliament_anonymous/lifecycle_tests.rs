@@ -130,12 +130,108 @@ fn anonymous_bond_tracks_open_generations_then_only_sealed_seats_until_terminati
 }
 
 #[test]
+fn a_retry_in_the_same_attempt_cannot_renew_expired_pool_collateral() {
+    let mut driver = drawn(40);
+    let first = ParliamentBody::InterestPanel;
+    let maturity = driver.state.generations()[0].request_height();
+    driver.answer(first, Answer::Primaries);
+    driver.step();
+    let early = seats(&driver, first, usize::from(PUBLIC_SEATS));
+    assert_eq!(early.len(), usize::from(PUBLIC_SEATS));
+    let early_member = |member: &AccountId| early.iter().any(|(_, who)| who == member);
+
+    // No civic observation intervenes between the first close and the retry.
+    // Every citizen re-enters the snapshot, including released non-members.
+    driver.register_retry().expect("retry all failed bodies");
+    let retry = driver.state.generations().last().unwrap().request_height();
+    assert!(retry > maturity);
+    let check_hold = |driver: &Driver, member: &AccountId| {
+        let held = |cutoff| {
+            driver
+                .state
+                .retains_bond_for_requests_through(member, cutoff)
+        };
+        assert!(driver.state.retains_citizenship_bond(member));
+        assert!(held(retry));
+        assert_eq!(held(maturity), early_member(member));
+        assert!(!held(maturity - 1));
+    };
+    for member in &driver.citizens {
+        check_hold(&driver, member);
+    }
+
+    driver.advance_to_slot();
+    for body in initial_bodies().into_iter().filter(|body| *body != first) {
+        driver.answer(body, Answer::Primaries);
+    }
+    driver.step();
+    driver.assert_restores();
+    let late = seats(&driver, ParliamentBody::PolicyJury, usize::from(JURY_SEATS));
+    assert!(late.iter().any(|(_, member)| !early_member(member)));
+    for (_, member) in early.iter().chain(&late) {
+        check_hold(&driver, member);
+    }
+}
+
+#[test]
+fn bounded_campaign_holds_match_individual_queries_across_a_retry_and_seal() {
+    use iroha_data_model::governance::economics::civic::MAX_CIVIC_ACCOUNTS;
+
+    let members = test_driver::citizens(u32::try_from(MAX_CIVIC_ACCOUNTS).unwrap());
+    let mut driver = drawn(40);
+    let maturity = driver.state.generations()[0].request_height();
+    let check = |driver: &Driver| {
+        // Mixed pooled and personal backing. The large majority of accounts
+        // never appear in any snapshot and must survive every exclusion.
+        let mut available: BTreeMap<_, _> = members
+            .iter()
+            .enumerate()
+            .map(|(i, member)| (member, if i % 2 == 0 { maturity } else { u64::MAX }))
+            .collect();
+        assert_eq!(available.len(), MAX_CIVIC_ACCOUNTS);
+        let mut expected = available.clone();
+        expected.retain(|member, cutoff| {
+            !driver
+                .state
+                .retains_bond_for_requests_through(member, *cutoff)
+        });
+        driver.state.exclude_retained_bonds(&mut available);
+        assert_eq!(available, expected);
+    };
+    check(&driver);
+    for body in initial_bodies()
+        .into_iter()
+        .filter(|body| *body != ParliamentBody::AgendaCouncil)
+    {
+        driver.answer(body, Answer::Primaries);
+    }
+    driver.step();
+    check(&driver);
+    driver.register_retry().unwrap();
+    check(&driver);
+    driver.advance_to_slot();
+    driver.answer(ParliamentBody::AgendaCouncil, Answer::Primaries);
+    driver.run_until(|item| {
+        matches!(
+            item,
+            Item::CloseInvitations {
+                body: ParliamentBody::AgendaCouncil,
+                ..
+            }
+        )
+    });
+    check(&driver);
+}
+
+#[test]
 fn anonymous_bond_singleton_ends_at_supersession_or_exhaustion() {
     let mut driver = bounded(16, 2, 1);
     driver.qualify();
     driver.register_initial();
     let sole = driver.citizens[0].clone();
     assert!(driver.state.retains_citizenship_bond(&sole));
+    let first = driver.height;
+    assert!(driver.state.retains_bond_for_requests_through(&sole, first));
     driver.block(1);
     driver.citizens = test_driver::citizens(2);
     driver
@@ -151,6 +247,18 @@ fn anonymous_bond_singleton_ends_at_supersession_or_exhaustion() {
     driver.citizens = vec![sole.clone()];
     driver.register_retry().expect("last capacity evidence");
     assert!(driver.state.retains_citizenship_bond(&sole));
+    assert!(!driver.state.retains_bond_for_requests_through(&sole, first));
+    let mut early = BTreeMap::from([(&sole, first)]);
+    driver.state.exclude_retained_bonds(&mut early);
+    assert_eq!(early.len(), 1);
+    let mut current = BTreeMap::from([(&sole, driver.height)]);
+    driver.state.exclude_retained_bonds(&mut current);
+    assert!(current.is_empty());
+    assert!(
+        driver
+            .state
+            .retains_bond_for_requests_through(&sole, driver.height)
+    );
     driver.block(1);
     assert!(driver.state.is_terminal());
     assert!(!driver.state.retains_citizenship_bond(&sole));

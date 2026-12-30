@@ -274,7 +274,10 @@ impl CivicStateV1 {
             }
             Action::FundInvestigations(amount) => {
                 require(signer, &next.policy.investigation_treasury.account)?;
-                if !next.investigation_open() {
+                if height > next.policy.filing_end
+                    && !next
+                        .funds_pending_hearings(&Action::FundInvestigations(amount), Some(height))
+                {
                     return Err(Error::Expired);
                 }
                 if amount == 0 {
@@ -291,7 +294,6 @@ impl CivicStateV1 {
                 Some(transfer(signer, &next.policy.escrow, amount))
             }
             Action::ReturnInvestigationFunds => {
-                require(signer, &next.policy.investigation_treasury.account)?;
                 if next.investigation_open() {
                     return Err(Error::Pending);
                 }
@@ -301,7 +303,7 @@ impl CivicStateV1 {
                 next.investigation_returned = std::mem::take(&mut next.investigations);
                 Some(transfer(
                     &next.policy.escrow,
-                    signer,
+                    &next.policy.investigation_treasury.account,
                     next.investigation_returned,
                 ))
             }

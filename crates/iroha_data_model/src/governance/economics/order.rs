@@ -2,6 +2,39 @@
 //! selected quote. Claim proofs and releases are distinct operations.
 use super::*;
 
+/// Derive the network-wide identity of one producer's order at one facility.
+///
+/// Order identities share one namespace across every facility, and an
+/// application becomes public before it executes. The first half is a salt
+/// chosen by the producer. The second half commits to the facility, the producer
+/// and that salt, so nobody else can file the same identity first. The leading
+/// salt keeps batches easy to sort.
+#[must_use]
+pub fn order_id(facility: Id, producer: Id, salt: [u8; 16]) -> Id {
+    const DOMAIN: &[u8] = b"iroha.governance.economics.order.v1";
+    let mut input = Vec::with_capacity(DOMAIN.len() + 80);
+    input.extend_from_slice(DOMAIN);
+    input.extend_from_slice(&facility);
+    input.extend_from_slice(&producer);
+    input.extend_from_slice(&salt);
+    let commitment: Id = iroha_crypto::Hash::new(input).into();
+    let mut id = [0; 32];
+    id[..16].copy_from_slice(&salt);
+    id[16..].copy_from_slice(&commitment[..16]);
+    id
+}
+
+/// Check that an order belongs to this facility and the digest of its producer.
+pub(super) fn check_order_id(facility: Id, producer: Id, order: Id) -> Result<(), RefusalV1> {
+    let mut salt = [0; 16];
+    salt.copy_from_slice(&order[..16]);
+    if order_id(facility, producer, salt) == order {
+        Ok(())
+    } else {
+        Err(RefusalV1::Evidence)
+    }
+}
+
 /// A single independently dischargeable milestone in the common unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::governance::economics::ClaimV1")]
@@ -63,7 +96,8 @@ pub struct CommitmentV1 {
     pub title_until: u64,
     /// Credit term measured by the agreed calendar.
     pub days: u32,
-    /// Last on-time repayment height. Workout starts strictly after this height.
+    /// Last on-time repayment height, at most `term_blocks` after `quote_until`.
+    /// Workout starts strictly after this height.
     pub due: u64,
     /// Producer's required existing contribution before any releases.
     pub own: u64,
@@ -119,6 +153,7 @@ impl CommitmentV1 {
             || self.days > m.limits.term_days
             || self.due == u64::MAX
             || !(m.starts..self.due).contains(&self.quote_until)
+            || self.due - self.quote_until > m.limits.term_blocks
             || self.title_until < self.quote_until
             || self.deposits.len() > 16
             || self.principal == 0
@@ -143,6 +178,7 @@ impl CommitmentV1 {
         {
             return Err(RefusalV1::Evidence);
         }
+        check_order_id(m.facility, digest(&self.producer)?, self.order)?;
         let roles = [&self.producer, &self.buyer, &self.supplier, &self.inspector];
         for (i, a) in roles.iter().copied().chain(&self.providers).enumerate() {
             if roles[..i.min(roles.len())].contains(&a)
@@ -377,6 +413,9 @@ pub enum ActionV1 {
         /// Exact transition and validity window for the custodian or affected party.
         action: guidance::SettlementActionV1,
     },
+    /// After sunset only the selected provider may surrender the exact unpaid
+    /// fee on a fully repaid order. No money moves and no fee is earned.
+    WaiveFee(u64),
 }
 
 /// One signed operation. A retry uses the same operation identifier.

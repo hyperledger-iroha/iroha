@@ -28,6 +28,9 @@ pub(super) struct Applied {
 #[derive(Default)]
 pub(super) struct CivicStep {
     pub(super) had_service: bool,
+    // Derived from the pre-step docket in both execution and replay. Never
+    // supplied by a signer, persisted in a receipt, or accepted from a journal.
+    pub(super) hearing_funding: bool,
     pub(super) outcome: Option<CivicReceiptV1>,
 }
 
@@ -61,7 +64,12 @@ pub(super) fn apply_entry(
         if op.prior != b.revision || &b.terms != m {
             return Err(R::Stale);
         }
+        let servicing = step.had_service
+            && step.hearing_funding
+            && matches!(&op.action, Civic(bytes) if matches!(
+                CivicActionV1::from_frame(bytes), Ok(CivicActionV1::FundInvestigations(_))));
         if !completion(&op.action)
+            && !servicing
             && (!b.admits(h)
                 || (!matches!(op.action, FundAdministration) && !b.administration_ready()))
         {
@@ -77,7 +85,7 @@ pub(super) fn apply_entry(
                 require(signer, &m.publisher)?;
                 b.observe(*x, h)?;
             }
-            Civic(_) => {
+            Civic(bytes) => {
                 if b.administrator.is_none() {
                     return Err(R::Closed);
                 }
@@ -91,7 +99,20 @@ pub(super) fn apply_entry(
                         cash.push(Cash::Lock(t.amount));
                     } else if t.from == m.custody() && t.to != m.custody() {
                         b.civic_balance = sub(b.civic_balance, t.amount)?;
-                        cash.push(Cash::Pay(t.to.clone(), t.amount));
+                        // Only capital returning to the payer recorded by the
+                        // reducer is a refund. Earned pay (including an attested
+                        // hearing closed by Lapse) retains normal receiver checks.
+                        let purpose = CivicActionV1::from_frame(bytes)?;
+                        let movement = match purpose {
+                            CivicActionV1::ReturnInvestigationFunds
+                            | CivicActionV1::ReturnSubscription(_)
+                            | CivicActionV1::ReleasePersonalBond(_)
+                            | CivicActionV1::Service(ServiceActionV1::Refund) => {
+                                Cash::Refund(t.to.clone(), t.amount)
+                            }
+                            _ => Cash::Pay(t.to.clone(), t.amount),
+                        };
+                        cash.push(movement);
                     } else {
                         return Err(R::Unauthorized);
                     }
@@ -167,6 +188,7 @@ pub(super) fn apply_entry(
 pub(super) struct Replay {
     pub(super) book: Book,
     pub(super) loans: BTreeMap<Id, Loan>,
+    pub(super) origins: BTreeMap<Id, reads::MandateSummaryV1>,
     pub(super) civic: Option<CivicStateV1>,
     height: u64,
 }
@@ -179,6 +201,7 @@ impl Replay {
         Ok(Self {
             book: Book::new(first)?,
             loans: BTreeMap::new(),
+            origins: BTreeMap::from([(first.id()?, reads::MandateSummaryV1::new(first)?)]),
             civic: first
                 .civic_policy
                 .as_deref()
@@ -193,7 +216,9 @@ impl Replay {
             return Err(R::Stale);
         }
         auth.validate(m)?;
+        let origin = reads::MandateSummaryV1::new(m)?;
         self.book.successor(auth, m)?;
+        self.origins.insert(origin.mandate, origin);
         self.height = auth.activated_at;
         Ok(())
     }
@@ -219,15 +244,15 @@ impl Replay {
             .as_ref()
             .is_some_and(CivicStateV1::outstanding_obligations);
         let mut next_civic = None;
+        let mut hearing_funding = false;
         let outcome = match (&op.action, &entry.observation) {
             (ActionV1::Civic(bytes), Some(observation)) => {
                 let mut row = self.civic.clone().ok_or(R::Evidence)?;
                 row.replay_pulse(world, network, receipt.height, observation)?;
-                let outcome = row.apply(
-                    &entry.signer,
-                    receipt.height,
-                    CivicActionV1::from_frame(bytes)?,
-                )?;
+                let action = CivicActionV1::from_frame(bytes)?;
+                hearing_funding =
+                    had_service && row.funds_pending_hearings(&action, Some(receipt.height));
+                let outcome = row.apply(&entry.signer, receipt.height, action)?;
                 next_civic = Some(row);
                 Some(outcome)
             }
@@ -244,6 +269,7 @@ impl Replay {
             receipt.height,
             CivicStep {
                 had_service,
+                hearing_funding,
                 outcome,
             },
         )?;
@@ -257,6 +283,9 @@ impl Replay {
             self.civic = Some(row);
         }
         if let Some(order) = applied.order {
+            let previous = self.origins.get(&op.mandate).ok_or(R::Evidence)?;
+            let row = origin::post(previous, m, op, &order, self.book.totals, next.totals)?;
+            self.origins.insert(op.mandate, row);
             self.loans.insert(op.business, order);
         }
         self.book = next;

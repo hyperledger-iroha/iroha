@@ -41,7 +41,9 @@ pub(super) use bindings::retained_account;
 mod book;
 mod journal;
 mod loan;
+mod origin;
 use journal::{Applied, Entry, apply_entry, entry_key};
+pub use origin::mandate_summary;
 mod restore;
 pub(crate) use restore::validate_restore;
 #[cfg(test)]
@@ -73,6 +75,9 @@ enum Cash {
     Pay(AccountId, u64),
     Issue(AccountId, u64),
     Retire(u64),
+    /// Unused money returned to the exact account that locked it. That account's
+    /// receiving controls cannot hold up the other legs of the same operation.
+    Refund(AccountId, u64),
 }
 
 fn quantity(n: u64, scale: u32) -> Result<Quantity> {
@@ -361,7 +366,15 @@ pub(crate) fn enact(
         }
         None => return Err(R::Stale),
     };
+    let origin_key = key("origin", auth.mandate);
+    if world.economic_records.get(&origin_key).is_some() {
+        return Err(R::Duplicate);
+    }
     let mut writes = vec![
+        (
+            origin_key,
+            encode_transaction(world, &reads::MandateSummaryV1::new(m)?)?,
+        ),
         (key("book", m.facility), encode_transaction(world, &book)?),
         (key("terms", auth.mandate), encode_transaction(world, m)?),
         (
@@ -441,6 +454,7 @@ fn completion(action: &ActionV1) -> bool {
         | Expire
         | Repay(_)
         | PayFee
+        | WaiveFee(_)
         | Workout(_)
         | WriteOff(_)
         | Recover { .. }
@@ -453,8 +467,8 @@ fn completion(action: &ActionV1) -> bool {
         Settlement { action, .. } => action.is_cancel(),
         Civic(frame) => CivicActionV1::from_frame(frame).is_ok_and(|a| match a {
             CivicActionV1::ReturnInvestigationFunds
-            | CivicActionV1::ReturnSubscription
-            | CivicActionV1::ReleasePersonalBond
+            | CivicActionV1::ReturnSubscription(_)
+            | CivicActionV1::ReleasePersonalBond(_)
             | CivicActionV1::RecordDraw
             | CivicActionV1::CancelReview(_) => true,
             CivicActionV1::Service(s) => {
@@ -484,13 +498,30 @@ pub(crate) fn obligation_step(
     let op = request_frame::<OperationV1>(world, &request.payload, MAX_OPERATION_BYTES).ok()?;
     world.economic_records.get(&key("book", op.facility))?;
     if let Civic(bytes) = &op.action {
-        request_frame::<CivicActionV1>(world, bytes, MAX_CIVIC_COMMAND_BYTES).ok()?;
+        let action = request_frame::<CivicActionV1>(world, bytes, MAX_CIVIC_COMMAND_BYTES).ok()?;
+        if matches!(action, CivicActionV1::FundInvestigations(_)) {
+            world.economic_records.get(&key("service", op.facility))?;
+            let row = read_transaction::<CivicStateV1>(world, "civic", op.facility).ok()??;
+            return row
+                .funds_pending_hearings(&action, None)
+                .then_some(Step::Complete);
+        }
     }
     if completion(&op.action) {
         return Some(Step::Complete);
     }
     match op.action {
-        Quote(_) | Choose(_) | Approve { .. } | Subscribe | Reserve | Deposit | Start => {
+        // An existing order can still need external cover before Start or
+        // Release. Only Cancel qualified as completion above. A new pledge
+        // may advance admitted work, but cannot run under completion-only.
+        Quote(_)
+        | Choose(_)
+        | Approve { .. }
+        | Subscribe
+        | Reserve
+        | Deposit
+        | Start
+        | Settlement { .. } => {
             world.economic_records.get(&key("order", op.business))?;
             Some(Step::Continue)
         }
@@ -505,7 +536,7 @@ fn account_cash(b: &mut Book, cash: &[Cash]) -> Result<()> {
     for movement in cash {
         custody = match movement {
             Cash::Lock(n) => custody.checked_add(u128::from(*n)).ok_or(R::Overflow)?,
-            Cash::Pay(_, n) | Cash::Retire(n) => {
+            Cash::Pay(_, n) | Cash::Refund(_, n) | Cash::Retire(n) => {
                 custody.checked_sub(u128::from(*n)).ok_or(R::Limit)?
             }
             Cash::Issue(..) => custody,
@@ -575,7 +606,8 @@ fn prepare(
     {
         return Err(R::Stale);
     }
-    if !has_completion(world) && !completion(&op.action) {
+    let admission = has_completion(world);
+    if !matches!(op.action, Civic(_)) && !admission && !completion(&op.action) {
         return Err(R::Closed);
     }
     b.validate()?;
@@ -596,8 +628,9 @@ fn prepare(
     let mut writes = Vec::new();
     let mut removes = Vec::new();
     let mut observation = None;
+    let mut hearing_funding = false;
     let civic = if let Civic(bytes) = &op.action {
-        if b.administrator.is_none() || (!b.administration_ready() && !completion(&op.action)) {
+        if b.administrator.is_none() {
             return Err(R::Closed);
         }
         if bytes.len() > MAX_CIVIC_COMMAND_BYTES {
@@ -608,12 +641,16 @@ fn prepare(
         if before.civic(&row)? != had_service {
             return Err(R::Evidence);
         }
+        let action = request_frame(world, bytes, MAX_CIVIC_COMMAND_BYTES)?;
+        hearing_funding = had_service && row.funds_pending_hearings(&action, Some(height));
+        if (!admission || !b.administration_ready() || !b.admits(height))
+            && !completion(&op.action)
+            && !hearing_funding
+        {
+            return Err(R::Closed);
+        }
         observation = Some(row.sync_pulse(state)?);
-        let outcome = row.apply(
-            signer,
-            height,
-            request_frame(world, bytes, MAX_CIVIC_COMMAND_BYTES)?,
-        )?;
+        let outcome = row.apply(signer, height, action)?;
         service = after.civic(&row)?;
         if service != had_service {
             if service {
@@ -644,6 +681,7 @@ fn prepare(
     if let Some(loan) = &previous {
         before.order(loan, &m)?;
     }
+    let prior_totals = b.totals;
     let expected_civic = civic.as_ref().map(|(_, balance)| *balance);
     let Applied {
         receipt,
@@ -658,6 +696,7 @@ fn prepare(
         height,
         journal::CivicStep {
             had_service,
+            hearing_funding,
             outcome: civic.map(|(outcome, _)| outcome),
         },
     )?;
@@ -675,6 +714,12 @@ fn prepare(
         writes.push((key("vintage", op.operation), encode_transaction(world, x)?));
     }
     if let Some(loan) = order {
+        let ledger = read_transaction(world, "origin", op.mandate)?.ok_or(R::Evidence)?;
+        let updated = origin::post(&ledger, &m, op, &loan, prior_totals, b.totals)?;
+        writes.push((
+            key("origin", op.mandate),
+            encode_transaction(world, &updated)?,
+        ));
         after.order(&loan, &m)?;
         if matches!(op.action, Apply(_)) {
             writes.push((due_key(&loan.c), encode_transaction(world, &op.business)?));
@@ -896,8 +941,17 @@ pub(super) struct VerifiedMovement<'a> {
     receipt: &'a FacilityReceiptV1,
 }
 
+/// Why facility cash moves. Only a refund leaves custody without applying the
+/// payee's own receiving controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CashPurpose {
+    Funding,
+    Payment,
+    Refund,
+}
+
 pub(super) enum Movement {
-    Transfer(AssetId, AssetId, Quantity, bool),
+    Transfer(AssetId, AssetId, Quantity, CashPurpose),
     Supply(AssetId, Quantity, bool),
 }
 
@@ -922,8 +976,18 @@ impl VerifiedMovement<'_> {
         let vault = asset(m.custody());
         let amount = |n| quantity(n, m.currency.scale).map_err(refusal);
         let leg = match self.action {
-            Cash::Lock(n) => Movement::Transfer(asset(self.actor.clone()), vault, amount(n)?, true),
-            Cash::Pay(to, n) => Movement::Transfer(vault, asset(to), amount(n)?, false),
+            Cash::Lock(n) => Movement::Transfer(
+                asset(self.actor.clone()),
+                vault,
+                amount(n)?,
+                CashPurpose::Funding,
+            ),
+            Cash::Pay(to, n) => {
+                Movement::Transfer(vault, asset(to), amount(n)?, CashPurpose::Payment)
+            }
+            Cash::Refund(to, n) => {
+                Movement::Transfer(vault, asset(to), amount(n)?, CashPurpose::Refund)
+            }
             Cash::Issue(to, n) => Movement::Supply(asset(to), amount(n)?, true),
             Cash::Retire(n) => Movement::Supply(vault, amount(n)?, false),
         };

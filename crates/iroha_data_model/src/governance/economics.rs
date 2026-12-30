@@ -155,6 +155,10 @@ pub struct LimitsV1 {
     pub fee: u64,
     /// Maximum calendar days of credit.
     pub term_days: u32,
+    /// Maximum heights between the close of the quote book and the last on-time
+    /// repayment. The ledger enforces maturity by height, so the voted number of
+    /// calendar days alone could not bound it.
+    pub term_blocks: u64,
     /// Length of a hard budget period in block heights, anchored at the first height.
     pub period: u64,
     /// Required prefunding for administration through the last dispute.
@@ -260,6 +264,7 @@ impl MandateV1 {
             || self.expires == u64::MAX
             || l.period == 0
             || l.term_days == 0
+            || l.term_blocks == 0
             || l.administration == 0
             || l.cluster == 0
             || l.cluster > l.outstanding
@@ -308,9 +313,14 @@ impl MandateV1 {
             {
                 return Err(RefusalV1::Conflict);
             }
-            if policy.experiment.as_ref().is_some_and(|t| {
-                t.cutoff < self.starts || t.slot > self.expires || t.cutoff >= t.slot
-            }) {
+            // The only personal substitution block is maturity. Like enrollment
+            // it needs open intake, including under a successor. The validated
+            // cutoff < slot < maturity also puts the draw inside this window.
+            // Service claims and returns may outlive intake.
+            if policy
+                .experiment
+                .is_some_and(|t| t.cutoff < self.starts || t.maturity > self.review)
+            {
                 return Err(RefusalV1::InvalidTerms);
             }
             if policy.escrow != self.custody() {
@@ -387,6 +397,7 @@ pub fn sample_mandate() -> MandateV1 {
             cluster: 1_000,
             fee: 40,
             term_days: 180,
+            term_blocks: 240,
             period: 100,
             administration: 180,
         },

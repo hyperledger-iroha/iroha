@@ -26,7 +26,7 @@ ID = codec.fixed_bytes(32, framed=True)
 U64, U32 = codec.u64(), codec.u32()
 NONE = codec.option(codec.bytes_())
 CURRENCY = fields(codec.fixed_bytes(16, framed=True), U32)
-LIMITS = fields(*([U64] * 8), U32, U64, U64)
+LIMITS = fields(*([U64] * 8), U32, U64, U64, U64)
 ACCOUNT = codec.seq(codec.u8())
 MANDATE = fields(
     ID, ID, U64, codec.option(ID), ID, U64, U64, U64, U32, U32, CURRENCY,
@@ -97,7 +97,7 @@ class ParliamentWire(unittest.TestCase):
         self.assertEqual(m[:5], (bytes([1])*32, bytes([2])*32, 1, None, bytes([3])*32))
         self.assertEqual(m[5:10], (10, 500, 450, 0, 1))
         self.assertEqual(m[10][1], 0)
-        self.assertEqual(m[11], (0, 0, 5000, 2000, 600, 0, 1000, 40, 180, 100, 180))
+        self.assertEqual(m[11], (0, 0, 5000, 2000, 600, 0, 1000, 40, 180, 240, 100, 180))
         rules = [bytes([i]) * 32 for i in range(4, 11)]
         rules[1] = digest(b"iroha.governance.economics.confirmed.v1")
         self.assertEqual(m[12], tuple(rules))

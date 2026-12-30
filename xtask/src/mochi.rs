@@ -1092,6 +1092,13 @@ fn runtime_build_args(profile: &str) -> Vec<OsString> {
     let mut args = vec![OsString::from("build")];
     if profile == "release" {
         args.push(OsString::from("--release"));
+        // Every workspace and worker authenticates both native programs in full.
+        // Strip at link time so custody, signing and the inventory all cover the
+        // exact smaller images. Leave other Cargo builds and profiles untouched.
+        for package in ["mochi-ui", "iroha_kagami", "irohad"] {
+            args.push(OsString::from("--config"));
+            args.push(format!("profile.release.package.{package}.strip=\"symbols\"").into());
+        }
     } else if profile != "debug" {
         args.extend([OsString::from("--profile"), OsString::from(profile)]);
     }
@@ -1925,6 +1932,30 @@ mod tests {
             args.get(0..2),
             Some([OsString::from("build"), OsString::from("--release")].as_slice())
         );
+    }
+    #[test]
+    fn only_release_bundles_strip_the_three_runtime_images_before_admission() {
+        let args = runtime_build_args("release");
+        let settings: Vec<_> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "--config")
+            .map(|pair| pair[1].to_str().unwrap())
+            .collect();
+        assert_eq!(
+            settings,
+            [
+                r#"profile.release.package.mochi-ui.strip="symbols""#,
+                r#"profile.release.package.iroha_kagami.strip="symbols""#,
+                r#"profile.release.package.irohad.strip="symbols""#,
+            ]
+        );
+        for profile in ["debug", "profiling"] {
+            assert!(
+                !runtime_build_args(profile)
+                    .iter()
+                    .any(|arg| arg == "--config")
+            );
+        }
     }
     #[test]
     fn runtime_build_is_locked_and_includes_every_runtime_package() {

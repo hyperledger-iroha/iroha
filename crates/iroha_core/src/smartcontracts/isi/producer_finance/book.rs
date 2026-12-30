@@ -255,7 +255,7 @@ impl Book {
             None => vec![Cash::Lock(n)],
             Some(_) if !self.renewal_required => return Err(R::Duplicate),
             Some(owner) if owner == signer => Vec::new(),
-            Some(owner) => vec![Cash::Lock(n), Cash::Pay(owner.clone(), n)],
+            Some(owner) => vec![Cash::Lock(n), Cash::Refund(owner.clone(), n)],
         };
         self.administrator = Some(signer.clone());
         self.totals.administration = n;
@@ -282,7 +282,7 @@ impl Book {
             return Err(R::Pending);
         }
         let owner = self.administrator.take().ok_or(R::Closed)?;
-        let refund = Cash::Pay(owner, self.totals.administration);
+        let refund = Cash::Refund(owner, self.totals.administration);
         self.totals.administration = 0;
         self.renewal_required = false;
         Ok(refund)
@@ -382,21 +382,29 @@ impl Book {
         // A disputed critical vintage deliberately closes admission. Do not
         // reject the notice and leave a previous, undisputed price in effect.
         self.vintage = Some(x);
-        if x.disputed || x.depth < policy.minimum_depth {
-            self.budget = 0;
-            self.reserves = None;
-            self.brakes = self.prior_brakes;
+        // Figures that cannot be assessed close admission in the same way. The
+        // publisher can correct them with a later version.
+        let assessed = if x.disputed || x.depth < policy.minimum_depth {
+            None
         } else {
-            let q = policy.quota(
-                period,
-                height,
-                self.prior_brakes,
-                self.prior_reserves.as_ref(),
-                Some(&x),
-            )?;
+            policy
+                .quota(
+                    period,
+                    height,
+                    self.prior_brakes,
+                    self.prior_reserves.as_ref(),
+                    Some(&x),
+                )
+                .ok()
+        };
+        if let Some(q) = assessed {
             self.reserves = Some(q.reserves);
             self.brakes = q.state;
             self.budget = q.budget;
+        } else {
+            self.budget = 0;
+            self.reserves = None;
+            self.brakes = self.prior_brakes;
         }
         Ok(())
     }

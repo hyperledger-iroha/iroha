@@ -11873,6 +11873,8 @@ class ToriiClient(
 ):
     """Typed, fail-closed HTTP client for Torii's first-release API."""
 
+    _economic_error_envelope = staticmethod(decode_typed_error_envelope_v1)
+
     def __init__(
         self,
         base_url: str,

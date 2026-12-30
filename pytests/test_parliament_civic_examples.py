@@ -1,4 +1,4 @@
-"""Independent accounting and timing checks for the C1–C3 Core examples."""
+"""Independent accounting and timing checks for the I01, I17 and C1–C3 civic examples."""
 
 import json
 import unittest
@@ -13,6 +13,31 @@ CASES = json.loads(
 
 
 class CivicExamples(unittest.TestCase):
+    def test_I01_I17_compelled_hearing_after_intake(self):
+        case = CASES["I01_I17"]
+        g = case["given"]
+        # Capacity refusal on the last filing block starts the inclusive appeal period.
+        appeal_end = g["filing_end"] + g["appeal_blocks"] - 1
+        review_end = appeal_end + g["completion_blocks"]
+        self.assertLess(g["filing_end"], g["hearing_height"])
+        self.assertLessEqual(g["hearing_height"], review_end)
+        due = g["hearing_height"] + g["completion_blocks"]
+        deposit = max(0, g["investigation_cost"] - g["free_cash"])
+        cash = g["free_cash"] + deposit
+        # With no other proceeding, the two mutually exclusive exits each
+        # discharge the same cash, to different owners.
+        paid = g["investigation_cost"]
+        self.assertEqual({
+            "appeal_until": appeal_end,
+            "review_by": review_end,
+            "hearing_by": due,
+            "earliest_lapse": due + 1,
+            "treasury_deposit": deposit,
+            "unattested_refund": cash,
+            "attested_payment": paid,
+            "remaining": cash - paid,
+        }, case["expect"])
+
     def test_C1_substitution(self):
         g = CASES["C1"]["given"]
         # One block per day is illustrative. One winner replaces the pool

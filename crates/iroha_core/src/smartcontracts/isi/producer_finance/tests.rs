@@ -11,12 +11,17 @@ fn actor(i: u8) -> AccountId {
     )
 }
 
+/// The producer's own order identity at this facility.
+fn filed(m: &MandateV1, salt: u8) -> Id {
+    order_id(m.facility, digest(&actor(6)).unwrap(), [salt; 16])
+}
+
 fn order(m: &MandateV1) -> CommitmentV1 {
     let mut providers = vec![actor(11), actor(12)];
     providers.sort();
     CommitmentV1 {
         mandate: m.id().unwrap(),
-        order: [101; 32],
+        order: filed(m, 101),
         title: [102; 32],
         cluster: [103; 32],
         producer: actor(6),
@@ -662,6 +667,7 @@ fn i18_funded_and_issued_settle_once_with_two_separate_proofs() {
 fn i18_workout_and_administration_expiry_need_a_later_height() {
     let mut m = sample_mandate();
     m.expires = u64::MAX - 1;
+    m.limits.term_blocks = u64::MAX;
     let mut c = order(&m);
     c.due = u64::MAX;
     assert_eq!(
@@ -687,7 +693,7 @@ fn i18_workout_and_administration_expiry_need_a_later_height() {
     let refund = book
         .close_administration(&actor(7), u64::MAX, false)
         .unwrap();
-    assert_eq!(refund, Cash::Pay(m.manager, 180));
+    assert_eq!(refund, Cash::Refund(m.manager, 180));
     account_cash(&mut book, &[refund]).unwrap();
     assert_eq!(book.totals.custody, 0);
 }
@@ -721,7 +727,7 @@ fn i18_unreserved_fees_compete_with_paid_fees_for_the_last_unit() {
 
         let mut b = Pilot::new(m.clone());
         let mut c = order(&m);
-        c.order = [200; 32];
+        c.order = filed(&m, 200);
         c.title = [201; 32];
         c.schedule[0].id = [202; 32];
         c.schedule[1].id = [203; 32];
@@ -822,7 +828,7 @@ fn i18_unreserved_subscription_expires_only_after_the_last_lawful_height() {
             assert_eq!(p.b.totals.custody, held);
             assert_eq!(
                 p.step(8, last + 1, ActionV1::Expire).unwrap(),
-                vec![Cash::Pay(actor(11), held)]
+                vec![Cash::Refund(actor(11), held)]
             );
             assert_eq!(p.loan.stage, StageV1::Closed);
             assert_eq!(p.b.totals, TotalsV1::default());
@@ -922,6 +928,12 @@ fn i02_dispute_is_scoped_and_external_pending_cannot_be_released_or_refunded() {
         },
     )
     .unwrap();
+    let status = p.loan.status(p.original.facility, 31);
+    assert_eq!(status.unresolved_external_claims, 0);
+    assert_eq!(
+        (status.pending_settlements, status.contested_claims),
+        (1, 1)
+    );
     assert_eq!(p.step(1, 31, ActionV1::Release([10; 32])), Err(R::Conflict));
     p.prove(11, 40);
     p.step(1, 40, ActionV1::Release([11; 32])).unwrap();
@@ -930,6 +942,12 @@ fn i02_dispute_is_scoped_and_external_pending_cannot_be_released_or_refunded() {
         Err(R::Unauthorized)
     );
     p.step(4, 42, ActionV1::Resolve(proof(10, false))).unwrap();
+    let status = p.loan.status(p.original.facility, 42);
+    assert_eq!(
+        (status.pending_settlements, status.contested_claims),
+        (1, 0)
+    );
+    assert_eq!(status.covered_settlements, 1);
     assert_eq!(p.step(6, 51, ActionV1::Expire), Err(R::Pending));
     p.step(
         2,
@@ -943,6 +961,13 @@ fn i02_dispute_is_scoped_and_external_pending_cannot_be_released_or_refunded() {
     .unwrap();
     p.step(6, 53, ActionV1::Expire).unwrap();
     p.step(7, 54, ActionV1::Repay(300)).unwrap();
+    let status = p.loan.status(p.original.facility, 54);
+    assert_eq!(status.stage, StageV1::Closed);
+    assert_eq!(
+        (status.pending_settlements, status.expired_settlements),
+        (0, 1)
+    );
+    assert_eq!(status.covered_settlements, 1);
     assert_eq!(
         (p.b.totals.custody, p.b.totals.fees, p.supplier),
         (0, 0, 700)
@@ -959,7 +984,7 @@ fn i17_cutover_preserves_refund_only_once() {
     assert_eq!(p.step(7, 25, ActionV1::Deposit), Err(R::Closed));
     assert_eq!(
         p.step(9, 25, ActionV1::Expire).unwrap(),
-        vec![Cash::Pay(actor(6), 200), Cash::Pay(actor(11), 200)]
+        vec![Cash::Refund(actor(6), 200), Cash::Refund(actor(11), 200)]
     );
     assert_eq!(p.b.totals, TotalsV1::default());
     assert!(p.step(9, 26, ActionV1::Expire).is_err());
@@ -1066,6 +1091,32 @@ fn g01_dispute_and_stale_observations_stop_new_work_only() {
 }
 
 #[test]
+fn g01_a_correction_that_cannot_be_assessed_closes_the_earlier_approval() {
+    let m = productive();
+    let mut p = Pilot::new(m.clone());
+    p.select();
+    let approved = p.b.exposure().guidance.unwrap();
+    assert!(approved.budget > 0 && approved.reserves.is_some());
+    let mut x = observation(&m);
+    x.version = 2;
+    // More is earmarked than the certified cash. The figures fail assessment,
+    // but the publisher has already withdrawn the earlier close.
+    x.capital.earmarks = x.capital.cash + 1;
+    p.b.observe(x, 19).unwrap();
+    let closed = p.b.exposure().guidance.unwrap();
+    assert_eq!((closed.version, closed.budget), (2, 0));
+    assert_eq!(closed.reserves, None);
+    let before = p.clone();
+    assert_eq!(p.step(1, 20, ActionV1::Reserve), Err(R::InvalidTerms));
+    assert_eq!(p, before);
+    // A corrected version opens the same period again.
+    let mut fixed = observation(&m);
+    fixed.version = 3;
+    p.b.observe(fixed, 20).unwrap();
+    p.step(1, 20, ActionV1::Reserve).unwrap();
+}
+
+#[test]
 fn i16_only_one_last_loss_reservation_in_either_order() {
     for ids in [[21, 22], [22, 21]] {
         let mut m = sample_mandate();
@@ -1073,7 +1124,7 @@ fn i16_only_one_last_loss_reservation_in_either_order() {
         let mut b = Book::new(&m).unwrap();
         b.totals.realized = 4_800;
         let mut c = order(&m);
-        c.order = [ids[0]; 32];
+        c.order = filed(&m, ids[0]);
         let before = b.clone();
         for request in [201, 300] {
             assert_eq!(b.reserve(&m, &c, 800 - request, 20), Err(R::Limit));
@@ -1082,7 +1133,7 @@ fn i16_only_one_last_loss_reservation_in_either_order() {
         b.clone().reserve(&m, &c, 600, 20).unwrap();
         b.reserve(&m, &c, 650, 20).unwrap();
         let first = b.clone();
-        c.order = [ids[1]; 32];
+        c.order = filed(&m, ids[1]);
         c.cluster = [ids[1]; 32];
         c.groups[0] = c.cluster;
         assert_eq!(b.reserve(&m, &c, 650, 20), Err(R::Limit));
@@ -1327,6 +1378,12 @@ fn i02_compensation_requires_prior_uncertainty_and_an_independent_finding() {
     );
     assert_eq!(p.step(1, 35, ActionV1::Release([10; 32])), Err(R::Evidence));
     p.step(6, 81, ActionV1::Expire).unwrap();
+    let status = p.loan.status(p.original.facility, 81);
+    assert_eq!(status.stage, StageV1::Closed);
+    assert_eq!(
+        (status.pending_settlements, status.compensated_settlements),
+        (0, 1)
+    );
     assert_eq!(p.b.totals.custody, 0);
     assert_eq!(p.b.totals.returned, 0);
     assert_eq!(p.b.totals.released, 0);
@@ -1508,7 +1565,7 @@ fn i10_unused_subordinated_cash_returns_without_restoring_issued_supply() {
     p.step(1, 30, ActionV1::Release([10; 32])).unwrap();
     assert_eq!(
         p.step(6, 81, ActionV1::Expire).unwrap(),
-        vec![Cash::Pay(actor(11), 160)]
+        vec![Cash::Refund(actor(11), 160)]
     );
     assert_eq!(p.step(6, 82, ActionV1::Expire), Err(R::Closed));
     let t = p.b.totals;
@@ -1559,7 +1616,7 @@ fn g02_only_realized_issuance_enters_carry_even_without_an_expiry_call() {
         assert_eq!(next_close.carry, if released { 800 } else { 0 });
         assert_eq!((next_close.quarter, next_close.expires_at), (1, 190));
         let mut next = order(&m);
-        next.order = [177; 32];
+        next.order = filed(&m, 177);
         next.title = [178; 32];
         next.quote_until += 100;
         next.title_until += 100;
@@ -1602,7 +1659,7 @@ fn i17_any_keeper_can_return_sixteen_only_to_the_original_owner() {
     assert_eq!(p.step(1, 23, ActionV1::Start), Err(R::Closed));
     assert_eq!(
         p.step(55, 24, ActionV1::Expire).unwrap(),
-        vec![Cash::Pay(actor(6), 16)]
+        vec![Cash::Refund(actor(6), 16)]
     );
     assert_eq!(p.b.totals, TotalsV1::default());
     assert_eq!(p.step(56, 25, ActionV1::Expire), Err(R::Closed));
@@ -1852,13 +1909,13 @@ fn i18_no_nomination_hold_or_aggregate_debit_and_refunds_go_only_to_signers() {
     assert_eq!(p, before);
     let (stop, auth) = change(&p.original, EconomicActionV1::Terminate, 24);
     p.b.successor(&auth, &stop).unwrap();
-    let mut expected = vec![Cash::Pay(actor(6), 200)];
+    let mut expected = vec![Cash::Refund(actor(6), 200)];
     for (payer, amount) in &p.loan.c.deposits {
         if *payer != actor(16) {
-            expected.push(Cash::Pay(payer.clone(), *amount));
+            expected.push(Cash::Refund(payer.clone(), *amount));
         }
     }
-    expected.push(Cash::Pay(actor(11), 200));
+    expected.push(Cash::Refund(actor(11), 200));
     assert_eq!(p.step(55, 25, ActionV1::Expire).unwrap(), expected);
     assert!(p.loan.parties(&p.original).is_empty());
     assert_eq!(p.b.totals, TotalsV1::default());

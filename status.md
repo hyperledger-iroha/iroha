@@ -866,8 +866,10 @@ passes.
 
 - **SORA Parliament economics:** the [P12 candidate](specs/sora_parliament_economics.md#candidate-implementation)
   includes governed loan mandates, civic and funded-order state, capped issuance
-  accounting, servicing and replay. The economic module is outside the baseline
-  selection. Binding ballot qualification, positive selected-root validation,
+  accounting, servicing and replay. Each order retains its original mandate
+  through succession. Signed reads support same-height reconciliation of
+  those balances. The economic module is outside the baseline selection.
+  Binding ballot qualification, positive selected-root validation,
   independent economic calibration and field authorization remain open. No
   spending, issuance, Phoenix payout or change to the electorate is enabled.
 - **Parliament:** binding juries move to [anonymous on-chain ballots](specs/parliament_private_ballot_design.md):

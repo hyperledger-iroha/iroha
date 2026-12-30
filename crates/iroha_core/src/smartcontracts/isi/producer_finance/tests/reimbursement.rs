@@ -183,7 +183,7 @@ fn g03_sealed_costs_reimburse_the_producer_and_never_pay_the_vendor_twice() {
                 assert!(matches!(expire(29), Err(R::Pending)));
                 let refund = expire(30).unwrap();
                 let held = if m.path.is_some() { 200 } else { 1000 };
-                assert_eq!(refund.cash, vec![Cash::Pay(actor(11), held)]);
+                assert_eq!(refund.cash, vec![Cash::Refund(actor(11), held)]);
                 assert_eq!(refund.order.unwrap().stage, StageV1::Closed);
                 assert_eq!(expired.live, 0);
                 assert_eq!(expired.totals.custody, m.limits.administration);

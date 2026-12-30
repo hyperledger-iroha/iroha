@@ -20,14 +20,56 @@ pub(super) struct Case {
     available: bool,
 }
 
-fn clocks(status: &mut PetitionStatusV1, end: u64, window: u64) -> Result<()> {
+fn clocks(status: &mut PetitionStatusV1, end: u64, policy: &CivicPolicyV1) -> Result<()> {
     status.decision_by = end;
     status.appeal_from = end.checked_add(1).ok_or(Error::Overflow)?;
-    status.appeal_until = end.checked_add(window).ok_or(Error::Overflow)?;
+    review_window(status, policy)
+}
+
+fn review_window(status: &mut PetitionStatusV1, policy: &CivicPolicyV1) -> Result<()> {
+    status.appeal_until = status
+        .appeal_from
+        .checked_add(policy.appeal_blocks - 1)
+        .ok_or(Error::Overflow)?;
+    status.review_by = status
+        .appeal_until
+        .checked_add(policy.completion_blocks)
+        .ok_or(Error::Overflow)?;
     Ok(())
 }
 
 impl CivicStateV1 {
+    /// The only new cash allowed during completion is a shortfall on
+    /// already filed cases. The obligation classifier sees the stored height.
+    /// Execution and journal replay recheck at the actual block height.
+    pub(crate) fn funds_pending_hearings(
+        &self,
+        action: &CivicActionV1,
+        height: Option<u64>,
+    ) -> bool {
+        let CivicActionV1::FundInvestigations(amount) = action else {
+            return false;
+        };
+        let at = height.unwrap_or(self.height);
+        if *amount == 0 || at < self.height {
+            return false;
+        }
+        let pending = self
+            .cases
+            .values()
+            .filter(|row| {
+                matches!(
+                    row.status.phase,
+                    Phase::Collecting | Phase::DecisionDue | Phase::Refused | Phase::Appealed
+                ) && at <= row.status.last_action_height()
+            })
+            .count();
+        // Both operands are bounded by u64, including the smaller MAX_PETITIONS.
+        let needed = pending as u128 * u128::from(self.policy.investigation_cost);
+        self.unreserved_investigation_cash()
+            .is_ok_and(|free| u128::from(free) + u128::from(*amount) <= needed)
+    }
+
     pub(super) fn investigation_open(&self) -> bool {
         self.height <= self.policy.filing_end
             || self.cases.values().any(|row| row.unresolved(self.height))
@@ -36,6 +78,14 @@ impl CivicStateV1 {
     #[must_use]
     pub fn petition_status(&self, case: Id) -> Option<&PetitionStatusV1> {
         self.cases.get(&case).map(|row| &row.status)
+    }
+
+    /// Current docket commitment attested by the auditor. Any further
+    /// publication clears the attestation until the new record is checked.
+    #[must_use]
+    pub fn petition_attested_root(&self, case: Id) -> Option<Id> {
+        let row = self.cases.get(&case)?;
+        row.available.then_some(row.status.record)
     }
 
     /// Public evidence and alternative proposals, with publication signatures
@@ -171,6 +221,8 @@ impl Case {
             decision_by: 0,
             appeal_from: 0,
             appeal_until: 0,
+            review_by: 0,
+            hearing_by: None,
             deferrals: Vec::new(),
             refusal: None,
             reason: None,
@@ -186,7 +238,7 @@ impl Case {
                 .height
                 .checked_add(state.policy.decision_blocks)
                 .ok_or(Error::Overflow)?,
-            state.policy.appeal_blocks,
+            &state.policy,
         )?;
         Ok(Self {
             filing,
@@ -231,11 +283,7 @@ impl Case {
         self.status.refusal = Some(code);
         self.status.reason = Some(reason);
         self.status.appeal_from = state.height;
-        self.status.appeal_until = state
-            .height
-            .checked_add(state.policy.appeal_blocks - 1)
-            .ok_or(Error::Overflow)?;
-        Ok(())
+        review_window(&mut self.status, &state.policy)
     }
 
     fn step(
@@ -249,6 +297,14 @@ impl Case {
         let phase = self.status.phase;
         if matches!(phase, Phase::Closed | Phase::Withdrawn | Phase::Lapsed) {
             return Err(Error::Closed);
+        }
+        // Preserve the reserve and the retained parties until an explicit
+        // terminal step. No late endorsements or changes to an expired docket.
+        if matches!(phase, Phase::Hearing | Phase::Appealed)
+            && now > self.status.last_action_height()
+            && !matches!(step, Step::Lapse)
+        {
+            return Err(Error::Expired);
         }
         if matches!(
             step,
@@ -269,9 +325,13 @@ impl Case {
                 self.status.phase = Phase::Withdrawn;
             }
             Step::Lapse => {
-                if self.unresolved(now) {
+                if now <= self.status.last_action_height() {
                     return Err(Error::Pending);
                 }
+                if self.available {
+                    return self.settle(state).map(Some);
+                }
+                self.review = None;
                 self.status.phase = Phase::Lapsed;
             }
             Step::Support => {
@@ -304,7 +364,7 @@ impl Case {
                         .decision_by
                         .checked_add(p.decision_blocks)
                         .ok_or(Error::Overflow)?;
-                    clocks(&mut self.status, end, p.appeal_blocks)?;
+                    clocks(&mut self.status, end, p)?;
                     self.status.deferrals.push((now, reason));
                 } else if let Step::Refuse(reason) = step {
                     self.refuse(state, Error::Unauthorized, reason)?;
@@ -325,6 +385,10 @@ impl Case {
                 if now > self.status.appeal_until {
                     return Err(Error::Expired);
                 }
+                // The party's appeal supersedes an uncompleted panel motion.
+                // Votes on the missed deadline cannot count for the appeal.
+                self.endorsements.clear();
+                self.status.order = None;
                 self.status.appeal = Some(reason);
                 self.status.phase = Phase::Appealed;
                 let capacity = p
@@ -337,7 +401,11 @@ impl Case {
                 }
             }
             Step::OrderHearing(order) => {
-                if phase != Phase::Appealed {
+                if phase == Phase::DecisionDue && now > self.status.decision_by {
+                    if now > self.status.appeal_until {
+                        return Err(Error::Expired);
+                    }
+                } else if phase != Phase::Appealed {
                     return Err(Error::Pending);
                 }
                 let officer = p
@@ -348,10 +416,7 @@ impl Case {
                 if self.conflicted(officer) {
                     return Err(Error::Conflict);
                 }
-                // All endorsements are for one canonical remedy tied to the appeal.
-                let expected =
-                    digest(&(self.status.case, self.status.appeal.ok_or(Error::Evidence)?))?;
-                if order != expected {
+                if order != self.status.hearing_order()? {
                     return Err(Error::Evidence);
                 }
                 if !self.endorsements.insert(signer.clone()) {
@@ -441,29 +506,41 @@ impl Case {
                     }
                     self.available = true;
                 } else {
-                    if !self.available {
-                        return Err(Error::Evidence);
-                    }
-                    self.status.phase = Phase::Closed;
-                    state.investigations = state
-                        .investigations
-                        .checked_sub(p.investigation_cost)
-                        .ok_or(Error::Limit)?;
-                    return Ok(Some(transfer(
-                        &p.escrow,
-                        &self.filing.attestor,
-                        p.investigation_cost,
-                    )));
+                    return self.settle(state).map(Some);
                 }
             }
         }
         Ok(None)
     }
 
+    fn settle(&mut self, state: &mut CivicStateV1) -> Result<CivicTransferV1> {
+        if self.status.phase != Phase::Hearing || !self.available || !self.complete() {
+            return Err(Error::Evidence);
+        }
+        let policy = &state.policy;
+        state.investigations = state
+            .investigations
+            .checked_sub(policy.investigation_cost)
+            .ok_or(Error::Limit)?;
+        self.review = None;
+        self.status.phase = Phase::Closed;
+        Ok(transfer(
+            &policy.escrow,
+            &self.filing.attestor,
+            policy.investigation_cost,
+        ))
+    }
+
     fn hear(&mut self, state: &CivicStateV1) -> Result<()> {
         if state.unreserved_investigation_cash()? < state.policy.investigation_cost {
             return Err(Error::Capacity);
         }
+        self.status.hearing_by = Some(
+            state
+                .height
+                .checked_add(state.policy.completion_blocks)
+                .ok_or(Error::Overflow)?,
+        );
         self.status.phase = Phase::Hearing;
         Ok(())
     }
@@ -606,32 +683,56 @@ impl Case {
         } else {
             deadline.checked_add(1) == Some(s.appeal_from)
         };
+        let before_appeal_window = state.height < s.appeal_from;
         if !valid_start
             || s.decision_by != deadline
             || s.appeal_from.checked_add(p.appeal_blocks - 1) != Some(s.appeal_until)
+            || s.appeal_until.checked_add(p.completion_blocks) != Some(s.review_by)
+            || (matches!(s.phase, Phase::Hearing | Phase::Closed) && s.hearing_by.is_none())
+            || s.hearing_by.is_some_and(|by| {
+                !matches!(s.phase, Phase::Hearing | Phase::Closed | Phase::Lapsed)
+                    || s.support < s.threshold
+                    || by.checked_sub(p.completion_blocks).is_none_or(|at| {
+                        at < earliest
+                            || at > state.height.min(s.review_by)
+                            || (s.appeal.is_some() && at < s.appeal_from)
+                    })
+            })
             || (s.phase == Phase::Refused && (s.refusal.is_none() || s.reason.is_none()))
             || (s.phase == Phase::Appealed && s.appeal.is_none())
             || s.appeal
-                .is_some_and(|appeal| appeal == [0; 32] || state.height < s.appeal_from)
+                .is_some_and(|appeal| appeal == [0; 32] || before_appeal_window)
         {
             return Err(Error::Evidence);
         }
-        if self.endorsements.is_empty() {
-            if s.order.is_some() {
-                return Err(Error::Evidence);
-            }
-        } else if s.order != Some(digest(&(s.case, s.appeal.ok_or(Error::Evidence)?))?) {
+        let scheduled = s.hearing_by.is_some();
+        let endorsed = !self.endorsements.is_empty();
+        if endorsed != s.order.is_some()
+            || (endorsed
+                && (s.order != Some(s.hearing_order()?)
+                    || s.support < s.threshold
+                    || before_appeal_window))
+        {
             return Err(Error::Evidence);
         }
-        let scheduled = matches!(s.phase, Phase::Hearing | Phase::Closed);
-        if (s.appeal.is_some() && scheduled)
+        if (scheduled && (s.appeal.is_some() || endorsed))
             != (self.endorsements.len() == usize::from(p.review_quorum))
-            || (scheduled
+            || ((scheduled || endorsed)
                 && s.appeal.is_none()
                 && (s.refusal.is_some() || self.conflicted(&p.agenda)))
             || (!scheduled && !self.docket.is_empty())
         {
             return Err(Error::Evidence);
+        }
+        if let Some(by) = s.hearing_by
+            && s.appeal.is_none()
+        {
+            let at = by.checked_sub(p.completion_blocks).ok_or(Error::Evidence)?;
+            if (endorsed && !(s.appeal_from..=s.appeal_until).contains(&at))
+                || (!endorsed && at > s.decision_by)
+            {
+                return Err(Error::Evidence);
+            }
         }
         Ok(())
     }
@@ -691,14 +792,7 @@ impl Case {
                 && (s.support < s.threshold) != (s.phase == Phase::Collecting))
             || (s.phase == Phase::Withdrawn) != s.withdrawal.is_some()
             || s.withdrawal == Some([0; 32])
-            || s.phase == Phase::Lapsed
-                && (s.appeal.is_some()
-                    || state.height
-                        <= if s.support < s.threshold {
-                            s.decision_by
-                        } else {
-                            s.appeal_until
-                        })
+            || s.phase == Phase::Lapsed && state.height <= s.last_action_height()
             || s.deferrals.len() > usize::from(p.max_deferrals)
             || self.docket.len() > MAX_MATERIALS
             || self.endorsements.len() > usize::from(p.review_quorum)
@@ -708,7 +802,8 @@ impl Case {
                     .any(|officer| &officer.account == who && !self.conflicted(officer))
             })
             || (s.phase == Phase::Closed && (!self.available || !self.complete()))
-            || (self.available && !matches!(s.phase, Phase::Hearing | Phase::Closed))
+            || (self.available
+                && (!self.complete() || !matches!(s.phase, Phase::Hearing | Phase::Closed)))
         {
             return Err(Error::Evidence);
         }
