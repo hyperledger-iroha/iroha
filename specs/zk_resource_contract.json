@@ -22772,16 +22772,16 @@
               "ROUNDS": "FULL_ROUNDS + PARTIAL_ROUNDS"
             },
             "term_of": {
-              "ROUNDS": [
-                "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs: EQUATIONS",
-                "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs: ROWS",
-                "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs: EQUATIONS"
-              ],
               "FULL_ROUNDS": [
                 "crates/fastpq_prover/src/state_commitment_prototypes/poseidon2.rs: ROUNDS"
               ],
               "PARTIAL_ROUNDS": [
                 "crates/fastpq_prover/src/state_commitment_prototypes/poseidon2.rs: ROUNDS"
+              ],
+              "ROUNDS": [
+                "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs: EQUATIONS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs: ROWS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs: EQUATIONS"
               ]
             }
           },
@@ -22846,16 +22846,16 @@
               "ROUNDS": "FULL_ROUNDS + PARTIAL_ROUNDS"
             },
             "term_of": {
-              "ROUNDS": [
-                "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs: EQUATIONS",
-                "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs: ROWS",
-                "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs: EQUATIONS"
-              ],
               "FULL_ROUNDS": [
                 "crates/iroha_pasta/src/poseidon/mod.rs: ROUNDS"
               ],
               "PARTIAL_ROUNDS": [
                 "crates/iroha_pasta/src/poseidon/mod.rs: ROUNDS"
+              ],
+              "ROUNDS": [
+                "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs: EQUATIONS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs: ROWS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs: EQUATIONS"
               ]
             }
           },

@@ -796,14 +796,22 @@ fn lifecycle(trial: Trial) {
     let mut replay = journal::Replay::new(&m, 9).unwrap();
     for (signer, height, op, legs) in stream {
         if surplus > 0 && matches!(op.action, ActionV1::Apply(_)) {
-            // The buyer sends an extra unit after administration opens. It
-            // cannot cover a loss, become a payment, or leave at sunset.
+            // A registered vault refuses ordinary transfers. Lift the
+            // registration to model a unit that reached the account earlier.
+            // It cannot cover a loss, become a payment, or leave at sunset.
             let mut block = at(&state, height);
             let mut tx = block.transaction_for_callback_testing();
+            let registration = key("custody", digest(&m.custody()).unwrap());
+            let facility = tx
+                .world
+                .economic_records
+                .remove(registration.clone())
+                .unwrap();
             let asset = AssetId::new(m.currency.asset.clone(), c.buyer.clone());
             Transfer::asset_quantity(asset, surplus, m.custody())
                 .execute(&c.buyer, &mut tx)
                 .unwrap();
+            tx.world.economic_records.insert(registration, facility);
             tx.apply();
             block.commit_world_overlay_for_testing().unwrap();
             *expected.get_mut(&c.buyer).unwrap() -= surplus;

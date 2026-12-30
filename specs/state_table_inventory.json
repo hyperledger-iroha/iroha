@@ -19,7 +19,7 @@
     "table_catalog_readers": 255,
     "commitments": 42,
     "application_accumulators": 6,
-    "classified_domain_literals": 1493,
+    "classified_domain_literals": 1494,
     "construction_users": 62,
     "state_hash_functions": 317,
     "protocol_carriers": 12,
@@ -140,7 +140,7 @@
       {"path":"crates/iroha_data_model/src/block/native_results.rs","uses":{"MerkleTree":2},"use":"block_content","reason":"Merkle trees of a block's transaction entrypoints and results: block content bound by the header and by R's input and output commitments"},
       {"path":"crates/iroha_data_model/src/block/output_proposal.rs","uses":{"MerkleTree":3},"use":"block_content","reason":"Builds the block's execution output tree in row order and checks it against serial construction"},
       {"path":"crates/iroha_data_model/src/block/payload.rs","uses":{"MerkleTree":11},"use":"block_content","reason":"Merkle trees of a block's transaction entrypoints and results: block content bound by the header and by R's input and output commitments"},
-      {"path":"crates/iroha_data_model/src/block/prepared_signatures/immutable.rs","uses":{"MerkleTree":2},"use":"block_content","reason":"Decodes the block result's execution output Merkle tree from the immutable signed block."},
+      {"path":"crates/iroha_data_model/src/block/prepared_signatures/immutable.rs","uses":{"MerkleTree":8},"use":"block_content","reason":"Decodes the block result's execution output Merkle tree from the immutable signed block."},
       {"path":"crates/iroha_data_model/src/block/proofs.rs","uses":{"MerkleTree":36},"use":"block_content","reason":"Merkle trees of a block's transaction entrypoints and results: block content bound by the header and by R's input and output commitments"},
       {"path":"crates/iroha_data_model/src/block/proposal.rs","uses":{"MerkleTree":1},"use":"block_content","reason":"Merkle trees of a block's transaction entrypoints and results: block content bound by the header and by R's input and output commitments"},
       {"path":"crates/iroha_data_model/src/bridge.rs","uses":{"MerkleTree":3},"use":"test","reason":"Fixtures of the inline bridge-proof tests"},
@@ -733,6 +733,7 @@
       {"literal":"iroha.governance.economics.confirmed.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance/economics.rs":1}},
       {"literal":"iroha.governance.economics.electorate.v1","owner":"use:precondition","sources":{"crates/iroha_data_model/src/governance/economics/authority.rs":1}},
       {"literal":"iroha.governance.economics.execute.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/producer_finance.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
+      {"literal":"iroha.governance.economics.order.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance/economics/order.rs":1}},
       {"literal":"iroha.governance.economics.v1","owner":"use:name","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1}},
       {"literal":"iroha.governance.effect_preimage.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance_fingerprint.rs":1}},
       {"literal":"iroha.governance.parliament.anonymous.attempt.create.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/governance/anonymous_ballot/instruction.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
@@ -787,7 +788,7 @@
       {"literal":"iroha.identifier.resolution.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/ram_lfe.rs":1}},
       {"literal":"iroha.identifier.resolution.v1\\0","owner":"use:test","sources":{"crates/iroha_data_model/src/identifier.rs":1}},
       {"literal":"iroha.ironwood.identity-cutover.v1","owner":"use:record","sources":{"crates/iroha_core/src/runtime/ironwood.rs":1}},
-      {"literal":"iroha.ironwood.v1","owner":"use:record","sources":{"crates/iroha_core/src/runtime/catalog.rs":1,"crates/iroha_core/src/runtime/catalog/deferred_consent.rs":1,"crates/iroha_core/src/runtime/catalog/global_foundation.rs":1,"crates/iroha_core/src/runtime/catalog/kagemusha_spartan.rs":1,"crates/iroha_core/src/runtime/catalog/native_escrow_capture.rs":1,"crates/iroha_core/src/runtime/catalog/native_game_capture.rs":1,"crates/iroha_core/src/runtime/catalog/service_addition.rs":2,"crates/iroha_core/src/runtime/catalog/single_rebind.rs":3,"crates/iroha_core/src/runtime/ironwood.rs":1,"crates/iroha_core/src/runtime/multisig_registration.rs":1,"crates/iroha_core/src/runtime/sorafs_reliability.rs":1}},
+      {"literal":"iroha.ironwood.v1","owner":"use:record","sources":{"crates/iroha_core/src/runtime/catalog.rs":1,"crates/iroha_core/src/runtime/catalog/global_foundation.rs":1,"crates/iroha_core/src/runtime/catalog/kagemusha_spartan.rs":1,"crates/iroha_core/src/runtime/catalog/service_addition.rs":3,"crates/iroha_core/src/runtime/catalog/single_rebind.rs":3,"crates/iroha_core/src/runtime/ironwood.rs":1,"crates/iroha_core/src/runtime/multisig_registration.rs":1,"crates/iroha_core/src/runtime/sorafs_reliability.rs":1}},
       {"literal":"iroha.ivm-proved.transaction-intent-digest.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/transaction/signed/ivm_proved_intent.rs":1}},
       {"literal":"iroha.ivm.execution-statement.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/proof/ivm_execution_statement.rs":1}},
       {"literal":"iroha.kagemusha.eligibility.authority.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/kagemusha/enrollment_eligibility_v1.rs":1}},
@@ -2256,6 +2257,9 @@
       ]},
       {"use":"record","reason":"Facility priority commitment for confirmed orders in committed execution order","literals":[
         "iroha.governance.economics.confirmed.v1"
+      ]},
+      {"use":"record","reason":"Identity of one producer's order. Its second half commits to the facility, the producer and the salt that the producer chose, so nobody else can file the same identity first. It identifies one record and commits no State content","literals":[
+        "iroha.governance.economics.order.v1"
       ]},
       {"use":"test","reason":"File names for the funded mandate, administration request and receipt in the shared SDK fixtures.","literals":[
         "parliament_administration_v1.nrt",

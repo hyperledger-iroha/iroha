@@ -5352,8 +5352,50 @@ def test_every_term_of_the_path_crates_is_pinned_with_the_limits_it_is_part_of()
         assert excluded_terms[key] == ["crates/iroha_core/src/sumeragi/lanes/record/original.rs: MAX_ORIGINAL_QC_BYTES"]
         assert holders[key][0]["exprs"] == {"SIGNATURE_LEN": width}
         assert holders[key][1].startswith("These constants specify the exact signature widths")
+    # Three RAM-LFE limits are multiples of the six projection rounds. The scan also
+    # reaches the round counts of other permutations and claims under the same name.
+    projections = [
+        f"{ram}/decryption.rs: EQUATIONS",
+        f"{ram}/key_generation.rs: ROWS",
+        f"{ram}/transition.rs: EQUATIONS",
+    ]
+    relations = [f"{ram}/decryption/relation.rs: ROWS", f"{ram}/input/relation.rs: ROWS"]
+    named_rounds = "The import scan reaches other public ROUNDS constants by name"
+    affine = "The affine profile fixes 32,768 coefficients per row."
+    ram_terms = {
+        (f"{ram}/batch.rs", "ROUNDS"): (
+            "6", projections, "The RAM-LFE worker prepares at most four jobs per local Rayon batch."
+        ),
+        (f"{ram}/key_generation.rs", "LIMBS"): ("MAIN + 2", [f"{ram}/key_generation.rs: ROWS"], affine),
+        (f"{ram}/decryption.rs", "EQUATIONS"): ("2 * ROUNDS", relations, affine),
+        (f"{ram}/transition.rs", "EQUATIONS"): (
+            "6 * ROUNDS", relations, "The shared transition trait requires each implementation"
+        ),
+    }
+    for path, count in (
+        ("crates/fastpq_prover/src/state_commitment_prototypes/rescue.rs", "7"),
+        ("crates/iroha_fold/src/claims.rs", "16"),
+        ("crates/iroha_parliament_ballot_proof/src/keccak_relation.rs", "24"),
+        ("crates/iroha_plonk_gadgets/src/sha256/native.rs", "64"),
+    ):
+        ram_terms[path, "ROUNDS"] = (count, projections, named_rounds)
+    for path, partial in (
+        ("crates/fastpq_prover/src/state_commitment_prototypes/poseidon2.rs", "22"),
+        ("crates/iroha_pasta/src/poseidon/mod.rs", "57"),
+    ):
+        ram_terms[path, "ROUNDS"] = ("FULL_ROUNDS + PARTIAL_ROUNDS", projections, named_rounds)
+        for symbol, count in (("FULL_ROUNDS", "8"), ("PARTIAL_ROUNDS", partial)):
+            ram_terms[path, symbol] = (count, [f"{path}: ROUNDS"], named_rounds)
+    for key, (expression, consumers, reason) in ram_terms.items():
+        holder, classification = holders[key]
+        assert holder["exprs"][key[1]] == expression, key
+        assert excluded_terms[key] == consumers, key
+        assert classification.startswith(reason), key
     # Every other term retains the general term classification.
-    dedicated = {geometry_term, swap_depth, slots, pin_margin, backend, ballot, crc, payload, *por_terms, *signatures}
+    dedicated = {
+        geometry_term, swap_depth, slots, pin_margin, backend, ballot, crc, payload,
+        *por_terms, *signatures, *ram_terms,
+    }
     for key in excluded_terms:
         if key[0] == keys:
             assert holders[key] == (key_width, key_reason)

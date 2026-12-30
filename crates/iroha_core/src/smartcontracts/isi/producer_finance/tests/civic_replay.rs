@@ -2,7 +2,7 @@
 //! the original standing and the administration reserve independently.
 use super::*;
 use crate::{governance::economic_participation::CivicObservationV1, state::World};
-use iroha_data_model::NetworkId;
+use iroha_data_model::{NetworkId, asset::AssetValue};
 use journal::{CivicStep, Replay};
 
 fn officer(i: u8) -> OfficerV1 {
@@ -85,12 +85,18 @@ fn prepare_civic(
     let rows = &mut tx.world.economic_records;
     rows.insert(key("terms", m.id()?), encode(m)?);
     rows.insert(key("book", m.facility), encode(book)?);
+    rows.insert(key("custody", digest(&m.custody())?), encode(&m.facility)?);
     if let Some(row) = civic {
         rows.insert(key("civic", m.facility), encode(row)?);
         if row.outstanding_obligations() {
             rows.insert(key("service", m.facility), encode(&m.facility)?);
         }
     }
+    // The vault holds exactly the custody that the book records.
+    tx.world.assets.insert(
+        AssetId::new(m.currency.asset.clone(), m.custody()),
+        AssetValue::new(quantity(book.totals.custody, m.currency.scale)?),
+    );
     let result = prepare(&tx, signer, op);
     assert!(!tx.is_execution_deferred());
     assert_eq!(

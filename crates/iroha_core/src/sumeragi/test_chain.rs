@@ -2522,6 +2522,10 @@ impl PendingTestExecution<'_> {
                 Err(error) => return Err(error.to_string()),
             }
         }
+        // The worker answers a commit before it drops its own copy of the body, and it serves
+        // requests in order. This read returns after that copy left the State pool, so a caller
+        // that measures the pool next sees no late release from the worker thread.
+        self.chain.executor.executed_result(self.block_hash)?;
         self.chain.tip = (self.block.header().height, self.block_hash, self.result);
         let published = self.chain.committed(self.block.header().height);
         self.published = Some(published.clone());
