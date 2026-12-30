@@ -6,6 +6,15 @@ use guidance::{
     uncovered,
 };
 
+// A release consumes its reservation without freeing dated capacity. At
+// close only the amount actually issued counts against the guidance budget.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::smartcontracts::isi::producer_finance::Draws")]
+struct Draws {
+    committed: u64,
+    released: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_core::smartcontracts::isi::producer_finance::Book")]
 pub(super) struct Book {
@@ -21,7 +30,7 @@ pub(super) struct Book {
     terminated_through: u64,
     clusters: BTreeMap<Id, u64>,
     // Dated authority stays consumed on an actual release, even after repayment.
-    scheduled: BTreeMap<u64, u64>,
+    scheduled: BTreeMap<u64, Draws>,
     vintage: Option<ObservationV1>,
     brakes: BrakeStateV1,
     prior_brakes: BrakeStateV1,
@@ -124,7 +133,10 @@ impl Book {
             || t.issued != if productive { t.released } else { 0 }
             || self.clusters.values().any(|&n| n == 0 || n > l.cluster)
             || self.clusters.values().copied().try_fold(0, add)? != exposure
-            || self.scheduled.values().any(|&n| n > l.period_issue)
+            || self
+                .scheduled
+                .values()
+                .any(|slot| !(slot.released..=l.period_issue).contains(&slot.committed))
             || (self.administrator.is_some() && t.administration != l.administration)
             || (self.administrator.is_none() && t.administration != 0)
         {
@@ -176,7 +188,10 @@ impl Book {
                 if last.quarter.checked_add(1) != Some(x.quarter) {
                     return Err(R::Stale);
                 }
-                let draws = self.scheduled.remove(&x.quarter).unwrap_or_default();
+                let draws = self
+                    .scheduled
+                    .remove(&x.quarter)
+                    .map_or(0, |slot| slot.released);
                 self.carry = quarter_close(self.carry, draws, self.budget)?.carry;
                 self.prior_brakes = self.brakes;
             }
@@ -211,7 +226,7 @@ impl Book {
             while slots.len() <= index as usize {
                 let key = add(p, slots.len() as u64)?;
                 slots.push(DrawSlotV1 {
-                    due: self.scheduled.get(&key).copied().unwrap_or(0),
+                    due: self.scheduled.get(&key).map_or(0, |slot| slot.committed),
                     proposed: 0,
                     hard_cap: Some(self.terms.limits.period_issue),
                 });
@@ -226,7 +241,9 @@ impl Book {
         for (i, slot) in slots.into_iter().enumerate() {
             if slot.proposed != 0 {
                 self.scheduled
-                    .insert(add(p, i as u64)?, add(slot.due, slot.proposed)?);
+                    .entry(add(p, i as u64)?)
+                    .or_default()
+                    .committed = add(slot.due, slot.proposed)?;
             }
         }
         Ok(())
@@ -263,6 +280,22 @@ impl Book {
         self.validate()
     }
 
+    pub(super) fn draw(&mut self, claim: &ClaimV1, height: u64) -> Result<()> {
+        // Commitment validation keeps each claim in a single period. A release
+        // may precede that period's observation, so use the actual block height.
+        let period = self.period(height)?;
+        if period != self.period(claim.earliest)? {
+            return Err(R::Evidence);
+        }
+        let slot = self.scheduled.get_mut(&period).ok_or(R::Evidence)?;
+        let released = add(slot.released, claim.amount)?;
+        if released > slot.committed {
+            return Err(R::Evidence);
+        }
+        slot.released = released;
+        Ok(())
+    }
+
     pub(super) fn forget_slot(&mut self, c: &ClaimV1) -> Result<()> {
         let p = self.period(c.earliest)?;
         if self.vintage.is_some_and(|v| v.quarter >= p) {
@@ -270,8 +303,12 @@ impl Book {
             return Ok(());
         }
         let slot = self.scheduled.get_mut(&p).ok_or(R::Evidence)?;
-        *slot = sub(*slot, c.amount)?;
-        if *slot == 0 {
+        let committed = sub(slot.committed, c.amount)?;
+        if committed < slot.released {
+            return Err(R::Evidence);
+        }
+        slot.committed = committed;
+        if committed == 0 {
             self.scheduled.remove(&p);
         }
         Ok(())

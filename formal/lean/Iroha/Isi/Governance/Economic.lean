@@ -10,7 +10,7 @@ selection, ballot qualification and stored certificates are made by the executor
 a field supplied by the signer. The model distinguishes an absent qualification from admission
 under a hypothetical qualified release. The former permits only an exact, read-only replay.
 
-The projection keeps contractual roles, amounts, title locks, revisions and individual claims.
+The projection keeps contractual roles, amounts, title locks, revisions and permanent claim bindings.
 The mandate validator, ordered commitment validator, guidance calculation, anonymous ballot
 electorate admission and civic procedure have their own boundaries. Anonymous attempt creation
 shares the Parliament admission, retry and frame capacity checks.
@@ -266,6 +266,8 @@ structure State where
   mandates : Nat → Option (Terms × Nat)
   loans : Nat → Option Loan
   titles : Nat → Option (Nat × Nat)
+  /-- A title is reusable on closure, but its claims remain bound to this facility and order. -/
+  claims : Nat → Option (Nat × Nat)
   receipts : Nat → Option Request
   parliament : Nat
 
@@ -307,10 +309,13 @@ structure Env where
   admit : Nat → Motion → Option Admission
   commitment : Terms → Commitment → Bool
   selection : Commitment → AccountId → Offer → Nat
+  /-- Closing a period charges carry for actual productive releases in that period.
+  A correction of the same vintage does not close the period again. -/
   observe : Book → Observation → Option Nat
   civicNeedsAdmission : Nat → Bool
   civic : Terms → AccountId → Nat → Nat → Option (Nat × Nat × Option Escrow)
-  /-- Reserve/discharge the cluster and calendar slots and update the exposure counters. -/
+  /-- Update exposure, clusters and dated authority. A productive release is recorded
+  against its committed slot. Only cancellation of unused authority frees capacity. -/
   account : Book → Request → Option Loan → Loan → Option Nat
   bookValid : Book → Bool
   encodable : Request → State → Bool

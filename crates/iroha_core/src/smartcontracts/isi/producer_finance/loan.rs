@@ -45,6 +45,9 @@ impl Loan {
     ) -> Result<Self> {
         require(signer, &c.producer)?;
         c.validate(m)?;
+        if !matches!(m.funding, FundingV1::Subscribed | FundingV1::Productive) {
+            return Err(R::Unauthorized);
+        }
         if height >= c.quote_until || c.order == m.facility {
             return Err(R::InvalidTerms);
         }
@@ -206,8 +209,15 @@ impl Loan {
         }
         if matches!(
             op.action,
-            Quote(_) | Choose(_) | Approve { .. } | Subscribe | Reserve | Deposit | Start
+            Quote(_) | Choose(_) | Approve { .. } | Subscribe | Reserve
         ) && !current
+        {
+            return Err(R::Closed);
+        }
+        // Reservation fixes the terms. Review and amendments close admission under
+        // the old mandate, but the parties may still fund and start reserved work.
+        if matches!(op.action, Deposit | Start)
+            && (book.withdrawn(m) || book.action == EconomicActionV1::Suspend || height > m.expires)
         {
             return Err(R::Closed);
         }
@@ -250,7 +260,7 @@ impl Loan {
                     return Err(R::Pending);
                 }
                 let quote = self.quotes.get(provider).ok_or(R::Evidence)?;
-                if height > quote.valid_until || height > self.c.title_until {
+                if height > quote.valid_until || height > self.reserve_until(m)? {
                     return Err(R::Expired);
                 }
                 self.selected = Some(provider.clone());
@@ -417,6 +427,17 @@ impl Loan {
                 {
                     return Err(R::Closed);
                 }
+                if *status == FinalityV1::Expired {
+                    let milestone = self
+                        .c
+                        .schedule
+                        .iter()
+                        .find(|c| c.id == *claim)
+                        .ok_or(R::Evidence)?;
+                    if height <= milestone.deadline {
+                        return Err(R::Pending);
+                    }
+                }
                 row.settlement = Some((*status, *evidence));
             }
             Release(id) if stage == Working => {
@@ -454,6 +475,9 @@ impl Loan {
                     || !matches!(row.settlement, Some((FinalityV1::Covered, _)))
                 {
                     return Err(R::Evidence);
+                }
+                if funding == FundingV1::Productive {
+                    book.draw(claim, height)?;
                 }
                 row.paid = true;
                 let n = claim.amount;
@@ -625,10 +649,14 @@ impl Loan {
             self.stage = Closed;
             return Ok(());
         }
+        // Once Start has expired, no milestone can draw on an unstarted order.
+        // Working orders still expire one entitlement at a time.
+        let start_lapsed =
+            self.stage == Reserved && h > self.c.schedule.first().ok_or(R::Evidence)?.deadline;
         let mut unused = 0;
         for c in &self.c.schedule {
             let row = self.milestones.get_mut(&c.id).ok_or(R::Evidence)?;
-            if row.paid || row.cancelled || (!revoked && h <= c.deadline) {
+            if row.paid || row.cancelled || (!revoked && !start_lapsed && h <= c.deadline) {
                 continue;
             }
             if row.objection.is_some() && row.resolution.is_none()

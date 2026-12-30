@@ -95,6 +95,8 @@ def state (b : Option Book) (l : Option Loan) : State :=
     mandates := fun k => if k == 7 then b.map (fun v => (v.current, 31)) else none
     loans := fun k => if k == 101 then l else none
     titles := fun k => if k == 102 && l.any (fun x => encumbered x.stage) then some (8,101) else none
+    claims := fun k => if l.any (fun x => encumbered x.stage && x.c.schedule.any (·.id == k)) then
+        some (8,101) else none
     receipts := fun _ => none, parliament := 0 }
 
 def assets (balance : Nat) : Ledger :=
@@ -341,6 +343,48 @@ def occupied : World State :=
 
 example : (Reserve.exec (env 19) (order 1) ()).succeeds occupied = false := by decide +kernel
 
+/-- A distinct title cannot revive a claim already bound to a different order. -/
+def foreignClaim (l : Loan) (balance : Nat) : World State :=
+  let w := world (some l) balance
+  {w with fam := {w.fam with claims := fun k => if k == 10 then some (9,20) else none}}
+
+example : (Subscribe.exec (env 18) (order 11) ()).succeeds
+    (foreignClaim approved 180) = false := by decide +kernel
+example : (Reserve.exec (env 19) (order 1) ()).succeeds
+    (foreignClaim subscribed 1030) = false := by decide +kernel
+example : (Release.exec (env 30) (order 1) 10).succeeds
+    (foreignClaim reviewed 1030) = false := by decide +kernel
+example :
+    (match (Reserve.exec (env 27) (order 1) ()).run (world (some subscribed) 1030) with
+     | .ok (_, w) => w.fam.titles 102 == some (8,101) && w.fam.claims 10 == some (8,101)
+     | .error _ => false) = true := by decide +kernel
+
+example : (Apply.exec (env 8) {order 6 with prior := 0} application).succeeds
+    (world none 180 true {terms with funding := .purchase}) = false := by decide +kernel
+example : (Choose.exec (env 28) (order 6) (a 11)).succeeds
+    (world (some replies)) = false := by decide +kernel
+/-- Review closes admission, while the parties can still fund and start a reservation. -/
+def reviewedTerms := {terms with review := 19}
+
+example : (Expire.exec (env 20) (order 12) ()).succeeds
+    (world (some subscribed) 1030 true reviewedTerms) = true := by decide +kernel
+example : (Deposit.exec (env 20) (order 6) ()).succeeds
+    (world (some reserved) 1030 true reviewedTerms) = true := by decide +kernel
+example : (Start.exec (env 21) (order 1) ()).succeeds
+    (world (some funded) 1430 true reviewedTerms) = true := by decide +kernel
+example : (Reconcile.exec (env 38) (order 3) (10,.expired,61)).succeeds
+    (world (some working) 1030) = false := by decide +kernel
+example : (Reconcile.exec (env 39) (order 3) (10,.expired,61)).succeeds
+    (world (some working) 1030) = true := by decide +kernel
+
+/-- A missed start cancels even later milestones. Work already started keeps them live. -/
+example :
+    let schedule := [{claim with amount := 300}, ⟨11,111,500,40,52⟩]
+    let l := {reserved with c := {application with schedule}, rows := schedule.map fun c => {claim := c}}
+    let b : Book := {current := terms, revision := 19}
+    (expire b terms l 39).map (·.1.undrawn) = some 0 ∧
+    (expire b terms {l with stage := .working} 39).map (·.1.undrawn) = some 500 := by decide +kernel
+
 /-- Productive principal issues only to the supplier. Repayment retires the borrowed units. -/
 def productive := {terms with funding := Funding.productive}
 
@@ -383,7 +427,8 @@ the loss record. A recovery cannot earn a fee for performance. -/
 example :
     (match (Recover.exec (env 93) (order 12) (72,750)).run (world (some impaired)) with
      | .ok (_, w) =>
-       (w.fam.titles 102).isNone && (w.fam.loans 101).any (fun l =>
+       (w.fam.titles 102).isNone && w.fam.claims 10 == some (8,101) &&
+       (w.fam.loans 101).any (fun l =>
          l.stage == .closed && l.loss == some 72 && l.recovered == 750 && l.lost == 750)
      | .error _ => false) = true := by decide +kernel
 

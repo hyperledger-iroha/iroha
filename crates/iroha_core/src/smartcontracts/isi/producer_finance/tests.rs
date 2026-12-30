@@ -140,8 +140,13 @@ fn funding_step(
     Ok(cash)
 }
 
-fn approved_order(m: &MandateV1, valid_until: u64) -> Loan {
-    let c = order(m);
+fn quoted_order(
+    m: &MandateV1,
+    c: &CommitmentV1,
+    valid_until: u64,
+    protection: u64,
+    fee: u64,
+) -> Loan {
     assert_eq!(
         Loan::open(c.clone(), m, &c.buyer, m.starts),
         Err(R::Unauthorized)
@@ -154,11 +159,11 @@ fn approved_order(m: &MandateV1, valid_until: u64) -> Loan {
     let chosen = &c.service_provider;
     let other = actor(12);
     let quote = QuoteV1 {
-        application: digest(&c).unwrap(),
+        application: digest(c).unwrap(),
         group: [20; 32],
         dealer: c.dealer,
-        protection: 200,
-        fee: 40,
+        protection,
+        fee,
         valid_until,
         rights: c.rights,
         evidence: [21; 32],
@@ -179,6 +184,16 @@ fn approved_order(m: &MandateV1, valid_until: u64) -> Loan {
         step(&mut loan, &other, 15, ActionV1::Quote(alternative)),
         Ok(vec![])
     );
+    loan
+}
+
+fn approve_quotes(m: &MandateV1, mut loan: Loan) -> Loan {
+    let c = loan.c.clone();
+    let chosen = &c.service_provider;
+    let mut book = Book::new(m).unwrap();
+    let mut step = |loan: &mut Loan, signer: &AccountId, height, action| {
+        funding_step(&mut book, m, loan, signer, height, action)
+    };
     assert_eq!(
         step(&mut loan, &c.producer, 16, ActionV1::Choose(chosen.clone())),
         Ok(vec![])
@@ -202,6 +217,29 @@ fn approved_order(m: &MandateV1, valid_until: u64) -> Loan {
         assert_eq!(step(&mut loan, signer, 18, approval), Ok(vec![]));
     }
     loan
+}
+
+fn approved_order(m: &MandateV1, valid_until: u64) -> Loan {
+    approve_quotes(m, quoted_order(m, &order(m), valid_until, 200, 40))
+}
+
+#[test]
+fn selection_closes_with_reservation_even_when_the_quote_remains_firm() {
+    let m = sample_mandate();
+    let c = order(&m);
+    let mut loan = quoted_order(&m, &c, c.title_until, 200, 40);
+    let mut book = Book::new(&m).unwrap();
+    let choose = ActionV1::Choose(c.service_provider.clone());
+    let before = loan.clone();
+    assert_eq!(
+        funding_step(&mut book, &m, &mut loan, &c.producer, 31, choose.clone()),
+        Err(R::Expired)
+    );
+    assert_eq!(loan, before);
+    assert_eq!(
+        funding_step(&mut book, &m, &mut loan, &c.producer, 30, choose),
+        Ok(vec![])
+    );
 }
 
 #[test]
@@ -1001,4 +1039,326 @@ fn selected_service_requires_its_active_interface_storage_and_qualified_authorit
         assert!(tx.world.economic_records.iter().next().is_none());
         assert!(tx.world.assets.iter().next().is_none());
     }
+}
+
+// Exercise the original mandate retained by operations::order even as the book advances.
+#[derive(Clone)]
+struct ApprovedOrder<'a> {
+    terms: &'a MandateV1,
+    book: Book,
+    loan: Loan,
+}
+
+impl<'a> ApprovedOrder<'a> {
+    fn new(terms: &'a MandateV1) -> Self {
+        Self {
+            terms,
+            book: Book::new(terms).unwrap(),
+            loan: approved_order(terms, u64::MAX),
+        }
+    }
+
+    fn step(&mut self, signer: &AccountId, height: u64, action: ActionV1) -> Result<Vec<Cash>> {
+        funding_step(
+            &mut self.book,
+            self.terms,
+            &mut self.loan,
+            signer,
+            height,
+            action,
+        )
+    }
+
+    fn reserve(&mut self) {
+        let provider = self.loan.c.service_provider.clone();
+        assert_eq!(
+            self.step(&provider, 19, ActionV1::Subscribe),
+            Ok(vec![Cash::Lock(1_000)])
+        );
+        let manager = &self.terms.manager;
+        self.step(manager, 20, ActionV1::Reserve).unwrap();
+    }
+
+    fn enact(&mut self, action: EconomicActionV1, height: u64) {
+        let mut next = self.book.terms.clone();
+        next.predecessor = Some(next.id().unwrap());
+        next.sequence += 1;
+        if action == EconomicActionV1::Amend {
+            next.annex = [91; 32];
+        }
+        if action == EconomicActionV1::Transfer {
+            next.manager = actor(15);
+        }
+        let mut auth = authorization(&next, action);
+        auth.activated_at = height;
+        auth.certificate = digest(&next).unwrap();
+        auth.validate(&next).unwrap();
+        self.book.successor(&auth, &next).unwrap();
+    }
+}
+
+#[test]
+fn loan_rejects_purchase_and_stabilization_before_funding() {
+    for funding in [FundingV1::Purchase, FundingV1::Stabilization] {
+        let mut m = sample_mandate();
+        m.funding = funding;
+        let c = order(&m);
+        assert_eq!(
+            Loan::open(c.clone(), &m, &c.producer, 12),
+            Err(R::Unauthorized)
+        );
+    }
+}
+
+#[test]
+fn reserved_order_survives_review_amendment_and_resume_but_not_transfer() {
+    let mut m = sample_mandate();
+    m.review = 20;
+    let mut case = ApprovedOrder::new(&m);
+    case.reserve();
+    let c = case.loan.c.clone();
+    case.enact(EconomicActionV1::Amend, 21);
+    case.step(&c.producer, 22, ActionV1::Deposit).unwrap();
+    case.enact(EconomicActionV1::Suspend, 23);
+    assert_eq!(case.step(&c.buyer, 24, ActionV1::Deposit), Err(R::Closed));
+    case.enact(EconomicActionV1::Resume, 25);
+    case.step(&c.buyer, 26, ActionV1::Deposit).unwrap();
+
+    let mut handoff = case.clone();
+    handoff.enact(EconomicActionV1::Terminate, 27);
+    handoff.enact(EconomicActionV1::Transfer, 28);
+    assert_eq!(
+        handoff.step(&m.manager, 29, ActionV1::Start),
+        Err(R::Closed)
+    );
+    assert_eq!(
+        case.step(&m.manager, 29, ActionV1::Start),
+        Ok(vec![Cash::Pay(c.supplier, 400)])
+    );
+}
+
+#[test]
+fn unstarted_order_refunds_all_holds_when_start_lapses() {
+    let m = sample_mandate();
+    let mut case = ApprovedOrder::new(&m);
+    case.reserve();
+    let c = case.loan.c.clone();
+    case.step(&c.producer, 21, ActionV1::Deposit).unwrap();
+    case.step(&c.buyer, 22, ActionV1::Deposit).unwrap();
+    assert_eq!(
+        case.step(&c.producer, 50, ActionV1::Expire),
+        Err(R::Pending)
+    );
+    assert_eq!(case.step(&m.manager, 51, ActionV1::Start), Err(R::Expired));
+    assert_eq!(
+        case.step(&c.producer, 51, ActionV1::Expire),
+        Ok(vec![
+            Cash::Pay(c.service_provider.clone(), 800),
+            Cash::Pay(c.producer.clone(), 200),
+            Cash::Pay(c.buyer, 200),
+            Cash::Pay(c.service_provider.clone(), 200),
+        ])
+    );
+    assert_eq!(case.loan.stage, StageV1::Closed);
+    assert_eq!((case.book.totals.undrawn, case.book.totals.at_risk), (0, 0));
+}
+
+#[test]
+fn settlement_expiry_requires_passing_the_inclusive_claim_deadline() {
+    let m = sample_mandate();
+    let mut case = ApprovedOrder::new(&m);
+    case.reserve();
+    let c = case.loan.c.clone();
+    case.step(&c.producer, 21, ActionV1::Deposit).unwrap();
+    case.step(&c.buyer, 22, ActionV1::Deposit).unwrap();
+    case.step(&m.manager, 23, ActionV1::Start).unwrap();
+    let claim = c.schedule[0];
+    let reconcile = |status| ActionV1::Reconcile {
+        claim: claim.id,
+        status,
+        evidence: [119; 32],
+    };
+    case.step(&m.custodian, 30, reconcile(FinalityV1::Pending))
+        .unwrap();
+    for height in [49, 50] {
+        assert_eq!(
+            case.step(&m.custodian, height, reconcile(FinalityV1::Expired)),
+            Err(R::Pending)
+        );
+    }
+    case.clone()
+        .step(&m.custodian, 50, reconcile(FinalityV1::Covered))
+        .unwrap();
+    assert_eq!(
+        case.step(&c.producer, 51, ActionV1::Expire),
+        Err(R::Pending)
+    );
+    case.step(&m.custodian, 51, reconcile(FinalityV1::Expired))
+        .unwrap();
+    assert_eq!(
+        case.step(&c.producer, 51, ActionV1::Expire),
+        Ok(vec![Cash::Pay(c.service_provider.clone(), 500)])
+    );
+    assert_eq!(
+        (case.loan.stage, case.loan.undrawn),
+        (StageV1::Working, 300)
+    );
+}
+
+fn g02_observation(m: &MandateV1, quarter: u64, budget: u64) -> ObservationV1 {
+    let available_at = m.starts + quarter * m.limits.period;
+    ObservationV1 {
+        publisher: digest(&m.publisher).unwrap(),
+        units: [2; 32],
+        evidence: [3; 32],
+        quarter,
+        version: 1,
+        available_at,
+        expires_at: available_at + m.limits.period,
+        disputed: false,
+        cash_basket: 100,
+        // The policy fixes the annual quota at the trailing output.
+        trailing: budget * 4,
+        living_bp: 0,
+        average_bp: 0,
+        loss_bp: 0,
+        gap_bp: 0,
+        depth: 1,
+        realizable: 0,
+        required: 0,
+    }
+}
+
+fn g02_headroom(book: &Book, height: u64, room: u64) {
+    let m = &book.terms;
+    let mut c = order(m);
+    c.quote_until = height - 1;
+    c.title_until = m.expires;
+    c.due = m.expires;
+    c.schedule.truncate(1);
+    c.schedule[0].earliest = height + 1;
+    c.schedule[0].deadline = height + 2;
+    for amount in [room, room + 1] {
+        if amount == 0 {
+            continue;
+        }
+        c.principal = amount;
+        c.schedule[0].amount = amount;
+        let expected = if amount == room {
+            Ok(())
+        } else {
+            Err(R::Limit)
+        };
+        assert_eq!(book.clone().reserve(m, &c, 0, height), expected);
+    }
+}
+
+#[test]
+fn g02_only_released_draws_carry_across_periods_in_both_expiry_orders() {
+    use ActionV1::*;
+    let mut m = sample_mandate();
+    m.funding = FundingV1::Productive;
+    m.limits.gross_issue = 1_000;
+    m.limits.period_issue = 80;
+    m.path = Some(guidance::PathPolicyV1 {
+        publisher: digest(&m.publisher).unwrap(),
+        units: [2; 32],
+        target: 1_000,
+        coefficient_bp: 10_000,
+        floor_bp: 10_000,
+        cap_bp: 10_000,
+        living_ceiling_bp: 400,
+        average_ceiling_bp: 200,
+        loss_ceiling_bp: 1_000,
+        band_bp: 20,
+        cut_bp: 5_000,
+        brake_start_bp: 200,
+        pause_bp: 500,
+        coverage_target_bp: None,
+        minimum_depth: 1,
+    });
+    let mut c = order(&m);
+    c.own = 0;
+    c.deposits = 0;
+    c.principal = 120;
+    c.due = 300;
+    c.title_until = 209;
+    c.schedule[0].amount = 50;
+    c.schedule[1].amount = 70;
+    c.schedule[1].earliest = 109;
+    c.schedule[1].deadline = 209;
+    // One order can span quarters, but an individual claim cannot.
+    assert_eq!(c.validate(&m), Err(R::InvalidTerms));
+    c.schedule[1].earliest = 110;
+    let mut book = Book::new(&m).unwrap();
+    book.observe(g02_observation(&m, 0, 80), 10).unwrap();
+    let loan = quoted_order(&m, &c, c.title_until, 0, 0);
+    let mut case = ApprovedOrder {
+        terms: &m,
+        book,
+        loan: approve_quotes(&m, loan),
+    };
+    assert!(
+        case.step(&c.service_provider, 19, Subscribe)
+            .unwrap()
+            .is_empty()
+    );
+    case.step(&m.manager, 20, Reserve).unwrap();
+    case.step(&m.manager, 21, Start).unwrap();
+    let release = |case: &mut ApprovedOrder<'_>, claim: ClaimV1, height| {
+        let proof = ReleaseV1 {
+            claim: claim.id,
+            condition: claim.condition,
+            inspection: [116; 32],
+            accepted: true,
+        };
+        case.step(&c.inspector, height, Inspect(proof)).unwrap();
+        let settlement = Reconcile {
+            claim: claim.id,
+            status: FinalityV1::Covered,
+            evidence: [117; 32],
+        };
+        case.step(&m.custodian, height, settlement).unwrap();
+        assert_eq!(
+            case.step(&m.manager, height, Release(claim.id)).unwrap(),
+            [Cash::Issue(c.supplier.clone(), claim.amount)]
+        );
+        assert_eq!(
+            case.step(&c.producer, height, Repay(claim.amount)).unwrap(),
+            [Cash::Lock(claim.amount), Cash::Retire(claim.amount)]
+        );
+    };
+    release(&mut case, c.schedule[0], 30);
+    g02_headroom(&case.book, 31, 30);
+    // A higher revised quota still cannot reopen the 50 issued and repaid.
+    let mut revised = case.book.clone();
+    let mut higher = g02_observation(&m, 0, 100);
+    higher.version = 2;
+    revised.observe(higher, 32).unwrap();
+    g02_headroom(&revised, 33, 30);
+
+    let zero = g02_observation(&m, 1, 0);
+    let next = g02_observation(&m, 2, 50);
+    case.book.observe(zero, 110).unwrap();
+    g02_headroom(&case.book, 111, 0);
+    let mut before = case.clone();
+    before.step(&c.producer, 210, Expire).unwrap();
+    before.book.observe(next, 210).unwrap();
+    let mut after = case.clone();
+    after.book.observe(next, 210).unwrap();
+    after.step(&c.producer, 210, Expire).unwrap();
+    assert_eq!(before.book, after.book);
+    assert_eq!(before.loan, after.loan);
+    g02_headroom(&after.book, 211, 50);
+
+    // The protected Q2 draw survives zero guidance. Repayment burns the money
+    // but cannot reverse the draw. A carry of 70 consumes 50 in Q3 and 20 in Q4.
+    release(&mut case, c.schedule[1], 209);
+    let mut book = case.book;
+    assert_eq!((book.totals.issued, book.totals.retired), (120, 120));
+    book = read_frame(&frame(&book).unwrap()).unwrap();
+    book.observe(next, 210).unwrap();
+    g02_headroom(&book, 211, 0);
+    book.observe(g02_observation(&m, 3, 60), 310).unwrap();
+    g02_headroom(&book, 311, 40);
 }

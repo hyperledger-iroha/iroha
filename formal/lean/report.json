@@ -19347,6 +19347,7 @@
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn selection(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::fn approvers"
@@ -19460,6 +19461,8 @@
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::fn reserve_until(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step("
    ],
    "obligations": [
@@ -19807,6 +19810,7 @@
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step("
    ],
    "obligations": [
@@ -19918,6 +19922,8 @@
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn withdrawn(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step("
    ],
    "obligations": [
@@ -20029,6 +20035,7 @@
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step("
    ],
    "obligations": [
@@ -20140,6 +20147,8 @@
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn withdrawn(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::fn reserve_until(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::fn expire(",
@@ -20367,6 +20376,7 @@
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step("
    ],
    "obligations": [
@@ -20588,6 +20598,7 @@
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step("
    ],
    "obligations": [
@@ -20699,6 +20710,7 @@
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::fn accept_quote("
    ],
@@ -20811,6 +20823,7 @@
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step("
    ],
    "obligations": [
@@ -20922,6 +20935,7 @@
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::fn collect("
    ],
@@ -21034,6 +21048,7 @@
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::fn accept_quote("
    ],
@@ -21147,6 +21162,8 @@
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn draw(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step("
    ],
    "obligations": [
@@ -21259,6 +21276,7 @@
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::fn collect(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn discharge("
@@ -21372,6 +21390,7 @@
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::fn reserve_until(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn reserve(",
@@ -21487,6 +21506,7 @@
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step("
    ],
    "obligations": [
@@ -21598,6 +21618,8 @@
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn withdrawn(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step("
    ],
    "obligations": [
@@ -21709,6 +21731,7 @@
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::fn reserve_until(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::fn approvers"
@@ -21822,6 +21845,7 @@
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step("
    ],
    "obligations": [
@@ -21933,6 +21957,7 @@
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::fn opening_balance(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/cash.rs::pub(super) fn execute(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn order(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/operations.rs::fn check_entitlements(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn step(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::fn collect(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn discharge("
