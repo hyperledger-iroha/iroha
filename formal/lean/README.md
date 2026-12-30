@@ -2861,6 +2861,44 @@ error 5 for an out-of-range scalar without requiring a library return.
 The proof uses the original verifier frame for the saved signature
 and point, and a separate image for the group calculation.
 
+[DeployCaller.verified](tools/FastpqDeployCallerSigned.lean) connects
+the submitted key, signature and payload digest to the modeled adapter.
+Verifier words 7–10 save the inputs and words 54–69 initialize the
+208-byte context. [DeployUpdate.through](tools/FastpqDeployUpdateChain.lean)
+chains the three calls from words 70–81. Each call fetches 93 words,
+reads its source and cursor, issues the observed copies and returns
+the saved registers, stack pointer and link. The five copies include
+two empty ones. [DeploySpill.readback](tools/FastpqDeploySpillFrame.lean)
+identifies the 64 stack bytes after each copy batch and cursor write.
+[DeploySpill.resumed](tools/FastpqDeploySpillReturn.lean) reads those
+bytes for four paired loads, the SP adjustment and the return.
+[DeployCaller.aligned](tools/FastpqDeployUpdateAgreement.lean)
+proves agreement with the grouped calculation at word 82.
+
+Words 82–111 move the context and compute the length field. Padding
+words 0–27 supply the marker, clear and trailer copy.
+[DeployPadReturn.returned](tools/FastpqDeployPadReturnTail.lean)
+follows words 28–42 and 132–138 through the tag store and return.
+[DeployPadReturn.resumed](tools/FastpqDeployPadReturnResume.lean)
+uses the restored SP, X21 and link. Words 112–119 read the tag at
+SP+512 and select 128 bytes at SP+513. The compressor reads the
+chaining state at SP+304 and the relocated round table.
+
+[DeployWide.reduced](tools/FastpqDeployWideRun.lean) follows the
+compressor stores at SP+304 and verifier words 120–208. The 13 setup
+words serialize the digest at SP+512. After 138 reduction steps the
+verifier reads the scalar at SP+304 and the affine code at word 209.
+[DeployWide.through](tools/FastpqDeployWideThrough.lean) connects
+this result to the affine arguments. The code checks words 52–53
+and 209–244. The signature and decoded coordinates still come from
+the entry frame. The compressor link comes from the request.
+[DeployCaller.executeAdapter_eq](tools/FastpqDeployCallerRoute.lean)
+proves agreement for all inputs of the specified widths under the
+image and memory conditions. The model preloads argument instructions,
+assumes register preservation across the gap to initialization and
+groups the four stack stores before each update's copy calls. It
+uses a separate image for the group calculation.
+
 [DeployPhysicalLinked.session](tools/FastpqDeployPhysicalLinked.lean)
 checks all 68 words of the validator caller across its branches.
 The prologue saves two register pairs before the strict call.

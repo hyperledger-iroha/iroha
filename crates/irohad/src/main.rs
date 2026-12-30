@@ -8784,9 +8784,18 @@ fn run_main_with_config_guard(
     init_genesis_instruction_registry();
     if args.startup.managed_wait_for_generation {
         let directory = managed_generation_dir(args.config.as_deref())?;
-        iroha_core::runtime::release_catalog()
-            .change_context(MainError::Config)
-            .attach("could not prepare the release catalog for managed preflight")?;
+        // The JSON probe always needs the compiled wire identity. Finish both
+        // build-only computations before changing the working directory or
+        // installing any process-wide configuration.
+        admit_with_managed_warmups(
+            true,
+            &[&|| {
+                let _ = iroha_core::release_identity::wire_schema_hash();
+            }],
+            iroha_core::runtime::release_catalog,
+        )
+        .change_context(MainError::Config)
+        .attach("could not prepare the release catalog for managed preflight")?;
         wait_for_managed_generation(std::io::stdin().lock())?;
         // Match the ordinary preflight child's working directory only after publication.
         env::set_current_dir(directory)
@@ -9008,16 +9017,23 @@ fn run_main_with_config_guard(
                     .attach("signed genesis belongs to another network"));
             }
         } else {
-            admit_with_managed_privacy_warmup(
+            // The loader has installed the process-wide codec and scheduler
+            // settings. Start the release catalog while signatures are checked.
+            // The signed handshake still obtains its result from the same cache.
+            admit_with_managed_warmups(
                 args.startup.managed_listeners.is_some(),
-                || {
-                    let _ =
-                        iroha_core_privacy::privacy_profiles::compiled_privacy_profile_catalog_v1();
-                    let _ = iroha_core::release_identity::wire_schema_hash();
-                    if config.torii.mcp.enabled {
-                        iroha_torii::openapi::warm_compiled_spec();
-                    }
-                },
+                &[
+                    &|| {
+                        let _ = iroha_core::runtime::release_catalog();
+                    },
+                    &|| {
+                        let _ = iroha_core_privacy::privacy_profiles::compiled_privacy_profile_catalog_v1();
+                        let _ = iroha_core::release_identity::wire_schema_hash();
+                        if config.torii.mcp.enabled {
+                            iroha_torii::openapi::warm_compiled_spec();
+                        }
+                    },
+                ],
                 || validate_available_genesis_inputs(&config, local_genesis),
             )?;
         }
@@ -9354,22 +9370,24 @@ fn resolve_node_secrets_runtime_deps(
 ) -> ReportResult<IrohaRuntimeDeps, MainError> {
     Err(Report::new(MainError::Config).attach("data_dir node secrets require the daemon feature"))
 }
-/// Overlap the fixed privacy catalog and Torii metadata with signed-input checks.
-/// The scope joins the helper even on refusal. If it cannot start, preparation
-/// computes the catalog as usual and always owns validation and its diagnostics.
-fn admit_with_managed_privacy_warmup<T>(
+/// Overlap immutable cache initialization with managed startup checks.
+/// The scope joins every helper even on refusal. When a helper cannot start,
+/// the ordinary caller computes the value and still owns any diagnostic.
+fn admit_with_managed_warmups<T>(
     managed: bool,
-    warm: impl FnOnce() + Send,
+    warmups: &[&(dyn Fn() + Sync)],
     admit: impl FnOnce() -> T,
 ) -> T {
     if !managed {
         return admit();
     }
     std::thread::scope(|scope| {
-        let _warmup = std::thread::Builder::new()
-            .name("managed-catalogs".into())
-            .stack_size(iroha_config::parameters::defaults::concurrency::TOKIO_STACK_BYTES)
-            .spawn_scoped(scope, warm);
+        for &warm in warmups {
+            let _warmup = std::thread::Builder::new()
+                .name("managed-catalogs".into())
+                .stack_size(iroha_config::parameters::defaults::concurrency::TOKIO_STACK_BYTES)
+                .spawn_scoped(scope, warm);
+        }
         admit()
     })
 }

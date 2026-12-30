@@ -290,13 +290,19 @@ desktop waits for a fresh Ready observation before enabling writes. If no
 environment was retained, retry **Quickstart**.
 
 ```sh
-cargo build --locked --release -p mochi-ui --features mochi-ui/gui --bin mochi \
+cargo build --locked --release \
+    --config 'profile.release.package.mochi-ui.strip="symbols"' \
+    --config 'profile.release.package.iroha_kagami.strip="symbols"' \
+    --config 'profile.release.package.irohad.strip="symbols"' \
+    -p mochi-ui --features mochi-ui/gui --bin mochi \
     -p iroha_kagami --bin kagami -p irohad --bin iroha3d
 MOCHI_PREVIEW_RUNTIME="$PWD/target/release" cargo test --locked --release \
     -p mochi-ui --features gui --bin mochi gui::preview_tests::time_fresh_desktop_quickstart \
     -- --exact --ignored --nocapture
 ```
 
+The three Cargo settings match the release bundle. The launcher and worker
+each check the complete linked images, including any symbols left in them.
 The test uses a new private project, the normal desktop deadline and the genuine
 Quickstart action. `MOCHI_DESKTOP` reports workspace opening separately, then
 elapsed time since the click for Ready, ledger observation and agreement on the

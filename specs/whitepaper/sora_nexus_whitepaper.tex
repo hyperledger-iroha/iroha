@@ -5718,9 +5718,9 @@ The adapter rejects five key errors and an identity $R$ before passing a
 96-byte key. Lean checks 32 relocated words and traces six \texttt{memcpy} calls
 and one \texttt{bzero} call to their slots.
 
-With the captured library code, the model builds the SHA-512 block for $R\parallel A\parallel m$.
-Read the digest little-endian modulo $\ell$, the order of $B$, to get $k$.
-After the checks above, it accepts exactly when $S<\ell$ and \mbox{$[S]B+[k](-A)$} encodes to $R$.
+Three SHA-512 updates absorb $R\parallel A\parallel m$. Lean reduces the digest in 138 modeled steps to $k$,
+its little-endian value modulo $\ell$, the order of $B$.
+The model then accepts exactly when $S<\ell$ and \mbox{$[S]B+[k](-A)$} encodes to $R$.
 
 The 607-byte transfer has a version byte and four fields (140, 413, 2 and
 51 bytes) for the 64-byte signature, 411-byte payload, absent multisig and

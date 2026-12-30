@@ -257,15 +257,23 @@ impl ReleaseCatalog {
             module: module.into(),
             reason: reason.into(),
         };
-        let mut native = BTreeMap::<_, Vec<_>>::new();
+        let mut native = BTreeMap::<_, (Option<DefinitionId>, Vec<_>)>::new();
         for (id, descriptor) in &self.definitions {
             if let DefinitionDescriptorV1::Implementation(implementation) = descriptor
-                && matches!(implementation.code, ImplementationCodeV1::Native { .. })
+                && let ImplementationCodeV1::Native { module, .. } = &implementation.code
             {
-                native
-                    .entry(implementation.services_profile)
-                    .or_default()
-                    .push(*id);
+                // The first matching bundle in definition-ID order supplies this
+                // family's dependencies. Record it while the descriptor is borrowed.
+                let (bundle, owners) = native.entry(implementation.services_profile).or_default();
+                if bundle.is_none()
+                    && matches!(
+                        module.as_str(),
+                        BASELINE_MODULE | LIFECYCLE_MODULE | "iroha.ironwood.v1"
+                    )
+                {
+                    *bundle = Some(*id);
+                }
+                owners.push(*id);
             }
         }
         let mut projections = BTreeMap::new();
@@ -280,7 +288,7 @@ impl ReleaseCatalog {
         let mut descriptors = Vec::with_capacity(PROJECTION_BATCH);
         let mut published = Vec::new();
         let mut families = Vec::new();
-        for (profile, owners) in native {
+        for (profile, (bundle, owners)) in native {
             let Some(DefinitionDescriptorV1::ServicesProfile(services)) =
                 self.definitions.get(&profile)
             else {
@@ -293,12 +301,7 @@ impl ReleaseCatalog {
             {
                 continue;
             }
-            let Some(bundle) = owners.iter().copied().find(|id| {
-                matches!(
-                    self.native_module(id),
-                    Some(BASELINE_MODULE | LIFECYCLE_MODULE | "iroha.ironwood.v1")
-                )
-            }) else {
+            let Some(bundle) = bundle else {
                 continue;
             };
             let mut services = services.clone();
@@ -423,6 +426,7 @@ impl ReleaseCatalog {
             self.compose_service_profiles(module, service, widen_replacements.then_some(&base))?;
         let mut compositions = BTreeMap::new();
         let mut access = build_memo::AccessProjection::new(base.storage.values().copied());
+        let mut openings = BTreeMap::<DefinitionIds, BTreeMap<&'static str, DefinitionId>>::new();
         let failure = |reason: &str| CatalogError::Addition {
             module: module.into(),
             reason: reason.into(),
@@ -441,6 +445,8 @@ impl ReleaseCatalog {
             else {
                 return Err(failure("service family has no native bundle"));
             };
+            let mut events = bundle.events;
+            declare(&mut events, event);
             let mut interfaces = BTreeMap::new();
             for (wire, id) in &base.interfaces {
                 let Some(DefinitionDescriptorV1::Interface(mut interface)) =
@@ -448,18 +454,29 @@ impl ReleaseCatalog {
                 else {
                     return Err(failure("service addition interface is not compiled"));
                 };
-                interface.events = sorted(bundle.events.iter().copied().chain(event).collect());
+                interface.events.clone_from(&events);
                 interfaces.insert(
                     *wire,
                     self.publish(DefinitionDescriptorV1::Interface(interface))?,
                 );
             }
-            let rebinds: BTreeMap<_, _> = base.rebinds.keys().map(|wire| {
-                let interface = bundle.invokes.iter().find(|id| matches!(self.definitions.get(id),
-                    Some(DefinitionDescriptorV1::Interface(interface)) if interface.wire_id == *wire))
-                    .copied().ok_or_else(|| failure("service family lacks its opening interface"))?;
-                Ok((*wire, interface))
-            }).collect::<Result<_, CatalogError>>()?;
+            // The wire set belongs to this addition. For the same validated
+            // invocation list, reuse its first matching interface per wire.
+            let rebinds = if base.rebinds.is_empty() {
+                BTreeMap::new()
+            } else if let Some(held) = openings.get(&bundle.invokes) {
+                held.clone()
+            } else {
+                let mut resolved = BTreeMap::new();
+                for &wire in base.rebinds.keys() {
+                    let interface = bundle.invokes.iter().find(|id| matches!(self.definitions.get(id),
+                        Some(DefinitionDescriptorV1::Interface(interface)) if interface.wire_id == wire))
+                        .copied().ok_or_else(|| failure("service family lacks its opening interface"))?;
+                    resolved.insert(wire, interface);
+                }
+                openings.insert(bundle.invokes.clone(), resolved.clone());
+                resolved
+            };
             let Some(DefinitionDescriptorV1::Implementation(mut implementation)) =
                 self.definitions.get(&base.implementation).cloned()
             else {
@@ -476,17 +493,14 @@ impl ReleaseCatalog {
             implementation.reads = access.project(&bundle.reads, &mut self.memo);
             implementation.writes = access.project(&bundle.writes, &mut self.memo);
             implementation.scans = access.project(&bundle.scans, &mut self.memo);
-            implementation.events = sorted(bundle.events.into_iter().chain(event).collect());
+            implementation.events = events;
             // This registration handler is native. The root selects the VM host separately.
             implementation.permissions = bundle.permissions;
             implementation.parameters = bundle.parameters;
-            implementation.invokes = sorted(
-                bundle
-                    .invokes
-                    .into_iter()
-                    .chain(interfaces.values().copied())
-                    .collect(),
-            );
+            // Rebind-only additions such as native AMX inherit the already
+            // sorted list intact. Only newly published interfaces extend it.
+            implementation.invokes = bundle.invokes;
+            declare(&mut implementation.invokes, interfaces.values().copied());
             let implementation =
                 self.publish(DefinitionDescriptorV1::Implementation(implementation))?;
             compositions.insert(
@@ -747,5 +761,83 @@ impl ReleaseCatalog {
             .apply(current, published)
             .map_err(|error| failure(&error.to_string()))?;
         Ok(change)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projected_services_keep_the_first_bundle_and_exact_opening_interfaces() {
+        let catalog = release_catalog().unwrap();
+        let first_bundle = |owners: &BTreeMap<DefinitionId, DefinitionId>| {
+            owners
+                .keys()
+                .copied()
+                .find(|id| {
+                    matches!(
+                        catalog.native_module(id),
+                        Some(BASELINE_MODULE | LIFECYCLE_MODULE | "iroha.ironwood.v1")
+                    )
+                })
+                .expect("native bundle")
+        };
+        let implementation = |id: DefinitionId| {
+            let DefinitionDescriptorV1::Implementation(owner) = &catalog.definitions[&id] else {
+                panic!("expected an implementation")
+            };
+            owner
+        };
+        let mut families = 0;
+        let mut invocations = BTreeSet::new();
+        // The AMX projection for a profile already carrying receipts uses the
+        // reverse composition. Check the original compiler inputs here.
+        for (profile, projection) in &catalog.axt_receipt_compositions {
+            assert_eq!(projection.bundle, first_bundle(&projection.replacements));
+            let Some(amx) = catalog.native_amx_capture_compositions.get(profile) else {
+                continue;
+            };
+            let bundle = implementation(first_bundle(&amx.replacements));
+            let successor = implementation(amx.addition.implementation);
+            assert_eq!(successor.services_profile, amx.services);
+            assert_eq!(successor.invokes, bundle.invokes);
+            assert_eq!(successor.events, bundle.events);
+            for &wire in additions::NATIVE_AMX_CAPTURE.rebinds {
+                let original = bundle.invokes.iter().find(|id| matches!(
+                    catalog.definitions.get(id),
+                    Some(DefinitionDescriptorV1::Interface(interface)) if interface.wire_id == wire
+                )).unwrap();
+                assert_eq!(&amx.addition.rebinds[wire], original);
+            }
+            invocations.insert(&bundle.invokes);
+            families += 1;
+        }
+        assert!(
+            families > invocations.len(),
+            "exercise repeated opening lists"
+        );
+
+        let c10 = &catalog.c10_compositions[&catalog.baseline.services_profile];
+        let bundle = implementation(first_bundle(&c10.replacements));
+        let successor = implementation(c10.addition.implementation);
+        let events: DefinitionIds =
+            sorted(bundle.events.iter().chain(&c10.active).copied().collect());
+        assert_eq!(successor.events, events);
+        let invokes: DefinitionIds = sorted(
+            bundle
+                .invokes
+                .iter()
+                .chain(c10.addition.interfaces.values())
+                .copied()
+                .collect(),
+        );
+        assert_eq!(successor.invokes, invokes);
+        for id in c10.addition.interfaces.values() {
+            let DefinitionDescriptorV1::Interface(interface) = &catalog.definitions[id] else {
+                panic!("expected an interface")
+            };
+            assert_eq!(interface.events, events);
+        }
     }
 }

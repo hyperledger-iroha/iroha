@@ -110,7 +110,7 @@ impl ReleaseCatalog {
         let original = self.definitions.clone();
         let storage = base.storage["world.runtime_game_transfers"];
         for (profile, descriptor) in &original {
-            let DefinitionDescriptorV1::ServicesProfile(mut services) = descriptor.clone() else {
+            let DefinitionDescriptorV1::ServicesProfile(services) = descriptor else {
                 continue;
             };
             if services.services.iter().any(|entry| entry.name == SERVICE) {
@@ -127,6 +127,7 @@ impl ReleaseCatalog {
             }) else {
                 continue;
             };
+            let mut services = services.clone();
             services.services.push(ServiceEntryV1 {
                 name: SERVICE.into(),
                 reference_closure: iroha_crypto::Hash::new(SERVICE_CLOSURE).into(),
@@ -135,8 +136,7 @@ impl ReleaseCatalog {
             let services = self.publish(DefinitionDescriptorV1::ServicesProfile(services))?;
             let mut replacements = BTreeMap::new();
             for (id, descriptor) in &original {
-                let DefinitionDescriptorV1::Implementation(mut implementation) = descriptor.clone()
-                else {
+                let DefinitionDescriptorV1::Implementation(implementation) = descriptor else {
                     continue;
                 };
                 if implementation.services_profile != *profile {
@@ -145,6 +145,7 @@ impl ReleaseCatalog {
                 if !matches!(implementation.code, ImplementationCodeV1::Native { .. }) {
                     continue;
                 }
+                let mut implementation = implementation.clone();
                 implementation.services_profile = services;
                 for touched in [
                     &mut implementation.reads,
@@ -656,6 +657,59 @@ mod tests {
             .unwrap()
             .reference_closure = [91; 32];
         assert!(!selected_capture(&selected, &changed));
+    }
+
+    #[test]
+    fn consent_escrow_and_game_rebind_original_native_owners_with_their_storage() {
+        let catalog = release_catalog().unwrap();
+        for family in [&catalog.baseline, &catalog.lifecycle] {
+            let profile = family.services_profile;
+            let consent = &catalog.deferred_consent_compositions[&profile];
+            let escrow = &catalog.native_escrow_capture_compositions[&profile];
+            let game = &catalog.native_game_capture_compositions[&profile];
+            let owners: BTreeSet<_> = family.bindings.iter().map(|b| b.implementation).collect();
+            assert!(!owners.is_empty());
+            for (services, replacements, storage) in [
+                (
+                    consent.services,
+                    &consent.replacements,
+                    consent.addition.storage["world.runtime_deferred_consents"],
+                ),
+                (
+                    escrow.services,
+                    &escrow.replacements,
+                    escrow.addition.storage["world.runtime_escrow_captures"],
+                ),
+                (
+                    game.services,
+                    &game.replacements,
+                    game.addition.storage["world.runtime_game_transfers"],
+                ),
+            ] {
+                assert_ne!(services, profile);
+                for id in &owners {
+                    let DefinitionDescriptorV1::Implementation(owner) = &catalog.definitions[id]
+                    else {
+                        panic!("expected a native instruction owner");
+                    };
+                    assert!(matches!(owner.code, ImplementationCodeV1::Native { .. }));
+                    assert_eq!(owner.services_profile, profile);
+                    let mut expected = owner.clone();
+                    expected.services_profile = services;
+                    for touched in [
+                        &mut expected.reads,
+                        &mut expected.writes,
+                        &mut expected.scans,
+                    ] {
+                        *touched = sorted(touched.iter().copied().chain([storage]).collect());
+                    }
+                    assert_eq!(
+                        catalog.definitions[&replacements[id]],
+                        DefinitionDescriptorV1::Implementation(expected)
+                    );
+                }
+            }
+        }
     }
 
     #[test]
