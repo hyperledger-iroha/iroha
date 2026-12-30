@@ -99,7 +99,7 @@ fn civic_cash_is_private_across_facility_heads_and_financial_receipts() {
         ),
         (terms.producer, 12, application, 30),
         (
-            treasury,
+            actor(45),
             after,
             request(&m, 2, command(CivicActionV1::ReturnInvestigationFunds)),
             0,
@@ -138,6 +138,15 @@ fn civic_cash_is_private_across_facility_heads_and_financial_receipts() {
             observation,
         };
         let receipt = accepted.receipt;
+        if height == after {
+            assert_eq!(entry.cash, vec![Cash::Refund(treasury.clone(), 30)]);
+            let mut redirected = entry.clone();
+            redirected.cash = vec![Cash::Refund(entry.signer.clone(), 30)];
+            assert_eq!(
+                replay.verify(&block, &network, &m, &redirected, &receipt),
+                Err(R::Evidence)
+            );
+        }
         if height == 12 {
             let mut leaked = receipt.clone();
             leaked.totals = book.totals;
@@ -228,7 +237,7 @@ fn i17_replacement_locks_fresh_money_then_refunds_the_original_owner_once() {
     assert_eq!(exit, snapshot);
     assert_eq!(
         administer(&mut exit, &m.manager, CloseAdministration),
-        Ok(vec![Cash::Pay(m.manager.clone(), 180)])
+        Ok(vec![Cash::Refund(m.manager.clone(), 180)])
     );
     assert_eq!(exit.totals.custody, 0);
     assert!(!exit.administration_ready());
@@ -238,7 +247,7 @@ fn i17_replacement_locks_fresh_money_then_refunds_the_original_owner_once() {
     );
     assert_eq!(
         administer(&mut b, &next.manager, FundAdministration),
-        Ok(vec![Cash::Lock(180), Cash::Pay(m.manager.clone(), 180)])
+        Ok(vec![Cash::Lock(180), Cash::Refund(m.manager.clone(), 180)])
     );
     assert!(b.administration_ready());
     assert_eq!(b.administrator.as_ref(), Some(&next.manager));
@@ -323,7 +332,7 @@ fn i17_amendment_cannot_reuse_consent_even_after_a_pause_and_resume() {
     );
     assert_eq!(
         b.close_administration(&actor(45), 511, false),
-        Ok(Cash::Pay(m.manager, 180))
+        Ok(Cash::Refund(m.manager, 180))
     );
 }
 
@@ -697,12 +706,29 @@ fn i01_compelled_hearing_can_receive_its_budget_after_review() {
         hearing_height + 2,
         command(&petition(PetitionStepV1::AttestAvailable(root))),
     );
-    let cash = run(
-        &mut replay,
-        &actor(21),
-        hearing_height + 2,
-        command(&petition(PetitionStepV1::Close(root))),
-    );
+    // A third party cannot reclassify income as a capital refund by
+    // waiting for expiry. The rejected transaction leaves the exact payable
+    // in escrow, including its availability record and administration.
+    let lapse = command(&petition(PetitionStepV1::Lapse));
+    let op = request(&m, replay.book.revision, lapse.clone());
+    state_execution::limit_holding(&state, by + 1, &m, 14, Some(50));
+    assert!(dispatch(&state, by + 1, &actor(16), &op).is_err());
+    {
+        let view = state.view();
+        assert!(receipt(view.world(), op.operation).unwrap().is_none());
+        assert_eq!(
+            replay.civic,
+            civic_observation(view.world(), m.facility).unwrap()
+        );
+        assert_eq!(
+            Some(&replay.book),
+            read::<Book>(view.world(), "book", m.facility)
+                .unwrap()
+                .as_ref()
+        );
+    }
+    state_execution::limit_holding(&state, by + 2, &m, 14, None);
+    let cash = run(&mut replay, &actor(16), by + 2, lapse);
     let [Cash::Pay(attestor, paid)] = cash.as_slice() else {
         panic!("missing investigation pay");
     };

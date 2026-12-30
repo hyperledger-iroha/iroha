@@ -160,7 +160,7 @@ impl Ledger {
                     *balance = balance.checked_sub(n).expect("unfunded debit");
                     self.held += n;
                 }
-                Cash::Pay(to, n) => {
+                Cash::Pay(to, n) | Cash::Refund(to, n) => {
                     self.held = self.held.checked_sub(n).unwrap();
                     *self.balances.entry(to).or_default() += n;
                 }
@@ -285,7 +285,7 @@ fn mandate_for(n: u64, principal: u64, fee: u64) -> MandateV1 {
 
 fn one_draw(m: &MandateV1, id: u8, amount: u64) -> CommitmentV1 {
     let mut c = order(m);
-    c.order = [id; 32];
+    c.order = filed(m, id);
     c.title = [id + 1; 32];
     c.own = 0;
     c.deposits.clear();
@@ -694,7 +694,7 @@ fn i18_original_mandate_does_not_turn_silence_or_withdrawal_into_refusal() {
     assert_eq!(old.outcomes.lapsed, 0);
     let (amended, authorization) = change(&m, EconomicActionV1::Amend, 12);
     ledger.advance(&amended, &authorization).unwrap();
-    ledger.step([71; 32], 9, 13, ActionV1::Expire).unwrap();
+    ledger.step(filed(&m, 71), 9, 13, ActionV1::Expire).unwrap();
     let counts = ledger.replay.origins[&id].outcomes;
     assert_eq!(
         counts,

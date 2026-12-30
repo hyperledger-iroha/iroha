@@ -786,7 +786,12 @@ The producer can preview a financing application with
 The CLI reads bounded canonical `MandateV1` and `CommitmentV1` frames locally.
 It fetches only the signed facility head. English (`en`, the default) and
 Japanese (`ja`) show the same principal in minor units and term in days.
-The ceiling comes from `limits.term_days`. To prepare the unsigned operation,
+`repayment_window` also shows the actual and maximum number of blocks
+between the close of quotations and the last on-time repayment.
+The ceiling comes from `limits.term_days`. Core also refuses a `due` height more
+than `limits.term_blocks` after `quote_until`, and an order identity not derived
+by `order_id` from the facility, the producer and a salt the producer chooses.
+To prepare the unsigned operation,
 repeat the command with `--reviewed HEX` for the full commitment digest,
 `--principal N` and `--days N`. Each number uses ungrouped decimal digits.
 Japanese also accepts a field entirely in full-width digits. A changed

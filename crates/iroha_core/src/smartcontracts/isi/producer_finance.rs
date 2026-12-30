@@ -75,6 +75,9 @@ enum Cash {
     Pay(AccountId, u64),
     Issue(AccountId, u64),
     Retire(u64),
+    /// Unused money returned to the exact account that locked it. That account's
+    /// receiving controls cannot hold up the other legs of the same operation.
+    Refund(AccountId, u64),
 }
 
 fn quantity(n: u64, scale: u32) -> Result<Quantity> {
@@ -533,7 +536,7 @@ fn account_cash(b: &mut Book, cash: &[Cash]) -> Result<()> {
     for movement in cash {
         custody = match movement {
             Cash::Lock(n) => custody.checked_add(u128::from(*n)).ok_or(R::Overflow)?,
-            Cash::Pay(_, n) | Cash::Retire(n) => {
+            Cash::Pay(_, n) | Cash::Refund(_, n) | Cash::Retire(n) => {
                 custody.checked_sub(u128::from(*n)).ok_or(R::Limit)?
             }
             Cash::Issue(..) => custody,
@@ -934,8 +937,17 @@ pub(super) struct VerifiedMovement<'a> {
     receipt: &'a FacilityReceiptV1,
 }
 
+/// Why facility cash moves. Only a refund leaves custody without applying the
+/// payee's own receiving controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CashPurpose {
+    Funding,
+    Payment,
+    Refund,
+}
+
 pub(super) enum Movement {
-    Transfer(AssetId, AssetId, Quantity, bool),
+    Transfer(AssetId, AssetId, Quantity, CashPurpose),
     Supply(AssetId, Quantity, bool),
 }
 
@@ -960,8 +972,18 @@ impl VerifiedMovement<'_> {
         let vault = asset(m.custody());
         let amount = |n| quantity(n, m.currency.scale).map_err(refusal);
         let leg = match self.action {
-            Cash::Lock(n) => Movement::Transfer(asset(self.actor.clone()), vault, amount(n)?, true),
-            Cash::Pay(to, n) => Movement::Transfer(vault, asset(to), amount(n)?, false),
+            Cash::Lock(n) => Movement::Transfer(
+                asset(self.actor.clone()),
+                vault,
+                amount(n)?,
+                CashPurpose::Funding,
+            ),
+            Cash::Pay(to, n) => {
+                Movement::Transfer(vault, asset(to), amount(n)?, CashPurpose::Payment)
+            }
+            Cash::Refund(to, n) => {
+                Movement::Transfer(vault, asset(to), amount(n)?, CashPurpose::Refund)
+            }
             Cash::Issue(to, n) => Movement::Supply(asset(to), amount(n)?, true),
             Cash::Retire(n) => Movement::Supply(vault, amount(n)?, false),
         };
