@@ -1371,6 +1371,8 @@ def test_cut_diagnostics_are_separate_even_for_indirect_node_dependencies(owner,
         (owner,), ("clippy", "doc"), features_by_package=inventory,
     )
     assert "--all-targets" in cut_lint and cut_lint[-3:] == ["--", "-D", "warnings"]
+    # Every lint is still an error, and one failing crate does not hide the others.
+    assert all("--keep-going" in command for command in (lint, cut_lint))
     assert "--no-deps" in cut_doc
     for command in (cut_lint, cut_doc):
         assert command.count("-p") == 1 and "iroha_test_network" not in command

@@ -31345,6 +31345,16 @@
             }
           }
         ]
+      },
+      {
+        "reason": "Number of identities sampled to choose a hash bucket for a compiled access list. The catalog is built from compiled definitions only, full equality decides every match and the hash never reaches a definition identity, so no input is admitted or refused by it.",
+        "path": "crates/iroha_core/src/runtime/catalog/build_memo.rs",
+        "symbols": [
+          "SAMPLES"
+        ],
+        "exprs": {
+          "SAMPLES": "16"
+        }
       }
     ],
     "literals": {

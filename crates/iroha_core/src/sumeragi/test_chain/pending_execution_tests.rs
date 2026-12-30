@@ -401,7 +401,11 @@ fn dropped_durable_execution_recovers_only_from_original_certified_suffix() {
     assert_eq!(state.view().height(), 2);
     assert_eq!(chain.committed(2).result(), expected_result);
     chain.replay_durable_unobserved_suffix().unwrap();
-    assert_eq!(chain.height(), 2, "an already observed durable suffix is inert");
+    assert_eq!(
+        chain.height(),
+        2,
+        "an already observed durable suffix is inert"
+    );
     assert_eq!(
         kura.canonical_block_wire_bytes_for_testing(std::num::NonZeroUsize::new(2).unwrap())
             .unwrap(),

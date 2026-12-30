@@ -801,18 +801,24 @@ fn per_block_cost_is_proportional_to_the_change_set() {
             .smart_contract_state
             .insert(path(&format!("large/{index}")), vec![8; 64]);
     }
-    let started = Instant::now();
-    let incremental = parent.apply_block(&block).unwrap();
-    let per_block = started.elapsed();
-    assert_eq!(
-        incremental.baseline_root(),
-        WorldStateAccumulator::capture(&block)
-            .unwrap()
-            .baseline_root()
-    );
+    let expected = WorldStateAccumulator::capture(&block)
+        .unwrap()
+        .baseline_root();
+    // A single scheduler pause can dominate the short incremental pass when
+    // the full suite runs in parallel. Measure the same change from the same
+    // parent every time and check every result against the cold capture.
+    let mut samples = [std::time::Duration::ZERO; 5];
+    for sample in &mut samples {
+        let started = Instant::now();
+        let incremental = parent.apply_block(&block).unwrap();
+        *sample = started.elapsed();
+        assert_eq!(incremental.baseline_root(), expected);
+    }
+    samples.sort_unstable();
+    let per_block = samples[samples.len() / 2];
     println!(
         "world state accumulator: cold capture of {ENTRIES} entries {cold:?}, \
-         block touching {TOUCHED} entries {per_block:?}"
+         median block touching {TOUCHED} entries {per_block:?} (samples {samples:?})"
     );
     assert!(
         per_block * 20 < cold,

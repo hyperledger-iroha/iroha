@@ -1068,9 +1068,11 @@ def commands_for_checks(
     commands: list[list[str]] = []
     for check in checks:
         if check == "clippy":
+            # One lint must not hide the lints of every crate that does not depend on it.
             for args in diagnostics:
                 commands.append(
-                    ["cargo", "clippy", "--locked", "--all-targets", *args, "--", "-D", "warnings"]
+                    ["cargo", "clippy", "--locked", "--keep-going", "--all-targets", *args,
+                     "--", "-D", "warnings"]
                 )
         elif check == "build":
             commands.append(["cargo", "build", "--locked", *package_args])

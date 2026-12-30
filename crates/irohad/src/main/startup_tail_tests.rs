@@ -163,27 +163,59 @@ fn managed_generation_requires_exactly_one_marker_then_eof() {
     assert_eq!(extra.position(), 2);
 }
 #[test]
-fn managed_privacy_warmup_joins_and_preserves_static_admission() {
-    for expected in [Ok(()), Err("invalid genesis")] {
-        let mut completed = false;
+fn managed_generation_wire_warmup_joins_and_preserves_catalog_result() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for expected in [Ok(()), Err("invalid catalog")] {
+        let completed = AtomicBool::new(false);
         let caller = std::thread::current().id();
-        let result = admit_with_managed_privacy_warmup(
+        let result = admit_with_managed_warmups(
             true,
-            || {
+            &[&|| {
                 assert_ne!(std::thread::current().id(), caller);
-                completed = true;
-            },
+                completed.store(true, Ordering::Relaxed);
+            }],
             || expected,
         );
         assert_eq!(result, expected);
-        assert!(completed);
+        assert!(completed.load(Ordering::Relaxed));
+    }
+}
+#[test]
+fn managed_privacy_warmup_joins_and_preserves_static_admission() {
+    use std::sync::{OnceLock, mpsc};
+
+    for expected in [Ok(()), Err("invalid genesis")] {
+        let catalog = OnceLock::new();
+        let (started, jobs) = mpsc::channel();
+        let result = admit_with_managed_warmups(
+            true,
+            &[
+                &|| {
+                    let _ = catalog.get_or_init(|| Err("invalid release catalog"));
+                    started.send("release").unwrap();
+                },
+                &|| started.send("privacy").unwrap(),
+            ],
+            || {
+                // Both helpers can make progress before signed admission returns.
+                let next = || {
+                    jobs.recv_timeout(std::time::Duration::from_secs(10))
+                        .unwrap()
+                };
+                assert_ne!(next(), next());
+                expected?;
+                *catalog.get_or_init(|| Ok(()))
+            },
+        );
+        assert_eq!(result, expected.and(Err("invalid release catalog")));
     }
 }
 #[test]
 fn unmanaged_admission_leaves_privacy_catalog_to_preparation() {
-    let admitted = admit_with_managed_privacy_warmup(
+    let admitted = admit_with_managed_warmups(
         false,
-        || panic!("unmanaged startup must not start a helper"),
+        &[&|| panic!("unmanaged startup must not start a helper")],
         || true,
     );
     assert!(admitted);
