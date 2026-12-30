@@ -224,9 +224,9 @@ pub struct ReleaseCatalog {
     /// family's services profile (`kernel_lifecycle`).
     pub(super) runtime_lifecycle_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Deferred-consent services and native implementations compiled for each predecessor profile.
-    deferred_consent_compositions: BTreeMap<DefinitionId, deferred_consent::Composition>,
+    deferred_consent_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
     contract_lifecycle_compositions: BTreeMap<DefinitionId, contract_lifecycle::Composition>,
-    native_escrow_capture_compositions: BTreeMap<DefinitionId, native_escrow_capture::Composition>,
+    native_escrow_capture_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
     native_amx_capture_compositions: BTreeMap<DefinitionId, service_addition::Composition>,
     axt_receipt_compositions: BTreeMap<DefinitionId, service_addition::Projection>,
     native_game_capture_compositions: BTreeMap<DefinitionId, native_game_capture::Composition>,
