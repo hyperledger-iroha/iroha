@@ -41,83 +41,53 @@ impl ReleaseCatalog {
         else {
             return Err(failure("the citizen referendum implementation is absent"));
         };
-        let code = declared.code.clone();
+        let mut projection = single_rebind::BundleProjection::new(&base, &declared.code);
         let predecessors: Vec<_> = self
-            .definitions
-            .keys()
+            .native_bundles()
             .filter(|id| {
                 !self
                     .citizen_referendum_compositions
-                    .contains_key(&(module, **id))
-                    && matches!(
-                        self.native_module(id),
-                        Some(BASELINE_MODULE | LIFECYCLE_MODULE | "iroha.ironwood.v1")
-                    )
+                    .contains_key(&(module, *id))
             })
-            .copied()
             .collect();
         for id in predecessors {
-            let Some(DefinitionDescriptorV1::Implementation(owner)) = self.definitions.get(&id)
-            else {
-                continue;
-            };
-            let EntrypointV1::Instructions(interfaces) = &owner.entrypoint else {
-                continue;
-            };
-            let mut successor = owner.clone();
-            let mut addition = base.clone();
-            addition.rebinds.clear();
-            for interface in interfaces {
-                if let Some(DefinitionDescriptorV1::Interface(value)) =
-                    self.definitions.get(interface)
-                    && let Some(&wire) = CITIZEN_REFERENDA
-                        .rebinds
-                        .iter()
-                        .find(|wire| **wire == value.wire_id)
-                {
-                    addition.rebinds.insert(wire, *interface);
+            let addition = projection.publish(self, id, |catalog, interfaces, events| {
+                let mut addition = base.clone();
+                addition.rebinds.clear();
+                // The last matching ballot interface owns each wire.
+                for interface in interfaces {
+                    if let Some(DefinitionDescriptorV1::Interface(value)) =
+                        catalog.definitions.get(interface)
+                        && let Some(&wire) = CITIZEN_REFERENDA
+                            .rebinds
+                            .iter()
+                            .find(|wire| **wire == value.wire_id)
+                    {
+                        addition.rebinds.insert(wire, *interface);
+                    }
                 }
-            }
-            if addition.rebinds.len() != CITIZEN_REFERENDA.rebinds.len() {
-                continue;
-            }
-            // A bundle can publish its own event descriptor. The new instruction emits the same
-            // events as the ones it joins.
-            for interface in addition.interfaces.values_mut() {
-                let Some(DefinitionDescriptorV1::Interface(mut descriptor)) =
-                    self.definitions.get(interface).cloned()
-                else {
-                    return Err(failure("a citizen referendum interface is absent"));
-                };
-                if descriptor.events != successor.events {
-                    descriptor.events.clone_from(&successor.events);
-                    *interface = self.publish(DefinitionDescriptorV1::Interface(descriptor))?;
+                if addition.rebinds.len() != CITIZEN_REFERENDA.rebinds.len() {
+                    return Ok(None);
                 }
+                // The new instruction emits the same events as the ones it joins.
+                for interface in addition.interfaces.values_mut() {
+                    let Some(DefinitionDescriptorV1::Interface(mut descriptor)) =
+                        catalog.definitions.get(interface).cloned()
+                    else {
+                        return Err(failure("a citizen referendum interface is absent"));
+                    };
+                    if &descriptor.events != events {
+                        descriptor.events.clone_from(events);
+                        *interface =
+                            catalog.publish(DefinitionDescriptorV1::Interface(descriptor))?;
+                    }
+                }
+                Ok(Some(addition))
+            })?;
+            if let Some(addition) = addition {
+                self.citizen_referendum_compositions
+                    .insert((module, id), addition);
             }
-            successor.entrypoint = EntrypointV1::Instructions(sorted(
-                addition
-                    .rebinds
-                    .values()
-                    .chain(addition.interfaces.values())
-                    .copied()
-                    .collect(),
-            ));
-            declare(
-                &mut successor.invokes,
-                addition.interfaces.values().copied(),
-            );
-            successor.code = code.clone();
-            for touched in [
-                &mut successor.reads,
-                &mut successor.writes,
-                &mut successor.scans,
-            ] {
-                declare(touched, addition.storage.values().copied());
-            }
-            addition.implementation =
-                self.publish(DefinitionDescriptorV1::Implementation(successor))?;
-            self.citizen_referendum_compositions
-                .insert((module, id), addition);
         }
         Ok(())
     }
@@ -239,6 +209,81 @@ fn selected_referenda_module(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn referendum_projection_preserves_event_families_and_last_matching_ballot() {
+        let mut catalog = ReleaseCatalog::build_from(&[CITIZEN_REFERENDA]).unwrap();
+        let base = catalog.additions[0].clone();
+        let wire = CITIZEN_REFERENDA.rebinds[0];
+        let ironwood = &catalog.ironwood.as_ref().unwrap().selection;
+        let alternate = ironwood
+            .bindings
+            .iter()
+            .find(|b| b.wire_id == wire)
+            .unwrap();
+        let DefinitionDescriptorV1::Implementation(other) =
+            &catalog.definitions[&alternate.implementation]
+        else {
+            panic!("Ironwood bundle");
+        };
+        let events = other.events.clone();
+        let alternate = alternate.interface;
+        let DefinitionDescriptorV1::Implementation(mut owner) =
+            catalog.definitions[&catalog.baseline.bindings[0].implementation].clone()
+        else {
+            panic!("baseline bundle");
+        };
+        assert_ne!(owner.events, events);
+        assert_ne!(base.rebinds[wire], alternate);
+        let mut interfaces = vec![base.rebinds[wire], alternate];
+        owner.entrypoint = EntrypointV1::Instructions(sorted(interfaces.clone()));
+        let partial = catalog
+            .publish(DefinitionDescriptorV1::Implementation(owner.clone()))
+            .unwrap();
+        interfaces.push(base.rebinds[CITIZEN_REFERENDA.rebinds[1]]);
+        owner.entrypoint = EntrypointV1::Instructions(sorted(interfaces));
+        let mut owners = Vec::new();
+        for family in [owner.events.clone(), events] {
+            owner.events.clone_from(&family);
+            let id = catalog
+                .publish(DefinitionDescriptorV1::Implementation(owner.clone()))
+                .unwrap();
+            owners.push((id, family));
+        }
+        let module = CITIZEN_REFERENDA.module;
+        catalog.compile_referendum_module(module).unwrap();
+        assert!(
+            !catalog
+                .citizen_referendum_compositions
+                .contains_key(&(module, partial))
+        );
+        for (id, family) in owners {
+            let addition = &catalog.citizen_referendum_compositions[&(module, id)];
+            assert_eq!(addition.rebinds[wire], alternate.max(base.rebinds[wire]));
+            let new_wire = addition.interfaces[CITIZEN_REFERENDA.instructions[0]];
+            let DefinitionDescriptorV1::Interface(descriptor) = &catalog.definitions[&new_wire]
+            else {
+                panic!("citizen referendum interface");
+            };
+            assert_eq!(descriptor.events, family);
+            let DefinitionDescriptorV1::Implementation(successor) =
+                &catalog.definitions[&addition.implementation]
+            else {
+                panic!("citizen referendum implementation");
+            };
+            assert_eq!(successor.events, family);
+            assert!(successor.invokes.contains(&new_wire));
+        }
+        // A later pass must observe a missing interface even after a successful projection.
+        catalog.citizen_referendum_compositions.clear();
+        catalog
+            .definitions
+            .remove(&base.interfaces[CITIZEN_REFERENDA.instructions[0]]);
+        assert_eq!(
+            catalog.compile_referendum_module(module),
+            Err(failure("a citizen referendum interface is absent"))
+        );
+    }
 
     #[test]
     fn the_addition_composes_over_the_baseline_and_only_as_a_whole() {

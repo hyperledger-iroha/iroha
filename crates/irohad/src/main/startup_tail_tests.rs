@@ -163,6 +163,32 @@ fn managed_generation_requires_exactly_one_marker_then_eof() {
     assert_eq!(extra.position(), 2);
 }
 #[test]
+fn managed_privacy_warmup_joins_and_preserves_static_admission() {
+    for expected in [Ok(()), Err("invalid genesis")] {
+        let mut completed = false;
+        let caller = std::thread::current().id();
+        let result = admit_with_managed_privacy_warmup(
+            true,
+            || {
+                assert_ne!(std::thread::current().id(), caller);
+                completed = true;
+            },
+            || expected,
+        );
+        assert_eq!(result, expected);
+        assert!(completed);
+    }
+}
+#[test]
+fn unmanaged_admission_leaves_privacy_catalog_to_preparation() {
+    let admitted = admit_with_managed_privacy_warmup(
+        false,
+        || panic!("unmanaged startup must not start a helper"),
+        || true,
+    );
+    assert!(admitted);
+}
+#[test]
 #[allow(clippy::bool_assert_comparison)] // for expressiveness
 fn terminal_colors_works_as_expected() -> eyre::Result<()> {
     fn try_with(arg: &str) -> eyre::Result<bool> {

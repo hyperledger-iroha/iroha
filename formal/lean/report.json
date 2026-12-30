@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3987,
+  "proved": 3988,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -19212,7 +19212,9 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::impl Execute for ExecuteEconomicOperationV1",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::pub(crate) fn installed(",
-    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn current(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn load_book(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn project(",
+    "crates/iroha_data_model/src/governance/economics/authority.rs::pub fn checked_mandate(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn validate(",
     "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::pub(crate) fn create_economic_attempt(",
     "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::fn create_attempt(",
@@ -19227,7 +19229,7 @@
      "id": "Iroha.Isi.Governance.Anonymous.Economic.ok_iff",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ (env : Iroha.Isi.Governance.Anonymous.Env) (who : Iroha.AccountId) (i : Iroha.Isi.Governance.Anonymous.Economic.Input)\n  (w w' : Iroha.World Iroha.Isi.Governance.Anonymous.State),\n  (Iroha.Isi.Governance.Anonymous.Economic.exec env who i).run w = Except.ok ((), w') ↔\n    (∀ (g : Bool × Iroha.Err), g ∈ Iroha.Isi.Governance.Anonymous.Economic.checks env who i w → g.fst = true) ∧\n      w' =\n        { ledger := w.ledger, authz := w.authz,\n          fam := Iroha.Isi.Governance.Anonymous.created env i.request i.sequence w.fam }",
+     "title": "∀ (env : Iroha.Isi.Governance.Anonymous.Env) (who : Iroha.AccountId) (i : Iroha.Isi.Governance.Anonymous.Economic.Input)\n  (w w' : Iroha.World Iroha.Isi.Governance.Anonymous.State),\n  (Iroha.Isi.Governance.Anonymous.Economic.exec env who i).run w = Except.ok ((), w') ↔\n    (∀ (g : Bool × Iroha.Err), g ∈ Iroha.Isi.Governance.Anonymous.Economic.checks env who i w → g.fst = true) ∧\n      w' = { ledger := w.ledger, authz := w.authz, fam := Iroha.Isi.Governance.Anonymous.Economic.recorded env i w.fam }",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -19266,6 +19268,19 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ {env : Iroha.Isi.Governance.Anonymous.Env} {who : Iroha.AccountId} {i : Iroha.Isi.Governance.Anonymous.Economic.Input}\n  {w w' : Iroha.World Iroha.Isi.Governance.Anonymous.State},\n  (Iroha.Isi.Governance.Anonymous.Economic.exec env who i).run w = Except.ok ((), w') →\n    i.createAttempt = true ∧\n      i.revision i.facility = some i.prior ∧\n        i.motionFacility = i.facility ∧\n          i.motionHash = i.mandate ∧\n            i.request.isEconomic = true ∧\n              i.request.risk = 2 ∧ i.request.pipeline = Iroha.Isi.Governance.Anonymous.Economic.pipeline",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Anonymous.Economic.replay",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {env : Iroha.Isi.Governance.Anonymous.Env} {who : Iroha.AccountId} {i : Iroha.Isi.Governance.Anonymous.Economic.Input}\n  {w w' : Iroha.World Iroha.Isi.Governance.Anonymous.State},\n  (Iroha.Isi.Governance.Anonymous.Economic.exec env who i).run w = Except.ok ((), w') →\n    w.fam.economicReceipts i.operation = none ∧\n      w'.fam.economicReceipts i.operation = some i.requestDigest ∧\n        ∀ (k : Nat), k ≠ i.operation → w'.fam.economicReceipts k = w.fam.economicReceipts k",
      "location": null,
      "axioms": [
       "Quot.sound",

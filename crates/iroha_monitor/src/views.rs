@@ -531,7 +531,6 @@ fn pipeline_report(report: &mut Report, snapshot: &PeerSnapshot, sample: &Assess
             let causes = [
                 (queue.tx_queue_saturated_by_count, "count"),
                 (queue.tx_queue_saturated_by_bytes, "bytes"),
-                (queue.tx_queue_saturated_by_age, "age"),
             ]
             .into_iter()
             .filter_map(|(on, label)| on.then_some(label))
@@ -540,6 +539,10 @@ fn pipeline_report(report: &mut Report, snapshot: &PeerSnapshot, sample: &Assess
                 format!("Queue saturated  {}", causes.join(" + ")),
                 THEME.danger,
             );
+        }
+        // Torii reports age pressure independently of admission capacity.
+        if !sample.stale && queue.tx_queue_saturated_by_age {
+            report.heading("Queue age budget reached", THEME.warning);
         }
         report.fields([
             ("Depth", queue.tx_queue_depth.to_string()),
@@ -1015,8 +1018,10 @@ mod tests {
             queue_inflight: 3,
             commit_time_ms: 111,
             sumeragi: Some(SumeragiConsensusStatus {
+                tx_queue_depth: 10,
+                tx_queue_capacity: 13,
                 tx_queue_saturated: true,
-                tx_queue_saturated_by_age: true,
+                tx_queue_saturated_by_count: true,
                 ..Default::default()
             }),
             ..StatusPayload::default()
@@ -1044,10 +1049,50 @@ mod tests {
             "Reject % 10.00",
             "Queued 10",
             "In flight 3",
-            "Queue saturated  age",
+            "Queue saturated  count",
             "Sample p95 ms 111",
         ] {
             assert!(text.contains(label), "{label} missing in {text}");
+        }
+        assert!(!text.contains("Queue age budget reached"), "{text}");
+    }
+
+    #[test]
+    fn pipeline_reports_age_pressure_separately_from_capacity_only_while_fresh() {
+        for saturated in [false, true] {
+            let mut app = app_with(PeerSnapshot {
+                status: Some(StatusPayload {
+                    queue_size: 2,
+                    queue_queued: 2,
+                    sumeragi: Some(SumeragiConsensusStatus {
+                        tx_queue_depth: 2,
+                        tx_queue_capacity: if saturated { 2 } else { 100 },
+                        tx_queue_saturated: saturated,
+                        tx_queue_saturated_by_count: saturated,
+                        tx_queue_saturated_by_bytes: saturated,
+                        tx_queue_saturated_by_age: true,
+                        tx_queue_oldest_queued_age_ms: 23_611,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            let text = screen(&app, 120, 24, render_pipeline);
+            assert!(text.contains("Queue age budget reached"), "{text}");
+            assert!(text.contains("Oldest 23.611 s"), "{text}");
+            assert_eq!(text.contains("Queue saturated"), saturated, "{text}");
+            if saturated {
+                assert!(text.contains("Queue saturated  count + bytes"), "{text}");
+                assert!(!text.contains("+ age"), "{text}");
+            }
+
+            app.now += Duration::from_secs(5);
+            app.refresh_health();
+            let text = screen(&app, 120, 24, render_pipeline);
+            assert!(text.contains("Stale sample"), "{text}");
+            assert!(!text.contains("Queue age budget reached"), "{text}");
+            assert!(!text.contains("Queue saturated"), "{text}");
         }
     }
 

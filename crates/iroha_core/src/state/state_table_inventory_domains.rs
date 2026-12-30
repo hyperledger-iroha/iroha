@@ -516,6 +516,24 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         ],
     },
     OtherDomains {
+        usage: Use::Name,
+        reason: "The Parliament economics module and its instruction identify the governed addition and the layout of an economic operation.",
+        literals: &[
+            r"iroha.governance.economics.execute.v1",
+            r"iroha.governance.economics.v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Precondition,
+        reason: "An economic motion fixes the expected digest of the eligible electorate after recusals. Admission recomputes it from the citizen registry.",
+        literals: &[r"iroha.governance.economics.electorate.v1"],
+    },
+    OtherDomains {
+        usage: Use::Seed,
+        reason: "The root and facility identifiers derive the protocol custody account for one producer finance facility.",
+        literals: &[r"iroha:parliament:producer-finance:v1"],
+    },
+    OtherDomains {
         usage: Use::Record,
         reason: "Identity of one run of a typed Kaigi call, and the signing preimage of a member's usage voucher (specs/kaigi_sessions.md). The identity frames the network, call, host and creation time; the voucher frames one off-ledger acknowledgement for a signature. Neither commits State content",
         literals: &[
@@ -525,9 +543,8 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Record,
-        reason: "The hub signs the opening ticket digest, challenge and close code. The holder signs the transport profile and path ID when opening or renewing a route. The remaining tags identify the grant, ticket, revocation, challenge responses, route and replay record (specs/soranet/kaigi_over_soranet.md). These route messages are off-ledger",
+        reason: "Signing preimages and identifiers of the off-ledger Kaigi media route (specs/soranet/kaigi_over_soranet.md): the hub's grant, the host's ticket and revocation, the holder's opening and renewal proofs, the hub's challenge answers, the route identifier and the replay-record key. Relays and hubs check them; no transaction carries them and none commits State content",
         literals: &[
-            r"iroha.soranet.kaigi.hub.close.v1",
             r"iroha.soranet.kaigi.hub.hello.v1",
             r"iroha.soranet.kaigi.hub.holder.v1",
             r"iroha.soranet.kaigi.hub.relay.v1",
@@ -538,9 +555,17 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.soranet.kaigi.route.replay.v1",
             r"iroha.soranet.kaigi.route.revocation.v1",
             r"iroha.soranet.kaigi.route.ticket.v1",
-            r"quic.stream.v1",
-            r"strict.core.exit.bulk.v1",
         ],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "The Kaigi hub signs the opening ticket digest, holder challenge and close code for one off-ledger route. The close proof commits no State content.",
+        literals: &[r"iroha.soranet.kaigi.hub.close.v1"],
+    },
+    OtherDomains {
+        usage: Use::Name,
+        reason: "Transport profile names in the Kaigi holder's signed opening and renewal messages distinguish a QUIC stream from a strict Core Exit/Bulk path with the same numeric identifier. The route opening or renewal supplies the digest domain.",
+        literals: &[r"quic.stream.v1", r"strict.core.exit.bulk.v1"],
     },
     OtherDomains {
         usage: Use::Name,
@@ -1757,6 +1782,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.governance.proposal.contract_emergency_hold.v1",
             r"iroha.governance.proposal.contract_lifecycle.v1",
             r"iroha.governance.proposal.deploy_contract.v1",
+            r"iroha.governance.proposal.economic_mandate.v1",
             r"iroha.governance.proposal.global_data_trigger_permission.v1",
             r"iroha.governance.proposal.musubi_registry_governance.v1",
             r"iroha.governance.proposal.runtime_upgrade.v1",

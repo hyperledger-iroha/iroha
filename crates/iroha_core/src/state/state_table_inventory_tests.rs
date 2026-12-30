@@ -1667,6 +1667,10 @@ const ROOTS: &[Root] = &[
             ),
             (
                 "crates/iroha_core/src/state/deserialize_core.rs",
+                "crate::smartcontracts::isi::multisig::verify_restored_reservations(",
+            ),
+            (
+                "crates/iroha_core/src/state/deserialize_core.rs",
                 "kura.taira_signed_reservations().as_ref(),",
             ),
             (
@@ -2234,7 +2238,7 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         uses: &[("MerkleTree", 2)],
         owner: UseOwner::Other(
             Use::BlockContent,
-            "The immutable prepared-signature decoder reads the execution output tree carried by the block result",
+            "Decodes the block result's execution output Merkle tree from the immutable signed block.",
         ),
     },
     ConstructionUse {
@@ -9298,6 +9302,41 @@ fn source_scan_classifies_every_domain_literal_and_construction_use() {
         )])
     );
 
+    // The hub signs a close record. The transport names distinguish paths in a holder proof.
+    let route = "crates/iroha_data_model/src/soranet/kaigi_route.rs";
+    for (literal, usage) in [
+        ("iroha.soranet.kaigi.hub.close.v1", Use::Record),
+        ("quic.stream.v1", Use::Name),
+        ("strict.core.exit.bulk.v1", Use::Name),
+    ] {
+        assert_eq!(owners.get(literal), Some(&DomainOwner::Other(usage)));
+        assert_eq!(
+            scan.literal_uses[literal],
+            BTreeMap::from([(route.to_owned(), 1)])
+        );
+    }
+
+    // The signed block decoder reads its output tree. Only the snapshot tree binds local files.
+    let construction = |path: &str| {
+        CONSTRUCTION_USES
+            .iter()
+            .find(|entry| entry.path == path)
+            .unwrap()
+    };
+    let decoder =
+        construction("crates/iroha_data_model/src/block/prepared_signatures/immutable.rs");
+    assert_eq!(decoder.uses, &[("MerkleTree", 2)]);
+    assert!(matches!(
+        decoder.owner,
+        UseOwner::Other(Use::BlockContent, _)
+    ));
+    let snapshot = construction("crates/iroha_core/src/snapshot.rs");
+    assert_eq!(snapshot.uses, &[("MerkleTree", 8)]);
+    assert!(matches!(
+        snapshot.owner,
+        UseOwner::Roots(["state_snapshot_chunk_root"])
+    ));
+
     // The nested fixture stays visible so an additional tree requires its own review.
     let path = "crates/iroha_data_model/src/sumeragi_finality/test_fixtures/chain.rs";
     assert!(!is_test_source(path));
@@ -9860,6 +9899,11 @@ fn state_hash_function_scan_lists_every_state_reader_that_returns_a_hash() {
     for (path, text) in [
         (probe, "fn no_reader(bytes: &[u8]) -> Hash { todo!() }"),
         (probe, "fn no_hash(world: &impl WorldReadOnly) -> u64 { 0 }"),
+        // The AMX visitor passes transaction IDs to its callback and returns no IDs itself.
+        (
+            probe,
+            "fn visit_operation_members(world: &impl WorldReadOnly, visit: impl FnMut(Kind, [u8; 32]) -> Result<(), Error>) -> Result<(), Error> { todo!() }",
+        ),
         (
             probe,
             "fn record_types(state: &State) -> Result<SumeragiRootScope, DaCommitmentRecord> { todo!() }",
@@ -10324,6 +10368,59 @@ fn taira_inventory_pins_recovery_bindings_and_catalog_domains() {
                 let _ = evidence(path, marker);
             }
         }
+    }
+}
+
+/// Economic operations have a governed table, distinct proposal and electorate digests,
+/// and a derived custody account. Each domain keeps its own role.
+#[test]
+fn parliament_economics_inventory_pins_exact_domain_roles() {
+    let owners = domain_owners();
+    let execute = "iroha.governance.economics.execute.v1";
+    for (literal, usage, path) in [
+        (
+            "iroha.governance.economics.v1",
+            Use::Name,
+            "crates/iroha_core/src/runtime/catalog/additions.rs",
+        ),
+        (
+            execute,
+            Use::Name,
+            "crates/iroha_data_model/src/isi/producer_finance.rs",
+        ),
+        (
+            execute,
+            Use::Name,
+            "crates/iroha_data_model/src/isi/registry/wire_ids.rs",
+        ),
+        (
+            "iroha.governance.economics.electorate.v1",
+            Use::Precondition,
+            "crates/iroha_data_model/src/governance/economics/authority.rs",
+        ),
+        (
+            "iroha.governance.proposal.economic_mandate.v1",
+            Use::Record,
+            "crates/iroha_data_model/src/governance_fingerprint.rs",
+        ),
+        (
+            "iroha:parliament:producer-finance:v1",
+            Use::Seed,
+            "crates/iroha_data_model/src/account/protocol_domains.rs",
+        ),
+    ] {
+        assert_eq!(
+            owners.get(literal),
+            Some(&DomainOwner::Other(usage)),
+            "{literal}"
+        );
+        let text = source(path);
+        let scan = scan_sources([(path, text.as_str())]);
+        assert_eq!(
+            scan.literal_uses.get(literal),
+            Some(&BTreeMap::from([(path.to_owned(), 1_usize)])),
+            "{literal}"
+        );
     }
 }
 
@@ -11589,6 +11686,7 @@ fn state_hash_scan_current_execution_proof_classifies_certified_identity() {
     const TRANSPORT: &str = "crates/iroha_core/src/sumeragi/finality/pq/transport.rs";
     for (path, name) in [
         (FINALITY, "attestation_proofs"),
+        (FINALITY, "complete_attestation_proof"),
         (FINALITY, "current_execution_proof"),
         (PQ, "current_proof"),
         (PQ, "execution_proof"),

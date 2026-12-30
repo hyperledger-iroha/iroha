@@ -36716,7 +36716,7 @@
           ]
         },
         {
-          "reason": "The producer finance conformance model projects the draw schedule over 256 periods. The zero-based period index must fit before the model allocates any slots for that claim.",
+          "reason": "The producer finance projection projects the draw schedule over 256 periods. The zero-based period index must fit before the model allocates any slots for that claim.",
           "files": [
             {
               "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs",
@@ -36727,12 +36727,34 @@
           ]
         },
         {
-          "reason": "The producer finance conformance model limits simultaneous exposure to 1,024 distinct borrower clusters per facility. Multiple reservations in one cluster share an entry.",
+          "reason": "The producer finance projection limits simultaneous exposure to 1,024 distinct borrower clusters per facility. Multiple reservations in one cluster share an entry.",
           "files": [
             {
               "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs",
               "sites": {
                 "self.clusters.len() > 1024": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "A loan selection records assent from the buyer, supplier, inspector, auditor and custodian. Stored evidence may contain at most one approval per role.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs",
+              "sites": {
+                "self.approvals.len() > 5": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "A producer may choose a provider after the quote window closes and at least two providers have replied. Both offers and explicit refusals count toward that condition.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs",
+              "sites": {
+                "self.quotes.len() + self.refusals.len() < 2": 1
               }
             }
           ]

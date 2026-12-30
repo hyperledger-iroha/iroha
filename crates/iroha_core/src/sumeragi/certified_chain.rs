@@ -4158,10 +4158,6 @@ fn schedule_source_projection_preserves_every_recovery_variant() {
             ScheduleSourceError::NotInView { height: 19 },
         ),
         (
-            ChainReadError::Archived { height: 19 },
-            ScheduleSourceError::NotInView { height: 19 },
-        ),
-        (
             ChainReadError::MissingCertificate { height: 19 },
             ScheduleSourceError::MissingCertificate { height: 19 },
         ),
@@ -4246,6 +4242,28 @@ fn schedule_source_projection_preserves_every_recovery_variant() {
             ScheduleError::CommittedSource(expected)
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn schedule_source_projects_archived_height_as_unavailable_in_the_current_view() {
+    use iroha_data_model::sumeragi_finality::{ScheduleError, ScheduleSourceError};
+
+    // The node can explain the encoding boundary. The portable reader sees the
+    // same missing current-format block as it would for any other absent height.
+    let source = ChainReadError::Archived { height: 19 };
+    assert_eq!(
+        source.to_string(),
+        "height 19 is archived in the original Taira format, not as a current block"
+    );
+    let expected = ScheduleSourceError::NotInView { height: 19 };
+    assert_eq!(ScheduleSourceError::from(source.clone()), expected);
+    let error = ScheduleError::from(source);
+    assert_eq!(error, ScheduleError::CommittedSource(expected));
+    assert_eq!(
+        error.to_string(),
+        ChainReadError::NotInView { height: 19 }.to_string()
+    );
 }
 
 mod event_execution;

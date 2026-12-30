@@ -13,7 +13,9 @@ cargo run -p iroha_monitor -- --attach http://127.0.0.1:8080 http://127.0.0.1:80
 
 The default refresh is 800 ms. Set `--interval` in milliseconds, with a
 200 ms minimum. Redirected input or output selects one timestamped text line
-per frame. The first frame waits for initial polls within a bounded deadline.
+per frame. Frame and incident timestamps add monotonic elapsed time to the
+startup UTC timestamp before truncating to whole seconds. The first frame
+waits for initial polls within a bounded deadline.
 Headless output stops after 240 frames by default. Use `--headless-max-frames 1`
 for a single observation or `--headless-max-frames 0` for continuous output.
 After the peer summaries, each headless frame lists new incidents in observation
@@ -36,8 +38,10 @@ shows its health. Large overview screens add an animated scene, and
   height, individual lag, health and the selected peer's measurements.
   Replicas report the same ledger. Each transaction, fee and gas figure
   belongs to one peer. The UTC incident log retains 32 recent events and
-  reports outage durations on recovery. During an outage, the last known
-  height stays separate from the current tip, lag and signer comparison.
+  reports outage durations on recovery. While a peer stays **DOWN**, changes
+  in the transport error update its diagnostic without repeating the alert.
+  The last known height stays separate from the current tip, lag and signer
+  comparison.
   `--show-gas-trend` plots the newest selected-peer samples, with gaps for
   missing readings.
 - **2 Consensus** compares rounds, leaders, views, committed and applied
@@ -49,6 +53,8 @@ shows its health. Large overview screens add an animated scene, and
   instances disable the common tip and lag comparison.
 - **3 Pipeline** shows approved and rejected transactions per second,
   rejection percentage, queue depth, in-flight work, limits and commit times.
+  Queue age warnings indicate that the oldest item reached its latency
+  budget. Count and byte limits determine capacity saturation separately.
   Rates use per-peer counter changes over up to 60 seconds of uninterrupted
   observations. Catch-up can increase the observed rate. Sample p95 uses one
   commit time per distinct observed height, so skipped blocks are absent.
@@ -63,7 +69,8 @@ shows its health. Large overview screens add an animated scene, and
   blocks included by the global chain. **Last merge at global** identifies
   the global block that advanced that frontier. It stays blank (—) until the
   first merge. **Rescued** counts transactions the global chain executed
-  directly for that lane since the last advance. A catalog entry alone
+  directly for that lane since the last advance, including rescues in
+  the block that advanced the frontier. A catalog entry alone
   establishes neither an independent data space root nor local participation.
 
 **Running** describes a local lane driver. **Below threshold** means the
@@ -101,9 +108,25 @@ The monitor decodes Torii's shared `/status` document, including structured
 uptime. Sample age measures local time since the last distinct
 `observed_at_ms`. A sample becomes stale after the greater of five seconds
 and three refresh periods. Failed polls and counter resets break rate
-windows. An empty queue can stay idle indefinitely. A stall requires 15
-seconds of observed queued or in-flight work without a height advance or
-queue reduction.
+windows. When the queue is empty and height is unchanged, progress shows
+`unmerged` if a fresh lane read reports a local applied height above that
+lane's merged height. This can happen after a restart because stored lane
+frames survive the loss of the in-memory queue. Overview and headless
+output keep `unmerged` visible alongside lag and metrics diagnostics.
+The gap is local to that peer. Other peers may already have applied the
+global block that closes it. A stall requires 15 seconds
+of observed queued or in-flight work without a height advance or queue
+reduction.
+
+Lane transactions can remain in **Queued** until global execution, even
+after lane certification. A queue receipt alone provides no durability
+guarantee. During recovery a local transaction lookup can return no match
+while a stored lane frame still awaits a global merge. Before retrying,
+wait for quorum and check progress on the affected lane. To verify
+recovery, look up the original transaction hash and check its execution
+result in the reported global block. A direct rescue can execute the
+transaction before **Last merge at global** advances and resets the
+rescue counter. See [queue retirement](sumeragi_lanes.md#53-retirement-from-the-queue).
 
 `INVALID` identifies malformed or oversized status data. `NO DATA` indicates
 a reachable service without usable status. Receiving HTTP headers establishes

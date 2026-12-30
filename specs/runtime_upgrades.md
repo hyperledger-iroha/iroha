@@ -122,7 +122,7 @@ World fields after it (design §4, "Add an instruction", "Add storage"):
   authority before accepting a report.
   For fresh genesis, 20 payloads use the [reviewed target layouts](runtime_successor_instruction_layouts.tsv).
   The test checks those layouts, all 390 unchanged layouts and the digest of all
-  410 strict registrations. The Parliament attempt target includes
+  410 strict registrations. The target layout for `CreateParliamentGovernanceAttemptV1` includes
   `ProposalKind::EconomicMandate` at index 10. The installed attempt decoder
   rejects that proposal. Preparing its successor envelope grants no execution
   authority. `RegisterAtomicPrivateSettlementPrepareV1`

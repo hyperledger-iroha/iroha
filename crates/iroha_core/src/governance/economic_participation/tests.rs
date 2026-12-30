@@ -11,7 +11,7 @@ use iroha_data_model::{
 
 use super::*;
 use crate::{
-    governance::parliament::aligned_sortition_pulse_height_v1,
+    governance::parliament::{aligned_sortition_pulse_height_v1, seed_npos_policy_for_tests},
     kura::Kura,
     query::store::LiveQueryStore,
     state::{State, World},
@@ -54,6 +54,36 @@ fn policy() -> CivicPolicyV1 {
     }
 }
 
+fn campaign(cutoff: u64, slot: u64) -> ParticipationTermsV1 {
+    ParticipationTermsV1 {
+        campaign: [1; 32],
+        cutoff,
+        slot,
+        maturity: slot + 20,
+        withdrawal_delay: 4,
+        registration_floor: 100,
+        election_floor: 150,
+        tenure: 2,
+        required_services: 1,
+        backing_terms: [2; 32],
+        invitations: 8,
+        alternates: 2,
+        cohort_floor: 4,
+        costs: ServiceCostsV1 {
+            time: 100,
+            relief: 50,
+            access: 10,
+            travel: 20,
+            translation: 20,
+        },
+        advance: 100,
+        seal_from: slot + 4,
+        service_end: slot + 17,
+        erase_from: slot + 18,
+        panel: PanelRuleV1::Binding,
+    }
+}
+
 fn application(valid_through: u64) -> CivicActionV1 {
     CivicActionV1::Accredit(AccreditationV1 {
         holder: officer(6),
@@ -93,6 +123,29 @@ fn accreditation_uses_the_transaction_height_inclusively() {
 }
 
 #[test]
+fn pulse_refresh_checks_the_committed_slot_before_the_draw() {
+    let state = state();
+    let mut block = state.block(BlockHeader::new(
+        NonZeroU64::new(5).unwrap(),
+        None,
+        None,
+        1_000,
+        0,
+    ));
+    let mut tx = block.transaction();
+    seed_npos_policy_for_tests(&mut tx, 100);
+
+    for (slot, expected) in [(98, Err(Error::InvalidTerms)), (99, Ok(()))] {
+        let mut policy = policy();
+        policy.experiment = Some(campaign(50, slot));
+        let mut civic = CivicStateV1::new(policy).unwrap();
+        let before = civic.clone();
+        assert_eq!(civic.sync_pulse(&tx), expected);
+        assert_eq!(civic, before);
+    }
+}
+
+#[test]
 fn a_missing_indexed_pulse_refuses_the_entire_step() {
     let parameters = SumeragiNposParameters::default();
     let slot =
@@ -112,33 +165,7 @@ fn a_missing_indexed_pulse_refuses_the_entire_step() {
     let key = (BeaconSessionId::for_network_v1(tx.network_id()), slot);
     tx.world.global_beacon_pulse_slots.insert(key, [9; 32]);
     let mut policy = policy();
-    policy.experiment = Some(ParticipationTermsV1 {
-        campaign: [1; 32],
-        cutoff: 2,
-        slot,
-        maturity: slot + 20,
-        withdrawal_delay: 4,
-        registration_floor: 100,
-        election_floor: 150,
-        tenure: 2,
-        required_services: 1,
-        backing_terms: [2; 32],
-        invitations: 8,
-        alternates: 2,
-        cohort_floor: 4,
-        costs: ServiceCostsV1 {
-            time: 100,
-            relief: 50,
-            access: 10,
-            travel: 20,
-            translation: 20,
-        },
-        advance: 100,
-        seal_from: slot + 4,
-        service_end: slot + 17,
-        erase_from: slot + 18,
-        panel: PanelRuleV1::Binding,
-    });
+    policy.experiment = Some(campaign(2, slot));
     let registrar = policy.registrar.account.clone();
     let mut civic = CivicStateV1::new(policy).unwrap();
     let before = civic.clone();

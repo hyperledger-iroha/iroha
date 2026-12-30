@@ -47,6 +47,8 @@ structure State where
   admits : Nat → Bool
   /-- Runtime proposer of the authenticated, activated network bootstrap plan. -/
   bootstrapProposer : Option AccountId := none
+  /-- Canonical request digests under the operation keys of world.economic_records. -/
+  economicReceipts : Nat → Option Nat := fun _ => none
   /-- Projections of economic_authority for the stored proposal and public record. -/
   economicEligible : Nat → AccountId → Bool := fun _ _ => false
   findingMatches : Attempt → Nat → Nat → Bool := fun _ _ _ => false
