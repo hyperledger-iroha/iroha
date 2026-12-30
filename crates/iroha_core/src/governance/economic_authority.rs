@@ -280,6 +280,11 @@ pub(crate) fn admit(
     if &mandate.root != state.network_id().as_bytes() || !head_matches(head, &mandate) {
         return Err(refused(RefusalV1::Stale));
     }
+    proposal
+        .motion
+        .action
+        .check_enrollment(&mandate, state.block_height())
+        .map_err(refused)?;
     currency(&*state.world, &mandate, proposal.motion.action)?;
     check_recusals(
         |id| producer_finance::transaction_mandate(&state.world, id),

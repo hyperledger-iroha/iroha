@@ -500,3 +500,83 @@ fn i17_a_zero_cash_appeal_keeps_paid_administration_through_termination() {
     assert_eq!(book.totals.custody, 0);
     assert!(book.administrator.is_none());
 }
+
+#[test]
+fn i01_compelled_hearing_can_receive_its_budget_after_review() {
+    let (m, mut civic) = setup();
+    let mut b = Book::new(&m).unwrap();
+    administer(&mut b, &m.manager, ActionV1::FundAdministration).unwrap();
+    let filing = FilingV1 {
+        principal: actor(10),
+        speaker: actor(11),
+        borrower: actor(10),
+        underwriter: actor(12),
+        custodian: actor(13),
+        attestor: actor(14),
+        evidence: [55; 32],
+    };
+    let case = digest(&filing).unwrap();
+    let petition = |step| CivicActionV1::Petition(PetitionCommandV1 { case, step });
+    let reason = [49; 32];
+    let endorse = petition(PetitionStepV1::OrderHearing(
+        digest(&(case, reason)).unwrap(),
+    ));
+    let mut actions = Vec::new();
+    for i in 10..=14 {
+        let row = AccreditationV1 {
+            holder: officer(i),
+            subject: [i; 32],
+            evidence: [i; 32],
+            service_eligible: true,
+            completed_services: 2,
+            delegate: None,
+            valid_through: 700,
+        };
+        actions.extend([
+            (20, 14, CivicActionV1::Accredit(row.clone())),
+            (i, 14, CivicActionV1::Accept(row.clone())),
+            (21, 14, CivicActionV1::Confirm(row)),
+        ]);
+    }
+    let end = m.review;
+    actions.extend([
+        (10, end, petition(PetitionStepV1::File(Box::new(filing)))),
+        (10, end + 1, petition(PetitionStepV1::Appeal(reason))),
+        (23, end + 2, endorse.clone()),
+        (25, end + 4, CivicActionV1::FundInvestigations(30)),
+        (24, end + 5, endorse.clone()),
+    ]);
+    for (who, h, action) in actions {
+        if h == end + 4 {
+            assert_eq!(
+                civic.apply(&actor(24), h - 1, endorse.clone()),
+                Err(R::Capacity)
+            );
+        }
+        let op = request(&m, b.revision, ActionV1::Civic(frame(&action).unwrap()));
+        let had_service = civic.outstanding_obligations();
+        let signer = actor(who);
+        let outcome = Some(civic.apply(&signer, h, action).unwrap());
+        let result = apply_entry(
+            &mut b,
+            &m,
+            &signer,
+            &op,
+            None,
+            h,
+            CivicStep {
+                had_service,
+                outcome,
+            },
+        );
+        let accepted = result.unwrap_or_else(|e| panic!("refused at height {h}: {e:?}"));
+        if h == end + 4 {
+            assert_eq!(accepted.cash, vec![Cash::Lock(30)]);
+        }
+    }
+    assert_eq!(
+        civic.petition_status(case).unwrap().phase,
+        PetitionPhaseV1::Hearing
+    );
+    assert_eq!(b.civic_balance, 30);
+}

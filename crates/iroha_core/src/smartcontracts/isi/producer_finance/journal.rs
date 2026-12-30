@@ -165,6 +165,7 @@ pub(super) fn apply_entry(
 pub(super) struct Replay {
     pub(super) book: Book,
     pub(super) loans: BTreeMap<Id, Loan>,
+    pub(super) origins: BTreeMap<Id, reads::MandateSummaryV1>,
     pub(super) civic: Option<CivicStateV1>,
     height: u64,
 }
@@ -177,6 +178,7 @@ impl Replay {
         Ok(Self {
             book: Book::new(first)?,
             loans: BTreeMap::new(),
+            origins: BTreeMap::from([(first.id()?, reads::MandateSummaryV1::new(first)?)]),
             civic: first
                 .civic_policy
                 .as_deref()
@@ -191,7 +193,9 @@ impl Replay {
             return Err(R::Stale);
         }
         auth.validate(m)?;
+        let origin = reads::MandateSummaryV1::new(m)?;
         self.book.successor(auth, m)?;
+        self.origins.insert(origin.mandate, origin);
         self.height = auth.activated_at;
         Ok(())
     }
@@ -255,6 +259,9 @@ impl Replay {
             self.civic = Some(row);
         }
         if let Some(order) = applied.order {
+            let previous = self.origins.get(&op.mandate).ok_or(R::Evidence)?;
+            let row = origin::post(previous, m, op, &order, self.book.totals, next.totals)?;
+            self.origins.insert(op.mandate, row);
             self.loans.insert(op.business, order);
         }
         self.book = next;

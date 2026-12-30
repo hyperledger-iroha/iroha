@@ -136,11 +136,15 @@ fn fixture(mut terms: MandateV1, mintable: Mintable) -> (State, MandateV1) {
     assert!(installed(tx.world.runtime_selection()));
     assert!(has_completion(&*tx.world));
     assert!(!parliament_ballot_qualified_v1());
-    // Legal authority is deliberately absent. These three rows are solely the
+    // Legal authority is deliberately absent. These four rows are solely the
     // initial data needed by the servicing handler in this isolated transaction.
     let id = terms.id().unwrap();
     for (name, value) in [
         (key("terms", id), encode(&terms).unwrap()),
+        (
+            key("origin", id),
+            encode(&reads::MandateSummaryV1::new(&terms).unwrap()).unwrap(),
+        ),
         (
             key("book", terms.facility),
             encode(&Book::new(&terms).unwrap()).unwrap(),
@@ -268,7 +272,7 @@ fn i18_failed_transaction_returns_the_debit_and_discards_every_new_index() {
         assert!(!has_live(&tx.world));
         assert!(!retained_account(&tx.world, &m.manager));
         assert!(tx.world.accounts().get(&m.custody()).is_none());
-        assert_eq!(tx.world.economic_records.len(), 3);
+        assert_eq!(tx.world.economic_records.len(), 4);
         assert!(receipt(&*tx.world, fund.operation).unwrap().is_none());
         check_balances(&*tx.world, &m, &opening(), TotalsV1::default());
     }
@@ -277,6 +281,57 @@ fn i18_failed_transaction_returns_the_debit_and_discards_every_new_index() {
         dispatch(&state, 11, &m.manager, &fund),
         Err(refusal(R::Duplicate))
     );
+}
+
+#[test]
+fn i18_application_requires_the_bound_origin_before_publication() {
+    let (state, m) = fixture(sample_mandate(), Mintable::Not);
+    let fund = facility_op(&m, 200, 0, ActionV1::FundAdministration);
+    dispatch(&state, 10, &m.manager, &fund).unwrap();
+    let c = order(&m);
+    let apply = OperationV1 {
+        business: c.order,
+        ..facility_op(&m, 201, 0, ActionV1::Apply(c.clone()))
+    };
+    let id = m.id().unwrap();
+    let mut expected = opening();
+    expected.remove(&m.manager);
+    for corruption in 0..4 {
+        let mut block = at(&state, 11);
+        let mut tx = block.transaction_for_callback_testing();
+        let mut row = reads::MandateSummaryV1::new(&m).unwrap();
+        match corruption {
+            0 => {
+                tx.world.economic_records.remove(key("origin", id));
+            }
+            other => {
+                match other {
+                    1 => row.facility = [98; 32],
+                    2 => row.mandate = [99; 32],
+                    _ => row.outcomes.live = 1,
+                }
+                tx.world
+                    .economic_records
+                    .insert(key("origin", id), encode(&row).unwrap());
+            }
+        }
+        assert_eq!(mandate_summary(&*tx.world, id), Err(R::Evidence));
+        let instruction: InstructionBox = ExecuteEconomicOperationV1::new(&apply).unwrap().into();
+        assert_eq!(
+            instruction.execute(&c.producer, &mut tx),
+            Err(refusal(R::Evidence))
+        );
+        assert!(receipt(&*tx.world, apply.operation).unwrap().is_none());
+        assert!(order_status(&*tx.world, c.order, 11).unwrap().is_none());
+        assert!(tx.world.economic_records.get(&due_key(&c)).is_none());
+        let before = receipt(&*tx.world, fund.operation).unwrap().unwrap().totals;
+        check_balances(&*tx.world, &m, &expected, before);
+    }
+    // Discarded overlays must not consume the operation or duplicate a filing.
+    dispatch(&state, 11, &c.producer, &apply).unwrap();
+    let view = state.view();
+    let counts = mandate_summary(view.world(), id).unwrap().unwrap().outcomes;
+    assert_eq!((counts.filed, counts.live), (1, 1));
 }
 
 #[test]
@@ -322,6 +377,7 @@ fn servicing_remains_executable_without_admitting_new_custody() {
     use crate::runtime::obligations::{Step, step};
     use ActionV1 as Action;
     use civic::{CivicActionV1 as Civic, ServiceActionV1 as Service};
+    use guidance::SettlementChangeV1::{Cancel, Consent, Finalize};
     use iroha_data_model::runtime::definition::{RestrictionEntryV1, RestrictionV1};
 
     let (state, m) = fixture(sample_mandate(), Mintable::Not);
@@ -348,6 +404,12 @@ fn servicing_remains_executable_without_admitting_new_custody() {
         &facility_op(&m, 200, 0, Action::FundAdministration),
     )
     .unwrap();
+    {
+        // The live administration reserve alone cannot authorize continuation.
+        let mut block = at(&state, 11);
+        let tx = block.transaction();
+        assert_eq!(step(&instruction(outside(40, Consent)), &tx.world), None);
+    }
     let apply = OperationV1 {
         business: c.order,
         ..facility_op(&m, 201, 0, Action::Apply(c.clone()))
@@ -370,11 +432,16 @@ fn servicing_remains_executable_without_admitting_new_custody() {
         (Action::Civic(vec![1, 2]), None),
         (Action::Subscribe, Some(Step::Continue)),
         (Action::Deposit, Some(Step::Continue)),
+        (outside(40, Consent), Some(Step::Continue)),
+        (outside(41, pledge(70, 60, 6400)), Some(Step::Continue)),
+        (outside(42, Finalize), Some(Step::Continue)),
+        (outside(43, Cancel), Some(Step::Complete)),
         (Action::Refuse([9; 32]), Some(Step::Complete)),
         (Action::Release([10; 32]), Some(Step::Complete)),
         (Action::CloseAdministration, Some(Step::Complete)),
         (Action::Expire, Some(Step::Complete)),
         (Action::Repay(1), Some(Step::Complete)),
+        (Action::WaiveFee(1), Some(Step::Complete)),
         (
             Action::Dispute {
                 claim: [5; 32],
@@ -774,6 +841,20 @@ fn lifecycle(trial: Trial) {
             accounts.include(order, &m).unwrap();
         }
         accounts.check(&replay.book).unwrap();
+        let row = mandate_summary(world, op.mandate).unwrap().unwrap();
+        assert_eq!(Some(&row), replay.origins.get(&op.mandate));
+        accounts
+            .check_amounts(row.totals, row.outcomes.live, 0, row.funding)
+            .unwrap();
+        assert_eq!(row.totals.administration, 0);
+        assert_eq!(
+            row.totals.custody + result.totals.administration,
+            result.totals.custody
+        );
+        assert_eq!(
+            row.outcomes.impaired,
+            u64::from(replay.loans.values().any(|l| l.stage == StageV1::Impaired))
+        );
         for leg in legs {
             match leg {
                 Cash::Lock(n) => *expected.get_mut(&signer).unwrap() -= n,
@@ -787,6 +868,11 @@ fn lifecycle(trial: Trial) {
     let world = view.world();
     let status = order_status(world, c.order, end).unwrap().unwrap();
     assert_eq!(status.stage, StageV1::Closed);
+    let row = mandate_summary(world, c.mandate).unwrap().unwrap();
+    assert_eq!(row.outcomes.filed, 1);
+    assert_eq!(row.outcomes.live, 0);
+    assert_eq!(row.outcomes.repaid, u64::from(!defaulted));
+    assert_eq!(row.outcomes.recovered, u64::from(defaulted));
     let fee = if defaulted { 0 } else { 40 };
     assert_eq!(
         (status.fees_paid, status.outstanding, status.arrears),

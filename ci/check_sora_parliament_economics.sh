@@ -24,7 +24,11 @@ python3 -B pytests/test_parliament_decision_examples.py
 python3 -B pytests/test_parliament_reserve_examples.py
 python3 -B pytests/test_parliament_economic_wire.py
 python3 -B pytests/test_parliament_pilot.py
+python3 -B pytests/test_parliament_funded_ledger.py
 python3 -B pytests/test_parliament_stress.py
+# The SDKs consume these exact signed-read response frames, including the
+# deliberately mismatched subjects. Check the Rust projection before publishing.
+cargo run --locked -p iroha_data_model --example economic_read_vectors -- --check
 python3 -B scripts/parliament_pilot.py > "$scratch/pilot.json"
 python3 -B scripts/parliament_stress.py "$@" > "$scratch/stress.json"
 

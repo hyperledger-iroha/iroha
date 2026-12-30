@@ -41,7 +41,9 @@ pub(super) use bindings::retained_account;
 mod book;
 mod journal;
 mod loan;
+mod origin;
 use journal::{Applied, Entry, apply_entry, entry_key};
+pub use origin::mandate_summary;
 mod restore;
 pub(crate) use restore::validate_restore;
 #[cfg(test)]
@@ -361,7 +363,15 @@ pub(crate) fn enact(
         }
         None => return Err(R::Stale),
     };
+    let origin_key = key("origin", auth.mandate);
+    if world.economic_records.get(&origin_key).is_some() {
+        return Err(R::Duplicate);
+    }
     let mut writes = vec![
+        (
+            origin_key,
+            encode_transaction(world, &reads::MandateSummaryV1::new(m)?)?,
+        ),
         (key("book", m.facility), encode_transaction(world, &book)?),
         (key("terms", auth.mandate), encode_transaction(world, m)?),
         (
@@ -441,6 +451,7 @@ fn completion(action: &ActionV1) -> bool {
         | Expire
         | Repay(_)
         | PayFee
+        | WaiveFee(_)
         | Workout(_)
         | WriteOff(_)
         | Recover { .. }
@@ -490,7 +501,17 @@ pub(crate) fn obligation_step(
         return Some(Step::Complete);
     }
     match op.action {
-        Quote(_) | Choose(_) | Approve { .. } | Subscribe | Reserve | Deposit | Start => {
+        // An existing order can still need external cover before Start or
+        // Release. Only Cancel qualified as completion above. A new pledge
+        // may advance admitted work, but cannot run under completion-only.
+        Quote(_)
+        | Choose(_)
+        | Approve { .. }
+        | Subscribe
+        | Reserve
+        | Deposit
+        | Start
+        | Settlement { .. } => {
             world.economic_records.get(&key("order", op.business))?;
             Some(Step::Continue)
         }
@@ -636,6 +657,7 @@ fn prepare(state: &StateTransaction<'_, '_>, a: &AccountId, op: &OperationV1) ->
     if let Some(loan) = &previous {
         before.order(loan, &m)?;
     }
+    let prior_totals = b.totals;
     let expected_civic = civic.as_ref().map(|(_, balance)| *balance);
     let Applied {
         receipt,
@@ -667,6 +689,12 @@ fn prepare(state: &StateTransaction<'_, '_>, a: &AccountId, op: &OperationV1) ->
         writes.push((key("vintage", op.operation), encode_transaction(world, x)?));
     }
     if let Some(loan) = order {
+        let ledger = read_transaction(world, "origin", op.mandate)?.ok_or(R::Evidence)?;
+        let updated = origin::post(&ledger, &m, op, &loan, prior_totals, b.totals)?;
+        writes.push((
+            key("origin", op.mandate),
+            encode_transaction(world, &updated)?,
+        ));
         after.order(&loan, &m)?;
         if matches!(op.action, Apply(_)) {
             writes.push((due_key(&loan.c), encode_transaction(world, &op.business)?));

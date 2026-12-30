@@ -1,7 +1,7 @@
 //! Wire and policy boundaries for civic access.
 
 use super::*;
-use crate::governance::economics::{frame, read_frame, tests::check_copy_frame};
+use crate::governance::economics::{frame, read_frame, sample_mandate, tests::check_copy_frame};
 
 fn account(i: u8) -> AccountId {
     let key = iroha_crypto::KeyPair::try_from_seed(vec![i; 32], iroha_crypto::Algorithm::Ed25519)
@@ -113,9 +113,8 @@ fn commands_are_bounded_nominal_records() {
     assert!(CivicActionV1::from_frame(&frame(&ServiceActionV1::Seal).unwrap()).is_err());
 }
 
-#[test]
-fn term_bounds_disjoint_officers_and_receipts() {
-    let mut terms = ParticipationTermsV1 {
+fn participation_policy() -> CivicPolicyV1 {
+    let terms = ParticipationTermsV1 {
         campaign: [1; 32],
         cutoff: 2,
         slot: 3,
@@ -142,15 +141,13 @@ fn term_bounds_disjoint_officers_and_receipts() {
         erase_from: 21,
         panel: PanelRuleV1::Binding,
     };
-    assert_eq!(terms.prefunding(), Ok(2000));
-    let mut reviewers = vec![officer(4), officer(5)];
+    let mut reviewers = vec![officer(14), officer(15)];
     reviewers.sort_by(|a, b| a.account.cmp(&b.account));
-    check_copy_frame(terms);
-    let mut policy = CivicPolicyV1 {
+    CivicPolicyV1 {
         escrow: account(6),
-        registrar: officer(1),
-        auditor: officer(2),
-        agenda: officer(3),
+        registrar: officer(11),
+        auditor: officer(12),
+        agenda: officer(13),
         reviewers,
         review_quorum: 2,
         threshold: 2,
@@ -163,7 +160,75 @@ fn term_bounds_disjoint_officers_and_receipts() {
         investigation_treasury: officer(9),
         procedure: [17; 32],
         experiment: Some(terms),
+    }
+}
+
+#[test]
+fn mandate_and_successor_keep_personal_substitution_inside_intake() {
+    let mut m = sample_mandate();
+    let mut policy = participation_policy();
+    policy.escrow = m.custody();
+    let t = policy.experiment.as_mut().unwrap();
+    m.starts = t.cutoff;
+    m.review = t.maturity;
+    // Servicing and erasure remain possible beyond the mandate's sunset.
+    t.service_end = m.expires + 1;
+    t.erase_from = t.service_end + 1;
+    m.civic_policy = Some(frame(&policy).unwrap());
+    let id = m.id().unwrap();
+
+    m.starts += 1;
+    assert_eq!(m.validate(), Err(RefusalV1::InvalidTerms));
+    m.starts -= 1;
+    m.review -= 1;
+    assert_eq!(m.validate(), Err(RefusalV1::InvalidTerms));
+    m.sequence += 1;
+    m.predecessor = Some(id);
+    assert_eq!(m.id(), Err(RefusalV1::InvalidTerms));
+    m.review += 1;
+    assert_ne!(m.id().unwrap(), id);
+}
+
+#[test]
+fn c1_grant_requires_a_remaining_enrollment_block_but_servicing_can_continue() {
+    use crate::governance::{
+        economics::{AuthorizationV1, authority::EconomicActionV1},
+        types::GovernanceAttemptId,
     };
+    let mut policy = participation_policy();
+    let mut m = sample_mandate();
+    m.starts = policy.experiment.unwrap().cutoff;
+    policy.escrow = m.custody();
+    m.civic_policy = Some(frame(&policy).unwrap());
+    let mut auth = AuthorizationV1 {
+        root: m.root,
+        facility: m.facility,
+        sequence: m.sequence,
+        mandate: m.id().unwrap(),
+        predecessor: None,
+        action: EconomicActionV1::Grant,
+        attempt: GovernanceAttemptId::new([62; 32]),
+        certificate: [61; 32],
+        activated_at: m.starts,
+    };
+    assert_eq!(auth.validate(&m), Ok(()));
+    auth.activated_at += 1;
+    assert_eq!(auth.validate(&m), Err(RefusalV1::Expired));
+    m.sequence += 1;
+    m.predecessor = Some(auth.mandate);
+    auth.action = EconomicActionV1::Terminate;
+    auth.sequence = m.sequence;
+    auth.predecessor = m.predecessor;
+    auth.mandate = m.id().unwrap();
+    assert_eq!(auth.validate(&m), Ok(()));
+}
+
+#[test]
+fn term_bounds_disjoint_officers_and_receipts() {
+    let mut policy = participation_policy();
+    let mut terms = policy.experiment.unwrap();
+    assert_eq!(terms.prefunding(), Ok(2000));
+    check_copy_frame(terms);
     assert_eq!(policy.validate(), Ok(()));
     roundtrip(&policy);
     policy.agenda.group = policy.auditor.group;

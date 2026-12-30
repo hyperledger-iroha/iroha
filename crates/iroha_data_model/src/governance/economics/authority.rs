@@ -51,6 +51,23 @@ pub enum EconomicActionV1 {
 }
 
 impl EconomicActionV1 {
+    /// A grant must leave time to enroll in the fixed campaign. Check the
+    /// inclusive deadline both before inviting citizens and on activation.
+    /// Later revisions must still be able to service the original experiment.
+    ///
+    /// # Errors
+    /// Returns a decoding refusal or an expired enrollment window.
+    pub fn check_enrollment(self, mandate: &MandateV1, height: u64) -> Result<(), RefusalV1> {
+        if self == EconomicActionV1::Grant
+            && let Some(bytes) = &mandate.civic_policy
+            && let Some(terms) = super::read_frame::<super::civic::CivicPolicyV1>(bytes)?.experiment
+            && height > terms.cutoff
+        {
+            return Err(RefusalV1::Expired);
+        }
+        Ok(())
+    }
+
     /// Whether the motion must traverse two disjoint assemblies and binding citizen assent.
     #[must_use]
     pub const fn constitutional(self) -> bool {
@@ -458,7 +475,7 @@ impl AuthorizationV1 {
         {
             return Err(RefusalV1::Unauthorized);
         }
-        Ok(())
+        self.action.check_enrollment(mandate, self.activated_at)
     }
 }
 

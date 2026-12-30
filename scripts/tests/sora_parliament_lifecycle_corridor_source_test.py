@@ -779,6 +779,10 @@ def validate_economic_corridors(source: str) -> None:
         "transaction.verify_signature()?",
         "finality::certified_block",
         "observer.get_economic_facility(",
+        "observer.get_economic_mandate(",
+        "assert_eq!(origin.network, head.network);",
+        "assert_eq!(origin.height, height);",
+        "assert!(origin.summary.is_none());",
         "observer.get_economic_receipt(",
         "head.head.is_none() && receipt.receipt.is_none()",
     ):

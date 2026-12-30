@@ -284,6 +284,119 @@ fn c6_productive_grant_requires_network_xor_and_selection() {
 }
 
 #[test]
+fn c6_grant_requires_the_first_native_pulse_after_campaign_cutoff() {
+    use crate::{
+        governance::{
+            economic_participation::CivicStateV1, parliament::seed_npos_sortition_cadence_for_tests,
+        },
+        kura::Kura,
+        query::store::LiveQueryStore,
+        state::{State, World},
+    };
+    use iroha_data_model::{
+        block::BlockHeader,
+        governance::economics::{civic::*, frame},
+    };
+
+    let state = State::new_for_testing(
+        World::default(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    let mut block = state.block(BlockHeader::new(
+        std::num::NonZeroU64::new(10).unwrap(),
+        None,
+        None,
+        1_000,
+        0,
+    ));
+    let mut tx = block.transaction();
+    seed_npos_sortition_cadence_for_tests(&mut tx, 20);
+    let mut mandate = sample_mandate();
+    mandate.root = *tx.network_id().as_bytes();
+    let officer = |i: u8| OfficerV1 {
+        account: AccountId::new(
+            iroha_crypto::KeyPair::from_seed(vec![i; 32], iroha_crypto::Algorithm::Ed25519)
+                .public_key()
+                .clone(),
+        ),
+        group: [i; 32],
+    };
+    let mut reviewers = vec![officer(23), officer(24)];
+    reviewers.sort_unstable_by(|a, b| a.account.cmp(&b.account));
+    let mut policy = CivicPolicyV1 {
+        escrow: mandate.custody(),
+        registrar: officer(20),
+        auditor: officer(21),
+        agenda: officer(22),
+        reviewers,
+        review_quorum: 2,
+        threshold: 1,
+        filing_interval: 3,
+        filing_end: mandate.review,
+        decision_blocks: 5,
+        max_deferrals: 1,
+        appeal_blocks: 6,
+        investigation_cost: 30,
+        investigation_treasury: officer(25),
+        procedure: [42; 32],
+        experiment: Some(ParticipationTermsV1 {
+            campaign: [8; 32],
+            cutoff: 11,
+            slot: 19,
+            maturity: 100,
+            withdrawal_delay: 2,
+            registration_floor: 10,
+            election_floor: 10,
+            tenure: 2,
+            required_services: 1,
+            backing_terms: [9; 32],
+            invitations: 4,
+            alternates: 0,
+            cohort_floor: 2,
+            costs: ServiceCostsV1 {
+                time: 1,
+                relief: 1,
+                access: 1,
+                travel: 1,
+                translation: 1,
+            },
+            advance: 1,
+            seal_from: 41,
+            service_end: 51,
+            erase_from: 54,
+            panel: PanelRuleV1::Binding,
+        }),
+    };
+    // Slot 18 is off cadence. Slot 39 is native but skips the first eligible pulse.
+    for slot in [19, 18, 39] {
+        policy.experiment.as_mut().unwrap().slot = slot;
+        mandate.civic_policy = Some(frame(&policy).unwrap());
+        mandate.validate().unwrap();
+        let grant = EconomicActionV1::Grant;
+        grant.check_enrollment(&mandate, tx.block_height()).unwrap();
+        let mut civic = CivicStateV1::new(policy.clone()).unwrap();
+        let runtime = civic.sync_pulse(&tx).map(|_| ());
+        // Admission and G3 share this live World check. They must never accept
+        // a campaign whose very first enrollment would already be refused.
+        let result = currency(&*tx.world, &mandate, grant);
+        if slot == 19 {
+            assert_eq!(runtime, Ok(()));
+            result.unwrap();
+        } else {
+            assert_eq!(runtime, Err(RefusalV1::InvalidTerms));
+            assert!(
+                matches!(
+                    result,
+                    Err(ExecutionAttemptError::Rejected(e)) if e == invalid("InvalidTerms")
+                ),
+                "campaign slot {slot} must be refused"
+            );
+        }
+    }
+}
+
+#[test]
 fn c6_lapsed_upgrade_cannot_authorize_a_motion() {
     use ChangeSetStatusV1 as S;
     assert_eq!(require_activation(None, 5), Err(RefusalV1::Pending));

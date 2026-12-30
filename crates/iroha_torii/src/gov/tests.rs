@@ -84,6 +84,7 @@ fn first_release_capabilities_expose_only_attempt_based_parliament() {
         .expect("capability route projection end")];
     assert!(capabilities.contains("/v1/gov/ballots/plain"));
     assert!(capabilities.contains("/v1/gov/economics/facilities/{id}"));
+    assert!(capabilities.contains("/v1/gov/economics/mandates/{id}"));
     assert!(capabilities.contains("/v1/gov/economics/orders/{id}"));
     assert!(capabilities.contains("/v1/gov/economics/receipts/{id}"));
     assert!(capabilities.contains("/v1/gov/economics/facilities/{id}/participation/me"));

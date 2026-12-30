@@ -308,9 +308,14 @@ impl MandateV1 {
             {
                 return Err(RefusalV1::Conflict);
             }
-            if policy.experiment.as_ref().is_some_and(|t| {
-                t.cutoff < self.starts || t.slot > self.expires || t.cutoff >= t.slot
-            }) {
+            // The only personal substitution block is maturity. Like enrollment
+            // it needs open intake, including under a successor. The validated
+            // cutoff < slot < maturity also puts the draw inside this window.
+            // Service claims and returns may outlive intake.
+            if policy
+                .experiment
+                .is_some_and(|t| t.cutoff < self.starts || t.maturity > self.review)
+            {
                 return Err(RefusalV1::InvalidTerms);
             }
             if policy.escrow != self.custody() {

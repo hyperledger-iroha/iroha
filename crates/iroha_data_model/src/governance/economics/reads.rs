@@ -6,13 +6,17 @@ use super::{
     StageV1, TotalsV1,
     authority::EconomicActionV1,
     civic::{
-        CivicReceiptV1, MAX_MATERIALS, ParticipationReportV1, PetitionStatusV1, PublicationV1,
+        CivicReceiptV1, MAX_MATERIALS, ParticipationReportV1, PetitionPhaseV1, PetitionStatusV1,
+        PublicationV1,
     },
     guidance::{BASIS, CapitalResultV1, RegimeV1},
     read_frame,
 };
 use crate::{NetworkId, account::AccountId};
 use norito::codec::{Decode, Encode};
+
+mod mandate;
+pub use mandate::{ApplicationOutcomesV1, MandateReadV1, MandateSummaryV1};
 
 /// Committed review record. The public evidence references exclude the
 /// identities of applicants, supporters and authors, and all private claims.
@@ -25,6 +29,40 @@ pub struct DocketV1 {
     pub evidence: Id,
     /// Public commitments and their relationships in publication order.
     pub materials: Vec<PublicationV1>,
+    /// Exact record whose availability the auditor attested. A later
+    /// publication clears this field until the new record is attested.
+    pub attested_root: Option<Id>,
+}
+
+// The journal records the proposed remedy from the first endorsement.
+// A partial endorsement, even if later withdrawn, is not an order.
+fn public_petition_status(mut status: PetitionStatusV1) -> PetitionStatusV1 {
+    if !matches!(
+        status.phase,
+        PetitionPhaseV1::Hearing | PetitionPhaseV1::Closed
+    ) {
+        status.order = None;
+    }
+    status
+}
+
+impl DocketV1 {
+    /// Project public materials and the current availability attestation.
+    /// Only an order that reached quorum appears in the public status.
+    #[must_use]
+    pub fn project(
+        status: PetitionStatusV1,
+        evidence: Id,
+        materials: Vec<PublicationV1>,
+        attested_root: Option<Id>,
+    ) -> Self {
+        Self {
+            status: public_petition_status(status),
+            evidence,
+            materials,
+            attested_root,
+        }
+    }
 }
 
 /// Public progress of one dated petition.
@@ -55,6 +93,17 @@ impl PetitionReadV1 {
                     && d.status.received <= self.height
                     && d.materials.len() <= MAX_MATERIALS
                     && d.evidence != [0; 32]
+                    && match d.attested_root {
+                        None => d.status.phase != PetitionPhaseV1::Closed,
+                        Some(root) => {
+                            matches!(
+                                d.status.phase,
+                                PetitionPhaseV1::Hearing | PetitionPhaseV1::Closed
+                            ) && root != [0; 32]
+                                && root == d.status.record
+                                && !d.materials.is_empty()
+                        }
+                    }
             })
     }
 }
@@ -290,6 +339,72 @@ pub struct ExposureV1 {
 /// deducted from custody at the observed revision.
 pub type FacilitySummaryV1 = (MandateV1, EconomicActionV1, TotalsV1, u64, ExposureV1);
 
+impl TotalsV1 {
+    fn junior_open(&self, funding: FundingV1) -> Result<u64, RefusalV1> {
+        if funding != FundingV1::Productive {
+            return if self.junior_released == 0 && self.junior_undrawn == 0 {
+                Ok(0)
+            } else {
+                Err(RefusalV1::Evidence)
+            };
+        }
+        let repaid = self
+            .returned
+            .checked_sub(self.junior_recovered)
+            .ok_or(RefusalV1::Evidence)?;
+        self.junior_released
+            .checked_sub(self.junior_lost)
+            .and_then(|remaining| remaining.checked_sub(repaid))
+            .ok_or(RefusalV1::Evidence)
+    }
+
+    /// Reconcile the funded and issued principal of one mandate or an entire
+    /// facility. Recoveries are included in collections of their original rank.
+    ///
+    /// # Errors
+    /// Refuses inconsistent sources, losses, collections, custody or exposure.
+    pub fn validate_principal(&self, funding: FundingV1) -> Result<(), RefusalV1> {
+        let t = self;
+        let n = u128::from;
+        let junior = t.junior_open(funding)?;
+        let (collected, prefunded) = match funding {
+            FundingV1::Productive => {
+                if n(t.issued) + n(t.junior_released) != n(t.released)
+                    || n(t.reserved_issue) + n(t.junior_undrawn) != n(t.undrawn)
+                {
+                    return Err(RefusalV1::Evidence);
+                }
+                (t.retired, t.junior_undrawn)
+            }
+            FundingV1::Subscribed if t.issued == 0 && t.reserved_issue == 0 => {
+                (t.returned, t.undrawn)
+            }
+            _ => return Err(RefusalV1::Evidence),
+        };
+        if t.retired > t.issued
+            || t.recovered > t.realized
+            || t.recovered > collected
+            || t.junior_recovered > t.junior_lost
+            || t.junior_lost > t.junior_released
+            || junior > t.outstanding
+            || t.released.checked_add(t.undrawn).is_none()
+        {
+            return Err(RefusalV1::Evidence);
+        }
+        let senior = n(t.outstanding - junior);
+        let exposure = senior + n(t.undrawn - t.junior_undrawn);
+        // Any reduction of senior risk must be backed by separate first-loss
+        // cash. Unused protection and deposits can leave more cash in custody.
+        if senior + n(collected) + n(t.realized - t.recovered) != n(t.released - t.junior_released)
+            || n(t.at_risk) > exposure
+            || n(t.administration) + n(prefunded) + exposure > n(t.custody) + n(t.at_risk)
+        {
+            return Err(RefusalV1::Evidence);
+        }
+        Ok(())
+    }
+}
+
 /// Public facility amounts and legal authority at one committed revision.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::governance::economics::reads::FacilityHeadV1")]
@@ -366,22 +481,7 @@ impl FacilityHeadV1 {
     /// # Errors
     /// Refuses inconsistent repayment or recovery totals.
     pub fn junior_open(&self) -> Result<u64, RefusalV1> {
-        let t = self.totals;
-        if self.funding != FundingV1::Productive {
-            return if t.junior_released == 0 && t.junior_undrawn == 0 {
-                Ok(0)
-            } else {
-                Err(RefusalV1::Evidence)
-            };
-        }
-        let repaid = t
-            .returned
-            .checked_sub(t.junior_recovered)
-            .ok_or(RefusalV1::Evidence)?;
-        t.junior_released
-            .checked_sub(t.junior_lost)
-            .and_then(|remaining| remaining.checked_sub(repaid))
-            .ok_or(RefusalV1::Evidence)
+        self.totals.junior_open(self.funding)
     }
 
     /// Check the derived exposure balances without altering any historical amount.
@@ -390,16 +490,21 @@ impl FacilityHeadV1 {
     /// Refuses a head with an inconsistent issue, retirement or recovery history.
     pub fn validate_exposure(&self) -> Result<(), RefusalV1> {
         self.unused_authority()?;
-        self.net_unretired()?;
-        self.uncompensated_loss()?;
-        if self.junior_open()? > self.totals.outstanding
-            || self.totals.junior_undrawn > self.totals.undrawn
+        self.totals.validate_principal(self.funding)?;
+        let t = self.totals;
+        let l = self.limits;
+        let n = u128::from;
+        let loss_limit = l
+            .loss
+            .checked_add(l.replenishment)
+            .ok_or(RefusalV1::Evidence)?;
+        if n(t.outstanding) + n(t.undrawn) > n(l.outstanding)
+            || n(t.released) + n(t.undrawn) > n(l.lifetime)
+            || n(t.realized) + n(t.at_risk) > n(loss_limit)
             || self
                 .exposure
                 .guidance
                 .is_some_and(|g| self.funding != FundingV1::Productive || !g.consistent())
-            || self.totals.junior_recovered > self.totals.junior_lost
-            || self.totals.junior_lost > self.totals.junior_released
         {
             return Err(RefusalV1::Evidence);
         }
@@ -525,6 +630,8 @@ pub struct OrderStatusV1 {
     pub recovered: u64,
     /// Servicing fees already paid.
     pub fees_paid: u64,
+    /// Fee explicitly surrendered by the original payee after sunset, never income.
+    pub fee_waived: u64,
     /// Remaining locked first-loss funds, separate from subordinated credit.
     pub protection: u64,
     /// Outstanding junior amount included in total outstanding principal.
@@ -537,6 +644,16 @@ pub struct OrderStatusV1 {
     pub junior_recovered: u64,
     /// Number of foreign claims still awaiting local payment or cancellation.
     pub unresolved_external_claims: u64,
+    /// Milestones awaiting finality, including those without a foreign invoice.
+    pub pending_settlements: u64,
+    /// Recorded final funds or guarantees, including already paid milestones.
+    pub covered_settlements: u64,
+    /// Explicit findings that settlement expired without finality.
+    pub expired_settlements: u64,
+    /// Independently confirmed compensation following uncertain settlement.
+    pub compensated_settlements: u64,
+    /// Unresolved objections, counted independently of settlement status.
+    pub contested_claims: u64,
 }
 
 /// Observation of a specific order, including typed absence.
@@ -557,7 +674,8 @@ impl OrderReadV1 {
     /// Bind a servicing position to its lookup key and the same committed clock.
     ///
     /// # Errors
-    /// Refuses mismatched keys, impossible recoveries and inconsistent arrears.
+    /// Refuses mismatched keys, impossible recoveries, invalid milestone counts
+    /// and inconsistent arrears.
     pub fn project(
         network: NetworkId,
         height: u64,
@@ -566,12 +684,34 @@ impl OrderReadV1 {
     ) -> Result<Self, RefusalV1> {
         if let Some(s) = status {
             let arrears = if height > s.due { s.outstanding } else { 0 };
+            // CommitmentV1 permits sixteen milestones. Each has at most one
+            // finality status. Objections and foreign claims may overlap it.
+            let settlements = u128::from(s.pending_settlements)
+                + u128::from(s.covered_settlements)
+                + u128::from(s.expired_settlements)
+                + u128::from(s.compensated_settlements);
             if s.order != order
+                || (s.fee_waived != 0
+                    && (s.fees_paid != 0
+                        || s.stage != StageV1::Closed
+                        || s.lost != 0
+                        || s.junior_lost != 0
+                        || s.outstanding != 0
+                        || s.undrawn != 0))
                 || s.stage == StageV1::Facility
                 || s.recovered > s.lost
                 || s.junior_open > s.outstanding
                 || s.junior_undrawn > s.undrawn
                 || s.junior_recovered > s.junior_lost
+                || settlements > 16
+                || s.contested_claims > 16
+                || s.unresolved_external_claims > 16
+                || s.stage != StageV1::Working
+                    && (s.pending_settlements != 0 || s.contested_claims != 0)
+                || matches!(
+                    s.stage,
+                    StageV1::Quoting | StageV1::Selected | StageV1::Reserved
+                ) && settlements != 0
                 || s.stage == StageV1::Closed && s.unresolved_external_claims != 0
                 || s.arrears != arrears
             {
@@ -653,7 +793,7 @@ impl ReceiptReadV1 {
                 {
                     return Err(RefusalV1::Evidence);
                 }
-                civic.petition
+                civic.petition.map(public_petition_status)
             } else {
                 None
             };
@@ -763,6 +903,138 @@ mod tests {
     }
 
     #[test]
+    fn principal_reconciles_each_source_and_the_remaining_risk() {
+        let paid = TotalsV1 {
+            released: 100,
+            returned: 65,
+            outstanding: 20,
+            realized: 20,
+            recovered: 5,
+            custody: 14,
+            administration: 4,
+            undrawn: 10,
+            at_risk: 30,
+            ..Default::default()
+        };
+        let funded = |t: TotalsV1| t.validate_principal(FundingV1::Subscribed);
+        assert_eq!(funded(paid), Ok(()));
+        for bad in [
+            TotalsV1 {
+                returned: 64,
+                ..paid
+            },
+            TotalsV1 { issued: 1, ..paid },
+            TotalsV1 { retired: 1, ..paid },
+            TotalsV1 {
+                reserved_issue: 1,
+                ..paid
+            },
+            TotalsV1 {
+                custody: 13,
+                ..paid
+            },
+            TotalsV1 {
+                at_risk: 31,
+                ..paid
+            },
+            // Net figures still add up, but actual collections cannot
+            // include five recovered units if only four ever returned.
+            TotalsV1 {
+                returned: 4,
+                outstanding: 81,
+                ..paid
+            },
+            TotalsV1 {
+                returned: u64::MAX,
+                ..paid
+            },
+        ] {
+            assert_eq!(funded(bad), Err(RefusalV1::Evidence));
+        }
+        let issued = TotalsV1 {
+            issued: 90,
+            retired: 61,
+            returned: 4,
+            junior_released: 10,
+            junior_undrawn: 2,
+            reserved_issue: 8,
+            at_risk: 22,
+            custody: 6,
+            ..paid
+        };
+        let productive = |t: TotalsV1| t.validate_principal(FundingV1::Productive);
+        assert_eq!(productive(issued), Ok(()));
+        for bad in [
+            TotalsV1 {
+                issued: 91,
+                ..issued
+            },
+            TotalsV1 {
+                reserved_issue: 9,
+                ..issued
+            },
+            TotalsV1 {
+                custody: 5,
+                ..issued
+            },
+            TotalsV1 {
+                at_risk: 23,
+                ..issued
+            },
+            TotalsV1 {
+                retired: 4,
+                outstanding: 77,
+                ..issued
+            },
+            TotalsV1 {
+                retired: 54,
+                returned: 11,
+                ..issued
+            },
+        ] {
+            assert_eq!(productive(bad), Err(RefusalV1::Evidence));
+        }
+    }
+
+    #[test]
+    fn protection_cannot_reuse_administration_or_undrawn_funds() {
+        for funding in [FundingV1::Subscribed, FundingV1::Productive] {
+            let mut t = TotalsV1 {
+                administration: 4,
+                undrawn: 100,
+                custody: 104,
+                ..Default::default()
+            };
+            if funding == FundingV1::Productive {
+                t.junior_undrawn = 20;
+                t.reserved_issue = 80;
+            } else {
+                t.custody += 100;
+            }
+            assert_eq!(t.validate_principal(funding), Ok(()));
+            t.custody -= 1;
+            assert_eq!(t.validate_principal(funding), Err(RefusalV1::Evidence));
+            t.at_risk = 1;
+            assert_eq!(t.validate_principal(funding), Ok(()));
+            // Cancellation can reduce exposure before excess protection returns.
+            t.custody += 2;
+            assert_eq!(t.validate_principal(funding), Ok(()));
+        }
+        let mut t = TotalsV1 {
+            custody: u64::MAX,
+            undrawn: u64::MAX,
+            at_risk: u64::MAX,
+            ..Default::default()
+        };
+        assert_eq!(t.validate_principal(FundingV1::Subscribed), Ok(()));
+        t.at_risk -= 1;
+        assert_eq!(
+            t.validate_principal(FundingV1::Subscribed),
+            Err(RefusalV1::Evidence)
+        );
+    }
+
+    #[test]
     fn projections_keep_reserved_issue_paid_losses_and_recoveries_separate() {
         let network = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
             Hash::prehashed([4; 32]),
@@ -810,6 +1082,8 @@ mod tests {
             junior_released: 15,
             junior_lost: 14,
             junior_recovered: 11,
+            administration: h.limits.administration,
+            custody: h.limits.administration + 320,
             ..Default::default()
         };
         assert_eq!(h.validate_exposure(), Ok(()));
@@ -817,12 +1091,46 @@ mod tests {
         assert_eq!(h.net_unretired(), Ok(225));
         assert_eq!(h.uncompensated_loss(), Ok(30));
         assert_eq!(h.junior_open(), Ok(1));
+        let mut exact = h.clone();
+        exact.limits.gross_issue = 425;
+        exact.limits.period_issue = 300;
+        exact.limits.cluster = 320;
+        exact.limits.outstanding = 321;
+        exact.limits.lifetime = 440;
+        exact.limits.loss = 60;
+        assert_eq!(exact.validate_exposure(), Ok(()));
+        for limits in [
+            LimitsV1 {
+                outstanding: 320,
+                ..exact.limits
+            },
+            LimitsV1 {
+                lifetime: 439,
+                ..exact.limits
+            },
+            LimitsV1 {
+                loss: 59,
+                ..exact.limits
+            },
+            LimitsV1 {
+                replenishment: u64::MAX,
+                ..exact.limits
+            },
+        ] {
+            let mut exceeded = exact.clone();
+            exceeded.limits = limits;
+            assert_eq!(exceeded.validate_exposure(), Err(RefusalV1::Evidence));
+        }
         assert_eq!(
             read_frame::<FacilityHeadV1>(&frame(&h).unwrap()).unwrap(),
             h
         );
         h.totals.returned = 12;
         assert_eq!(h.junior_open(), Ok(0));
+        assert_eq!(h.validate_exposure(), Err(RefusalV1::Evidence));
+        h.totals.outstanding -= 1;
+        assert_eq!(h.validate_exposure(), Ok(()));
+        h.totals.outstanding += 1;
         h.totals.returned = 10;
         assert_eq!(h.junior_open(), Err(RefusalV1::Evidence));
         h.totals.returned = 11;
@@ -884,12 +1192,18 @@ mod tests {
             lost: 0,
             recovered: 0,
             fees_paid: 3,
+            fee_waived: 0,
             protection: 40,
             junior_open: 10,
             junior_undrawn: 0,
             junior_lost: 0,
             junior_recovered: 0,
             unresolved_external_claims: 0,
+            pending_settlements: 0,
+            covered_settlements: 1,
+            expired_settlements: 1,
+            compensated_settlements: 1,
+            contested_claims: 0,
         };
         let observe = |height, row| OrderReadV1::project(network, height, order, row);
         assert!(observe(99, None).unwrap().status.is_none());
@@ -900,12 +1214,52 @@ mod tests {
         let view = observe(89, Some(s)).unwrap();
         assert_eq!(view.status.unwrap().stage, StageV1::Current);
         assert_eq!(read_frame::<OrderReadV1>(&frame(&view).unwrap()), Ok(view));
+        let active = OrderStatusV1 {
+            stage: StageV1::Working,
+            pending_settlements: 13,
+            contested_claims: 16,
+            ..s
+        };
+        let pending = observe(89, Some(active)).unwrap();
+        assert_eq!(
+            read_frame::<OrderReadV1>(&frame(&pending).unwrap()),
+            Ok(pending)
+        );
         for invalid in [
             OrderStatusV1 {
                 order: [0; 32],
                 ..s
             },
             OrderStatusV1 { recovered: 1, ..s },
+            OrderStatusV1 { fee_waived: 3, ..s },
+            OrderStatusV1 {
+                pending_settlements: 1,
+                ..s
+            },
+            OrderStatusV1 {
+                contested_claims: 1,
+                ..s
+            },
+            OrderStatusV1 {
+                stage: StageV1::Reserved,
+                ..s
+            },
+            OrderStatusV1 {
+                expired_settlements: 2,
+                ..active
+            },
+            OrderStatusV1 {
+                covered_settlements: u64::MAX,
+                ..active
+            },
+            OrderStatusV1 {
+                contested_claims: 17,
+                ..active
+            },
+            OrderStatusV1 {
+                unresolved_external_claims: 17,
+                ..active
+            },
             OrderStatusV1 {
                 stage: StageV1::Closed,
                 unresolved_external_claims: 1,
@@ -977,6 +1331,111 @@ mod tests {
             read_frame::<PetitionReadV1>(&frame(&observation).unwrap()),
             Ok(observation)
         );
+    }
+
+    #[test]
+    fn petition_reads_distinguish_pending_endorsement_and_exact_attestation() {
+        use crate::governance::economics::{civic::MaterialKindV1 as Kind, digest};
+
+        let network = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
+            Hash::prehashed([9; 32]),
+        ));
+        let case = [1; 32];
+        let appeal = [2; 32];
+        let order = digest(&(case, appeal)).unwrap();
+        let mut status = PetitionStatusV1 {
+            case,
+            received: 10,
+            eligibility: [3; 32],
+            threshold: 2,
+            support: 2,
+            phase: PetitionPhaseV1::Appealed,
+            decision_by: 14,
+            appeal_from: 15,
+            appeal_until: 20,
+            deferrals: Vec::new(),
+            refusal: None,
+            reason: None,
+            appeal: Some(appeal),
+            withdrawal: None,
+            order: Some(order),
+            record: case,
+            unanswered: 0,
+        };
+        let facility = [4; 32];
+        let mut receipt = FacilityReceiptV1 {
+            operation: [5; 32],
+            request: [6; 32],
+            facility,
+            mandate: [7; 32],
+            business: facility,
+            height: 16,
+            revision: 9,
+            stage: StageV1::Facility,
+            totals: TotalsV1::default(),
+            civic: None,
+        };
+        let evidence = [8; 32];
+        let mut docket = DocketV1::project(status.clone(), evidence, Vec::new(), None);
+        assert_eq!(docket.status.order, None);
+        for phase in [PetitionPhaseV1::Appealed, PetitionPhaseV1::Hearing] {
+            status.phase = phase;
+            receipt.civic = Some(
+                frame(&CivicReceiptV1 {
+                    height: receipt.height,
+                    petition: Some(status.clone()),
+                    transfer: None,
+                })
+                .unwrap(),
+            );
+            let view =
+                ReceiptReadV1::project(network, 21, receipt.operation, Some(receipt.clone()))
+                    .unwrap();
+            docket = DocketV1::project(status.clone(), evidence, Vec::new(), None);
+            assert_eq!(
+                docket.status.order,
+                (phase == PetitionPhaseV1::Hearing).then_some(order)
+            );
+            assert_eq!(
+                view.receipt.unwrap().petition.as_ref(),
+                Some(&docket.status)
+            );
+        }
+        let root = [9; 32];
+        docket.status.record = root;
+        docket.attested_root = Some(root);
+        docket.materials = [
+            Kind::Proposal,
+            Kind::Competing,
+            Kind::NoAction,
+            Kind::Investigation,
+            Kind::Translation([10; 32]),
+        ]
+        .into_iter()
+        .zip(10..)
+        .map(|(kind, i)| PublicationV1 {
+            kind,
+            content: [i; 32],
+        })
+        .collect();
+        let mut view = PetitionReadV1 {
+            network,
+            height: 21,
+            facility,
+            case,
+            docket: Some(docket),
+        };
+        assert!(view.matches(&network, facility, case));
+        assert_eq!(
+            read_frame::<PetitionReadV1>(&frame(&view).unwrap()).unwrap(),
+            view
+        );
+        view.docket.as_mut().unwrap().status.record = [99; 32];
+        assert!(!view.matches(&network, facility, case));
+        view.docket.as_mut().unwrap().attested_root = None;
+        assert!(view.matches(&network, facility, case));
+        view.docket.as_mut().unwrap().status.phase = PetitionPhaseV1::Closed;
+        assert!(!view.matches(&network, facility, case));
     }
 
     #[test]

@@ -39,6 +39,7 @@ pub(super) struct Loan {
     pub(super) lost: u64,
     pub(super) recovered: u64,
     pub(super) fees_paid: u64,
+    fee_waived: u64,
     loss: Option<Id>,
     workout: Option<Id>,
 }
@@ -68,7 +69,7 @@ impl Loan {
     // Height determines arrears even if no keeper has opened a workout.
     // Never mutate a loan or create an empty block just to advance its clock.
     pub(super) fn status(&self, facility: Id, height: u64) -> reads::OrderStatusV1 {
-        reads::OrderStatusV1 {
+        let mut status = reads::OrderStatusV1 {
             facility,
             mandate: self.c.mandate,
             order: self.c.order,
@@ -85,26 +86,83 @@ impl Loan {
             lost: self.lost,
             recovered: self.recovered,
             fees_paid: self.fees_paid,
+            fee_waived: self.fee_waived,
             protection: self.protection,
             junior_open: self.junior_open,
             junior_undrawn: self.junior_undrawn,
             junior_lost: self.junior_lost,
             junior_recovered: self.junior_recovered,
-            // Bounded by the validated order schedule. A backed but unpaid
-            // foreign claim remains unresolved until release or cancellation.
-            unresolved_external_claims: self
-                .milestones
-                .values()
-                .map(|row| {
-                    u64::from(
-                        self.stage != StageV1::Closed
-                            && !row.paid
-                            && !row.cancelled
-                            && row.outside.as_ref().is_some_and(|claim| !claim.cancelled()),
-                    )
-                })
-                .sum(),
+            unresolved_external_claims: 0,
+            pending_settlements: 0,
+            covered_settlements: 0,
+            expired_settlements: 0,
+            compensated_settlements: 0,
+            contested_claims: 0,
+        };
+        // At most sixteen milestones. A dispute can overlap any settlement
+        // state. Terminal findings remain visible after the order closes.
+        for row in self.milestones.values() {
+            status.unresolved_external_claims += u64::from(
+                self.stage != StageV1::Closed
+                    && !row.paid
+                    && !row.cancelled
+                    && row.outside.as_ref().is_some_and(|claim| !claim.cancelled()),
+            );
+            status.contested_claims +=
+                u64::from(row.objection.is_some() && row.resolution.is_none());
+            match row.settlement {
+                Some((FinalityV1::Pending, _)) => status.pending_settlements += 1,
+                Some((FinalityV1::Covered, _)) => status.covered_settlements += 1,
+                Some((FinalityV1::Expired, _)) => status.expired_settlements += 1,
+                Some((FinalityV1::Compensated, _)) => status.compensated_settlements += 1,
+                None => {}
+            }
         }
+        status
+    }
+
+    // Only a committed transition can finish an application. Silence is
+    // never counted as a refusal or as evidence of repayment quality.
+    pub(super) fn record_outcome(
+        &self,
+        action: &ActionV1,
+        counts: &mut reads::ApplicationOutcomesV1,
+    ) -> Result<()> {
+        if matches!(action, ActionV1::Apply(_)) {
+            counts.filed = add(counts.filed, 1)?;
+            counts.live = add(counts.live, 1)?;
+        }
+        if self.stage != StageV1::Closed {
+            if matches!(action, ActionV1::WriteOff(_)) {
+                counts.impaired = add(counts.impaired, 1)?;
+            }
+            return Ok(());
+        }
+        counts.live = sub(counts.live, 1)?;
+        let counter = if self.refusals.len() == self.c.providers.len() {
+            &mut counts.refused
+        } else if matches!(action, ActionV1::Decline) {
+            if self.quotes.is_empty() {
+                &mut counts.withdrawn
+            } else {
+                &mut counts.declined
+            }
+        } else if self.loss.is_some() {
+            if matches!(action, ActionV1::Recover { .. }) {
+                counts.impaired = sub(counts.impaired, 1)?;
+                &mut counts.recovered
+            } else {
+                &mut counts.covered
+            }
+        } else if self.milestones.values().any(|row| row.paid) {
+            &mut counts.repaid
+        } else if self.upfront_released {
+            &mut counts.upfront_only
+        } else {
+            &mut counts.lapsed
+        };
+        *counter = add(*counter, 1)?;
+        Ok(())
     }
 
     pub(super) fn retained(&self) -> bool {
@@ -231,6 +289,7 @@ impl Loan {
             lost: 0,
             recovered: 0,
             fees_paid: 0,
+            fee_waived: 0,
             loss: None,
             workout: None,
         })
@@ -324,11 +383,12 @@ impl Loan {
             || (self.loss.is_some()
                 && (self.workout.is_none()
                     || !matches!(self.stage, StageV1::Impaired | StageV1::Closed)))
-            || (self.fees_paid != 0
+            || (self.fees_paid != 0 && self.fee_waived != 0)
+            || ((self.fees_paid != 0 || self.fee_waived != 0)
                 && (self.stage != StageV1::Closed
-                    || self.fees_paid != self.quote()?.fee
+                    || self.fees_paid.max(self.fee_waived) != self.quote()?.fee
                     || self.loss.is_some()
-                    || self.milestones.values().any(|v| v.cancelled)))
+                    || self.milestones.values().any(|v| !v.paid)))
             || (matches!(self.stage, StageV1::Closed | StageV1::Impaired)
                 && (self.outstanding != 0 || self.protection != 0))
             || self
@@ -912,6 +972,19 @@ impl Loan {
                 cash.push(Cash::Pay(self.provider()?.clone(), fee));
                 self.fees_paid = fee;
                 book.totals.fees = add(book.totals.fees, fee)?;
+                self.stage = Closed;
+            }
+            WaiveFee(amount) if t == Current && self.outstanding == 0 => {
+                // Sunset cannot extinguish a creditor's claim. Only the
+                // original payee can relinquish it, for the full quoted fee.
+                require(a, self.provider()?)?;
+                if h <= m.expires && m.sequence > book.extinguished_through {
+                    return Err(R::Pending);
+                }
+                if *amount == 0 || *amount != previous_fee {
+                    return Err(R::InvalidTerms);
+                }
+                self.fee_waived = *amount;
                 self.stage = Closed;
             }
             ActionV1::Workout(evidence) if t == Current && self.outstanding > 0 => {

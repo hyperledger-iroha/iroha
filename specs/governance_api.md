@@ -676,7 +676,7 @@ draft routes refuse that proposal. Opening the attempt requires a signed
 that has selected the producer finance instruction. This binds the attempt
 to the facility, its mandate and the signer's operation identifier.
 
-All six routes require a canonical account signature or witness, have no
+All seven routes require a canonical account signature or witness, have no
 query parameters, and return a single canonical `application/x-norito` frame
 of at most 32,768 bytes. Each response binds the network, committed height
 and exact requested identifiers. Each path parameter is a 32-byte value in
@@ -686,11 +686,17 @@ payment or substitute for a finality proof.
 | Signed GET route | Record in `governance::economics::reads` |
 | --- | --- |
 | `/v1/gov/economics/facilities/{id}` | `FacilityReadV1` carries the current mandate digest, action, review and admission heights, denomination, limits, revision and accumulated amounts. |
+| `/v1/gov/economics/mandates/{id}` | `MandateReadV1` carries financing totals and application counts under one original mandate digest, including servicing after succession. |
 | `/v1/gov/economics/orders/{id}` | `OrderReadV1` carries the original mandate digest, facility, last committed stage, due height, arrears, balances, losses, recovery and fees. Arrears equal outstanding principal strictly after the due height. |
 | `/v1/gov/economics/receipts/{id}` | `ReceiptReadV1` carries one operation outcome. A petition receipt includes its dated status. Civic receipts omit transfer details, request digests and per-operation balances. |
 | `/v1/gov/economics/facilities/{id}/petitions/{case}` | `PetitionReadV1` carries the latest dated docket, evidence digest, appeal dates, outstanding objections and public document commitments in filing order. |
 | `/v1/gov/economics/facilities/{id}/participation` | `ParticipationReadV1` carries aggregate service reports only. `Pending` applies through the last service block, `Capacity` suppresses an undersized cohort and `Closed` indicates no experiment. |
 | `/v1/gov/economics/facilities/{id}/participation/me` | `OwnParticipationReadV1` binds the verified account to its own invitation and current backing. The caller cannot select another account. |
+
+The [Node client](../javascript/iroha_js/README.md#signed-economic-reads)
+returns each signed query's original Norito bytes. The [Rust client](../crates/iroha/src/client/economics.rs)
+decodes the typed response and checks the requested subject and network.
+Both clients bound responses to 32 KiB.
 
 Use `Client::get_own_economic_participation` or
 `iroha app gov economics own-participation --id <facility-id>` to read the
@@ -705,6 +711,32 @@ an unpaid balance. Backing reports principal, personal or pooled funding,
 and the earliest withdrawal height subject to other holds. Neither a
 backing allocation nor an invitation grants a vote.
 
+Use `Client::get_economic_mandate` or `iroha app gov economics mandate --id <mandate-digest>`
+to read a single origination ledger. Starting from the head's mandate, follow
+`predecessor` to the first grant. Compare only observations from the same network
+and committed height. `Client::reconcile_economic_facility` walks this chain
+within an explicit request bound. The CLI command
+`iroha app gov economics reconcile --id <facility-id> --max-mandates 64`
+performs this check and emits the head only on success. A change in committed
+height during traversal fails the check. The observations provide a consistency
+check without certifying the remote State.
+Across versions, sum loan balances in the same asset and
+scale. Add the single facility administration reserve to summed order custody
+to reproduce the head's financial custody. Each mandate's `totals.administration`
+is zero. All versions share facility limits, including any lifetime usage.
+
+Each accepted application counts once in `filed`. Subtract `live` to obtain
+the total of `refused`, `declined`, `withdrawn`, `lapsed`, `upfront_only`,
+`repaid`, `covered` and `recovered`. The `impaired` count is a subset of
+`live`. A closed application counts as refused only if every provider
+expressly refused. Otherwise a producer who declines with an offer counts
+as declined and one who leaves without an offer counts as withdrawn. An
+unfinished application stays live until someone commits its closure.
+Lapse before payment differs from cancellation after an up-front payment.
+Repaid means the actual draws were repaid, even with partial delivery.
+Full coverage at write-off and full collection after a loss remain separate.
+None of these counts measures the quality of a rejection.
+
 The facility head reports unused gross authority after issuance and
 reservations. Net unretired money equals issue less retirement. Uncompensated
 public loss equals realized loss less recovery. Recovery does not replenish
@@ -713,6 +745,10 @@ For productive lending, open junior principal equals junior releases less
 write-offs and ordinary repayments. Later recoveries also return capital
 but cannot reduce open principal again. Each order shows remaining protection
 and counts unresolved external claims without identifying the counterparties.
+The four settlement counts distinguish pending, covered, expired and compensated
+milestones. `contested_claims` counts unresolved objections independently.
+`fee_waived` records a creditor's explicit surrender after sunset. It is
+excluded from `fees_paid` and from earned facility fees.
 The facility exposes open orders, prior-close guidance, carry and dispute
 status. Missing guidance is distinct from a zero budget. The optional
 `guidance.reserves` projection includes regime, credit basis points, signed
@@ -731,11 +767,14 @@ their own revision. An unmatched civic balance or uncovered administrative
 reserve fails the calculation. The signed journal, authorized ledger
 readers and restore logic still account for every asset movement.
 
-Missing records yield an empty `head`, `status`, `receipt` or `docket` in the requested
+Missing records yield an empty `head`, `summary`, `status`, `receipt` or `docket` in the requested
 record. A malformed record fails the query. Public reads omit support lists,
 officer disclosures, individual payments and private documents. Content
 commitments identify materials whose availability the designated auditor
-attests before closing a hearing. Source evidence stays in its originating
+attests before closing a hearing. The public `attested_root` identifies that
+exact docket revision. Another publication clears it. Public receipts and
+dockets omit proposed hearing orders until the panel reaches quorum.
+Source evidence stays in its originating
 data space. The aggregate service read uses the committed view height. Results
 become available after the inclusive claim deadline without a subsequent
 civic transaction. Original invitation cohorts include nonresponses and

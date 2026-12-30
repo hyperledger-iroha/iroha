@@ -38,6 +38,14 @@ impl CivicStateV1 {
         self.cases.get(&case).map(|row| &row.status)
     }
 
+    /// Current docket commitment attested by the auditor. Any further
+    /// publication clears the attestation until the new record is checked.
+    #[must_use]
+    pub fn petition_attested_root(&self, case: Id) -> Option<Id> {
+        let row = self.cases.get(&case)?;
+        row.available.then_some(row.status.record)
+    }
+
     /// Public evidence and alternative proposals, with publication signatures
     /// attributable through their parent operation. No local evidence is exposed.
     #[must_use]
