@@ -155,7 +155,7 @@ theorem reachable_no_economic {env} {start w : World State} (init : NoEconomic e
     | credential h =>
       obtain ⟨a, b, ha, _, _, rfl⟩ := (RegisterCredential.ok_iff ..).1 h
       apply no_economic_store ih
-      exact ih _ _ ha
+      exact ih _ a ha
 
 /-- Reachable registers list exactly their nonterminal attempts, and an attempt keeps its
 identifier, proposal, sequence and operator; its risk tier never drops. -/
