@@ -1396,7 +1396,8 @@ class CoordinatorTests(unittest.TestCase):
         props = {'ActiveState': 'active', 'SubState': 'running', 'ControlPID': '0',
                  'MainPID': '42', 'InvocationID': 'a' * 32, 'NRestarts': '0'}
         recorded = [dict(role=role, public=dict(height=201), systemd=dict(props),
-                         unit_stamp=[1], config_stamp=[2], executable=str(guest.PREVIOUS_DAEMON),
+                         unit_stamp=[1, 2, 0o100600, 0, 0, 1, 3, 4, 5], config_stamp=[2],
+                         executable=str(guest.PREVIOUS_DAEMON),
                          state_root_identity=[3, 4], current_target='installed') for role in guest.ROLES]
         fresh = copy.deepcopy(recorded[0])
         fresh['public']['height'] = 220
@@ -1416,7 +1417,14 @@ class CoordinatorTests(unittest.TestCase):
             observe.assert_called_once_with(plan['units'][0], expected_commit=guest.OLD, minimum_height=201)
             prefix.assert_called_once_with(guest.ROLES[0], checkpoints[0]['kura_tip'])
             barrier.assert_called_once_with(fresh, prior=checkpoints[0])
-            for wrong in (dict(config_stamp=[3]), dict(unit_stamp=[2]), dict(executable='/other'),
+            # A rollback writes the same unit again, as a new file.
+            restored = dict(fresh, unit_stamp=[1, 9, 0o100600, 0, 0, 1, 3, 8, 8])
+            observe.return_value = restored
+            self.assertEqual(guest.bind_completed_cohort(*args), [restored, *recorded[1:]])
+            for wrong in (dict(config_stamp=[3]), dict(executable='/other'),
+                          dict(unit_stamp=[1, 2, 0o100644, 0, 0, 1, 3, 4, 5]),
+                          dict(unit_stamp=[1, 2, 0o100600, 7, 0, 1, 3, 4, 5]),
+                          dict(unit_stamp=[1, 2, 0o100600, 0, 0, 1, 6, 4, 5]),
                           dict(systemd=dict(props, InvocationID='c' * 32))):
                 observe.return_value = dict(fresh, **wrong)
                 with self.subTest(wrong=wrong), self.assertRaises(RuntimeError):

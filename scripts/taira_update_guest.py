@@ -2122,7 +2122,10 @@ def bind_completed_cohort(units, recorded, checkpoints, intent):
         # Recheck the original binary, native status and committed prefix before replay.
         fresh = observe(unit, expected_commit=OLD, minimum_height=old['public']['height'])
         compare_retained_identity(old, fresh)
-        need(old['unit_stamp'] == fresh['unit_stamp'] and old['executable'] == fresh['executable'],
+        # A rollback reinstalls the unit as a new file with the same bytes, which
+        # observe has compared. Its mode, owner, links and size must not change.
+        need(old['unit_stamp'][2:7] == fresh['unit_stamp'][2:7]
+             and old['executable'] == fresh['executable'],
              'restarted predecessor installation changed: ' + role)
         _, _, digest, size = artifact_identity(intent['artifacts'])[0]
         daemon = previous_daemon(role, resolved=True)
