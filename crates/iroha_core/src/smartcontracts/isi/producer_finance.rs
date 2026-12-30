@@ -464,8 +464,8 @@ fn completion(action: &ActionV1) -> bool {
         Settlement { action, .. } => action.is_cancel(),
         Civic(frame) => CivicActionV1::from_frame(frame).is_ok_and(|a| match a {
             CivicActionV1::ReturnInvestigationFunds
-            | CivicActionV1::ReturnSubscription
-            | CivicActionV1::ReleasePersonalBond
+            | CivicActionV1::ReturnSubscription(_)
+            | CivicActionV1::ReleasePersonalBond(_)
             | CivicActionV1::RecordDraw
             | CivicActionV1::CancelReview(_) => true,
             CivicActionV1::Service(s) => {
@@ -495,7 +495,14 @@ pub(crate) fn obligation_step(
     let op = request_frame::<OperationV1>(world, &request.payload, MAX_OPERATION_BYTES).ok()?;
     world.economic_records.get(&key("book", op.facility))?;
     if let Civic(bytes) = &op.action {
-        request_frame::<CivicActionV1>(world, bytes, MAX_CIVIC_COMMAND_BYTES).ok()?;
+        let action = request_frame::<CivicActionV1>(world, bytes, MAX_CIVIC_COMMAND_BYTES).ok()?;
+        if matches!(action, CivicActionV1::FundInvestigations(_)) {
+            world.economic_records.get(&key("service", op.facility))?;
+            let row = read_transaction::<CivicStateV1>(world, "civic", op.facility).ok()??;
+            return row
+                .funds_pending_hearings(&action, None)
+                .then_some(Step::Complete);
+        }
     }
     if completion(&op.action) {
         return Some(Step::Complete);
@@ -592,7 +599,8 @@ fn prepare(state: &StateTransaction<'_, '_>, a: &AccountId, op: &OperationV1) ->
     {
         return Err(R::Stale);
     }
-    if !has_completion(world) && !completion(&op.action) {
+    let admission = has_completion(world);
+    if !matches!(op.action, Civic(_)) && !admission && !completion(&op.action) {
         return Err(R::Closed);
     }
     b.validate()?;
@@ -613,8 +621,9 @@ fn prepare(state: &StateTransaction<'_, '_>, a: &AccountId, op: &OperationV1) ->
     let mut writes = Vec::new();
     let mut removes = Vec::new();
     let mut observation = None;
+    let mut hearing_funding = false;
     let civic = if let Civic(bytes) = &op.action {
-        if b.administrator.is_none() || (!b.administration_ready() && !completion(&op.action)) {
+        if b.administrator.is_none() {
             return Err(R::Closed);
         }
         if bytes.len() > MAX_CIVIC_COMMAND_BYTES {
@@ -625,8 +634,16 @@ fn prepare(state: &StateTransaction<'_, '_>, a: &AccountId, op: &OperationV1) ->
         if before.civic(&row)? != had_service {
             return Err(R::Evidence);
         }
+        let action = request_frame(world, bytes, MAX_CIVIC_COMMAND_BYTES)?;
+        hearing_funding = had_service && row.funds_pending_hearings(&action, Some(h));
+        if (!admission || !b.administration_ready() || !b.admits(h))
+            && !completion(&op.action)
+            && !hearing_funding
+        {
+            return Err(R::Closed);
+        }
         observation = Some(row.sync_pulse(state)?);
-        let outcome = row.apply(a, h, request_frame(world, bytes, MAX_CIVIC_COMMAND_BYTES)?)?;
+        let outcome = row.apply(a, h, action)?;
         service = after.civic(&row)?;
         if service != had_service {
             if service {
@@ -672,6 +689,7 @@ fn prepare(state: &StateTransaction<'_, '_>, a: &AccountId, op: &OperationV1) ->
         h,
         journal::CivicStep {
             had_service,
+            hearing_funding,
             outcome: civic.map(|(outcome, _)| outcome),
         },
     )?;

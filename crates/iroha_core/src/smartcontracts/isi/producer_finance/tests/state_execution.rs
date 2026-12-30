@@ -48,7 +48,7 @@ fn units(n: u64, scale: u32) -> Quantity {
     }
 }
 
-fn fixture(mut terms: MandateV1, mintable: Mintable) -> (State, MandateV1) {
+pub(super) fn fixture(mut terms: MandateV1, mintable: Mintable) -> (State, MandateV1) {
     let npos = SumeragiNposParameters::default();
     let (name, domain) = if terms.funding == FundingV1::Productive {
         // Take the actual network identity from its retained policy, never a
@@ -77,7 +77,8 @@ fn fixture(mut terms: MandateV1, mintable: Mintable) -> (State, MandateV1) {
     .build(&issuer);
     let mut world = World::with_assets(
         domain.map(|d| Domain::new(d).build(&issuer)),
-        (1..=16).map(|i| Account::new(actor(i)).build(&actor(i))),
+        (1..=if terms.civic_policy.is_some() { 25 } else { 16 })
+            .map(|i| Account::new(actor(i)).build(&actor(i))),
         [definition],
         opening().into_iter().map(|(owner, n)| {
             Asset::new(
@@ -114,6 +115,14 @@ fn fixture(mut terms: MandateV1, mintable: Mintable) -> (State, MandateV1) {
         LiveQueryStore::start_test(),
     );
     terms.root = *state.network_id_ref().as_bytes();
+    let civic = terms.civic_policy.as_ref().map(|bytes| {
+        let mut policy: CivicPolicyV1 = read_frame(bytes).unwrap();
+        policy.escrow = terms.custody();
+        policy
+    });
+    if let Some(policy) = &civic {
+        terms.civic_policy = Some(frame(policy).unwrap());
+    }
     {
         let mut block = at(&state, 9);
         let tx = block.transaction();
@@ -156,6 +165,12 @@ fn fixture(mut terms: MandateV1, mintable: Mintable) -> (State, MandateV1) {
     ] {
         tx.world.economic_records.insert(name, value);
     }
+    if let Some(policy) = civic {
+        let row = CivicStateV1::new(policy).unwrap();
+        tx.world
+            .economic_records
+            .insert(key("civic", terms.facility), encode(&row).unwrap());
+    }
     let (next, auth) = change(&terms, EconomicActionV1::Amend, 9);
     assert_eq!(enact(&mut tx.world, &auth, &next), Err(R::Unauthorized));
     assert_eq!(
@@ -172,7 +187,7 @@ fn fixture(mut terms: MandateV1, mintable: Mintable) -> (State, MandateV1) {
     (state, terms)
 }
 
-fn at(state: &State, height: u64) -> StateBlock<'_> {
+pub(super) fn at(state: &State, height: u64) -> StateBlock<'_> {
     let header = BlockHeader::new(
         std::num::NonZeroU64::new(height).unwrap(),
         state.view().latest_block_hash(),
@@ -183,7 +198,12 @@ fn at(state: &State, height: u64) -> StateBlock<'_> {
     state.block(header)
 }
 
-fn dispatch(state: &State, height: u64, signer: &AccountId, op: &OperationV1) -> Execution<()> {
+pub(super) fn dispatch(
+    state: &State,
+    height: u64,
+    signer: &AccountId,
+    op: &OperationV1,
+) -> Execution<()> {
     let instruction: InstructionBox = ExecuteEconomicOperationV1::new(op).unwrap().into();
     let mut block = at(state, height);
     let mut tx = block.transaction_for_callback_testing();
@@ -427,6 +447,7 @@ fn servicing_remains_executable_without_admitting_new_custody() {
     for (action, expected) in [
         (Action::FundAdministration, None),
         (civic(Civic::Subscribe(1)), None),
+        (civic(Civic::FundInvestigations(30)), None),
         (civic(Civic::Service(Service::Fund)), None),
         (civic(Civic::Service(Service::Enroll)), None),
         (Action::Civic(vec![1, 2]), None),
@@ -456,8 +477,14 @@ fn servicing_remains_executable_without_admitting_new_custody() {
             },
             Some(Step::Complete),
         ),
-        (civic(Civic::ReturnSubscription), Some(Step::Complete)),
-        (civic(Civic::ReleasePersonalBond), Some(Step::Complete)),
+        (
+            civic(Civic::ReturnSubscription(m.manager.clone())),
+            Some(Step::Complete),
+        ),
+        (
+            civic(Civic::ReleasePersonalBond(m.manager.clone())),
+            Some(Step::Complete),
+        ),
         (civic(Civic::Service(Service::Refund)), Some(Step::Complete)),
     ] {
         let request = instruction(action);

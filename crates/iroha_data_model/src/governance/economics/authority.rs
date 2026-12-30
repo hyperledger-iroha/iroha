@@ -315,7 +315,7 @@ impl EconomicProposalV1 {
     /// Maximum number of accounts in the published recusal list.
     pub const MAX_RECUSALS: usize = 256;
 
-    /// Derive the complete exclusion list without a proposer-controlled choice of voters.
+    /// Derive the exclusion list for the exact proposed roles, including unaccepted nominees.
     /// The incumbent roles are included even when a transfer changes them.
     ///
     /// # Errors

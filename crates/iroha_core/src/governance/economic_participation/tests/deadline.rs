@@ -45,3 +45,50 @@ fn missed_decision_deadline_allows_panel_hearing_without_party_appeal() {
     assert_eq!(s.unreserved_investigation_cash(), Ok(0));
     assert_eq!(s.escrow_balance(), Ok(30));
 }
+
+#[test]
+fn party_appeal_supersedes_partial_deadline_endorsements() {
+    let (mut s, case) = setup_case(true, None);
+    let step = |step| petition(case, step);
+    s.apply(&account(10), 3, step(Step::File(Box::new(filing()))))
+        .unwrap();
+    let deadline = step(Step::OrderHearing(digest(&(case, 8_u64)).unwrap()));
+    // A missed support threshold or a reasoned refusal is not agenda silence.
+    refuse(&mut s, &account(4), 9, deadline.clone(), Error::Pending);
+    s.apply(&account(16), 4, step(Step::Support)).unwrap();
+    let mut declined = restart(&s);
+    declined
+        .apply(&account(3), 8, step(Step::Refuse([11; 32])))
+        .unwrap();
+    refuse(
+        &mut declined,
+        &account(4),
+        9,
+        deadline.clone(),
+        Error::Pending,
+    );
+    refuse(
+        &mut s,
+        &account(3),
+        9,
+        deadline.clone(),
+        Error::Unauthorized,
+    );
+    s.apply(&account(4), 9, deadline.clone()).unwrap();
+    let mut silent = restart(&s);
+    silent.apply(&account(16), 15, step(Step::Lapse)).unwrap();
+    assert_eq!(restart(&silent).unreserved_investigation_cash(), Ok(30));
+
+    let appeal = [17; 32];
+    s.apply(&account(11), 14, step(Step::Appeal(appeal)))
+        .unwrap();
+    let mut s = restart(&s);
+    assert_eq!(s.petition_status(case).unwrap().order, None);
+    refuse(&mut s, &account(5), 15, deadline, Error::Evidence);
+    let remedy = step(Step::OrderHearing(digest(&(case, appeal)).unwrap()));
+    s.apply(&account(5), 15, remedy.clone()).unwrap();
+    assert_eq!(s.petition_status(case).unwrap().phase, Phase::Appealed);
+    assert_eq!(s.unreserved_investigation_cash(), Ok(30));
+    s.apply(&account(4), 16, remedy).unwrap();
+    assert_eq!(restart(&s).unreserved_investigation_cash(), Ok(0));
+}

@@ -28,6 +28,9 @@ pub(super) struct Applied {
 #[derive(Default)]
 pub(super) struct CivicStep {
     pub(super) had_service: bool,
+    // Derived from the pre-step docket in both execution and replay. Never
+    // supplied by a signer, persisted in a receipt, or accepted from a journal.
+    pub(super) hearing_funding: bool,
     pub(super) outcome: Option<CivicReceiptV1>,
 }
 
@@ -61,7 +64,12 @@ pub(super) fn apply_entry(
         if op.prior != b.revision || &b.terms != m {
             return Err(R::Stale);
         }
+        let servicing = step.had_service
+            && step.hearing_funding
+            && matches!(&op.action, Civic(bytes) if matches!(
+                CivicActionV1::from_frame(bytes), Ok(CivicActionV1::FundInvestigations(_))));
         if !completion(&op.action)
+            && !servicing
             && (!b.admits(h)
                 || (!matches!(op.action, FundAdministration) && !b.administration_ready()))
         {
@@ -221,15 +229,15 @@ impl Replay {
             .as_ref()
             .is_some_and(CivicStateV1::outstanding_obligations);
         let mut next_civic = None;
+        let mut hearing_funding = false;
         let outcome = match (&op.action, &entry.observation) {
             (ActionV1::Civic(bytes), Some(observation)) => {
                 let mut row = self.civic.clone().ok_or(R::Evidence)?;
                 row.replay_pulse(world, network, receipt.height, observation)?;
-                let outcome = row.apply(
-                    &entry.signer,
-                    receipt.height,
-                    CivicActionV1::from_frame(bytes)?,
-                )?;
+                let action = CivicActionV1::from_frame(bytes)?;
+                hearing_funding =
+                    had_service && row.funds_pending_hearings(&action, Some(receipt.height));
+                let outcome = row.apply(&entry.signer, receipt.height, action)?;
                 next_civic = Some(row);
                 Some(outcome)
             }
@@ -246,6 +254,7 @@ impl Replay {
             receipt.height,
             CivicStep {
                 had_service,
+                hearing_funding,
                 outcome,
             },
         )?;

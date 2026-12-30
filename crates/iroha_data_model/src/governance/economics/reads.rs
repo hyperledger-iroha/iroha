@@ -37,10 +37,7 @@ pub struct DocketV1 {
 // The journal records the proposed remedy from the first endorsement.
 // A partial endorsement, even if later withdrawn, is not an order.
 fn public_petition_status(mut status: PetitionStatusV1) -> PetitionStatusV1 {
-    if !matches!(
-        status.phase,
-        PetitionPhaseV1::Hearing | PetitionPhaseV1::Closed
-    ) {
+    if status.hearing_by.is_none() {
         status.order = None;
     }
     status
@@ -884,7 +881,7 @@ mod tests {
             ExposureV1::default(),
         );
         let mut view = FacilityReadV1::project(network, 45, facility, Some(row)).unwrap();
-        let action = CivicActionV1::ReturnSubscription;
+        let action = CivicActionV1::ReturnSubscription(sample_mandate().manager);
         let request = view.civic_operation([12; 32], &action).unwrap();
         assert_eq!(request.business, facility);
         assert_eq!(request.prior, 7);
@@ -1353,6 +1350,8 @@ mod tests {
             decision_by: 14,
             appeal_from: 15,
             appeal_until: 20,
+            review_by: 52,
+            hearing_by: None,
             deferrals: Vec::new(),
             refusal: None,
             reason: None,
@@ -1380,6 +1379,7 @@ mod tests {
         assert_eq!(docket.status.order, None);
         for phase in [PetitionPhaseV1::Appealed, PetitionPhaseV1::Hearing] {
             status.phase = phase;
+            status.hearing_by = (phase == PetitionPhaseV1::Hearing).then_some(48);
             receipt.civic = Some(
                 frame(&CivicReceiptV1 {
                     height: receipt.height,

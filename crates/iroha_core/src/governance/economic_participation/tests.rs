@@ -71,6 +71,7 @@ fn rules() -> CivicPolicyV1 {
         decision_blocks: 5,
         max_deferrals: 1,
         appeal_blocks: 6,
+        completion_blocks: 1_600,
         investigation_cost: 30,
         investigation_treasury: officer(9),
         procedure: [42; 32],
@@ -199,15 +200,8 @@ fn investigation_cash_cannot_escape_the_last_appeal_window() {
         Act::ReturnInvestigationFunds,
         Error::Pending,
     );
-    refuse(
-        &mut s,
-        &account(10),
-        512,
-        Act::ReturnInvestigationFunds,
-        Error::Unauthorized,
-    );
     let receipt = s
-        .apply(&treasury, 512, Act::ReturnInvestigationFunds)
+        .apply(&account(10), 512, Act::ReturnInvestigationFunds)
         .unwrap();
     assert_eq!(
         receipt.transfer,
@@ -487,7 +481,39 @@ fn i01_i06_i08_outsider_can_compel_an_independent_funded_hearing_not_an_award() 
     );
     s.apply(&account(2), 17, step(Step::AttestAvailable(fresh)))
         .unwrap();
+    // The auditor has already approved the unchanged report. Timing out
+    // cannot redirect the attestor's pay or release it to the treasury.
+    let mut delayed = restart(&s);
+    let by = delayed.petition_status(case).unwrap().hearing_by.unwrap();
+    refuse(
+        &mut delayed,
+        &account(90),
+        by,
+        step(Step::Lapse),
+        Error::Pending,
+    );
+    refuse(
+        &mut delayed,
+        &account(2),
+        by + 1,
+        step(Step::Close(fresh)),
+        Error::Expired,
+    );
+    let settled = delayed
+        .apply(&account(90), by + 1, step(Step::Lapse))
+        .unwrap();
+    let mut delayed = restart(&delayed);
+    assert_eq!(public(&delayed).status.phase, Phase::Closed);
+    refuse(
+        &mut delayed,
+        &account(90),
+        by + 2,
+        step(Step::Lapse),
+        Error::Closed,
+    );
     let result = s.apply(&account(2), 17, step(Step::Close(fresh))).unwrap();
+    assert_eq!(settled.transfer, result.transfer);
+    assert_eq!(settled.petition, result.petition);
     let closed = public(&restart(&s));
     assert_eq!(closed.attested_root, Some(fresh));
     assert_eq!(closed.status.order, Some(order));
@@ -646,6 +672,32 @@ fn an_unfunded_appeal_survives_termination_until_lapse_or_voluntary_withdrawal()
     s.apply(&account(10), 9, cmd(Step::Appeal([9; 32])))
         .unwrap();
     refuse(&mut s, &account(16), 10, cmd(Step::Lapse), Error::Pending);
+    let mut abandoned = restart(&s);
+    let by = abandoned.petition_status(case).unwrap().review_by;
+    assert_eq!(by, 9 + s.policy.completion_blocks);
+    let deposit = Act::FundInvestigations(30);
+    assert!(s.funds_pending_hearings(&deposit, Some(by)));
+    assert!(!s.funds_pending_hearings(&deposit, Some(by + 1)));
+    refuse(
+        &mut abandoned,
+        &account(16),
+        by,
+        cmd(Step::Lapse),
+        Error::Pending,
+    );
+    refuse(&mut abandoned, &account(9), by + 1, deposit, Error::Expired);
+    refuse(
+        &mut abandoned,
+        &account(5),
+        by + 1,
+        cmd(Step::OrderHearing([1; 32])),
+        Error::Expired,
+    );
+    let expired = abandoned
+        .apply(&account(16), by + 1, cmd(Step::Lapse))
+        .unwrap();
+    assert_eq!(expired.petition.unwrap().phase, Phase::Lapsed);
+    assert!(!restart(&abandoned).outstanding_obligations());
     refuse(
         &mut s,
         &account(11),
@@ -774,7 +826,7 @@ fn reverse_references_survive_restart_and_end_with_their_obligations() {
     s.apply(&account(11), 6, Act::Service(Service::Enroll))
         .unwrap();
     s.refresh_holds(1_501, |_| false);
-    s.apply(&account(17), 1_501, Act::ReturnSubscription)
+    s.apply(&account(17), 1_501, Act::ReturnSubscription(account(17)))
         .unwrap();
     let mut s = restart(&s);
     assert_eq!(
@@ -836,7 +888,7 @@ fn c1_i12_subscription_has_no_nomination_power_and_substitution_preserves_tenure
         &mut s,
         &sponsor,
         11,
-        Act::ReturnSubscription,
+        Act::ReturnSubscription(sponsor.clone()),
         Error::Pending,
     );
     refuse(&mut s, &sponsor, 12, Act::Subscribe(10_000), Error::Closed);
@@ -902,7 +954,7 @@ fn c1_i12_subscription_has_no_nomination_power_and_substitution_preserves_tenure
         &mut s,
         &sponsor,
         749,
-        Act::ReturnSubscription,
+        Act::ReturnSubscription(sponsor.clone()),
         Error::Pending,
     );
     refuse(
@@ -929,7 +981,9 @@ fn c1_i12_subscription_has_no_nomination_power_and_substitution_preserves_tenure
         Act::SubstitutePersonalBond,
         Error::Duplicate,
     );
-    let release = s.apply(&sponsor, 749, Act::ReturnSubscription).unwrap();
+    let release = s
+        .apply(&sponsor, 749, Act::ReturnSubscription(sponsor.clone()))
+        .unwrap();
     assert_eq!(
         release.transfer,
         Some(transfer(&account(7), &sponsor, 100_000))
@@ -939,7 +993,7 @@ fn c1_i12_subscription_has_no_nomination_power_and_substitution_preserves_tenure
         &mut s,
         &sponsor,
         749,
-        Act::ReturnSubscription,
+        Act::ReturnSubscription(sponsor.clone()),
         Error::Unauthorized,
     );
     let mut s = restart(&s);
@@ -948,12 +1002,13 @@ fn c1_i12_subscription_has_no_nomination_power_and_substitution_preserves_tenure
         &mut s,
         retained,
         751,
-        Act::ReleasePersonalBond,
+        Act::ReleasePersonalBond(retained.clone()),
         Error::Pending,
     );
     let held = s.escrow_balance().unwrap();
     s.refresh_holds(752, |_| false);
-    s.apply(retained, 752, Act::ReleasePersonalBond).unwrap();
+    s.apply(retained, 752, Act::ReleasePersonalBond(retained.clone()))
+        .unwrap();
     assert!(!s.eligible_for_service(retained, 752));
     assert_eq!(s.escrow_balance(), Ok(0));
     assert_eq!(
@@ -1724,12 +1779,43 @@ fn i17_unpublished_hearing_has_a_terminal_deadline() {
         .unwrap();
     s.apply(&account(3), 5, petition(case, Step::Hear)).unwrap();
     let mut s = restart(&s);
+    let by = s.petition_status(case).unwrap().hearing_by.unwrap();
+    assert_eq!(by, 5 + s.policy.completion_blocks);
+    refuse(
+        &mut s,
+        &account(90),
+        by,
+        petition(case, Step::Lapse),
+        Error::Pending,
+    );
+    refuse(
+        &mut s,
+        &account(10),
+        by + 1,
+        petition(
+            case,
+            Step::Publish(PublicationV1 {
+                content: [91; 32],
+                kind: MaterialKindV1::Proposal,
+            }),
+        ),
+        Error::Expired,
+    );
     let receipt = s
         .apply(&account(90), 2_000, petition(case, Step::Lapse))
         .unwrap();
     assert_eq!(receipt.petition.unwrap().phase, Phase::Lapsed);
     assert_eq!(receipt.transfer, None);
     assert_eq!(s.escrow_balance(), Ok(30));
+    let mut s = restart(&s);
+    let refund = s
+        .apply(&account(90), 2_001, Act::ReturnInvestigationFunds)
+        .unwrap();
+    assert_eq!(
+        refund.transfer,
+        Some(transfer(&s.policy.escrow, &account(9), 30))
+    );
+    assert!(!restart(&s).outstanding_obligations());
 }
 
 #[test]
@@ -1738,7 +1824,9 @@ fn i17_nonresponding_subscriber_can_be_repaid_by_a_third_party() {
     let donor = account(17);
     s.apply(&donor, 3, Act::Subscribe(1)).unwrap();
     s.refresh_holds(750, |_| false);
-    let r = s.apply(&account(90), 750, Act::ReturnSubscription).unwrap();
+    let r = s
+        .apply(&account(90), 750, Act::ReturnSubscription(donor.clone()))
+        .unwrap();
     assert_eq!(r.transfer, Some(transfer(&s.policy.escrow, &donor, 1)));
     assert_eq!(restart(&s).escrow_balance(), Ok(0));
 }
@@ -1755,7 +1843,7 @@ fn i17_nonresponding_bond_owner_receives_only_their_released_bond() {
     s.apply(&owner, 749, Act::SubstitutePersonalBond).unwrap();
     s.refresh_holds(751, |_| false);
     let r = s
-        .apply(&account(90), 751, Act::ReleasePersonalBond)
+        .apply(&account(90), 751, Act::ReleasePersonalBond(owner.clone()))
         .unwrap();
     assert_eq!(r.transfer, Some(transfer(&s.policy.escrow, &owner, 10_000)));
     assert_eq!(restart(&s).escrow_balance(), Ok(10_000));

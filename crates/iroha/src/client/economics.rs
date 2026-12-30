@@ -257,7 +257,7 @@ fn check_materials(docket: &DocketV1) -> Result<()> {
             && if docket.materials.is_empty() {
                 s.record == s.case
             } else {
-                matches!(s.phase, Phase::Hearing | Phase::Closed)
+                s.hearing_by.is_some()
             },
         "inconsistent economic hearing record"
     );
@@ -317,6 +317,7 @@ fn check_appeal_clock(s: &PetitionStatusV1, height: u64) -> Result<()> {
             && s.received <= height
             && s.decision_by > s.received
             && s.appeal_until >= s.appeal_from
+            && s.review_by > s.appeal_until
             && s.deferrals.len() <= 8,
         "invalid economic petition dates"
     );
@@ -350,6 +351,7 @@ fn check_appeal_clock(s: &PetitionStatusV1, height: u64) -> Result<()> {
             && (s.refusal.is_none()
                 || (s.appeal.is_some() && s.refusal == Some(RefusalV1::Capacity)))
     };
+    let scheduled = s.hearing_by.is_some();
     eyre::ensure!(
         valid_start
             && s.eligibility != [0; 32]
@@ -363,23 +365,52 @@ fn check_appeal_clock(s: &PetitionStatusV1, height: u64) -> Result<()> {
             && s.withdrawal != Some([0; 32])
             && (s.phase != Phase::Refused || s.reason.is_some())
             && (s.phase != Phase::Appealed || s.appeal.is_some())
-            && s.order.is_some()
-                == (s.appeal.is_some() && matches!(s.phase, Phase::Hearing | Phase::Closed))
+            && (s.phase == Phase::Lapsed
+                || scheduled == matches!(s.phase, Phase::Hearing | Phase::Closed))
+            && (s.order.is_none() || scheduled)
+            && (s.support >= s.threshold
+                || (!scheduled && s.reason.is_none() && s.appeal.is_none()))
             && (!matches!(s.phase, Phase::DecisionDue | Phase::Collecting) || s.reason.is_none())
             && s.appeal.is_none_or(|appeal| appeal != [0; 32]
                 && height >= s.appeal_from
+                && s.order.is_some() == scheduled
                 && matches!(
                     s.phase,
-                    Phase::Appealed | Phase::Withdrawn | Phase::Hearing | Phase::Closed
+                    Phase::Appealed
+                        | Phase::Withdrawn
+                        | Phase::Hearing
+                        | Phase::Closed
+                        | Phase::Lapsed
                 )),
         "inconsistent economic remedy"
     );
-    if let Some(order) = s.order {
-        let appeal = s
-            .appeal
-            .ok_or_else(|| eyre!("economic order without appeal"))?;
+    if let Some(by) = s.hearing_by {
+        // Both clocks use the same frozen completion period. Reconstruct the
+        // hearing's actual start even when reading a later closure or lapse.
+        let at = by
+            .checked_sub(s.review_by - s.appeal_until)
+            .ok_or_else(|| eyre!("invalid economic hearing deadline"))?;
+        let authorized = if s.appeal.is_some() {
+            at >= s.appeal_from
+        } else if s.order.is_some() {
+            s.refusal.is_none() && (s.appeal_from..=s.appeal_until).contains(&at)
+        } else {
+            s.refusal.is_none() && at <= s.decision_by
+        };
         eyre::ensure!(
-            digest(&(s.case, appeal)) == Ok(order),
+            authorized && (earliest..=height.min(s.review_by)).contains(&at),
+            "economic hearing outside decision or review window"
+        );
+    }
+    if s.phase == Phase::Lapsed {
+        eyre::ensure!(
+            height > s.last_action_height(),
+            "premature economic petition lapse"
+        );
+    }
+    if let Some(order) = s.order {
+        eyre::ensure!(
+            s.hearing_order() == Ok(order),
             "economic remedy order mismatch"
         );
     }
@@ -612,6 +643,8 @@ mod tests {
                     decision_by: 20,
                     appeal_from: 21,
                     appeal_until: 26,
+                    review_by: 58,
+                    hearing_by: None,
                     deferrals: vec![(15, [65; 32])],
                     refusal: None,
                     reason: None,
@@ -666,6 +699,7 @@ mod tests {
                 decision_blocks: 5,
                 max_deferrals: 1,
                 appeal_blocks: 6,
+                completion_blocks: 32,
                 investigation_cost: 30,
                 procedure: [26; 32],
                 experiment: None,
@@ -971,6 +1005,7 @@ mod tests {
         s.reason = Some([7; 32]);
         s.appeal_from = 18;
         s.appeal_until = 23;
+        s.review_by = 55;
         assert_eq!(Client::economic_appeal_height(&view).unwrap(), Some(19));
         let s = &mut view.docket.as_mut().unwrap().status;
         s.phase = Phase::Appealed;
@@ -979,6 +1014,53 @@ mod tests {
         let s = &mut view.docket.as_mut().unwrap().status;
         s.phase = Phase::Refused;
         assert!(Client::economic_appeal_height(&view).is_err());
+    }
+
+    #[test]
+    fn panel_orders_bind_the_actual_deadline_and_completion_clock() {
+        let client = client_with_base_url(base_url());
+        let mut view = pending_docket(client.network_id, [11; 32], [12; 32]);
+        let order = digest(&(view.case, 20_u64)).unwrap();
+        let old = digest(&(view.case, 15_u64)).unwrap();
+        for (observed, ordered, reported, valid) in [
+            (20, 20, None, true), // Last agenda block.
+            (20, 20, Some(order), false),
+            (21, 21, None, false),      // Agenda authority expired.
+            (21, 21, Some(old), false), // Superseded deadline.
+            (21, 21, Some(order), true),
+            (25, 26, Some(order), false), // Future order.
+            (26, 26, Some(order), true),
+            (27, 27, Some(order), false),
+        ] {
+            view.height = observed;
+            let s = &mut view.docket.as_mut().unwrap().status;
+            s.phase = Phase::Hearing;
+            s.hearing_by = Some(ordered + 32);
+            s.order = reported;
+            assert_eq!(Client::economic_appeal_height(&view).is_ok(), valid);
+        }
+
+        let s = &mut view.docket.as_mut().unwrap().status;
+        s.phase = Phase::Lapsed;
+        s.hearing_by = Some(53);
+        s.order = Some(order);
+        assert!(check_appeal_clock(s, 53).is_err());
+        assert!(check_appeal_clock(s, 54).is_ok());
+        s.appeal = Some([7; 32]);
+        s.order = None;
+        s.hearing_by = None;
+        assert!(check_appeal_clock(s, 58).is_err());
+        assert!(check_appeal_clock(s, 59).is_ok());
+        s.phase = Phase::Hearing;
+        s.order = Some(digest(&(s.case, [7_u8; 32])).unwrap());
+        s.hearing_by = Some(90);
+        assert!(check_appeal_clock(s, 58).is_ok());
+        s.hearing_by = Some(91);
+        assert!(check_appeal_clock(s, 59).is_err());
+        s.hearing_by = Some(31);
+        assert!(check_appeal_clock(s, 59).is_err());
+        s.review_by = s.appeal_until;
+        assert!(check_appeal_clock(s, 59).is_err());
     }
 
     #[test]
@@ -999,6 +1081,7 @@ mod tests {
         ] {
             let status = &mut view.docket.as_mut().unwrap().status;
             status.phase = phase;
+            status.hearing_by = (phase == Phase::Hearing).then_some(53);
             status.appeal = Some(appeal);
             status.order = reported;
             let receipt = ReceiptReadV1 {
@@ -1049,6 +1132,7 @@ mod tests {
         let docket = view.docket.as_mut().unwrap();
         docket.status.appeal_from = 21;
         docket.status.phase = Phase::Hearing;
+        docket.status.hearing_by = Some(52);
         docket.status.record = [56; 32];
         docket.status.unanswered = 1;
         let item = |kind, id| PublicationV1 {

@@ -133,7 +133,8 @@ pub enum PetitionStepV1 {
     /// Request independent review of a refusal or missed deadline.
     #[codec(index = 5)]
     Appeal([u8; 32]),
-    /// Endorse the same order for a hearing, never an award.
+    /// Endorse [the same hearing order](PetitionStatusV1::hearing_order)
+    /// after a party appeal or a missed decision deadline.
     #[codec(index = 6)]
     OrderHearing([u8; 32]),
     /// Add retrievable public material to an open hearing.
@@ -148,7 +149,8 @@ pub enum PetitionStepV1 {
     /// Principal withdraws an uncommitted case with a public reason.
     #[codec(index = 10)]
     Withdraw([u8; 32]),
-    /// Record expiration of an unused support or appeal window.
+    /// After the applicable deadline, anyone can close an inactive proceeding.
+    /// An attested hearing settles to its attestor. Other hearings release the reserve.
     #[codec(index = 11)]
     Lapse,
     /// Registrar proposes and auditor confirms one identical publication review.
@@ -192,7 +194,7 @@ pub enum PetitionPhaseV1 {
     /// Withdrawn by the affected principal before a hearing was ordered.
     #[codec(index = 6)]
     Withdrawn,
-    /// The window elapsed without sufficient support or a timely appeal.
+    /// The proceeding ended without support, appeal, remedy or an attested hearing.
     #[codec(index = 7)]
     Lapsed,
 }
@@ -219,6 +221,10 @@ pub struct PetitionStatusV1 {
     pub appeal_from: u64,
     /// Last block accepting the appeal.
     pub appeal_until: u64,
+    /// Inclusive last height for deciding a timely appeal.
+    pub review_by: u64,
+    /// Inclusive completion deadline, set exactly once when a hearing is ordered.
+    pub hearing_by: Option<u64>,
     /// Dated public reasons for every extension.
     pub deferrals: Vec<(u64, [u8; 32])>,
     /// Original refusal or inability to seat a disjoint panel, retained after remedy.
@@ -235,4 +241,36 @@ pub struct PetitionStatusV1 {
     pub record: [u8; 32],
     /// Questions without a corresponding response.
     pub unanswered: u16,
+}
+
+impl PetitionStatusV1 {
+    /// Last inclusive height before an unresolved case can lapse. A hearing
+    /// replaces the review clock, and a party appeal replaces the initial
+    /// appeal window. These fields also identify the deadline after lapse.
+    #[must_use]
+    pub fn last_action_height(&self) -> u64 {
+        if let Some(by) = self.hearing_by {
+            by
+        } else if self.appeal.is_some() {
+            self.review_by
+        } else if self.support < self.threshold {
+            self.decision_by
+        } else {
+            self.appeal_until
+        }
+    }
+
+    /// Bind the proposed hearing to the case and the party's appeal. When
+    /// the agenda office is silent, use the final decision deadline instead.
+    /// An appeal supersedes any partial endorsements of that deadline.
+    /// Core checks the panel's standing, window, conflicts and quorum.
+    ///
+    /// # Errors
+    /// Returns a refusal if the canonical commitment cannot be encoded.
+    pub fn hearing_order(&self) -> Result<[u8; 32], RefusalV1> {
+        match self.appeal {
+            Some(appeal) => super::super::digest(&(self.case, appeal)),
+            None => super::super::digest(&(self.case, self.decision_by)),
+        }
+    }
 }

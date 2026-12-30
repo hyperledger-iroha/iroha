@@ -247,6 +247,8 @@ fn status(p: PetitionStatusV1) -> Value {
         "decision_by":(p.decision_by.to_string()),
         "appeal_from":(p.appeal_from.to_string()),
         "appeal_until":(p.appeal_until.to_string()),
+        "review_by":(p.review_by.to_string()),
+        "hearing_by":(p.hearing_by.map(|height|height.to_string())),
         "refusal":(p.refusal.map(|code|format!("{code:?}"))),
         "reason":(p.reason.map(hex::encode)),
         "appeal":(p.appeal.map(hex::encode)),
@@ -432,6 +434,8 @@ mod tests {
             decision_by: 15,
             appeal_from: 16,
             appeal_until: 20,
+            review_by: 52,
+            hearing_by: None,
             deferrals: Vec::new(),
             refusal: None,
             reason: None,
@@ -494,6 +498,7 @@ mod tests {
             docket: Some(DocketV1::project(
                 PetitionStatusV1 {
                     phase: PetitionPhaseV1::Hearing,
+                    hearing_by: Some(46),
                     record: root,
                     ..decision
                 },
@@ -504,6 +509,8 @@ mod tests {
         })
         .unwrap();
         let docket = &output["docket"];
+        assert_eq!(docket["status"]["review_by"].as_str(), Some("52"));
+        assert_eq!(docket["status"]["hearing_by"].as_str(), Some("46"));
         assert_eq!(docket["attested_root"], docket["status"]["record"]);
         assert_eq!(docket["attested_root"], json!((hex::encode(root))));
     }

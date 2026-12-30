@@ -200,7 +200,11 @@ The [Core projections](../crates/iroha_core/src/smartcontracts/isi/producer_fina
 
 **Mandate accounting.** The [original mandate index](../crates/iroha_core/src/smartcontracts/isi/producer_finance/origin.rs) posts each order's change against its original terms in the same transaction as the facility journal. A successor never takes credit for a predecessor's collections. Each debit must fit its own origination balance. Restore replays the signed history and separately reconciles every index against the final orders. The [signed read](governance_api.md) reports withdrawn, declined, refused, expired, paid and impaired outcomes without individual explanations. A missing reply cannot count as a refusal. Counts apply only to committed applications.
 
-**Sponsorship dates.** The grant must enter deliberation and take effect by the inclusive enrollment cutoff. Maturity, the single opportunity to replace pooled principal with personal backing, must lie within the mandate review window. Successors retain the original campaign. Closeout, compensation and erasure may continue after the window. A suspension still stops fresh intake.
+**Sponsorship dates.** The grant must enter deliberation and take effect by the inclusive enrollment cutoff. The proposed slot must be the first native pulse after that cutoff. Restore checks the attempt's frozen block cadence. Maturity, the single opportunity to replace pooled principal with personal backing, must lie within the mandate review window. Successors retain the original campaign. Closeout, compensation and erasure may continue after the window. A suspension still stops fresh intake.
+
+After maturity an observed release of pooled collateral is final. Later duties can retain personal replacement bonds. A delayed first observation checks the actual request heights of active anonymous elections and seats. For an undated aggregate reference the pool remains held unless the funded registration proves that it began later. A caller can trigger a matured return only to the account that supplied the money.
+
+**Compelled hearings.** A missed agenda deadline gives the panel standing during the appeal window. A party challenge replaces any partial deadline endorsements. An existing case can receive the missing investigation budget after intake closes. The [shared example](../fixtures/governance/parliament_civic_examples_v1.json) compares two outcomes at the same cost. A complete, attested record earns the investigation payment even when the auditor leaves the final close to a third party. If publication or attestation never completes, a caller can release the unused reserve after the voted deadline. A reviewer cannot divert the money. The [API](governance_api.md) specifies the clocks and remedy commitments.
 
 **Hearing completion and privacy.** A registrar and auditor can jointly review a missing mandatory document after the author's standing expires. Each signs the exact item and prior docket. The original author still signs the publication. This [limited review](governance_api.md) cannot replace an unavailable author, waive a conflict or reopen intake. Current and historical financial custody exclude the separately held civic funds. The signed account read reveals the caller's own assignment until the erasure height. The read filters cannot hide payments from readers with access to the underlying ledger or signed history.
 
@@ -246,7 +250,7 @@ The suite checks I01–I18 and G01–G03 against independent expected numbers. B
 
 The optional command pins SHA-256 `e65d90707d576080e9b92c082980c2f6f24d146b448c615aac90b2df27d83397`, projects the original CSV to those columns and checks the resulting bytes. It does not run the simulator. Keep the original comparison when adding new studies. Review changed assumptions and issue new versioned vectors when an expected outcome changes.
 
-The CI reference job also reads [C1–C3](../fixtures/governance/parliament_civic_examples_v1.json), [C4–C6](../fixtures/governance/parliament_decision_examples_v1.json) and [G05–G06](../fixtures/governance/parliament_reserve_examples_v1.json). These are test cases only. A successful hypothetical decision or split supplies no binding vote or payment.
+The CI reference job also reads [I01, I17 and C1–C3](../fixtures/governance/parliament_civic_examples_v1.json), [C4–C6](../fixtures/governance/parliament_decision_examples_v1.json) and [G05–G06](../fixtures/governance/parliament_reserve_examples_v1.json). It checks the [SDK response frames](../fixtures/governance/economic_reads_v1.json) against the Rust encoder before replacing either report. These are test cases only. A successful hypothetical decision or split supplies no binding vote or payment.
 
 For the complete offline comparison, run `bash ci/check_sora_parliament_economics.sh`. Append `--gelephu-csv ../gelephu/specs/results/purchasing-release-all.csv` to include G04. The reports in `dist/parliament-economics/` identify the inputs, assumptions, cohorts and exceptions. The [pilot](../scripts/parliament_pilot.py) preserves unknown outcomes and losing bids. The [stress model](../scripts/parliament_stress.py) checks each archived reserve balance and separates delayed withdrawals from pending requests. It also compares protected and unrestricted synthetic scenarios at each severity, measuring senior shortfalls, minimum equity and unpaid imports over time. Its uncalibrated results cannot authorize a field trial or establish stability.
 
@@ -260,6 +264,7 @@ Run the native and proof checks separately from the archive comparison.
 
 ```sh
 cargo test -p iroha_data_model --lib economics
+cargo run --locked -p iroha_data_model --example economic_read_vectors -- --check
 cargo test -p iroha_core --lib --features iroha-core-tests -- producer_finance economic c3_missing_pulse the_release_catalog_is_its_baseline_plus_its_additions catalog::parliament_runtime_enactment::tests governance::parliament_anonymous:: validation_fee_proposals
 cargo test -p iroha --lib client::economics
 cargo test -p iroha_cli_lib --lib gov::economics::
@@ -276,6 +281,16 @@ bash ci/check_sora_parliament_lifecycle.sh
 ```
 
 ### Evidence still required
+
+Two [electorate decisions](governance_pipeline.md) remain open for E4. A change in eligible
+membership between assemblies can invalidate the motion, including termination. Nominating
+an officer or reviewer can remove that voter without prior consent. The candidate retains
+both rules pending a decision on roll stability and nominee consent.
+
+Earned payments remain subject to asset receiving controls. A blocked payment
+to an attestor or provider leaves the claim and its administration open. The
+same-payer refund exception cannot discharge that debt. A separate disposition
+for permanently blocked income requires explicit authority before a field trial.
 
 | Gate | Owner and evidence | Blocking condition |
 |---|---|---|

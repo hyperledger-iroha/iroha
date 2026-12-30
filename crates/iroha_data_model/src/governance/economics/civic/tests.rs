@@ -156,6 +156,7 @@ fn participation_policy() -> CivicPolicyV1 {
         decision_blocks: 30,
         max_deferrals: 1,
         appeal_blocks: 8,
+        completion_blocks: 32,
         investigation_cost: 200,
         investigation_treasury: officer(9),
         procedure: [17; 32],
@@ -249,6 +250,8 @@ fn term_bounds_disjoint_officers_and_receipts() {
             decision_by: 34,
             appeal_from: 35,
             appeal_until: 42,
+            review_by: 74,
+            hearing_by: None,
             deferrals: vec![(5, [9; 32])],
             refusal: None,
             reason: None,
@@ -265,4 +268,28 @@ fn term_bounds_disjoint_officers_and_receipts() {
         }),
     });
     roundtrip(&ParticipationReportV1::default());
+}
+
+#[test]
+fn i17_completion_windows_always_leave_a_permissionless_close_height() {
+    let mut policy = participation_policy();
+    policy.completion_blocks = 0;
+    assert_eq!(policy.validate(), Err(RefusalV1::InvalidTerms));
+    policy.completion_blocks = 32;
+    let span = policy.decision_blocks * (1 + u64::from(policy.max_deferrals))
+        + policy.appeal_blocks
+        + 2 * policy.completion_blocks;
+    policy.filing_end = u64::MAX - span;
+    assert_eq!(policy.validate(), Err(RefusalV1::Overflow));
+    policy.filing_end -= 1;
+    assert_eq!(policy.validate(), Ok(()));
+    for action in [
+        CivicActionV1::ReturnSubscription(account(13)),
+        CivicActionV1::ReleasePersonalBond(account(14)),
+    ] {
+        assert_eq!(
+            CivicActionV1::from_frame(&frame(&action).unwrap()),
+            Ok(action)
+        );
+    }
 }

@@ -383,6 +383,13 @@ and production qualification remain governed by their on-chain and release rules
 | Exact pulse holds | `Iroha.Isi.Governance.EconomicPulse` models the inactive C3 expiry proposal after admission and pulse verification. `expiry_is_final`, `preserves_budget_and_slot`, `exact_result_wins` and `other_still_holds` protect the original attempt, retry budget, available result and other claims. `installed_wait` preserves the current indefinite wait. Lean and the Rust test `pulse_observations_match_lean_boundary_cases` check the same 120 observations in `fixtures/governance/parliament_civic_pulse.tsv`. |
 | Economic account retention | The instruction models `Iroha.Isi.Account.EconomicRetention`, `ControllerReplaceCatalog` and `AccountRemovalCatalog` use the authenticated reference counts and bounded due index. Successful removal and replacement exclude retained obligations. Releasing one owner's share preserves another's hold. |
 
+The [civic servicing projection](ParliamentUpgrade/EconomicParticipation.lean) checks the
+investigation shortfall, distinct bases for panel votes, a representable permissionless
+close after the final inclusive block, exact pay or release of the reserve, fixed refund
+destinations, the prohibition on renewing a released pool hold and native pulse alignment.
+It assumes correct classification of eligible cases, attested evidence, owners and duties.
+Its Rust references are source review anchors. The generated G3 translation has separate scope.
+
 The economic projection takes the canonical account roll, checked role disclosures, original board
 recovery, exact selection and currency checks, map scans and transaction isolation as inputs. It
 assumes collectible, nonoverlapping claims valued in the facility's unit. It does not establish

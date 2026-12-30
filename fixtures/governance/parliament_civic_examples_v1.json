@@ -1,4 +1,8 @@
 {
+  "I01_I17": {
+    "given": {"filing_end": 450, "appeal_blocks": 6, "completion_blocks": 32, "investigation_cost": 30, "hearing_height": 455, "free_cash": 0},
+    "expect": {"appeal_until": 455, "review_by": 487, "hearing_by": 487, "earliest_lapse": 488, "treasury_deposit": 30, "unattested_refund": 30, "attested_payment": 30, "remaining": 0}
+  },
   "C1": {
     "given": {"applicants": 100, "pool": 100000, "registration_floor": 10000, "slot": 19, "tenure": 6, "pooled_blocks": 730, "withdrawal_delay": 2},
     "expect": {"pooled": 10, "eligible_from": 25, "personal_since": 19, "withdraw_from": 751, "eligible_at_maturity": 1, "sponsor_refund": 100000, "held_principal": 10000, "final_escrow": 0}

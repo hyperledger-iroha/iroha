@@ -412,7 +412,7 @@ impl CivicStateV1 {
                 trial.sealed = true;
             }
             Action::Refund => {
-                require(signer, trial.funder.as_ref().ok_or(Error::Unauthorized)?)?;
+                let funder = trial.funder.as_ref().ok_or(Error::Unauthorized)?;
                 if now <= t.service_end {
                     return Err(Error::Pending);
                 }
@@ -422,7 +422,7 @@ impl CivicStateV1 {
                 trial.refunded = true;
                 let remaining = std::mem::take(&mut trial.cash);
                 if remaining != 0 {
-                    return Ok(Some(transfer(escrow, signer, remaining)));
+                    return Ok(Some(transfer(escrow, funder, remaining)));
                 }
             }
             Action::Purge => {

@@ -237,6 +237,7 @@ fn sponsored_places(pool: u64, bond: u64, available: u64) -> u64 {
         None,
         11,
         journal::CivicStep {
+            hearing_funding: false,
             had_service: false,
             outcome: Some(outcome),
         },

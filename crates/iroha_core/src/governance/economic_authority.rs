@@ -24,6 +24,7 @@ use iroha_data_model::{
                 ConstitutionalTermsV1, ECONOMIC_REVIEW_BODIES_V1, EconomicActionV1,
                 EconomicProposalV1, EconomicStageV1,
             },
+            civic::CivicPolicyV1,
         },
         types::{
             GovernanceAttemptId, GovernanceAttemptStatusV1, GovernanceExpectedHeadV1,
@@ -116,8 +117,75 @@ fn currency(
     Ok(())
 }
 
-/// Rebuild exclusions using the prior immutable revision. A proposer cannot change
-/// the denominator by naming an additional eligible citizen as conflicted.
+/// Only an initial grant installs a civic calendar. Later decisions must
+/// service that calendar, even if the active schedule changes.
+fn grant_policy(mandate: &MandateV1, action: EconomicActionV1) -> Checked<Option<CivicPolicyV1>> {
+    use iroha_data_model::governance::{
+        anonymous_ballot::{AnonymousBallotCodecErrorV1, framing::decode_enc_bounded},
+        economics::MAX_OPERATION_BYTES,
+    };
+
+    let (EconomicActionV1::Grant, Some(bytes)) = (action, &mandate.civic_policy) else {
+        return Ok(None);
+    };
+    decode_enc_bounded(bytes, "economic record", MAX_OPERATION_BYTES)
+        .map(Some)
+        .map_err(|error| match error {
+            AnonymousBallotCodecErrorV1::DecodeUnavailable(original) => {
+                ExecutionAttemptError::Deferred(original.into())
+            }
+            _ => refused(RefusalV1::InvalidTerms),
+        })
+}
+
+/// Validate a new campaign against the current native calendar both before
+/// invitations and at G3. The enrollment check keeps this before the draw, so
+/// synchronization on an empty civic record only validates the committed slot.
+fn live_terms(
+    state: &StateTransaction<'_, '_>,
+    mandate: &MandateV1,
+    action: EconomicActionV1,
+) -> Checked<()> {
+    use super::economic_participation::CivicStateV1;
+
+    action
+        .check_enrollment(mandate, state.block_height())
+        .map_err(refused)?;
+    currency(&*state.world, mandate, action)?;
+    if let Some(policy) = grant_policy(mandate, action)? {
+        let mut civic = CivicStateV1::new(policy).map_err(refused)?;
+        civic.sync_pulse(state).map_err(refused)?;
+    }
+    Ok(())
+}
+
+/// The admitting transaction froze the same native epoch length used by
+/// enrollment. Recheck the first pulse after cutoff using only that attempt's
+/// snapshot. Neither the current schedule nor the ballot clock is historical evidence.
+fn check_frozen_campaign(
+    mandate: &MandateV1,
+    action: EconomicActionV1,
+    snapshot: &FrozenParliamentAttemptPolicyV1,
+) -> Checked<()> {
+    let Some(terms) = grant_policy(mandate, action)?.and_then(|policy| policy.experiment) else {
+        return Ok(());
+    };
+    let first = terms
+        .cutoff
+        .checked_add(1)
+        .ok_or_else(|| refused(RefusalV1::Overflow))?;
+    if super::parliament::aligned_sortition_pulse_height_v1(
+        first,
+        snapshot.sortition_policy.pulse_cadence_blocks,
+    ) != Some(terms.slot)
+    {
+        return Err(refused(RefusalV1::InvalidTerms));
+    }
+    Ok(())
+}
+
+/// Rebuild exclusions using the prior immutable revision. For fixed nominees the
+/// list is deterministic. Naming an eligible officer excludes them before consent.
 fn check_recusals(
     read: impl FnOnce([u8; 32]) -> Result<Option<MandateV1>, RefusalV1>,
     proposal: &EconomicProposalV1,
@@ -280,12 +348,7 @@ pub(crate) fn admit(
     if &mandate.root != state.network_id().as_bytes() || !head_matches(head, &mandate) {
         return Err(refused(RefusalV1::Stale));
     }
-    proposal
-        .motion
-        .action
-        .check_enrollment(&mandate, state.block_height())
-        .map_err(refused)?;
-    currency(&*state.world, &mandate, proposal.motion.action)?;
+    live_terms(state, &mandate, proposal.motion.action)?;
     check_recusals(
         |id| producer_finance::transaction_mandate(&state.world, id),
         proposal,
@@ -372,9 +435,11 @@ pub(crate) fn validate_retained(
     attempt: &Attempt,
     proposal: &EconomicProposalV1,
 ) -> Checked<MandateV1> {
-    validate_attempt(world, network_id, attempt, proposal, |id| {
+    let mandate = validate_attempt(world, network_id, attempt, proposal, |id| {
         producer_finance::mandate(world, id)
-    })
+    })?;
+    check_frozen_campaign(&mandate, proposal.motion.action, attempt.policy())?;
+    Ok(mandate)
 }
 
 /// Execution retains the original storage deferral on the live transaction. Restore
@@ -551,7 +616,7 @@ pub(crate) fn enact(
     let mandate = validate_attempt(&*state.world, state.network_id(), attempt, proposal, |id| {
         producer_finance::transaction_mandate(&state.world, id)
     })?;
-    currency(&*state.world, &mandate, proposal.motion.action)?;
+    live_terms(state, &mandate, proposal.motion.action)?;
     validate_approval(attempt, proposal)?;
     if !proposal.stage.final_stage() {
         return Ok(());

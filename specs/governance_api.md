@@ -822,6 +822,24 @@ a reason digest and matching facility and petition observations. A delegated
 filer acquires no appeal right. The unsigned draft targets the next block.
 Core checks the inclusive window again at execution.
 
+If the agenda office misses `decision_by`, an independent reviewer can submit
+`OrderHearing` during the appeal window without waiting for the principal.
+`PetitionStatusV1::hearing_order` commits to the case and missed decision
+height. A timely appeal clears any incomplete endorsements and binds the
+next order to the case and appeal digest. The panel then has through
+`review_by` to act. An ordered hearing has through `hearing_by` for publication
+and attestation. The voted `completion_blocks` sets the interval from
+`appeal_until` to `review_by` and from the order height to `hearing_by`.
+The CLI reports both deadlines as decimal strings. An unscheduled case has
+a null `hearing_by`.
+
+After intake, only the designated treasury may cover a shortfall on existing
+proceedings. It cannot add cash against expired cases or already reserved
+hearings. After the applicable inclusive deadline anyone can submit `Lapse`.
+An available, complete hearing then closes and pays the original attestor
+once. Otherwise the proceeding lapses and releases any unused reservation.
+The public docket preserves its materials and any order that reached quorum.
+
 After general standing expires, an ordered hearing can still receive a
 missing required document. The registrar and then the auditor must both
 submit `PetitionStepV1::ReviewPublication` with the same author, expired
@@ -845,6 +863,13 @@ use the last independently confirmed standing through the inclusive cutoff.
 The election comparison also checks tenure and the confirmed service count.
 Renewal of general standing cannot extend the campaign's frozen validity.
 This comparison grants no live citizenship, vote, seat, or early bond release.
+
+Anyone may submit `ReturnSubscription(owner)` or `ReleasePersonalBond(owner)`
+once the recorded deposit's maturity, withdrawal delay and holds permit it.
+The account identifies the liability and is the only possible recipient.
+`ReturnInvestigationFunds` and `Service(Refund)` also allow third-party
+submission. They pay the recorded treasury and service funder respectively.
+None of these operations creates fresh access or changes the electorate.
 
 ### Account reads
 
