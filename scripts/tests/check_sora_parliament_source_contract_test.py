@@ -5784,6 +5784,8 @@ def test_retired_parliament_release_exposure_refuses_resurrection(
      "canonical_account_get(renamed_release_handler, app_state, 0)"),
     ("crates/iroha_torii/src/lib.rs", "crate::gov::handle_gov_parliament_attempt_draft(body).await",
      "renamed_release_work(body).await"),
+    ("crates/iroha_torii/src/gov.rs", "iroha_data_model::governance::types::baseline::check(&body.proposal)",
+     "Ok(())"),
     ("crates/iroha_torii/src/gov.rs", "    let transition_kind = body.transition.kind();",
      "    release_share_inline(); let transition_kind = body.transition.kind();"),
     (DAEMON_PATH, ".with_vpn_relay_trust(vpn_relay_trust);", ".with_renamed_release_provider(provider).with_vpn_relay_trust(vpn_relay_trust);"),

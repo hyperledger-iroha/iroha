@@ -505,6 +505,7 @@ impl State {
     }
 
     /// Authenticate and durably enqueue an original peer candidate on a current route validator.
+    /// A copy of a pair that is already pending is acknowledged without verifying it again.
     ///
     /// # Errors
     /// Refuses malformed or over-budget frames, unauthorized recipients, producer signatures,
@@ -656,6 +657,17 @@ impl State {
                 .is_some_and(|entry| &entry.commitment == record)
                 && view.world().da_pin_intents_by_ticket().get(&intent.storage_ticket)
                     .is_some_and(|entry| &entry.intent == intent) {
+                return Ok(None);
+            }
+            // A relayed copy of a pair this node holds is a resend, acknowledged as it stands:
+            // the pair passed every check below when it was queued, the sweep retires it once
+            // State refuses it, and the proposer checks it again before a block carries it.
+            if !submitted_here
+                && loaded.entries.iter().any(|entry| {
+                    entry.candidate == candidate
+                        && !obsolete.contains(&DaCommitmentKey::from_record(&entry.candidate.record))
+                })
+            {
                 return Ok(None);
             }
             // Another record settled this slot: a completed refusal, never retried.

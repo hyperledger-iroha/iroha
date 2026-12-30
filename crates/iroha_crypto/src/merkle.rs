@@ -11,6 +11,8 @@ use sha2::{Digest as _, Sha256};
 use std::{collections::VecDeque, format, num::NonZeroU64, string::String, vec, vec::Vec};
 use thiserror::Error;
 mod application_allocation;
+mod prepared;
+pub use prepared::ChargedMerkleTree;
 #[cfg(test)]
 mod borrowed_serialization_tests;
 mod proof_siblings;
@@ -390,8 +392,10 @@ impl<'de, T> norito::core::DeserializePayload<'de> for MerkleTree<T> {
         Ok(tree)
     }
 }
-impl<'de, T> norito::core::DecodeFromSlice<'de> for MerkleTree<T> {
-    fn decode_from_slice(bytes: &'de [u8]) -> Result<(Self, usize), norito::core::Error> {
+impl<T> MerkleTree<T> {
+    // Borrow both original fields. The scheme and element count are always
+    // taken from this framing, never inferred from a destination or cache.
+    fn serialized_fields(bytes: &[u8]) -> Result<(u8, &[u8], usize), norito::core::Error> {
         let (scheme_len, scheme_header) = norito::core::read_len_dyn_slice(bytes)?;
         let scheme_start = scheme_header;
         let scheme_end = scheme_start
@@ -419,11 +423,16 @@ impl<'de, T> norito::core::DecodeFromSlice<'de> for MerkleTree<T> {
             .get(leaves_start..used)
             .ok_or(norito::core::Error::LengthMismatch)?;
         // Inspect and reject the element count before `Vec` allocates. The
-        // ordinary Norito sequence decoder still performs global resource
-        // accounting when it subsequently materializes an accepted vector.
+        // owned and charged walks both apply the same logical sequence costs.
         let (declared_leaf_count, _) = norito::core::inspect_seq_len_slice(leaves_field)?;
         Self::ensure_serialized_leaf_count(declared_leaf_count)
             .map_err(|error| norito::core::Error::Message(error.to_string()))?;
+        Ok((hash_scheme, leaves_field, used))
+    }
+}
+impl<'de, T> norito::core::DecodeFromSlice<'de> for MerkleTree<T> {
+    fn decode_from_slice(bytes: &'de [u8]) -> Result<(Self, usize), norito::core::Error> {
+        let (hash_scheme, leaves_field, used) = Self::serialized_fields(bytes)?;
         let (leaves, leaves_used) =
             <Vec<HashOf<T>> as norito::core::DecodeFromSlice>::decode_from_slice(leaves_field)?;
         if leaves_used != leaves_field.len() {

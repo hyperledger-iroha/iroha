@@ -2546,9 +2546,239 @@ initial stack. [GuardDenial](tools/FastpqGuardDenial.lean) retains the
 writes before each early comparison exit. [GuardProbeExit](tools/FastpqGuardProbeExit.lean)
 does the same for either failed root. [GuardKeys.resumed](tools/FastpqGuardKeys.lean)
 checks the six saved pairs, SP and X0 as control returns to the validator.
-The model writes back the 896-byte region on every exit. The power
-routine’s private stack and the register effects between nested calls
-remain to be connected to this trace.
+The release-test model writes back the 896-byte region on every exit.
+
+**The node's key check.** The arm64 node at `e3ab3bf1dc1a` inlines
+the final preimage check. [DeployPowerDecode](tools/FastpqDeployPowerDecode.lean)
+decodes the shared 130-word power routine at both call sites under a
+common load slide. [GuardPowerReturn](tools/FastpqGuardPowerReturn.lean)
+tracks the 496-byte frame and 16 bytes of nested spills. It recovers the
+six saved registers, the return address and every byte outside the
+private stack and the 40-byte result.
+
+[DeployOpening](tools/FastpqDeployOpening.lean) follows strict words 8–152.
+The canonical check reads the sign before masking byte 31 of its stack
+copy. The loader reads the original key through X19. It recovers $y$,
+squares it and forms $1-y^2$ and $1+dy^2$. The two serialization tests
+compare $1-y^2$ and then $y$ with zero. The remaining subtraction
+stores $1-y$ at SP + 248.
+
+[DeployRootSegment](tools/FastpqDeployRootSegment.lean) follows strict
+words 153–186 on one stack. The two inputs at SP + 168 and SP + 208
+are $1-y^2$ and $1+dy^2$. The products at SP + 464 and SP + 584 pass
+directly to the two calls. [DeployRootRun](tools/FastpqDeployRootRun.lean)
+follows all three paths through the 108-word square-root routine.
+The first call tests an eight-byte tag for zero. The second tests bit
+zero of a four-byte load. Either failure reaches strict word 492 and
+leaves the old 40-byte payload intact.
+
+Both calls write to SP + 336. [DeployRootPair](tools/FastpqDeployRootPair.lean)
+recovers the first result from four spilled limbs and X26 after the second
+call reuses that slot. At word 187 the pair agrees with the two Rust
+`sqrt` calls in [strict_point.rs](../../crates/iroha_crypto/src/signature/ed25519/strict_point.rs).
+`Preserved` identifies the registers and bytes that survive the two
+calls, including the field at SP + 248. The theorem requires accessible
+memory, a page-aligned slide and separation of the literals and stack.
+
+[DeployValidatorFrames](tools/FastpqDeployValidatorFrames.lean) executes
+both prologues. [DeployStrictPrepare](tools/FastpqDeployStrictPrepare.lean)
+starts at word 448. Given the fields at SP + 504 and SP + 624, it derives
+the operand at SP + 544 and proves the conditions of `Cut` at word 460.
+[DeployStrictClose](tools/FastpqDeployStrictClose.lean) executes the power,
+square and product, both 105-word pack calls, the four-word comparison
+and the return on one stack. [DeployValidatorReturn](tools/FastpqDeployValidatorReturn.lean)
+then follows success to the caller with X19–X30 restored. A zero result
+branches to validator word 9.
+
+[DeployOpeningTrace.executed](tools/FastpqDeployOpeningTrace.lean)
+starts at validator entry for any 32-byte key. A rejected encoding uses
+the zero already in W0 at strict word 493. A zero field or a failed root
+branches to 492 to clear W0. Both paths restore the saved registers and
+reach validator word 9. On success the trace reaches strict word 187
+with the two roots and the limbs of $1-y$.
+
+[DeployLift.executed](tools/FastpqDeployLift.lean) follows strict words
+187–447. It derives the two operands at SP + 504 and SP + 624 from the
+returned roots and live limbs in the same frame. The seven calls in
+this interval include two squares and five products.
+
+[DeployValidatorDecision.point](tools/FastpqDeployValidatorDecision.lean)
+proves that the projected validator takes the success path exactly when
+the decoder returns a point. The run starts with the entry registers
+and memory. It returns through X30 on success and reaches validator
+word 9 on refusal.
+`DeployValidatorDecision.verified` uses the payload, signature and key
+from `SignatureRoute.Bound`. [DeployLiftFrame](tools/FastpqDeployLiftFrame.lean)
+places the key and nine literals for each valid layout. The proof covers
+any placement satisfying the same conditions.
+
+[DeployValidatorStatus.point](tools/FastpqDeployValidatorStatus.lean)
+continues through the five diagnostic returns. The extended layout
+reserves 2,176 bytes below the validator's active SP and includes the
+16-byte weight vector. The strict check decides whether the key decodes.
+On refusal, the diagnostic path explains the decision.
+
+[DeployDalekValidator](tools/FastpqDeployDalekValidator.lean) follows
+the two diagnostic calls in the pinned node. The decoder covers 2,249
+words in 11 functions. The call graph has 93 direct calls and one tail
+branch. Summing the decoded SP changes along these paths gives peak
+reservations of 1,840 bytes for decompression and 928 for the small-order
+check. The loop proof derives the exact number of iterations from W1.
+[DeployDalekBranch](tools/FastpqDeployDalekBranch.lean) reconstructs those
+94 branch instructions and the two calls from the validator. For any
+symbol layout it proves when a direct encoding exists and that it is
+unique. [DeployDalekPages](tools/FastpqDeployDalekPages.lean) reconstructs
+the six literal address pairs for every page-aligned slide. Both proofs
+start from the linked symbols and extracted instructions.
+[DeployDalekOperands](tools/FastpqDeployDalekOperands.lean) derives
+the two field inputs to the square-root call. For any returned root
+within the loose limb bounds, it proves the signed X and the product XY.
+
+[DeployDalekTotal.domain](tools/FastpqDeployDalekTotal.lean) proves that
+the diagnostic interpreter returns a result exactly for inputs of 32
+bytes. [DeployDalekPaths](tools/FastpqDeployDalekPaths.lean) checks both
+decompression exits and the small-order path. The
+[simulation](tools/FastpqDeployDalekSimulation.lean) tracks register
+values, initialized bytes and spilled words. The [completion proof](tools/FastpqDeployDalekCompletion.lean)
+recovers the tag and, on the present branch, all 160 bytes for the
+second call. The caller uses the resulting status under its layout
+and input conditions.
+
+[DeployDalekCount](tools/FastpqDeployDalekCount.lean) follows the count
+load and branch at all eight repeated-squaring sites. Given the input
+limbs and storage conditions, the proof derives the field value,
+output bytes and restored registers. [DeployDalekPackCalls](tools/FastpqDeployDalekPackCalls.lean)
+proves the 32 serialized bytes at both comparison calls.
+[DeployDalekShared.agrees](tools/FastpqDeployDalekShared.lean) proves
+that the two routines can share one 2,560-byte workspace with arbitrary
+initial contents. The point copy and the comparison reuse the memory
+left by decompression. [DeployDalekWorkspace](tools/FastpqDeployDalekWorkspace.lean)
+binds the result to the signed key and projected caller status.
+
+[DeployDalekCaller.validator](tools/FastpqDeployDalekCallerValidator.lean)
+follows the validator from entry to return. It reads the staged key,
+runs decompression and branches on the eight-byte option tag. A present
+point supplies 160 bytes for the caller's copy. The canonical check reads
+the original key and preserves the copy. When the encoding is canonical,
+the small-order test reads the copy from the returned stack.
+[DeployDalekFlow](tools/FastpqDeployDalekFlowResult.lean) proves that
+the tag, present point and return bit agree with the private executions
+for any allowed incoming state with the same input bytes. Each entry
+has 32 scalar and 32 vector slots. The vector values and condition
+codes can vary independently at both calls.
+[DeployDalekCaller.verified](tools/FastpqDeployDalekCaller.lean) ties
+the returned status, preserved key and restored registers to the signed
+transaction under `SignatureRoute.Bound`.
+[DeployDalekAgreement.agrees](tools/FastpqDeployDalekAgreement.lean)
+shows that the live and projected validators agree on X0, X19–X30,
+the return address, SP and every byte outside the scratch region.
+The [file proof](tools/FastpqDeployFileEntry.lean) checks the command
+prefix, code, constants and dyld streams against a single disk image.
+[DeployMach.parse](tools/FastpqDeployMach.lean) reads the 24 load
+commands. [DeployMachFix.text](tools/FastpqDeployMachFix.lean) keeps
+every byte of `__TEXT` unchanged through rebases and binding.
+[DeployFile.validator](tools/FastpqDeployFileValidator.lean) derives
+the literal reads and checks the instruction fetches before and after
+return. The validator takes the key already in memory or a copy in a
+separate caller buffer. [DeployFile.Text.blocks](tools/FastpqDeployFileBlock.lean)
+also proves equality for every contiguous block of the 11 Dalek routines
+when the mapped bytes supply both the instructions and the literals.
+[DeployFile.session](tools/FastpqDeployFileSession.lean) composes those
+blocks through both diagnostic call trees and binds the validator result
+to the signed key under `SignatureRoute.Bound`. Set `FASTPQ_NODE_IMAGE`
+to the absolute path of the pinned arm64 daemon to check all 39 retained
+ranges during the archive replay.
+
+[DeployFlow.session](tools/FastpqDeployFlowSession.lean) uses virtual
+instruction addresses for both diagnostic call trees. When the strict
+test refuses a nonzero key, [DeployFlow.stage](tools/FastpqDeployFlowEntry.lean)
+follows validator words 27–31 from the key pointer in X19 through Q0 and
+Q1 into the stack and on to the decoder. Each fetch reads the current
+memory, including after the store. [DeployFlow.iterations](tools/FastpqDeployFlowLoop.lean)
+derives the loop count from the low 32 bits of X1 and the fetched B.NE
+instruction. On every positive count the loop reaches the exit exactly
+when the evaluator provides enough steps. The decompressor fetches both
+its conditional branch and the jump over the absent-point case when taken.
+[DeployFlowLinks.links](tools/FastpqDeployFlowLinks.lean) checks 95 BL
+sites and one tail branch, including the destination and each BL continuation.
+The general return step takes a supplied X30. For the two diagnostic
+calls, [DeployFlowBound.session](tools/FastpqDeployFlowBound.lean)
+uses each callee's final X30 to fetch validator words 32 and 55.
+
+[DeployConsumer.session](tools/FastpqDeployConsumerSession.lean)
+follows the fixed-width signature adapter at `0x107e02ed8` in the pinned
+arm64 daemon. The file check covers all 589 words. The execution proof
+uses words 0–44 and 574–585. The 480-byte frame sits above the validator. The adapter keeps the
+input addresses, length and result pointer in callee-saved registers.
+Each key error returns tag 5. For a valid key, an identity encoding of
+the signature's first point returns tag 10. Both paths restore SP and
+X19–X30 and preserve the inputs. The proof records the three words
+written to the result slot without assigning meaning to unused bytes.
+
+On the remaining path, word 45 receives the submitted key in X1 and a
+cleared 64-byte buffer in X0. The signature and message remain accessible
+through X24 and X23. [DeployConsumer.prepared](tools/FastpqDeployConsumerWitness.lean)
+constructs a call for every permitted slide, checked file and input of
+lengths 32, 64 and 32. The decision theorem also handles arbitrary message
+lengths when the buffers fit. The signed case uses the decoded transaction
+and its payload digest.
+
+[DeployConsumer.bound](tools/FastpqDeployConsumerBound.lean) follows this
+case to the call at word 567. Words 45–532 match the 488-word constructor
+and local arithmetic interval in `KeyText`. The proof projects these
+words to `KeyChain.decode`, which returns zero and the decoded point for
+every initial slot assignment. [The register and memory interface](tools/FastpqDeployConsumerPoint.lean)
+allows arbitrary scratch bytes and clobbered registers. It assumes the
+slot results appear in X0 and the output buffer and preserves the saved
+pairs and live registers. Native execution of that interface remains open.
+
+The fetched epilogue restores the saved pairs and branches on X0.
+For zero status, [29 vector instructions](tools/FastpqDeployConsumerPack.lean)
+assemble the two little-endian coordinates followed by the submitted key.
+At the branch target `0x100253d68`, X0 names this 96-byte object and
+X1–X3 hold the original signature address, message address and length.
+
+[DeployConsumer.verified](tools/FastpqDeployConsumerResume.lean) proves
+that the saved register strip survives to this call. Given a normal
+return through X30, preserved SP, X19, X26 and saved strip, and intact
+inputs and image, the adapter accepts exactly when the low byte of X0
+is 255. Success writes eight bytes and preserves the rest of the slot.
+Failure writes all 24 bytes. The branches agree with the separately
+linked caller after decoding the two result formats. The native
+callee's computation and normal return, backend selection and cache
+behavior remain open.
+
+[DeployPhysicalLinked.session](tools/FastpqDeployPhysicalLinked.lean)
+checks all 68 words of the validator caller across its branches.
+The prologue saves two register pairs before the strict call.
+[DeployPhysical.reached](tools/FastpqDeployPhysicalSplit.lean) joins the
+early refusal and final comparison at word 6. An odd result returns
+the all-ones status. An even result reaches the 18-word zero test at
+word 9. For every 32-byte key, the fetched caller returns the same
+modeled CPU state as [DeployPhysical.run](tools/FastpqDeployPhysicalValidator.lean).
+
+[DeployPhysical.session](tools/FastpqDeployPhysicalSession.lean)
+checks the diagnostic paths and return. After a strict refusal, the
+zero key skips decompression. For other keys the model reads the
+decoder’s eight-byte tag at SP+168. A zero tag skips the copy. For a
+nonzero tag, ten vector loads and five paired stores copy exactly 160
+bytes from SP+176 to SP. The proof checks every byte outside that
+destination and all 32 resulting vector registers. The canonical check
+uses the original key and preserves the copied point. Its low result bit
+selects the short refusal or the call to the small-order test. The caller
+fetches the status instructions and all four epilogue words from the
+memory left by the calls. The final PC, SP, X19–X30, key, image and
+status agree with the validator contract.
+
+The theorem assumes a file accepted by the image checker and a valid
+placement. It translates SP, FP and the return link at both diagnostic
+boundaries. The Dalek routines still use normalized registers and private
+arrays internally. Connecting every instruction and saved byte to the
+native process, completing the field arithmetic and deriving the loader
+and caller preconditions remain open.
+
+The archive's `RegisteredPower` uses the signed-key results in both bounds.
+Run the replay in the `power` directory beside `RegisteredBounds.lean`.
 
 [GuardPoint.exists_point](tools/FastpqGuardPoint.lean) derives the affine
 root from the two roots in the strict test. `GuardDecision.accepts` proves
@@ -3526,11 +3756,183 @@ payload and the public input criterion for the admitted transfer.
   owner moves. [ArchiveMount](tools/FastpqDeployArchiveMount.lean)
   derives both addresses and reads the statement index at artifact byte 608.
 
+[DeployTapePayment.joined](tools/FastpqDeployTapePayment.lean) starts
+with the writer's retained rows. It derives the lookup consistency above
+and connects the selected transfer to the effect loop and the allocation
+quote. Statement 1 can select execution 5. The tape and leaf addresses
+use 1, while the inventory address uses 5.
+
+* [TapeWriter](tools/FastpqDeployTapeWriter.lean) reconstructs the
+  iterator order and repeated-key lookup from the producer's rows. The
+  bound on each mantissa gives equality of the typed tapes after decoding.
+* [TapeBacking](tools/FastpqDeployTapeBacking.lean) and
+  [TapeAllocate](tools/FastpqDeployTapeAllocate.lean) connect successful
+  reservations, exact-capacity buffers and charge owners to the recovered
+  record. [TapeHeap](tools/FastpqDeployTapeHeap.lean) gives the word and
+  byte readers a common address space for the duration of one invocation.
+* [TapeVerify](tools/FastpqDeployTapeVerify.lean) checks the complete
+  post-manifest loop. [TapeSelection](tools/FastpqDeployTapeSelection.lean)
+  identifies the vector and count used by [TapeMeter](tools/FastpqDeployTapeMeter.lean).
+  The tree quote uses twice the effect count and caps the key count by
+  both configured limits.
+* [TapeConcrete](tools/FastpqDeployTapeConcrete.lean) expands the
+  active fields of all four operation variants. It proves that the
+  comparison succeeds on the expanded image and that each selected
+  operation, the effect digest and the metered length agree with the
+  original tape. [TapeAmounts](tools/FastpqDeployTapeAmounts.lean)
+  derives the numeric bounds from the successful read.
+* [TapeDigits](tools/FastpqDeployTapeDigits.lean) proves that the
+  ordered 64-bit digits recover the original quantity and its canonical
+  signed bytes. [TapeReader.joined](tools/FastpqDeployTapeReader.lean)
+  replaces the typed quantity reader with loads of the sign, scale and
+  digits. The following results combine these loads with the record.
+* [TapeRetained](tools/FastpqDeployTapeRetained.lean) traces the original
+  digit buffer through failed visits, retries and completion. Distinct
+  refund routes can share a pool. An empty vector still owns its charge.
+  [TapeFinalVisit](tools/FastpqDeployTapeFinalVisit.lean) splits the
+  canonical compact quantity and derives the completed value and digits.
+  [TapeDigitGrant](tools/FastpqDeployTapeDigitGrant.lean) covers admission,
+  refusal and refund after a null allocation result.
+* [TapeLifetimes](tools/FastpqDeployTapeLifetimes.lean) proves separation
+  from an interleaving of grants, moves, destruction and refunds. Freshness
+  applies to currently occupied bytes. A freed address can be reused while
+  the previous owner's refund is pending.
+* [TapeCombined.joined](tools/FastpqDeployTapeCombined.lean) derives the
+  common snapshot from the reachable heap and retained owners. The
+  comparison, journal, meter and selected amounts read that image.
+  [TapeLedger](tools/FastpqDeployTapeLedger.lean) recovers the custody
+  pointer and bounds all five charge positions in each selected row.
+  The archive's `tape/one/LedgerFacts.lean` connects the completed decoder
+  to the linked pool check and drop branches given the observed cell.
+* [TapeWindow](tools/FastpqDeployTapeWindow.lean) locates the selected
+  tape in the original framed file. [TapeWalk](tools/FastpqDeployTapeWalk.lean)
+  selects the compact field at each effect and quantity index.
+  [TapeInputs](tools/FastpqDeployTapeInputs.lean) uses the same bytes on
+  retries. [TapeResolve](tools/FastpqDeployTapeResolve.lean) proves that
+  each active address identifies a unique slot in the retained buffers.
+  With successful visits, its lookup reconstructs the value and lease.
+* [TapeIdentity](tools/FastpqDeployTapeIdentity.lean) obtains the tape
+  and context addresses, lengths and marked digests from the file.
+  [TapeTraversal](tools/FastpqDeployTapeTraversal.lean) stops at the
+  first callback error. [TapeCompletion](tools/FastpqDeployTapeCompletion.lean)
+  proves that an ordered pass reaches its row count exactly when all
+  active quantities decode. [TapePending](tools/FastpqDeployTapePending.lean)
+  proves the corresponding criterion for moving both reserved buffers
+  out of a fresh prepared destination. A second move fails.
+* [TapeSpans](tools/FastpqDeployTapeSpans.lean) proves that compact
+  sequence framing locates every original row, including all five
+  quantity fields. [TapeWork](tools/FastpqDeployTapeWork.lean) derives
+  the charge before the first element callback. For `n` rows with
+  `B` bytes of encoded bodies, each distinct active owner pays `n`
+  elements and `n + 16*n + 512*n + B` bytes. A refusal keeps previous
+  debits. The 1,168-byte custody stride belongs to physical storage.
+* [TapePrepared](tools/FastpqDeployTapePrepared.lean) derives the
+  fresh-pass criterion from the original file, the quantity visits
+  and budget snapshots at each vector. [TapeDrain](tools/FastpqDeployTapeDrain.lean)
+  relates that result to preflight, taking the pending owners from
+  the back and reversing the completed vector. [TapeLimits](tools/FastpqDeployTapeLimits.lean)
+  derives the row cap and all size bounds for a verified archive. The snapshots exclude
+  competing writes. The model takes physical grants, intervening
+  callback effects and the retained heap history as inputs.
+* [TapeIdentityWords](tools/FastpqDeployTapeIdentityWords.lean)
+  relates each of the two four-word comparisons to all 32 digest bytes.
+  [TapeFrame](tools/FastpqDeployTapeFrame.lean) connects the four
+  segments of the 232-byte descriptor to the mounted tape, preserving
+  inactive bytes as holes. The archive's `tape/one/linked/admit`
+  directory contains the optimized MIR and linked instruction
+  projections, their generators, and `DeployCompletePayment.prepared`.
+  Both projections use the same Rust source pin. The MIR was emitted
+  independently of the linked binary. Their agreement on these
+  operations leaves compilation, loading, callback behavior and the
+  remaining runtime to verify.
+* [LedgerArchive](tools/FastpqDeployLedgerArchive.lean) obtains the
+  opening state at the writer's binary search index. Two rows can
+  carry identical tape bytes and different state. [SignedRow](tools/FastpqDeploySignedRow.lean)
+  locates the original effect, proof frame and returned root by the
+  admitted ordinal. [PlanKeys](tools/FastpqDeployPlanKeys.lean) derives
+  both scope bounds from unsigned 64-bit routing fields and proves that
+  receiver admission preserves the routing state.
+* [AccountRows](tools/FastpqDeployAccountRows.lean) reads existence,
+  primary alias and UAID from one account row. A new recipient starts
+  with neither field. The reverse alias index survives admission.
+  [AliasStore](tools/FastpqDeployAliasStore.lean) checks the complete
+  SNS key and record identity for each required read.
+  [AliasScan](tools/FastpqDeployAliasScan.lean) proves the two-slot
+  scan equivalent to the ISI list computation, including late errors.
+  [AliasRoute](tools/FastpqDeployAliasRoute.lean) identifies the branches
+  that consult the directory. [LedgerRouting](tools/FastpqDeployLedgerRouting.lean)
+  connects those reads to the debit before and after admission and to
+  the resolved credit.
+* [ReadProgram](tools/FastpqDeployReadProgram.lean) and
+  [DirectoryRead](tools/FastpqDeployDirectoryRead.lean) derive the
+  sequence of decoder calls from the lookup. A missing account key
+  issues no call. [TransferReads](tools/FastpqDeployTransferReads.lean)
+  proves both reuse rules for an ambient user transfer. A global key
+  or absent hint permits reuse at the first check. If admission creates
+  no account, the second hint still runs and the cached debit key
+  matches the ledger result. After creation the handler resolves it again.
+* [DecodeCause](tools/FastpqDeployDecodeCause.lean) classifies scoped
+  errors, archive and allocator refusals and unavailable key parsers.
+  [ReadAttempt](tools/FastpqDeployReadAttempt.lean) follows the actual
+  record returned by each callback. It identifies the first deferred
+  call even when an earlier reply differs from the snapshot. Relating
+  the call to a position in the snapshot requires the completed prefix
+  to agree. [AttemptOwner](tools/FastpqDeployAttemptOwner.lean) proves
+  that a disposable transaction keeps the first refusal, exports its
+  owner at most once and remains ineligible for publication. The model
+  takes the ordered store, hashes, name codec, decoder observations,
+  owner handles and intervening work as inputs. The archive's ledger
+  replay checks these modules, the two bounds and their dependencies.
+* [LedgerExecution](tools/FastpqDeployLedgerExecution.lean) evaluates
+  the signed instruction and the captured tape separately. It derives
+  their agreement on the routed keys and all five quantities from a
+  successful replay and admission. [LedgerWitness](tools/FastpqDeployLedgerWitness.lean)
+  uses the same opening state for authorization and the registered
+  handler. The result covers both paths of every satisfying AIR witness
+  to the admitted statement. The capture API inputs and the opening
+  state still come from the caller. A permission root omits account
+  membership and cannot supply those inputs.
+  The whitepaper archive's `tape/one/linked/admit/ledger` directory
+  joins these results to `DeployCompletePayment.registered` and proves
+  the two `RegisteredBounds` reductions using the loaded AIR. The
+  reductions bound joint success with a missing correspondence. They do
+  not bound a probability conditioned on successful recovery.
+* [TapeBatch](tools/FastpqDeployTapeBatch.lean) pairs each effect with its
+  custody row. [TapeDeposit](tools/FastpqDeployTapeDeposit.lean) installs
+  those charges in the mounted image. [TapePools](tools/FastpqDeployTapePools.lean)
+  constructs the pool checks from the owner words at those addresses.
+  In the archive, `tape/one/linked/FullPayment.lean` joins the row proofs
+  to the signed payment. The effect buffer, custody buffer, quantity
+  charges and materialization reservation share the recovered source's
+  allocation pool. Their refund routes can differ.
+* [TapeLeaf.identifies](tools/FastpqDeployTapeLeaf.lean) compares the
+  decoded source to any leaf of the same verified archive. Their 13
+  fields agree exactly when the statement indexes agree. For the
+  matched payment, the entry index at offset 612 selects the signed
+  bytes in the ordered block and the count at 616 gives the length of
+  the paired rows. Unused route bytes and struct padding are excluded.
+* [TapeSlide](tools/FastpqDeployTapeSlide.lean) proves that a page-aligned
+  slide preserves the serializer method address when the table is
+  mapped and the loader rebases its method word exactly once. The
+  archived extraction checks the nine instruction pairs and the
+  seven selected words in the pinned Mach-O rebase stream.
+* [TapeRebase](tools/FastpqDeployTapeRebase.lean) decodes the pointer
+  instructions and ULEB operands in both segment bodies.
+  [TapeFixups](tools/FastpqDeployTapeFixups.lean) proves that each
+  block writes only inside its cursor interval. In the archived
+  `StreamFacts.lean`, `DeployTapeRebase.Linked.installed` derives the
+  seven method addresses from the extracted bytecode and tables.
+  The kernel checks 555 block displacements and every join between
+  blocks. The image layout and the loader's actual writes are separate
+  obligations.
+
 The proofs take the original journal, file continuity, certified lane
-projection, typed encoder and decoder contracts and callback behavior as
-inputs. Connecting the projected owner, tape and leaf to one live heap
-and deriving these inputs from the node remain open. The archived replay
-lives in `checks/credit/ordered/seal/custody/`.
+projection, allocation and ownership history, and callback behavior as
+inputs. The joined result characterizes agreement with the submitted
+source. The linked moves cover successful pushes
+into reserved buffers. Deriving the control flow, ownership history and
+snapshot stability from the running node remains open. See `checks/credit/ordered/seal/custody/tape/`
+in the whitepaper archive for the linked ranges and replay.
 
 [DeployNativePrepare](tools/FastpqDeployNativePrepare.lean) follows the
 standalone archive adapter under an in-range branch relocation.

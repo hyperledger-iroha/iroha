@@ -230,14 +230,23 @@ impl Kura {
     ) -> Result<()> {
         let write_guard = self.lock_block_store_for_write();
         self.persist_block_at_height_while_locked(block, height, &write_guard, None)
+            .map(drop)
     }
+    /// Write `block` at `height`, make it durable, then lock the resident chain.
+    ///
+    /// The caller must not hold the resident-chain lock: readers of the resident chain
+    /// keep running while the journals are written and synced. The returned guard is
+    /// taken after the commit marker names the block and before the block-store lock is
+    /// released, so the caller owns the resident chain before any reader can find the
+    /// block in the durable store. No reader sees the store ahead of the resident chain.
+    /// A failed write returns no guard.
     fn persist_block_at_height_while_locked(
         &self,
         block: &iroha_data_model::block::SharedSignedBlock,
         height: u64,
         _write_guard: &parking_lot::MutexGuard<'_, ()>,
         mut proposal: Option<AppendProposal<'_>>,
-    ) -> Result<()> {
+    ) -> Result<resident_inventory::ResidentGuard<'_, BlockData>> {
         self.ensure_canonical_storage_not_poisoned()?;
         #[cfg(test)]
         if self.fail_next_block_write.swap(false, Ordering::Relaxed) {
@@ -351,7 +360,19 @@ impl Kura {
         if accounting_complete {
             accounting_mutation.finish();
         }
-        Ok(())
+        #[cfg(test)]
+        if let Some(observe) = AFTER_DURABLE_APPEND.take() {
+            observe();
+        }
+        // §13.4 HC1113 releases the block store before the resident chain is owned.
+        #[cfg(all(test, sumeragi_core_mutation = "HC1113"))]
+        drop(block_store);
+        // Lock order here is block store, then resident chain. No other thread waits for
+        // the block store while it holds the resident chain, so this cannot deadlock.
+        let resident = self.block_data.lock();
+        #[cfg(not(all(test, sumeragi_core_mutation = "HC1113")))]
+        drop(block_store);
+        Ok(resident)
     }
     fn store_block_durable(
         &self,
@@ -439,7 +460,7 @@ impl Kura {
             || self.block_store_write_lock.try_lock(),
             || self.lock_block_store_for_write(),
         );
-        let mut block_data = acquire_for_append(
+        let block_data = acquire_for_append(
             &mut proposal,
             || self.block_data.try_lock(),
             || self.block_data.lock(),
@@ -483,24 +504,50 @@ impl Kura {
             );
             return Ok(());
         }
-        if let Err(err) =
-            self.persist_block_at_height_while_locked(block, actual_height, &write_guard, proposal)
-        {
-            if matches!(
-                err,
-                Error::DaBlockRewriteCommitStateUnknown { .. }
-                    | Error::CanonicalBlockCommittedRecoveryRequired { .. }
-                    | Error::CanonicalStoragePoisoned
-            ) {
-                // Startup resolves the marker first, then applies or discards the durable
-                // association stage against the selected canonical block hash.
+        let resident_len = block_data.len();
+        // Resident-chain readers run during the journal writes and syncs. The prune,
+        // canonical-chain and writer guards held here keep every other owner from
+        // changing the chain length until the durable writer returns its guard.
+        drop(block_data);
+        let mut block_data = match self.persist_block_at_height_while_locked(
+            block,
+            actual_height,
+            &write_guard,
+            proposal,
+        ) {
+            Ok(block_data) => block_data,
+            Err(err) => {
+                if matches!(
+                    err,
+                    Error::DaBlockRewriteCommitStateUnknown { .. }
+                        | Error::CanonicalBlockCommittedRecoveryRequired { .. }
+                        | Error::CanonicalStoragePoisoned
+                ) {
+                    // Startup resolves the marker first, then applies or discards the durable
+                    // association stage against the selected canonical block hash.
+                    return Err(err);
+                }
+                // The pending-index remover acquires sidecar ownership. Drop the physical
+                // block writer first, preserving sidecar-before-store ordering.
+                drop(write_guard);
                 return Err(err);
             }
-            // The pending-index remover acquires sidecar ownership. Drop physical
-            // block/data writers first, preserving sidecar-before-store ordering.
+        };
+        if block_data.len() != resident_len {
+            // The block is durable but the validated parent is no longer the resident tip.
+            // Publishing it would pair the wrong height with this hash; restart rebuilds
+            // the resident chain from the durable journals.
+            let changed = Error::BlockHeightGap {
+                expected_next_height: u64::try_from(block_data.len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(1),
+                actual_height,
+            };
             drop(block_data);
-            drop(write_guard);
-            return Err(err);
+            return Err(self.committed_recovery_failure(
+                "resident chain changed during a durable block append",
+                &changed,
+            ));
         }
         block_data.push((block_hash, Some(block.clone())));
         Self::drop_persisted_blocks(
@@ -750,4 +797,7 @@ impl Kura {
 #[cfg(test)]
 thread_local! {
     static FAIL_ATOMIC_WRITE_AFTER_RENAME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    /// Runs once on this test thread inside its next block append: after the commit marker
+    /// is durable, while the block store is still locked and the resident chain is not.
+    static AFTER_DURABLE_APPEND: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }

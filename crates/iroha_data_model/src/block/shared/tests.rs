@@ -90,7 +90,11 @@ fn amx_shared_wire_keeps_exact_table_storage_until_last_reader() {
         let mut expected = vec![std::mem::size_of_val(block.external_entrypoints_slice())];
         if executed {
             fixture::install_network(&mut block, vec![Ok(Vec::new()), Ok(Vec::new())]).unwrap();
-            expected.extend([std::mem::size_of_val(block.execution_outputs()), 0]);
+            expected.extend([
+                std::mem::size_of_val(block.execution_outputs()),
+                iroha_crypto::MerkleTree::<crate::block::execution_output::ExecutionOutputV1>::application_node_allocation_bytes(block.execution_outputs().len()).unwrap(),
+                0,
+            ]);
         }
         let wire = block.encode_wire().unwrap();
         let budget = AllocationBudget::new(usize::MAX);
@@ -105,7 +109,7 @@ fn amx_shared_wire_keeps_exact_table_storage_until_last_reader() {
         assert_eq!(foreign.reserved_bytes(), 0);
         let before = budget.reserved_bytes();
         let shell = SharedSignedBlock::reserve(&budget).unwrap();
-        budget.set_limit_bytes(budget.reserved_bytes() + 3 * size_of::<AllocationCharge>() - 1);
+        budget.set_limit_bytes(budget.reserved_bytes() + 4 * size_of::<AllocationCharge>() - 1);
         assert!(matches!(
             decoder.decode_shared_wire(&input, shell),
             Err(PreparedSignatureBlockError::Storage(_))
@@ -142,7 +146,7 @@ fn amx_shared_wire_keeps_exact_table_storage_until_last_reader() {
             retained
                 >= SharedSignedBlock::allocation_layout().size()
                     + expected.iter().sum::<usize>()
-                    + 3 * size_of::<AllocationCharge>()
+                    + 4 * size_of::<AllocationCharge>()
         );
         let reader = shared.clone();
         drop(shared);

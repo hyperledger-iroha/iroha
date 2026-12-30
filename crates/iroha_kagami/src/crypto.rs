@@ -2,7 +2,7 @@ use super::*;
 use crate::tui;
 use clap::{ValueEnum, builder::PossibleValue};
 use iroha_crypto::{Algorithm, ExposedPrivateKey, KeyPair};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 /// Use `Kagami` to generate cryptographic key-pairs.
 #[derive(ClapArgs)]
@@ -10,11 +10,13 @@ pub struct Args {
     /// An algorithm to use for the key-pair generation
     #[clap(default_value_t, long, short)]
     algorithm: AlgorithmArg,
-    /// A 32-byte secret key-generation seed encoded as 64 hexadecimal characters.
+    /// Owner-only file holding the 32-byte secret key-generation seed as 64 hexadecimal characters on one line.
     ///
     /// This is for reproducible fixtures. Omit it for OS-random production keys.
-    #[clap(long = "seed-hex", value_name = "HEX")]
-    seed: Option<String>,
+    /// The path must be absolute and only the owner may access the file
+    /// (mode 0600 or 0400); a seed is never accepted as an argument value.
+    #[clap(long, value_name = "PATH")]
+    seed_file: Option<PathBuf>,
     /// Write the key pair into a new owner-only custody directory.
     ///
     /// The directory must be fresh. The complete key pair publishes atomically.
@@ -67,13 +69,13 @@ impl<T: Write> RunArgs<T> for Args {
     fn run(self, writer: &mut BufWriter<T>) -> Outcome {
         let Self {
             algorithm,
-            seed,
+            seed_file,
             out_dir,
             pop,
         } = self;
         let algorithm_name = algorithm.to_string();
         tui::status(format!("Generating {algorithm_name} key pair"));
-        let key_pair = key_pair_from_source(algorithm.0, seed)?;
+        let key_pair = key_pair_from_source(algorithm.0, seed_file.as_deref())?;
         let exposed_private_key = ExposedPrivateKey(key_pair.private_key().clone());
         let pop_hex = if pop {
             let public_algorithm = key_pair
@@ -154,20 +156,36 @@ fn write_key_custody<T: Write>(
     }
     Ok(())
 }
-fn key_pair_from_source(algorithm: Algorithm, seed: Option<String>) -> color_eyre::Result<KeyPair> {
-    let seed = seed.map(Zeroizing::new);
-    let key_pair = match seed.as_ref() {
+fn key_pair_from_source(
+    algorithm: Algorithm,
+    seed_file: Option<&Path>,
+) -> color_eyre::Result<KeyPair> {
+    let key_pair = match seed_file {
         None => KeyPair::try_random_with_algorithm(algorithm)
             .wrap_err("Failed to generate random key pair")?,
-        Some(seed) => {
-            let mut seed = parse_keygen_seed_hex(seed.as_str())?;
+        Some(path) => {
+            let mut seed = read_keygen_seed_file(path, "--seed-file")?;
             KeyPair::try_from_seed(std::mem::take(&mut *seed), algorithm)
                 .wrap_err("Failed to derive seeded key pair")?
         }
     };
     Ok(key_pair)
 }
-pub fn parse_keygen_seed_hex(seed: &str) -> color_eyre::Result<Zeroizing<Vec<u8>>> {
+/// Read the key-generation seed that `flag` names by file path.
+///
+/// A seed is accepted only from a file, because an argument value is readable by every local
+/// account through the process list. The file is read under the owner-only custody rule of
+/// [`iroha_crypto::secret_file`] and holds one line: the 32-byte seed as 64 hexadecimal
+/// characters.
+pub fn read_keygen_seed_file(path: &Path, flag: &str) -> color_eyre::Result<Zeroizing<Vec<u8>>> {
+    // The path is not shown: a seed typed in place of the path would be printed.
+    let text = iroha_crypto::secret_file::read_line(path)
+        .map_err(|error| color_eyre::eyre::eyre!("invalid {flag}: {error}"))?;
+    // Only the outermost message is kept: the decoder's own error quotes a character of the file.
+    parse_keygen_seed_hex(text.as_str())
+        .map_err(|error| color_eyre::eyre::eyre!("invalid {flag}: {error}"))
+}
+fn parse_keygen_seed_hex(seed: &str) -> color_eyre::Result<Zeroizing<Vec<u8>>> {
     let seed = seed.strip_prefix("0x").unwrap_or(seed);
     if seed.len() != 64 {
         color_eyre::eyre::bail!(
@@ -181,13 +199,48 @@ pub fn parse_keygen_seed_hex(seed: &str) -> color_eyre::Result<Zeroizing<Vec<u8>
 }
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeSet, io::BufWriter};
+    use std::{
+        collections::BTreeSet,
+        io::BufWriter,
+        path::{Path, PathBuf},
+    };
     // Bring `ValueEnum` into scope so `AlgorithmArg::value_variants()` is callable in this module.
     use super::{
         Algorithm, AlgorithmArg, Args, ExposedPrivateKey, KeyPair, RunArgs, key_pair_from_source,
-        parse_keygen_seed_hex,
+        parse_keygen_seed_hex, read_keygen_seed_file,
     };
     use clap::ValueEnum;
+    /// Write `contents` to a new file under `directory` that only its owner can access.
+    ///
+    /// `directory` is first restricted to its owner, whatever the process umask is: the reader
+    /// refuses a file below a directory that another account can write.
+    fn write_owner_only(directory: &Path, name: &str, contents: &str) -> PathBuf {
+        use std::io::Write as _;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+                .expect("restrict the seed directory");
+        }
+        let path = directory.join(name);
+        let mut file =
+            iroha_fs::RetainedFile::create_new_private(&path).expect("create the seed file");
+        file.file_mut()
+            .write_all(contents.as_bytes())
+            .expect("write the seed file");
+        file.file().sync_all().expect("flush the seed file");
+        file.revalidate().expect("retain the seed file");
+        path
+    }
+    /// Seed file under `directory` holding `pair` repeated to 32 bytes of hexadecimal text: the
+    /// only form in which `kagami keys` accepts a seed.
+    fn write_seed_file(directory: &Path, pair: &str) -> PathBuf {
+        write_owner_only(
+            directory,
+            &format!("keygen-{pair}.seed"),
+            &format!("{}\n", pair.repeat(32)),
+        )
+    }
     #[test]
     fn algorithm_arg_displays_as_algorithm() {
         for argument in AlgorithmArg::value_variants() {
@@ -265,9 +318,10 @@ mod tests {
         let sandbox = tempfile::tempdir().expect("create key custody sandbox");
         let sandbox_root = fs::canonicalize(sandbox.path()).expect("canonical custody sandbox");
         let out_dir = sandbox_root.join("custody");
+        let seed_file = write_seed_file(&sandbox_root, "42");
         let args = Args {
             algorithm: AlgorithmArg::default(),
-            seed: Some("42".repeat(32)),
+            seed_file: Some(seed_file.clone()),
             out_dir: out_dir.clone(),
             pop: false,
         };
@@ -309,7 +363,7 @@ mod tests {
         }
         let error = Args {
             algorithm: AlgorithmArg(Algorithm::Ed25519),
-            seed: Some("42".repeat(32)),
+            seed_file: Some(seed_file),
             out_dir,
             pop: false,
         }
@@ -322,11 +376,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let custody = root.path().join("custody");
         std::fs::create_dir(&custody).unwrap();
+        let seed_file = write_seed_file(root.path(), "42");
         let mut writer = BufWriter::new(Vec::new());
         assert!(
             Args {
                 algorithm: AlgorithmArg(Algorithm::Ed25519),
-                seed: Some("42".repeat(32)),
+                seed_file: Some(seed_file),
                 out_dir: custody.clone(),
                 pop: false,
             }
@@ -344,12 +399,13 @@ mod tests {
         let contenders = ["42", "43"].map(|seed| {
             let gate = gate.clone();
             let custody = custody.clone();
+            let seed_file = write_seed_file(root.path(), seed);
             std::thread::spawn(move || {
                 gate.wait();
                 let mut writer = BufWriter::new(Vec::new());
                 let result = Args {
                     algorithm: AlgorithmArg(Algorithm::Ed25519),
-                    seed: Some(seed.repeat(32)),
+                    seed_file: Some(seed_file),
                     out_dir: custody,
                     pop: false,
                 }
@@ -382,11 +438,12 @@ mod tests {
     #[test]
     fn validator_key_and_pop_publish_together_and_verify() {
         let root = tempfile::tempdir().unwrap();
+        let seed_file = write_seed_file(root.path(), "42");
         for algorithm in [Algorithm::BlsNormal, Algorithm::MlDsa] {
             let custody = root.path().join(algorithm.as_static_str());
             Args {
                 algorithm: AlgorithmArg(algorithm),
-                seed: Some("42".repeat(32)),
+                seed_file: Some(seed_file.clone()),
                 out_dir: custody.clone(),
                 pop: true,
             }
@@ -421,11 +478,12 @@ mod tests {
     #[test]
     fn validator_key_and_pop_reject_other_algorithms_before_publication() {
         let root = tempfile::tempdir().unwrap();
+        let seed_file = write_seed_file(root.path(), "42");
         for algorithm in [Algorithm::Ed25519, Algorithm::MlDsa87] {
             let custody = root.path().join(algorithm.as_static_str());
             let result = Args {
                 algorithm: AlgorithmArg(algorithm),
-                seed: Some("42".repeat(32)),
+                seed_file: Some(seed_file.clone()),
                 out_dir: custody.clone(),
                 pop: true,
             }
@@ -455,5 +513,92 @@ mod tests {
                 .len(),
             32
         );
+    }
+    #[test]
+    fn literal_seed_flag_is_rejected_by_the_parser() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct TestArgs {
+            #[command(flatten)]
+            keys: Args,
+        }
+        let literal = "a5".repeat(32);
+        for flag in ["--seed-hex", "--seed"] {
+            let Err(error) = TestArgs::try_parse_from([
+                "kagami-keys-test",
+                "--out-dir",
+                "/tmp/kagami-keys-test",
+                flag,
+                literal.as_str(),
+            ]) else {
+                panic!("{flag} must not be an accepted option");
+            };
+            assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+            assert!(!error.to_string().contains(&literal));
+        }
+        let parsed = TestArgs::try_parse_from([
+            "kagami-keys-test",
+            "--out-dir",
+            "/tmp/kagami-keys-test",
+            "--seed-file",
+            "/private/run/keygen.seed",
+        ])
+        .expect("the seed file option parses");
+        assert_eq!(
+            parsed.keys.seed_file.as_deref(),
+            Some(Path::new("/private/run/keygen.seed"))
+        );
+    }
+    #[test]
+    fn seed_file_derives_the_key_the_literal_hex_gave() {
+        let root = tempfile::tempdir().unwrap();
+        let seed_file = write_seed_file(root.path(), "a5");
+        let expected = KeyPair::try_from_seed(vec![0xA5; 32], Algorithm::Ed25519)
+            .expect("the key the literal seed gave");
+        let derived = key_pair_from_source(Algorithm::Ed25519, Some(seed_file.as_path()))
+            .expect("owner-only seed file");
+        assert_eq!(derived.public_key(), expected.public_key());
+        assert_eq!(derived.private_key(), expected.private_key());
+        assert_eq!(
+            read_keygen_seed_file(&seed_file, "--seed-file")
+                .expect("owner-only seed file")
+                .as_slice(),
+            [0xA5; 32]
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn seed_file_refuses_shared_linked_relative_and_inexact_files() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let root = tempfile::tempdir().unwrap();
+        let literal = "a5".repeat(32);
+        let seed_file = write_seed_file(root.path(), "a5");
+        let link = root.path().join("keygen-link.seed");
+        symlink(&seed_file, &link).expect("create the seed symlink");
+        let inexact = write_owner_only(root.path(), "inexact.seed", &format!("{literal}\n\n"));
+        let short = write_owner_only(root.path(), "short.seed", &"a5".repeat(31));
+        // The seed itself in place of the path is a relative path, and is not repeated.
+        for refused in [
+            link.as_path(),
+            Path::new("keygen-a5.seed"),
+            Path::new(literal.as_str()),
+            inexact.as_path(),
+            short.as_path(),
+        ] {
+            let Err(error) = key_pair_from_source(Algorithm::Ed25519, Some(refused)) else {
+                panic!("a linked, relative or inexact seed file is refused");
+            };
+            let report = format!("{error:#}");
+            assert!(report.contains("--seed-file"), "{report}");
+            assert!(!report.contains(&literal), "{report}");
+        }
+        std::fs::set_permissions(&seed_file, std::fs::Permissions::from_mode(0o644))
+            .expect("share the seed file");
+        let Err(error) = key_pair_from_source(Algorithm::Ed25519, Some(seed_file.as_path())) else {
+            panic!("a seed file that other accounts can read is refused");
+        };
+        let report = format!("{error:#}");
+        assert!(report.contains("--seed-file"), "{report}");
+        assert!(!report.contains(&literal), "{report}");
     }
 }

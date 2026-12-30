@@ -380,19 +380,25 @@ fn founding_session(root: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// Every session replays the votes without snapshots. The retained recipe
+/// restores the validator configuration but carries no harness timeouts.
+fn session_network(directory: &Path, founding: bool) -> Result<NetworkBuilder> {
+    let builder = if founding {
+        genesis()?
+            .with_base_seed(&format!("staking-ledger-{}", unix_ms()?))
+            .with_durable_directory(DurableNetworkDirectory::create(directory)?)
+    } else {
+        NetworkBuilder::from_durable_directory(DurableNetworkDirectory::open(directory)?)?
+    };
+    Ok(builder.with_peer_startup_timeout(WAIT))
+}
+
 /// Run one session. The ledger is stopped cleanly whatever its outcome.
 pub async fn run() -> Result<()> {
     init_instruction_registry();
     let root = workspace()?;
-    let directory = root.join(NETWORK);
     let founding = founding_session(&root)?;
-    let builder = if founding {
-        genesis()?
-            .with_base_seed(&format!("staking-ledger-{}", unix_ms()?))
-            .with_durable_directory(DurableNetworkDirectory::create(&directory)?)
-    } else {
-        NetworkBuilder::from_durable_directory(DurableNetworkDirectory::open(&directory)?)?
-    };
+    let builder = session_network(&root.join(NETWORK), founding)?;
     let network = sandbox::build_network_or_skip(builder, "staking-ledger")
         .ok_or_else(|| eyre!("the staking ledger requires four real peers"))?;
     let session = async {
@@ -437,6 +443,25 @@ pub async fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn durable_sessions_allow_full_replay_of_the_same_genesis() -> Result<()> {
+        init_instruction_registry();
+        let scratch = tempfile::tempdir()?;
+        let directory = scratch.path().join(NETWORK);
+        let founded = session_network(&directory, true)?.build();
+        assert_eq!(founded.peer_startup_timeout(), WAIT);
+        let original = founded.native_genesis_provisioning_bundle()?.block_hash;
+        drop(founded);
+
+        let reopened = session_network(&directory, false)?.build();
+        assert_eq!(reopened.peer_startup_timeout(), WAIT);
+        assert_eq!(
+            reopened.native_genesis_provisioning_bundle()?.block_hash,
+            original
+        );
+        Ok(())
+    }
 
     #[test]
     fn every_step_waits_for_its_certified_facts_and_the_real_calendar() -> Result<()> {

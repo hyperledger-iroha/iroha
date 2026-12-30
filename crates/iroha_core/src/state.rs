@@ -355,6 +355,8 @@ mod acquisition_fixture_tests;
 pub(crate) const MAX_AXT_SPEND_FRAME_BYTES_V1: usize = 4 * 1024 * 1024;
 mod axt_source_transfer;
 pub use axt_source_transfer::FinalizedAxtSourceTransferErrorV1;
+#[cfg(any(test, feature = "iroha-core-tests"))]
+pub use axt_source_transfer::ordinary::positive::prove_axt_transfers_for_testing;
 mod axt_spend_issuer;
 mod block_proofs;
 mod bounded_authority;
@@ -12190,16 +12192,21 @@ fn validate_election_state_for_restore_v1(
     // reviewed standalone-election relation exists. Production ballot/finalization is closed.
     Ok(())
 }
-/// Canonical first-release projection of one typed governance proposal.
+mod governance_proposal_wire;
+
+/// Record for one proposal admitted by the generic Parliament creator.
+///
+/// The table accepts the ten [baseline](iroha_data_model::governance::types::baseline)
+/// proposal kinds. Producer finance owns its economic mandates separately.
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_core::state::GovernanceProposalRecord")]
-#[derive(Clone, Debug, JsonSerialize, JsonDeserialize, NoritoSerialize, NoritoDeserialize)]
-#[norito(deny_unknown_fields)]
-#[derive(iroha_schema::IntoSchema)]
+#[derive(Clone, Debug, JsonSerialize, iroha_schema::IntoSchema)]
+#[schema(transparent = "governance_proposal_wire::GovernanceProposalRecord")]
 pub struct GovernanceProposalRecord {
     /// Account that submitted the proposal.
     pub proposer: iroha_data_model::account::AccountId,
     /// Proposal payload.
+    #[norito(bounded_with = "iroha_data_model::governance::types::baseline::serialize_bounded")]
     pub kind: iroha_data_model::governance::types::ProposalKind,
     /// Block height at which the proposal record was created.
     #[norito(json = "first_release_exact_json_u64_number")]
@@ -12245,9 +12252,12 @@ mod first_release_exact_json_u64_number {
     }
 }
 impl GovernanceProposalRecord {
-    /// Return the first proposal or record number above the exact JSON integer maximum.
+    /// Check table membership and the exact JSON integer bounds at admission and restore.
     #[must_use]
     pub(crate) fn first_release_exact_json_u64_invariant_error(&self) -> Option<&'static str> {
+        if let Err(reason) = iroha_data_model::governance::types::baseline::check(&self.kind) {
+            return Some(reason);
+        }
         if self.created_height
             > iroha_data_model::parliament_types::FIRST_RELEASE_MAX_EXACT_JSON_U64
         {
@@ -26450,9 +26460,9 @@ impl WorldTransaction<'_, '_> {
     ///
     /// # Errors
     ///
-    /// Returns a stable invariant reason when the proposal operator differs from its retained
-    /// proposer or a number-encoded value cannot be represented exactly by every first-release
-    /// SDK JSON runtime.
+    /// Returns a stable invariant reason when the proposal belongs to another table, its
+    /// operator differs from its retained proposer, or a number-encoded value cannot be
+    /// represented exactly by every first-release SDK JSON runtime.
     pub(crate) fn put_governance_proposal(
         &mut self,
         proposal_id: [u8; 32],

@@ -808,6 +808,31 @@ def test_visible_commit_marker_has_a_sync_recovery_control():
     assert row and rule.tests[0] in row.group(0)
 
 
+def test_append_lock_handoff_has_a_store_reader_control():
+    rule = gate.index_mutations(gate.CORE_MUTATIONS)["HC1113"]
+    name = "durable_store_reader_never_runs_ahead_of_the_resident_chain"
+    assert rule.tests == ("kura::tests::" + name,)
+    (cause,) = rule.causes
+    assert cause.source == "crates/iroha_core/src/kura/tests/20_append_reader_locks.rs"
+    assert not cause.worker_thread
+    control = (ROOT / cause.source).read_text().split("fn " + name + "()", 1)[1].split("#[test]", 1)[0]
+    # The declared assertion is made while the test itself holds the resident chain.
+    held = control.split("let resident_chain = kura.block_data.lock();", 1)[1].split("drop(resident_chain);", 1)[0]
+    assert control.count(cause.cause) == 1 and cause.cause in held
+    # A second panic from the reader thread would hide the declared one from the gate.
+    reader = control.split("thread::spawn(", 1)[1].split("});", 1)[0]
+    assert "expect(" not in reader and "unwrap(" not in reader
+    owner = (ROOT / "crates/iroha_core/src/kura/durable_block_and_atomic_sidecar_io.rs").read_text()
+    persist = owner.split("fn persist_block_at_height_while_locked(", 1)[1].split("fn store_block_durable(", 1)[0]
+    release = r"#\[cfg\({}all\(test, sumeragi_core_mutation = \"HC1113\"\){}\)\]\s+drop\(block_store\);"
+    mutated = re.search(release.format("", ""), persist)
+    original = re.search(release.format(r"not\(", r"\)"), persist)
+    lock = persist.index("let resident = self.block_data.lock();")
+    assert mutated and original and mutated.end() < lock < original.start()
+    row = re.search(r"^\| HC1113 \| .+$", (ROOT / "specs/sumeragi.md").read_text(), re.MULTILINE)
+    assert row and rule.tests[0] in row.group(0)
+
+
 def test_core_custody_mutations_have_distinct_source_owners():
     expected = {
         "HC120": {"sumeragi/evidence_history.rs"},

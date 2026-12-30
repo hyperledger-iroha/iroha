@@ -483,9 +483,17 @@ impl SocketAdmission {
     }
     fn try_acquire(self: &Arc<Self>, remote_ip: IpAddr) -> Option<SocketPermit> {
         let remote_ip = canonical_socket_ip(remote_ip);
+        let trusted_proxy = limits::cidr_contains(&self.trusted_proxies, remote_ip);
+        // A proxy is the one address its list names. Any other client is counted with every
+        // address of its IPv6 /64.
+        let remote_ip = if trusted_proxy {
+            remote_ip
+        } else {
+            limits::policy_ip(remote_ip)
+        };
         let mut state = self.state.lock();
         let active_for_ip = state.active_by_ip.get(&remote_ip).copied().unwrap_or(0);
-        let max_for_ip = if limits::cidr_contains(&self.trusted_proxies, remote_ip) {
+        let max_for_ip = if trusted_proxy {
             self.max_connections_per_trusted_proxy
         } else {
             self.max_connections_per_ip
@@ -2878,6 +2886,8 @@ struct AppState {
     sorafs_cache: Option<Arc<RwLock<sorafs::ProviderAdvertCache>>>,
     #[cfg(feature = "app_api")]
     sorafs_routing_authority_cache: Arc<sorafs::delegated_routing::RoutingAuthorityCache>,
+    #[cfg(feature = "app_api")]
+    sorafs_pin_listings: sorafs::registry::PinListingCache,
     sorafs_node: sorafs_node::NodeHandle,
     sorafs_provider_attestation_inventory:
         Option<Arc<dyn sorafs_node::MusubiProviderAttestationInventoryReaderV1>>,
@@ -4555,7 +4565,8 @@ fn norito_rpc_error(
         }
     }
 }
-/// The same canonical address supplies the IP counters, rate key and internal header.
+/// The address resolved once for a request. It supplies the internal header as it is, and the
+/// IP counters and the rate key as the client that [`limits::policy_ip`] names.
 #[derive(Clone, Debug)]
 struct PreAuthAddress {
     ip: IpAddr,
@@ -7774,6 +7785,11 @@ async fn handler_push_register_device(
             "too_many_topics",
             format!("topics exceed configured maximum ({max})"),
         ),
+        Err(push::PushError::TooManyDevices { max }) => push_error_response(
+            StatusCode::BAD_REQUEST,
+            "too_many_devices",
+            format!("account already holds the configured maximum of registered devices ({max})"),
+        ),
         Err(push::PushError::EmptyToken) => push_error_response(
             StatusCode::BAD_REQUEST,
             "empty_token",
@@ -7886,6 +7902,7 @@ async fn handler_push_unregister_device(
         | Err(
             push::PushError::MissingCredentials { .. }
             | push::PushError::TooManyTopics { .. }
+            | push::PushError::TooManyDevices { .. }
             | push::PushError::InvalidTopic { .. }
             | push::PushError::DuplicateTopic { .. }
             | push::PushError::TopicsTooLarge { .. }
@@ -31096,12 +31113,14 @@ async fn handler_signed_query(
     )
     .await
 }
+/// The client that the Connect session caps and handshake rate count for this request.
 #[cfg(feature = "connect")]
 fn connect_remote_ip_from_headers(headers: &axum::http::HeaderMap) -> Result<IpAddr, &'static str> {
     headers
         .get(limits::REMOTE_ADDR_HEADER)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse().ok())
+        .map(limits::policy_ip)
         .ok_or("connect: remote addr unavailable")
 }
 #[cfg(feature = "connect")]
@@ -36895,6 +36914,8 @@ pub struct Torii {
     #[cfg(all(feature = "app_api", feature = "telemetry"))]
     peer_telemetry_urls: Vec<telemetry::peers::ToriiUrl>,
     #[cfg(all(feature = "app_api", feature = "telemetry"))]
+    peer_telemetry_allow_nets: Vec<limits::IpNet>,
+    #[cfg(all(feature = "app_api", feature = "telemetry"))]
     peer_geo: telemetry::peers::GeoLookupConfig,
     sumeragi: Option<iroha_core::sumeragi::node::NodeHandle>,
     #[cfg(any(feature = "app_api", feature = "connect"))]
@@ -41376,6 +41397,8 @@ impl Torii {
                 ToriiBuildError::invalid_configuration("peer_telemetry_urls", &(error))
             })?;
         #[cfg(all(feature = "app_api", feature = "telemetry"))]
+        let peer_telemetry_allow_nets = limits::parse_cidrs(&config.peer_telemetry_allow_cidrs);
+        #[cfg(all(feature = "app_api", feature = "telemetry"))]
         let peer_geo = telemetry::peers::GeoLookupConfig::from(&config.peer_geo);
         let sorafs_admission = load_sorafs_admission(&config, Arc::clone(&state));
         #[cfg(feature = "app_api")]
@@ -42358,6 +42381,8 @@ ingress,
             #[cfg(all(feature = "app_api", feature = "telemetry"))]
             peer_telemetry_urls,
             #[cfg(all(feature = "app_api", feature = "telemetry"))]
+            peer_telemetry_allow_nets,
+            #[cfg(all(feature = "app_api", feature = "telemetry"))]
             peer_geo,
             sumeragi,
             telemetry: telemetry.clone(),
@@ -43110,6 +43135,7 @@ ingress,
         #[cfg(all(feature = "app_api", feature = "telemetry"))]
         let peer_telemetry = telemetry::peers::PeerTelemetryService::new(
             collect_peer_urls(&self.online_peers, &self.peer_telemetry_urls),
+            self.peer_telemetry_allow_nets.clone(),
             self.peer_geo.clone(),
             *self.state.network_id_ref(),
             Some(self.da_receipt_signer.clone()),
@@ -43510,6 +43536,8 @@ ingress,
             sorafs_routing_authority_cache: Arc::new(
                 sorafs::delegated_routing::RoutingAuthorityCache::default(),
             ),
+            #[cfg(feature = "app_api")]
+            sorafs_pin_listings: sorafs::registry::PinListingCache::default(),
             sorafs_node: self.sorafs_node.clone(),
             sorafs_provider_attestation_inventory: self
                 .sorafs_provider_attestation_inventory

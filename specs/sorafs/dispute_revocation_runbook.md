@@ -51,14 +51,17 @@ coordinating revocations, and ensuring data evacuation happens deterministically
      --spec=dispute.json \
      --norito-out=dispute.to \
      --base64-out=dispute.b64 \
-     --json-out=dispute_summary.json \
-     --request-out=dispute_request.json \
-     --authority=<i105-account-id> \
-     --private-key=ed25519:<key>
+     --json-out=dispute_summary.json
    ```
 
+   The builder only encodes the canonical `CapacityDisputeV1` payload. It takes
+   no authority and no signing key: `--request-out`, `--authority`, and
+   `--private-key` are rejected as unknown options. Never pass a private key
+   as an argument value; every local account can read it from the process
+   list, and the shell saves it in its history.
+
 3. Review `dispute_summary.json` (confirm kind, evidence digest, timestamps).
-4. Submit the request JSON to Torii `/v1/sorafs/capacity/dispute` via the governance transaction queue. Capture the `dispute_id_hex` response value; it anchors follow-up revocation actions and audit reports.
+4. Have the governed recorder submit the canonical `RegisterCapacityDispute` transaction for the reviewed payload (`dispute.to`) through Torii `/v1/sorafs/capacity/dispute`, as `specs/sorafs/storage_capacity_marketplace.md` describes. Capture the `dispute_id_hex` response value; it anchors follow-up revocation actions and audit reports.
 
 ## 4. Evacuation & Revocation
 

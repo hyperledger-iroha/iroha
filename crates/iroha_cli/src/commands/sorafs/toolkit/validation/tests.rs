@@ -348,7 +348,7 @@ fn sign_args_parse_reads_advert_signing_flags() {
         "--payload-kind=order-request".to_owned(),
         "--input=advert.to".to_owned(),
         "--out=signed-advert.to".to_owned(),
-        "--key-hex=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+        "--key=/fixture/signing.seed".to_owned(),
         "--format=json".to_owned(),
         "--telemetry-out=out.json".to_owned(),
         "--now=5".to_owned(),
@@ -362,10 +362,7 @@ fn sign_args_parse_reads_advert_signing_flags() {
     );
     assert_eq!(parsed.input, Some(PathBuf::from("advert.to")));
     assert_eq!(parsed.out, Some(PathBuf::from("signed-advert.to")));
-    assert_eq!(
-        parsed.key_hex.as_deref(),
-        Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-    );
+    assert_eq!(parsed.key, Some(PathBuf::from("/fixture/signing.seed")));
     assert!(matches!(parsed.format, Some(OutputFormat::Json)));
     assert_eq!(parsed.telemetry_out, Some(PathBuf::from("out.json")));
     assert_eq!(parsed.now, Some(5));
@@ -411,7 +408,7 @@ fn parse_orderbook_sign_kind_accepts_only_signable_payloads() {
 fn parse_ed25519_seed_hex_accepts_canonical_lowercase_hex() {
     let seed = parse_ed25519_seed_hex(
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "--key-hex",
+        "--key",
     )
     .expect("parse seed");
     assert_eq!(seed, [0xAA; 32]);
@@ -419,7 +416,7 @@ fn parse_ed25519_seed_hex_accepts_canonical_lowercase_hex() {
 #[test]
 fn parse_ed25519_seed_hex_rejects_wrong_length() {
     assert!(matches!(
-        parse_ed25519_seed_hex("abcd", "--key-hex"),
+        parse_ed25519_seed_hex("abcd", "--key"),
         Err(CliError::Config(message)) if message.contains("lowercase hex")
     ));
 }
@@ -434,7 +431,7 @@ fn parse_ed25519_seed_hex_rejects_noncanonical_text() {
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
     ] {
         assert!(matches!(
-            parse_ed25519_seed_hex(value, "--key-hex"),
+            parse_ed25519_seed_hex(value, "--key"),
             Err(CliError::Config(message)) if message.contains("lowercase hex")
         ));
     }
@@ -444,31 +441,83 @@ fn parse_ed25519_seed_hex_rejects_all_zero_seed_material() {
     assert!(matches!(
         parse_ed25519_seed_hex(
             "0000000000000000000000000000000000000000000000000000000000000000",
-            "--key-hex"
+            "--key"
         ),
         Err(CliError::Config(message)) if message.contains("must not be all zero")
     ));
 }
 #[test]
-fn read_signing_seed_accepts_key_hex_and_rejects_conflicts() {
-    let parsed = SignArgs {
-        key_hex: Some(
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-        ),
-        ..SignArgs::default()
-    };
-    assert_eq!(read_signing_seed(&parsed).unwrap(), [0xAA; 32]);
-    let conflict = SignArgs {
-        key_hex: Some(
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-        ),
-        key: Some(PathBuf::from("key.hex")),
-        ..SignArgs::default()
-    };
+fn sign_args_reject_a_seed_given_as_an_argument() {
+    let literal = format!("--key-hex={}", "aa".repeat(32));
     assert!(matches!(
-        read_signing_seed(&conflict),
-        Err(CliError::Config(message)) if message.contains("either --key-hex or --key")
+        parse_args::<SignArgs>(&[literal]),
+        Err(CliError::Config(message)) if message.contains("--key-hex")
     ));
+}
+fn seed_from(path: &Path) -> Result<zeroize::Zeroizing<[u8; 32]>, CliError> {
+    read_signing_seed(&SignArgs {
+        key: Some(path.to_path_buf()),
+        ..SignArgs::default()
+    })
+}
+#[test]
+fn read_signing_seed_reads_only_an_owner_only_key_file() {
+    let (_guard, directory) = crate::operator_key::private_test_directory();
+    let canonical = "aa".repeat(32);
+    let key = directory.join("signing.seed");
+    crate::operator_key::write_private_test_file(&key, canonical.as_bytes());
+    assert_eq!(*seed_from(&key).unwrap(), [0xAA; 32]);
+    assert!(matches!(
+        read_signing_seed(&SignArgs::default()),
+        Err(CliError::Config(message)) if message == "sign requires --key <path>"
+    ));
+    assert!(matches!(
+        seed_from(Path::new("signing.seed")),
+        Err(CliError::Io(message)) if message.contains("path must be absolute")
+    ));
+    for (name, text) in [
+        ("short.seed", "aa".repeat(31)),
+        ("long.seed", "aa".repeat(33)),
+        ("newline.seed", format!("{canonical}\n")),
+        ("uppercase.seed", "AA".repeat(32)),
+    ] {
+        let path = directory.join(name);
+        crate::operator_key::write_private_test_file(&path, text.as_bytes());
+        assert!(
+            matches!(
+                seed_from(&path),
+                Err(CliError::Config(message)) if message.contains("lowercase hex")
+            ),
+            "{name} must be refused"
+        );
+    }
+}
+#[cfg(unix)]
+#[test]
+fn read_signing_seed_refuses_shared_and_linked_key_files() {
+    let (_guard, directory) = crate::operator_key::private_test_directory();
+    let canonical = "aa".repeat(32);
+    let key = directory.join("signing.seed");
+    crate::operator_key::write_private_test_file(&key, canonical.as_bytes());
+    let shared = directory.join("shared.seed");
+    fs::write(&shared, canonical.as_bytes()).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(matches!(
+        seed_from(&shared),
+        Err(CliError::Io(message)) if message.contains("mode 0400 or 0600")
+    ));
+    let link = directory.join("link.seed");
+    std::os::unix::fs::symlink(&key, &link).unwrap();
+    // The open does not follow a link; its refusal carries the operating system's own text.
+    assert!(matches!(seed_from(&link), Err(CliError::Io(_))));
+    let second = directory.join("second.seed");
+    fs::hard_link(&key, &second).unwrap();
+    assert!(matches!(
+        seed_from(&key),
+        Err(CliError::Io(message)) if message.contains("exactly one link")
+    ));
+    fs::remove_file(&second).unwrap();
+    assert_eq!(*seed_from(&key).unwrap(), [0xAA; 32]);
 }
 #[test]
 fn sign_provider_advert_replaces_signature_with_verified_ed25519_signature() {

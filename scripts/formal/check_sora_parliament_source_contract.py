@@ -1907,7 +1907,8 @@ def require_retired_parliament_release_exposure() -> None:
     if actual_paths != expected_paths:
         raise RuntimeError(f"{catalog_path}: current Parliament route path set changed")
     handler_pins = (
-        ("f3368e5759a111d1fc7345b59ec62dde64d061aa2452a8ab549923e950222bea", "0ee16ebb7e543a5e0763d0db95f02deb69c2256446476ad882bd6d3b75b4d27d"),
+        # Drafts reject producer-finance mandates before checking JSON precision.
+        ("f3368e5759a111d1fc7345b59ec62dde64d061aa2452a8ab549923e950222bea", "a0ca412c86036f28c447052bf48078a60976b2cf699e2f31b908cc4284027e5e"),
         ("ebab8d0b25d5b1e220eb54bfcc4bdf6e5a499bf1ae392025bf445c25adf81611", "3aa253c10544d5d3cafb896276ad9e9b045b583f44b6eff0c7464fe1cdc42eb6"),
         ("53304c10dfd3ac9fb3defe2b9a26cbfd64ad11b447c47eaa9aa5a280f144c594", "4cf9d6c3c2b0116783c9699dcad8aea8e607903576b02cd6b718a58c7b0182e9"),
         ("27c316273576b5c4bcd15fa8c9b9c89cb06b81caa02080b01a9e4e39e497f0e7", "39c01c9a6e45176df47b719159988730ce368e9f69cc3e0ac156a19658c9f172"),

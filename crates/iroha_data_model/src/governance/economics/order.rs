@@ -3,7 +3,7 @@
 use super::*;
 
 /// A single independently dischargeable milestone in the common unit.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::governance::economics::ClaimV1")]
 pub struct ClaimV1 {
     /// Authoritative identity of this partial entitlement.
@@ -156,7 +156,7 @@ impl CommitmentV1 {
 }
 
 /// An invited provider's signed terms. No rights outside the application are conferred.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::governance::economics::QuoteV1")]
 pub struct QuoteV1 {
     /// Full commitment digest.
@@ -180,7 +180,7 @@ pub struct QuoteV1 {
 }
 
 /// An inspector's proof for one entitled release.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::governance::economics::ReleaseV1")]
 pub struct ReleaseV1 {
     /// Partial claim identity.
@@ -208,7 +208,7 @@ pub enum FinalityV1 {
 }
 
 /// Authoritative valuation after collection. No correction of an earlier receipt is implicit.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::governance::economics::RecoveryV1")]
 pub struct RecoveryV1 {
     /// Independently valued recovery evidence.

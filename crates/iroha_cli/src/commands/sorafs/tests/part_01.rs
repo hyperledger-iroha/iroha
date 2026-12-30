@@ -1472,12 +1472,34 @@ impl RunContext for TestContext {
         Ok(())
     }
 }
+/// Write `token` as one line to a new file under `directory` that only its owner can access:
+/// the only form in which `--gateway-provider` names a stream token.
+///
+/// `directory` is first restricted to its owner, whatever the process umask is: the reader
+/// refuses a file below a directory that another account can write.
+fn write_stream_token_file(directory: &Path, token: &str) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+            .expect("restrict the token directory");
+    }
+    let path = directory.join("stream.token");
+    let mut file =
+        iroha_fs::RetainedFile::create_new_private(&path).expect("create the token file");
+    writeln!(file.file_mut(), "{token}").expect("write the token file");
+    file.file().sync_all().expect("flush the token file");
+    file.revalidate().expect("retain the token file");
+    path.display().to_string()
+}
 test_items! {
 fn gateway_provider_spec_parses_expected_keys() {
     let id_hex = "11".repeat(32);
     let key_hex = "22".repeat(32);
+    let directory = tempfile::tempdir().expect("token directory");
+    let token_file = write_stream_token_file(directory.path(), "YWJj");
     let spec = format!(
-        "name=alpha, provider-id={id_hex}, gateway-key={key_hex}, base-url=https://example.com, stream-token=YWJj"
+        "name=alpha, provider-id={id_hex}, gateway-key={key_hex}, base-url=https://example.com, stream-token-file={token_file}"
     );
     let parsed =
         GatewayProviderInput::parse_spec(&spec, "--gateway-provider").expect("parse spec");
@@ -1486,6 +1508,43 @@ fn gateway_provider_spec_parses_expected_keys() {
     assert_eq!(parsed.gateway_public_key_hex, key_hex);
     assert_eq!(parsed.base_url, "https://example.com");
     assert_eq!(parsed.stream_token_b64, "YWJj");
+}
+fn gateway_provider_spec_refuses_a_literal_stream_token() {
+    let spec = format!(
+        "name=alpha,provider-id={},gateway-key={},base-url=https://example.com,stream-token=bGl0ZXJhbA==",
+        "11".repeat(32),
+        "22".repeat(32)
+    );
+    let err = GatewayProviderInput::parse_spec(&spec, "--gateway-provider")
+        .expect_err("a token in the descriptor is not accepted");
+    assert_compact! { err.contains("unknown --gateway-provider key `stream-token`"); "unexpected error: {err}" };
+    assert_compact! { err.contains("stream-token-file"); "unexpected error: {err}" };
+    assert_compact! { !err.contains("bGl0ZXJhbA=="); "unexpected error: {err}" };
+}
+#[cfg(unix)]
+fn gateway_provider_spec_refuses_shared_linked_and_relative_stream_token_files() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let directory = tempfile::tempdir().expect("token directory");
+    let token_file = write_stream_token_file(directory.path(), "bGl0ZXJhbA==");
+    let link = directory.path().join("stream-link.token");
+    symlink(&token_file, &link).expect("create the token symlink");
+    let refused = |token_file: &str| {
+        let spec = format!(
+            "name=alpha,provider-id={},gateway-key={},base-url=https://example.com,stream-token-file={token_file}",
+            "11".repeat(32),
+            "22".repeat(32)
+        );
+        let err = GatewayProviderInput::parse_spec(&spec, "--gateway-provider")
+            .expect_err("an unsafe token file is refused");
+        assert_compact! { err.contains("--gateway-provider stream-token-file"); "unexpected error: {err}" };
+        assert_compact! { !err.contains("bGl0ZXJhbA=="); "unexpected error: {err}" };
+    };
+    refused(&link.display().to_string());
+    refused("stream.token");
+    fs::set_permissions(&token_file, fs::Permissions::from_mode(0o644))
+        .expect("share the token file");
+    refused(&token_file);
 }
 fn gateway_provider_spec_rejects_missing_fields() {
     let err = GatewayProviderInput::parse_spec(

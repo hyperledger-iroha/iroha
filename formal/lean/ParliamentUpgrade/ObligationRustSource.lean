@@ -23,6 +23,11 @@ the captured default handler, and a bounded traversal of the finite dependency g
 -- Rust: crates/iroha_data_model/src/runtime/obligation.rs::pub fn implementation_for(
 -- Rust: crates/iroha_data_model/src/runtime/obligation.rs::fn binding<'a>(
 -- Rust: crates/iroha_data_model/src/runtime/obligation.rs::fn executes(
+-- Rust: crates/iroha_data_model/src/runtime/obligation.rs::impl SelectionClosure
+-- Rust: crates/iroha_data_model/src/runtime/obligation.rs::fn push_dependency(
+-- Rust: crates/iroha_data_model/src/runtime/obligation.rs::fn discover_dependency(
+-- Rust: crates/iroha_data_model/src/runtime/obligation.rs::fn walk_dependencies<
+-- Rust: crates/iroha_data_model/src/runtime/obligation.rs::fn selection_closure<
 -- Rust: crates/iroha_data_model/src/runtime/obligation.rs::pub fn closure(
 
 namespace ParliamentUpgrade.ObligationRust
@@ -70,9 +75,10 @@ inductive NativeAllocationFailure (Owner : Type) where
   | admission (original : Owner)
   | allocator (requestedBytes : Nat)
 
-/-- The observation comes from storage calls actually reached during this attempt, including
-bookkeeping. Local refusal precedes any protocol verdict. The projection assumes successful
-allocations have the requested capacities and does not model the allocator itself. -/
+/-- The observation comes from calls reached during this attempt, including dependency
+scratch, growth with the previous backing still live, and selection bookkeeping. Local
+refusal precedes any protocol verdict. The projection assumes successful allocations have
+the requested capacities and does not model the allocator itself. -/
 def nativeContextFor {Owner : Type} (g : Catalog) (c : Capture) (next : Selection)
     (observed : Option (NativeAllocationFailure Owner)) :
     Except (NativeAllocationFailure Owner) (Option Selection) :=

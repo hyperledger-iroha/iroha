@@ -786,8 +786,8 @@ pub async fn handle_gov_capabilities(
 ///
 /// # Errors
 /// Returns a conversion error for an unsupported request version, an attempt
-/// sequence above the V1 retry ceiling, or a proposal containing a public JSON
-/// integer that is not exactly representable by every SDK.
+/// sequence above the V1 retry ceiling, an economic mandate reserved for
+/// producer finance, or a public JSON integer that an SDK cannot represent exactly.
 pub async fn handle_gov_parliament_attempt_draft(
     NoritoJson(body): NoritoJson<ParliamentAttemptDraftRequestV1>,
 ) -> Result<JsonBody<ParliamentAttemptDraftResponseV1>, crate::Error> {
@@ -802,6 +802,8 @@ pub async fn handle_gov_parliament_attempt_draft(
             "Parliament attempt sequence exceeds the V1 retry limit {MAX_PARLIAMENT_GOVERNANCE_ATTEMPT_RETRIES_V1}"
         )));
     }
+    iroha_data_model::governance::types::baseline::check(&body.proposal)
+        .map_err(|reason| crate::routing::conversion_error(reason.to_owned()))?;
     if let Some(reason) = body.proposal.first_release_exact_json_u64_invariant_error() {
         return Err(crate::routing::conversion_error(reason.to_owned()));
     }

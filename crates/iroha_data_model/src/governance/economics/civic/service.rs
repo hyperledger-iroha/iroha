@@ -49,7 +49,7 @@ pub enum PanelRuleV1 {
 }
 
 /// One independently governed campaign. Expiry never causes automatic renewal.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::governance::economics::civic::ParticipationTermsV1")]
 pub struct ParticipationTermsV1 {
     /// Distinct precommitted campaign identifier.

@@ -121,6 +121,9 @@ RULES = {
     "ordinary_storage": (DATA, None, 'impl ExecutionSelectionStorage for OrdinaryStorage', """
         impl ExecutionSelectionStorage for OrdinaryStorage {
             type Error = ObligationError;
+            fn dependency_scratch(&self) -> Option<ExecutionScratch<'_, Self::Error>> {
+                None
+            }
             fn begin(&mut self, _: usize) -> Result<(), Self::Error> {
                 Ok(())
             }
@@ -143,6 +146,12 @@ RULES = {
     "native_storage": (FUNDING, None, "impl ExecutionSelectionStorage for Storage<'_>", """
         impl ExecutionSelectionStorage for Storage<'_> {
             type Error = Error;
+
+            fn dependency_scratch(&self) -> Option<ExecutionScratch<'_, Error>> {
+                Some((self.budget, |error| {
+                    NativeAmxAdmissionError::from(error).into()
+                }))
+            }
 
             fn begin(&mut self, bindings: usize) -> Result<(), Error> {
                 self.start(4, bindings)
@@ -243,11 +252,11 @@ RULES = {
                     )
                     .into());
                 }
-                let closure = self.closure(lookup)?;
+                let closure = self.selection_closure(lookup, storage)?;
                 let mut active_count = 0;
                 let mut storage_count = 0;
                 let mut binding_count = 0;
-                for id in &closure {
+                for id in closure.iter() {
                     match lookup
                         .definition(id)
                         .ok_or(ObligationError::Unpublished(*id))?
@@ -275,7 +284,7 @@ RULES = {
                 let mut bindings = storage.array(binding_count)?;
                 let mut restrictions = storage.array(retained().count())?;
                 restrictions.extend(retained().cloned());
-                for id in &closure {
+                for id in closure.iter() {
                     let descriptor = lookup
                         .definition(id)
                         .ok_or(ObligationError::Unpublished(*id))?;
@@ -418,18 +427,72 @@ RULES = {
                     .is_ok();
             retained && !disabled
         }"""),
-    "closure": (DATA, 'CompletionCaptureV1', 'pub fn closure(', """
-        pub fn closure(
+    "selection_ids": (DATA, None, 'impl SelectionClosure', """
+        impl SelectionClosure {
+            fn iter(&self) -> impl Iterator<Item = &DefinitionId> {
+                let (tree, slice) = match self {
+                    Self::Ordinary(tree) => (Some(tree), &[][..]),
+                    Self::Charged(ids) => (None, ids.as_slice()),
+                };
+                tree.into_iter().flatten().chain(slice)
+            }
+
+            fn contains(&self, id: &DefinitionId) -> bool {
+                match self {
+                    Self::Ordinary(tree) => tree.contains(id),
+                    Self::Charged(ids) => ids.as_slice().binary_search(id).is_ok(),
+                }
+            }
+        }"""),
+    "push_dependency": (DATA, None, 'fn push_dependency(', """
+        fn push_dependency(
+            ids: &mut ChargedBuffer<DefinitionId>,
+            id: DefinitionId,
+            budget: &AllocationBudget,
+        ) -> Result<(), ChargedBufferError> {
+            if ids.as_slice().len() == ids.capacity() {
+                let capacity = ids
+                    .capacity()
+                    .checked_mul(2)
+                    .ok_or(AllocationRefusal::DemandOverflow)?
+                    .max(1);
+                let mut replacement = ChargedBuffer::new(capacity, budget)?;
+                for &existing in ids.as_slice() {
+                    replacement.push_reserved(existing);
+                }
+                *ids = replacement;
+            }
+            ids.push_reserved(id);
+            Ok(())
+        }"""),
+    "discover_dependency": (DATA, None, 'fn discover_dependency(', """
+        fn discover_dependency(
+            seen: &mut ChargedBuffer<DefinitionId>,
+            id: DefinitionId,
+            budget: &AllocationBudget,
+        ) -> Result<bool, ChargedBufferError> {
+            let mut end = seen.as_slice().len();
+            while end != 0 {
+                let start = end & (end - 1);
+                if seen.as_slice()[start..end].binary_search(&id).is_ok() {
+                    return Ok(false);
+                }
+                end = start;
+            }
+            push_dependency(seen, id, budget)?;
+            let len = seen.as_slice().len();
+            let start = len & (len - 1);
+            seen.as_mut_slice()[start..].sort_unstable();
+            Ok(true)
+        }"""),
+    "walk_dependencies": (DATA, 'CompletionCaptureV1', 'fn walk_dependencies<', """
+        fn walk_dependencies<W, E: From<ObligationError>>(
                 &self,
                 lookup: &impl DefinitionLookup,
-            ) -> Result<BTreeSet<DefinitionId>, ObligationError> {
-                let mut closure = BTreeSet::new();
-                let mut pending = Vec::new();
-                let mut enqueue = |pending: &mut Vec<_>, id| {
-                    if closure.insert(id) {
-                        pending.push(id);
-                    }
-                };
+                pending: &mut W,
+                mut enqueue: impl FnMut(&mut W, DefinitionId) -> Result<(), E>,
+                mut pop: impl FnMut(&mut W) -> Option<DefinitionId>,
+            ) -> Result<(), E> {
                 for id in [self.kernel, self.commitment_profile, self.services_profile]
                     .into_iter()
                     .chain(self.host_profiles.iter().copied())
@@ -441,16 +504,60 @@ RULES = {
                             .flat_map(|bound| [bound.interface, bound.implementation]),
                     )
                 {
-                    enqueue(&mut pending, id);
+                    enqueue(pending, id)?;
                 }
-                while let Some(definition) = pending.pop() {
+                while let Some(definition) = pop(pending) {
                     let descriptor = lookup
                         .definition(&definition)
                         .ok_or(ObligationError::Unpublished(definition))?;
                     for (_, id) in descriptor.typed_dependencies() {
-                        enqueue(&mut pending, id);
+                        enqueue(pending, id)?;
                     }
                 }
+                Ok(())
+            }"""),
+    "selection_closure": (DATA, 'CompletionCaptureV1', 'fn selection_closure<', """
+        fn selection_closure<S: ExecutionSelectionStorage>(
+                &self,
+                lookup: &impl DefinitionLookup,
+                storage: &S,
+            ) -> Result<SelectionClosure, S::Error> {
+                let Some((budget, refused)) = storage.dependency_scratch() else {
+                    return Ok(SelectionClosure::Ordinary(self.closure(lookup)?));
+                };
+                let mut seen = ChargedBuffer::new(4, budget).map_err(refused)?;
+                let mut pending = ChargedBuffer::new(4, budget).map_err(refused)?;
+                self.walk_dependencies(
+                    lookup,
+                    &mut pending,
+                    |pending, id| {
+                        if discover_dependency(&mut seen, id, budget).map_err(refused)? {
+                            push_dependency(pending, id, budget).map_err(refused)?;
+                        }
+                        Ok::<(), S::Error>(())
+                    },
+                    ChargedBuffer::pop,
+                )?;
+                seen.as_mut_slice().sort_unstable();
+                Ok(SelectionClosure::Charged(seen))
+            }"""),
+    "closure": (DATA, 'CompletionCaptureV1', 'pub fn closure(', """
+        pub fn closure(
+                &self,
+                lookup: &impl DefinitionLookup,
+            ) -> Result<BTreeSet<DefinitionId>, ObligationError> {
+                let mut closure = BTreeSet::new();
+                self.walk_dependencies(
+                    lookup,
+                    &mut Vec::<DefinitionId>::new(),
+                    |pending, id| {
+                        if closure.insert(id) {
+                            pending.push(id);
+                        }
+                        Ok::<(), ObligationError>(())
+                    },
+                    Vec::pop,
+                )?;
                 Ok(closure)
             }"""),
 }
@@ -532,9 +639,10 @@ inductive NativeAllocationFailure (Owner : Type) where
   | admission (original : Owner)
   | allocator (requestedBytes : Nat)
 
-/-- The observation comes from storage calls actually reached during this attempt, including
-bookkeeping. Local refusal precedes any protocol verdict. The projection assumes successful
-allocations have the requested capacities and does not model the allocator itself. -/
+/-- The observation comes from calls reached during this attempt, including dependency
+scratch, growth with the previous backing still live, and selection bookkeeping. Local
+refusal precedes any protocol verdict. The projection assumes successful allocations have
+the requested capacities and does not model the allocator itself. -/
 def nativeContextFor {{Owner : Type}} (g : Catalog) (c : Capture) (next : Selection)
     (observed : Option (NativeAllocationFailure Owner)) :
     Except (NativeAllocationFailure Owner) (Option Selection) :=

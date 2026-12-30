@@ -40,6 +40,44 @@ fn grant() -> EconomicProposalV1 {
 }
 
 #[test]
+fn the_generic_creator_refuses_economic_mandates_on_every_wire() {
+    use crate::{
+        governance::types::baseline,
+        isi::governance::CreateParliamentGovernanceAttemptV1 as Attempt,
+    };
+    use norito::core::DecodeFromSlice;
+
+    let proposal = ProposalKind::EconomicMandate(Box::new(grant()));
+    assert!(baseline::check(&proposal).is_err());
+    assert!(baseline::ProposalKind::try_from(&proposal).is_err());
+    let attempt = Attempt {
+        proposal,
+        attempt_sequence: 1,
+    };
+    assert!(norito::encode_canonical(&attempt).is_err());
+    let json = norito::json::to_json(&attempt).unwrap();
+    assert!(norito::json::to_json_bounded(&attempt, json.len()).is_err());
+    assert!(norito::json::from_str::<Attempt>(&json).is_err());
+
+    // A generic writer can put tag ten in the first field. Both readers
+    // must refuse it before it can become a generic governance attempt.
+    #[derive(norito::SerializePayload)]
+    struct Unchecked {
+        proposal: ProposalKind,
+        attempt_sequence: u32,
+    }
+    let raw = Unchecked {
+        proposal: attempt.proposal,
+        attempt_sequence: 1,
+    };
+    let (payload, flags) = norito::codec::encode_with_header_flags(&raw);
+    let frame = norito::core::frame_bare_with_header_flags::<Attempt>(&payload, flags).unwrap();
+    assert!(norito::decode_canonical::<Attempt>(&frame).is_err());
+    assert!(norito::codec::decode_adaptive::<Attempt>(&payload).is_err());
+    assert!(Attempt::decode_from_slice(&payload).is_err());
+}
+
+#[test]
 fn c5_every_stage_changes_the_effect_but_competes_on_the_same_head() {
     let first = grant();
     assert_eq!(first.checked_mandate().unwrap(), sample_mandate());

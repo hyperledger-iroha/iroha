@@ -14,8 +14,8 @@ import zk_semantic_profile_reference as norito
 from ram_lfe_derivation_packing import coefficients
 
 
-WITNESS_BITS = 357_872
-EMITTED = 358_450
+WITNESS_BITS = 268_032
+EMITTED = 268_610
 RATE = 104
 KEY_DOMAIN = b"iroha.ram_lfe.v1.identifier_key"
 OUTPUT_DOMAIN = b"iroha.ram_lfe.v1.ordered_output"

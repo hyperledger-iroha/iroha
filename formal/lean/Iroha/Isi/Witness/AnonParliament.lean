@@ -28,7 +28,7 @@ def policy : Policy :=
   ⟨[.rules, .policy], 5, 10, 3, 5, 3, 100, 50, 10, fun _ => true, fun _ => 3, fun _ => 1⟩
 
 def env : Env := ⟨fun c s => 2000 + c + s, fun a b q => 7000 + a + 10 * b.stage + q, fun _ _ _ => true,
-  fun _ => true, fun _ => 512, fun a => a.proposalBytes + 4096⟩
+  fun _ => true, fun _ => 512, fun a => a.proposalBytes + 4096, fun _ => false⟩
 
 def citizens : Table AccountId Nat := [(m 11, 20), (m 12, 20), (m 13, 20), (m 14, 20), (m 15, 20)]
 
@@ -92,6 +92,15 @@ witness "iroha.governance.parliament.anonymous.attempt.create.v1" := create_succ
 
 example : (CreateAttempt.exec env (m 14) { request with isSccp := true } 0).succeeds (mk a0) = false :=
   by decide +kernel
+
+/-- The same valid slot refuses an economic mandate even for the manager. The shared
+creator independently refuses it under both candidate testing and production. -/
+theorem economic_ballot_unavailable :
+    let economic := { env with isEconomic := fun c => c == request.content }
+    (CreateAttempt.exec economic (m 11) request 0).succeeds (mk a0) = false ∧
+    (createChecks economic request 0 (st a0)).all Prod.fst = false ∧
+    (createChecks economic request 0 { st a0 with production := true }).all Prod.fst = false := by
+  decide +kernel
 
 /-- A runtime upgrade attempt is created by its proposer from the one-use signed original 77. -/
 theorem runtime_succeeds :

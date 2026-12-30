@@ -274,9 +274,11 @@ durable checkpoints. Each family implements `StagedRelation`, which supplies its
 checked originals, the relation of every stage and its incoming obligation.
 
 `a_relation::native::send` assembles each fixed-mask five-stage chain with
-fixed Tagged3 columns and installed A/W keys. Its immutable catalog requires one
-source for every mask0..3 and an authorized sigma selector for each; repeated
-mask0 keys never establish catalog completeness. It checks the original predecessor,
+fixed Tagged3 columns and installed A/W keys. The artifact owner in
+`iroha_core_zk` installs one prover for each authenticated Send route. Such a
+prover is the source of one mask: its keys fix that mask's relation, and
+`prepare` refuses originals whose states or statement name another mask, so
+repeated mask0 keys never supply another mask. It checks the original predecessor,
 both Q proofs and all carried claims, frames the complete consuming tape, and
 retains source-bound proof/claim checkpoints for exact restoration. Its signature
 stage uses the installed root policy and the original Credential, Enrollment
@@ -295,7 +297,7 @@ retention of nine PKs with shared exact descriptor/VK metadata and per-stage
 `import_a`/`import_w` calls. Imports now return source-bound verifier metadata;
 each proof checks its complete installed identity before proof/fold work and
 reconstructs temporary proving buffers, releasing them before verification.
-Original-source validation still binds the preceding A/W key. The fixed five-stage schedules, all-mask catalog checks,
+Original-source validation still binds the preceding A/W key. The fixed five-stage schedules,
 control semantics and transport limits are unchanged. The migrated regression
 preserves source/table/key mutations and foreign stage-metadata rejection and
 exact proof-byte comparison. Canonical Norito custody derives all nine payload

@@ -514,6 +514,41 @@ fn all_four_send_masks_bind_both_states_and_the_statement() {
 }
 
 #[test]
+fn a_foreign_mask_word_passes_the_tape_checks_and_is_refused_by_the_mask_check() {
+    // `prepare` runs the tape checks and then the mask check, both before any proof.
+    // The tapes do not bind the mask word of either state, and they bind the statement's
+    // only through the receipt, which is bound again here. The mask check is therefore
+    // what refuses each foreign word of a mask0 source.
+    let (source, policy) = bound_originals(true);
+    assert_eq!(check_object_tapes(&source, policy), Ok(()));
+    assert_eq!(check_mask(&source, 0), Ok(()));
+    for mask in 1..4_u64 {
+        for word in 0..3 {
+            let mut foreign = source.clone();
+            match word {
+                0 => foreign.state.before.core[21] = Fp::from(mask),
+                1 => foreign.state.after.core[21] = Fp::from(mask),
+                _ => {
+                    foreign.state.statement[11] = Fp::from(mask);
+                    bind_original_receipt(&mut foreign, policy);
+                    bind_original_signature_exports(&mut foreign, policy);
+                }
+            }
+            assert_eq!(
+                check_object_tapes(&foreign, policy),
+                Ok(()),
+                "mask{mask}, word {word}"
+            );
+            assert_eq!(
+                check_mask(&foreign, 0),
+                Err(Error::Input),
+                "mask{mask}, word {word}"
+            );
+        }
+    }
+}
+
+#[test]
 fn every_mask_proves_its_own_relation_and_rejects_another_evaluation() {
     for mask in 0..4_u8 {
         let relation = SigmaRelation::send(u32::from(mask));

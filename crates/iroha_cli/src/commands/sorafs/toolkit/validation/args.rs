@@ -207,8 +207,8 @@ pub struct SignArgs {
     pub(super) input: Option<PathBuf>,
     #[arg(long, value_parser = parse_path)]
     pub(super) out: Option<PathBuf>,
-    #[arg(long, value_parser = parse_nonempty_text)]
-    pub(super) key_hex: Option<String>,
+    /// Absolute path of an owner-only file (mode 0600) that holds the Ed25519 seed as exactly
+    /// 64 lowercase hex digits and nothing else
     #[arg(long, value_parser = parse_path)]
     pub(super) key: Option<PathBuf>,
     #[arg(long, value_parser = OutputFormat::parse)]

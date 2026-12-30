@@ -3264,6 +3264,52 @@ fn reserve_test_incoming<T: Pload>(
 fn bare_network() -> Option<NetworkBase<DummyMsg, ChaCha20Poly1305>> {
     bare_network_with::<DummyMsg>()
 }
+#[tokio::test(start_paused = true)]
+async fn idle_retry_ticks_preserve_cadence_and_notice_subscriber_closure() {
+    use futures::FutureExt as _;
+
+    let mut timer = tokio::time::interval(DEFERRED_RETRY_INTERVAL);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let (tx, rx) = mpsc::channel(1);
+    let subscribers = [Subscriber::<DummyMsg>::new(tx, SubscriberFilter::All, 1)];
+    let next = next_retry_tick(&mut timer, || false, &[], &subscribers);
+    tokio::pin!(next);
+    assert!(next.as_mut().now_or_never().is_none());
+    tokio::time::advance(DEFERRED_RETRY_INTERVAL).await;
+    assert!(next.as_mut().now_or_never().is_none());
+    drop(rx);
+    assert!(next.as_mut().now_or_never().is_none());
+    tokio::time::advance(DEFERRED_RETRY_INTERVAL).await;
+    assert!(next.as_mut().now_or_never().is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_ticks_keep_the_original_deadline_for_backlog_and_finished_tasks() {
+    use futures::FutureExt as _;
+
+    let mut timer = tokio::time::interval(DEFERRED_RETRY_INTERVAL);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let tasks = [AbortOnDropTask::new(tokio::spawn(async move {
+        let _ = rx.await;
+    }))];
+    let mut tick =
+        |busy| next_retry_tick::<DummyMsg>(&mut timer, || busy, &tasks, &[]).now_or_never();
+    // A pending select can lose to another branch that creates work.
+    assert!(tick(false).is_none());
+    tokio::time::advance(DEFERRED_RETRY_INTERVAL / 2).await;
+    assert!(tick(true).is_none());
+    tokio::time::advance(DEFERRED_RETRY_INTERVAL / 2).await;
+    assert!(tick(true).is_some());
+    assert!(tick(false).is_none());
+    tx.send(()).unwrap();
+    while !tasks[0].is_finished() {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(DEFERRED_RETRY_INTERVAL).await;
+    assert!(tick(false).is_some());
+}
+
 #[tokio::test]
 async fn reaping_completed_dials_keeps_live_tasks_owned_until_shutdown() {
     let Some(mut network) = bare_network() else {

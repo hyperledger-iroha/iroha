@@ -51,7 +51,7 @@ pub enum MaterialKindV1 {
 }
 
 /// Public, content-addressed material. Private attachments are excluded.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::governance::economics::civic::PublicationV1")]
 pub struct PublicationV1 {
     /// Relationship to other items in the docket.

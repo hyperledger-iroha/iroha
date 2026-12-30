@@ -90,7 +90,9 @@ pub struct Args {
     validator_algorithm: ValidatorAlgorithmArg,
     /// Optional UTF-8 seed for deterministic development keys.
     ///
-    /// Omit this option to generate independent keys from operating-system entropy.
+    /// Keys derived from a seed are deterministic and for local development only: anyone who
+    /// knows the seed can derive them. Omit this option to generate independent keys from
+    /// operating-system entropy.
     #[arg(long, short)]
     seed: Option<String>,
     /// Canonical developer chain identifier written into genesis, peer configs, and the client

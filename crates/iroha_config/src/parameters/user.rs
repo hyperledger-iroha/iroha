@@ -13570,6 +13570,14 @@ pub struct Torii {
     /// Optional Torii base URLs used to fetch peer telemetry metadata.
     #[config(default)]
     pub peer_telemetry_urls: Vec<Url>,
+    /// CIDR ranges peer telemetry may reach besides public addresses over HTTPS
+    /// (empty => a host name must resolve to public addresses and use HTTPS).
+    /// A host name may resolve to a non-public address only inside these
+    /// ranges, and plain HTTP reaches a host name or a public address only
+    /// inside them. An IP literal outside the public internet is polled as
+    /// written.
+    #[config(default)]
+    pub peer_telemetry_allow_cidrs: Vec<String>,
     /// Peer telemetry geo lookup configuration (disabled by default).
     #[config(nested)]
     pub peer_geo: ToriiPeerGeo,
@@ -14222,6 +14230,9 @@ pub struct ToriiPush {
     /// Maximum topics recorded per registered device.
     #[config(default = "defaults::torii::PUSH_MAX_TOPICS_PER_DEVICE")]
     pub max_topics_per_device: NonZeroUsize,
+    /// Maximum devices one account may keep registered.
+    #[config(default = "defaults::torii::PUSH_MAX_DEVICES_PER_ACCOUNT")]
+    pub max_devices_per_account: NonZeroUsize,
     /// Firebase project ID used with FCM HTTP v1.
     pub fcm_project_id: Option<String>,
     /// Path to a Firebase service-account JSON key used to mint FCM OAuth tokens.
@@ -14251,6 +14262,7 @@ impl core::fmt::Debug for ToriiPush {
             .field("connect_timeout_ms", &self.connect_timeout_ms)
             .field("request_timeout_ms", &self.request_timeout_ms)
             .field("max_topics_per_device", &self.max_topics_per_device)
+            .field("max_devices_per_account", &self.max_devices_per_account)
             .field("fcm_project_id", &self.fcm_project_id)
             .field(
                 "fcm_service_account_path",
@@ -14285,6 +14297,7 @@ impl Default for ToriiPush {
                 defaults::torii::PUSH_REQUEST_TIMEOUT_MS,
             )),
             max_topics_per_device: defaults::torii::PUSH_MAX_TOPICS_PER_DEVICE,
+            max_devices_per_account: defaults::torii::PUSH_MAX_DEVICES_PER_ACCOUNT,
             fcm_project_id: None,
             fcm_service_account_path: None,
             apns_environment: defaults::torii::PUSH_APNS_ENVIRONMENT.to_owned(),
@@ -14423,6 +14436,7 @@ impl ToriiPush {
             connect_timeout: self.connect_timeout_ms.get(),
             request_timeout: self.request_timeout_ms.get(),
             max_topics_per_device: self.max_topics_per_device,
+            max_devices_per_account: self.max_devices_per_account,
             fcm_project_id,
             fcm_service_account_path,
             apns_environment,
@@ -14466,6 +14480,10 @@ mod torii_push_tests {
             defaults::torii::PUSH_MAX_TOPICS_PER_DEVICE.get()
         );
         assert_eq!(
+            parsed.max_devices_per_account.get(),
+            defaults::torii::PUSH_MAX_DEVICES_PER_ACCOUNT.get()
+        );
+        assert_eq!(
             parsed.apns_environment,
             defaults::torii::PUSH_APNS_ENVIRONMENT
         );
@@ -14487,6 +14505,7 @@ mod torii_push_tests {
             connect_timeout_ms: DurationMs(Duration::from_millis(250)),
             request_timeout_ms: DurationMs(Duration::from_millis(750)),
             max_topics_per_device: nonzero!(32_usize),
+            max_devices_per_account: nonzero!(4_usize),
             fcm_project_id: Some("taira-mobile".to_owned()),
             fcm_service_account_path: Some(PathBuf::from("/run/secrets/fcm.json")),
             apns_environment: "production".to_owned(),
@@ -14506,6 +14525,7 @@ mod torii_push_tests {
         assert_eq!(parsed.connect_timeout, Duration::from_millis(250));
         assert_eq!(parsed.request_timeout, Duration::from_millis(750));
         assert_eq!(parsed.max_topics_per_device.get(), 32);
+        assert_eq!(parsed.max_devices_per_account.get(), 4);
         assert_eq!(parsed.fcm_project_id.as_deref(), Some("taira-mobile"));
         assert_eq!(
             parsed.fcm_service_account_path.as_deref(),
@@ -14767,6 +14787,28 @@ impl Torii {
             "torii.internal_api_trusted_cidrs",
             &self.internal_api_trusted_cidrs,
             false,
+        );
+        validate_cidr_ranges(
+            emitter,
+            "torii.peer_telemetry_allow_cidrs",
+            &self.peer_telemetry_allow_cidrs,
+        );
+        if let Some(api_rate_limit_bypass_cidrs) = self.api_rate_limit_bypass_cidrs.as_ref() {
+            validate_cidr_ranges(
+                emitter,
+                "torii.api_rate_limit_bypass_cidrs",
+                api_rate_limit_bypass_cidrs,
+            );
+        }
+        validate_cidr_ranges(
+            emitter,
+            "torii.webhook_security.allow_cidrs",
+            &self.webhook_security.allow_cidrs,
+        );
+        validate_cidr_ranges(
+            emitter,
+            "torii.soranet_privacy_ingest.allow_cidrs",
+            &self.soranet_privacy_ingest.allow_cidrs,
         );
         if self.zk_prover_max_scan_bytes < defaults::torii::ZK_PROVER_ATTACHMENT_BODY_MAX_BYTES_V1 {
             emit_torii_config_error(
@@ -15077,6 +15119,7 @@ impl Torii {
             api_rate_limit_bypass_cidrs: self.api_rate_limit_bypass_cidrs.unwrap_or_default(),
             internal_api_trusted_cidrs: self.internal_api_trusted_cidrs,
             peer_telemetry_urls: self.peer_telemetry_urls,
+            peer_telemetry_allow_cidrs: self.peer_telemetry_allow_cidrs,
             peer_geo: self.peer_geo.parse(),
             soranet_privacy_ingest: self.soranet_privacy_ingest.parse(),
             privacy_bootle_lantern_issuer,
@@ -17073,6 +17116,121 @@ fn is_explicit_trust_cidr(entry: &str, allow_ipv4_loopback_range: bool) -> bool 
                     && address == std::net::Ipv4Addr::new(127, 0, 0, 0))
         }
         IpAddr::V6(_) => prefix == 128,
+    }
+}
+/// Refuse every entry of a Torii network list that is not a CIDR range.
+///
+/// Torii builds its network lists from these strings and leaves out an entry
+/// it cannot read. A mistyped entry would therefore load as a list without
+/// the range the operator wrote, so it fails configuration load and the
+/// error names the key and the entry.
+fn validate_cidr_ranges(emitter: &mut Emitter<ParseError>, field: &str, entries: &[String]) {
+    for entry in entries {
+        if !is_cidr_range(entry) {
+            emit_torii_config_error(
+                emitter,
+                format!(
+                    "{field} entry `{entry}` is not a CIDR range: write an address and a prefix length, such as 192.0.2.0/24 (IPv4, 0 to 32) or 2001:db8::/32 (IPv6, 0 to 128)"
+                ),
+            );
+        }
+    }
+}
+/// Whether `entry` is `ADDRESS/PREFIX` with an IPv4 address and at most 32
+/// prefix bits, or an IPv6 address and at most 128.
+///
+/// This is exactly what `iroha_torii::limits::parse_cidr` turns into a
+/// network; the two must accept the same strings.
+fn is_cidr_range(entry: &str) -> bool {
+    let Some((address, prefix)) = entry.split_once('/') else {
+        return false;
+    };
+    let Ok(prefix) = prefix.parse::<u8>() else {
+        return false;
+    };
+    match address.parse::<IpAddr>() {
+        Ok(IpAddr::V4(_)) => prefix <= 32,
+        Ok(IpAddr::V6(_)) => prefix <= 128,
+        Err(_) => false,
+    }
+}
+#[cfg(test)]
+mod torii_cidr_range_tests {
+    use super::*;
+    #[test]
+    fn cidr_ranges_need_an_address_and_a_prefix_length_in_range() {
+        for entry in [
+            "0.0.0.0/0",
+            "10.0.0.0/8",
+            "192.0.2.7/32",
+            "203.0.113.9/24",
+            "::/0",
+            "fc00::/7",
+            "2001:db8::1/128",
+            "::ffff:192.0.2.0/120",
+        ] {
+            assert!(is_cidr_range(entry), "{entry}");
+        }
+        for entry in [
+            "",
+            "bad",
+            "203.0.113.7",
+            "2001:db8::1",
+            "10.0.0.0/33",
+            "2001:db8::/129",
+            "10.0.0.0/",
+            "/8",
+            "10.0.0.0/8/8",
+            "10.0.0/8",
+            "10.0.0.0/-1",
+            "10.0.0.0/eight",
+            " 10.0.0.0/8",
+            "10.0.0.0/8 ",
+            "10.0.0.0-10.0.0.255",
+            "example.com/24",
+        ] {
+            assert!(!is_cidr_range(entry), "{entry:?}");
+        }
+    }
+    #[test]
+    fn cidr_range_validation_names_the_key_and_every_bad_entry() {
+        let mut emitter = Emitter::<ParseError>::new();
+        validate_cidr_ranges(
+            &mut emitter,
+            "torii.peer_telemetry_allow_cidrs",
+            &[
+                "10.0.0.0/8".to_owned(),
+                "203.0.113.7".to_owned(),
+                "fc00::/7".to_owned(),
+                "172.16.0.0/40".to_owned(),
+            ],
+        );
+        let error = emitter
+            .into_result()
+            .expect_err("entries that are not CIDR ranges must fail the load");
+        let report = format!("{error:?}");
+        for entry in ["203.0.113.7", "172.16.0.0/40"] {
+            assert!(
+                report.contains(&format!(
+                    "torii.peer_telemetry_allow_cidrs entry `{entry}` is not a CIDR range"
+                )),
+                "{report}"
+            );
+        }
+        for entry in ["10.0.0.0/8", "fc00::/7"] {
+            assert!(!report.contains(&format!("entry `{entry}`")), "{report}");
+        }
+    }
+    #[test]
+    fn cidr_range_validation_accepts_an_empty_and_a_well_formed_list() {
+        for entries in [
+            Vec::new(),
+            vec!["127.0.0.0/8".to_owned(), "::1/128".to_owned()],
+        ] {
+            let mut emitter = Emitter::<ParseError>::new();
+            validate_cidr_ranges(&mut emitter, "torii.api_rate_limit_bypass_cidrs", &entries);
+            assert!(emitter.into_result().is_ok(), "{entries:?}");
+        }
     }
 }
 #[cfg(test)]

@@ -64,8 +64,14 @@ mod listener_credential;
 #[path = "support/multisig_activation.rs"]
 mod multisig_activation;
 
+#[path = "child_runtime_admin/pair.rs"]
+mod pair;
+#[path = "child_runtime_admin/pair_contract.rs"]
+mod pair_contract;
 #[path = "support/private_fee_sponsor.rs"]
 mod private_fee_sponsor;
+#[path = "support/retained_state/child.rs"]
+mod retained_child;
 
 const LABEL: &str = "child-runtime-admin";
 const HEIGHT_TIMEOUT: Duration = Duration::from_secs(240);
@@ -142,7 +148,19 @@ fn builder() -> Result<NetworkBuilder> {
 }
 
 fn child_builder(sponsorship: bool, parent_network_id: NetworkId) -> Result<NetworkBuilder> {
-    let key = KeyPair::from_seed(vec![0x61; 32], Algorithm::Ed25519);
+    child_with_accounts(sponsorship, parent_network_id, Vec::new())
+}
+
+fn child_owner() -> KeyPair {
+    KeyPair::from_seed(vec![0x61; 32], Algorithm::Ed25519)
+}
+
+fn child_with_accounts(
+    sponsorship: bool,
+    parent_network_id: NetworkId,
+    additional: Vec<InstructionBox>,
+) -> Result<NetworkBuilder> {
+    let key = child_owner();
     let owner = AccountId::new(key.public_key().clone());
     let chain: ChainId = LABEL.into();
     let fee_asset = iroha_config::parameters::defaults::nexus::fees::genesis_policy().fee_asset_id;
@@ -252,6 +270,7 @@ fn child_builder(sponsorship: bool, parent_network_id: NetworkId) -> Result<Netw
             .into(),
         );
     }
+    instructions.extend(additional);
     let signed_chain = chain.clone();
     let signed_key = key.clone();
     Ok(NetworkBuilder::new()
@@ -556,7 +575,7 @@ fn verify_history(network: &Network, through: u64) -> Result<Hash> {
 fn verify_history_with_tip(
     network: &Network,
     through: u64,
-    check: impl Fn(&VerifiedSumeragiBlock) -> Result<()>,
+    mut check: impl FnMut(&VerifiedSumeragiBlock) -> Result<()>,
 ) -> Result<Hash> {
     let original = child_verifier(network)?;
     let mut common = None;
@@ -586,8 +605,8 @@ fn verify_history_with_tip(
 
 /// An existing child adopts keyed State, AXT receipts, native AMX and the paired host.
 /// Each step has its own administrator action and support votes.
-/// The final transfer tests source execution. Issuer authorization and remote
-/// spend admission are exercised separately by the source proof tests in Core.
+/// The activated root must redeem two issuer-signed transfers in a single paid
+/// contract invocation and refuse a fresh replay after a full restart.
 #[test]
 fn four_validators_activate_amx_and_axt_source_receipts_then_restart() -> Result<()> {
     use iroha_core::runtime::AXT_PAIR_MODULE as PAIR;
@@ -602,7 +621,8 @@ fn four_validators_activate_amx_and_axt_source_receipts_then_restart() -> Result
     };
     const AMX: &str = "iroha.runtime.native_amx_capture.v1";
     let context = "four_validators_activate_amx_and_axt_source_receipts_then_restart";
-    let Some((network, runtime)) = sandbox::start_network_blocking_or_skip(builder()?, context)?
+    let Some((network, runtime)) =
+        sandbox::start_network_blocking_or_skip(pair::builder()?, context)?
     else {
         return Ok(());
     };
@@ -636,6 +656,13 @@ fn four_validators_activate_amx_and_axt_source_receipts_then_restart() -> Result
             let refusal = harness::draft_refusal(&network.validators()[0], AXT, height)?;
             ensure!(
                 refusal.contains("source receipts require keyed State"),
+                "{refusal}"
+            );
+        }
+        if module == AXT {
+            let refusal = harness::draft_refusal(&network.validators()[0], PAIR, height)?;
+            ensure!(
+                refusal.contains("activate keyed AXT source receipts"),
                 "{refusal}"
             );
         }
@@ -689,6 +716,12 @@ fn four_validators_activate_amx_and_axt_source_receipts_then_restart() -> Result
         approved.push(change);
     }
 
+    let refusal =
+        harness::draft_refusal(&network.validators()[0], PAIR, harness::tip(&client)? + 12)?;
+    ensure!(
+        refusal.contains("paired AXT host already active"),
+        "{refusal}"
+    );
     let asset = iroha_config::parameters::defaults::nexus::fees::genesis_policy().fee_asset_id;
     let source = AssetId::with_scope(
         asset.clone(),
@@ -748,6 +781,9 @@ fn four_validators_activate_amx_and_axt_source_receipts_then_restart() -> Result
         .block_on(restarted.start_checked(layers.iter(), None))
         .wrap_err("restart child after paired AXT host activation")?;
     harness::await_height_on_every_peer(&network, height)?;
+    ensure!(network.network_id() == original && verify_history(&network, start)? == history);
+    ensure!(verify_history_with_tip(&network, height, check_tip)? == certified);
+    pair::redeem(&network, &runtime)?;
     ensure!(network.network_id() == original && verify_history(&network, start)? == history);
     ensure!(verify_history_with_tip(&network, height, check_tip)? == certified);
     for change in approved {

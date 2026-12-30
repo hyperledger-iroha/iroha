@@ -336,10 +336,11 @@ class Mode:
             for case in controls:
                 folder = root / name / case.name
                 saved, journal = replay_case(folder, case, manifest, self.directory / "canonical_resource_probe")
-                if case.code == 0:
-                    require(journal.read_bytes() == original.read_bytes(), "exact peak changed the allocation sequence")
+                if case.name == "exact_peak":
+                    require(journal is not None and journal.read_bytes() == original,
+                            "exact peak changed the allocation sequence")
                 rows.append({"fixture": name, "case": case, "report": saved["report"], "journal": journal})
-        require({row["fixture"] for row in rows} == {name for name in FIXTURES if name.endswith("-valid")},
+        require({row["fixture"] for row in rows if row["case"].name == "exact_peak"} == set(FIXTURES),
                 "supplementary fixture coverage differs")
         return rows
 

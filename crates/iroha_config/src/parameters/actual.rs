@@ -6917,6 +6917,8 @@ pub struct Push {
     pub request_timeout: Duration,
     /// Maximum topics recorded per registered device.
     pub max_topics_per_device: NonZeroUsize,
+    /// Maximum devices one account may keep registered.
+    pub max_devices_per_account: NonZeroUsize,
     /// Firebase project ID used with FCM HTTP v1.
     pub fcm_project_id: Option<String>,
     /// Path to a Firebase service-account JSON key used to mint FCM OAuth tokens.
@@ -6944,6 +6946,7 @@ impl fmt::Debug for Push {
             .field("connect_timeout", &self.connect_timeout)
             .field("request_timeout", &self.request_timeout)
             .field("max_topics_per_device", &self.max_topics_per_device)
+            .field("max_devices_per_account", &self.max_devices_per_account)
             .field("fcm_project_id", &self.fcm_project_id)
             .field(
                 "fcm_service_account_path",
@@ -6974,6 +6977,7 @@ impl_default!(Push => {
             connect_timeout: Duration::from_millis(defaults::torii::PUSH_CONNECT_TIMEOUT_MS),
             request_timeout: Duration::from_millis(defaults::torii::PUSH_REQUEST_TIMEOUT_MS),
             max_topics_per_device: defaults::torii::PUSH_MAX_TOPICS_PER_DEVICE,
+            max_devices_per_account: defaults::torii::PUSH_MAX_DEVICES_PER_ACCOUNT,
             fcm_project_id: None,
             fcm_service_account_path: None,
             apns_environment: defaults::torii::PUSH_APNS_ENVIRONMENT.to_string(),
@@ -7071,6 +7075,9 @@ pub struct Torii {
     pub internal_api_trusted_cidrs: Vec<String>,
     /// Optional Torii base URLs used to fetch peer telemetry metadata.
     pub peer_telemetry_urls: Vec<Url>,
+    /// CIDR ranges peer telemetry may reach besides public addresses over HTTPS
+    /// (empty => a host name must resolve to public addresses and use HTTPS).
+    pub peer_telemetry_allow_cidrs: Vec<String>,
     /// Peer telemetry geo lookup configuration.
     pub peer_geo: ToriiPeerGeo,
     /// Emit filter-match debug traces (developer diagnostics only).

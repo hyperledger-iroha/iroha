@@ -247,17 +247,40 @@ impl fmt::Debug for GatewayProviderInput {
             .finish_non_exhaustive()
     }
 }
+/// Base64 text of a stream token. The buffer is wiped when the value is dropped, so a bearer
+/// credential does not stay in freed memory.
+struct WipedTokenText(String);
+impl Drop for WipedTokenText {
+    fn drop(&mut self) {
+        iroha_crypto::zeroize_value_for_confidential_discard(&mut self.0);
+    }
+}
+/// Wire bytes of a stream token, wiped when the value is dropped.
+struct WipedTokenBytes(Vec<u8>);
+impl Drop for WipedTokenBytes {
+    fn drop(&mut self) {
+        iroha_crypto::zeroize_value_for_confidential_discard(&mut self.0);
+    }
+}
 impl GatewayProviderInput {
     /// Parse one operator provider specification of comma-separated `key=value` pairs.
     ///
-    /// Required keys are `name`, `provider-id`, `gateway-key`, `base-url` and `stream-token`;
-    /// `privacy-url` is optional. Hex identifiers must be 32 bytes and are normalised to lower
-    /// case. `flag` names the command-line flag in error messages.
+    /// Required keys are `name`, `provider-id`, `gateway-key`, `base-url` and
+    /// `stream-token-file`; `privacy-url` is optional. Hex identifiers must be 32 bytes and are
+    /// normalised to lower case. `flag` names the command-line flag in error messages.
+    ///
+    /// The stream token is a bearer credential and a specification is a command-line argument,
+    /// which every local account can read in the process list. The specification therefore
+    /// names the file that holds the token and never carries the token: `stream-token-file` is
+    /// the absolute path, without a comma, of a file holding the base64 token as one line. It
+    /// is read under the owner-only custody rule of [`iroha_crypto::secret_file`], after every
+    /// other key has been checked.
     ///
     /// # Errors
     ///
     /// Returns a human-readable message for malformed pairs, unknown keys, empty values,
-    /// non-canonical hex identifiers or missing required keys.
+    /// non-canonical hex identifiers, missing required keys or a token file that is refused.
+    /// No message contains the token.
     pub fn parse_spec(value: &str, flag: &str) -> Result<Self, String> {
         fn non_empty(flag: &str, key: &str, value: &str) -> Result<String, String> {
             if value.is_empty() {
@@ -274,12 +297,18 @@ impl GatewayProviderInput {
         fn required(flag: &str, entry: &str, value: Option<String>) -> Result<String, String> {
             value.ok_or_else(|| format!("{flag} requires {entry}"))
         }
+        // The value is not shown: a token pasted in place of the path would be printed.
+        fn stream_token(flag: &str, path: &str) -> Result<String, String> {
+            iroha_crypto::secret_file::read_line(std::path::Path::new(path))
+                .map(|token| token.as_str().to_owned())
+                .map_err(|error| format!("{flag} stream-token-file: {error}"))
+        }
 
         let mut name = None;
         let mut provider_id_hex = None;
         let mut gateway_public_key_hex = None;
         let mut base_url = None;
-        let mut stream_token_b64 = None;
+        let mut stream_token_file = None;
         let mut privacy_events_url = None;
         for pair in value
             .split(',')
@@ -295,11 +324,21 @@ impl GatewayProviderInput {
                 "provider-id" => provider_id_hex = Some(hex32(flag, key, val)?),
                 "gateway-key" => gateway_public_key_hex = Some(hex32(flag, key, val)?),
                 "base-url" => base_url = Some(non_empty(flag, key, val)?),
-                "stream-token" => stream_token_b64 = Some(non_empty(flag, key, val)?),
+                "stream-token-file" => stream_token_file = Some(non_empty(flag, key, val)?),
                 "privacy-url" => privacy_events_url = Some(non_empty(flag, key, val)?),
                 other => {
+                    // A key is shown only when it is spelled like one: a pair without a known
+                    // key may be a token pasted without `stream-token-file=`.
+                    let shown = if other
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || matches!(byte, b'-' | b'_'))
+                    {
+                        other
+                    } else {
+                        "<not shown>"
+                    };
                     return Err(format!(
-                        "unknown {flag} key `{other}`; expected name, provider-id, gateway-key, base-url, stream-token, privacy-url"
+                        "unknown {flag} key `{shown}`; expected name, provider-id, gateway-key, base-url, stream-token-file, privacy-url"
                     ));
                 }
             }
@@ -309,7 +348,10 @@ impl GatewayProviderInput {
             provider_id_hex: required(flag, "provider-id=<hex>", provider_id_hex)?,
             gateway_public_key_hex: required(flag, "gateway-key=<hex>", gateway_public_key_hex)?,
             base_url: required(flag, "base-url=<https://...>", base_url)?,
-            stream_token_b64: required(flag, "stream-token=<base64>", stream_token_b64)?,
+            stream_token_b64: stream_token(
+                flag,
+                &required(flag, "stream-token-file=<path>", stream_token_file)?,
+            )?,
             privacy_events_url,
         })
     }
@@ -1233,11 +1275,14 @@ impl NormalisedConfig {
 impl ProviderDescriptor {
     fn from_input(
         config: &NormalisedConfig,
-        input: GatewayProviderInput,
+        mut input: GatewayProviderInput,
         providers: &mut HashMap<String, Arc<ProviderRuntime>>,
         provider_ids: &mut HashSet<[u8; 32]>,
         selected: Option<&AuthenticatedGeneratedLocalProviderTransportV1>,
     ) -> Result<Self, GatewayBuildError> {
+        // The token text leaves the provider input here and is wiped on every return. The
+        // provider runtime keeps the only remaining copy, as its request header value.
+        let stream_token_b64 = WipedTokenText(std::mem::take(&mut input.stream_token_b64));
         if input.name.is_empty()
             || input.name.len() > MAX_PROVIDER_NAME_BYTES
             || !input.name.bytes().all(|byte| {
@@ -1280,7 +1325,7 @@ impl ProviderDescriptor {
             })?),
             None => None,
         };
-        let token = match decode_stream_token(&input.stream_token_b64) {
+        let token = match decode_stream_token(&stream_token_b64.0) {
             Ok(token) => token,
             Err(source) => {
                 return Err(GatewayBuildError::InvalidStreamToken {
@@ -1422,12 +1467,16 @@ impl ProviderDescriptor {
                 message: "operating system returned an all-zero nonce key".to_owned(),
             });
         }
-        let mut stream_token = HeaderValue::from_str(&input.stream_token_b64).map_err(|_| {
+        let mut stream_token = HeaderValue::from_str(&stream_token_b64.0).map_err(|_| {
             GatewayBuildError::InvalidHeader {
                 header: HEADER_SORA_STREAM_TOKEN,
                 reason: "stream token must contain valid ASCII",
             }
         })?;
+        // Marked sensitive: `Debug` of this value, of a header map and of a request prints
+        // `Sensitive` in its place. Its bytes are not wiped when the value is freed: the HTTP
+        // and TLS layers copy every header value into write buffers of their own, so wiping
+        // this one copy would not remove the token from memory.
         stream_token.set_sensitive(true);
         let runtime = ProviderRuntime {
             base_url,
@@ -1561,23 +1610,26 @@ fn decode_stream_token(value: &str) -> Result<StreamTokenV1, StreamTokenDecodeEr
     if trimmed.len() > STREAM_TOKEN_MAX_BASE64_BYTES_V1 {
         return Err(StreamTokenDecodeError::Oversized);
     }
-    let bytes = STANDARD
-        .decode(trimmed.as_bytes())
-        .map_err(StreamTokenDecodeError::InvalidBase64)?;
-    if bytes.len() > STREAM_TOKEN_MAX_WIRE_BYTES_V1 {
+    let bytes = WipedTokenBytes(
+        STANDARD
+            .decode(trimmed.as_bytes())
+            .map_err(StreamTokenDecodeError::InvalidBase64)?,
+    );
+    if bytes.0.len() > STREAM_TOKEN_MAX_WIRE_BYTES_V1 {
         return Err(StreamTokenDecodeError::Oversized);
     }
-    if STANDARD.encode(&bytes) != trimmed {
+    let canonical = WipedTokenText(STANDARD.encode(&bytes.0));
+    if canonical.0 != trimmed {
         return Err(StreamTokenDecodeError::NonCanonicalBase64);
     }
     let limits = norito::DecodeLimits::new(
         STREAM_TOKEN_MAX_WIRE_BYTES_V1,
-        bytes.len(),
+        bytes.0.len(),
         STREAM_TOKEN_MAX_WIRE_BYTES_V1.saturating_mul(2),
         STREAM_TOKEN_MAX_WIRE_BYTES_V1.saturating_mul(4),
         32,
     );
-    norito::decode_canonical_with_limits(&bytes, limits).map_err(|error| match error {
+    norito::decode_canonical_with_limits(&bytes.0, limits).map_err(|error| match error {
         norito::Error::NonCanonicalEncoding => StreamTokenDecodeError::NonCanonicalPayload,
         other => StreamTokenDecodeError::InvalidPayload(other),
     })
@@ -2676,6 +2728,11 @@ mod tests {
         }
         assert!(runtime.stream_token.is_sensitive());
         let input = gateway_provider_input(&token);
+        assert_eq!(
+            runtime.stream_token.as_bytes(),
+            input.stream_token_b64.as_bytes()
+        );
+        assert!(!format!("{:?}", runtime.stream_token).contains(&input.stream_token_b64));
         assert!(!format!("{input:?}").contains(&input.stream_token_b64));
         let config = gateway_config(&manifest_id, &profile);
         assert!(!format!("{config:?}").contains(&manifest_id));
@@ -3864,13 +3921,36 @@ mod tests {
     include!("gateway/canonical_token_tests.rs");
     include!("gateway/retrieval_quota_tests.rs");
     include!("gateway/range_tests.rs");
+    /// Write `token` as one line to a new file under `directory` that only its owner can
+    /// access: the only form in which a provider specification names a stream token.
+    ///
+    /// `directory` is first restricted to its owner, whatever the process umask is: the reader
+    /// refuses a file below a directory that another account can write.
+    fn write_stream_token_file(directory: &std::path::Path, token: &str) -> String {
+        use std::io::Write as _;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+                .expect("restrict the token directory");
+        }
+        let path = directory.join("stream.token");
+        let mut file =
+            iroha_fs::RetainedFile::create_new_private(&path).expect("create the token file");
+        writeln!(file.file_mut(), "{token}").expect("write the token file");
+        file.file().sync_all().expect("flush the token file");
+        file.revalidate().expect("retain the token file");
+        path.to_str().expect("UTF-8 temporary path").to_owned()
+    }
     #[test]
     fn provider_spec_parses_canonical_keys_and_normalises_hex() {
         let provider_id = "AB".repeat(32);
         let gateway_key = "CD".repeat(32);
+        let directory = tempfile::tempdir().expect("token directory");
+        let token_file = write_stream_token_file(directory.path(), "dG9rZW4=");
         let spec = GatewayProviderInput::parse_spec(
             &format!(
-                "name=alpha, provider-id={provider_id}, gateway-key={gateway_key}, base-url=https://alpha.example/, stream-token=dG9rZW4=, privacy-url=https://admin.example/"
+                "name=alpha, provider-id={provider_id}, gateway-key={gateway_key}, base-url=https://alpha.example/, stream-token-file={token_file}, privacy-url=https://admin.example/"
             ),
             "--provider",
         )
@@ -3895,21 +3975,23 @@ mod tests {
         let gateway_key = "22".repeat(32);
         let alias = GatewayProviderInput::parse_spec(
             &format!(
-                "name=alpha,provider_id={provider_id},gateway-key={gateway_key},base-url=https://a/,stream-token=dA=="
+                "name=alpha,provider_id={provider_id},gateway-key={gateway_key},base-url=https://a/,stream-token-file=/run/provider/stream.token"
             ),
             "--gateway-provider",
         )
         .expect_err("snake_case aliases are not accepted");
         assert!(alias.contains("unknown --gateway-provider key `provider_id`"));
         let missing = GatewayProviderInput::parse_spec(
-            &format!("name=alpha,provider-id={provider_id},base-url=https://a/,stream-token=dA=="),
+            &format!(
+                "name=alpha,provider-id={provider_id},base-url=https://a/,stream-token-file=/run/provider/stream.token"
+            ),
             "--provider",
         )
         .expect_err("gateway key is required");
         assert!(missing.contains("--provider requires gateway-key=<hex>"));
         let bad_hex = GatewayProviderInput::parse_spec(
             &format!(
-                "name=alpha,provider-id={provider_id},gateway-key=not-hex,base-url=https://a/,stream-token=dA=="
+                "name=alpha,provider-id={provider_id},gateway-key=not-hex,base-url=https://a/,stream-token-file=/run/provider/stream.token"
             ),
             "--provider",
         )
@@ -3918,5 +4000,72 @@ mod tests {
         let malformed =
             GatewayProviderInput::parse_spec("name", "--provider").expect_err("pairs need `=`");
         assert!(malformed.contains("comma-separated key=value pairs"));
+    }
+    #[test]
+    fn provider_spec_refuses_a_literal_stream_token() {
+        let provider_id = "11".repeat(32);
+        let gateway_key = "22".repeat(32);
+        let prefix = format!(
+            "name=alpha,provider-id={provider_id},gateway-key={gateway_key},base-url=https://a/"
+        );
+        let literal = GatewayProviderInput::parse_spec(
+            &format!("{prefix},stream-token=dG9rZW4="),
+            "--provider",
+        )
+        .expect_err("a token in the specification is not accepted");
+        assert!(literal.contains("unknown --provider key `stream-token`"));
+        assert!(literal.contains("stream-token-file"));
+        assert!(!literal.contains("dG9rZW4="));
+        let missing = GatewayProviderInput::parse_spec(&prefix, "--gateway-provider")
+            .expect_err("the token file is required");
+        assert!(missing.contains("--gateway-provider requires stream-token-file=<path>"));
+        // A token pasted as the value of the file key, or as a pair of its own, is not shown.
+        let misplaced = GatewayProviderInput::parse_spec(
+            &format!("{prefix},stream-token-file=dG9rZW4="),
+            "--provider",
+        )
+        .expect_err("a token is not a path");
+        assert!(misplaced.starts_with("--provider stream-token-file: "));
+        assert!(!misplaced.contains("dG9rZW4"));
+        let bare = GatewayProviderInput::parse_spec(&format!("{prefix},dG9rZW4="), "--provider")
+            .expect_err("a token is not a key");
+        assert!(bare.starts_with("unknown --provider key `<not shown>`"));
+        assert!(!bare.contains("dG9rZW4"));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn provider_spec_refuses_shared_linked_and_relative_stream_token_files() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let provider_id = "11".repeat(32);
+        let gateway_key = "22".repeat(32);
+        let directory = tempfile::tempdir().expect("token directory");
+        let token_file = write_stream_token_file(directory.path(), "dG9rZW4=");
+        let parse = |token_file: &str| {
+            GatewayProviderInput::parse_spec(
+                &format!(
+                    "name=alpha,provider-id={provider_id},gateway-key={gateway_key},base-url=https://a/,stream-token-file={token_file}"
+                ),
+                "--provider",
+            )
+        };
+        assert_eq!(
+            parse(&token_file)
+                .expect("owner-only token file")
+                .stream_token_b64,
+            "dG9rZW4="
+        );
+        let link = directory.path().join("stream-link.token");
+        symlink(&token_file, &link).expect("create the token symlink");
+        for refused in [link.to_str().expect("UTF-8 temporary path"), "stream.token"] {
+            let error = parse(refused).expect_err("a linked or relative token file is refused");
+            assert!(error.contains("--provider stream-token-file"), "{error}");
+            assert!(!error.contains("dG9rZW4="), "{error}");
+        }
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o644))
+            .expect("share the token file");
+        let error =
+            parse(&token_file).expect_err("a token file other accounts can read is refused");
+        assert!(error.contains("--provider stream-token-file"), "{error}");
+        assert!(!error.contains("dG9rZW4="), "{error}");
     }
 }

@@ -112,7 +112,8 @@ isi "iroha.runtime.retirement.finalize.v1" where
     "crates/iroha_core/src/runtime/native_amx_capture.rs::pub(super) fn retirement_pins(",
     "crates/iroha_core/src/runtime/native_amx_capture.rs::fn validate_owners(",
     "crates/iroha_core/src/runtime/obligations.rs::pub(crate) fn required_definitions(",
-    "crates/iroha_data_model/src/runtime/obligation.rs::pub fn closure("]
+    "crates/iroha_data_model/src/runtime/obligation.rs::pub fn closure(",
+    "crates/iroha_data_model/src/runtime/obligation.rs::fn walk_dependencies<"]
   model := retire
   characterization := [retire_ok]
   effects := [retire_within]

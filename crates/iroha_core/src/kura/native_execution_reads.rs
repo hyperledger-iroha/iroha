@@ -1305,6 +1305,9 @@ mod native_execution_read_tests {
                 std::fs::rename(&self.original, &self.path).unwrap();
             }
         }
+        // Keep retired fixture State generations from reopening this original pool.
+        // Only the reads below and their synchronous refunds may change its reserved bytes.
+        let _epoch = crossbeam_epoch::pin();
         let mut chain =
             CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
         chain.commit(Vec::new());

@@ -17,8 +17,10 @@
 //!   on Apple, Linux and Windows. Unsupported hosts fail startup; existing unsafe
 //!   Windows permissions are refused without repair.
 //! - HTTPS delivery is supported when the `app_api_https` feature is enabled,
-//!   using `reqwest` + `rustls` with native roots. WebSocket delivery requires
-//!   `app_api_wss`; plain `http://` delivery is always available.
+//!   using `reqwest` + `rustls` with native roots. One client serves every
+//!   HTTPS delivery; each delivery opens its own connection to the addresses
+//!   vetted for it. WebSocket delivery requires `app_api_wss`; plain `http://`
+//!   delivery is always available.
 //!
 //! Endpoints (wired in `lib.rs` when `app_api` is enabled):
 //! - POST `/v1/webhooks` – Create a webhook.
@@ -35,7 +37,6 @@ use core::{convert::TryFrom, str::FromStr};
 use iroha_config::parameters::defaults;
 use iroha_data_model::{events::data::prelude as df, prelude::DataEvent};
 use iroha_futures::supervisor::ShutdownSignal;
-use sha2::{Digest, Sha256};
 #[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
 use std::ffi::{OsStr, OsString};
 #[cfg(all(test, any(target_vendor = "apple", target_os = "linux")))]
@@ -1275,7 +1276,7 @@ fn parse_account_id_literal(input: &str) -> Option<iroha_data_model::account::Ac
     let id = iroha_data_model::account::AccountId::parse_encoded(input).ok()?;
     (id.to_string() == input).then_some(id)
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HttpTimeoutConfig {
     pub connect: Duration,
     pub write: Duration,
@@ -1949,29 +1950,7 @@ pub async fn handle_delete_webhook(AxumPath(id): AxumPath<u64>) -> axum::respons
 }
 /// Compute HMAC-SHA256 of `body` with `secret` and return lowercase hex string.
 fn hmac_sha256_hex(secret: &[u8], body: &[u8]) -> String {
-    const BLOCK: usize = 64; // Sha256 block size
-    let mut key = [0u8; BLOCK];
-    if secret.len() > BLOCK {
-        let digest = Sha256::digest(secret);
-        key[..32].copy_from_slice(&digest);
-    } else {
-        key[..secret.len()].copy_from_slice(secret);
-    }
-    let mut o_key_pad = [0u8; BLOCK];
-    let mut i_key_pad = [0u8; BLOCK];
-    for i in 0..BLOCK {
-        o_key_pad[i] = key[i] ^ 0x5c;
-        i_key_pad[i] = key[i] ^ 0x36;
-    }
-    let mut inner = Sha256::new();
-    inner.update(i_key_pad);
-    inner.update(body);
-    let inner_sum = inner.finalize();
-    let mut outer = Sha256::new();
-    outer.update(o_key_pad);
-    outer.update(inner_sum);
-    let mac = outer.finalize();
-    hex::encode(mac)
+    hex::encode(iroha_crypto::hmac_sha256(secret, &[body]))
 }
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_torii::webhook::PendingDelivery")]
@@ -3126,19 +3105,77 @@ fn host_header_value(url: &Url) -> std::io::Result<String> {
     }
     Ok(out)
 }
+/// What the HTTPS delivery in progress may connect to.
 #[cfg(feature = "app_api_https")]
-fn https_delivery_dns_override(
-    url: &Url,
-    connect_addrs: &[SocketAddr],
-) -> Option<(String, Vec<SocketAddr>)> {
-    match url.host() {
-        // Preserve the original hostname for SNI / certificate verification while
-        // pinning the actual connect target to the already-vetted address set.
-        Some(Host::Domain(domain)) if !connect_addrs.is_empty() => {
-            Some((domain.to_owned(), connect_addrs.to_vec()))
-        }
-        _ => None,
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HttpsDeliveryPin {
+    /// The destination host with the addresses that were vetted for it.
+    Vetted {
+        host: String,
+        addrs: Vec<SocketAddr>,
+    },
+    /// The destination policy is disabled: the system resolves the host name.
+    SystemDns,
+}
+#[cfg(feature = "app_api_https")]
+tokio::task_local! {
+    /// The pin of the HTTPS delivery that the current task is sending.
+    static HTTPS_DELIVERY_PIN: HttpsDeliveryPin;
+}
+/// The original host name stays in the request for SNI and certificate
+/// verification, while the connect target is the already-vetted address set.
+/// `connect_addrs` is empty only when the destination policy is disabled:
+/// an enabled policy either vets at least one address or fails the delivery.
+#[cfg(feature = "app_api_https")]
+fn https_delivery_pin(url: &Url, connect_addrs: &[SocketAddr]) -> HttpsDeliveryPin {
+    match url.host_str() {
+        Some(host) if !connect_addrs.is_empty() => HttpsDeliveryPin::Vetted {
+            host: host.to_owned(),
+            addrs: connect_addrs.to_vec(),
+        },
+        _ => HttpsDeliveryPin::SystemDns,
     }
+}
+/// Name resolution of the client that all HTTPS deliveries share.
+///
+/// A delivery vets the addresses of its destination before it sends. This
+/// resolver hands the client exactly those addresses, so the address that was
+/// checked is the address that is connected to. A host name the delivery did
+/// not vet, and a lookup outside a delivery, fail: the resolver never falls
+/// back to the system resolver on its own.
+#[cfg(feature = "app_api_https")]
+struct HttpsDeliveryResolver;
+#[cfg(feature = "app_api_https")]
+impl reqwest::dns::Resolve for HttpsDeliveryResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        // The client asks while the request of a delivery is polled, so the pin
+        // read here is the pin of that delivery.
+        let pin = HTTPS_DELIVERY_PIN.try_with(Clone::clone).ok();
+        Box::pin(resolve_https_delivery_host(pin, name.as_str().to_owned()))
+    }
+}
+#[cfg(feature = "app_api_https")]
+async fn resolve_https_delivery_host(
+    pin: Option<HttpsDeliveryPin>,
+    host: String,
+) -> Result<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>> {
+    let addrs: Vec<SocketAddr> = match pin {
+        Some(HttpsDeliveryPin::Vetted {
+            host: vetted,
+            addrs,
+        }) if vetted.eq_ignore_ascii_case(&host) => addrs,
+        Some(HttpsDeliveryPin::SystemDns) => {
+            tokio::net::lookup_host((host.as_str(), 0)).await?.collect()
+        }
+        Some(HttpsDeliveryPin::Vetted { .. }) | None => {
+            return Err(io_permission_denied(format!(
+                "webhook delivery has no vetted address for host `{host}`"
+            ))
+            .into());
+        }
+    };
+    let addrs: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+    Ok(addrs)
 }
 #[cfg(feature = "app_api_wss")]
 fn websocket_pinned_connect_addr(
@@ -3344,20 +3381,67 @@ fn ensure_webhook_http_response_is_bounded(length: usize) -> std::io::Result<()>
     }
     Ok(())
 }
+/// The client that sends every HTTPS delivery.
+///
+/// Building a client loads the TLS trust store, so one client is kept and is
+/// replaced only when the configured timeouts change.
 #[cfg(feature = "app_api_https")]
-fn webhook_https_client_builder() -> reqwest::ClientBuilder {
-    let timeouts = http_timeout_config();
-    reqwest::Client::builder()
-        .timeout(timeouts.connect + timeouts.write + timeouts.read)
-        .connect_timeout(timeouts.connect)
-        .read_timeout(timeouts.read)
-        .http1_only()
-        // Proxy environment variables would let the proxy resolve and contact
-        // a destination independently of the address set vetted below.
-        .no_proxy()
-        // The destination policy and DNS pin apply to exactly one URL. Following
-        // a redirect would let the remote endpoint choose an unvetted host.
-        .redirect(reqwest::redirect::Policy::none())
+struct HttpsDeliveryClient {
+    built: Option<(HttpTimeoutConfig, reqwest::Client)>,
+    /// Clients built so far, for the tests of the reuse.
+    #[cfg(test)]
+    builds: usize,
+}
+#[cfg(feature = "app_api_https")]
+impl HttpsDeliveryClient {
+    const fn new() -> Self {
+        Self {
+            built: None,
+            #[cfg(test)]
+            builds: 0,
+        }
+    }
+    /// Returns the client for `timeouts`, building one if the kept client was
+    /// built for other timeouts.
+    fn for_timeouts(&mut self, timeouts: HttpTimeoutConfig) -> std::io::Result<reqwest::Client> {
+        if let Some((built_for, client)) = &self.built
+            && *built_for == timeouts
+        {
+            return Ok(client.clone());
+        }
+        let client = reqwest::Client::builder()
+            .timeout(timeouts.connect + timeouts.write + timeouts.read)
+            .connect_timeout(timeouts.connect)
+            .read_timeout(timeouts.read)
+            .http1_only()
+            // Proxy environment variables would let the proxy resolve and contact
+            // a destination independently of the address set vetted below.
+            .no_proxy()
+            // The destination policy and DNS pin apply to exactly one URL. Following
+            // a redirect would let the remote endpoint choose an unvetted host.
+            .redirect(reqwest::redirect::Policy::none())
+            // Every delivery connects to the addresses vetted for it. No
+            // connection is kept, so none can outlive the vetting it was made
+            // under and serve a later delivery.
+            .dns_resolver(HttpsDeliveryResolver)
+            .pool_max_idle_per_host(0)
+            .build()
+            .map_err(|e| std::io::Error::other(format!("https client build: {e}")))?;
+        #[cfg(test)]
+        {
+            self.builds += 1;
+        }
+        self.built = Some((timeouts, client.clone()));
+        Ok(client)
+    }
+}
+#[cfg(feature = "app_api_https")]
+fn webhook_https_client() -> std::io::Result<reqwest::Client> {
+    static SHARED: Mutex<HttpsDeliveryClient> = Mutex::new(HttpsDeliveryClient::new());
+    SHARED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .for_timeouts(http_timeout_config())
 }
 #[cfg(feature = "app_api_https")]
 async fn http_post_https(
@@ -3367,13 +3451,7 @@ async fn http_post_https(
     body: &[u8],
 ) -> std::io::Result<u16> {
     use reqwest::header::{HeaderName, HeaderValue};
-    let mut client_builder = webhook_https_client_builder();
-    if let Some((domain, pinned_addrs)) = https_delivery_dns_override(url, connect_addrs) {
-        client_builder = client_builder.resolve_to_addrs(&domain, &pinned_addrs);
-    }
-    let client = client_builder
-        .build()
-        .map_err(|e| std::io::Error::other(format!("https client build: {e}")))?;
+    let client = webhook_https_client()?;
     let mut req = client
         .post(url.as_str())
         .header("User-Agent", "iroha-torii-webhook/1")
@@ -3385,9 +3463,11 @@ async fn http_post_https(
             .map_err(|error| io_invalid_input(format!("invalid webhook header value: {error}")))?;
         req = req.header(name, value);
     }
-    let resp = req
-        .body(body.to_vec())
-        .send()
+    let resp = HTTPS_DELIVERY_PIN
+        .scope(
+            https_delivery_pin(url, connect_addrs),
+            req.body(body.to_vec()).send(),
+        )
         .await
         .map_err(|e| std::io::Error::other(format!("https req: {e}")))?;
     Ok(resp.status().as_u16())

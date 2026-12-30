@@ -105,6 +105,7 @@ impl EconomicStageV1 {
 /// including its dissent. Neither protected case files nor ballots appear in these records.
 #[derive(
     Clone,
+    Copy,
     Debug,
     PartialEq,
     Eq,
@@ -179,6 +180,7 @@ impl EconomicFindingsV1 {
 /// the canonical anonymous decision rule on each ballot, including its fixed quorum.
 #[derive(
     Clone,
+    Copy,
     Debug,
     PartialEq,
     Eq,
@@ -375,7 +377,7 @@ impl EconomicProposalV1 {
 
 /// Result retained by the governed facility together with the enacted mandate.
 /// A serialized copy carries no execution authority. Core only consumes a G3-certified action.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema, norito::NoritoSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::governance::economics::authority::AuthorizationV1")]
 pub struct AuthorizationV1 {
     /// Exact network lineage.

@@ -316,6 +316,8 @@ mod runtime_upgrade;
 pub(crate) fn create_economic_attempt(
     proposal: &[u8],
     attempt_sequence: u32,
+    facility: [u8; 32],
+    mandate: [u8; 32],
     authority: &AccountId,
     state: &mut StateTransaction<'_, '_>,
 ) -> Result<(), Error> {
@@ -332,6 +334,13 @@ pub(crate) fn create_economic_attempt(
                 other => refused(other),
             },
         )?;
+    if proposal.motion.facility != facility
+        || iroha_crypto::Hash::new(&proposal.motion.mandate).as_ref() != &mandate
+    {
+        return Err(refused(
+            "economic operation disagrees with the proposed mandate",
+        ));
+    }
     if proposal.motion.recusals.binary_search(authority).is_err() {
         return Err(refused("the economic proposer must be recused"));
     }

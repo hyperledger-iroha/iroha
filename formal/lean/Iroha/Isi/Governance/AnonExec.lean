@@ -1,7 +1,14 @@
 import Iroha.Isi.Governance.AnonSteps
 import Iroha.Isi.Governance.ParliamentState
 
-/-! The anonymous Parliament handlers (`smartcontracts/isi/parliament_anonymous.rs`). -/
+/-! The anonymous Parliament handlers (`smartcontracts/isi/parliament_anonymous.rs`).
+
+The generic creator reserves economic mandates for the producer finance instruction. The
+shared creator also requires a qualified binding ballot for every economic attempt. This
+release has no qualification pin, owner or artifacts, so `economic_authority::qualified`
+fails before `admit` could change a jury's size. The same check in `validate_retained`
+excludes these attempts at restore. `AnonReach` proves preservation of this restriction.
+-/
 
 namespace Iroha.Isi.Governance.Anonymous
 open Parliament (Body Status Seat)
@@ -58,6 +65,8 @@ structure Env where
   /-- Canonical frame lengths observed in the native executor, never supplied by the signer. -/
   proposalBytes : Nat → Nat
   initialFrameBytes : Attempt → Nat
+  /-- The decoded proposal kind indexed by its immutable content identifier. -/
+  isEconomic : Nat → Bool
 
 /-- The proposal of a creation request. -/
 structure Request where
@@ -112,7 +121,9 @@ def createChecks (env : Env) (r : Request) (seq : Nat) (s : State) : List (Bool 
   -- The qualified binding ballot is unavailable, including for retries.
   [(!r.isSccp, .policy), (r.jsonSafe, .malformed), (s.purpose, .policy), ((s.attempts id).isNone, .alreadyExists),
    (seq == 0 || p.isSome, .notFound), (p.all (fun a => retryable a.status), .policy),
-   (!s.production || r.isRuntime || r.isSccp, .policy),
+   (!s.production || r.isRuntime || r.isSccp || env.isEconomic r.content, .policy),
+   -- A runtime bootstrap or a candidate purpose cannot qualify an economic ballot.
+   (!env.isEconomic r.content, .policy),
    (s.limit.isSome, .policy), (s.limit.all (fun k => decide (s.due.length < k)), .policy),
    (f.isSome, .policy), (env.head r.content, .policy), (id != 0 && r.content != 0, .malformed),
    (f.all (fun f => decide (seq ≤ f.maxAttempts)), .policy),
@@ -168,7 +179,7 @@ theorem retry_budget {env r seq s s'} (retry : seq ≠ 0)
 namespace CreateAttempt
 
 def checks (env : Env) (r : Request) (seq : Nat) (w : World State) : List (Bool × Err) :=
-  (!r.isRuntime, .policy) :: createChecks env r seq w.fam
+  [(!r.isRuntime, .policy), (!env.isEconomic r.content, .policy)] ++ createChecks env r seq w.fam
 
 /-- The signer is not consulted. -/
 def exec (env : Env) (_who : AccountId) (r : Request) (seq : Nat) : Prog State Unit :=
@@ -193,14 +204,21 @@ theorem no_sccp_attempt {env who r seq w w'} (h : (exec env who r seq).run w = .
   have guard := hc (!r.isSccp, .policy) (by simp [checks, createChecks])
   simpa using guard
 
+/-- Even a Parliament manager cannot use the generic creator for producer finance. -/
+theorem no_economic_attempt {env who r seq w w'} (h : (exec env who r seq).run w = .ok ((), w')) :
+    env.isEconomic r.content = false := by
+  have hc := ((ok_iff ..).1 h).1
+  have guard := hc (!env.isEconomic r.content, .policy) (by simp [checks])
+  simpa using guard
+
 /-- A production purpose cannot occupy an admission slot for an unhandled effect. -/
 theorem production_has_owner {env who r seq w w'}
     (h : (exec env who r seq).run w = .ok ((), w'))
     (prod : w.fam.production = true) : r.isRuntime = true ∨ r.isSccp = true := by
   have hc := ((ok_iff ..).1 h).1
-  have owner := hc (!w.fam.production || r.isRuntime || r.isSccp, .policy)
+  have owner := hc (!w.fam.production || r.isRuntime || r.isSccp || env.isEconomic r.content, .policy)
     (by simp [checks, createChecks])
-  simpa [prod] using owner
+  simpa [prod, no_economic_attempt h] using owner
 
 /-- Both the stored initial frame and the two complete draw reservations fit. -/
 theorem reserved_creation {env r seq s} (hc : ∀ g ∈ createChecks env r seq s, g.1 = true) :
@@ -221,13 +239,13 @@ theorem reserved_creation {env r seq s} (hc : ∀ g ∈ createChecks env r seq s
 theorem initial_capacity {env who r seq w w'} (h : (exec env who r seq).run w = .ok ((), w')) :
     let a := newAttempt env r seq w.fam
     env.initialFrameBytes a ≤ Capacity.maxBytes ∧ ∃ b, a.reservation = some b ∧ b.room = true :=
-  reserved_creation fun g hg => ((ok_iff ..).1 h).1 g (List.mem_cons_of_mem _ hg)
+  reserved_creation fun g hg => ((ok_iff ..).1 h).1 g (List.mem_append_right _ hg)
 
 theorem retry_inherits {env who r seq w w'} (retry : seq ≠ 0)
     (h : (exec env who r seq).run w = .ok ((), w')) :
     RetryBudget env r seq w.fam w'.fam := by
   obtain ⟨hc, rfl⟩ := (ok_iff ..).1 h
-  exact retry_budget retry (fun g hg => hc g (List.mem_cons_of_mem _ hg)) (by simp [created, store])
+  exact retry_budget retry (fun g hg => hc g (List.mem_append_right _ hg)) (by simp [created, store])
 
 theorem no_redraw_left {env who r seq w prior current} (retry : seq ≠ 0)
     (old : previous env w.fam r.content seq = some prior) (now : w.fam.freeze r.pipeline = some current)
@@ -276,6 +294,13 @@ isi "iroha.governance.parliament.anonymous.attempt.create.v1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::impl Execute for CreateAnonymousParliamentAttemptV1", "crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::fn create_attempt(",
     "crates/iroha_core/src/governance/parliament_anonymous.rs::pub fn try_new(",
     "crates/iroha_core/src/governance/parliament_anonymous.rs::pub(crate) fn supports_production_effect(",
+    "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn qualified(",
+    "crates/iroha_core/src/governance/parliament_anonymous/qualification.rs::const OWNER:",
+    "crates/iroha_core/src/governance/parliament_anonymous/qualification.rs::const RELEASE:",
+    "crates/iroha_core/src/governance/parliament_anonymous/qualification.rs::fn verify(",
+    "crates/iroha_core/src/governance/parliament_anonymous/qualification.rs::fn verified(",
+    "crates/iroha_core/src/governance/parliament_anonymous/qualification.rs::pub(crate) fn qualified_record(",
+    "crates/iroha_data_model/src/governance/anonymous_ballot/qualification.rs::pub const PARLIAMENT_BALLOT_QUALIFICATION_V1:",
     "crates/iroha_core/src/governance/parliament_anonymous/restore.rs::pub(crate) fn validate_restored_retry_v1<",
     "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::pub(super) fn validate_attempt_capacity(",
     "crates/iroha_core/src/governance/parliament_anonymous/capacity.rs::pub(super) fn generation_room(",
@@ -286,7 +311,7 @@ isi "iroha.governance.parliament.anonymous.attempt.create.v1" where
   model := exec
   characterization := [ok_iff]
   effects := [within]
-  authority := [create_permissionless, no_sccp_attempt, production_has_owner]
+  authority := [create_permissionless, no_sccp_attempt, no_economic_attempt, production_has_owner]
   invariant := [fresh, initial_capacity, retry_inherits, no_redraw_left]
   property := [starved_counterexample, operator_unbound_counterexample]
 

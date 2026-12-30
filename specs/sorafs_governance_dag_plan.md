@@ -411,12 +411,16 @@ Implemented foundations include:
     normalized local snapshot containing validated governance nodes, regenerated
     `.to.blake3` sidecars, and a `manifest.json` verification record.
   - `sorafs_cli governance dag build --root <dir> --out <dir>
-    --publisher-peer-id <id> (--key-hex <hex> | --key <path>)` builds a local
+    --publisher-peer-id <id> --key <path>` builds a local
     public block/head snapshot from validated governance-node archives by
     ordering nodes deterministically, writing signed `GovernanceDagBlockV1`
     blocks, writing a signed `GovernanceDagHeadV1`, and regenerating BLAKE3
-    sidecars plus `manifest.json`. Signing seed material is runtime-only and is
-    not persisted in the output manifest. With `--car-out <path>`, the command
+    sidecars plus `manifest.json`. `--key` is the absolute path of a file that
+    only its owner can access (mode 0600 or 0400, no symbolic link, one hard
+    link) holding the Ed25519 publisher seed as exactly 64 hexadecimal digits;
+    the seed is never accepted as an argument value. Signing seed material is
+    runtime-only and is not persisted in the output manifest. With
+    `--car-out <path>`, the command
     also emits a deterministic CARv2 segment containing the generated
     `head.to`, `blocks/*.to`, and sidecar payloads, with optional
     `--car-plan-out <path>` chunk-plan metadata.
@@ -425,9 +429,10 @@ Implemented foundations include:
     sidecars, enforcing an optional expected head CID, and replaying
     `validate_governance_dag_head_against_chain_v1` over the decoded blocks.
   - `sorafs_cli governance dag rebuild-head --root <dir> --head-out <path>
-    --publisher-peer-id <id> (--key-hex <hex> | --key <path>)` regenerates a
+    --publisher-peer-id <id> --key <path>` regenerates a
     signed `GovernanceDagHeadV1` from existing validated `blocks/*.to` payloads
-    for local recovery and checkpoint handoff workflows.
+    for local recovery and checkpoint handoff workflows. `--key` follows the
+    same owner-only seed-file rule as `build`.
   - `sorafs_cli governance dag checkpoint --root <dir> --out <path>` writes a
     local `sorafs.governance_dag.checkpoint.v1` JSON handoff manifest after
     verifying the signed snapshot. It records the signed head digest and
@@ -862,7 +867,7 @@ The rollout evidence scripts have focused Python coverage in:
   verification bundles, not the authenticated public head.
 - Use `sorafs_cli governance dag build` when an offline archive needs a signed
   `GovernanceDagBlockV1`/`GovernanceDagHeadV1` snapshot independent of the
-  always-on publisher. Keep `--key-hex` and `--key` inputs runtime-only. Add
+  always-on publisher. Keep the owner-only `--key` seed file runtime-only. Add
   `--car-out <path>` when downstream tests or handoff jobs need a deterministic
   CARv2 segment for the generated snapshot payloads.
 - Use `sorafs_cli governance dag verify-build` before handing a local
@@ -870,8 +875,8 @@ The rollout evidence scripts have focused Python coverage in:
   block/head linkage and catches sidecar or tampering drift in the builder
   output directory.
 - Use `sorafs_cli governance dag rebuild-head` when a local block snapshot needs
-  a fresh signed head for recovery, handoff, or checkpoint testing. Keep
-  `--key-hex` and `--key` inputs runtime-only.
+  a fresh signed head for recovery, handoff, or checkpoint testing. Keep the
+  owner-only `--key` seed file runtime-only.
 - Use `sorafs_cli governance dag checkpoint` when a verified local block/head
   snapshot needs a JSON handoff manifest that binds the head to optional CARv2
   and mirror-index artifacts. This is the offline handoff form; the always-on

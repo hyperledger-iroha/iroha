@@ -443,10 +443,10 @@ impl TairaBootleLanternIssuanceBrokerBackendV1 {
         expected_policy_record_digest: [u8; 32],
         expected_qualification_policy_digest: [u8; 32],
     ) -> Result<(), TairaBootleLanternBrokerErrorV1> {
-        if !constant_time_equal_fixed_v1(
+        if !iroha_crypto::constant_time_eq(
             self.policy.record_digest.as_bytes(),
             &expected_policy_record_digest,
-        ) || !constant_time_equal_fixed_v1(
+        ) || !iroha_crypto::constant_time_eq(
             &self.qualification.policy_digest,
             &expected_qualification_policy_digest,
         ) {
@@ -557,7 +557,7 @@ impl TairaBootleLanternIssuanceBrokerBackendV1 {
         &self,
         authorization: &BootleLanternIssuanceAuthorizationV1,
     ) -> Result<(), BootleLanternIssuanceBrokerBackendErrorV1> {
-        if !constant_time_equal_fixed_v1(
+        if !iroha_crypto::constant_time_eq(
             &authorization.requester_authorization_digest(),
             &self.principal_digest,
         ) || authorization.issued_at_height() == 0
@@ -607,7 +607,7 @@ impl BootleLanternIssuanceBrokerBackendV1 for TairaBootleLanternIssuanceBrokerBa
             hash_length_framed_v1(BEARER_TOKEN_DIGEST_DOMAIN_V1, &[opaque_credential])
                 .map_err(|_| BootleLanternIssuanceAuthenticationErrorV1::Unavailable)?;
         let bearer_matches =
-            constant_time_equal_fixed_v1(&self.bearer_token_digest, &candidate_digest);
+            iroha_crypto::constant_time_eq(&self.bearer_token_digest, &candidate_digest);
         let public_binding_valid = opaque_credential.len() >= MIN_BEARER_TOKEN_BYTES_V1
             && opaque_credential.len() <= MAX_BEARER_TOKEN_BYTES_V1
             && request_binding != [0; 32]
@@ -635,7 +635,7 @@ impl BootleLanternIssuanceBrokerBackendV1 for TairaBootleLanternIssuanceBrokerBa
     ) -> Result<BootleLanternIssuanceAuthorizationV1, BootleLanternIssuanceBrokerBackendErrorV1>
     {
         self.validate_crypto_call_bindings_v1(context, canonical_genesis_hash, policy)?;
-        if !constant_time_equal_fixed_v1(&requester_authorization_digest, &self.principal_digest)
+        if !iroha_crypto::constant_time_eq(&requester_authorization_digest, &self.principal_digest)
             || issued_at_height == 0
             || expires_at_height.checked_sub(issued_at_height)
                 != Some(self.config.authorization_lifetime_blocks)
@@ -1030,13 +1030,6 @@ fn derive_nonzero_digest_v1(
         return Err(TairaBootleLanternBrokerErrorV1::CryptographyUnavailable);
     }
     Ok(digest)
-}
-fn constant_time_equal_fixed_v1(left: &[u8; 32], right: &[u8; 32]) -> bool {
-    let mut difference = 0_u8;
-    for index in 0..32 {
-        difference |= left[index] ^ right[index];
-    }
-    difference == 0
 }
 fn map_qualification_error_v1(
     error: TairaBootleLanternBrokerQualificationErrorV1,

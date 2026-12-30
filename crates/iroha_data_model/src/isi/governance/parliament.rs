@@ -32,19 +32,25 @@ use crate::{
 /// Number of distinct Parliament body roles and the maximum atomic sortition batch width.
 pub const MAX_PARLIAMENT_SORTITION_REQUESTS_PER_BATCH_V1: usize = 10;
 
+mod creator;
+
 /// Create one retryable Parliament attempt for exact immutable proposal content.
 ///
 /// The instruction carries no caller-selected attempt identifier, status, stage,
 /// policy version, effect hash, compare-and-set head, or body pipeline.  Core
 /// derives those consensus bindings from the proposal and committed world state.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[norito(deny_unknown_fields)]
-#[derive(crate :: DeriveJsonSerialize, crate :: DeriveJsonDeserialize, norito::NoritoSchema)]
+/// The generic wire accepts only the ten [baseline](crate::governance::types::baseline)
+/// proposal kinds. Producer finance supplies its own instruction.
+#[derive(
+    Clone, Debug, PartialEq, Eq, IntoSchema, crate::DeriveJsonSerialize, norito::NoritoSchema,
+)]
+#[schema(transparent = "creator::CreateParliamentGovernanceAttemptV1")]
 #[norito_schema(
     name = "iroha_data_model::isi::governance::parliament::CreateParliamentGovernanceAttemptV1"
 )]
 pub struct CreateParliamentGovernanceAttemptV1 {
     /// Exact typed proposal whose fingerprint is shared by every retry.
+    #[norito(bounded_with = "crate::governance::types::baseline::serialize_bounded")]
     pub proposal: ProposalKind,
     /// Zero-based end-to-end retry sequence for this proposal content.
     pub attempt_sequence: u32,
@@ -1146,7 +1152,9 @@ impl<'a> norito::core::DecodeFromSlice<'a> for CreateParliamentGovernanceAttempt
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
         let flags = decode_flags();
         let mut offset = 0;
-        let proposal = crate::isi::decode_aos_canonical_field::<ProposalKind>(
+        let proposal = crate::isi::decode_aos_canonical_field::<
+            crate::governance::types::baseline::ProposalKind,
+        >(
             crate::isi::read_aos_field(bytes, &mut offset, flags)?,
             flags,
         )?;
@@ -1160,7 +1168,7 @@ impl<'a> norito::core::DecodeFromSlice<'a> for CreateParliamentGovernanceAttempt
         norito::core::note_payload_access(bytes, offset);
         Ok((
             Self {
-                proposal,
+                proposal: proposal.into(),
                 attempt_sequence,
             },
             offset,
@@ -1244,6 +1252,21 @@ mod tests {
             proposal: proposal(),
             attempt_sequence: 3,
         };
+        let closed =
+            crate::governance::types::baseline::ProposalKind::try_from(&instruction.proposal)
+                .unwrap();
+        assert_eq!(closed.encode(), instruction.proposal.encode());
+        assert_eq!(ProposalKind::from(closed), instruction.proposal);
+        let encoded = norito::encode_canonical(&instruction).unwrap();
+        assert_eq!(
+            norito::decode_canonical::<CreateParliamentGovernanceAttemptV1>(&encoded).unwrap(),
+            instruction
+        );
+        let json = norito::json::to_json(&instruction).unwrap();
+        assert_eq!(
+            norito::json::from_str::<CreateParliamentGovernanceAttemptV1>(&json).unwrap(),
+            instruction
+        );
         let proposal_content_id = ProposalContentId::derive_v1(&instruction.proposal);
         assert_eq!(instruction.proposal_content_id(), proposal_content_id);
         assert_eq!(

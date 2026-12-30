@@ -29,6 +29,27 @@ const TEST_NETWORK_ID_ARG: &str =
 fn sorafs_fetch_cmd() -> AssertCommand {
     AssertCommand::new(env!("CARGO_BIN_EXE_sorafs_fetch"))
 }
+/// Write `token` as one line to a new file under `directory` that only its owner can access:
+/// the only form in which `--gateway-provider` names a stream token.
+///
+/// `directory` is first restricted to its owner, whatever the process umask is: the reader
+/// refuses a file below a directory that another account can write.
+fn write_stream_token_file(directory: &Path, token: &str) -> String {
+    use std::io::Write as _;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+            .expect("restrict the token directory");
+    }
+    let path = directory.join("stream.token");
+    let mut file =
+        iroha_fs::RetainedFile::create_new_private(&path).expect("create the token file");
+    writeln!(file.file_mut(), "{token}").expect("write the token file");
+    file.file().sync_all().expect("flush the token file");
+    file.revalidate().expect("retain the token file");
+    path.display().to_string()
+}
 
 #[test]
 fn release_help_writes_usage_to_stdout_and_rejects_invalid_arguments() {
@@ -1138,11 +1159,75 @@ fn fetch_cli_rejects_stale_provider_advert() {
 }
 
 #[test]
+fn gateway_provider_refuses_a_literal_stream_token_without_echoing_it() {
+    let output = sorafs_fetch_cmd()
+        .arg(format!(
+            "--gateway-provider=name=alpha,provider-id={},gateway-key={},base-url=https://gateway.example/,stream-token=bGl0ZXJhbA==",
+            "ab".repeat(32),
+            "cd".repeat(32)
+        ))
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+    assert!(
+        stderr.contains("unknown --gateway-provider key `stream-token`"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("bGl0ZXJhbA=="), "{stderr}");
+    // A token typed as an option of its own is refused by name, without its value.
+    let output = sorafs_fetch_cmd()
+        .arg("--stream-token=bGl0ZXJhbA==")
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+    assert!(
+        stderr.contains("unknown option: --stream-token"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("bGl0ZXJhbA=="), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn gateway_provider_refuses_shared_linked_and_relative_stream_token_files() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let (_temp, directory) = canonical_tempdir();
+    let token_file = write_stream_token_file(&directory, "bGl0ZXJhbA==");
+    let link = directory.join("stream-link.token");
+    symlink(&token_file, &link).expect("create the token symlink");
+    let refused = |token_file: &str| {
+        let output = sorafs_fetch_cmd()
+            .current_dir(&directory)
+            .arg(format!(
+                "--gateway-provider=name=alpha,provider-id={},gateway-key={},base-url=https://gateway.example/,stream-token-file={token_file}",
+                "ab".repeat(32),
+                "cd".repeat(32)
+            ))
+            .assert()
+            .failure();
+        let stderr = String::from_utf8_lossy(&output.get_output().stderr).into_owned();
+        assert!(
+            stderr.contains("--gateway-provider stream-token-file"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("bGl0ZXJhbA=="), "{stderr}");
+    };
+    refused(&link.display().to_string());
+    // The file exists in the working directory: it is refused for being named relatively.
+    refused("stream.token");
+    fs::set_permissions(&token_file, fs::Permissions::from_mode(0o644))
+        .expect("share the token file");
+    refused(&token_file);
+}
+
+#[test]
 fn gateway_fetch_refuses_strict_transport_before_opening_the_plan() {
+    let (_temp, directory) = canonical_tempdir();
     let gateway = format!(
-        "--gateway-provider=name=alpha,provider-id={},gateway-key={},base-url=https://gateway.example/,stream-token=eA==",
+        "--gateway-provider=name=alpha,provider-id={},gateway-key={},base-url=https://gateway.example/,stream-token-file={}",
         "ab".repeat(32),
-        "cd".repeat(32)
+        "cd".repeat(32),
+        write_stream_token_file(&directory, "eA==")
     );
     let fixture: Value = norito::json::from_str(include_str!(
         "../../../fixtures/sdk/sorafs_transport_admission_v1.json"
@@ -1233,9 +1318,10 @@ fn gateway_cid_argument_rejects_noncanonical_spelling_before_transport() {
         format!("--manifest={}", manifest_path.display()),
         format!("--gateway-manifest-id={digest}"),
         format!(
-            "--gateway-provider=name=alpha,provider-id={},gateway-key={},base-url=http://127.0.0.1/,stream-token=eA==",
+            "--gateway-provider=name=alpha,provider-id={},gateway-key={},base-url=http://127.0.0.1/,stream-token-file={}",
             "ab".repeat(32),
-            "cd".repeat(32)
+            "cd".repeat(32),
+            write_stream_token_file(&directory, "eA==")
         ),
     ];
     // Both the derived default and exact explicit CID reach the HTTPS refusal.

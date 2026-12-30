@@ -102,6 +102,61 @@ inductive Reachable (env : Env) (start : World State) : World State → Prop
   | start : Reachable env start start
   | step : Reachable env start w → Reg env w w' → Reachable env start w'
 
+/-- Empty registers and cuts accepted by `validate_cut` satisfy this hypothesis.
+For each economic row, `validate_retained` would require a qualified release. -/
+def NoEconomic (env : Env) (rows : Nat → Option Attempt) : Prop :=
+  ∀ id a, rows id = some a → env.isEconomic a.content = false
+
+private theorem no_economic_store {env rows id} {a : Attempt} (hi : NoEconomic env rows)
+    (excluded : env.isEconomic a.content = false) :
+    NoEconomic env (put rows id (some a)) := by
+  intro x b hb
+  by_cases e : x = id
+  · subst e
+    simp only [put_same, Option.some.injEq] at hb
+    cases hb
+    exact excluded
+  · rw [put_ne _ _ e] at hb
+    exact hi x b hb
+
+private theorem runtime_no_economic {env who tag small i w w'}
+    (h : (CreateRuntimeUpgradeAttempt.exec env who tag small i).run w = .ok ((), w')) :
+    env.isEconomic (CreateRuntimeUpgradeAttempt.target w.fam i).1.content = false := by
+  have hc := ((CreateRuntimeUpgradeAttempt.ok_iff ..).1 h).1
+  have guard := hc (!env.isEconomic (CreateRuntimeUpgradeAttempt.target w.fam i).1.content, .policy)
+    (by simp [CreateRuntimeUpgradeAttempt.checks, createChecks])
+  simpa using guard
+
+/-- Every modeled instruction preserves the release restriction. Both creators go
+through the qualified-ballot check, including when retrying an older proposal. -/
+theorem reachable_no_economic {env} {start w : World State} (init : NoEconomic env start.fam.attempts)
+    (h : Reachable env start w) : NoEconomic env w.fam.attempts := by
+  induction h with
+  | start => exact init
+  | step _ hs ih =>
+    cases hs with
+    | other ha _ => rw [ha]; exact ih
+    | create h =>
+      have excluded := CreateAttempt.no_economic_attempt h
+      obtain ⟨_, rfl⟩ := (CreateAttempt.ok_iff ..).1 h
+      apply no_economic_store ih
+      exact excluded
+    | runtime h =>
+      have excluded := runtime_no_economic h
+      obtain ⟨_, rfl⟩ := (CreateRuntimeUpgradeAttempt.ok_iff ..).1 h
+      apply no_economic_store ih
+      exact excluded
+    | submit h =>
+      obtain ⟨a, ha, hc, rfl⟩ := (Submit.ok_iff ..).1 h
+      have hd := (dispatch_core (fun g hg => hc g (List.mem_append_right _ hg))).2
+      apply no_economic_store ih
+      rw [hd.content]
+      exact ih _ _ ha
+    | credential h =>
+      obtain ⟨a, b, ha, _, _, rfl⟩ := (RegisterCredential.ok_iff ..).1 h
+      apply no_economic_store ih
+      exact ih _ _ ha
+
 /-- Reachable registers list exactly their nonterminal attempts, and an attempt keeps its
 identifier, proposal, sequence and operator; its risk tier never drops. -/
 theorem reachable_register {env start w} (hi : Inv start.fam) (h : Reachable env start w) :

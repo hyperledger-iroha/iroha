@@ -8569,18 +8569,19 @@ pub mod isi {
                     )
             }
             ProposalKind::EconomicMandate(payload) => {
-                crate::smartcontracts::isi::producer_finance::head(&*state_transaction.world, payload.motion.facility)
-                    .map_err(|reason| {
-                        InstructionExecutionError::InvariantViolation(
-                            format!("economic facility head unavailable: {reason:?}").into(),
-                        )
-                    })?
-                    .map_or_else(
-                        || Ok(parliament_absent_head_v1(subject_id)),
-                        |(sequence, root)| {
-                            parliament_present_head_root_v1(subject_id, sequence, root)
-                        },
+                crate::smartcontracts::isi::producer_finance::head(
+                    &*state_transaction.world,
+                    payload.motion.facility,
+                )
+                .map_err(|reason| {
+                    InstructionExecutionError::InvariantViolation(
+                        format!("economic facility head unavailable: {reason:?}").into(),
                     )
+                })?
+                .map_or_else(
+                    || Ok(parliament_absent_head_v1(subject_id)),
+                    |(sequence, root)| parliament_present_head_root_v1(subject_id, sequence, root),
+                )
             }
             ProposalKind::SccpRouteGovernance(payload) => {
                 // The head is scoped to the proposal's subjects (`specs/sccp.md` §4.14.3).
@@ -9363,6 +9364,8 @@ pub mod isi {
             if !matches!(self.proposal, ProposalKind::SccpRouteGovernance(_)) {
                 require_parliament_manager(authority, state_transaction)?;
             }
+            iroha_data_model::governance::types::baseline::check(&self.proposal)
+                .map_err(|reason| InstructionExecutionError::InvariantViolation(reason.into()))?;
             if let Some(reason) = self.proposal.first_release_exact_json_u64_invariant_error() {
                 return Err(InstructionExecutionError::InvariantViolation(reason.into()));
             }
@@ -20374,6 +20377,22 @@ pub mod isi {
             assert!(
                 format!("{error:?}").contains("exact JSON integer maximum"),
                 "unexpected CreateParliament precision rejection: {error:?}"
+            );
+
+            let proposal = ProposalKind::EconomicMandate(Box::new(
+                crate::governance::economic_authority::tests::example(),
+            ));
+            let reason = iroha_data_model::governance::types::baseline::check(&proposal)
+                .expect_err("producer finance owns economic proposals");
+            let error = gov::CreateParliamentGovernanceAttemptV1 {
+                proposal,
+                attempt_sequence: 0,
+            }
+            .execute(&ALICE_ID, &mut state_transaction)
+            .expect_err("generic creation must reject economic proposals before lookup");
+            assert_eq!(
+                error,
+                InstructionExecutionError::InvariantViolation(reason.into())
             );
         }
 

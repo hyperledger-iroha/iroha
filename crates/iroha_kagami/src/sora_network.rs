@@ -10,7 +10,7 @@ use iroha_deploy::sora_network::{
 use std::{
     io::{BufWriter, Write},
     num::NonZeroU16,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
 
@@ -123,6 +123,17 @@ fn resolve_sora_profile(
         )),
     }
 }
+/// Read the seed text that `--seed-file` names.
+///
+/// The seed is the source of every generated key, so it is accepted only from a file: an
+/// argument value is readable by every local account through the process list. The file is read
+/// under the owner-only custody rule of [`iroha_crypto::secret_file`] and holds one line of
+/// UTF-8 text. No error repeats the path, which is the seed itself when a seed is typed in its
+/// place.
+fn read_seed_file(path: &Path) -> Result<Zeroizing<String>> {
+    iroha_crypto::secret_file::read_line(path)
+        .map_err(|error| eyre!("invalid --seed-file: {error}"))
+}
 /// Generate a bare-metal Sora network (no Docker): genesis, per-peer configs, start/stop scripts.
 ///
 /// Sora networks always run `NPoS`. The public Taira chain identity selects the Taira layout.
@@ -144,11 +155,13 @@ pub struct Args {
     /// Taira still starts with four validators. Defaults to four.
     #[arg(long, value_name = "COUNT")]
     taira_max_validators: Option<NonZeroU16>,
-    /// Optional UTF-8 seed for deterministic keys.
+    /// Absolute path of an owner-only file holding the UTF-8 seed for deterministic keys.
     ///
-    /// Omit this option to generate independent keys from operating-system entropy.
-    #[arg(long, short)]
-    seed: Option<String>,
+    /// The file holds one line of text and only its owner may access it (mode 0600 or 0400).
+    /// The seed is never accepted as an argument value. Omit this option to generate
+    /// independent keys from operating-system entropy.
+    #[arg(long, value_name = "PATH")]
+    seed_file: Option<PathBuf>,
     /// Canonical chain identifier written into genesis, peer configs, and the client config.
     #[arg(long, value_name = "CHAIN_ID", default_value = DEFAULT_CHAIN_ID)]
     chain_id: String,
@@ -188,7 +201,7 @@ impl<T: Write> RunArgs<T> for Args {
             ed25519_faucet,
             peers,
             taira_max_validators,
-            seed,
+            seed_file,
             chain_id,
             chain_discriminant,
             bind_host,
@@ -199,10 +212,10 @@ impl<T: Write> RunArgs<T> for Args {
             block_cadence_ms,
             runtime_foundation,
         } = self;
-        // Own the CLI seed in a zeroizing guard before any fallible request
+        // Hold the seed in a zeroizing guard through the fallible request
         // validation. Once validation succeeds, `NetworkOptions` takes over
         // the same custody obligation through its `Drop` implementation.
-        let mut seed = seed.map(Zeroizing::new);
+        let mut seed = seed_file.as_deref().map(read_seed_file).transpose()?;
         let sora_profile = resolve_sora_profile(profile, private_dataspace)?;
         let opts = NetworkOptions {
             sora_profile,
@@ -257,6 +270,100 @@ mod tests {
     struct TestArgs {
         #[command(flatten)]
         generate: Args,
+    }
+
+    /// Write `seed` as one line to a new file under `directory` that only its owner can access:
+    /// the only form in which the generator accepts a seed.
+    ///
+    /// `directory` is first restricted to its owner, whatever the process umask is: the reader
+    /// refuses a file below a directory that another account can write.
+    fn write_seed_file(directory: &Path, seed: &str) -> PathBuf {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+                .expect("restrict the seed directory");
+        }
+        let path = directory.join("network.seed");
+        let mut file =
+            iroha_fs::RetainedFile::create_new_private(&path).expect("create the seed file");
+        writeln!(file.file_mut(), "{seed}").expect("write the seed file");
+        file.file().sync_all().expect("flush the seed file");
+        file.revalidate().expect("retain the seed file");
+        path
+    }
+
+    #[test]
+    fn literal_seed_flag_is_rejected_by_the_parser() {
+        for flag in ["--seed", "-s"] {
+            let Err(error) = TestArgs::try_parse_from([
+                "kagami-sora-network-test",
+                "--out-dir",
+                "/tmp/kagami-sora-network-test",
+                "--profile",
+                "nexus",
+                flag,
+                "nexus-local-faucet",
+            ]) else {
+                panic!("{flag} must not be an accepted option");
+            };
+            assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+            assert!(!error.to_string().contains("nexus-local-faucet"));
+        }
+        let parsed = TestArgs::try_parse_from([
+            "kagami-sora-network-test",
+            "--out-dir",
+            "/tmp/kagami-sora-network-test",
+            "--profile",
+            "nexus",
+            "--seed-file",
+            "/private/run/network.seed",
+        ])
+        .expect("the seed file option parses");
+        assert_eq!(
+            parsed.generate.seed_file.as_deref(),
+            Some(Path::new("/private/run/network.seed"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seed_file_loads_the_text_the_literal_gave_and_refuses_unsafe_files() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let parent = tempfile::tempdir().unwrap();
+        let path = write_seed_file(parent.path(), "nexus-local-faucet");
+        assert_eq!(
+            read_seed_file(&path)
+                .expect("owner-only seed file")
+                .as_str(),
+            "nexus-local-faucet"
+        );
+
+        let link = parent.path().join("network-link.seed");
+        symlink(&path, &link).expect("create the seed symlink");
+        // The seed itself in place of the path is a relative path, and is not repeated.
+        for refused in [
+            link.as_path(),
+            Path::new("network.seed"),
+            Path::new("nexus-local-faucet"),
+        ] {
+            let Err(error) = read_seed_file(refused) else {
+                panic!("a linked or relative seed file is refused");
+            };
+            let report = error.to_string();
+            assert!(report.contains("--seed-file"), "{report}");
+            assert!(!report.contains("nexus-local-faucet"), "{report}");
+        }
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("share the seed file");
+        let Err(error) = read_seed_file(&path) else {
+            panic!("a seed file that other accounts can read is refused");
+        };
+        let report = error.to_string();
+        assert!(report.contains("--seed-file"), "{report}");
+        assert!(!report.contains("nexus-local-faucet"), "{report}");
     }
 
     #[test]
@@ -388,6 +495,7 @@ mod tests {
 
         let parent = tempfile::tempdir().unwrap();
         let output = parent.path().join("network");
+        let seed_file = write_seed_file(parent.path(), "nexus-local-faucet");
         let args = [
             "kagami-sora-network-test",
             "--out-dir",
@@ -400,8 +508,8 @@ mod tests {
             "127.0.0.1",
             "--public-host",
             "127.0.0.1",
-            "--seed",
-            "nexus-local-faucet",
+            "--seed-file",
+            seed_file.to_str().unwrap(),
         ];
         assert!(
             !TestArgs::try_parse_from(args)
@@ -493,6 +601,7 @@ mod tests {
     #[test]
     fn a_network_selects_citizen_referenda_only_with_the_option() {
         let parent = tempfile::tempdir().unwrap();
+        let seed_file = write_seed_file(parent.path(), "citizen-referenda-foundation");
         for option in [None, Some("citizen-referenda")] {
             let output = parent.path().join(option.unwrap_or("plain"));
             let mut args = vec![
@@ -505,8 +614,8 @@ mod tests {
                 "127.0.0.1",
                 "--public-host",
                 "127.0.0.1",
-                "--seed",
-                "citizen-referenda-foundation",
+                "--seed-file",
+                seed_file.to_str().unwrap(),
             ];
             if let Some(foundation) = option {
                 args.extend(["--runtime-foundation", foundation]);

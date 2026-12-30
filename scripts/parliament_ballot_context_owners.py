@@ -30,7 +30,7 @@ SOURCES = (
     "vendor/num-bigint-0.5.1/Cargo.toml", "vendor/num-bigint-0.5.1/src/lib.rs",
     "vendor/num-bigint-0.5.1/src/macros.rs",
 )
-REVIEWED = "188a2902f66c77386427c34fd0b42ca06cd40fdf4994183c6e604f924bb0670e"
+REVIEWED = "14e16d4ae69cfef7d448bd6005d7c8be81b50f1b764fb0f2e8ce5561c3933332"
 SEQUENCE_LIMIT = 1_000
 TOTAL_LIMIT = SEQUENCE_LIMIT + 10
 LIMBS = 64

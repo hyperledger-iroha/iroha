@@ -1,7 +1,14 @@
 import Iroha.Isi.Governance.AnonRuntime
 
 /-! `SubmitAnonymousParliamentTransitionV1`: facts and intents. No transaction applies a lifecycle
-transition of the anonymous family; the positioned pass does. -/
+transition of the anonymous family; the positioned pass does.
+
+Correspondence for economic mandates is restricted to registers reachable from an empty or
+restore-validated cut with the current release pins. `reachable_no_economic` in `AnonReach` shows
+why the economic manager veto, candidate exclusions and public finding check cannot run on
+these registers. A qualified release must model those branches and economic admission
+before it can reuse this correspondence.
+-/
 
 namespace Iroha.Isi.Governance.Anonymous
 open Parliament (Body Status Seat quorum)
@@ -239,6 +246,8 @@ theorem submit_core {env who id t valid w w'} (h : (Submit.exec env who id t val
 
 isi "iroha.governance.parliament.anonymous.transition.submit.v1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs::impl Execute for SubmitAnonymousParliamentTransitionV1", "crates/iroha_core/src/governance/parliament_anonymous.rs::pub fn escalate_risk(", "crates/iroha_core/src/governance/parliament_anonymous/deliberation.rs::pub fn close_qualification_early(", "crates/iroha_core/src/governance/parliament_anonymous/deliberation.rs::pub fn close_phase_early(", "crates/iroha_core/src/governance/parliament_anonymous/deliberation.rs::pub fn record_absence(", "crates/iroha_core/src/governance/parliament_anonymous/deliberation.rs::pub fn endorse_public_finding(", "crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub fn register_initial_sortition(", "crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub fn register_sortition_retry(", "crates/iroha_core/src/governance/parliament_anonymous/election.rs::fn register_generation(", "crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub fn record_invitation_response(",
+    "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn validate_cut(",
+    "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn validate_retained(",
     "crates/iroha_core/src/governance/parliament_anonymous/election.rs::fn redraws_with(",
     "crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub(super) fn exhaustion_sequence(",
     "crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub(super) fn pending_exhaustion(",

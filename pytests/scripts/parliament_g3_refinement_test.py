@@ -151,7 +151,8 @@ def test_bootstrap_requires_both_recognition_and_the_deployments_exact_authority
 
 @pytest.mark.parametrize(("item", "before", "after"), [
     ("prepare", "sccp::authenticate(&mut tx, &attempt, id, at)?", "untrusted()"),
-    ("prepare", "approved.enact(&mut tx)?", "approved.enact(&mut other)?"),
+    ("prepare", "Effect::Sccp(approved) => approved.enact(&mut tx)?",
+     "Effect::Sccp(approved) => approved.enact(&mut other)?"),
     ("store_pass", "put_governance_proposal", "put_other_proposal"),
     ("sccp_proposal", "ParliamentBallotPurposeV1::Qualified(_)", "ParliamentBallotPurposeV1::CandidateTesting(_)"),
     ("authenticate", "policy_opening(tx, attempt, certificate)?", "at"),
@@ -159,6 +160,32 @@ def test_bootstrap_requires_both_recognition_and_the_deployments_exact_authority
     ("sccp_enact", "tx.ensure_execution_ready().map_err(PassError::Execution)?;", ""),
 ])
 def test_sccp_branch_requires_exact_original_authority(original_g3, item, before, after):
+    g3, source = original_g3
+    assert source[item].count(before) == 1
+    with pytest.raises(ValueError, match="outside the checked lowering grammar"):
+        g3.lower({**source, item: source[item].replace(before, after)})
+
+
+@pytest.mark.parametrize(("item", "before", "after"), [
+    ("prepare", "economics::authenticate(&tx, &attempt, id, at)?", "untrusted()"),
+    ("prepare", "Effect::Economic(approved) => approved.enact(&mut tx)?",
+     "Effect::Economic(approved) => approved.enact(&mut other)?"),
+    ("economic_qualified", "ParliamentBallotPurposeV1::Qualified(_)",
+     "ParliamentBallotPurposeV1::CandidateTesting(_)"),
+    ("economic_qualified", "qualification::qualified_record().is_some()", "true"),
+    ("economic_authenticate", "certificate != &attempt.build_certificate()", "false"),
+    ("economic_authenticate", "sccp::policy_opening(tx, attempt, certificate)?;", ""),
+    ("economic_authenticate", "height: at.height", "height: at.height + 1"),
+    ("economic_activation", "Activated(h)) if h <= height", "Activated(h)) if h < height"),
+    ("economic_predecessor", "previous.motion != current.motion", "false"),
+    ("economic_predecessor", "=> terms.interval_ms", "=> terms.notice_ms"),
+    ("economic_predecessor", "previous_ms.checked_add(gap)", "previous_ms.checked_add(0)"),
+    ("economic_enact", "self.attempt, self.certificate, self.height",
+     "self.attempt, other_certificate, self.height"),
+    ("economic_enact", "tx.require_storage_admission().map_err(PassError::Storage)?;", ""),
+    ("economic_enact", "tx.ensure_execution_ready().map_err(PassError::Execution)?;", ""),
+])
+def test_economic_branch_requires_its_own_authority_clock_and_child(original_g3, item, before, after):
     g3, source = original_g3
     assert source[item].count(before) == 1
     with pytest.raises(ValueError, match="outside the checked lowering grammar"):

@@ -209,11 +209,18 @@ The runner also requires
 `child_runtime_admin::four_validators_activate_amx_and_axt_source_receipts_then_restart`.
 Four validators preserve a paid child's certified prefix while its administrators
 approve the keyed kernel, the commitment cutover, AXT receipts, native AMX
-capture and the paired AXT contract host in five separate actions. The test
-verifies each activated selection, the host ABI and metering schedule,
-a paid transfer and its finalized transcript, then rechecks the history and
-approvals after one validator restarts. Core's `axt_governed_` tests exercise
-the other service order, proof verification, atomic redemption and replay refusal.
+capture and the paired AXT contract host in five separate actions. Each action
+requires threshold approval and all four validators' support. The test checks
+the host ABI and metering schedule, refuses premature and duplicate activation,
+and verifies the original paid history after restart.
+
+The issuer publishes a Space Directory manifest and uses an authenticated copy
+of one stopped validator's execution archive to prove two transfers. The test
+submits both spends to the deployed Kotodama contract in one paid transaction.
+Every validator must certify rejection of a wrong second signature, then certify
+one complete pair. A cold replay checks both permanent spend records and the
+shared budget. After all four validators restart, a freshly signed transaction
+carrying the same pair must fail the permanent handle counter check.
 
 The paid `core_api` tests in `native_amx_network` require twelve actual
 validators across one Global root and two independently signed bank roots. They use

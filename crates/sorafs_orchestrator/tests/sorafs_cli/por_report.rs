@@ -154,7 +154,7 @@ fn por_report_rejects_cross_origin_redirect_before_output() {
 #[test]
 fn manifest_submit_rejects_cross_origin_redirect_before_response_output() {
     let tempdir = tempdir().expect("tempdir");
-    let (authority, private_key) = deterministic_ed25519_authority_and_private_key();
+    let (authority, key_file) = manifest_submit_authority_and_key_file(tempdir.path());
     let (manifest_path, plan_path) = prepare_manifest_artifacts(tempdir.path());
     let origin = MockServer::start();
     let fee_quote = publication_fee_quote(&origin);
@@ -182,7 +182,7 @@ fn manifest_submit_rejects_cross_origin_redirect_before_response_output() {
         .arg(format!("--torii-url={}", origin.base_url()))
         .arg(format!("--network-id={TEST_NETWORK_ID_LITERAL}"))
         .arg(format!("--authority={authority}"))
-        .arg(format!("--private-key={private_key}"))
+        .arg(format!("--private-key-file={}", key_file.display()))
         .arg(format!("--summary-out={}", summary_path.display()))
         .arg(format!("--response-out={}", response_path.display()))
         .output()

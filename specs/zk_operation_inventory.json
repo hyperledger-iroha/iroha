@@ -1013,6 +1013,10 @@
     "pattern": "Ballot|Conviction|Parliament",
     "reason": "Voting operations. Proposal instructions and citizen registration carry no ballot."
    },
+   "producer_finance": {
+    "scope": "out",
+    "reason": "ExecuteEconomicOperationV1 carries a signed operation. Proposal admission binds the facility, mandate and proposer to a new Parliament attempt. It supplies no ballot proof or certificate. Other economic actions remain closed."
+   },
    "citizen_referendum": {
     "scope": "out",
     "reason": "CreateCitizenReferendumV1 records a citizen's public question and freezes the voting policy. It verifies no proof and carries no ballot. The votes use governance::CastPlainBallot and governance::UpdatePlainConviction."
@@ -13429,7 +13433,7 @@
      "crates/iroha_core_zk/src/ram_lfe_proof.rs",
      "crates/iroha_core_zk/src/ram_lfe_proof"
     ],
-    "census": {"blake2b": 1, "blake3": 3, "hkdf": 4, "iroha_hash": 1, "sha3_384": 21, "sha3_512": 3},
+    "census": {"blake2b": 1, "blake3": 3, "hkdf": 4, "iroha_hash": 1, "sha3_384": 24, "sha3_512": 3},
     "native": [
      {
       "role": "receipt associated data and output hashes",
@@ -13472,6 +13476,18 @@
       "algorithm": "SHA3-384",
       "path": "crates/iroha_crypto/src/ram_lfe/bgv_affine.rs",
       "symbol": "let mut packed = Sha3_384::new()"
+     },
+     {
+      "role": "affine registration commitment to 128 ternary secret coefficients",
+      "algorithm": "SHA3-384",
+      "path": "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs",
+      "symbol": ".chain_update(SECRET_DOMAIN)"
+     },
+     {
+      "role": "local sanitizer binding of the base evaluation key and ordered zero samples",
+      "algorithm": "SHA3-384",
+      "path": "crates/iroha_crypto/src/ram_lfe/bgv_affine/sanitization.rs",
+      "symbol": ".chain_update(opener.evaluation_key.as_hash());"
      }
     ],
     "in_circuit": [
@@ -13488,10 +13504,16 @@
       "symbol": "fn packed_hash<C: ConstraintSystem<Field = Gf256>>("
      },
      {
-      "role": "record, message and running sum commitments across client encryption and decryption blocks",
+      "role": "record, message and running sum commitments across registration, client encryption and decryption blocks",
       "algorithm": "SHA3-384",
       "path": "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs",
       "symbol": "hash(W::MESSAGE_DOMAIN, None, &packed),"
+     },
+     {
+      "role": "link from the secret coefficients used in decryption to their registration commitment",
+      "algorithm": "SHA3-384",
+      "path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption/relation.rs",
+      "symbol": "let digest = circuit::sha3_384(cs, preimage, bind);"
      },
      {
       "role": "identifier from the function identity and ordered outputs",

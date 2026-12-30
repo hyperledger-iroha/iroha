@@ -84,6 +84,7 @@ pub(super) fn restricted_gossip_fixture() -> (TransactionGossiper, GossipRoute) 
         dataspace_cfg: DataspaceGossip::default(),
         public_seed: GossipTargetSeed::new(0xBEEF_0001, Duration::from_secs(1), now),
         restricted_seed: GossipTargetSeed::new(0xBEEF_0002, Duration::from_secs(1), now),
+        inbound_nexus: InboundNexusCache::default(),
     };
     let route = GossipRoute {
         lane_id: restricted_lane,
@@ -232,7 +233,9 @@ async fn gossip_accepts_restricted_route_match() {
     }));
     assert_eq!(queue.queued_len(), 2);
     // A global-only peer is not a recipient even when the private route is valid.
-    let global = super::restricted::tests::install_members(&state.world, 31, false);
+    let global = publish_state_fixture(&state, || {
+        super::restricted::tests::install_members(&state.world, 31, false)
+    });
     gossiper.self_peer_id = global[0].peer.clone();
     for shared in [false, true] {
         let (signed, _) = build_transaction(&format!("unrelated-recipient-{shared}"));
@@ -255,16 +258,20 @@ async fn gossip_accepts_restricted_route_match() {
     );
     gossiper.self_peer_id = member;
     let original = pair(vec![route; 2], vec![plan; 2]);
-    let successors = super::restricted::tests::install_members(&state.world, 41, true);
-    let mut world = state.world.block();
-    let record = world
-        .sumeragi_lanes
-        .get_mut()
-        .lane_mut(route.lane_id)
-        .unwrap();
-    record.incarnation = [42; 32];
-    record.committee = successors.clone();
-    world.commit();
+    // The committee changes between two admissions, published as a block commit publishes it.
+    let successors = publish_state_fixture(&state, || {
+        let successors = super::restricted::tests::install_members(&state.world, 41, true);
+        let mut world = state.world.block();
+        let record = world
+            .sumeragi_lanes
+            .get_mut()
+            .lane_mut(route.lane_id)
+            .unwrap();
+        record.incarnation = [42; 32];
+        record.committee = successors.clone();
+        world.commit();
+        successors
+    });
     gossiper.handle_transaction_gossip(Arc::clone(&original));
     assert_eq!(queue.queued_len(), 2, "retired membership grants no access");
     gossiper.self_peer_id = successors[0].peer.clone();

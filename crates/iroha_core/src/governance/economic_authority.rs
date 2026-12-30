@@ -390,8 +390,13 @@ pub(crate) fn enact(
         certificate,
         activated_at: height,
     };
-    authorization.validate(&mandate).map_err(refused)?;
-    producer_finance::enact(&mut state.world, &authorization, &mandate).map_err(refused)
+    if !producer_finance::installed(state.world.runtime_selection()) {
+        return Err(refused(RefusalV1::Closed));
+    }
+    let (key, row) = producer_finance::prepare_mandate(&*state.world, authorization, &mandate)
+        .map_err(refused)?;
+    state.world.economic_records.insert(key, row);
+    Ok(())
 }
 
 #[cfg(test)]

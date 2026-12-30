@@ -10,6 +10,7 @@ use dashmap::{DashMap, mapref::entry::Entry};
 use parking_lot::Mutex;
 use sha2::{Digest as _, Sha256};
 use std::{
+    borrow::Cow,
     cmp::Reverse,
     collections::{BTreeMap, BinaryHeap, HashMap, VecDeque, hash_map::DefaultHasher},
     fmt,
@@ -395,7 +396,15 @@ impl<Shard> ShardedLimiter<Shard> {
 }
 impl PreAuthRateLimiter {
     async fn allow_ip(&self, client: &super::PreAuthAddress) -> bool {
-        let key = client.literal.to_str().expect("canonical IP literal");
+        // The bucket belongs to the client that limits count. The literal already names it
+        // unless the address is one of an IPv6 /64 or an IPv4 address mapped into IPv6.
+        let policy = policy_ip(client.ip);
+        let key = if policy == client.ip {
+            Cow::Borrowed(client.literal.to_str().expect("canonical IP literal"))
+        } else {
+            Cow::Owned(policy.to_string())
+        };
+        let key: &str = &key;
         let shard = self.shard_for(key);
         // A typical debit takes only a lookup and a refill. Allow a few CPU
         // relax instructions for an overlapping debit before scheduling a wait.
@@ -1083,6 +1092,23 @@ pub fn effective_remote_ip(headers: &HeaderMap, remote: Option<IpAddr>) -> Optio
         .and_then(|value| value.parse().ok())
         .or(remote)
 }
+/// The addresses of one IPv6 client share these leading bits.
+const POLICY_IPV6_PREFIX_MASK: u128 = u128::MAX << 64;
+/// The client that a per-address limit counts for the address `ip`.
+///
+/// An IPv4 address is one client, also when it arrives mapped into IPv6. A host is routed a
+/// whole IPv6 /64 and can send from every address in it, so all of them are one client, named
+/// by the prefix with a zero interface identifier. Allow-lists, trusted-proxy lists and the
+/// internal [`REMOTE_ADDR_HEADER`] keep the exact address.
+#[must_use]
+pub fn policy_ip(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(client) => IpAddr::V4(client),
+        IpAddr::V6(client) => {
+            IpAddr::V6(Ipv6Addr::from(u128::from(client) & POLICY_IPV6_PREFIX_MASK))
+        }
+    }
+}
 /// Resolve the remote IP that ingress middleware should inject.
 ///
 /// If the transport peer belongs to a configured trusted proxy CIDR, the `X-Forwarded-For` chain is
@@ -1134,7 +1160,7 @@ fn parse_forwarded_for_chain(headers: &HeaderMap) -> Option<Vec<IpAddr>> {
 }
 /// Derive a rate-limit key from an authenticated principal and optional request metadata:
 /// - Prefer the supplied digest-derived API-token principal
-/// - Else the effective client IP resolved by ingress middleware
+/// - Else the client ([`policy_ip`]) of the effective IP resolved by ingress middleware
 /// - Else provided hint
 /// - Else "anon"
 pub(crate) fn key_from_headers(
@@ -1147,7 +1173,7 @@ pub(crate) fn key_from_headers(
         return principal.rate_limit_key();
     }
     if let Some(ip) = effective_remote_ip(headers, remote) {
-        return ip.to_string();
+        return policy_ip(ip).to_string();
     }
     if let Some(h) = hint {
         return h.to_string();
@@ -1507,15 +1533,19 @@ impl PreAuthGate {
         if inner.disabled {
             return Ok(PreAuthPermit::bypass(inner.clone(), ip));
         }
-        if let Some(addr) = ip {
-            if inner.is_allowlisted(addr) {
-                return Ok(PreAuthPermit::bypass(inner.clone(), Some(addr)));
-            }
-            if inner.ban_duration.is_some()
-                && let Some(retry_after) = inner.bans.remaining_at(addr, Instant::now())
-            {
-                return Err(RejectReason::Banned { retry_after });
-            }
+        if let Some(addr) = ip
+            && inner.is_allowlisted(addr)
+        {
+            return Ok(PreAuthPermit::bypass(inner.clone(), Some(addr)));
+        }
+        // The allow-list names exact addresses. Bans, the connection cap and the permit
+        // count the client, so that the addresses of one IPv6 /64 share them.
+        let ip = ip.map(policy_ip);
+        if let Some(addr) = ip
+            && inner.ban_duration.is_some()
+            && let Some(retry_after) = inner.bans.remaining_at(addr, Instant::now())
+        {
+            return Err(RejectReason::Banned { retry_after });
         }
         let counted_ip_addr = if let (Some(addr), Some(limit)) = (ip, inner.max_per_ip) {
             if !inner.acquire_ip(addr, limit) {
@@ -1581,7 +1611,7 @@ impl PreAuthGate {
         if let (Some(client), Some(rate)) = (client, inner.rate_limiter.as_ref())
             && !rate.allow_ip(&client).await
         {
-            inner.note_ban(client.ip);
+            inner.note_ban(policy_ip(client.ip));
             // Pre-auth rates are positive integer tokens per second,
             // so a single token refills within one second. An explicit
             // operator cooldown can extend that minimum retry delay.
@@ -2781,7 +2811,10 @@ mod tests {
             futures::lock::Mutex::new,
         );
         let client = super::super::PreAuthAddress::from(churn_ip(7));
-        let held = rate.shard_for(&client.ip.to_string()).lock().await;
+        let held = rate
+            .shard_for(&policy_ip(client.ip).to_string())
+            .lock()
+            .await;
         let count = Arc::new(Counter(AtomicUsize::new(0)));
         let waker = Waker::from(count.clone());
         let mut cx = Context::from_waker(&waker);
@@ -2806,7 +2839,7 @@ mod tests {
         });
         let ip = churn_ip(7);
         let rate = gate.inner.rate_limiter.as_ref().unwrap();
-        let mut held = rate.shard_for(&ip.to_string()).lock().await;
+        let mut held = rate.shard_for(&policy_ip(ip).to_string()).lock().await;
         held.rate_per_sec = 0.0;
         let mut first = Box::pin(gate.acquire(Some(ip.into()), None));
         let mut next = Box::pin(gate.acquire(Some(ip.into()), None));
@@ -2875,6 +2908,133 @@ mod tests {
         gate.acquire(Some(ip.into()), Some("http"))
             .await
             .expect("allowlisted bypass repeated");
+    }
+    #[test]
+    fn policy_ip_names_one_client_per_ipv4_address_and_per_ipv6_prefix() {
+        let policy = |address: &str| policy_ip(address.parse().expect("address"));
+        let exact = |address: &str| address.parse::<IpAddr>().expect("address");
+        assert_eq!(policy("192.0.2.7"), exact("192.0.2.7"));
+        assert_ne!(policy("192.0.2.7"), policy("192.0.2.8"));
+        assert_eq!(policy("::ffff:192.0.2.7"), exact("192.0.2.7"));
+        assert_ne!(policy("::ffff:192.0.2.7"), policy("::ffff:192.0.2.8"));
+        assert_eq!(policy("2001:db8:1:2::1"), exact("2001:db8:1:2::"));
+        assert_eq!(
+            policy("2001:db8:1:2::1"),
+            policy("2001:db8:1:2:ffff:ffff:ffff:ffff")
+        );
+        assert_ne!(policy("2001:db8:1:2::1"), policy("2001:db8:1:3::1"));
+    }
+    #[test]
+    fn key_from_headers_joins_the_addresses_of_one_ipv6_prefix() {
+        let key = |address: &str| {
+            key_from_headers(
+                &HeaderMap::new(),
+                Some(address.parse().expect("address")),
+                None,
+                None,
+            )
+        };
+        assert_eq!(key("2001:db8::1"), key("2001:db8::2"));
+        assert_ne!(key("2001:db8::1"), key("2001:db8:0:1::1"));
+        assert_eq!(key("::ffff:203.0.113.5"), "203.0.113.5");
+        assert_ne!(key("203.0.113.5"), key("203.0.113.6"));
+    }
+    #[tokio::test]
+    async fn preauth_gate_caps_the_addresses_of_one_ipv6_prefix_together() {
+        let gate = PreAuthGate::new(PreAuthConfig {
+            max_total: None,
+            max_per_ip: Some(1),
+            rate_per_ip: None,
+            burst_per_ip: None,
+            ban_duration: None,
+            ban_capacity: DEFAULT_PREAUTH_BAN_CAPACITY,
+            allow_nets: parse_cidrs(&["2001:db8:1:2::5/128".to_string()]),
+            scheme_limits: Vec::new(),
+        });
+        let first: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let second: IpAddr = "2001:db8:1:2:aaaa::2".parse().unwrap();
+        let other: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        let held = gate
+            .acquire(Some(first.into()), Some("http"))
+            .await
+            .expect("the first address of a prefix is admitted");
+        assert_eq!(
+            gate.acquire(Some(second.into()), Some("http"))
+                .await
+                .expect_err("a second address of the prefix is the same client"),
+            RejectReason::IpCap
+        );
+        let neighbour = gate
+            .acquire(Some(other.into()), Some("http"))
+            .await
+            .expect("another prefix is another client");
+        // The allow-list still matches the one address it names, inside a capped prefix.
+        let listed: IpAddr = "2001:db8:1:2::5".parse().unwrap();
+        let bypass = gate
+            .acquire(Some(listed.into()), Some("http"))
+            .await
+            .expect("an allow-listed address bypasses the cap of its prefix");
+        drop(held);
+        let reused = gate
+            .acquire(Some(second.into()), Some("http"))
+            .await
+            .expect("the released slot serves another address of the prefix");
+        drop((neighbour, bypass, reused));
+        assert!(gate.inner.active_per_ip.is_empty());
+        // IPv4 clients that arrive mapped into IPv6 stay separate clients, each equal to
+        // its plain IPv4 address.
+        let mapped: IpAddr = "::ffff:192.0.2.9".parse().unwrap();
+        let plain: IpAddr = "192.0.2.9".parse().unwrap();
+        let distinct: IpAddr = "::ffff:192.0.2.10".parse().unwrap();
+        let held = gate
+            .acquire(Some(mapped.into()), Some("http"))
+            .await
+            .expect("a mapped IPv4 client is admitted");
+        assert_eq!(
+            gate.acquire(Some(plain.into()), Some("http"))
+                .await
+                .expect_err("the plain address is the same client"),
+            RejectReason::IpCap
+        );
+        gate.acquire(Some(distinct.into()), Some("http"))
+            .await
+            .expect("another mapped IPv4 address is another client");
+        drop(held);
+        assert!(gate.inner.active_per_ip.is_empty());
+    }
+    #[tokio::test]
+    async fn preauth_gate_rates_and_bans_the_addresses_of_one_ipv6_prefix_together() {
+        let gate = PreAuthGate::new(PreAuthConfig {
+            max_total: None,
+            max_per_ip: None,
+            rate_per_ip: Some(1),
+            burst_per_ip: Some(1),
+            ban_duration: Some(Duration::from_secs(60)),
+            ban_capacity: DEFAULT_PREAUTH_BAN_CAPACITY,
+            allow_nets: Vec::new(),
+            scheme_limits: Vec::new(),
+        });
+        let first: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let second: IpAddr = "2001:db8:1:2::2".parse().unwrap();
+        let third: IpAddr = "2001:db8:1:2::3".parse().unwrap();
+        let other: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        gate.acquire(Some(first.into()), Some("http"))
+            .await
+            .expect("the prefix has one token");
+        assert!(matches!(
+            gate.acquire(Some(second.into()), Some("http")).await,
+            Err(RejectReason::RateLimited { .. })
+        ));
+        assert!(
+            matches!(
+                gate.acquire(Some(third.into()), Some("http")).await,
+                Err(RejectReason::Banned { .. })
+            ),
+            "the ban follows the prefix to an address that sent nothing before"
+        );
+        gate.acquire(Some(other.into()), Some("http"))
+            .await
+            .expect("another prefix keeps its own bucket and has no ban");
     }
     #[tokio::test]
     async fn preauth_gate_rate_limits_and_bans() {
@@ -3149,6 +3309,45 @@ mod tests {
         assert_eq!(nets.len(), 1);
         assert!(matches!(nets[0].kind, IpKind::V4 { .. }));
     }
+    /// Configuration load refuses a list entry that is not a CIDR range
+    /// (`is_cidr_range` in `iroha_config`, tested there on these same
+    /// entries), so that no entry of a loaded list is left out here. The two
+    /// must agree on every string.
+    #[test]
+    fn parse_cidr_reads_every_entry_configuration_load_accepts_and_no_other() {
+        for entry in [
+            "0.0.0.0/0",
+            "10.0.0.0/8",
+            "192.0.2.7/32",
+            "203.0.113.9/24",
+            "::/0",
+            "fc00::/7",
+            "2001:db8::1/128",
+            "::ffff:192.0.2.0/120",
+        ] {
+            assert!(parse_cidr(entry).is_some(), "{entry}");
+        }
+        for entry in [
+            "",
+            "bad",
+            "203.0.113.7",
+            "2001:db8::1",
+            "10.0.0.0/33",
+            "2001:db8::/129",
+            "10.0.0.0/",
+            "/8",
+            "10.0.0.0/8/8",
+            "10.0.0/8",
+            "10.0.0.0/-1",
+            "10.0.0.0/eight",
+            " 10.0.0.0/8",
+            "10.0.0.0/8 ",
+            "10.0.0.0-10.0.0.255",
+            "example.com/24",
+        ] {
+            assert!(parse_cidr(entry).is_none(), "{entry:?}");
+        }
+    }
     #[test]
     fn parse_cidr_ipv6_zero_prefix_zeroes_octets() {
         let parsed = parse_cidr("::/0").expect("valid zero prefix");
@@ -3196,7 +3395,7 @@ mod tests {
             REMOTE_ADDR_HEADER,
             "2001:db8::42".parse().expect("valid header value"),
         );
-        assert_eq!(key_from_headers(&headers, None, None, None), "2001:db8::42");
+        assert_eq!(key_from_headers(&headers, None, None, None), "2001:db8::");
     }
     #[test]
     fn key_from_headers_prefers_injected_header() {
