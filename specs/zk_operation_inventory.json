@@ -12488,13 +12488,7 @@
      "count": 2,
      "route": "restore"
     },
-    {
-     "token": "restore_rebuild",
-     "name": "validate_restore",
-     "path": "crates/iroha_core/src/state.rs",
-     "count": 2,
-     "route": "restore"
-    },
+    {"token": "restore_rebuild", "name": "validate_restore", "path": "crates/iroha_core/src/state.rs", "count": 2, "route": "restore"},
     {
      "token": "restore_rebuild",
      "name": "validate_restored_game_history",

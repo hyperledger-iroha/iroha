@@ -716,7 +716,12 @@ def test_clock_and_review_gates_in_core_validation_files_are_detected(tmp_path: 
     # telemetry duration, one directory stamp and the admission network time.
     timing = entry(CENSUS, "wall.core.execution_timing")
     assert timing["status"] == "not_a_gate" and timing["attribution"] == "read" and timing["sites"]
-    assert not [row for row in CENSUS_SITES if row[1] == "core_review_gate"]
+    # The one `reviewer` row collects the accounts that a mandate's civic policy names, so that none
+    # of them can be removed while the mandate refers to it. It decides nothing.
+    civic = entry(CENSUS, "producer_finance.civic_reviewer_accounts")
+    assert civic["status"] == "not_a_gate" and civic["attribution"] == "read"
+    assert [row for row in CENSUS_SITES if row[1] == "core_review_gate"] == [
+        ["crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs", "core_review_gate", "reviewer", 1]]
 
 
 def test_installing_or_writing_pipeline_settings_in_production_is_detected(tmp_path: Path) -> None:
