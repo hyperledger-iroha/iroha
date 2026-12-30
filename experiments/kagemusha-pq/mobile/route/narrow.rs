@@ -1,4 +1,4 @@
-//! Two degree-2n checks on one early base vector, two late extension vectors
+//! Three degree-2n checks on one early base vector, two late extension vectors
 //! and eight authenticated base pads. All three vectors have exactly n entries.
 //! TODO: authenticate the vector evaluations privately against both digests.
 use super::*;
@@ -6,6 +6,7 @@ use plonky2::iop::{
     challenger::RecursiveChallenger, ext_target::ExtensionTarget, target::BoolTarget,
 };
 type X = ExtensionTarget<2>;
+pub(in crate::recursive::whole) const REGISTERS: usize = 136 + orbit::WIDTH;
 const TAG: &[u8] = b"KP/ROUTE/MASKED-PAIR/1";
 const _: () = assert!(MIDDLE == LEN + 3 && LEN == 1 << BITS && BITS == 20);
 
@@ -63,8 +64,40 @@ impl Row {
 pub(in crate::recursive::whole) struct Query {
     pub(super) seal: [F; 8],
     rows: [Row; 2],
+    extra: orbit::Query,
 }
 impl Query {
+    // Equality fingerprint for the two processes. The public right sides
+    // are included. No mask, individual evaluation or adjusted target is.
+    pub(super) fn trace(&self, public: &[F], source: &[F; 8]) -> String {
+        let mut h = Sha384::new();
+        h.update(b"KP/ROUTE/PUBLIC-QUERIES/1");
+        for x in public.iter().chain(source).chain(&self.seal) {
+            h.update(x.to_canonical_u64().to_le_bytes());
+        }
+        for row in &self.rows {
+            for e in row
+                .powers
+                .into_iter()
+                .chain([row.x, row.v])
+                .chain(row.pads)
+                .chain([row.rhs])
+            {
+                for x in words(e) {
+                    h.update(x.to_le_bytes());
+                }
+            }
+        }
+        for x in self.extra.words() {
+            h.update(x.to_canonical_u64().to_le_bytes());
+        }
+        h.finalize().iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    pub(super) fn endpoints(&self) -> Pair {
+        from_fn(|i| self.rows[i].powers[0])
+    }
+
     pub(super) fn derive(public: &[F], s: &Statement, seal: [F; 8]) -> Result<Self> {
         ensure!(public.len() == P + 28 && public[..P] == s.public);
         ensure!(seal.iter().all(|x| x.to_canonical_u64() < 1 << 48));
@@ -88,6 +121,7 @@ impl Query {
         Ok(Self {
             seal,
             rows: [Row::new(&s.point, s.y, u)?, Row::new(&s.point, s.y, v)?],
+            extra: orbit::Query::derive(&mut fs, [u, v], &s.point, s.y)?,
         })
     }
     // Re-evaluate the two *linear* functionals without disclosing any evaluations.
@@ -140,6 +174,7 @@ fn commit(u: &[E], v: &[E], salt: &[u8; 32]) -> Result<[F; 8]> {
 
 pub(in crate::recursive::whole) struct Private {
     pub(in crate::recursive::whole) query: Query,
+    pub(in crate::recursive::whole) residues: orbit::Residues,
     pub(in crate::recursive::whole) inner: [F; 8],
     pub(in crate::recursive::whole) pads: [F; 8],
 }
@@ -165,6 +200,8 @@ impl Private {
                 out.extend(x.0);
             }
         }
+        out.extend(self.query.extra.words());
+        assert_eq!(out.len(), REGISTERS);
         out
     }
     pub(in crate::recursive::whole) fn audit(
@@ -191,23 +228,34 @@ impl Private {
         getrandom::fill(&mut *salt).map_err(|_| anyhow::anyhow!("late salt entropy"))?;
         let seal = commit(u, v, &salt)?;
         let query = Query::derive(public, &s, seal)?;
-        let z = from_fn(|i| query.rows[i].powers[0]);
+        let z = query.endpoints();
         let formed = start.elapsed().as_micros();
+        let before = Instant::now();
+        let residues = query.extra.check(z, secret, &s, u, v)?;
+        let added_us = before.elapsed().as_micros();
+        let start_checks = Instant::now();
         let (direct, reference) = rayon::join(
             || query.check(&secret.encoded.0, u, v, &secret.pads),
-            || rails::check(secret, &s, z, u, v),
+            || rails::check(secret, &s, z, u, v, &residues),
         );
         direct?;
         reference?;
+        let original_us = start_checks.elapsed().as_micros();
+        eprintln!("combined_mask rank=8 recovered=8 individual_checks=9 fixed_points_only=true");
+        eprintln!(
+            "quartic_private degree={} axes=22 vectors=3 residues=12 internal_bytes=192 added_wire=0 independent=true check_us={added_us} authentication_pending=true",
+            2 * LEN
+        );
         ensure!(commit(u, v, &salt)? == query.seal, "late commitment");
         eprintln!(
             "narrow_private source={LEN} late={} pads=8 degree={} points=2 joint_cubics=2 form_us={formed} both_checks_us={} authentication_pending=true",
             2 * LEN,
             2 * LEN,
-            start.elapsed().as_micros() - formed
+            original_us
         );
         Ok(Self {
             query,
+            residues,
             inner,
             pads: secret.pads,
         })
@@ -224,6 +272,7 @@ pub(in crate::recursive::whole) fn layout(
     y: X,
     pads: &[Target; 8],
     active: BoolTarget,
+    rows: orbit::Rows,
 ) -> Vec<Target> {
     assert_eq!(public.len(), P + 28);
     let mut fs = RecursiveChallenger::<F, H, 2>::new(b);
@@ -244,7 +293,8 @@ pub(in crate::recursive::whole) fn layout(
     let one = b.one_extension();
     let zero = b.zero_extension();
     let comp = point.map(|r| b.sub_extension(one, r));
-    for t in z {
+    let mut weights = [[zero; 8]; 2];
+    for (index, t) in z.into_iter().enumerate() {
         let mut power = t;
         let mut g = one;
         for j in 0..BITS {
@@ -263,6 +313,7 @@ pub(in crate::recursive::whole) fn layout(
         for i in 1..4 {
             e[4 + i] = b.mul_extension(step, e[i]);
         }
+        weights[index] = e;
         let rhs = b.mul_extension(power, y);
         let mut adjustment = zero;
         for (&p, k) in pads.iter().zip(e) {
@@ -271,14 +322,30 @@ pub(in crate::recursive::whole) fn layout(
         }
         let difference = b.sub_extension(rhs, adjustment);
         let remaining = b.scalar_mul_ext(active.target, difference);
+        // The same three residue polynomials supply both original
+        // quadratic reads and the additional quartic read.
+        let [rx, ru, rv] = rows.map(|row| {
+            row[..3]
+                .iter()
+                .rev()
+                .fold(row[3], |acc, &a| b.mul_add_extension(acc, t, a))
+        });
+        let low = b.mul_extension(x, rx);
+        let low = b.sub_extension(low, ru);
+        let lhs = b.mul_add_extension(v, rv, low);
+        b.connect_extension(lhs, remaining);
         for a in [x, v].into_iter().chain(e).chain([rhs, remaining]) {
             out.extend(a.0);
         }
     }
+    let extra = orbit::constrain(
+        b, &mut fs, z, point, y, pads, rows, weights, active, &mut out,
+    );
+    guard = b.mul_extension(guard, extra);
     let inv = b.inverse_extension(guard);
     let chk = b.mul_extension(inv, guard);
     b.connect_extension(chk, one);
-    assert_eq!(out.len(), 136);
+    assert_eq!(out.len(), REGISTERS);
     for x in &mut out[8..] {
         *x = b.mul(active.target, *x);
     }

@@ -23,7 +23,7 @@ const SOURCE: usize = 983_704;
 const PRIVATE: usize = SOURCE - 2 * MASKS;
 const SIZE: usize = 1 << 20;
 const BASE: usize = SIZE - 512;
-const TAG: &[u8] = b"KP/PUBLIC-CUBIC/1";
+const TAG: &[u8] = b"KP/PUBLIC-QUARTIC/1";
 const MSG: usize = 1_524;
 const _: () = assert!(W < 63 && P + 29 < 192 && 192 + K + 2 <= 256);
 type Carry = [E; 7];
@@ -209,7 +209,7 @@ impl<'a> Read<'a> {
             );
             v.extend(c.gap.registers());
         } else {
-            v.extend([F::ZERO; 144 + 2 * (MASKS + 39)]);
+            v.extend([F::ZERO; 8 + gap::narrow::REGISTERS + 2 * (MASKS + 39)]);
         }
         v.extend(
             self.point

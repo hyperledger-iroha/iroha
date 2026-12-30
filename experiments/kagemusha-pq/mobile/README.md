@@ -40,9 +40,11 @@ the original FRI proofs authorize payments.
 The [routing study](route/README.md) applies the same two conditional
 parent reductions across monetary steps. Two sets of six public
 coordinates address fixed wiring. Each active slot checks the SHA-384
-wrapper of the source digest and eight pads. It derives two linear
-queries on three equal-length vectors. Both reads still need a hiding
-opening. Only the pinned FRI proof authorizes the wallet.
+wrapper of the source digest and eight pads. It checks two quadratic
+evaluations and one quartic evaluation using three shared private
+remainders. A test process rebuilds the queries from public inputs.
+The remainders still need a hiding proof against both digests.
+Only the pinned FRI proof authorizes the wallet.
 
 The [two-point study](twin/README.md) derives both queries in a
 separate process from the approved setup and bounded transcript. Its

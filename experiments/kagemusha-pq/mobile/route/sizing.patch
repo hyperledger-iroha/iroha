@@ -79,10 +79,10 @@
 +#[path = "routing_wire.rs"]
 +mod routing_wire;
 +#[cfg(test)]
-+pub(in crate::recursive::whole) use routing_wire::replay_route;
++pub(in crate::recursive::whole) use routing_wire::{public_trace, replay_public, replay_route};
 --- a/src/recursive/whole/gap.rs
 +++ b/src/recursive/whole/gap.rs
-@@ -10,9 +10,13 @@
+@@ -10,11 +10,21 @@
  use plonky2::field::types::Field64;
  use std::io::{Read, Write};
 -mod boundary;
@@ -90,14 +90,22 @@
  #[cfg(test)]
  mod circuit;
 +#[cfg(test)]
++mod joint;
++#[cfg(test)]
 +pub(super) mod narrow;
++#[cfg(test)]
++pub(super) mod orbit;
  pub(super) mod public_reader;
  mod quotient;
 +#[cfg(test)]
 +mod rails;
  mod reader;
  mod residue;
-@@ -76,17 +80,21 @@
++#[cfg(test)]
++mod verify;
+
+ const BITS: usize = 20;
+@@ -76,17 +86,21 @@
              *out = E::from(word);
          }
 -        let mut n = LEN + 8;
@@ -125,7 +133,7 @@
 +        Ok(())
      }
      fn split(&self, y: E) -> Result<(&[E], &[E])> {
-@@ -304,5 +312,5 @@
+@@ -304,5 +318,5 @@
 
  #[derive(Clone)]
 -pub(super) struct Record {

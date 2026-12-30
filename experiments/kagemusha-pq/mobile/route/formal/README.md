@@ -34,6 +34,70 @@ when both pads vary. These are marginal statements. Simultaneous
 disclosure, conditioning on the seals and sampling points as functions
 of those seals all fall outside these conclusions.
 
+## Three points and one combined masked side
+
+[Quartic](Quartic.lean) embeds both tests in the affine family
+τ = u + λ(v − u). It assumes distinct endpoints and an embedding
+of their coefficient field in K. If the pivot is wrong, or at least
+one endpoint fails, the fixed residual is nonzero. At most 2n
+distinct choices of λ pass the extra test. The affine map is a
+bijection outside E. The count for the restricted sample after the
+rank guard is given below.
+
+[Blocks](Blocks.lean) proves that little-endian subset products in
+two groups of ten give the weights τ^j. Contracting [L − U, R − V,
+X, 0] along the two remaining axes τ^(n+1) and τG(τ) gives the
+left side of the test with the pads moved across the equality.
+[Common](Common.lean) models the reverse fold modulo the product
+of the two linear factors and the quadratic for τ. It preserves
+each evaluation and gives the division identity. Uniqueness of a
+cubic uses the fourth root from conjugation. This requires the
+individual evaluations of **each** vector. Three combined scalar
+identities alone do not imply these premises. [The circuit](../orbit.rs)
+uses the tower Z² = ω and the native order 1, Z, Z², Z³. The field
+and conjugation laws are hypotheses of the model.
+
+[QuarticMask](QuarticMask.lean) models four conjugates, with the
+second iterate fixing the quadratic subfield. Evaluating a cubic
+at a fixed τ of degree four gives a bijection from four base words
+to K. The inverse sums conjugates of the interpolating coefficients.
+This and the two-point lemma give separate distributions. The same
+eight pads occur in both calculations.
+
+[JointMask](JointMask.lean) instead considers one **combined** side
+U(t) + t^(n+1)V(t) at all three points at once. It reduces the cubic
+Horner formulas to the eight columns used in [joint.rs](../joint.rs).
+For base-linear coordinate projections and a matrix with a checked
+two-sided inverse, each vector of eight output coordinates has
+exactly one preimage. This holds for fixed unmasked data. It also
+holds separately for the adjusted targets. No such conclusion is
+drawn for simultaneous disclosure or for all individual U,V values.
+The proof assumes both inverse products as checked natively. It
+does not certify the Rust determinant implementation or transfer the
+count to a transcript conditioned on the seals.
+
+To bound the number of rejected points, fix admissible u and v.
+For a singular matrix a nonzero pair of cubics L,R satisfies
+L(t) + t^(n+1)R(t) = 0 at u, v and τ. The endpoint interpolation
+lemma gives a unique L for any fixed R. Thus R is nonzero and we
+can scale it to be monic. The possible R number p³+p²+p+1. Each
+determines a nonzero polynomial of degree at most n+4 since the
+supports are disjoint. Put B = (p³+p²+p+1)(n+4) and
+D = p⁴ − p² − (n−1). At most B points outside E fail the rank
+guard. D accounts for possible zeroes of G.
+
+[RankBudget](RankBudget.lean) proves the count and integer inequalities
+given this normalized cover, the partition of the population, distinct
+roots in each list, and the degree and nonzero hypotheses for G and the
+fixed residual. Under a uniform draw outside E with G nonzero, the
+additional rejection probability is at most B/D < 2⁻⁴³. Conditional
+on both guards the residual bound is 2n/(D−B) < 2⁻²³⁴. The first ratio
+concerns honest rejection. The second concerns a fixed polynomial
+in an ideal experiment. Neither gives a Fiat–Shamir or recursive
+soundness claim. No implementation retries a rejected draw here.
+
+## Sampling and source arithmetic
+
 The [staged sampler](../sizing.patch) uses five calls for 346 round and
 wire words, 92 encoding words, eight cubic words and two eight-word
 routing salts. Each call requests 12 extra 64-bit words. It takes the

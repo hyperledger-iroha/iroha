@@ -47,6 +47,7 @@ struct Slot {
     point: [X; 20],
     value: X,
     source: source::Source,
+    residues: gap::orbit::Rows,
     boundary: Vec<Target>,
 }
 impl Slot {
@@ -85,6 +86,7 @@ impl Slot {
         let mut public = vars.public.to_vec();
         public.extend(incoming.into_iter().flatten().flat_map(|x| x.0));
         let source = source::Source::build(b, active, vars.digest);
+        let residues: gap::orbit::Rows = from_fn(|_| from_fn(|_| b.add_virtual_extension_target()));
         let boundary = gap::narrow::layout(
             b,
             &public,
@@ -93,6 +95,7 @@ impl Slot {
             value,
             &source.pads,
             active,
+            residues,
         );
         route_domain(b, &incoming, active);
         // Unused ports contain the neutral assignment. There is no
@@ -104,6 +107,7 @@ impl Slot {
             .flatten()
             .chain(&vars.wires)
             .chain(&vars.messages)
+            .chain(residues.iter().flatten())
             .chain(&roots)
             .chain(&fixed)
         {
@@ -131,6 +135,7 @@ impl Slot {
             point,
             value,
             source,
+            residues,
             boundary,
         }
     }
@@ -173,6 +178,12 @@ impl Slot {
     }
     fn assign(&self, pw: &mut PartialWitness<F>, s: &Read<'_>) -> Result<()> {
         pw.set_bool_target(self.active, s.capture.is_some())?;
+        for (i, row) in self.residues.iter().enumerate() {
+            for (j, &wire) in row.iter().enumerate() {
+                let value = s.capture.map_or(E::ZERO, |c| c.gap.residues.0[i][j]);
+                pw.set_extension_target(wire, value)?;
+            }
+        }
         if let Some(c) = s.capture {
             self.source.assign(pw, &c.gap.inner, &c.gap.pads)?;
             self.vars.assign(pw, c, &s.point)?;
@@ -222,7 +233,10 @@ impl Slot {
                 ensure!(w.get_extension_target(t) == x, "parent projection mismatch");
             }
             let values = c.gap.registers();
-            ensure!(self.boundary.len() == 136 && values.len() == 136);
+            ensure!(
+                self.boundary.len() == gap::narrow::REGISTERS
+                    && values.len() == self.boundary.len()
+            );
             for (&t, x) in self.boundary.iter().zip(values) {
                 ensure!(
                     w.try_get_target(t) == Some(x),
@@ -614,6 +628,11 @@ impl Circuit {
         data.verify(proof)?;
         let active = slots.iter().filter(|s| s.capture.is_some()).count();
         eprintln!(
+            "quartic_circuit parents={active} equations={} private_remainder_words={} public_opening=false",
+            3 * active,
+            12 * active
+        );
+        eprintln!(
             "route_step active={active} rows={N} role2_fri_bytes={bytes} routing_ms={elapsed} total_ms={} private_tensor_reads={} authentication_pending=true",
             clock.elapsed().as_millis(),
             2 * active
@@ -626,5 +645,26 @@ impl Circuit {
 fn complete_shape_fits_domain() -> Result<()> {
     let c = Circuit::build()?;
     ensure!(c.data.common.degree() == N);
+    Ok(())
+}
+
+#[test]
+fn public_query_reader() -> Result<()> {
+    let Ok(id) = std::env::var("KP_TEST_PUBLIC_STATEMENT") else {
+        // Regular unit-suite invocation has no parent request.
+        let mut empty = std::io::empty();
+        ensure!(
+            gap::public_reader::public_trace("", &mut empty, |_, _| panic!("empty request"))
+                .is_err()
+        );
+        return Ok(());
+    };
+    let mut input = std::io::stdin().lock();
+    let trace = gap::public_reader::public_trace(&id, &mut input, |expected, bytes| {
+        let (_, plan) = stable()?;
+        let routing = Routing::compile(&plan)?;
+        gap::public_reader::replay_public(&plan, expected, bytes, |x| routing.read(x))
+    })?;
+    eprintln!("quartic_trace={trace}");
     Ok(())
 }

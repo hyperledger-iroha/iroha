@@ -10,7 +10,15 @@ fn horner(t: E, coefficients: impl DoubleEndedIterator<Item = E>) -> E {
     coefficients.rev().fold(E::ZERO, |v, c| v * t + c)
 }
 
-fn streams(point: &[E], y: E, z: Pair, x: &[F], pads: &[F; 8], u: &[E], w: &[E]) -> Result<()> {
+fn streams(
+    point: &[E],
+    y: E,
+    z: Pair,
+    x: &[F],
+    pads: &[F; 8],
+    u: &[E],
+    w: &[E],
+) -> Result<[[E; 3]; 2]> {
     ensure!((2..=BITS).contains(&point.len()), "stream dimension");
     let n = 1usize << point.len();
     ensure!(
@@ -35,6 +43,7 @@ fn streams(point: &[E], y: E, z: Pair, x: &[F], pads: &[F; 8], u: &[E], w: &[E])
     let weights = chi(point);
     let diagonal: E = x.iter().zip(&weights).map(|(&a, &b)| E::from(a) * b).sum();
     ensure!(diagonal == y, "stream pivot");
+    let mut values = [[E::ZERO; 3]; 2];
     let mut recovered = [[E::ZERO; 2]; 2];
     for (j, t) in z.into_iter().enumerate() {
         let mut g = E::ONE;
@@ -48,6 +57,7 @@ fn streams(point: &[E], y: E, z: Pair, x: &[F], pads: &[F; 8], u: &[E], w: &[E])
         let source = horner(t, x.iter().copied().map(E::from));
         let low = horner(t, u.iter().copied());
         let high = horner(t, w.iter().copied());
+        values[j] = [source, low, high];
         let l = horner(t, pads[..4].iter().copied().map(E::from));
         let r = horner(t, pads[4..].iter().copied().map(E::from));
         ensure!(
@@ -80,11 +90,29 @@ fn streams(point: &[E], y: E, z: Pair, x: &[F], pads: &[F; 8], u: &[E], w: &[E])
             "stream pad inverse"
         );
     }
+    Ok(values)
+}
+
+// Compare X, U and V before combining them. The full-vector Horner sums
+// above are independent of the common-modulus reduction.
+fn compare(z: Pair, values: [[E; 3]; 2], residues: &orbit::Residues) -> Result<()> {
+    for (t, expected) in z.into_iter().zip(values) {
+        let actual = residues.0.map(|row| horner(t, row.into_iter()));
+        ensure!(actual == expected, "individual stream remainders");
+    }
     Ok(())
 }
 
-pub(super) fn check(v: &Secret, s: &Statement, z: Pair, u: &[E], w: &[E]) -> Result<()> {
-    streams(&s.point, s.y, z, &v.encoded.0, &v.pads, u, w)
+pub(super) fn check(
+    v: &Secret,
+    s: &Statement,
+    z: Pair,
+    u: &[E],
+    w: &[E],
+    residues: &orbit::Residues,
+) -> Result<()> {
+    let values = streams(&s.point, s.y, z, &v.encoded.0, &v.pads, u, w)?;
+    compare(z, values, residues)
 }
 
 #[cfg(test)]
@@ -139,6 +167,29 @@ mod tests {
                 let (u, y, w) = naive(&point, &x, &pads);
                 streams(&point, y, z, &x, &pads, &u, &w)?;
                 streams(&point, y, [z[1], z[0]], &x, &pads, &u, &w)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn individual_remainders_match_at_both_endpoints() -> Result<()> {
+        let z = points();
+        let point = [E::ONE, E::ZERO];
+        let x = [F::ONE, F::TWO, F::ZERO, F::ONE];
+        let pads = from_fn(|i| F::from_canonical_usize(7 * i + 2));
+        let (u, y, w) = naive(&point, &x, &pads);
+        let values = streams(&point, y, z, &x, &pads, &u, &w)?;
+        // At length four, all three vectors are already their own remainders.
+        let rows = [x.map(E::from), from_fn(|i| u[i]), from_fn(|i| w[i])];
+        compare(z, values, &orbit::Residues(rows))?;
+        for t in z {
+            for j in 0..3 {
+                let mut changed = rows;
+                // Add T-t to keep one endpoint unchanged.
+                changed[j][0] -= t;
+                changed[j][1] += E::ONE;
+                assert!(compare(z, values, &orbit::Residues(changed)).is_err());
             }
         }
         Ok(())

@@ -56,8 +56,11 @@ network's protocol parameters unchanged.
   tokens first and warns when a permission may be needed. New token leases `<label>.universal` from the name
   service for one year unless the developer already holds it, registers the token
   there and mints its first supply in one transaction; the review shows the exact
-  lease price. A new account's key pair is generated in memory, revealed only on
-  request and dropped with the environment. Every quick action becomes the same
+  lease price. Mochi generates a test key pair in memory and shows a shortened
+  public key. Expand it to inspect the full key or copy it directly. The private
+  key stays hidden until you choose **Reveal**. Switching environments drops the
+  key pair from Mochi. If you copy the private key, clear the system clipboard
+  and any clipboard history afterward. Every quick action becomes the same
   signed preview as the composer and is submitted only by an explicit click. A
   preview asks the observed validator for a fee quote, signs the quoted limits and
   lists each fee component; if no quote is available, nothing is signed. The review

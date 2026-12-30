@@ -112,6 +112,16 @@ pub(in crate::recursive::whole) fn replay_route(
     let bytes = encode_query(p, t, m, b)?;
     let (restored, boundary) = derive_query(plan, &p[..P], &bytes, read)?;
     ensure!(p == restored && &boundary == b);
+    process(&p[..P], &bytes, &b.trace(p, &t.digest))?;
+    let mut wrong = [F::ZERO; P];
+    wrong.copy_from_slice(&p[..P]);
+    wrong[P - 1] += F::ONE;
+    ensure!(
+        public_trace(&statement_id(&wrong), &mut &bytes[..], |_, _| panic!(
+            "wrong statement"
+        ))
+        .is_err()
+    );
     ensure!(decode(&bytes[1..]).is_err());
     let mut extended = bytes.clone();
     extended.push(0);
@@ -142,4 +152,99 @@ pub(in crate::recursive::whole) fn replay_route(
         bytes.len()
     );
     Ok(())
+}
+
+// This runs only in the test executable. An independent process reconstructs
+// the plan from the compiled relation. No assignment, pad, remainder or
+// query result crosses the pipe toward that reader.
+fn statement_id(public: &[F]) -> String {
+    let mut h = Sha384::new();
+    h.update(b"KP/ROUTE/STATEMENT/1");
+    for x in public {
+        h.update(x.to_canonical_u64().to_le_bytes());
+    }
+    h.finalize().iter().map(|x| format!("{x:02x}")).collect()
+}
+
+pub(in crate::recursive::whole) fn public_trace(
+    expected: &str,
+    input: &mut impl Read,
+    graph: impl FnOnce(&[F], &[u8]) -> Result<String>,
+) -> Result<String> {
+    let mut bytes = Vec::with_capacity(MAX + 1);
+    input.take((MAX + 1) as u64).read_to_end(&mut bytes)?;
+    let (parsed, _) = decode(&bytes)?;
+    ensure!(
+        statement_id(&parsed.public) == expected,
+        "unexpected statement or key"
+    );
+    graph(&parsed.public, &bytes)
+}
+
+pub(in crate::recursive::whole) fn replay_public(
+    plan: &Plan,
+    public: &[F],
+    bytes: &[u8],
+    read: impl Fn([E; 6]) -> E,
+) -> Result<String> {
+    let (p, b) = derive_query(plan, public, bytes, read)?;
+    let (parsed, _) = decode(bytes)?;
+    Ok(b.trace(&p, &parsed.tape.digest))
+}
+
+fn process(public: &[F], bytes: &[u8], expected: &str) -> Result<()> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "recursive::whole::measure::route::layout::public_query_reader",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("KP_TEST_PUBLIC_STATEMENT", statement_id(public))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let result = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("public query pipe"))
+        .and_then(|mut pipe| Ok(pipe.write_all(bytes)?));
+    let out = child.wait_with_output()?;
+    result?;
+    ensure!(out.status.success(), "separate query process failed");
+    let line = format!("quartic_trace={expected}");
+    let stderr = std::str::from_utf8(&out.stderr)?;
+    ensure!(
+        stderr
+            .lines()
+            .filter(|s| s.starts_with("quartic_trace="))
+            .eq([line.as_str()]),
+        "public query disagreement"
+    );
+    eprintln!(
+        "quartic_reader matched=true request={} graph_rebuilt=true private_inputs=0 authentication_pending=true",
+        bytes.len()
+    );
+    Ok(())
+}
+
+#[test]
+fn bounded_reader_rejects_before_graph_construction() {
+    for n in [0, SIZE - 1, MAX + 1, 2 * MAX] {
+        let bytes = vec![0u8; n];
+        let mut input = &bytes[..];
+        assert!(
+            public_trace("", &mut input, |_, _| panic!(
+                "unexpected graph construction"
+            ))
+            .is_err()
+        );
+        assert_eq!(input.len(), n.saturating_sub(MAX + 1));
+    }
+    let mut a = [F::ZERO; P];
+    let x = statement_id(&a);
+    a[P - 1] = F::ONE;
+    assert_ne!(x, statement_id(&a));
 }

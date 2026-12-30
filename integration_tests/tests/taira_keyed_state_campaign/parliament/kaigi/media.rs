@@ -294,6 +294,13 @@ impl Media {
             services,
         };
         media.exchange(3).await?;
+        // The SDK rejects a signed profile mismatch. Its room events expose no packet
+        // timing, so report the requested setting only after authenticated delivery.
+        eprintln!(
+            "KAIGI_MEDIA requested_strict={} authenticated_members={}",
+            u8::from(matches!(media.services.profile, Profile::Strict)),
+            media.parties.len()
+        );
         Ok(media)
     }
 

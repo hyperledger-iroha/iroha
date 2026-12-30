@@ -496,6 +496,7 @@ def stage(output, archive=None, *, opening_study=False, path_study=False,
                         apply_study_patch(wallet, routing / "sizing.patch", env)
                         for name in ("address.rs", "contract.rs", "route.rs", "layout.rs",
                                      "gap/routing_wire.rs", "gap/narrow.rs", "gap/rails.rs",
+                                     "gap/orbit.rs", "gap/verify.rs", "gap/joint.rs",
                                      "sha_gates.rs", "source.rs"):
                             write_new(folder / name, source(routing / Path(name).name))
         if column_study or column_sizing:
