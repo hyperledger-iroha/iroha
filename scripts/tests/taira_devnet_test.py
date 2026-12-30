@@ -7208,6 +7208,7 @@ class TairaDevnetTests(unittest.TestCase):
                 "taira_retry_live_reference_test.py",
                 "taira_retry_test.py",
                 "taira_signer_observation_test.py",
+                "taira_update_pulse_test.py",
                 "taira_update_test.py",
                 "taira_validator_unit_test.py",
                 "test_taira_parliament_campaign_daemons.py",
