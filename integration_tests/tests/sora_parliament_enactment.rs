@@ -250,7 +250,10 @@ pub(crate) async fn retain_economic_history(
         )
         .await?;
         assert_eq!(last.height(), tip);
-        assert_eq!(*context.get_or_insert(last.context_id()), last.context_id());
+        assert_eq!(
+            *context.get_or_insert_with(|| last.context_id()),
+            last.context_id()
+        );
     }
     assert_eq!(network.peers().len(), VALIDATOR_COUNT);
     // Run the offline reader with pins from this fixture, independent of

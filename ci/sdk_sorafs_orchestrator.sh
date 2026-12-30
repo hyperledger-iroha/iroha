@@ -517,6 +517,7 @@ run_javascript_parity() {
       IROHA_JS_CARGO_PATH="${native_cargo}" \
       RUSTC="${native_rustc}" \
       RUSTDOC="${native_rustdoc}" \
+      MACOSX_DEPLOYMENT_TARGET=13.0 \
       IROHA_JS_NATIVE_BUILD_PROFILE=release npm run build:native
   )
   python3 -I "${REPO_ROOT}/scripts/check_native_sdk_artifact.py" \

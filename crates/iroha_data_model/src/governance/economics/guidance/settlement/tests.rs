@@ -301,9 +301,9 @@ fn i15_fresh_assignment_and_acceptance_compete_in_both_orders() {
         if assigning_first {
             pair.reverse();
         }
-        let [(a, x), (z, y)] = pair;
-        apply(&mut b, a, x);
-        refused(&mut b, z, y, R::Conflict);
+        let [(winner, first), (loser, second)] = pair;
+        apply(&mut b, winner, first);
+        refused(&mut b, loser, second, R::Conflict);
         assert_eq!(
             b.view().unwrap().due,
             if assigning_first { 12_000 } else { 1800 }

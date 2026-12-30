@@ -183,7 +183,7 @@ class NativeInventoryTests(unittest.TestCase):
     def test_real_checkout_matches_every_reviewed_owner(self):
         names = inventory.validate_native_source_inventory(ROOT)
         self.assertEqual(len(names), sum(len(row[-1]) for row in inventory.NATIVE_CORE_TEST_OWNERS))
-        self.assertEqual(len(names), 729)
+        self.assertEqual(len(names), 730)
         self.assertIn(
             "state::view_acquisition::tests::smart_contract_state_view_reads_the_committed_table_in_isolation",
             names,

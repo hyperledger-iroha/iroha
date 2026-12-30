@@ -795,6 +795,7 @@ def test_native_release_jobs_build_and_require_the_bridge() -> None:
         'RUSTC="${native_rustc}"',
         "unset RUSTC_BOOTSTRAP",
         'RUSTDOC="${native_rustdoc}"',
+        "MACOSX_DEPLOYMENT_TARGET=13.0",
     ):
         assert build_binding in parity_runner
     assert "RUSTC_BOOTSTRAP=1" not in parity_runner

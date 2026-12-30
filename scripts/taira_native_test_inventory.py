@@ -451,6 +451,7 @@ NATIVE_CORE_TEST_OWNERS = (
     )),
     ('native pending original execution', 'sumeragi/test_chain.rs', 'sumeragi/test_chain/pending_execution_tests.rs', 'pending_execution_tests', 'sumeragi::test_chain::tests::pending_execution_tests', (
         'pending_execution_retains_one_source_and_publishes_once',
+        'a_busy_participant_defers_publish_and_the_committing_caller_retries_the_same_owner',
         'original_wire_witness_and_world_tampering_fail_before_durable_staging',
         'pending_execution_rejects_inexact_quorum_without_publication',
         'discarded_unprepared_execution_leaves_original_state_unchanged',

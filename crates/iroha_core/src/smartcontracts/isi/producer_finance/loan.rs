@@ -432,8 +432,7 @@ impl Loan {
                     .settlement
                     .is_some_and(|(_, evidence)| evidence == [0; 32])
                 || row.inspection.iter().chain(&row.resolution).any(|proof| {
-                    proof.claim != claim.id
-                        || proof.condition != claim.condition
+                    (proof.claim, proof.condition) != (claim.id, claim.condition)
                         || proof.inspection == [0; 32]
                 })
                 || ((row.paid || row.cancelled)

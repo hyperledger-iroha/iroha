@@ -288,12 +288,13 @@ async fn queued_admission_expiry_prevents_signer_observer_and_gateway_provider_w
     app.stream_token_issuer = Some(Arc::new(signed.issuer().unwrap()));
     let durable = ServingAdmissionFixture::new();
     let probe = ProbeProvider::new(durable.provider());
-    app.stream_token_admission_capture = Some(
-        durable.capture_with_provider_timeout(probe.clone(), std::time::Duration::from_millis(10)),
-    );
+    // The capture probes its provider within the same bound when it is built.
+    let operation_timeout = std::time::Duration::from_secs(1);
+    app.stream_token_admission_capture =
+        Some(durable.capture_with_provider_timeout(probe.clone(), operation_timeout));
     app.query_inflight = Arc::new(tokio::sync::Semaphore::new(1));
     app.query_heavy_inflight = Arc::new(tokio::sync::Semaphore::new(1));
-    app.query_queue_timeout = std::time::Duration::from_secs(2);
+    app.query_queue_timeout = std::time::Duration::from_secs(30);
     let cleanup = RangeCleanupTestOwner::install(&mut app, 1);
     context.app = Arc::new(app);
     let encoded = issue_token_base64(&context, TokenOverrides::default()).await;
@@ -321,7 +322,7 @@ async fn queued_admission_expiry_prevents_signer_observer_and_gateway_provider_w
     tokio::select! {
         biased;
         result = &mut admission => panic!("occupied worker gate unexpectedly completed: {result:?}"),
-        () = tokio::time::sleep(std::time::Duration::from_millis(30)) => {}
+        () = tokio::time::sleep(operation_timeout + std::time::Duration::from_millis(100)) => {}
     }
     drop(occupied);
     let response = admission

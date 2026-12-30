@@ -116,7 +116,7 @@ use super::{
     crypto::{BlsCrypto, KeyPairSigner},
     driver::{
         SharedCrypto,
-        traits::{BlockStore as _, Executor as _},
+        traits::{BlockStore as _, Executor as _, PublicationDeferral, PublicationError},
     },
     executor::{ExecutorContext, StateExecutor},
     node::root_instance,
@@ -1874,9 +1874,16 @@ impl CertifiedTestChain {
         signers: Signers,
         control_witness: iroha_sumeragi::types::ControlWitness,
     ) -> CommittedBlock {
+        // Callers may read the same State from other threads, as the node's services do. Keep the
+        // original owner while any of them still holds a publication participant.
         self.begin_proposal(proposal, control_witness)
             .expect("actual original proposal executes")
-            .publish(signers)
+            .publish_retrying(signers, |deferral| {
+                matches!(
+                    deferral,
+                    PublicationDeferral::StateViewBusy(_) | PublicationDeferral::PublicationBusy(_)
+                )
+            })
             .expect("original execution publishes")
     }
 
@@ -2458,6 +2465,17 @@ impl PendingTestExecution<'_> {
     /// # Errors
     /// Returns preparation, durable storage or publication refusal with this owner retained.
     pub fn publish(&mut self, signers: Signers) -> Result<CommittedBlock, String> {
+        self.publish_retrying(signers, |deferral| {
+            matches!(deferral, PublicationDeferral::StateViewBusy(_))
+        })
+    }
+
+    /// [`Self::publish`], waiting for each deferral that `retry` accepts within the shared bound.
+    fn publish_retrying(
+        &mut self,
+        signers: Signers,
+        retry: impl Fn(&PublicationDeferral) -> bool,
+    ) -> Result<CommittedBlock, String> {
         if let Some(published) = &self.published {
             if self
                 .certificate
@@ -2496,9 +2514,9 @@ impl PendingTestExecution<'_> {
         loop {
             match self.chain.executor.commit(&self.block, qc) {
                 Ok(_) => break,
-                Err(super::driver::traits::PublicationError::Deferred(
-                    super::driver::traits::PublicationDeferral::StateViewBusy(_),
-                )) if std::time::Instant::now() < busy_until => {
+                Err(PublicationError::Deferred(deferral))
+                    if retry(&deferral) && std::time::Instant::now() < busy_until =>
+                {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 Err(error) => return Err(error.to_string()),
