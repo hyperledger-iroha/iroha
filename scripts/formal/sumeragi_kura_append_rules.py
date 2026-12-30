@@ -71,6 +71,7 @@ WIRING = {
     "kuraComparedRegistry": (REGISTRY, "Registry", "pub(super) fn current("),
     "kuraComparedRegistryCapture": (REGISTRY, "Registry", "pub(super) fn capture("),
     "kuraComparedRegistryMatches": (REGISTRY, "Registry", "fn same_installation("),
+    "kuraCapacityWarning": (KURA, None, "fn capacity_warning("),
     "kuraCheckStorageBudget": (KURA, "Kura", "fn check_storage_budget("),
     "kuraBlockRequiredBytes": (KURA, "Kura", "fn block_required_bytes("),
     "kuraProposalComparison": (COMPARED, "impl <'a> ComparedProposal<'a>", "pub fn compare(block: &'a SignedBlock,"),

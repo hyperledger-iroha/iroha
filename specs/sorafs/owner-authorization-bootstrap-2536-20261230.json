@@ -1,0 +1,15 @@
+{
+  "date": "2026-12-30",
+  "decision": "Authorize this one-time four-validator SoraFS bootstrap on 2536.",
+  "chain_id": "fc56984b-2be7-431d-840e-21514d1883f0",
+  "network_id": "hash:2536F59628AD89451C8B54A43AD37D59C7A002381D38041A682624624FFAEE5B#21F5",
+  "predecessor": "e29912b914a80f6ae1f9bd12824e1ddf63398198c6956621b3ca9ca1a12f45bf",
+  "root": "Universal",
+  "module": "iroha.sorafs.bootstrap.repair.v1",
+  "scope": [
+    "One exception to the ordinary Parliament route for the first SoraFS admission council and exactly three providers.",
+    "Require the signatures of all four scheduled validators on one parent-bound plan.",
+    "Grant only the required SoraFS permissions and scoped roles.",
+    "Preserve the genesis, ledger, application state and all existing features."
+  ]
+}

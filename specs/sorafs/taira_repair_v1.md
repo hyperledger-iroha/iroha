@@ -1,15 +1,33 @@
 # One-time Taira SoraFS repair
 
-The network owner explicitly authorized this exception on 2026-11-07: initialize
-SoraFS with all four validators, preserve all application accounts and data, and publish
-SORA Cars through the public gateway. This exception applies only to chain
-`fc56984b-2be7-431d-840e-21514d1883f0` and its existing genesis-derived network identity.
-It is not permission for a reset, snapshot substitution, general governance grants,
-or changes to an already selected definition. Implementation is not deployment qualification.
+Both deployments use chain `fc56984b-2be7-431d-840e-21514d1883f0`. The
+genesis-derived network ID selects an independent owner decision. Each decision covers
+one deployment and one successful initialization. Both preserve application state and
+exclude resets, snapshot substitution, general governance grants and edits to selected
+definitions.
 
-The SHA-256 commitment of the retained owner authorization is
+## Public Taira 2536
+
+The [30 December 2026 decision](owner-authorization-bootstrap-2536-20261230.json)
+authorizes only the first SoraFS council, three providers and the required scoped
+roles, with all four scheduled signatures. Its SHA-256 is
+`88218ec6b5302ecede8525f05e3796b14cebe7dca04ac7e3c436b48665e5e5c3`.
+The exact network is
+`hash:2536F59628AD89451C8B54A43AD37D59C7A002381D38041A682624624FFAEE5B#21F5`.
+The required predecessor selection is
+`e29912b914a80f6ae1f9bd12824e1ddf63398198c6956621b3ca9ca1a12f45bf`.
+A change to that selection invalidates the decision. The catalog selects the repair
+implementation compiled against the active Parliament services, retaining account
+signing keys, keyless referenda, both timed-OVN restrictions and all existing bindings.
+The decision file is input to certificate review. It provides no validator signature
+or evidence of activation.
+
+## Original Taira 4978
+
+The 7 November 2026 authorization for SORA Cars remains bound to the original
+`4978D0BD…886D91` genesis. Its SHA-256 commitment remains
 `7328a74eeb0f3ce22ab958d6434159507f4052e4a02914d0a0b75b914a1385c1`.
-The implementation pins that commitment and the exact Taira chain/network identities.
+Other deployment-specific transitions retain their own authorization checks.
 
 ## Certificate and boundary
 
@@ -31,8 +49,8 @@ retain their previous execution paths and layouts.
 The boundary validates the native parent and scheduled roster, verifies all four
 signatures, and computes the only allowed change set from the release catalog. It installs
 the separately named `iroha.kernel.taira_sorafs_repair.v1` kernel plus the new bootstrap
-interface/implementation in the same transaction overlay. The new implementation depends
-only on the frozen baseline. It does not activate game partitions, change existing bindings,
+interface/implementation in the same transaction overlay. The implementation retains the frozen
+storage dependencies. It does not activate game partitions, change existing bindings,
 change commitment/services profiles, or install/migrate existing storage.
 
 The selected native handler then applies the certificate's exact payload and records
@@ -79,4 +97,4 @@ actual repair block. After activation, verify the actual
 committed repair block and its successor with the qualified clients before publication.
 
 Only after native provider ingestion, finalized receipts, verified retrieval and public
-browser checks pass may the gateway URL be reported as a working SORA Cars deployment.
+browser checks pass may the gateway URL be reported as a working deployment.

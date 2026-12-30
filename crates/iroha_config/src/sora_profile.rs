@@ -91,11 +91,54 @@ impl SoraProfileSelection {
                 config.nts.enforcement_mode = actual::NtsEnforcementMode::Reject;
             }
             if !self.fastpq_artifacts {
-                config.kura.fastpq_artifacts =
-                    crate::parameters::defaults::taira::FASTPQ_ARTIFACT_POLICY;
+                use crate::parameters::defaults::taira;
+                config.kura.fastpq_artifacts = if retained_split(config) {
+                    taira::RETAINED_FASTPQ_POLICY
+                } else {
+                    taira::FASTPQ_ARTIFACT_POLICY
+                };
             }
         }
     }
+}
+
+fn retained_split(config: &actual::Root) -> bool {
+    use crate::parameters::defaults::taira;
+    let storage = &config.nexus.storage;
+    let weights = &storage.disk_budget_weights;
+    !config.torii.sorafs_storage.enabled
+        && storage
+            .local_budget_bytes
+            .map(crate::base::util::Bytes::get)
+            == Some(taira::RETAINED_STORAGE_BYTES)
+        && weights.kura_blocks_bps == taira::RETAINED_KURA_BPS
+        && weights.wsv_snapshots_bps == taira::RETAINED_WSV_BPS
+        && weights.sorafs_bps == taira::RETAINED_SORAFS_BPS
+}
+
+/// Check the effective v2 migration target after applying profile defaults
+/// and storage budgets. The candidate CLI and launcher use the same predicate.
+/// This checks configuration only. Physical headroom requires a fresh probe.
+#[must_use]
+pub fn retained_taira_storage_ready(config: &actual::Root) -> bool {
+    use crate::{base::util::Bytes, kura::InitMode, parameters::defaults::taira};
+    let storage = &config.nexus.storage;
+    config.common.chain.as_ref() == TAIRA_CHAIN_ID
+        && *config.common.chain_discriminant.value() == TAIRA_CHAIN_DISCRIMINANT
+        && retained_split(config)
+        && storage.effective_local_budget_bytes.map(Bytes::get)
+            == Some(taira::RETAINED_STORAGE_BYTES)
+        && storage.max_wsv_memory_bytes.get() == taira::NEXUS_MAX_WSV_MEMORY_BYTES
+        && storage
+            .configured_sorafs_max_capacity_bytes()
+            .map(Bytes::get)
+            == Some(taira::SORAFS_STORAGE_CAP_BYTES)
+        && config.torii.sorafs_storage.max_capacity_bytes.get() == taira::SORAFS_STORAGE_CAP_BYTES
+        && config.tiered_state.max_cold_bytes.get() == 512 * 1024 * 1024
+        && config.kura.init_mode == InitMode::Strict
+        && config.kura.fastpq_artifacts == taira::RETAINED_FASTPQ_POLICY
+        && config.kura.max_disk_usage_bytes.get()
+            == taira::RETAINED_FASTPQ_POLICY.max_total_bytes.get() + taira::RETAINED_LEDGER_BYTES
 }
 
 #[cfg(test)]
@@ -195,8 +238,94 @@ mod tests {
         assert_eq!(policy, taira::FASTPQ_ARTIFACT_POLICY);
         assert!(policy.validate().is_ok());
         assert_eq!(policy.max_artifact_bytes.get(), 32 * 1024 * 1024);
-        assert_eq!(policy.max_artifacts.get(), 16_384);
+        assert_eq!(policy.max_artifacts.get(), 131_072);
         assert_eq!(policy.max_total_bytes.get(), 4_u64 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn retained_storage_refuses_unmigrated_and_clamped_seats() {
+        use crate::{base::util::Bytes, kura::InitMode, parameters::defaults::taira};
+        let table: toml::Table = include_str!("../tests/fixtures/base.toml").parse().unwrap();
+        let mut config = actual::Root::from_toml_source(TomlSource::inline(table)).unwrap();
+        config.common.chain = TAIRA_CHAIN_ID.into();
+        config.common.chain_discriminant =
+            crate::base::WithOrigin::inline(TAIRA_CHAIN_DISCRIMINANT);
+        config.nexus.storage.max_wsv_memory_bytes = Bytes(taira::NEXUS_MAX_WSV_MEMORY_BYTES);
+        config.nexus.storage.local_budget_bytes = Some(Bytes(8_589_934_592));
+        config.nexus.storage.disk_budget_weights = actual::NexusStorageWeights {
+            kura_blocks_bps: 6250,
+            wsv_snapshots_bps: 625,
+            sorafs_bps: 3125,
+        };
+        config.torii.sorafs_storage.enabled = false;
+        config.torii.sorafs_storage.max_capacity_bytes = Bytes(2_684_354_560);
+        let selected =
+            SoraProfileSelection::from_table(&"[sorafs.storage]\nenabled = false".parse().unwrap());
+        selected.apply(&mut config);
+        config.apply_storage_budget();
+        assert!(retained_taira_storage_ready(&config));
+        let refused = |edit: fn(&mut actual::Root)| {
+            let mut other = config.clone();
+            edit(&mut other);
+            assert!(!retained_taira_storage_ready(&other));
+        };
+        refused(|c| c.common.chain_discriminant = crate::base::WithOrigin::inline(753));
+        refused(|c| c.nexus.storage.local_budget_bytes = Some(Bytes(5_368_709_120)));
+        refused(|c| c.nexus.storage.effective_local_budget_bytes = None);
+        refused(|c| c.nexus.storage.max_wsv_memory_bytes = Bytes(1));
+        refused(|c| c.tiered_state.max_cold_bytes = Bytes(1));
+        refused(|c| c.torii.sorafs_storage.enabled = true);
+        refused(|c| c.torii.sorafs_storage.max_capacity_bytes = Bytes(1));
+        refused(|c| c.kura.init_mode = InitMode::Fast);
+        refused(|c| c.kura.max_disk_usage_bytes = Bytes(0));
+        refused(|c| c.kura.max_disk_usage_bytes = Bytes(5_368_709_119));
+        refused(|c| c.kura.fastpq_artifacts = taira::FASTPQ_ARTIFACT_POLICY);
+        refused(|c| {
+            c.kura.fastpq_artifacts.max_artifacts = std::num::NonZeroUsize::new(16_384).unwrap()
+        });
+        refused(|c| {
+            c.kura.fastpq_artifacts.max_artifact_bytes = std::num::NonZeroUsize::new(1).unwrap()
+        });
+    }
+
+    #[test]
+    fn retained_artifact_policy_requires_the_exact_non_provider_geometry() {
+        use crate::parameters::defaults::taira;
+        let table: toml::Table = include_str!("../tests/fixtures/base.toml").parse().unwrap();
+        let mut config = actual::Root::from_toml_source(TomlSource::inline(table)).unwrap();
+        config.common.chain = TAIRA_CHAIN_ID.into();
+        config.common.chain_discriminant =
+            crate::base::WithOrigin::inline(TAIRA_CHAIN_DISCRIMINANT);
+        config.nexus.storage.local_budget_bytes = Some(crate::base::util::Bytes(8_589_934_592));
+        config.nexus.storage.disk_budget_weights = actual::NexusStorageWeights {
+            kura_blocks_bps: 6250,
+            wsv_snapshots_bps: 625,
+            sorafs_bps: 3125,
+        };
+        config.torii.sorafs_storage.enabled = false;
+        let selected =
+            SoraProfileSelection::from_table(&"[sorafs.storage]\nenabled = false".parse().unwrap());
+        selected.apply(&mut config);
+        let policy = config.kura.fastpq_artifacts;
+        assert_eq!(policy, taira::RETAINED_FASTPQ_POLICY);
+        assert_eq!(policy.max_total_bytes.get(), 3_758_096_384);
+        assert_eq!(policy.max_artifacts.get(), 131_072);
+        assert_eq!(policy.max_artifact_bytes.get(), 33_554_432);
+        assert!(policy.validate().is_ok());
+        config.kura.fastpq_artifacts = taira::FASTPQ_ARTIFACT_POLICY;
+        let explicit = SoraProfileSelection::from_table(
+            &"[sorafs.storage]\nenabled = false\n[kura.fastpq_artifacts]\nmax_total_bytes = 4294967296".parse().unwrap(),
+        );
+        explicit.apply(&mut config);
+        assert_eq!(config.kura.fastpq_artifacts, taira::FASTPQ_ARTIFACT_POLICY);
+        config.torii.sorafs_storage.enabled = true;
+        selected.apply(&mut config);
+        assert_eq!(config.kura.fastpq_artifacts, taira::FASTPQ_ARTIFACT_POLICY);
+        config.torii.sorafs_storage.enabled = false;
+        config.nexus.storage.disk_budget_weights.kura_blocks_bps -= 1;
+        config.nexus.storage.disk_budget_weights.wsv_snapshots_bps += 1;
+        selected.apply(&mut config);
+        assert_eq!(config.kura.fastpq_artifacts, taira::FASTPQ_ARTIFACT_POLICY);
     }
 
     #[test]

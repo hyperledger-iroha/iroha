@@ -30,6 +30,7 @@ from pathlib import Path
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 
 # One isolated remote process serves one explicit deployment and operation.
@@ -195,8 +196,88 @@ def load_capacity(plan, capacity_source):
     return capacity
 
 
-def kura_growth_allocations(plan):
-    """Charge the 1 GiB to 2 GiB Kura transition once per seat on its own filesystem."""
+def retained_kura_pins(deployment):
+    """The single completed transition whose native preparation required the 5 GiB Kura target."""
+    current = deployment.get('current', {})
+    if (deployment.get('schema') != 'taira.runtime-deployment.v2'
+            or deployment.get('network_id') != 'hash:2536F59628AD89451C8B54A43AD37D59C7A002381D38041A682624624FFAEE5B#21F5'
+            or current.get('kind') != 'completed-update'
+            or current.get('commit') != 'ffabf65e9a909f73d8d4c4fc6b230695ca48f27d'
+            or current.get('attempt_name') != 'update-ae5e0ac86c9a4013859513cd82bc457f'):
+        return None
+    pins = {
+        'intent.json': 'a145e2c5fc40fa7e13a48b6fe148f0c0d57d006a3aa6084bbbf3b9e69ad46699',
+        'result.json': '35f92b63965375d1fd998b5ed58ff989d4bf913b02cfdbdc934e116a54082f72',
+        'after.json': 'cf65e014d05bac3118bcaa547ceb78fb7b11a4d7b291b27fcdc2ed1bf36714fc',
+        'config-retirement-prepared.json': '9e85a1487c2eda36b51087041947a5c975d63ad534d1107af8198f68414221fb',
+        'config-retirement-installed.json': 'cad4e68127101c09a4cc074fee64fc9b686bc449e3f22aa12a7c2ccb0fb0e2a3',
+    }
+    need(current.get('local_plan_sha256') == pins['intent.json']
+         and current.get('plan_schema') == 'taira.daemon-update.plan.v2'
+         and current.get('result_schema') == 'taira.daemon-update.result.v2',
+         'retained Kura predecessor identity differs')
+    return pins
+
+
+def verify_retained_kura(deployment):
+    """Validate public predecessor evidence under the deployment lock. Never read a config."""
+    pins = retained_kura_pins(deployment)
+    if pins is None:
+        return None
+    current = deployment['current']
+    operation, commit = current['attempt_name'], current['commit']
+    roles, network = deployment['roles'], deployment['network_id']
+    root = Path(deployment['runtime_root'])
+    directory = root / operation
+    stamp(root, True)
+    stamp(directory, True)
+    records = {name: retained_public_record(directory, name, digest)
+               for name, digest in pins.items()}
+    prior, result, after = (records[name] for name in ('intent.json', 'result.json', 'after.json'))
+    need(prior['operation'] == operation and prior['schema'] == current['plan_schema']
+         and result['schema'] == current['result_schema']
+         and prior['commit'] == result['commit'] == commit
+         and prior['network_id'] == result['network_id'] == network
+         and result['runtime_update_complete'] is True and result['state_preserved'] is True
+         and result['retained_native_state_verified'] is True
+         and current['daemon'] == str(root / f'release-{commit}-{operation}' / 'bin/iroha3d_taira')
+         and roles == [f'taira-validator-{i}' for i in range(1, 5)]
+         and [row['role'] for row in prior['units']] == roles
+         and all(prior['deployment'][key] == deployment[key] for key in (
+             'schema', 'network_id', 'runtime_root', 'state_root', 'kura_hash_journal',
+             'config_root', 'config_release', 'config_filename', 'roles')),
+         'retained Kura deployment differs')
+    prepared, installed = (records[f'config-retirement-{stage}.json']
+                           for stage in ('prepared', 'installed'))
+    for stage, receipt in (('prepared', prepared), ('installed', installed)):
+        need(set(receipt) == {'schema', 'operation', 'network_id', 'source_commit', 'rows'}
+             and receipt['schema'] == f'taira.validator-config-retirement.{stage}.v1'
+             and receipt['operation'] == operation and receipt['source_commit'] == commit
+             and receipt['network_id'] == network and len(receipt['rows']) == len(after) == 4,
+             'retained Kura native receipt differs')
+    for role, original, row, observation in zip(
+            roles, prepared['rows'], installed['rows'], after, strict=True):
+        source = (Path(deployment['config_root']) / role / 'releases' / deployment['config_release']
+                  / 'config' / deployment['config_filename'])
+        final = row['installed_stamp']
+        need(set(original) == CONFIG_RETIREMENT_FIELDS
+             and row == dict(original, installed_stamp=final)
+             and row['role'] == observation['role'] == role
+             and observation['public']['commit'] == commit and observation['public']['network_id'] == network
+             and row['source_path'] == str(source)
+             and row['staged_path'] == str(source.with_name(f'.{source.name}.{operation}.retirement-next'))
+             and row['original_path'] == str(source.with_name(f'.{source.name}.{operation}.retirement-original'))
+             and all(re.fullmatch('[0-9a-f]{64}', row[key]) for key in ('source_sha256', 'output_sha256'))
+             and row['changed'] is (row['source_sha256'] != row['output_sha256'])
+             and valid_config_stamp(row['before_stamp']) and valid_config_stamp(row['staged_stamp'])
+             and row['changed'] is (final != row['before_stamp'])
+             and valid_config_stamp(final) and observation['config_stamp'] == final == stamp(source),
+             'retained Kura cohort or installed configuration differs')
+    return pins
+
+
+def kura_growth_allocations(plan, *, verified=None):
+    """Charge the largest retained transition (1 to 5 GiB) on each seat filesystem."""
     deployment = plan['deployment']
     # Artifact preparation uses a v1 envelope even for v2 deployments. Legacy
     # deployments have no native config migration and keep their original bounds.
@@ -209,11 +290,13 @@ def kura_growth_allocations(plan):
          and journal in ('storage/blocks/canonical/blocks.hashes',
                          'storage/kura/blocks/canonical/blocks.hashes'),
          'invalid retained Kura storage layout')
-    # Native receipts deliberately omit profile contents. Neither a completed
-    # predecessor nor a changed config proves which profile a seat runs. Each
-    # check observes free space afresh and creates no persistent reservation.
+    # Keep all four filesystem checks even for the proven zero-delta transition.
+    # A completed update or a "changed" flag alone never earns a discount.
+    if verified is not None:
+        need(verified == retained_kura_pins(deployment), 'unexpected retained Kura evidence')
+    growth = 0 if verified is not None else 4 * 1024**3
     return [dict(path=str((Path(deployment['state_root']) / role / journal).parent),
-                 label='Kura growth ' + role, bytes=1024**3, inodes=0)
+                 label='Kura growth ' + role, bytes=growth, inodes=0)
             for role in roles]
 
 
@@ -226,7 +309,8 @@ def storage_capacity(plan, capacity_source, phase, *, replay=None):
     # Evidence allowances are explicit working budgets, not a promise that an
     # arbitrary service can run forever without consuming its filesystem reserve.
     requirements = [(runtime, 'update evidence and publication', 64 * 1024**2, 1024, 8)]
-    growth = kura_growth_allocations(plan)
+    verified = verify_retained_kura(plan['deployment'])
+    growth = kura_growth_allocations(plan, verified=verified)
     if replay is not None:
         # The native check takes a second, Strict copy in the same private TMPDIR.
         size = files = directories = 0
@@ -290,9 +374,12 @@ def storage_capacity(plan, capacity_source, phase, *, replay=None):
         need({key: current[key] for key in expected} == expected and current['anchor'] == observed['anchor'],
              'guest allocation path changed filesystem during admission')
         guest_filesystems[path] = expected
-    return dict(schema='taira.update-storage-admission.v1', operation=plan['operation'],
+    admission = dict(schema='taira.update-storage-admission.v1', operation=plan['operation'],
                 commit=plan['commit'], phase=phase, capacity_sha256=plan['capacity_sha256'],
                 guest_plan=guest_plan, guest_capacity=result, guest_filesystems=guest_filesystems)
+    if verified is not None:
+        admission['retained_kura_sha256'] = verified
+    return admission
 
 
 def storage_capacity_locked(request):
@@ -1860,7 +1947,7 @@ def retire_validator_configs(operation, action, before, prepared=None):
     need(action in ('prepare', 'install', 'restore'), 'unknown config retirement action')
     stage = {'prepare': 'prepared', 'install': 'installed', 'restore': 'restored'}[action]
     request_name = 'config-retirement-' + action + '-request.json'
-    record(request_name, {'schema': 'taira.validator-config-retirement.request.v1',
+    record(request_name, {'schema': 'taira.validator-config-retirement.request.v2',
                          'operation_directory': str(ATTEMPT), 'owner': cohort_observation_owner()})
     request_fd = os.open(ATTEMPT / request_name, os.O_RDONLY | os.O_NOFOLLOW)
     try:
@@ -1900,13 +1987,15 @@ def verify_cohort_observation_owner(intent):
     return owner
 
 
-def retained_public_record(directory, name):
+def retained_public_record(directory, name, expected_sha256=None):
     """Read a bounded root-owned public receipt."""
     path = directory / name
     before = stamp(path)
     need(before[6] <= 8 * 1024 * 1024, 'retained public record exceeds bound')
     raw = path.read_bytes()
     need(before == stamp(path), 'retained public record changed during read')
+    if expected_sha256 is not None:
+        need(hashlib.sha256(raw).hexdigest() == expected_sha256, 'retained Kura receipt digest differs')
     return json.loads(raw)
 
 
@@ -2558,7 +2647,36 @@ def deployment_locks(plan):
             os.close(fd)
 
 
+TRANSPORT_PULSE_SECONDS = 20
+
+
+@contextlib.contextmanager
+def update_transport_pulse():
+    """Keep the approved SSH stream active during silent native operations.
+
+    Local controller progress does not cross the network. Emit a constant
+    on the private diagnostic stream only. It carries no readiness, replay
+    or completion evidence. Losing the observer cannot cancel containment.
+    """
+    stopped = threading.Event()
+
+    def pulse():
+        while not stopped.wait(TRANSPORT_PULSE_SECONDS):
+            try:
+                os.write(2, b'taira-update worker running\n')
+            except OSError:
+                return
+
+    thread = threading.Thread(target=pulse, name='taira-update-pulse', daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stopped.set()
+        thread.join(timeout=1)
+
+
 def apply_locked(plan, capacity_source):
     """Hold both update flocks across stop, publication, restart and containment."""
-    with deployment_locks(plan):
+    with deployment_locks(plan), update_transport_pulse():
         apply(plan, capacity_source)

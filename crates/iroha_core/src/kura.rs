@@ -103,6 +103,22 @@ impl From<CommittedBlock> for iroha_data_model::block::SharedSignedBlock {
         value.into_shared()
     }
 }
+
+/// Warn before exhaustion, with bounded reminders after restart. A jump over
+/// multiple thresholds requires just one event. Quota decisions remain exact.
+fn capacity_warning(used: u64, projected: u64, limit: u64, sequence: u64) -> bool {
+    if limit == 0 || projected <= used {
+        return false;
+    }
+    let percent = |bytes: u64| 100 * u128::from(bytes) / u128::from(limit);
+    let after = percent(projected);
+    after >= 70
+        && (sequence.is_multiple_of(256)
+            || [70, 85, 95]
+                .into_iter()
+                .any(|mark| percent(used) < mark && after >= mark))
+}
+
 const INDEX_FILE_NAME: &str = "blocks.index";
 const DATA_FILE_NAME: &str = "blocks.data";
 const HASHES_FILE_NAME: &str = "blocks.hashes";
@@ -6931,6 +6947,12 @@ impl Kura {
             )
         })?;
         let limit = self.max_disk_usage_bytes;
+        if capacity_warning(used, required, limit, block.header().height().get()) {
+            warn!(
+                used,
+                required, limit, "Kura capacity pressure including pending canonical writes"
+            );
+        }
         if let Some(telemetry) = self.telemetry.get() {
             telemetry.record_storage_budget_usage("kura", required, limit);
         }

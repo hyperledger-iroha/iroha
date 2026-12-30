@@ -337,3 +337,116 @@ fn unsuccessful_exception_keeps_the_exact_opaque_predecessor_rejection() {
         assert!(!tx.is_execution_deferred());
     }
 }
+
+fn deployment(genesis: [u8; 32]) -> NetworkId {
+    NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed(genesis)))
+}
+
+#[test]
+fn decisions_do_not_cross_deployments_or_other_selections() {
+    use sha2::{Digest as _, Sha256};
+
+    let authorization = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../specs/sorafs/owner-authorization-bootstrap-2536-20261230.json"
+    ));
+    assert_eq!(
+        <[u8; 32]>::from(Sha256::digest(authorization)),
+        AUTHORIZATION_2536
+    );
+    assert_ne!(AUTHORIZATION_2536, AUTHORIZATION_DIGEST);
+    let catalog = super::super::release_catalog().unwrap();
+    let old = deployment(TAIRA_NETWORK);
+    let public = deployment(NETWORK_2536);
+    let chain = ChainId::from(TAIRA_CHAIN);
+    assert_eq!(
+        owner_decision(&chain, old, &catalog.baseline).unwrap(),
+        AUTHORIZATION_DIGEST
+    );
+    assert!(owner_decision(&chain, public, &catalog.baseline).is_err());
+    assert!(owner_decision(&chain, network(), &catalog.baseline).is_err());
+    assert!(owner_decision(&ChainId::from("another-chain"), old, &catalog.baseline).is_err());
+    assert!(
+        catalog
+            .sorafs_repair_activation(
+                &catalog.baseline,
+                &baseline_definitions(catalog),
+                public,
+                2,
+                [1; 32]
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn repair_2536_preserves_parliament_keys_and_keyless_referenda() {
+    let catalog = super::super::release_catalog().unwrap();
+    let (_, anchor, mut published) = crate::runtime::ironwood::parliament_with_signing_keys();
+    let network = deployment(NETWORK_2536);
+    let chain = ChainId::from(TAIRA_CHAIN);
+    assert!(owner_decision(&chain, network, &anchor).is_err());
+    let referendum = catalog
+        .activation(
+            additions::CITIZEN_REFERENDA_KEYLESS.module,
+            &anchor,
+            &published,
+            network,
+            19_000,
+            [1; 32],
+        )
+        .unwrap()
+        .apply(&anchor, &published)
+        .unwrap();
+    published.extend(referendum.published);
+    let original = referendum.selection;
+    assert_eq!(original.id().unwrap().0, PREDECESSOR_2536);
+    assert_eq!(
+        owner_decision(&chain, network, &original).unwrap(),
+        AUTHORIZATION_2536
+    );
+    assert!(owner_decision(&ChainId::from("another-chain"), network, &original).is_err());
+
+    let draft = catalog
+        .sorafs_repair_activation(&original, &published, network, 19_897, [3; 32])
+        .unwrap();
+    let applied = draft.apply(&original, &published).unwrap();
+    let next = applied.selection;
+    assert_eq!(next.services_profile, original.services_profile);
+    assert_eq!(next.installed_storage, original.installed_storage);
+    assert_eq!(next.restrictions, original.restrictions);
+    assert_eq!(next.completion_closures, original.completion_closures);
+    assert_eq!(next.commitment_profile, original.commitment_profile);
+    assert_ne!(next.kernel, original.kernel);
+    assert!(original.active.iter().all(|id| next.active.contains(id)));
+    assert_eq!(next.bindings.len(), original.bindings.len() + 1);
+    assert!(
+        original
+            .bindings
+            .iter()
+            .all(|wire| next.bindings.contains(wire))
+    );
+    let added = next
+        .bindings
+        .iter()
+        .find(|b| b.wire_id == ApplySorafsRepairV1::WIRE_ID)
+        .unwrap();
+    assert_eq!(
+        catalog.native_module(&added.implementation),
+        Some(additions::SORAFS_REPAIR.module)
+    );
+    assert!(
+        applied
+            .published
+            .keys()
+            .all(|id| !published.contains_key(id))
+    );
+    published.extend(applied.published);
+    next.check_closure(&published).unwrap();
+    assert!(owner_decision(&chain, network, &next).is_err());
+    assert!(
+        catalog
+            .sorafs_repair_activation(&next, &published, network, 19_898, [4; 32])
+            .is_err()
+    );
+}
