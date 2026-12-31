@@ -33106,7 +33106,7 @@
       },
       "NativeFeeSponsorPrivatePaymentSelectorV1": {
         "additionalProperties": false,
-        "description": "A single local transfer or direct atomic payment to this exact recipient, bounded by the inclusive principal maximum.",
+        "description": "A single local transfer or direct atomic payment to this exact recipient. The inclusive principal maximum bounds an allow rule; a deny rule covers every amount.",
         "properties": {
           "asset_definition_id": {
             "$ref": "#/components/schemas/RetailFeeCanonicalAssetDefinitionIdV1"

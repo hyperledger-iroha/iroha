@@ -68,8 +68,8 @@ use iroha_data_model::block::BlockHeader;
 use iroha_data_model::nexus::{
     DataSpaceCatalog, FeeDebitSource, FeeRejectionCode, FeeSponsorBeneficiaryEpochBudgetWindow,
     FeeSponsorBlockBudgetWindow, FeeSponsorBudgetCounterKey, FeeSponsorBudgetWindow,
-    FeeSponsorProgramEpochBudgetWindow, FeeSponsorProgramId, FeeSponsorProgramRevisionKey,
-    LaneCatalog, LanePrivacyProof, UniversalAccountId,
+    FeeSponsorProgramEpochBudgetWindow, FeeSponsorProgramId, LaneCatalog, LanePrivacyProof,
+    UniversalAccountId,
 };
 #[cfg(test)]
 use iroha_data_model::nexus::{LaneLifecyclePlan, LaneStorageProfile, LaneVisibility};
@@ -928,7 +928,9 @@ mod fee_hold_storage_tests;
 #[path = "queue/fee_total_tests.rs"]
 mod fee_total_tests;
 #[cfg(test)]
-pub(crate) use fee_total_tests::check_private_sponsor_reservation;
+pub(crate) use fee_total_tests::{
+    check_private_sponsor_hold_outlives_its_window, check_private_sponsor_reservation,
+};
 
 /// Per-resource sum of live positive charges. An unusually wide sum keeps the original
 /// hash-ordered checked fold, including any intermediate decimal range error.
@@ -3933,19 +3935,13 @@ impl Queue {
             })?;
         quote
             .map(|quote| {
-                Self::fee_admission_reservation_from_quote(
-                    world,
-                    transaction.authority(),
-                    next_block_height,
-                    quote,
-                )
+                Self::fee_admission_reservation_from_quote(world, transaction.authority(), quote)
             })
             .transpose()
     }
     fn fee_admission_reservation_from_quote(
         world: &impl WorldReadOnly,
         beneficiary: &AccountId,
-        next_block_height: u64,
         quote: FeeAdmissionQuote,
     ) -> Result<FeeAdmissionReservation, Error> {
         let FeeAdmissionQuote {
@@ -4051,18 +4047,6 @@ impl Queue {
                     "sponsor program `{program_id}` quote omitted its immutable revision"
                 ),
             })?;
-        let revision = world
-            .fee_sponsor_program_revisions()
-            .get(&FeeSponsorProgramRevisionKey::new(
-                program_id.clone(),
-                program_revision,
-            ))
-            .ok_or_else(|| Error::NexusFeeAdmissionConfigInvalid {
-                code: FeeRejectionCode::InvalidProgramConfiguration,
-                reason: format!(
-                    "sponsor program `{program_id}` revision {program_revision} disappeared while preparing its queue reservation"
-                ),
-            })?;
         let sponsor_charges = sponsored_charge_totals(&charges)?;
         let scope = if crate::executor::private_sponsorship_enabled(world) {
             let Some(iroha_data_model::block::consensus::SumeragiRootScope::Dataspace {
@@ -4118,34 +4102,24 @@ impl Queue {
             };
             asset_charges.insert(source.clone(), amount.clone());
             asset_remaining.insert(source, available_vault);
-            let budget = revision
-                .asset_budgets
-                .iter()
-                .find(|budget| budget.asset_definition_id == *asset_definition_id)
-                .ok_or_else(|| Error::NexusFeeAdmissionConfigInvalid {
-                    code: FeeRejectionCode::InvalidProgramConfiguration,
-                    reason: format!(
-                        "sponsor program `{program_id}` revision {program_revision} has no budget for `{asset_definition_id}`"
-                    ),
-                })?;
-            let epoch = next_block_height.saturating_sub(1) / budget.epoch_length_blocks.get();
+            // A payment settles in whichever block includes it. Hold it against the next
+            // window of each kind, whose number is left at zero: a hold filed under the
+            // quoted height or epoch would lapse while its payment still waits.
             let windows = [
                 (
-                    FeeSponsorBudgetWindow::Block(FeeSponsorBlockBudgetWindow {
-                        height: next_block_height,
-                    }),
+                    FeeSponsorBudgetWindow::Block(FeeSponsorBlockBudgetWindow { height: 0 }),
                     capacity.block_remaining.clone(),
                 ),
                 (
                     FeeSponsorBudgetWindow::ProgramEpoch(FeeSponsorProgramEpochBudgetWindow {
-                        epoch,
+                        epoch: 0,
                     }),
                     capacity.program_epoch_remaining.clone(),
                 ),
                 (
                     FeeSponsorBudgetWindow::BeneficiaryEpoch(
                         FeeSponsorBeneficiaryEpochBudgetWindow {
-                            epoch,
+                            epoch: 0,
                             beneficiary: beneficiary.clone(),
                         },
                     ),
@@ -11048,7 +11022,6 @@ pub mod tests {
         let reservation = Queue::fee_admission_reservation_from_quote(
             &world.view(),
             &trader,
-            1,
             FeeAdmissionQuote {
                 charges: kinds
                     .map(|kind| FeeChargeBound {

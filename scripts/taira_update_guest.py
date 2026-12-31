@@ -1969,6 +1969,37 @@ def retire_validator_configs(operation, action, before, prepared=None):
     return report
 
 
+def convert_safety_records(action, configs):
+    """Let the candidate check, convert or restore the safety records of every seat.
+
+    A start refuses records of another layout, and no other check reads them. Each
+    native call locks one stopped seat and changes all of its records or none. Its
+    receipt is durable before the first change, so a missing receipt proves that the
+    seat is unchanged.
+    """
+    need(action in ('check', 'convert', 'undo'), 'unknown safety record action')
+    rows = []
+    for role, config in zip(ROLES, configs, strict=True):
+        receipt = ATTEMPT / ('safety-records-' + role + '.receipt')
+        if action == 'undo' and not os.path.lexists(receipt):
+            continue
+        argv = [DAEMON, 'signing-records', 'layout', action, '--config', config]
+        raw = command(argv if action == 'check' else [*argv, '--receipt', receipt],
+                      timeout=60, name='safety-records-' + action + '-' + role)
+        try:
+            report = json.loads(raw)
+        except (ValueError, UnicodeError):
+            raise RuntimeError('native safety record report is not valid JSON') from None
+        need(isinstance(report, dict) and set(report) == {'records', 'replaced'}
+             and all(type(value) is int for value in report.values())
+             and 0 <= report['replaced'] <= report['records']
+             and (action == 'undo' or report['records'] > 0),
+             'native safety record report differs')
+        rows.append(dict(report, role=role))
+    record('safety-records-' + action + '.json', rows)
+    return rows
+
+
 def verify_cohort_observation_owner(intent):
     """Read-only proof of an active observation owner; never acquire its lock."""
     need(intent.get('schema') == COHORT_OBSERVATION_SCHEMA
@@ -2091,7 +2122,10 @@ def bind_completed_cohort(units, recorded, checkpoints, intent):
         # Recheck the original binary, native status and committed prefix before replay.
         fresh = observe(unit, expected_commit=OLD, minimum_height=old['public']['height'])
         compare_retained_identity(old, fresh)
-        need(old['unit_stamp'] == fresh['unit_stamp'] and old['executable'] == fresh['executable'],
+        # A rollback reinstalls the unit as a new file with the same bytes, which
+        # observe has compared. Its mode, owner, links and size must not change.
+        need(old['unit_stamp'][2:7] == fresh['unit_stamp'][2:7]
+             and old['executable'] == fresh['executable'],
              'restarted predecessor installation changed: ' + role)
         _, _, digest, size = artifact_identity(intent['artifacts'])[0]
         daemon = previous_daemon(role, resolved=True)
@@ -2379,6 +2413,7 @@ def apply(plan, capacity_source):
         native_private_command([DAEMON, '--config', config, '--genesis-manifest-json',
                  GENESIS_MANIFEST, '--sora', '--check-config'],
                 timeout=90, name=f'check-config-{index+1}')
+    convert_safety_records('check', check_paths)
     command(['/usr/bin/systemd-analyze', 'verify',
              *[ATTEMPT / (f'iroha3d-{row["role"]}.service') for row in plan['units']]],
             name='verify-units')
@@ -2395,6 +2430,7 @@ def apply(plan, capacity_source):
     validator_stop_attempted = False
     validator_stop_confirmed = False
     config_install_attempted = False
+    record_conversion_attempted = False
     try:
         # systemd can clear InvocationID as soon as a unit becomes inactive.
         # Recheck the retained running cohort under both locks immediately
@@ -2434,6 +2470,8 @@ def apply(plan, capacity_source):
                  'retained checkpoint changed before new runtime startup')
             need(native_kura_tip(checkpoint['role']) == checkpoint['kura_tip'],
                  'stopped Kura tip changed before new runtime startup')
+        record_conversion_attempted = True
+        convert_safety_records('convert', [retained_config(role) for role in ROLES])
         # An uncertain start-intent publication closes the rollback boundary too.
         # Native restoration refuses any retained intent even when start was not reached.
         new_start_attempted = True
@@ -2529,6 +2567,10 @@ def apply(plan, capacity_source):
                     need(current in (old, new), 'unit has an unknown rollback successor')
                     if current != old:
                         install_unit(path, old, new, original['unit_stamp'][2] & 0o7777)
+                records_restored = None
+                if record_conversion_attempted:
+                    records_restored = convert_safety_records(
+                        'undo', [retained_config(role) for role in ROLES])
                 config_restored = None
                 if config_install_attempted:
                     config_restored = retire_validator_configs(plan['operation'], 'restore', before, prepared_configs)
@@ -2543,6 +2585,8 @@ def apply(plan, capacity_source):
                     restored.append({'unit': unit, 'systemd': state})
                 rollback = {'restored_previous_stopped_cohort': True,
                             'old_daemons_restarted': False, 'observations': restored}
+                if records_restored is not None:
+                    rollback['safety_records_restored'] = records_restored
                 if config_restored is not None:
                     rollback.update(config_retirement_restored_receipt='config-retirement-restored.json',
                                     restored_config_stamps=[{'role': row['role'], 'config_stamp': row['restored_stamp']}
