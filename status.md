@@ -1158,7 +1158,7 @@ passes.
   Asset-independent enrollment templates and finality-backed universal asset
   selection are implemented. Actual Core registration execution, native registration
   intake, CLI package publication and shared ledger recovery pass their component
-  tests. CBSI retains its deployment authentication adapter. Bank-required policies
+  tests. BOI retains its deployment authentication adapter. Bank-required policies
   retain bank KYC/freeze checks and never fall back after a bank failure. The rebuilt
   ABI27 host passes Swift, Kotlin/JNI and C# consumer suites. Captured source-drift
   records remain explicit; these results do not qualify the whole checkout or phones.

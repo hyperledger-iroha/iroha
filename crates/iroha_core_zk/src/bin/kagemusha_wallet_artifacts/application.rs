@@ -54,6 +54,12 @@ pub struct Authority {
     pub(super) enrollment_challenge_path: String,
     pub(super) roles: Vec<String>,
     pub(super) required_role: String,
+    /// The Apple app name in this issuer's tokens: the App ID, or its bundle ID alone.
+    /// Defaults to the App ID.
+    pub(super) apple_client_app: Option<String>,
+    /// This authority's own enrollment issuer. Either every authority names one, or the
+    /// request names one for all of them.
+    pub(super) enrollment_certificate: Option<OriginalInput>,
 }
 #[derive(JsonDeserialize)]
 #[norito(deny_unknown_fields)]
@@ -66,7 +72,8 @@ struct Prepare {
     signed_genesis: OriginalInput,
     scheme_id_hex: String,
     scheme: OriginalInput,
-    enrollment_certificate: OriginalInput,
+    /// One enrollment issuer for every session, unless each session names its own.
+    enrollment_certificate: Option<OriginalInput>,
     artifact_certificate: OriginalInput,
     artifact_manifest: OriginalInput,
     verifier_pack: OriginalInput,
@@ -211,18 +218,77 @@ fn roles_valid(roles: &[String], required: &str) -> bool {
         && text_valid(required, 128)
         && roles.iter().any(|r| r == required)
 }
+/// Read one Enrollment-role certificate that the selected scheme roots.
+fn enrollment_issuer(
+    original: &OriginalInput,
+    scheme: &KagemushaWalletSchemeV1,
+    held: &mut Vec<Original>,
+) -> io::Result<(Vec<u8>, KagemushaWalletSignerCertificateV1)> {
+    let bytes = input(original, KAGEMUSHA_WALLET_CERTIFICATE_MAX_BYTES_V1, held)?;
+    let certificate = checked(
+        KagemushaWalletSignerCertificateV1::decode_canonical(&bytes, scheme),
+        "enrollment certificate",
+    )?;
+    checked(
+        certificate.verify_role(scheme, KagemushaWalletSignerRoleV1::Enrollment),
+        "enrollment role",
+    )?;
+    Ok((bytes, certificate))
+}
+/// The signed session rows, each with its own issuer when the release shares none.
+fn session_rows(
+    sessions: &[Authority],
+    scheme: &KagemushaWalletSchemeV1,
+    shares_issuer: bool,
+    android: &str,
+    apple: &str,
+    held: &mut Vec<Original>,
+) -> io::Result<Vec<Value>> {
+    let mut identities = std::collections::BTreeSet::new();
+    let mut issuer_keys = std::collections::BTreeSet::new();
+    let mut rows = Vec::new();
+    for session in sessions {
+        if !identities.insert((&session.issuer, &session.audience)) {
+            return Err(invalid("duplicate session authority"));
+        }
+        if session.enrollment_certificate.is_some() == shares_issuer {
+            return Err(invalid("one shared or one own enrollment issuer required"));
+        }
+        let mut row = authority(session, android, apple, held)?;
+        if let Some(original) = &session.enrollment_certificate {
+            let (bytes, certificate) = enrollment_issuer(original, scheme, held)?;
+            // A certificate reissued with another serial still has the same key.
+            if !issuer_keys.insert(*certificate.body.key.as_sec1_bytes()) {
+                return Err(invalid("duplicate session enrollment issuer"));
+            }
+            row.as_object_mut()
+                .ok_or_else(|| invalid("session row"))?
+                .insert(
+                    "enrollmentCertificateOriginalBase64".into(),
+                    Value::String(STANDARD.encode(bytes)),
+                );
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
 fn authority(
     row: &Authority,
     android: &str,
     apple: &str,
     held: &mut Vec<Original>,
 ) -> io::Result<Value> {
+    let apple_client_app = row.apple_client_app.as_deref().unwrap_or(apple);
+    let apple_identity = KagemushaWalletAppIdentityV1::Apple {
+        app_id: apple.into(),
+    };
     if !text_valid(&row.issuer, 512)
         || !text_valid(&row.audience, 512)
         || !text_valid(&row.request_origin, 2048)
         || !origin_valid(&row.request_origin)
         || !path_valid(&row.enrollment_challenge_path)
         || !roles_valid(&row.roles, &row.required_role)
+        || !apple_identity.is_named_by_client_app(apple_client_app)
     {
         return Err(invalid("session authority scope"));
     }
@@ -236,7 +302,7 @@ fn authority(
         norito::json!({"issuer":(row.issuer), "audience":(row.audience),
         "requestOrigin":(row.request_origin), "verificationKeyEd25519Base64":(STANDARD.encode(public)),
         "releaseOriginalBase64":(STANDARD.encode(release)), "androidClientApp":(android),
-        "appleClientApp":(apple), "enrollmentChallengePath":(row.enrollment_challenge_path),
+        "appleClientApp":(apple_client_app), "enrollmentChallengePath":(row.enrollment_challenge_path),
         "roles":(row.roles), "requiredRole":(row.required_role)}),
     )
 }
@@ -422,11 +488,11 @@ pub fn prepare(path: &str) -> io::Result<()> {
     if scheme.network_id != *network.as_bytes() {
         return Err(invalid("scheme/genesis network mismatch"));
     }
-    let enrollment_bytes = input(
-        &request.enrollment_certificate,
-        KAGEMUSHA_WALLET_CERTIFICATE_MAX_BYTES_V1,
-        &mut held,
-    )?;
+    let shared_issuer = request
+        .enrollment_certificate
+        .as_ref()
+        .map(|original| enrollment_issuer(original, &scheme, &mut held))
+        .transpose()?;
     let artifact_bytes = input(
         &request.artifact_certificate,
         KAGEMUSHA_WALLET_CERTIFICATE_MAX_BYTES_V1,
@@ -436,14 +502,6 @@ pub fn prepare(path: &str) -> io::Result<()> {
         &request.artifact_manifest,
         KAGEMUSHA_WALLET_ARTIFACT_MANIFEST_MAX_BYTES_V1,
         &mut held,
-    )?;
-    let enrollment = checked(
-        KagemushaWalletSignerCertificateV1::decode_canonical(&enrollment_bytes, &scheme),
-        "enrollment certificate",
-    )?;
-    checked(
-        enrollment.verify_role(&scheme, KagemushaWalletSignerRoleV1::Enrollment),
-        "enrollment role",
     )?;
     let artifact = checked(
         KagemushaWalletSignerCertificateV1::decode_canonical(&artifact_bytes, &scheme),
@@ -493,26 +551,28 @@ pub fn prepare(path: &str) -> io::Result<()> {
     let financial = norito::json!({"verifierPack":(blob(&pack)),"producerInventory":(blob(&catalog)),
         "producerCatalogDigest":(hex::encode(catalog_digest)),"transport":(blob(&transport))});
     let (android, apple, policies) = platform_data(&request, scheme_id, &mut held)?;
-    let mut rows = Vec::new();
-    let mut identities = std::collections::BTreeSet::new();
-    for row in &request.sessions {
-        if !identities.insert((&row.issuer, &row.audience)) {
-            return Err(invalid("duplicate session authority"));
-        }
-        rows.push(authority(
-            row,
-            &request.android.package_name,
-            &request.apple.app_id,
-            &mut held,
-        )?);
-    }
-    let runtime = canonical(
-        &norito::json!({"schema":("iroha.kagemusha.wallet-runtime.v1"),"version":(1),"scheme_id":(hex::encode(scheme_id)),
-        "scheme_original_base64":(STANDARD.encode(scheme_bytes)),"enrollment_certificate_original_base64":(STANDARD.encode(enrollment_bytes)),
-        "artifact_signer_certificate_original_base64":(STANDARD.encode(artifact_bytes)),"artifact_manifest_original_base64":(STANDARD.encode(manifest_bytes)),
-        "android":(android),"apple":(apple),"sessions":(rows)}),
-        RUNTIME_MAX,
+    let rows = session_rows(
+        &request.sessions,
+        &scheme,
+        shared_issuer.is_some(),
+        &request.android.package_name,
+        &request.apple.app_id,
+        &mut held,
     )?;
+    let mut runtime = norito::json!({"schema":("iroha.kagemusha.wallet-runtime.v1"),"version":(1),"scheme_id":(hex::encode(scheme_id)),
+        "scheme_original_base64":(STANDARD.encode(scheme_bytes)),
+        "artifact_signer_certificate_original_base64":(STANDARD.encode(artifact_bytes)),"artifact_manifest_original_base64":(STANDARD.encode(manifest_bytes)),
+        "android":(android),"apple":(apple),"sessions":(rows)});
+    if let Some((bytes, _)) = shared_issuer {
+        runtime
+            .as_object_mut()
+            .ok_or_else(|| invalid("runtime object"))?
+            .insert(
+                "enrollment_certificate_original_base64".into(),
+                Value::String(STANDARD.encode(bytes)),
+            );
+    }
+    let runtime = canonical(&runtime, RUNTIME_MAX)?;
     let release = canonical(
         &norito::json!({"schema":(DOMAIN),"nativeBridgeAbiVersion":(request.native_bridge_abi_version),
         "runtimeSha256":(hex::encode(BlobV1::of(&runtime).sha256)),"signedGenesisSha256":(hex::encode(BlobV1::of(&genesis_bytes).sha256)),

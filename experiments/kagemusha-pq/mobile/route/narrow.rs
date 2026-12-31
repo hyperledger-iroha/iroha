@@ -141,7 +141,7 @@ impl Query {
 // C=T·X·G. Its middle word equals y. Translating the two sides
 // independently by cubics does not disturb that coefficient.
 // Only the two masked sides are sealed, before either evaluation point.
-fn masked(x: &[F], point: &[E; BITS], y: E, pads: &[F; 8]) -> Result<Product> {
+pub(super) fn masked(x: &[F], point: &[E; BITS], y: E, pads: &[F; 8]) -> Result<Product> {
     ensure!(x.len() == LEN, "source length");
     let mut p = Product(vec![E::ZERO; 2 * LEN + 1]);
     for (slot, &c) in p.0[1..=LEN].iter_mut().zip(x) {
@@ -211,7 +211,12 @@ impl Private {
         claim: &point::Claim,
     ) -> Result<Self> {
         let start = Instant::now();
-        let inner = secret.encoded.digest(&secret.salt);
+        let inner = secret.inner();
+        secret.source_blind.check(
+            hiding::Role::Source,
+            secret.encoded.digest(&secret.salt),
+            inner,
+        )?;
         ensure!(
             tape.digest == source(inner, &secret.pads),
             "early commitment"
@@ -226,7 +231,8 @@ impl Private {
         let (u, v) = (&product.0[..LEN], &product.0[LEN + 1..]);
         let mut salt = Zeroizing::new([0; 32]);
         getrandom::fill(&mut *salt).map_err(|_| anyhow::anyhow!("late salt entropy"))?;
-        let seal = commit(u, v, &salt)?;
+        let blind = hiding::Blind::sample()?;
+        let seal = blind.seal(hiding::Role::Product, commit(u, v, &salt)?);
         let query = Query::derive(public, &s, seal)?;
         let z = query.endpoints();
         let formed = start.elapsed().as_micros();
@@ -243,10 +249,14 @@ impl Private {
         let original_us = start_checks.elapsed().as_micros();
         eprintln!("combined_mask rank=8 recovered=8 individual_checks=9 fixed_points_only=true");
         eprintln!(
+            "block_mask rank=18 direct_rank=26 residual_dimensions=16 joint_dimensions=24 fixed_points_only=true added_wire=0"
+        );
+        eprintln!(
             "quartic_private degree={} axes=22 vectors=3 residues=12 internal_bytes=192 added_wire=0 independent=true check_us={added_us} authentication_pending=true",
             2 * LEN
         );
-        ensure!(commit(u, v, &salt)? == query.seal, "late commitment");
+        blind.check(hiding::Role::Product, commit(u, v, &salt)?, query.seal)?;
+        eprintln!("hidden_seals count=2 bytes=96 private_replay=true public_opening=false");
         eprintln!(
             "narrow_private source={LEN} late={} pads=8 degree={} points=2 joint_cubics=2 form_us={formed} both_checks_us={} authentication_pending=true",
             2 * LEN,
@@ -371,7 +381,7 @@ fn late_vectors_and_two_reads() -> Result<()> {
     let s = Statement {
         public: [F::ZERO; P],
         source: a,
-        point: [E::TWO; BITS],
+        point: orbit::block_mask::test_point(),
         y: E::ONE,
     };
     let q = Query::derive(&p, &s, c)?;

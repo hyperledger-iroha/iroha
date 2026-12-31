@@ -500,7 +500,7 @@ pins, proof verdicts or payment-key replacement.
 Native artifact builds select their application release authority with the paired
 public inputs `MOBILE_SDK_WALLET_RUNTIME_AUTHORITY` and
 `MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX`. The authority is exactly
-`boi-taira-v1`, `boi-taira-v2`, `cbsi-release-v1` or `application-release-v1`.
+`boi-taira-v1`, `boi-taira-v2` or `application-release-v1`.
 Android encodes the BOI v2 authority with tag 5 and retains the v1 manifest signature domain.
 Only the selected public key is used at installation. The key is the independently selected,
 nonzero lowercase Ed25519 public-key hex. Provenance retains
@@ -1814,7 +1814,7 @@ export MOBILE_SDK_ANDROID_ARTIFACT_DIR=/absolute/non-symlink/path/to/android-art
 mkdir -p "$MOBILE_SDK_ANDROID_ARTIFACT_DIR"
 
 # Select the product's wallet runtime authority and its public signer key. Both are
-# required: boi-taira-v1, boi-taira-v2, cbsi-release-v1 or application-release-v1, and
+# required: boi-taira-v1, boi-taira-v2 or application-release-v1, and
 # 64 lowercase hex digits of the nonzero Ed25519 public key.
 export MOBILE_SDK_WALLET_RUNTIME_AUTHORITY="<authority>"
 export MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX="<public-key-hex>"

@@ -6,6 +6,8 @@ use plonky2::{
     field::extension::quartic::QuarticExtension,
     iop::{challenger::RecursiveChallenger, ext_target::ExtensionTarget, target::BoolTarget},
 };
+#[path = "block_mask.rs"]
+pub(super) mod block_mask;
 type Q = QuarticExtension<F>;
 type X = ExtensionTarget<2>;
 const DOMAIN: &[u8] = b"KP/ROUTE/QUARTIC/1";
@@ -56,6 +58,7 @@ impl Query {
             .product();
         ensure!(g != Q::ZERO, "quartic weight vanishes");
         joint::check([u, v], t)?;
+        block_mask::check(point, [u, v], t)?;
         Ok(Self {
             lambda,
             powers,
@@ -82,6 +85,7 @@ impl Query {
         v: &[E],
     ) -> Result<Residues> {
         let t = self.powers[0];
+        block_mask::audit(&s.point, z, t)?;
         let x = &secret.encoded.0;
         ensure!(x.len() == LEN && u.len() == LEN && v.len() == LEN);
         let (r, independent) = rayon::join(
@@ -293,6 +297,7 @@ pub(super) fn constrain(
             row[j] = value;
         }
     }
+    block_mask::constrain(b, point, z, t, active);
     let determinant = joint::determinant(b, matrix);
     let base_one = b.one();
     let rank = b.select(active, determinant, base_one);
@@ -339,7 +344,7 @@ mod tests {
 
     #[test]
     fn native_and_circuit_match_one_shared_private_remainder() -> Result<()> {
-        // X=1, r=0 imply G=T^(n-1), y=1, U=L, V=R.
+        // X=0 and y=0 give U=L, V=R for any admissible point.
         // The three exact remainders hence have degree at most three.
         let mut b = crate::recursive::builder(2);
         let active = b.add_virtual_bool_target_safe();
@@ -347,13 +352,14 @@ mod tests {
         let source = b.add_virtual_target_arr::<8>();
         let pads = b.add_virtual_target_arr::<8>();
         let rows: Rows = from_fn(|_| from_fn(|_| b.add_virtual_extension_target()));
-        let point = [b.zero_extension(); BITS];
-        let y = b.one_extension();
+        let r = block_mask::test_point();
+        let point = r.map(|x| b.constant_extension(x));
+        let y = b.zero_extension();
         let out = narrow::layout(&mut b, &public, &source, &point, y, &pads, active, rows);
         let data = b.build::<Config>();
         let pad: [F; 8] = from_fn(|i| F::from_canonical_usize(3 * i + 11));
         let expected = [
-            [E::ONE, E::ZERO, E::ZERO, E::ZERO],
+            [E::ZERO; 4],
             from_fn(|i| E::from(pad[i])),
             from_fn(|i| E::from(pad[i + 4])),
         ];
@@ -380,8 +386,8 @@ mod tests {
         let s = Statement {
             public: [F::ZERO; P],
             source: [F::ONE; 8],
-            point: [E::ZERO; BITS],
-            y: E::ONE,
+            point: r,
+            y: E::ZERO,
         };
         let public = [F::ZERO; P + 28];
         let query = narrow::Query::derive(&public, &s, [F::TWO; 8])?;

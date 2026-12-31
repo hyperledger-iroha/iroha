@@ -96,11 +96,120 @@ concerns honest rejection. The second concerns a fixed polynomial
 in an ideal experiment. Neither gives a Fiat–Shamir or recursive
 soundness claim. No implementation retries a rejected draw here.
 
+## Individual evaluations
+
+[BlockMask](BlockMask.lean) relates the 18 base words to P, H and δ.
+It proves that nonzero successive pivots suffice for a unique solution
+using the same row order and no row swaps. It uses faithful quadratic
+and quartic coordinates. [BlockContribution](BlockContribution.lean)
+checks the high quotient of the shifted polynomial product. At the
+chosen alignment the weight at s+j factors into the upper weight and
+the low five-bit basis weight at j.
+
+[IndependentMask](IndependentMask.lean) combines the 18-word block
+and eight cubic pads. Fix the challenges, all remaining inputs and
+the listed affine contributions. Suppose all 18 pivots are nonzero,
+the 8 by 8 combined-pad matrix has a checked two-sided inverse and
+the three shift and upper weight factors are nonzero. Each δ and
+nine evaluations X, U and V at u, v and τ then has exactly one
+preimage. Recover P from X. The combined equation determines both
+cubics, so the high quotient gives H and the first matrix recovers
+the 18 block words.
+
+[BlockFold](BlockFold.lean) assumes zero public weights throughout
+the 32-word block. It checks that the first five pair messages are
+unchanged, then the contribution to the folded vector has only one
+possibly nonzero coordinate δ. Subsequent pair messages are identical
+for equal δ and common challenges. [DetachedMask](DetachedMask.lean)
+allows the subsequent sample, fixed contributions and rejection to
+depend arbitrarily on δ with all other inputs fixed. If the hypotheses
+hold on each accepted δ then the map is bijective on the accepted
+subsets. The result permits an empty subset and gives no lower bound
+on acceptance. The model fixes both seals independently of the 26
+mask words. It does not cover hashing those words, prove a commitment
+opening, or justify disclosure of any evaluation.
+
+[FixedCubics](FixedCubics.lean) fixes the two cubics before selecting
+the challenges. In particular the source wrapper may depend on these
+fixed words. At any accepted δ, the 18 mask words in its fiber are
+in bijection with the 16 base coordinates of X and V. The other eight
+coordinates of U are forced. A protocol that exposes any further data
+dependent on the mask words needs its own hiding argument.
+
+[BlockBudget](BlockBudget.lean) counts additional quartic rejections.
+Fix the earlier challenges and a prefix admitting a successful quartic
+draw. Each base coordinate on K is a linear combination of the four
+Frobenius powers, so a monomial of degree d contributes degree at most
+d p³ in τ. In a leading minor of order k only rows 5–8 and 13–16
+depend on τ. They have exponents at most 17 and 16 respectively.
+Multiplying all 18 leading minors gives degree at most 1,138 p³. Its
+nonzero value at a successful draw makes it a nonzero polynomial.
+Given these polynomial, degree and coverage hypotheses, the extra
+rejections cost less than 2⁻⁵³ of the previous accepted population.
+The conditional fixed-residual ratio stays below 2⁻²³⁴. This does
+not bound how often earlier draws give a prefix with no admissible τ.
+
+## Hiding the digests
+
+For the [two vector commitments](../hiding.rs) let p be the Goldilocks
+order. Compare the real pad A + TₛB to a uniform independent element
+of F⁸, preserving the joint law of Y and s. For two different inputs
+(A,B), matching B rules out a collision. Otherwise let j be the last
+nonzero coordinate of the B difference. Equation i fixes seed word
+s[i+j] given the preceding words. Exactly 12 seed words remain free,
+giving collision probability p⁻⁸. All counts assume uniform independent
+coins, conditional on successful bounded sampling.
+
+[Injection](Injection.lean) and [Triangular](Triangular.lean)
+prove the seed count. [Count](Count.lean), [Average](Average.lean) and
+[Goldilocks](Goldilocks.lean) derive the classical total variation bound.
+`Hider.mask_distance` combines them assuming field laws and complete
+finite enumerations with the stated cardinalities. For one seal the distance is at most ½√(2³⁸⁴/p¹³) < 2⁻²²⁴.
+[Publish](Publish.lean) proves the bound after translating by any fixed
+digest and applying an arbitrary deterministic publication function.
+The reference retains the tag and seed, replacing the ciphertext by
+an independent uniform field vector. It gives the same reference law for
+all fixed digests. The distance between any two resulting seal
+distributions is therefore below 2⁻²²³.
+[JointSeals](JointSeals.lean) bounds two successive integer probability
+tables, assuming common denominators, fresh conditional laws and the
+single-publication bound at every first output. This permits a sequential hybrid
+even for a digest chosen from the earlier view. The sum of the two
+bounds is below 2⁻²²³ **before** conditioning on any transcript-dependent
+acceptance. This is a bound on replacing the two hidden digest masks.
+It does not assume a uniform SHA output. It excludes publication of
+coins, openings or other data computed directly from those coins.
+
+For two parents, `two_parents` applies the same argument to two
+pairs of seals. The conditional bound on the second pair must hold
+given each first pair. The distance to the joint reference is then
+below 2⁻²²². This requires fresh coins for every new commitment.
+Reusing a previously fixed seal is deterministic and supplies no new
+independent draw.
+
+The lemma `condition` accounts for a common accept event. Write n
+for each total mass and a, b for the positive accepted masses of
+the real and reference distributions. Splitting the absolute deviation
+over accepted and rejected outcomes bounds the distance between
+the conditional laws by n/b times the original distance. Thus
+`accepted_pairs` gives a bound below 2⁻²²¹ **if** the reference
+acceptance probability is at least one half. The proof neither
+establishes that probability for this wallet nor models the leakage
+of retries or the rest of a recursive proof.
+
+In this ideal replacement the two compressed seals can be sampled
+without the vector digests. With the cubics and other inputs fixed
+the first five point draws are then independent of the new block.
+Later choices may depend on its δ. The fixed-cubic theorem applies
+under its stated correspondence and guard hypotheses. The counting
+lemmas do not prove a simulation of the whole payment, binding in
+the quantum setting, recursive composition or opening soundness.
+
 ## Sampling and source arithmetic
 
-The [staged sampler](../sizing.patch) uses five calls for 346 round and
-wire words, 92 encoding words, eight cubic words and two eight-word
-routing salts. Each call requests 12 extra 64-bit words. It takes the
+The [staged sampler](../sizing.patch) uses seven calls for 346 round and
+wire words, 110 encoding words, eight cubic words, two groups of 41
+commitment words and two eight-word routing salts. Each call requests 12 extra 64-bit words. It takes the
 first requested number below p and fails on exhaustion.
 [Sampling](Sampling.lean) proves that every canonical output vector
 has the same positive number of input tapes. The bijection preserves
@@ -108,15 +217,16 @@ the entire acceptance pattern. Uniformity conditional on success requires
 equiprobable tapes. Independence across calls requires independent tapes. With ideal
 uniform source bytes, failure of any call requires 13 rejected positions
 among at most 358. PairCount checks the union bound
-5 · 358¹³ · ((2⁶⁴−p)/2⁶⁴)¹³ < 2⁻³⁰⁰.
+7 · 358¹³ · ((2⁶⁴−p)/2⁶⁴)¹³ < 2⁻³⁰⁰.
 The actual randomness source remains an implementation assumption.
 
 [Source](Source.lean) checks canonical splitting, local Boolean and
 carry identities, the complement update and compression counts. It
 does not formalize the full Rust SHA implementation. The inner X input
-needs 65,537 SHA-384 blocks and the late input needs 262,145. With
-3,160 custom gates per block, directly repeating both hashes for two
-parents would add 2,070,950,240 such gates before input packing.
+needs 65,537 SHA-384 blocks and the late input needs 262,145.
+Each compressed commitment adds two blocks for its tag and three for
+the final hash. At 3,160 gates per block, directly repeating all these
+hashes for two parents would add 2,071,013,440 gates before input packing.
 This count rules out that specific replay in 32,768 rows.
 
 ## Claim and one round
@@ -284,7 +394,8 @@ pad assignment. The guarded challenges and a right inverse for the
 [TerminalJoint](../../point/formal/TerminalJoint.lean).
 
 Let p denote the base-field order and let the extension have order p².
-The ideal experiment uses every assignment to the 346 outer and 92
+The earlier counting experiment fixes any additional block words and
+uses every assignment to the 346 outer and 92
 point mask words once at a common fixed prefix. The 112 coefficient,
 53 wire and 39 point messages occupy 204 extension words. For one
 retained transcript there are p¹⁶ choices of the omitted words and
@@ -309,3 +420,43 @@ does not derive independence after committing to the pads or sampling
 from the actual hash transcript. It proves neither end-to-end hiding
 nor authentication of a private tensor. Rust correspondence also
 requires the selector degree premise and the stated encoding maps.
+
+## Joint count with both masked evaluations
+
+[JointView](JointView.lean) counts the 204 visible quadratic words
+together with the evaluations of X and V at u, v and τ. These six
+evaluations occupy 16 base coordinates. Fix the eight cubic pads and
+both independent reference seals. The prefix, block placement and
+selection must satisfy `Valid` and `Compatible`. In particular, at the
+specified transcript the low fold must be common to all histories.
+Substituting block words with the same fold must preserve membership
+in that transcript. The ranks must hold on every retained history.
+The remaining draws and offsets can depend on that history and fold.
+
+With the 18 extra block words there are p⁴⁵⁶ draws. In a retained
+transcript, one valid matrix gives a representative block for each
+of the p² values of δ. For any representative the earlier count gives
+p³⁰ histories. For each such history there is exactly one block in
+its fiber giving the specified X and V. Thus there are p³² draws per
+retained joint view and zero for rejected transcripts. This counts
+the existing low fold once, without introducing a new random draw.
+U follows from the equations in each history. The count does not
+treat U as eight more freely chosen coordinates.
+
+[Aligned](Aligned.lean) proves the transcript condition in the
+[adaptive terminal model](../../point/formal/TerminalAdaptive.lean).
+It assumes that changing the block leaves the outer tape and other
+entries unchanged. Inside one zero-weight block, the private table
+is a fixed baseline plus 18 single-slot additions. The selection
+uses the same embedding and low basis weights. The first five pairs
+of coefficients agree because their public weights vanish throughout
+the block. Its two folded tables then agree at every address if δ
+agrees. A candidate tape fixes its own challenge path, so the
+substitution preserves the event of hitting that tape even under
+adaptive challenges. This supplies `Compatible` under the table and
+rank hypotheses of `Geometry`.
+
+These statements do not verify the Rust embedding or the order of
+every Fiat–Shamir input. Privacy for an actual opening would also
+need to account for the commitment coins, additional proof messages,
+rejections, retries and the recursive use of these data.

@@ -166,7 +166,7 @@ class ProvenanceTests(unittest.TestCase):
 
     def test_wallet_selection_must_match(self):
         self.manifest()
-        for name, other in (("MOBILE_SDK_WALLET_RUNTIME_AUTHORITY", "cbsi-release-v1"),
+        for name, other in (("MOBILE_SDK_WALLET_RUNTIME_AUTHORITY", "boi-taira-v1"),
                             ("MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX", "2" * 64)):
             with self.subTest(name=name):
                 self.assert_refused(f"{name}={WALLET[name]}, not {other}", **{name: other})
@@ -361,7 +361,7 @@ class SimulatorDebugTests(unittest.TestCase):
             (repo / native_source).write_bytes(original + b"// uncommitted edit\n")
             rejected(f"native sources changed since the simulator bridge was built: {native_source}")
             (repo / native_source).write_bytes(original)
-            env["MOBILE_SDK_WALLET_RUNTIME_AUTHORITY"] = "cbsi-release-v1"
+            env["MOBILE_SDK_WALLET_RUNTIME_AUTHORITY"] = "boi-taira-v1"
             rejected("was built with MOBILE_SDK_WALLET_RUNTIME_AUTHORITY=application-release-v1")
             env.update(WALLET)
             commit(repo, env)

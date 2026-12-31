@@ -37,6 +37,12 @@ transport's exact catalog closure. The request also selects:
 - The actual Apple signed application identifier and App Attestation root DER.
 - Explicit regulatory controls and enrollment lifetimes.
 - Independent session authorities, app scope, HTTPS origin/path and roles.
+  `apple_client_app` names the Apple app as that authority's tokens do: the whole
+  App ID, which is the default, or its bundle ID alone.
+- The enrollment issuer certificate: either one request-level
+  `enrollment_certificate` for every session authority, or one
+  `enrollment_certificate` in each authority. Authorities that name their own use
+  distinct issuer keys. A request never mixes the two.
 - The actual bridge ABI from the selected native artifact.
 
 It emits typed platform policies/templates, `wallet-runtime.json`,
