@@ -36,6 +36,13 @@ const DIFFERENCES: [[&str; 2]; 4] = [
     // the next block's time triggers start from this header's creation time.
     let latest_block_header = if emergency_fast {
         None
+    } else if let Some(approval) = kura
+        .verified_adoption()
+        .filter(|approval| approval.record().height == restored_height)
+    {
+        // The tip restore checked this ledger header against the original durable
+        // journal. Never ask the current body decoder to read the predecessor's H.
+        Some(*approval.checkpoint_header())
     } else if kura.checkpoint_prefix_height() == Some(restored_height) {
         let hashes = block_hashes.view();
         let portable = kura

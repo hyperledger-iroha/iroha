@@ -47,8 +47,8 @@ pub(crate) use execution::authenticate_successor_context;
 #[cfg(feature = "taira-cut")]
 pub(crate) use execution::compare_cut_successor_context;
 pub(crate) use execution::{
-    boundary_capture_attempt_error, compare_portable_successor_context, compare_successor_context,
-    require_successor_cut,
+    approved_parent_schedule, boundary_capture_attempt_error, compare_approved_successor_context,
+    compare_portable_successor_context, compare_successor_context, require_successor_cut,
 };
 mod retained;
 #[cfg(any(test, feature = "iroha-core-tests"))]

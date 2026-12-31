@@ -355,7 +355,7 @@ async fn an_archive_without_its_checkpoint_keeps_the_refusal_of_kura() {
     let error = sut.status().await.unwrap_err();
     assert!(
         matches!(&error, StatusSnapshotError::HistoryRead(text)
-            if text.contains("Taira predecessor bodies require the authenticated archive reader")),
+            if text.contains("predecessor bodies require the authenticated archive reader")),
         "{error:?}"
     );
     assert_eq!(sut.telemetry.metrics.block_height.get(), 0);

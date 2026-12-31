@@ -127,7 +127,7 @@
   "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn admit(": "45bb3df09c77b939d0e1e38ac911cb555d3f54d1ce046160da77ee61d66ffd6b",
   "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn finding_matches(": "ebf03559996ec71b65daf65a9581dfc9dd49d42567717fe18f2afbf758763d7a",
   "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn qualified(": "5b243172c5a9d99abb61171dec8c5a26b7918ed16619f3a2433693cb665df23a",
-  "crates/iroha_core/src/governance/economic_authority/lineage.rs::pub(super) fn attempt_of<'a>(": "25a7c47580579364729c09f2f27f9068ce5a05faacc52d3dd38dc8f72c96f5a9",
+  "crates/iroha_core/src/governance/economic_authority/lineage.rs::pub(super) fn attempt_of(": "cdae9366778f9458f1f6e1ee3d2e0fb5397e154ec48a36b2fa4917aabd1d866a",
   "crates/iroha_core/src/governance/economic_authority/lineage.rs::pub(super) fn check_proposer(": "91bac6a212d51759b4e26feafcd5e818174c49f624fa6d1b0161560e5d76c485",
   "crates/iroha_core/src/governance/economic_authority/offices.rs::pub(super) fn check(": "f4de3b372b2da65d48284392dd26c42a381bff624b11ffb51f42036b394f6b83",
   "crates/iroha_core/src/governance/economic_authority/offices.rs::pub(super) fn check_kept(": "1dc403508bfaeea77f73bb164716094bfc2927502a748fdca6fcf9a38deec45e",

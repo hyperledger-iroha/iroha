@@ -1,4 +1,4 @@
-//! DA index hydration on a store adopted from the original Taira network.
+//! DA index hydration on the original Taira archive and a certificate-approved prefix.
 
 use super::*;
 use crate::{
@@ -14,6 +14,82 @@ fn adopted(startup: Startup) -> AdoptedTairaStore {
         startup,
         anchored: true,
     })
+}
+
+#[test]
+fn adopted_checkpoint_da_hydrates_only_the_authenticated_suffix() {
+    use crate::{
+        state::native_execution_tip::adoption_fixture,
+        sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
+    };
+    use iroha_data_model::{
+        da::{
+            commitment::{DaCommitmentRecord, DaProofScheme},
+            types::{BlobDigest, StorageTicketId},
+        },
+        sorafs::pin_registry::ManifestDigest,
+    };
+    let mut world = World::new();
+    crate::runtime::keyed_state::install_for_test(&mut world);
+    let mut chain = CertifiedTestChain::start(TestChainConfig::new(world, 1_000)).unwrap();
+    chain.commit(Vec::new());
+    chain.commit(Vec::new());
+    let certificate = adoption_fixture::certificate(&chain);
+    let record = certificate.record;
+    let approval = certificate
+        .verify(record.network, &record.id().unwrap())
+        .unwrap();
+    chain.commit(Vec::new());
+    chain.kura().install_verified_adoption(approval).unwrap();
+    let state = chain.state();
+    let mut hashes: Vec<_> = state.block_hashes.view().iter().copied().collect();
+    assert_eq!(hashes.len(), 4);
+    assert_eq!(state.archived_heights_without_da(&hashes).unwrap(), 3);
+
+    // A cursor from the predecessor installation has no authority to introduce an
+    // unsigned commitment when the entire approved prefix has no DA hashes.
+    let nexus = state.nexus_snapshot();
+    let mut journal =
+        DaShardCursorJournal::new(&nexus.lane_config, state.da_shard_cursor_journal_path());
+    let stale = DaCommitmentRecord::new(
+        LaneId::SINGLE,
+        1,
+        1,
+        BlobDigest::new([1; 32]),
+        ManifestDigest::new([2; 32]),
+        DaProofScheme::SorafsPorBlake3,
+        BlobDigest::new([3; 32]),
+        None,
+        Default::default(),
+        StorageTicketId::new([4; 32]),
+        iroha_crypto::Signature::try_from_bytes(&[0x11; 64]).unwrap(),
+    );
+    journal.record_commitment(record.height, &stale).unwrap();
+    journal.persist().unwrap();
+    state.rewind_da_indexes_to_height(record.height).unwrap();
+    assert!(state.da_shard_cursors.read().is_empty());
+    state
+        .rewind_da_indexes_to_height(record.height + 1)
+        .unwrap();
+    assert!(state.da_indexes_ready_for_proposal());
+
+    // A changed State and a changed durable journal cannot agree with each other
+    // in place of the approved intermediate header.
+    hashes[1] = hashes[0];
+    replace_archived_hash(chain.kura(), 2, hashes[1]);
+    for error in [
+        state.archived_heights_without_da(&hashes).unwrap_err(),
+        state
+            .rewind_da_indexes_to_height(record.height + 1)
+            .unwrap_err(),
+    ] {
+        assert!(matches!(
+            error,
+            DaIndexHydrationError::Completed(DaIndexHydrationFailure::BlockHashMismatch {
+                height, ..
+            }) if height.get() == 2
+        ));
+    }
 }
 
 #[test]

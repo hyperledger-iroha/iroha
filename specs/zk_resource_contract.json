@@ -22624,16 +22624,16 @@
               "ROUNDS": "FULL_ROUNDS + PARTIAL_ROUNDS"
             },
             "term_of": {
-              "ROUNDS": [
-                "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs: EQUATIONS",
-                "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs: ROWS",
-                "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs: EQUATIONS"
-              ],
               "FULL_ROUNDS": [
                 "crates/fastpq_prover/src/state_commitment_prototypes/poseidon2.rs: ROUNDS"
               ],
               "PARTIAL_ROUNDS": [
                 "crates/fastpq_prover/src/state_commitment_prototypes/poseidon2.rs: ROUNDS"
+              ],
+              "ROUNDS": [
+                "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs: EQUATIONS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs: ROWS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs: EQUATIONS"
               ]
             }
           },
@@ -22698,16 +22698,16 @@
               "ROUNDS": "FULL_ROUNDS + PARTIAL_ROUNDS"
             },
             "term_of": {
-              "ROUNDS": [
-                "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs: EQUATIONS",
-                "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs: ROWS",
-                "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs: EQUATIONS"
-              ],
               "FULL_ROUNDS": [
                 "crates/iroha_pasta/src/poseidon/mod.rs: ROUNDS"
               ],
               "PARTIAL_ROUNDS": [
                 "crates/iroha_pasta/src/poseidon/mod.rs: ROUNDS"
+              ],
+              "ROUNDS": [
+                "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs: EQUATIONS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs: ROWS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs: EQUATIONS"
               ]
             }
           },
@@ -31537,16 +31537,6 @@
         "exprs": {
           "SAMPLES": "16"
         }
-      },
-      {
-        "path": "crates/iroha_config/src/parameters/defaults.rs",
-        "reason": "Largest record in the durable authorization store of the Bootle-Lantern issuer, a node-local service. The configuration parser multiplies it by the record count to check the byte budget of that store. It never meets a transaction, proof or block.",
-        "symbols": [
-          "MAX_RECORD_BYTES"
-        ],
-        "exprs": {
-          "MAX_RECORD_BYTES": "3_310"
-        }
       }
     ],
     "literals": {
@@ -37055,13 +37045,14 @@
           ]
         },
         {
-          "reason": "The producer finance book admits draw periods at offsets 0 through 255 and tracks at most 1,024 distinct credit clusters. These are capacities of an individual economic State record. The enclosing transaction and any proof retain their separate limits.",
+          "reason": "The producer finance book admits draw periods at offsets 0 through 255 and tracks at most 1,024 producers and at most 1,024 distinct credit clusters. These are capacities of an individual economic State record. The enclosing transaction and any proof retain their separate limits.",
           "files": [
             {
               "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs",
               "sites": {
                 "index >= 256": 1,
-                "next.clusters.len() > 1024": 1
+                "next.clusters.len() > 1024": 1,
+                "self.producers.len() > 1024": 1
               }
             }
           ]

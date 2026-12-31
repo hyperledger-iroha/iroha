@@ -124,6 +124,9 @@ fn observe_committee<W: WorldReadOnly>(
             native_execution_tip::RestoredCertifiedBlock::Taira(block) => {
                 progress.observe_taira(block)
             }
+            native_execution_tip::RestoredCertifiedBlock::Adopted(approval) => {
+                progress.observe_adoption(approval)
+            }
         }
         .map_err(|error| committee_refusal(field, error)),
         _ => Ok(()),
@@ -1871,7 +1874,25 @@ impl KuraSeed {
         // certify, and H1 restarts from signed genesis before any cut is acquired.
         let walked = history.observes(committed_height);
         let current_world = world.view();
-        let previous_world = if walked {
+        // The imported schema starts at H. It has no H-1 native execution, hence no
+        // predecessor committee to reconstruct. A normal H+1 snapshot still checks H.
+        let adopted = self
+            .kura
+            .verified_adoption()
+            .filter(|approval| approval.record().height == committed_height);
+        if let Some(approval) = adopted
+            && (!keyed_state
+                || current_world.runtime_selection().id().map_err(|error| {
+                    native_execution_tip::TipRestoreError::History(error.to_string())
+                })? != approval.record().selection
+                || current_world.runtime_boundaries().iter().next().is_some())
+        {
+            return Err(native_execution_tip::TipRestoreError::from(
+                "import requires the approved keyed selection without an existing boundary",
+            )
+            .into());
+        }
+        let previous_world = if walked && adopted.is_none() {
             Some(world.try_block_and_revert(&self.execution_budget)?)
         } else {
             None

@@ -10,6 +10,7 @@ import pytest
 from client_test_support import (
     CANONICAL_OWNER,
     CANONICAL_OWNER_HEADER,
+    OTHER_CANONICAL_ACCOUNT,
     app_api_transaction_draft,
     canonical_hash,
 )
@@ -144,7 +145,7 @@ def test_space_directory_drafts_reject_authority_substitution_before_dispatch(
     )
     foreign_auth = ToriiCanonicalRequestAuth(
         network_id=GOVERNANCE_NETWORK_ID,
-        account_id="sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY7",
+        account_id=OTHER_CANONICAL_ACCOUNT,
         signer=lambda _message: b"signature",
         public_key=bytes(32),
     )

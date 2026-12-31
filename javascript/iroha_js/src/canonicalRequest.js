@@ -116,15 +116,11 @@ export function canonicalRequestSignatureMessage({
  * alias. I105 is rendered as lowercase canonical hex in `X-Iroha-Account`;
  * ASCII aliases are carried unchanged.
  *
- * `includePublicKeyHeader: true` also sends `X-Iroha-Public-Key`, the signing
- * key's canonical bytes (`specs/account_id_commitment.md` section 6.3). The
- * header names the key and is not signed; every other header and the signature
- * are the same with and without it. It is off by default.
- *
- * Set this option for Torii single-key authentication. The higher-level
- * `buildCanonicalJsonRequest` helper always sends the signing key.
- * @param {{accountId: string, networkId: import("./networkId.js").NetworkId, method: string, path: string, query?: string | URLSearchParams, body?: Buffer | ArrayBuffer | ArrayBufferView | string, privateKey: Buffer | ArrayBuffer | ArrayBufferView, includePublicKeyHeader?: boolean, timestampMs?: number, nonce?: string}} params
- * @returns {{ "X-Iroha-Account": string, "X-Iroha-Signature": string, "X-Iroha-Timestamp-Ms": string, "X-Iroha-Nonce": string, "X-Iroha-Public-Key"?: string }}
+ * `X-Iroha-Public-Key` carries the signing key's canonical bytes, which Torii
+ * requires for single-key authentication (`specs/account_id_commitment.md`
+ * section 6.3). The header names the key and is not part of the signed message.
+ * @param {{accountId: string, networkId: import("./networkId.js").NetworkId, method: string, path: string, query?: string | URLSearchParams, body?: Buffer | ArrayBuffer | ArrayBufferView | string, privateKey: Buffer | ArrayBuffer | ArrayBufferView, timestampMs?: number, nonce?: string}} params
+ * @returns {{ "X-Iroha-Account": string, "X-Iroha-Signature": string, "X-Iroha-Timestamp-Ms": string, "X-Iroha-Nonce": string, "X-Iroha-Public-Key": string }}
  */
 export function buildCanonicalRequestHeaders({
   accountId,
@@ -134,7 +130,6 @@ export function buildCanonicalRequestHeaders({
   query,
   body,
   privateKey,
-  includePublicKeyHeader = false,
   timestampMs = Date.now(),
   nonce = randomBytes(16).toString("hex"),
 }) {
@@ -144,9 +139,6 @@ export function buildCanonicalRequestHeaders({
   );
   if (!privateKey) {
     throw new Error("privateKey is required for canonical headers");
-  }
-  if (typeof includePublicKeyHeader !== "boolean") {
-    throw new TypeError("includePublicKeyHeader must be a boolean");
   }
   const checkedNonce = requireExactNonBlankString(nonce, "nonce", "canonical headers");
   const signatureInput = {
@@ -159,18 +151,15 @@ export function buildCanonicalRequestHeaders({
   };
   const message = canonicalRequestSignatureMessage({ networkId, ...signatureInput });
   const signature = signEd25519(message, privateKey);
-  const headers = {
+  return {
     "X-Iroha-Account": canonicalAuthAccountHeaderValue(checkedAccount),
     "X-Iroha-Signature": Buffer.from(signature).toString("base64"),
     "X-Iroha-Timestamp-Ms": String(timestampMs),
     "X-Iroha-Nonce": checkedNonce,
-  };
-  if (includePublicKeyHeader) {
-    headers[CANONICAL_REQUEST_PUBLIC_KEY_HEADER] = canonicalRequestPublicKeyHeaderValue(
+    [CANONICAL_REQUEST_PUBLIC_KEY_HEADER]: canonicalRequestPublicKeyHeaderValue(
       ed25519SigningPublicKey(privateKey),
-    );
-  }
-  return headers;
+    ),
+  };
 }
 
 /**

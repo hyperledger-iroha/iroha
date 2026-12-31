@@ -1784,8 +1784,8 @@ Combine users can call `accountTransferHistoryPublisher` for the same flow.
 
 ```swift
 let address = try AccountAddress.fromAccount(publicKey: signingKey.publicKey(), algorithm: "ed25519")
-print(try address.canonicalHex())          // 0x and 100 lowercase hex digits
-print(try address.toI105(networkPrefix: 753))
+print(address.canonicalHex())          // 0x and 100 lowercase hex digits
+print(address.toI105(networkPrefix: 753))
 ```
 
 An account ID is 50 bytes: a header, a curve byte and the BLAKE2b-384 commitment to the

@@ -235,21 +235,21 @@ test("Connect session vector fixture matches browser crypto helpers", () => {
     connectVectors.token_hashes.management,
   );
   const approval = connectVectors.approval;
-  // TODO(account-id phase 4): the vector gains the Approve key at regeneration;
-  // until then this expected-red comparison uses the vector's ML-DSA-65 key.
+  const key = { wireTag: 4, publicKey: Buffer.from(approval.account_public_key_hex, "hex") };
+  assert.equal(canonicalPublicKeyFrame(key).toString("hex"), approval.account_public_key_frame_hex);
   const preimage = approvalPreimage(
     preview,
     Buffer.from(approval.wallet_ct_hex, "hex"),
     approval.account_id,
     connectVectors.tokens.relay,
-    { wireTag: 4, publicKey: Buffer.from(approval.account_public_key_hex, "hex") },
+    key,
   );
   assert.equal(preimage.toString("hex"), approval.approve_preimage_hex);
   assert.equal(
     ml_dsa65.verify(
       Buffer.from(approval.signature_hex, "hex"),
       preimage,
-      Buffer.from(approval.account_public_key_hex, "hex"),
+      key.publicKey,
     ),
     true,
   );
@@ -2335,8 +2335,10 @@ test("browser-only Connect verifies approval and raw signature using native Tori
   const project = (networkId, baseUrl = "https://taira.sora.org") => new browser.NexusAppClient({
     baseUrl, chainDiscriminant: 753, networkId,
   }).awaitApproval({ sid: preview.sidBase64Url, appSession: session });
-  await assert.rejects(project(browser.NetworkId.parse(preview.networkId.literal)), (error) =>
-    error.code === "invalid_account_id" && error.cause?.nativeStatus === "browser_unavailable");
+  await assert.rejects(project(browser.NetworkId.parse(preview.networkId.literal)), {
+    code: "ERR_IROHA_NATIVE_BINDING",
+    nativeStatus: "browser_unavailable",
+  });
   await assert.rejects(project(browser.NetworkId.fromBytes(new Uint8Array(32).fill(3))), (error) =>
     error.code === "invalid_wallet_approval" && error.cause?.message.includes("another network"));
   await assert.rejects(project(preview.networkId, "https://other-torii.example"), (error) =>

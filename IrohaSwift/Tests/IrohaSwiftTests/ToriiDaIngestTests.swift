@@ -479,7 +479,7 @@ final class ToriiDaIngestTests: XCTestCase {
         let key = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: 0x47, count: 32))
         let address = try AccountAddress.fromAccount(publicKey: key.publicKey.rawRepresentation, algorithm: "ed25519")
         let submission = ToriiDaBlobSubmission(networkId: TestNetworkIds.canonical,
-            owner: try address.toI105(chainDiscriminant: 753), payload: Data("test".utf8), privateKey: key.rawRepresentation)
+            owner: address.toI105(chainDiscriminant: 753), payload: Data("test".utf8), privateKey: key.rawRepresentation)
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [StubURLProtocol.self]
         StubURLProtocol.handler = { _ in XCTFail("mismatched DA owner caused a POST"); throw URLError(.badURL) }
@@ -487,7 +487,7 @@ final class ToriiDaIngestTests: XCTestCase {
         let client = ToriiClient(baseURL: URL(string: "https://example.test")!,
             session: URLSession(configuration: configuration),
             localSigningContext: ToriiLocalSigningContext(networkId: submission.networkId),
-            canonicalRequestAuth: ToriiCanonicalRequestAuth(accountId: try address.toI105(chainDiscriminant: 369),
+            canonicalRequestAuth: ToriiCanonicalRequestAuth(accountId: address.toI105(chainDiscriminant: 369),
                                                            privateKey: key.rawRepresentation))
         do {
             _ = try await client.submitDaBlob(submission)

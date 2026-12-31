@@ -3232,12 +3232,11 @@ const request = await buildCanonicalJsonRequest({
 const response = await fetch(`${toriiBaseUrl}/v1/aliases/resolve`, request);
 ```
 
-`buildCanonicalJsonRequest` sends the signing key as padded standard base64 in
-`X-Iroha-Public-Key`. With `privateKey` it derives the Ed25519 key locally.
-The header leaves the signed message unchanged. Browser deployments must
-allow `X-Iroha-Public-Key` in CORS preflights. When calling the lower-level
-`buildCanonicalRequestHeaders` directly, set `includePublicKeyHeader: true`
-for Torii single-key requests.
+`buildCanonicalJsonRequest` and the lower-level `buildCanonicalRequestHeaders`
+send the signing key as padded standard base64 in `X-Iroha-Public-Key`. With
+`privateKey` they derive the Ed25519 key locally. The header leaves the signed
+message unchanged. Browser deployments must allow `X-Iroha-Public-Key` in CORS
+preflights.
 
 Canonical methods are non-empty ASCII HTTP tokens and signed paths use the
 exact root-relative ASCII wire spelling. The public header builders and the

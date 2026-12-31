@@ -7,11 +7,16 @@
 //! with an independent export of the restored destinations before proposing the
 //! adoption record. A staging image is never itself a node startup snapshot.
 
-use std::{collections::BTreeMap, io::Read, num::NonZeroU64, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Read,
+    num::NonZeroU64,
+    path::Path,
+};
 
 use iroha_claim_issuer::{
-    BurnRemark, ClaimService, FreezeAnchor, FrozenRecipients, Lookup, ServiceError, Sora2TxHash,
-    custody, validate_signing_account,
+    BurnRemark, ClaimService, FreezeAnchor, FrozenRecipients, Lookup, Remark, ServiceError,
+    Sora2TxHash, custody, validate_signing_account,
 };
 use iroha_crypto::PublicKey;
 use iroha_data_model::{
@@ -20,7 +25,9 @@ use iroha_data_model::{
     asset::{AssetBalanceScope, AssetDefinition, AssetDefinitionId, AssetId},
     crypto_admission_policy::CryptoAdmissionPolicyV1,
     runtime::{
-        adoption::{SignedAdoptionAttestationV1, verify_all_adoption_attestations},
+        adoption::certificate::{
+            AdoptionAuthorizationV1, AdoptionBoundaryFactsV1, VerifiedAdoption,
+        },
         definition::SelectionId,
         lifecycle::{AdoptionRecordV1, committee_digest},
     },
@@ -46,10 +53,61 @@ type Digest = [u8; 32];
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha::minamoto::AccessV1")]
 pub struct Access {
-    /// Control or access proof bound to the holder, scope, amount and checkpoint.
+    /// Digest of the reviewed control or access artifact.
     pub control: Digest,
     /// Proof of beneficiary and enforceable release terms for protocol custody only.
     pub release: Option<Digest>,
+    // Keep the binding from the independent proof review. Rebuilding it only
+    // after receiving the export would accept copied or misplaced references.
+    binding: Digest,
+}
+
+impl Access {
+    /// Bind the reviewed artifacts to one original holding at the certified checkpoint.
+    /// The custody owner must verify the artifacts themselves before calling this.
+    ///
+    /// # Errors
+    /// Rejects zero references or a holding that cannot be encoded canonically.
+    pub fn bind(
+        anchor: FreezeAnchor,
+        holding: &RetiredXorBalance,
+        control: Digest,
+        release: Option<Digest>,
+    ) -> Result<Self, ExchangeError> {
+        if control == [0; 32] || release == Some([0; 32]) {
+            return Err(Evidence("zero proof reference"));
+        }
+        let binding = digest(
+            b"iroha:minamoto:xor-access:v1",
+            &[
+                &anchor.network,
+                &anchor.checkpoint.to_be_bytes(),
+                &anchor.checkpoint_hash,
+                &holding.definition.aid_bytes(),
+                &holding.retired,
+                &norito::encode_canonical(&holding.scope)?,
+                &norito::encode_canonical(&holding.amount)?,
+                &control,
+                release.as_ref().map_or(&[], |proof| proof.as_slice()),
+            ],
+        );
+        Ok(Self {
+            control,
+            release,
+            binding,
+        })
+    }
+
+    fn check(
+        &self,
+        anchor: FreezeAnchor,
+        holding: &RetiredXorBalance,
+    ) -> Result<(), ExchangeError> {
+        if *self != Self::bind(anchor, holding, self.control, self.release)? {
+            return Err(Evidence("access proof binding"));
+        }
+        Ok(())
+    }
 }
 
 /// The predecessor verifier emits holdings with their independently checked access proofs.
@@ -72,9 +130,10 @@ struct SourceBurn {
     hash: Digest,
     index: u32,
     block: u64,
-    version: u64,
     amount: Numeric,
-    recipient: String,
+    // The original remark, also when it cannot be read: every verified burn is
+    // exported.
+    remark: Remark,
 }
 
 /// Successor signing rules and the operator's approved ordinary mint authority.
@@ -111,7 +170,10 @@ impl SigningPolicy {
         // Version 2 single-key burns can lack both a holding and a mapped
         // controller. A version 2 multisig reveals no members. Its registered
         // opening is mandatory at issuance, even if it has no balance here.
-        for burn in frozen.rows().filter(|burn| burn.version == 2) {
+        for burn in frozen
+            .rows()
+            .filter(|burn| matches!(burn.remark, Remark::Claim { version: 2, .. }))
+        {
             if let Lookup::Resolved(payment) = frozen.lookup(burn.hash)
                 && let iroha_claim_issuer::ClaimRecipient::SingleKey(id) = payment.recipient
             {
@@ -132,6 +194,7 @@ pub struct Export {
     anchor: FreezeAnchor,
     predecessor_world_root: Digest,
     definition: AssetDefinitionId,
+    definition_owner: Vec<u8>,
     supply: XorQuantity,
     // Independent proposed definition after re-keying, including ownership,
     // mintability, precision and the scope policy. Never infer it from read-back.
@@ -142,6 +205,8 @@ pub struct Export {
     derived_digest: Digest,
     burns: Vec<SourceBurn>,
     mints: Vec<CommittedClaim>,
+    // Approved predecessor claim signers, strictly ascending. For the report only.
+    claim_authorities: Vec<Vec<u8>>,
     reservations: Vec<ClaimStoreRecord>,
 }
 
@@ -226,11 +291,7 @@ impl Export {
         {
             return Err(Evidence("proposed XOR definition or supply"));
         }
-        super::validate_network_currency(
-            &target_definition,
-            anchor.checkpoint,
-            source.holdings.iter().map(|row| row.scope),
-        )?;
+        super::validate_network_currency(&target_definition, anchor.checkpoint)?;
         signing.check_issuer()?;
         let mut holdings = Vec::new();
         for row in source.holdings {
@@ -240,6 +301,7 @@ impl Export {
             let proof = access
                 .remove(&(row.retired.clone(), row.scope))
                 .ok_or(Evidence("missing or repeated access proof"))?;
+            proof.check(anchor, &row)?;
             holdings.push(SourceHolding {
                 owner: row.retired,
                 scope: row.scope,
@@ -259,9 +321,8 @@ impl Export {
                 hash: *burn.sora2_tx_hash.as_bytes(),
                 index: burn.burn_index,
                 block: burn.sora2_block,
-                version: burn.version,
                 amount: burn.amount.clone(),
-                recipient: burn.recipient.to_string(),
+                remark: burn.remark.as_ref().clone(),
             })
             .collect();
         let mut mints = source.mints.to_vec();
@@ -273,6 +334,7 @@ impl Export {
             anchor,
             predecessor_world_root,
             definition: source.definition.clone(),
+            definition_owner: source.definition_owner.to_vec(),
             supply: source.total.clone(),
             target_definition,
             signing,
@@ -281,6 +343,7 @@ impl Export {
             derived_digest: source.derived.sha256,
             burns,
             mints,
+            claim_authorities: source.claim_authorities.iter().cloned().collect(),
             reservations,
         })?)
     }
@@ -316,11 +379,7 @@ impl Export {
         {
             return Err(Evidence("inconsistent pinned XOR definition"));
         }
-        super::validate_network_currency(
-            &export.target_definition,
-            anchor.checkpoint,
-            export.holdings.iter().map(|row| row.scope),
-        )?;
+        super::validate_network_currency(&export.target_definition, anchor.checkpoint)?;
         let derived = DerivedInventory {
             height: anchor.checkpoint,
             count: export.derived_count,
@@ -334,21 +393,25 @@ impl Export {
                 burn_index: burn.index,
                 sora2_block: burn.block,
                 amount: burn.amount,
-                version: burn.version,
-                recipient: burn.recipient.into(),
+                remark: burn.remark.into(),
             })
             .collect::<Vec<_>>();
         let burns = VerifiedBurns::new(&burns).map_err(|_| Evidence("burn history"))?;
+        if !export
+            .claim_authorities
+            .windows(2)
+            .all(|pair| pair[0] < pair[1])
+        {
+            return Err(Evidence("claim authority order"));
+        }
+        let claim_authorities: BTreeSet<_> = export.claim_authorities.into_iter().collect();
         let mut access = BTreeMap::new();
         let mut holdings = Vec::new();
         for row in export.holdings {
             let id = rekey
                 .rekey(&row.owner)
                 .map_err(|_| Evidence("holding owner"))?;
-            if row.access.control == [0; 32]
-                || row.access.release == Some([0; 32])
-                || row.access.release.is_some() != (id.class() == AccountClass::Protocol)
-            {
+            if row.access.release.is_some() != (id.class() == AccountClass::Protocol) {
                 return Err(Evidence("control or release proof"));
             }
             let target = AssetId::with_scope(
@@ -359,26 +422,33 @@ impl Export {
             if access.insert(target, row.access).is_some() {
                 return Err(Evidence("repeated access proof"));
             }
-            holdings.push(RetiredXorBalance {
+            let holding = RetiredXorBalance {
                 retired: row.owner,
                 definition: export.definition.clone(),
                 scope: row.scope,
                 amount: row.quantity,
-            });
+            };
+            row.access.check(anchor, &holding)?;
+            holdings.push(holding);
         }
         let checkpoint = XorCheckpoint::prepare(
             XorSource {
                 height: NonZeroU64::new(anchor.checkpoint).ok_or(Evidence("zero height"))?,
                 definition: &export.definition,
+                definition_owner: &export.definition_owner,
                 total: &export.supply,
                 holdings,
                 derived: &derived,
                 burns: &burns,
                 mints: &export.mints,
+                claim_authorities: &claim_authorities,
                 reservations: &export.reservations,
             },
             rekey,
         )?;
+        if *export.target_definition.owned_by().id_bytes() != checkpoint.definition_owner {
+            return Err(XorCheckpointError::DefinitionOwner.into());
+        }
         let mapping = ClaimRekey::attested(rekey, &derived, anchor.checkpoint)
             .map_err(XorCheckpointError::Inventory)?;
         let frozen = freeze(anchor, &burns, &checkpoint.claims().exclusions, &mapping)?;
@@ -426,6 +496,12 @@ pub struct Target {
     pub claims: Vec<u8>,
     /// Archived execution evidence only. Never loaded by the issuer or ledger.
     pub rejected: Vec<CommittedClaim>,
+    /// Applied mints of other assets that carried a burn hash through the
+    /// checkpoint. Archived evidence only: they paid nobody network XOR.
+    pub other_asset_mints: Vec<CommittedClaim>,
+    /// Applied XOR mints by an authority outside the approved claim signers.
+    /// Archived for review. Each stays a payment in `claims`.
+    pub unexpected_authorities: Vec<CommittedClaim>,
 }
 
 /// Verified handoff from a ratified adoption record to the stopped ledger and
@@ -468,6 +544,25 @@ impl ApprovedTarget {
     }
 }
 
+/// Independently authenticated material for proposing a committee-signed checkpoint.
+/// The complete successor State commitment and the governance approval must come
+/// from the operator, never from a hash of just the staged XOR balances.
+#[derive(Clone, Copy)]
+pub struct AdoptionPlan<'a> {
+    /// Expected genesis identity.
+    pub network: NetworkId,
+    /// Root reproduced from the complete imported State.
+    pub imported_state_root: Digest,
+    /// Execution selection for the successor.
+    pub selection: SelectionId,
+    /// Authenticated validator set at the predecessor checkpoint.
+    pub committee: &'a [PublicKey],
+    /// Predecessor evidence the certificate verifier will authenticate.
+    pub facts: &'a AdoptionBoundaryFactsV1,
+    /// Independently verified approval of the import and checkpoint.
+    pub approval: Digest,
+}
+
 /// A complete candidate, still lacking target read-back and governance approval.
 pub struct PreparedImport {
     checkpoint: XorCheckpoint,
@@ -481,10 +576,17 @@ pub struct PreparedImport {
 }
 
 impl PreparedImport {
+    /// Inspect every remapped balance by State key and check the independent
+    /// total, including scoped holdings that prevent a usable target.
+    #[must_use]
+    pub fn audited_balances(&self) -> &crate::xor_balances::XorBalances {
+        self.checkpoint.balances()
+    }
+
     /// Build the stopped ledger and issuer writers' input from pinned sources only.
     ///
     /// # Errors
-    /// Rejects a different definition or stored supply before writing anything.
+    /// Rejects scoped holdings, a different definition or a different stored supply.
     pub fn target(&self) -> Result<Target, ExchangeError> {
         let definition = self.target_definition.clone();
         let snapshot = &self.checkpoint;
@@ -516,26 +618,23 @@ impl PreparedImport {
                 .collect(),
             claims: self.frozen.as_bytes().to_vec(),
             rejected: snapshot.claims().rejected.clone(),
+            other_asset_mints: snapshot
+                .claims()
+                .exclusions
+                .consumed()
+                .other_asset_mints()
+                .to_vec(),
+            unexpected_authorities: snapshot.claims().unexpected.clone(),
         })
     }
 
-    /// Produce the proposed record only from a complete read-back. The successor
-    /// root comes from the restored State commitment, never a hash of this subset.
+    /// Produce the evidence digest to put before governance. The digest
+    /// binds the pinned source, checked account mapping, frozen claims and
+    /// complete independently reconstructed target. No approval is assumed.
     ///
     /// # Errors
-    /// A changed scope, quantity, controller, access receipt, claim or checkpoint refuses approval.
-    pub fn reconcile(
-        &self,
-        readback: &Target,
-        network: NetworkId,
-        imported_state_root: Digest,
-        selection: SelectionId,
-        committee: &[PublicKey],
-    ) -> Result<AdoptionRecordV1, ExchangeError> {
-        let anchor = self.frozen.anchor();
-        if *network.as_bytes() != anchor.network || imported_state_root == [0; 32] {
-            return Err(Evidence("target network or root"));
-        }
+    /// Refuses any discrepancy in balances, access proofs, controllers or claims.
+    pub fn reconcile_evidence(&self, readback: &Target) -> Result<Digest, ExchangeError> {
         if readback.signing != self.signing {
             return Err(Evidence("successor signing policy or issuer"));
         }
@@ -560,22 +659,56 @@ impl PreparedImport {
         {
             return Err(Evidence("custody read-back"));
         }
+        let expected = self.target()?;
+        if readback.rejected != expected.rejected
+            || readback.other_asset_mints != expected.other_asset_mints
+            || readback.unexpected_authorities != expected.unexpected_authorities
+        {
+            return Err(Evidence("claim execution evidence"));
+        }
         // Compare canonical bytes rather than identifier equality. A change
         // to the definition's owner or mint policy need not change its ID.
         let wire = norito::encode_canonical(readback)?;
-        let expected = self.target()?;
         if norito::encode_canonical(&expected)? != wire {
             return Err(Evidence("noncanonical target"));
         }
-        let authorization = digest(
-            b"iroha:minamoto:xor-adoption:v1",
-            &[
-                &self.source,
-                &self.mapping_digest,
-                &self.frozen.digest(),
-                &wire,
-            ],
-        );
+        Ok(self.import_evidence(&wire))
+    }
+
+    /// Produce the proposed record only from a complete read-back. The successor
+    /// root comes from the restored State commitment, never a hash of this subset.
+    ///
+    /// # Errors
+    /// A changed scope, quantity, controller, access receipt, claim or checkpoint refuses approval.
+    pub fn reconcile(
+        &self,
+        readback: &Target,
+        plan: AdoptionPlan<'_>,
+    ) -> Result<(AdoptionRecordV1, AdoptionAuthorizationV1), ExchangeError> {
+        let AdoptionPlan {
+            network,
+            imported_state_root,
+            selection,
+            committee,
+            facts,
+            approval,
+        } = plan;
+        let anchor = self.frozen.anchor();
+        if *network.as_bytes() != anchor.network || imported_state_root == [0; 32] {
+            return Err(Evidence("target network or root"));
+        }
+        if !iroha_model_base::topology::is_valid_committee_size(committee.len())
+            || committee.iter().collect::<BTreeSet<_>>().len() != committee.len()
+        {
+            return Err(Evidence("checkpoint committee"));
+        }
+        let authorization = AdoptionAuthorizationV1 {
+            boundary: facts
+                .digest()
+                .map_err(|_| Evidence("checkpoint boundary"))?,
+            import_evidence: self.reconcile_evidence(readback)?,
+            approval,
+        };
         let record = AdoptionRecordV1 {
             network,
             height: anchor.checkpoint,
@@ -584,59 +717,57 @@ impl PreparedImport {
             imported_state_root,
             committee: committee_digest(committee).map_err(|_| Evidence("checkpoint committee"))?,
             selection,
-            authorization,
+            authorization: authorization
+                .digest()
+                .map_err(|_| Evidence("adoption authorization"))?,
         };
         if record.height == u64::MAX || record.authorization == [0; 32] {
             return Err(Evidence(
                 "adoption requires a successor and a nonzero evidence digest",
             ));
         }
-        Ok(record)
+        Ok((record, authorization))
     }
 
-    /// Reconstruct a clean target from the durable publication. Approval must
-    /// come from authenticated governance State. Also verify every adopting
-    /// member's statement. A matching file alone cannot authorize adoption.
+    fn import_evidence(&self, wire: &[u8]) -> Digest {
+        digest(
+            b"iroha:minamoto:xor-adoption:v1",
+            &[
+                &self.source,
+                &self.mapping_digest,
+                &self.frozen.digest(),
+                wire,
+            ],
+        )
+    }
+
+    /// Require a verified certificate against the independently pinned record ID.
+    /// Match the complete governance-bound preimage and staged bytes before
+    /// provisioning the issuer. This reader cannot install a node trust anchor.
     ///
     /// # Errors
     /// Missing or changed approval, unreadable file or incomplete committee coverage.
     pub fn reopen(
         &self,
         path: &Path,
-        approved: &AdoptionRecordV1,
-        committee: &[PublicKey],
-        signatures: &[SignedAdoptionAttestationV1],
+        approved: &VerifiedAdoption,
     ) -> Result<ApprovedTarget, ExchangeError> {
-        // Governance authenticates the record separately. This offline reader
-        // cannot install an anchor or authorize a node to adopt the checkpoint.
-        let record = *approved;
-        if record.authorization == [0; 32] {
-            return Err(Evidence("missing approval evidence"));
-        }
-        verify_all_adoption_attestations(&record, committee, signatures)
-            .map_err(|_| Evidence("adoption attestations"))?;
+        let record = *approved.record();
+        let authorization = *approved.authorization();
         let bytes = iroha_fs::read_private(path, custody::frame_limit::<Target>())?;
-        let expected = digest(
-            b"iroha:minamoto:xor-adoption:v1",
-            &[
-                &self.source,
-                &self.mapping_digest,
-                &self.frozen.digest(),
-                &bytes,
-            ],
-        );
-        if expected != record.authorization {
+        if self.import_evidence(&bytes) != authorization.import_evidence {
             return Err(Evidence("unapproved target bytes"));
         }
         let target: Target = norito::decode_canonical(bytes.as_slice())?;
-        if self.reconcile(
-            &target,
-            record.network,
-            record.imported_state_root,
-            record.selection,
-            committee,
-        )? != record
-        {
+        let plan = AdoptionPlan {
+            network: record.network,
+            imported_state_root: record.imported_state_root,
+            selection: record.selection,
+            committee: approved.committee(),
+            facts: approved.facts(),
+            approval: authorization.approval,
+        };
+        if self.reconcile(&target, plan)? != (record, authorization) {
             return Err(Evidence("approval differs from the reproduced record"));
         }
         // Use the pin reproduced from the authenticated export. Never derive

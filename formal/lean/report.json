@@ -22727,7 +22727,7 @@
     "crates/iroha_core/src/governance/economic_authority/roll.rs::pub(crate) fn register_first_draw(",
     "crates/iroha_core/src/governance/economic_authority/roll.rs::pub(crate) fn confirmation_voters(",
     "crates/iroha_core/src/governance/parliament_anonymous/world_pass.rs::fn apply_close(",
-    "crates/iroha_core/src/governance/economic_authority/lineage.rs::pub(super) fn attempt_of<'a>(",
+    "crates/iroha_core/src/governance/economic_authority/lineage.rs::pub(super) fn attempt_of(",
     "crates/iroha_core/src/governance/economic_authority/roll.rs::pub(super) fn first_assembly<'a>(",
     "crates/iroha_core/src/governance/economic_authority/roll.rs::fn taken<'a>(",
     "crates/iroha_core/src/governance/economic_authority/roll.rs::fn roll_of<'a>(",

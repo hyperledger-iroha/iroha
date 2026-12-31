@@ -78,7 +78,7 @@ final class NoritoRpcDenseFixtureTests: XCTestCase {
             XCTAssertEqual(payload.metadata, descriptor.metadata, name)
             let authority = try AccountIdCodec.decode(payload.authority, layout: .dense)
             XCTAssertEqual(
-                try authority.toI105(networkPrefix: Self.networkPrefix),
+                authority.toI105(networkPrefix: Self.networkPrefix),
                 descriptor.authority,
                 name
             )
@@ -151,7 +151,7 @@ final class NoritoRpcDenseFixtureTests: XCTestCase {
             XCTAssertNotEqual(compact.signature, inspected.signature, name)
             XCTAssertEqual(
                 try AccountIdCodec.decode(compact.payload.authority).canonicalBytes(),
-                try authority.canonicalBytes(),
+                authority.canonicalBytes(),
                 name
             )
             XCTAssertEqual(compact.payload.feePayment, try descriptor.feePayment.compactNorito(), name)
@@ -421,7 +421,7 @@ final class NoritoRpcDenseFixtureTests: XCTestCase {
                 Data(hexString: XCTUnwrap(item["account_id_payload_hex"] as? String))
             )
             let address = try AccountAddress.parseEncoded(literal, expectedPrefix: Self.networkPrefix)
-            let id = try address.canonicalBytes()
+            let id = address.canonicalBytes()
 
             // The current layouts write the same bytes.
             XCTAssertEqual(address.noritoAccountIdPayload(), compact, name)

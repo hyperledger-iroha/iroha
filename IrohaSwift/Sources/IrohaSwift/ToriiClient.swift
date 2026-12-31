@@ -192,7 +192,7 @@ func exactCanonicalToriiAccountAddress(
         raw,
         expectedPrefix: chainDiscriminant
     )
-    let canonical = try address.toI105(networkPrefix: chainDiscriminant)
+    let canonical = address.toI105(networkPrefix: chainDiscriminant)
     guard canonical.utf8.elementsEqual(raw.utf8) else {
         throw AccountAddressError.unsupportedAddressFormat
     }
@@ -220,7 +220,7 @@ fileprivate func normalizeToriiAccountIdQueryValue(_ raw: String, field: String)
         )
     }
     if let canonical = try? exactCanonicalToriiAccountAddress(exact) {
-        return try canonical.address.toI105(
+        return canonical.address.toI105(
             networkPrefix: canonical.chainDiscriminant
         )
     }
@@ -257,7 +257,7 @@ fileprivate func normalizeToriiParticipantQueryValue(_ raw: String, field: Strin
         return try normalizeToriiAccountAliasLiteral(trimmed, field: field)
     }
     if let canonical = try? exactCanonicalToriiAccountAddress(trimmed) {
-        return try canonical.address.toI105(
+        return canonical.address.toI105(
             networkPrefix: canonical.chainDiscriminant
         )
     }
@@ -3768,7 +3768,6 @@ public enum ToriiAccountOnboardingReceiptVerifier {
         authority: AccountAddress
     ) throws -> AuthorityKey {
         let built: Data
-        let named: Data
         let key: AuthorityKey
         do {
             let parsed = try ToriiIdentifierReceiptVerifier.parsePublicKey(literal)
@@ -3795,12 +3794,7 @@ public enum ToriiAccountOnboardingReceiptVerifier {
         } catch {
             throw ToriiAccountOnboardingReceiptVerificationError.invalidAuthorityPublicKey
         }
-        do {
-            named = try authority.canonicalBytes()
-        } catch {
-            throw ToriiAccountOnboardingReceiptVerificationError.invalidAuthority
-        }
-        guard built == named else {
+        guard built == authority.canonicalBytes() else {
             throw ToriiAccountOnboardingReceiptVerificationError.authorityPublicKeyMismatch
         }
         return key
@@ -24764,7 +24758,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                 "canonicalAuth.accountId must be an exact canonical I105 account id."
             )
         }
-        guard try principal.address.toI105(networkPrefix: principal.chainDiscriminant)
+        guard principal.address.toI105(networkPrefix: principal.chainDiscriminant)
                 == canonicalAuth.accountId else {
             throw ToriiClientError.invalidPayload(
                 "canonicalAuth.accountId must retain its exact network prefix."
@@ -25362,11 +25356,11 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         let canonicalPrincipal: String
         do {
             let parsedAuthority = try exactCanonicalToriiAccountAddress(authority)
-            canonicalAuthority = try parsedAuthority.address.toI105(
+            canonicalAuthority = parsedAuthority.address.toI105(
                 networkPrefix: parsedAuthority.chainDiscriminant
             )
             let parsedPrincipal = try exactCanonicalToriiAccountAddress(canonicalAuth.accountId)
-            canonicalPrincipal = try parsedPrincipal.address.toI105(
+            canonicalPrincipal = parsedPrincipal.address.toI105(
                 networkPrefix: parsedPrincipal.chainDiscriminant
             )
         } catch {
