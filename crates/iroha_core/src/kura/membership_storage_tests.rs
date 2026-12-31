@@ -425,7 +425,6 @@ fn post_write_metadata_failure_recovers_only_its_exact_original_pending_request(
     use std::{
         io::{Seek as _, SeekFrom, Write as _},
         sync::mpsc,
-        time::Duration,
     };
 
     for (corrupt, grow) in [(false, false), (true, false), (false, true)] {
@@ -510,7 +509,7 @@ fn post_write_metadata_failure_recovers_only_its_exact_original_pending_request(
         });
         assert_eq!(
             receive
-                .recv_timeout(Duration::from_secs(30))
+                .recv_timeout(crate::unit_test_support::HANG_LIMIT)
                 .expect("actual disk scan must finish during owned uncertainty")
                 .expect("scan counts actual materialized bytes"),
             before + if grow { 368 } else { 184 },

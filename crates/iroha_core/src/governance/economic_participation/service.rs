@@ -70,7 +70,7 @@ struct ServiceTotals {
     ordinary: CohortV1,
     before_seal: u16,
     after_seal: u16,
-    alternate_paid: u64,
+    alternates: CohortV1,
 }
 
 impl ServiceTotals {
@@ -78,13 +78,15 @@ impl ServiceTotals {
         if floor < 2 || self.prepaid.invited < floor || self.ordinary.invited < floor {
             return Err(Error::Capacity);
         }
-        let substitutes = u32::from(self.before_seal) + u32::from(self.after_seal);
+        if self.before_seal.checked_add(self.after_seal) != Some(self.alternates.invited) {
+            return Err(Error::Evidence);
+        }
         Ok(ParticipationReportV1 {
             prepaid: self.prepaid,
             ordinary: self.ordinary,
             before_seal: self.before_seal,
             after_seal: self.after_seal,
-            alternate_paid: (substitutes >= u32::from(floor)).then_some(self.alternate_paid),
+            alternates: (self.alternates.invited >= floor).then_some(self.alternates),
         })
     }
 }
@@ -173,12 +175,8 @@ impl Trial {
             match invite.arm {
                 Arm::Advance => invite.tally(&mut report.prepaid)?,
                 Arm::Ordinary => invite.tally(&mut report.ordinary)?,
-                Arm::Alternate => {
-                    report.alternate_paid = report
-                        .alternate_paid
-                        .checked_add(invite.paid)
-                        .ok_or(Error::Overflow)?
-                }
+                Arm::Alternate if invite.invited => invite.tally(&mut report.alternates)?,
+                Arm::Alternate => (),
             }
         }
         Ok(report)
@@ -275,20 +273,16 @@ impl Trial {
         let report = self.totals()?;
         if report.before_seal != self.before
             || report.after_seal != self.after
-            || u32::from(self.before) + u32::from(self.after) > u32::from(t.alternates)
+            || self.before.checked_add(self.after) != Some(report.alternates.invited)
+            || report.alternates.invited > t.alternates
             || ((report.prepaid.invited != 0 || report.ordinary.invited != 0)
                 && (report.prepaid.invited != t.invitations / 2
                     || report.ordinary.invited != t.invitations - t.invitations / 2))
         {
             return Err(Error::Evidence);
         }
-        for group in [report.prepaid, report.ordinary] {
-            if u32::from(group.available) + u32::from(group.declined) > u32::from(group.invited)
-                || group.attended > group.available
-                || group.completed > group.attended
-                || group.unanswered > group.departed
-                || u32::from(group.completed) + u32::from(group.departed)
-                    > u32::from(group.available)
+        for group in [report.prepaid, report.ordinary, report.alternates] {
+            if !group.consistent()
                 || group.paid
                     > cost
                         .checked_mul(u64::from(group.invited))
@@ -301,7 +295,7 @@ impl Trial {
             .prepaid
             .paid
             .checked_add(report.ordinary.paid)
-            .and_then(|n| n.checked_add(report.alternate_paid))
+            .and_then(|n| n.checked_add(report.alternates.paid))
             .ok_or(Error::Overflow)?;
         let total = if self.funder.is_some() {
             t.prefunding()?

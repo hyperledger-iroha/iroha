@@ -289,6 +289,13 @@ impl<'a> CanonicalHistorySource<'a> {
     /// Resolve a committed header hash from the immutable WSV journal.
     #[must_use]
     pub fn block_height_by_hash(&self, hash: HashOf<BlockHeader>) -> Option<NonZeroUsize> {
+        // Kura's index is node-local and may be incomplete, so it only says where to look first.
+        // The answer always comes from the journal.
+        if let Some(height) = self.kura.get_block_height_by_hash(hash)
+            && self.block_hashes.get(height.get() - 1) == Some(&hash)
+        {
+            return Some(height);
+        }
         self.block_hashes
             .iter()
             .position(|candidate| *candidate == hash)

@@ -158,8 +158,11 @@ async fn execute_bounded_proof_query(
             ));
         }
     };
-    let verified =
-        routing::verify_signed_query_request(signed, app.signed_query_admission.as_ref())?;
+    let verified = routing::verify_signed_query_request(
+        signed,
+        app.signed_query_admission.as_ref(),
+        &app.state,
+    )?;
     drop(query_bytes);
     let query_response = match execute_torii_verified_query_route_scan_locally(
         app,

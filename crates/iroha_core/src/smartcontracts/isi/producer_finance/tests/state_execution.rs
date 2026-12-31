@@ -428,7 +428,13 @@ fn servicing_remains_executable_without_admitting_new_custody() {
         // The live administration reserve alone cannot authorize continuation.
         let mut block = at(&state, 11);
         let tx = block.transaction();
-        assert_eq!(step(&instruction(outside(40, Consent)), &tx.world), None);
+        assert_eq!(
+            step(
+                &instruction(outside(40, Consent { terms: [41; 32] })),
+                &tx.world
+            ),
+            None
+        );
     }
     let apply = OperationV1 {
         business: c.order,
@@ -444,7 +450,8 @@ fn servicing_remains_executable_without_admitting_new_custody() {
         .find(|b| b.wire_id == ExecuteEconomicOperationV1::WIRE_ID)
         .unwrap();
     let civic = |action: Civic| Action::Civic(frame(&action).expect("civic action"));
-    for (action, expected) in [
+    // One action exceeds a kilobyte: keep the table on the heap.
+    for (action, expected) in vec![
         (Action::FundAdministration, None),
         (civic(Civic::Subscribe(1)), None),
         (civic(Civic::FundInvestigations(30)), None),
@@ -453,7 +460,10 @@ fn servicing_remains_executable_without_admitting_new_custody() {
         (Action::Civic(vec![1, 2]), None),
         (Action::Subscribe, Some(Step::Continue)),
         (Action::Deposit, Some(Step::Continue)),
-        (outside(40, Consent), Some(Step::Continue)),
+        (
+            outside(40, Consent { terms: [41; 32] }),
+            Some(Step::Continue),
+        ),
         (outside(41, pledge(70, 60, 6400)), Some(Step::Continue)),
         (outside(42, Finalize), Some(Step::Continue)),
         (outside(43, Cancel), Some(Step::Complete)),
@@ -970,7 +980,11 @@ pub(super) fn limit_holding(
 }
 
 /// Open administration, file the pilot's order and replay all but its last request.
-fn replay_to_last(state: &State, m: &MandateV1, pilot: &Pilot) -> (AccountId, u64, OperationV1) {
+pub(super) fn replay_to_last(
+    state: &State,
+    m: &MandateV1,
+    pilot: &Pilot,
+) -> (AccountId, u64, OperationV1) {
     let fund = facility_op(m, 200, 0, ActionV1::FundAdministration);
     dispatch(state, 10, &m.manager, &fund).unwrap();
     let c = &pilot.loan.c;

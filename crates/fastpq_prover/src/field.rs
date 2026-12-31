@@ -293,7 +293,7 @@ fn reduce_base(value: u64) -> u64 {
 #[inline]
 fn reduce_wide(value: u128) -> u64 {
     // Pseudo-Mersenne fold for every u128 input, equal to
-    // fastpq_isi::poseidon_digest384::reduce_wide_v1. With the high word
+    // the reduction in fastpq_isi::poseidon_digest384. With the high word
     // h0 + 2^32*h1, 2^64 = 2^32-1 and 2^96 = -1 (mod p) give
     // low + (2^32-1)*h0 - h1. All three steps stay in u64.
     let low =

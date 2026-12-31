@@ -178,6 +178,8 @@ impl TrustBook {
         }
     }
 }
+/// How many peers outside the topology this node trusts because other peers introduced them.
+const INTRODUCED_PEER_LIMIT: usize = 256;
 /// [`PeersGossiper`] actor handle.
 #[derive(Debug)]
 enum GossipEvent {
@@ -931,16 +933,19 @@ impl PeersGossiper {
         if outcome.drop_sender && self.evict_if_low_trust(from_peer.id(), now) {
             return false;
         }
-        let newly_trusted = outcome.newly_trusted;
-        let trust_changed = !newly_trusted.is_empty();
-        if trust_changed {
-            self.trusted_peers.extend(newly_trusted.iter().cloned());
-            self.trust_candidates.extend(newly_trusted);
+        let introduced = admitted_introductions(
+            outcome.newly_trusted,
+            &self.current_topology,
+            &self.trusted_peers,
+            &self.trust_candidates,
+        );
+        if introduced.is_empty() {
+            return false;
         }
-        if trust_changed {
-            self.update_trusted_peers_on_network();
-        }
-        trust_changed
+        self.trust_candidates.extend(introduced.iter().cloned());
+        self.trusted_peers.extend(introduced);
+        self.update_trusted_peers_on_network();
+        true
     }
     fn selected_peer_addresses(
         initial_peers: &BTreeMap<PeerId, SocketAddr>,
@@ -1006,6 +1011,32 @@ impl PeersGossiper {
             self.trusted_peers.clone().into_iter().collect(),
         ));
     }
+}
+/// Keep the introductions that change the trusted set and fit [`INTRODUCED_PEER_LIMIT`].
+///
+/// Peer keys cost nothing to make, and every trusted peer is signed and broadcast again in each
+/// gossip round. Candidates count towards the limit even while their trust score is too low,
+/// because they return to the trusted set when the score recovers. Topology members always fit.
+fn admitted_introductions(
+    newly_trusted: BTreeSet<PeerId>,
+    current_topology: &BTreeSet<PeerId>,
+    trusted_peers: &BTreeSet<PeerId>,
+    trust_candidates: &BTreeSet<PeerId>,
+) -> BTreeSet<PeerId> {
+    let mut room =
+        INTRODUCED_PEER_LIMIT.saturating_sub(trust_candidates.difference(current_topology).count());
+    newly_trusted
+        .into_iter()
+        .filter(|peer| !trusted_peers.contains(peer))
+        .filter(|peer| {
+            if current_topology.contains(peer) || trust_candidates.contains(peer) {
+                return true;
+            }
+            let fits = room > 0;
+            room = room.saturating_sub(1);
+            fits
+        })
+        .collect()
 }
 fn process_trust_records(
     network_id: &NetworkId,
@@ -1075,7 +1106,9 @@ fn process_trust_records(
             }
             continue;
         }
-        if info.trusted {
+        // Public mode reads what an unknown observer reports without a penalty, but only the word
+        // of a trusted sender can make a peer outside the topology trusted here.
+        if info.trusted && (sender_trusted || current_topology.contains(&info.peer_id)) {
             newly_trusted.insert(info.peer_id.clone());
         }
     }
@@ -2591,5 +2624,77 @@ mod tests {
             "trusted sender should be able to introduce a new peer"
         );
         assert_eq!(trust_book.score(from_peer.id(), now), 0);
+    }
+    #[test]
+    fn an_unknown_observer_cannot_make_invented_peers_trusted_in_public_mode() {
+        let observer_key = checked_seed_keypair(&[51, 52, 53, 54]);
+        let observer = Peer::new(
+            "127.0.0.1:9400".parse().expect("addr"),
+            observer_key.public_key().clone(),
+        );
+        let invented = PeerId::new(checked_seed_keypair(&[55, 56, 57, 58]).public_key().clone());
+        let validator = PeerId::new(checked_seed_keypair(&[59, 60, 61, 62]).public_key().clone());
+        let trust = [&invented, &validator]
+            .into_iter()
+            .map(|peer_id| {
+                let info = PeerTrustInfo {
+                    peer_id: peer_id.clone(),
+                    trusted: true,
+                    score: 1,
+                };
+                let signature = signed_trust_payload(&observer_key, &info);
+                SignedPeerTrust { info, signature }
+            })
+            .collect();
+        let now = Instant::now();
+        let mut trust_book = TrustBook::new(
+            Duration::from_millis(0),
+            TrustPenalties {
+                bad_gossip: 4,
+                unknown_peer: 3,
+            },
+            -4,
+        );
+        let outcome = process_trust_records(
+            &trust_test_network_id(),
+            trust,
+            &observer,
+            true,
+            (&BTreeSet::from([validator.clone()]), &BTreeSet::new()),
+            &mut trust_book,
+            now,
+        );
+        assert!(!outcome.drop_sender);
+        assert_eq!(outcome.newly_trusted, BTreeSet::from([validator]));
+        assert_eq!(trust_book.score(observer.id(), now), 0);
+    }
+    #[test]
+    fn introduced_peers_are_limited_but_topology_members_always_fit() {
+        let peer = |index: usize| {
+            let index = u32::try_from(index).expect("small index").to_le_bytes();
+            PeerId::new(checked_seed_keypair(&index).public_key().clone())
+        };
+        let introduced: BTreeSet<_> = (0..INTRODUCED_PEER_LIMIT).map(peer).collect();
+        let member = peer(INTRODUCED_PEER_LIMIT);
+        let stranger = peer(INTRODUCED_PEER_LIMIT + 1);
+        let topology = BTreeSet::from([member.clone()]);
+        let mut offered = introduced.clone();
+        offered.extend([member.clone(), stranger.clone()]);
+        let first = admitted_introductions(
+            offered.clone(),
+            &topology,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(first.len(), INTRODUCED_PEER_LIMIT + 1);
+        assert!(first.contains(&member));
+        // The set is full now. A known peer whose score recovered returns; a new one does not.
+        let returning = introduced.first().expect("nonempty").clone();
+        let mut trusted = introduced.clone();
+        trusted.remove(&returning);
+        assert_eq!(
+            admitted_introductions(offered, &topology, &trusted, &introduced),
+            BTreeSet::from([member, returning]),
+        );
     }
 }

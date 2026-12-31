@@ -187,7 +187,7 @@ fn taira_cold_full_native_fixture_diagnoses_independent_fields_but_rejects_forei
     );
     assert_eq!(tiny.reserved_bytes(), 0);
     // Restored storage generations release their original pool through epoch retirement.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + crate::unit_test_support::HANG_LIMIT;
     while budget.reserved_bytes() != 0 {
         assert!(
             std::time::Instant::now() < deadline,

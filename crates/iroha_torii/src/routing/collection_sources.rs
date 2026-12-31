@@ -2134,7 +2134,7 @@ pub async fn execute_collection_response_retaining<G: Send + 'static>(
 }
 
 /// Keep the original query owner on the worker through scanning and encoding.
-async fn run_collection_worker<T: Send + 'static>(
+pub(super) async fn run_collection_worker<T: Send + 'static>(
     owner: Option<crate::history_producer::HistoryProducerOwner>,
     work: impl FnOnce(Option<&crate::history_producer::HistoryProducerOwner>) -> Result<T>
     + Send

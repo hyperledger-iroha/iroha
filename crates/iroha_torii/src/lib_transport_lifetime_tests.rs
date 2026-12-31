@@ -144,7 +144,7 @@ mod preauth_connection_lifetime_tests {
                     .oneshot(request_with_remote("127.0.0.1", "198.51.100.10")),
             ));
         }
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
             for _ in 0..=wave {
                 entered_rx
                     .recv()
@@ -164,7 +164,7 @@ mod preauth_connection_lifetime_tests {
         assert!(requests.iter().all(|request| !request.is_finished()));
         release.add_permits(wave + 1);
         for request in requests {
-            let response = tokio::time::timeout(Duration::from_secs(5), request)
+            let response = tokio::time::timeout(crate::test_utils::HANG_LIMIT, request)
                 .await
                 .expect("query completes")
                 .expect("handler remains live")
@@ -315,7 +315,7 @@ mod preauth_connection_lifetime_tests {
             limits::REMOTE_ADDR_HEADER,
             HeaderValue::from_static("192.0.2.1"),
         );
-        let client = normalize_remote_addr(&app, &mut req).unwrap();
+        let client = normalize_remote_addr(&app, &mut req).unwrap().unwrap();
         assert_eq!(client.ip, ip);
         assert_eq!(
             client.literal.as_bytes().as_ptr(),
@@ -334,7 +334,9 @@ mod preauth_connection_lifetime_tests {
         }
         req.extensions_mut()
             .insert(PreAuthAddress::from(IpAddr::from([127, 0, 0, 1])));
-        let ip = normalize_remote_addr(&app, &mut req).map(|client| client.ip);
+        let ip = normalize_remote_addr(&app, &mut req)
+            .unwrap()
+            .map(|client| client.ip);
         assert_eq!(ip, Some("2001:db8::7".parse().unwrap()));
         assert_eq!(
             req.headers()
@@ -347,8 +349,30 @@ mod preauth_connection_lifetime_tests {
 
         req.extensions_mut()
             .remove::<axum::extract::ConnectInfo<std::net::SocketAddr>>();
-        assert!(normalize_remote_addr(&app, &mut req).is_none());
+        assert!(normalize_remote_addr(&app, &mut req).unwrap().is_none());
         assert!(!req.headers().contains_key(limits::REMOTE_ADDR_HEADER));
+    }
+    #[tokio::test]
+    async fn a_trusted_proxy_chain_without_a_client_is_refused() {
+        let router = per_ip_preauth_router(app_with_per_ip_cap());
+        let refused = router
+            .clone()
+            .oneshot(request_with_remote("127.0.0.1", "203.0.113.10, unknown"))
+            .await
+            .expect("refused response");
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            axum::body::to_bytes(refused.into_body(), 4096)
+                .await
+                .expect("refusal body")
+                .windows(b"forwarded_for_invalid".len())
+                .any(|window| window == b"forwarded_for_invalid")
+        );
+        let served = router
+            .oneshot(request_with_remote("127.0.0.1", "unknown, 203.0.113.10"))
+            .await
+            .expect("served response");
+        assert_eq!(served.status(), StatusCode::OK);
     }
     #[tokio::test]
     async fn preauth_rejects_untrusted_forwarded_ip_spoofing() {
@@ -2172,7 +2196,7 @@ mod canonical_stream_handshake_tests {
             chain.commit_at(at + 2000, vec![ordinary, tx]),
             [true, false]
         );
-        let received = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let received = tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
             loop {
                 match socket.next().await.unwrap().unwrap() {
                     Message::Binary(bytes) => break bytes,

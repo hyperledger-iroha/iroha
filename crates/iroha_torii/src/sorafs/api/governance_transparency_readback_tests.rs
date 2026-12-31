@@ -964,7 +964,7 @@ async fn running_governance_dag_service_installs_authenticated_mirror_for_torii(
         }))
         .await
     });
-    let mirror_snapshot = tokio::time::timeout(Duration::from_secs(10), async {
+    let mirror_snapshot = tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
         loop {
             assert!(
                 !service_task.is_finished(),
@@ -1074,7 +1074,7 @@ async fn running_governance_dag_service_installs_authenticated_mirror_for_torii(
             "the public head remains committed while derived IPFS state is repaired"
         );
     }
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
         loop {
             let repaired = {
                 let state = publication_state
@@ -1099,7 +1099,7 @@ async fn running_governance_dag_service_installs_authenticated_mirror_for_torii(
     service_shutdown
         .send(())
         .expect("request Governance DAG service shutdown");
-    tokio::time::timeout(Duration::from_secs(5), service_task)
+    tokio::time::timeout(crate::test_utils::HANG_LIMIT, service_task)
         .await
         .expect("Governance DAG service shuts down")
         .expect("join Governance DAG service")
@@ -1113,7 +1113,7 @@ async fn running_governance_dag_service_installs_authenticated_mirror_for_torii(
     publication_shutdown
         .send(())
         .expect("request Governance DAG publication fixture shutdown");
-    tokio::time::timeout(Duration::from_secs(5), publication_task)
+    tokio::time::timeout(crate::test_utils::HANG_LIMIT, publication_task)
         .await
         .expect("Governance DAG publication fixture shuts down")
         .expect("join Governance DAG publication fixture");

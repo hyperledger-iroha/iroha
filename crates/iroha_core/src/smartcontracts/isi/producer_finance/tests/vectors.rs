@@ -769,7 +769,9 @@ fn i17_provider_can_surrender_only_its_earned_fee_after_sunset() {
         let receipt = ledger.step(c.order, 11, at, waive.clone()).unwrap();
         assert_eq!(receipt.totals, before);
         assert_eq!(receipt.stage, StageV1::Closed);
-        let row = ledger.replay.loans[&c.order].status(m.facility, at);
+        let row = ledger.replay.loans[&c.order]
+            .status(m.facility, at)
+            .unwrap();
         assert_eq!((row.fee_waived, row.fees_paid), (m.limits.fee, 0));
         assert_eq!(ledger.replay.book.pending_fees, 0);
         assert_eq!(ledger.replay.origins[&c.mandate].outcomes.repaid, 1);

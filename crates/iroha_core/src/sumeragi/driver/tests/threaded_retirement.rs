@@ -23,7 +23,7 @@ use std::{
 // returning. Their old charged generations still belong to the shared EBR collector,
 // whose existing protocol must run before final all-owner refund can be observed.
 fn collect_retired_native_fixture_state(budget: &iroha_allocation::AllocationBudget) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::unit_test_support::HANG_LIMIT;
     while budget.reserved_bytes() != 0 {
         assert!(
             Instant::now() < deadline,
@@ -237,8 +237,10 @@ fn shorter_merge_rotation_wakes_the_original_waiting_lane() {
             let handle = live.handle();
             let retired = retiring.handle();
             clock.advance(params().block_time);
-            assert!(observed_within(Duration::from_secs(5), || handle
-                .waiting_after_empty_for_test()));
+            assert!(observed_within(
+                crate::unit_test_support::HANG_LIMIT,
+                || handle.waiting_after_empty_for_test()
+            ));
             runner.install_retirement_driver_for_test(
                 (original.lane, original.incarnation),
                 live.instance,
@@ -263,7 +265,7 @@ fn shorter_merge_rotation_wakes_the_original_waiting_lane() {
             assert_eq!(chain.height(), last);
             assert!(anchors.proposal_tip(original, blocked).unwrap().is_some());
             runner.drive_retirement_for_test();
-            let committed = observed_within(Duration::from_secs(5), || {
+            let committed = observed_within(crate::unit_test_support::HANG_LIMIT, || {
                 handle
                     .status()
                     .is_some_and(|status| status.applied_height == 1)
@@ -300,13 +302,14 @@ fn retiring_executor_does_not_block_other_lane_transaction_delivery() {
     let b_handle = b.handle();
     a.fakes.exec.add_tx(1);
     a_handle.transactions_available();
-    assert!(observed_within(Duration::from_secs(5), || a
-        .fakes
-        .exec
-        .waiting()
-        == 1));
-    assert!(observed_within(Duration::from_secs(5), || b_handle
-        .waiting_after_empty_for_test()));
+    assert!(observed_within(
+        crate::unit_test_support::HANG_LIMIT,
+        || a.fakes.exec.waiting() == 1
+    ));
+    assert!(observed_within(
+        crate::unit_test_support::HANG_LIMIT,
+        || b_handle.waiting_after_empty_for_test()
+    ));
     let retired_key = (LaneId::new(8), [0xe4; 32]);
     assert_ne!(retired_key.0, record.lane);
     runner.install_retirement_driver_for_test(retired_key, a.instance, a.running);
@@ -325,9 +328,9 @@ fn retiring_executor_does_not_block_other_lane_transaction_delivery() {
             runner.drive_retirement_for_test();
             let _ = finished.send(());
         });
-        let completed = observed.recv_timeout(Duration::from_secs(1));
+        let completed = observed.recv_timeout(crate::unit_test_support::HANG_LIMIT);
         let progressed = completed.is_ok()
-            && observed_within(Duration::from_secs(5), || {
+            && observed_within(crate::unit_test_support::HANG_LIMIT, || {
                 b_handle
                     .status()
                     .is_some_and(|status| status.committed_height >= 1)
@@ -341,7 +344,7 @@ fn retiring_executor_does_not_block_other_lane_transaction_delivery() {
         (completed, progressed, retained, hidden, joined)
     });
     joined.unwrap();
-    let retired = observed_within(Duration::from_secs(5), || {
+    let retired = observed_within(crate::unit_test_support::HANG_LIMIT, || {
         runner.drive_retirement_for_test();
         runner.retirement_owner_count_for_test() == 1
     });
@@ -391,11 +394,10 @@ fn retiring_incarnation_blocks_same_lane_start_until_original_workers_finish() {
     let handle = a.handle();
     a.fakes.exec.add_tx(3);
     handle.transactions_available();
-    assert!(observed_within(Duration::from_secs(5), || a
-        .fakes
-        .exec
-        .waiting()
-        == 1));
+    assert!(observed_within(
+        crate::unit_test_support::HANG_LIMIT,
+        || a.fakes.exec.waiting() == 1
+    ));
     let incarnation = [0xe5; 32];
     assert_ne!(incarnation, record.incarnation);
     runner.install_retirement_driver_for_test((record.lane, incarnation), a.instance, a.running);
@@ -404,7 +406,7 @@ fn retiring_incarnation_blocks_same_lane_start_until_original_workers_finish() {
         std::thread::scope(|scope| {
             // This inner guard drops before scope joins on an unexpected unwind.
             let _scope_release = OpenExecutorOnDrop(release.0.clone());
-            let deadline = Instant::now() + Duration::from_secs(1);
+            let deadline = Instant::now() + crate::unit_test_support::HANG_LIMIT;
             let lifecycle = scope.spawn(|| {
                 runner.drive_retirement_for_test();
                 let _ = finished.send(());
@@ -435,7 +437,7 @@ fn retiring_incarnation_blocks_same_lane_start_until_original_workers_finish() {
             (completed, calls, retained, hidden, joined)
         });
     joined.unwrap();
-    let startup_reached = observed_within(Duration::from_secs(5), || {
+    let startup_reached = observed_within(crate::unit_test_support::HANG_LIMIT, || {
         runner.drive_retirement_for_test();
         attempts.0.load(Ordering::SeqCst) > 0
     });
@@ -477,10 +479,13 @@ fn failed_join_handoff_retains_every_original_handle_until_final_shutdown() {
     } = spawn_instance(237, Arc::new(SystemClock::new()), |_| {});
     let handle = running.handle();
     running.request_shutdown();
-    assert!(observed_within(Duration::from_secs(5), || running
-        .threads
-        .iter()
-        .all(std::thread::JoinHandle::is_finished)));
+    assert!(observed_within(
+        crate::unit_test_support::HANG_LIMIT,
+        || running
+            .threads
+            .iter()
+            .all(std::thread::JoinHandle::is_finished)
+    ));
     let original_workers = running
         .threads
         .iter()
@@ -496,7 +501,10 @@ fn failed_join_handoff_retains_every_original_handle_until_final_shutdown() {
     // The displaced idle joiner is joined too; no thread or worker handle is leaked.
     let (workers, receive) = mpsc::sync_channel(1);
     let thread = std::thread::spawn(move || drop(receive));
-    assert!(observed_within(Duration::from_secs(5), || thread.is_finished()));
+    assert!(observed_within(
+        crate::unit_test_support::HANG_LIMIT,
+        || thread.is_finished()
+    ));
     let failed_joiner_id = thread.thread().id();
     let failed_joiner = crate::sumeragi::driver::DriverJoiner { workers, thread };
     let original_joiner = running.joiner.replace(failed_joiner).unwrap();
@@ -563,7 +571,7 @@ impl Clock for PendingStoreClock {
                 .expect("observe original driver callback");
             self.resume
                 .lock()
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(crate::unit_test_support::HOLD_LIMIT)
                 .expect("release original driver callback");
         }
         self.clock.now()
@@ -620,7 +628,7 @@ fn pending_publication_waits_for_its_original_retiring_driver() {
         clock.armed.store(true, Ordering::SeqCst);
         handle.transactions_available();
         observed
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(crate::unit_test_support::HANG_LIMIT)
             .expect("original callback holds the exact pending store owner");
         runner.install_retirement_driver_for_test(key, instance, running);
         let (finished, done) = mpsc::sync_channel(1);
@@ -632,13 +640,13 @@ fn pending_publication_waits_for_its_original_retiring_driver() {
             });
             // Before the asynchronous shutdown fix the turn is blocked on join.
             // With it the turn completes, but it still cannot publish this store yet.
-            let _completed = done.recv_timeout(Duration::from_secs(1));
+            let _completed = done.recv_timeout(crate::unit_test_support::HANG_LIMIT);
             let height = store.height();
             clock.release();
             (height, lifecycle.join())
         });
         joined.unwrap();
-        let retired = observed_within(Duration::from_secs(5), || {
+        let retired = observed_within(crate::unit_test_support::HANG_LIMIT, || {
             runner.drive_retirement_for_test();
             runner.retirement_owner_count_for_test() == 0 && store.height() == 1
         });
@@ -799,10 +807,14 @@ fn retired_directory_sync_does_not_block_other_lane_transaction_delivery() {
             let b = spawn_instance(240, Arc::new(SystemClock::new()), |_| {});
             let a_handle = a.handle();
             let b_handle = b.handle();
-            assert!(observed_within(Duration::from_secs(5), || a_handle
-                .waiting_after_empty_for_test()));
-            assert!(observed_within(Duration::from_secs(5), || b_handle
-                .waiting_after_empty_for_test()));
+            assert!(observed_within(
+                crate::unit_test_support::HANG_LIMIT,
+                || a_handle.waiting_after_empty_for_test()
+            ));
+            assert!(observed_within(
+                crate::unit_test_support::HANG_LIMIT,
+                || b_handle.waiting_after_empty_for_test()
+            ));
             runner.install_retirement_driver_for_test(fixture.retired, a.instance, a.running);
             runner.install_retirement_driver_for_test(fixture.active, b.instance, b.running);
             let stop = std::sync::atomic::AtomicBool::new(false);
@@ -835,7 +847,7 @@ fn retired_directory_sync_does_not_block_other_lane_transaction_delivery() {
                 requested_turn.store(true, Ordering::Release);
                 let mut turn_observed = false;
                 let progressed = entered.is_ok()
-                    && observed_within(Duration::from_secs(1), || {
+                    && observed_within(crate::unit_test_support::HANG_LIMIT, || {
                         turn_observed |= observed_turn.try_recv().is_ok();
                         turn_observed
                             && b_handle
@@ -850,7 +862,7 @@ fn retired_directory_sync_does_not_block_other_lane_transaction_delivery() {
             });
             // Cleanup precedes every causal assertion, including the unfixed blocked path.
             joined.unwrap();
-            let retired = observed_within(Duration::from_secs(5), || {
+            let retired = observed_within(crate::unit_test_support::HANG_LIMIT, || {
                 runner.drive_retirement_for_test();
                 runner.retirement_owner_count_for_test() == 1 && fixture.store.height() == 1
             });
@@ -923,7 +935,7 @@ fn final_shutdown_recognizes_original_publication_joiner_and_finishes_inflight_s
         let original = running.joiner.as_ref().unwrap().thread.thread().id();
         let original_is_owned = running.owns_thread(original);
         let caller_is_owned = running.owns_thread(std::thread::current().id());
-        let handed_off = observed_within(Duration::from_secs(5), || {
+        let handed_off = observed_within(crate::unit_test_support::HANG_LIMIT, || {
             running.poll_shutdown();
             running.joining.is_some()
         });
@@ -970,8 +982,10 @@ fn native_lane_startup_sync_does_not_block_other_lane_transaction_delivery() {
             let runner = fixture.runner;
             let live = spawn_instance(241, Arc::new(SystemClock::new()), |_| {});
             let handle = live.handle();
-            assert!(observed_within(Duration::from_secs(5), || handle
-                .waiting_after_empty_for_test()));
+            assert!(observed_within(
+                crate::unit_test_support::HANG_LIMIT,
+                || handle.waiting_after_empty_for_test()
+            ));
             runner.install_retirement_driver_for_test(fixture.active, live.instance, live.running);
             let stop = std::sync::atomic::AtomicBool::new(false);
             let requested_turn = std::sync::atomic::AtomicBool::new(false);
@@ -1006,7 +1020,7 @@ fn native_lane_startup_sync_does_not_block_other_lane_transaction_delivery() {
                 requested_turn.store(true, Ordering::Release);
                 let mut turn_observed = false;
                 let progressed = entered.is_ok()
-                    && observed_within(Duration::from_secs(1), || {
+                    && observed_within(crate::unit_test_support::HANG_LIMIT, || {
                         turn_observed |= observed_turn.try_recv().is_ok();
                         turn_observed
                             && handle
@@ -1072,16 +1086,16 @@ fn ready_transfer_reissues_consumed_transaction_wake_to_original_workers() {
         },
     )
     .unwrap();
-    let awaiting = observed_within(Duration::from_secs(5), || {
+    let awaiting = observed_within(crate::unit_test_support::HANG_LIMIT, || {
         matches!(original.poll(), StartupPoll::AwaitingActivation)
     });
     let activated = original.activate();
-    let ready = observed_within(Duration::from_secs(5), || {
+    let ready = observed_within(crate::unit_test_support::HANG_LIMIT, || {
         original.ready_handle_for_test().is_some()
     });
     let handle = original.ready_handle_for_test();
     let empty = handle.as_ref().is_some_and(|handle| {
-        observed_within(Duration::from_secs(5), || {
+        observed_within(crate::unit_test_support::HANG_LIMIT, || {
             handle.waiting_after_empty_for_test()
         })
     });
@@ -1096,7 +1110,7 @@ fn ready_transfer_reissues_consumed_transaction_wake_to_original_workers() {
     let hidden = runner.instances().is_empty();
     runner.transfer_startup_for_test();
     let delivered_and_committed = handle.as_ref().is_some_and(|handle| {
-        observed_within(Duration::from_secs(5), || {
+        observed_within(crate::unit_test_support::HANG_LIMIT, || {
             before.is_some_and(|before| handle.shared.empty_epoch.load(Ordering::Acquire) > before)
                 && handle
                     .status()
@@ -1178,7 +1192,7 @@ impl Clock for RefusedStartupClock {
         let _ = self.entered.send(());
         self.resume
             .lock()
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(crate::unit_test_support::HOLD_LIMIT)
             .expect("release the original startup worker before cleanup");
         0
     }
@@ -1229,11 +1243,11 @@ fn stale_failed_startup_releases_same_lane_only_after_original_workers_join() {
     )
     .unwrap();
     let release = ReleaseRefusedStartupClock(Arc::clone(&clock));
-    let awaiting = observed_within(Duration::from_secs(5), || {
+    let awaiting = observed_within(crate::unit_test_support::HANG_LIMIT, || {
         matches!(original.poll(), StartupPoll::AwaitingActivation)
     });
     let activated = original.activate();
-    let worker_held = entry.recv_timeout(Duration::from_secs(5));
+    let worker_held = entry.recv_timeout(crate::unit_test_support::HANG_LIMIT);
     let stale = [0xe7; 32];
     assert_ne!(stale, record.incarnation);
     runner.install_startup_for_test((record.lane, stale), instance, original);
@@ -1245,7 +1259,7 @@ fn stale_failed_startup_releases_same_lane_only_after_original_workers_join() {
                 runner.drive_retirement_for_test();
                 let _ = done.send(());
             });
-            let deadline = Instant::now() + Duration::from_secs(1);
+            let deadline = Instant::now() + crate::unit_test_support::HANG_LIMIT;
             let completed = turn.recv_timeout(deadline.saturating_duration_since(Instant::now()));
             while completed.is_ok()
                 && attempts.0.load(Ordering::SeqCst) == 0
@@ -1262,7 +1276,7 @@ fn stale_failed_startup_releases_same_lane_only_after_original_workers_join() {
             clock.release();
             (completed, while_held, original_retained, lifecycle.join())
         });
-    let replacement_reached = observed_within(Duration::from_secs(5), || {
+    let replacement_reached = observed_within(crate::unit_test_support::HANG_LIMIT, || {
         runner.drive_retirement_for_test();
         attempts.0.load(Ordering::SeqCst) > 0
     });
@@ -1366,12 +1380,12 @@ fn pending_publication_waits_for_original_startup_workers() {
             live.instance,
             live.running,
         );
-        let awaiting = observed_within(Duration::from_secs(5), || {
+        let awaiting = observed_within(crate::unit_test_support::HANG_LIMIT, || {
             matches!(original.poll(), StartupPoll::AwaitingActivation)
         });
         fixture.admit_pending();
         let activated = original.activate();
-        let held = observed.recv_timeout(Duration::from_secs(5));
+        let held = observed.recv_timeout(crate::unit_test_support::HANG_LIMIT);
         fixture
             .runner
             .install_startup_for_test(fixture.retired, fixture.instance, original);
@@ -1382,13 +1396,13 @@ fn pending_publication_waits_for_original_startup_workers() {
                 fixture.runner.drive_retirement_for_test();
                 let _ = done.send(());
             });
-            let completed = turn.recv_timeout(Duration::from_secs(1));
+            let completed = turn.recv_timeout(crate::unit_test_support::HANG_LIMIT);
             let height = fixture.store.height();
             clock.release();
             (completed, height, lifecycle.join())
         });
         joined.unwrap();
-        let retired = observed_within(Duration::from_secs(5), || {
+        let retired = observed_within(crate::unit_test_support::HANG_LIMIT, || {
             fixture.runner.drive_retirement_for_test();
             fixture.runner.startup_owner_count_for_test() == 0 && fixture.store.height() == 1
         });
@@ -1483,20 +1497,23 @@ fn retired_startup_keeps_publication_on_its_original_joiner() {
                     )
                     .unwrap();
                     let joiner = original.original_joiner_for_test();
-                    let awaiting = observed_within(Duration::from_secs(5), || {
+                    let awaiting = observed_within(crate::unit_test_support::HANG_LIMIT, || {
                         matches!(original.poll(), StartupPoll::AwaitingActivation)
                     });
                     assert!(awaiting);
                     fixture.admit_pending();
                     if phase != 0 {
                         assert!(original.activate());
-                        assert!(observed_within(Duration::from_secs(5), || {
-                            if phase == 2 || phase == 3 {
-                                original.refusal_ready_for_test()
-                            } else {
-                                original.ready_handle_for_test().is_some()
+                        assert!(observed_within(
+                            crate::unit_test_support::HANG_LIMIT,
+                            || {
+                                if phase == 2 || phase == 3 {
+                                    original.refusal_ready_for_test()
+                                } else {
+                                    original.ready_handle_for_test().is_some()
+                                }
                             }
-                        }));
+                        ));
                     }
                     if phase == 4 {
                         let StartupPoll::Ready(driver) = original.poll() else {
@@ -1517,9 +1534,10 @@ fn retired_startup_keeps_publication_on_its_original_joiner() {
                     }
                     let live = spawn_instance(249, Arc::new(SystemClock::new()), |_| {});
                     let live_handle = live.handle();
-                    assert!(observed_within(Duration::from_secs(5), || {
-                        live_handle.waiting_after_empty_for_test()
-                    }));
+                    assert!(observed_within(
+                        crate::unit_test_support::HANG_LIMIT,
+                        || { live_handle.waiting_after_empty_for_test() }
+                    ));
                     fixture.runner.install_retirement_driver_for_test(
                         fixture.active,
                         live.instance,
@@ -1555,7 +1573,7 @@ fn retired_startup_keeps_publication_on_its_original_joiner() {
                         requested_turn.store(true, Ordering::Release);
                         let mut full_turn = false;
                         let progressed = correct_owner
-                            && observed_within(Duration::from_secs(1), || {
+                            && observed_within(crate::unit_test_support::HANG_LIMIT, || {
                                 full_turn |= observed_turn.try_recv().is_ok();
                                 full_turn
                                     && live_handle
@@ -1568,7 +1586,7 @@ fn retired_startup_keeps_publication_on_its_original_joiner() {
                         (correct_owner, progressed, lifecycle.join())
                     });
                     join_result.unwrap();
-                    let retired = observed_within(Duration::from_secs(5), || {
+                    let retired = observed_within(crate::unit_test_support::HANG_LIMIT, || {
                         fixture.runner.drive_retirement_for_test();
                         fixture.runner.startup_owner_count_for_test() == 0
                             && fixture.runner.retirement_owner_count_for_test() == 1
@@ -1645,12 +1663,12 @@ fn final_startup_shutdown_preserves_unpublished_original_store() {
                 },
             )
             .unwrap();
-            let awaiting = observed_within(Duration::from_secs(5), || {
+            let awaiting = observed_within(crate::unit_test_support::HANG_LIMIT, || {
                 matches!(original.poll(), StartupPoll::AwaitingActivation)
             });
             fixture.admit_pending();
             original.cancel();
-            let stopped = observed_within(Duration::from_secs(5), || {
+            let stopped = observed_within(crate::unit_test_support::HANG_LIMIT, || {
                 original.original_joiner_finished_for_test()
             });
             // Independent cleanup closes the exact same owner after recording
@@ -1700,9 +1718,10 @@ fn original_orphan_publication_does_not_block_other_lane_transaction_delivery() 
             // already-admitted retired store. This is the true orphan path.
             let live = spawn_instance(250, Arc::new(SystemClock::new()), |_| {});
             let live_handle = live.handle();
-            assert!(observed_within(Duration::from_secs(5), || {
-                live_handle.waiting_after_empty_for_test()
-            }));
+            assert!(observed_within(
+                crate::unit_test_support::HANG_LIMIT,
+                || { live_handle.waiting_after_empty_for_test() }
+            ));
             fixture.runner.install_retirement_driver_for_test(
                 fixture.active,
                 live.instance,
@@ -1736,7 +1755,7 @@ fn original_orphan_publication_does_not_block_other_lane_transaction_delivery() 
                 requested_turn.store(true, Ordering::Release);
                 let mut full_turn = false;
                 let progressed = entered.is_ok()
-                    && observed_within(Duration::from_secs(1), || {
+                    && observed_within(crate::unit_test_support::HANG_LIMIT, || {
                         full_turn |= observed_turn.try_recv().is_ok();
                         full_turn
                             && live_handle
@@ -1752,7 +1771,7 @@ fn original_orphan_publication_does_not_block_other_lane_transaction_delivery() 
             joined.unwrap();
             fixture.runner.drive_retirement_for_test();
             assert!(
-                observed_within(Duration::from_secs(5), || {
+                observed_within(crate::unit_test_support::HANG_LIMIT, || {
                     live_handle
                         .status()
                         .is_some_and(|status| status.committed_height >= 1)
@@ -1760,7 +1779,7 @@ fn original_orphan_publication_does_not_block_other_lane_transaction_delivery() 
                 }),
                 "the unchanged independent transaction commits after original native I/O is released"
             );
-            let completed = observed_within(Duration::from_secs(5), || {
+            let completed = observed_within(crate::unit_test_support::HANG_LIMIT, || {
                 publication.finished() && publication.complete()
             });
             let exact_thread = fixture.gate.synchronizer() == Some(original_joiner);

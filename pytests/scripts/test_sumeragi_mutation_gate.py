@@ -272,29 +272,40 @@ def test_ms59_requires_both_original_signing_refusals(monkeypatch, tmp_path, def
         assert result["named"]["causal_failures"] == dict.fromkeys(names, True)
 
 
-@pytest.mark.parametrize("platform,unlinks,identity,sync", [
-    ("unix", ("unlinkat(",), "before.identity", "self.current().sync()?"),
+@pytest.mark.parametrize("platform,unlinks,sync", [
+    ("unix", ("unlinkat(",), "self.current().sync()?"),
     # A single-link public file retires its name with POSIX disposition; every
     # other admitted file takes the ordinary delete-pending disposition.
     ("windows", ("FileDispositionInfoEx,\n", "custody_io::dispose(&file)?"),
-     "before.0.id", "sync_directory_metadata("),
+     "sync_directory_metadata("),
 ])
-def test_release_notifies_the_original_reader_before_native_sync(platform, unlinks, identity, sync):
+def test_release_notifies_the_original_reader_before_native_sync(platform, unlinks, sync):
     """Pin the fault boundary on both native paths, including the non-host target."""
-    native = named_rust_function(
-        (ROOT / f"crates/iroha_fs/src/{platform}.rs").read_text(), "remove_file_native")
-    notified = native.index(f"removed({identity})?")
+    native = (ROOT / f"crates/iroha_fs/src/{platform}.rs").read_text()
+    unlink_file = named_rust_function(native, "unlink_file_native")
     for unlink in unlinks:
-        assert native.rindex(unlink) < notified, unlink
-    assert notified < native.index(sync)
+        assert unlink in unlink_file, unlink
+    unsynced = named_rust_function(native, "unlink_regular_native")
+    assert "self.unlink_file_native(" in unsynced
+    assert sync not in unlink_file and sync not in unsynced
+    durable = named_rust_function(native, "remove_file_native")
+    assert durable.index("self.unlink_file_native(") < durable.index(sync)
+    observed = named_rust_function(
+        (ROOT / "crates/iroha_fs/src/lib.rs").read_text(), "unlink_regular")
+    assert (observed.index("self.inner.unlink_regular_native(name)")
+            < observed.index("unlinked(*identity);"))
+    assert "sync(" not in observed
     release = named_rust_function(
         (ROOT / "crates/iroha_core/src/sumeragi/bodies.rs").read_text(), "release")
-    assert (release.index("directory.remove_regular_observed(")
+    assert (release.index("directory.unlink_regular(")
             < release.index("self.custody.released(height, *hash, file)")
-            < release.index("self.faults.before(FsStep::SyncDir"))
+            < release.index("self.faults.before(FsStep::SyncDir")
+            < release.index("directory.sync()?")
+            < release.index("self.custody.released(height, hash, file)"))
+    assert release.count("directory.sync()?") == 1
     rule = gate.index_mutations(gate.CORE_MUTATIONS)["HC829"]
     assert rule.tests == (
-        "sumeragi::bodies::tests::removal_sync_refusal_releases_only_the_unlinked_original_before_retry",)
+        "sumeragi::bodies::tests::removal_sync_refusal_releases_only_the_unlinked_originals_before_retry",)
     assert rule.causes == (gate.ExpectedFailure(
         "a failed directory sync must not strand the original released reader",
         "crates/iroha_core/src/sumeragi/bodies/tests.rs"),)
@@ -823,7 +834,9 @@ def test_core_custody_mutations_have_distinct_source_owners():
         "HC149": {"sumeragi/amx/native.rs"},
         "HC491": {"state.rs"},
         "HC492": {"smartcontracts/isi/world/parameter_validation.rs"},
-        "HC493": {"sumeragi/runtime_availability.rs"},
+        "HC493": {"sumeragi/runtime_availability/parent_ladder.rs"},
+        "HC1114": {"sumeragi/runtime_availability/parent_ladder.rs"},
+        "HC1115": {"sumeragi/runtime_availability/parent_ladder.rs"},
         "HC494": {"sumeragi/driver/mod.rs"},
         "HC495": {"smartcontracts/isi/sccp/conservation.rs"},
         "HC496": {"smartcontracts/isi/sccp/forgery.rs"},
@@ -12913,7 +12926,7 @@ def test_startup_retirement_publication_mutations_require_exact_original_causes(
     assert body.index("budget.reserved_bytes(), 0") < body.index(json.dumps(cause))
     if identifier == "HC419":
         assert "fixture.gate.synchronizer() == Some(joiner)" in body
-        assert "Duration::from_secs(1)" in body
+        assert "observed_within(crate::unit_test_support::HANG_LIMIT, || {" in body
         assert "shutdown_startup_for_test(fixture.retired)" in body
     elif identifier == "HC420":
         assert body.index("original.cancel();") < body.index("fixture.gate.release();") < body.index("drop(original);")
@@ -12983,7 +12996,7 @@ def test_original_publication_owner_mutations_use_current_causal_boundaries(iden
         assert joined.end() < executable_body.index(f"assert!({joined.group(1)}.is_ok());") < body.index(json.dumps(cause))
     elif identifier == "HC423":
         assert "full_turn&&live_handle.status()" in "".join(body.split())
-        assert "Duration::from_secs(1)" in body
+        assert "observed_within(crate::unit_test_support::HANG_LIMIT, || {" in body
         assert "publication.original_thread()" in body and "publication.finished()" in body
     elif identifier == "HC414":
         assert "spawn_retiring_store_driver" in body and "store.append(&body, &certificate)" in body

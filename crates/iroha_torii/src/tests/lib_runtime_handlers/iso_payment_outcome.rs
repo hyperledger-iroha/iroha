@@ -730,7 +730,7 @@ async fn iso_reported_return_wakes_idle_worker_after_final_payment() {
         report["reported_return"]["disposition"].as_str(),
         Some("pending_original")
     );
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
         loop {
             if runtime
                 .message_status("outcome-return")

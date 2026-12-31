@@ -21,6 +21,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     io,
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 type Key = (u64, Hash32);
@@ -170,6 +171,14 @@ struct Read {
     delivery: Option<super::serve::DeliveryBatch>,
     refusal: Option<crate::execution_attempt::ExecutionDeferred>,
 }
+/// How long a response to a peer may go without the transport admitting one of its frames.
+///
+/// A peer that disconnected admits nothing, and the transport reports that like temporary
+/// pressure. The requester repeats an unanswered request on its own timer, so dropping the
+/// response is safe, while keeping it would hold the body in the shared execution pool.
+pub(super) const RESPONSE_IDLE_LIMIT: Duration = Duration::from_secs(30);
+/// Part of the shared execution pool that the payloads of all peer responses may use.
+const RESPONSE_POOL_DIVISOR: u64 = 8;
 // Bound network posts and distinct frame encodes before returning to receipt and input work.
 const MAX_RECIPIENTS_PER_TURN: usize = 4;
 
@@ -206,6 +215,13 @@ struct Outgoing {
     row_frame: Option<(usize, super::traits::Frame)>,
     active: bool,
     metered: bool,
+    /// When the transport last admitted a frame, or when the job was made.
+    progressed: Instant,
+}
+impl Outgoing {
+    fn payload_bytes(&self) -> u64 {
+        u64::from(self.job.body().header().payload_len)
+    }
 }
 
 /// One instance's bounded, retained work, owned exclusively by its worker thread.
@@ -339,24 +355,41 @@ impl PayloadWorker {
             || !self.metadata.is_empty()
     }
 
+    /// Cancel responses whose requester has admitted no frame for [`RESPONSE_IDLE_LIMIT`].
+    /// Proactive dissemination keeps its original owner until Core retires it.
+    pub(super) fn drop_idle_responses(&mut self, now: Instant) {
+        let live = |progressed| now.saturating_duration_since(progressed) < RESPONSE_IDLE_LIMIT;
+        self.outgoing
+            .retain(|job| !job.metered || live(job.progressed));
+        self.metadata.retain(|(_, batch)| live(batch.progressed()));
+    }
+
     // Each purpose has its own finite slot quota so a permanently refused peer in one
-    // class cannot prevent progress in the other. All bulk backing shares the original pool.
-    fn make_outgoing_room(&mut self, metered: bool) {
-        if self
-            .outgoing
-            .iter()
-            .filter(|job| job.metered == metered)
-            .count()
-            >= self.max_jobs
-        {
+    // class cannot prevent progress in the other. All bulk backing shares the original pool,
+    // of which responses may use only a part: peers choose them, and execution needs the rest.
+    fn make_outgoing_room(&mut self, metered: bool, payload_bytes: u64) {
+        let response_limit =
+            u64::try_from(self.budget.limit_bytes()).unwrap_or(u64::MAX) / RESPONSE_POOL_DIVISOR;
+        loop {
+            let (mut jobs, mut bytes) = (0, payload_bytes);
+            for job in self.outgoing.iter().filter(|job| job.metered == metered) {
+                jobs += 1;
+                bytes = bytes.saturating_add(job.payload_bytes());
+            }
+            if jobs == 0 || (jobs < self.max_jobs && !(metered && bytes > response_limit)) {
+                return;
+            }
+            // Cancel exactly one retained occurrence in this purpose: a finished one, else the
+            // one that has waited longest for its peers. Its durable source remains servable;
+            // new authorized work cannot be refused forever.
             let index = self
                 .outgoing
                 .iter()
-                .position(|job| job.metered == metered && !job.active)
-                .or_else(|| self.outgoing.iter().position(|job| job.metered == metered))
+                .enumerate()
+                .filter(|(_, job)| job.metered == metered)
+                .min_by_key(|(_, job)| (job.active, metered.then_some(job.progressed)))
+                .map(|(index, _)| index)
                 .expect("full purpose quota");
-            // Cancel exactly the oldest retained occurrence in this purpose. Its durable
-            // source remains servable; new authorized work cannot be refused forever.
             self.outgoing.remove(index);
         }
     }
@@ -480,7 +513,7 @@ impl PayloadWorker {
                     }
                     return Ok(());
                 }
-                self.make_outgoing_room(false);
+                self.make_outgoing_room(false, u64::from(body.header().payload_len));
                 let source = body.source().clone();
                 let job = self
                     .authored
@@ -494,6 +527,7 @@ impl PayloadWorker {
                     row_frame: None,
                     active: true,
                     metered: false,
+                    progressed: Instant::now(),
                 });
             }
             PayloadWork::Fetch { source, mut peers } => {
@@ -540,7 +574,9 @@ impl PayloadWorker {
                 height,
                 block_hash,
             } => {
-                if self.signers.iter().any(|s| s.public_key() == &to) {
+                if self.signers.iter().any(|s| s.public_key() == &to)
+                    || height < blocks.first_servable_height()
+                {
                     return Ok(());
                 }
                 if self.reads.iter().any(|job| {
@@ -932,7 +968,7 @@ impl PayloadWorker {
         match read.purpose {
             ReadPurpose::Fetch(_) => progress.events.push(Event::BodyAvailable { block }),
             ReadPurpose::Serve(to) => {
-                self.make_outgoing_room(true);
+                self.make_outgoing_room(true, u64::from(block.header().payload_len));
                 self.outgoing.push_back(Outgoing {
                     source: read.source.clone(),
                     peers: VecDeque::from([RecipientStream::new(to)]),
@@ -941,6 +977,7 @@ impl PayloadWorker {
                     row_frame: None,
                     active: true,
                     metered: true,
+                    progressed: Instant::now(),
                 });
             }
         }
@@ -1038,6 +1075,7 @@ impl PayloadWorker {
             }
             if let Some(mut delivery) = peer.delivery.take() {
                 progress.charges.extend(delivery.poll(net)?);
+                outgoing.progressed = outgoing.progressed.max(delivery.progressed());
                 if delivery.complete() {
                     // Zero is the manifest. Every other cursor is a canonical
                     // row index plus one, including a refused/retried delivery.

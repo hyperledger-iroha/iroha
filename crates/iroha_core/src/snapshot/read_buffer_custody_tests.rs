@@ -487,7 +487,7 @@ async fn snapshot_maker_first_tick_exports_recovered_state_without_new_work() {
     let shutdown = ShutdownSignal::new();
     let stop = shutdown.clone();
     tokio::time::timeout(
-        Duration::from_secs(5),
+        crate::unit_test_support::HANG_LIMIT,
         SnapshotMaker::run_snapshot_loop(Duration::from_secs(3600), readiness, shutdown, || {
             maker.create_snapshot();
             stop.send();
@@ -876,7 +876,7 @@ async fn snapshot_read_buffer_concurrent_strict_and_gc_retry_after_actual_reader
                     assert_eq!((reader_budget.reserved_bytes() - waiter_bytes), payload_len);
                     entered_tx.send(()).unwrap();
                     finish_rx
-                        .recv_timeout(Duration::from_secs(30))
+                        .recv_timeout(crate::unit_test_support::HOLD_LIMIT)
                         .expect("release Strict initializer");
                     restored
                         .set_zk(crate::state::default_zk_config())
@@ -885,7 +885,7 @@ async fn snapshot_read_buffer_concurrent_strict_and_gc_retry_after_actual_reader
             )
         });
         entered_rx
-            .recv_timeout(Duration::from_secs(30))
+            .recv_timeout(crate::unit_test_support::HANG_LIMIT)
             .expect("Strict initializer owns the charged payload");
         assert_eq!((budget.reserved_bytes() - waiter_bytes), payload.len());
         let Err(TryWriteError::PayloadAllocation(iroha_allocation::AllocationRefusal::Capacity {

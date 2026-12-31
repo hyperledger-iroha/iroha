@@ -1039,7 +1039,7 @@ async fn duplicate_signed_query_content_type_is_rejected_before_body_poll() {
         .extensions_mut()
         .insert(crate::loopback_connect_info());
     let result = tokio::time::timeout(
-        std::time::Duration::from_millis(50),
+        crate::test_utils::HANG_LIMIT,
         <AdmittedSignedQuery as axum::extract::FromRequest<SharedAppState>>::from_request(
             request, &app,
         ),
@@ -1131,7 +1131,7 @@ async fn stalled_signed_query_body_releases_ingress_at_signature_window() {
         .extensions_mut()
         .insert(crate::loopback_connect_info());
     let admission = tokio::time::timeout(
-        Duration::from_millis(100),
+        crate::test_utils::HANG_LIMIT,
         <AdmittedSignedQuery as axum::extract::FromRequest<SharedAppState>>::from_request(
             request, &app,
         ),

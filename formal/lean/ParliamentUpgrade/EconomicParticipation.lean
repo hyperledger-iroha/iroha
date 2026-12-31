@@ -8,7 +8,11 @@ assume the native clock snapshot and current Parliament references are authentic
 
 -- Rust: crates/iroha_data_model/src/governance/economics/civic.rs::impl CivicPolicyV1
 -- Rust: crates/iroha_data_model/src/governance/economics/civic/petition.rs::impl PetitionStatusV1
+-- Rust: crates/iroha_core/src/executor_execution_fee.rs::pub(crate) fn begin_execution_fee_meter(
+-- Rust: crates/iroha_core/src/executor_execution_fee.rs::pub(crate) fn admitted_fee_sponsor(
 -- Rust: crates/iroha_core/src/governance/economic_participation.rs::pub fn apply(
+-- Rust: crates/iroha_core/src/governance/economic_participation.rs::pub(crate) fn apply_with_filing_sponsor(
+-- Rust: crates/iroha_core/src/governance/economic_participation/petition.rs::pub(super) fn petition(
 -- Rust: crates/iroha_core/src/governance/economic_participation/petition.rs::fn clocks(
 -- Rust: crates/iroha_core/src/governance/economic_participation/petition.rs::fn review_window(
 -- Rust: crates/iroha_core/src/governance/economic_participation/petition.rs::impl Case
@@ -22,6 +26,11 @@ assume the native clock snapshot and current Parliament references are authentic
 -- Rust: crates/iroha_core/src/governance/economic_participation/backing.rs::pub(super) fn replay_verified(
 -- Rust: crates/iroha_core/src/governance/economic_participation/backing.rs::pub(super) fn bond_action(
 -- Rust: crates/iroha_core/src/governance/economic_participation/backing.rs::pub(crate) fn sync_pulse(
+-- Rust: crates/iroha_core/src/governance/economic_participation/service.rs::impl Invitation
+-- Rust: crates/iroha_core/src/governance/economic_participation/service.rs::impl ServiceTotals
+-- Rust: crates/iroha_core/src/governance/economic_participation/service.rs::fn totals(
+-- Rust: crates/iroha_core/src/governance/economic_participation/service.rs::pub(super) fn validate(
+-- Rust: crates/iroha_core/src/governance/economic_participation/service.rs::pub fn participation_report_at(
 -- Rust: crates/iroha_core/src/governance/economic_participation/service.rs::pub(super) fn service(
 -- Rust: crates/iroha_core/src/governance/economic_authority.rs::fn live_terms(
 -- Rust: crates/iroha_core/src/governance/economic_authority.rs::fn grant_policy(
@@ -29,10 +38,100 @@ assume the native clock snapshot and current Parliament references are authentic
 -- Rust: crates/iroha_core/src/governance/parliament.rs::pub const fn aligned_sortition_pulse_height_v1(
 -- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::pub(crate) fn obligation_step(
 -- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(
+-- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) struct CivicInputs
 -- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(
 -- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn verify(
 
 namespace ParliamentUpgrade.EconomicParticipation
+
+/- E1.3. Identities abstract exact equality. Fee admission and applicant or delegate
+authorization precede this projection. Only the fee-funded interest is added here.
+The outer option distinguishes a refusal from a successful unsponsored step. -/
+structure FeeKey where
+  owner : Nat
+  program : Nat
+  revision : Nat
+  deriving DecidableEq
+
+def filingFee (filing opened charged : Bool) (source : Nat) (current : Option Nat)
+    (intent : Option FeeKey) : Option (Option FeeKey) :=
+  if filing ∧ opened ∧ charged then
+    match intent with
+    | none => some none
+    | some key => if current = some source then some (some key) else none
+  else some none
+
+theorem filing_sponsor_provenance (filing opened charged source current intent key) :
+    filingFee filing opened charged source current intent = some (some key) ↔
+      (filing ∧ opened ∧ charged) ∧ current = some source ∧ intent = some key := by
+  by_cases active : filing ∧ opened ∧ charged
+  · cases intent <;> simp [filingFee, active]
+  · simp [filingFee, active]
+
+theorem wrong_source_cannot_erase_sponsor {current source} (key : FeeKey)
+    (different : current ≠ some source) :
+    filingFee true true true source current (some key) = none := by
+  simp [filingFee, different]
+
+/-- Standing at filing returns a disclosed group for an accredited owner.
+The independent groups are those of the underwriter, custodian and attestor. -/
+def freezeFee (standing : Nat → Option Nat) (independent : List Nat) (key : FeeKey) :
+    Option (FeeKey × Nat) :=
+  match standing key.owner with
+  | none => none
+  | some group =>
+    if 0 < key.revision ∧ group ∉ independent then some (key, group) else none
+
+theorem fee_requires_disclosure {standing independent key kept group}
+    (accepted : freezeFee standing independent key = some (kept, group)) :
+    key = kept ∧ 0 < key.revision ∧ standing key.owner = some group ∧ group ∉ independent := by
+  cases h : standing key.owner with
+  | none => simp [freezeFee, h] at accepted
+  | some g =>
+    simp [freezeFee, h] at accepted
+    obtain ⟨⟨pos, disjoint⟩, rfl, rfl⟩ := accepted
+    exact ⟨rfl, pos, rfl, disjoint⟩
+
+/-- Both the agenda and the review panel test membership of the frozen
+group set. Superseding or expiring standing cannot remove this interest. -/
+def eligibleGroups (officers interests : List Nat) (frozen : FeeKey × Nat) : List Nat :=
+  officers.filter fun g => decide (g ∉ frozen.2 :: interests)
+
+theorem sponsor_group_recused {standing independent key frozen} (officers interests : List Nat)
+    (accepted : freezeFee standing independent key = some frozen) :
+    standing key.owner = some frozen.2 ∧ frozen.2 ∉ eligibleGroups officers interests frozen := by
+  obtain ⟨kept, group⟩ := frozen
+  exact ⟨(fee_requires_disclosure accepted).2.2.1, by simp [eligibleGroups]⟩
+
+/-- Replay checks the immutable revision table, then reproduces the original
+private case. Its owner, local program name and revision must all agree.
+This statement assumes the retained case and revision table are authentic. -/
+def replayFee (archive : FeeKey → Option FeeKey) (standing : Nat → Option Nat)
+    (independent : List Nat) (logged : FeeKey) : Option (FeeKey × Nat) :=
+  if archive logged = some logged then freezeFee standing independent logged else none
+
+theorem replay_preserves_program {archive standing independent logged kept group}
+    (same : replayFee archive standing independent logged = some (kept, group)) :
+    logged = kept ∧ archive kept = some kept ∧ standing kept.owner = some group := by
+  unfold replayFee at same
+  split at same
+  · rename_i archived
+    obtain ⟨rfl, _, disclosed, _⟩ := fee_requires_disclosure same
+    exact ⟨rfl, archived, disclosed⟩
+  · contradiction
+
+/-- With the active pointer and enrollment gone, the retained revision still
+replays under the original standing. Changing even the program name fails. -/
+theorem archived_fee_survives_closure {archive : FeeKey → Option FeeKey}
+    {standing independent key group} (logged : FeeKey)
+    (accepted : freezeFee standing independent key = some (key, group))
+    (kept : archive key = some key) :
+    replayFee archive standing independent logged = some (key, group) ↔ logged = key := by
+  constructor
+  · intro ok
+    exact (replay_preserves_program ok).1
+  · rintro rfl
+    simp [replayFee, kept, accepted]
 
 /-- After intake only an existing case can justify a new investigation deposit. -/
 def deposit (pending cost free amount : Nat) : Option Nat :=
@@ -129,6 +228,105 @@ theorem released_pool_cannot_relock (current : Bool) :
 
 theorem own_bond_covers_later_duty (checked prior current : Bool) :
     (canHold checked prior true && current) = current := by simp [canHold]
+
+/- C2. The input has passed the bounded count and checked payment additions.
+Each invited person's event flags contribute zero or one to the corresponding
+count. A ranked substitute who was never invited contributes no row. -/
+structure Outcomes where
+  available : Nat
+  declined : Nat
+  attended : Nat
+  departed : Nat
+  completed : Nat
+  unanswered : Nat
+  paid : Nat
+
+structure Cohort where
+  invited : Nat
+  outcomes : Outcomes
+
+def tallyAlternates : List (Option Outcomes) → Cohort
+  | [] => ⟨0, ⟨0, 0, 0, 0, 0, 0, 0⟩⟩
+  | none :: rows => tallyAlternates rows
+  | some r :: rows =>
+    let c := tallyAlternates rows
+    let o := c.outcomes
+    ⟨c.invited + 1, ⟨o.available + r.available, o.declined + r.declined,
+      o.attended + r.attended, o.departed + r.departed, o.completed + r.completed,
+      o.unanswered + r.unanswered, o.paid + r.paid⟩⟩
+
+theorem only_invited_substitutes_count (rows : List (Option Outcomes)) :
+    (tallyAlternates rows).invited = (rows.filterMap id).length := by
+  induction rows with
+  | nil => rfl
+  | cons row rows ih => cases row <;> simp [tallyAlternates, ih]
+
+structure TrialReport where
+  prepaid : Cohort
+  ordinary : Cohort
+  beforeSeal : Nat
+  afterSeal : Nat
+  alternates : Option Cohort
+
+/-- The two original cohorts keep their denominators. The split by seal time
+is public even when the substitute outcomes and payments are withheld. -/
+def publish (snapshot serviceEnd height floor beforeSeal afterSeal : Nat)
+    (prepaid ordinary alternates : Cohort) : Option TrialReport :=
+  if snapshot ≤ height ∧ serviceEnd < height ∧ 2 ≤ floor ∧ floor ≤ prepaid.invited ∧
+      floor ≤ ordinary.invited ∧ beforeSeal + afterSeal = alternates.invited then
+    some ⟨prepaid, ordinary, beforeSeal, afterSeal,
+      if floor ≤ alternates.invited then some alternates else none⟩
+  else none
+
+theorem report_release {snapshot serviceEnd height floor beforeSeal afterSeal
+    prepaid ordinary alternates report}
+    (ok : publish snapshot serviceEnd height floor beforeSeal afterSeal
+      prepaid ordinary alternates = some report) :
+    snapshot ≤ height ∧ serviceEnd < height ∧ 2 ≤ floor ∧
+    floor ≤ prepaid.invited ∧ floor ≤ ordinary.invited ∧
+    report.prepaid = prepaid ∧ report.ordinary = ordinary ∧
+    report.beforeSeal + report.afterSeal = alternates.invited ∧
+    (report.alternates = some alternates ↔ floor ≤ alternates.invited) ∧
+    (report.alternates = none ↔ alternates.invited < floor) := by
+  unfold publish at ok
+  split at ok
+  · rename_i gates
+    obtain ⟨current, ended, minimum, first, second, total⟩ := gates
+    injection ok with eq
+    subst report
+    exact ⟨current, ended, minimum, first, second, rfl, rfl, total, by simp, by simp⟩
+  · contradiction
+
+/-- With the public substitution counts fixed, changing any outcome or
+payment of a below-floor cohort cannot change the entire public response. -/
+theorem small_cohort_private (snapshot serviceEnd height floor beforeSeal afterSeal
+    prepaid ordinary invited left right) (small : invited < floor) :
+    publish snapshot serviceEnd height floor beforeSeal afterSeal
+      prepaid ordinary ⟨invited, left⟩ =
+    publish snapshot serviceEnd height floor beforeSeal afterSeal
+      prepaid ordinary ⟨invited, right⟩ := by
+  simp [publish, Nat.not_le.mpr small]
+
+/-- Before refund, validation uses all three private payment totals, including
+archived substitute payments. Redaction cannot increase the refundable cash. -/
+def reconciled (funded cash : Nat) (prepaid ordinary alternates : Cohort) : Prop :=
+  let paid := prepaid.outcomes.paid + ordinary.outcomes.paid + alternates.outcomes.paid
+  paid ≤ funded ∧ funded - paid = cash
+
+theorem redaction_preserves_liability {snapshot serviceEnd height floor beforeSeal afterSeal
+    prepaid ordinary alternates report funded cash}
+    (ok : publish snapshot serviceEnd height floor beforeSeal afterSeal
+      prepaid ordinary alternates = some report)
+    (hidden : report.alternates = none)
+    (valid : reconciled funded cash prepaid ordinary alternates) :
+    alternates.invited < floor ∧
+    funded - (report.prepaid.outcomes.paid + report.ordinary.outcomes.paid) =
+      cash + alternates.outcomes.paid := by
+  obtain ⟨_, _, _, _, _, advance, standard, _, _, withheld⟩ := report_release ok
+  refine ⟨withheld.mp hidden, ?_⟩
+  rw [advance, standard]
+  unfold reconciled at valid
+  omega
 
 /-- Alignment uses the native block period. The successor height must also fit. -/
 def campaignSlot (cutoff period : Nat) : Option Nat :=

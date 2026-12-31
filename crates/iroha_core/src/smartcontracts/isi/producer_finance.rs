@@ -272,7 +272,7 @@ pub fn order_status(
     }
     let terms = mandate(world, loan.c.mandate)?.ok_or(R::Evidence)?;
     loan.validate(&terms)?;
-    Ok(Some(loan.status(terms.facility, height)))
+    loan.status(terms.facility, height).map(Some)
 }
 
 // Use the same financial scope for current and historical public reads.
@@ -580,10 +580,14 @@ struct Prepared {
     expected_balance: Quantity,
 }
 
-fn prepare(state: &StateTransaction<'_, '_>, a: &AccountId, op: &OperationV1) -> Result<Prepared> {
+fn prepare(
+    state: &StateTransaction<'_, '_>,
+    signer: &AccountId,
+    op: &OperationV1,
+) -> Result<Prepared> {
     use ActionV1::*;
     let world = &*state.world;
-    let h = state._curr_block.height().get();
+    let height = state._curr_block.height().get();
     if op.operation == [0; 32] || op.business == [0; 32] {
         return Err(R::InvalidTerms);
     }
@@ -638,15 +642,29 @@ fn prepare(state: &StateTransaction<'_, '_>, a: &AccountId, op: &OperationV1) ->
             return Err(R::Evidence);
         }
         let action = request_frame(world, bytes, MAX_CIVIC_COMMAND_BYTES)?;
-        hearing_funding = had_service && row.funds_pending_hearings(&action, Some(h));
-        if (!admission || !b.administration_ready() || !b.admits(h))
+        hearing_funding = had_service && row.funds_pending_hearings(&action, Some(height));
+        if (!admission || !b.administration_ready() || !b.admits(height))
             && !completion(&op.action)
             && !hearing_funding
         {
             return Err(R::Closed);
         }
-        observation = Some(row.sync_pulse(state)?);
-        let outcome = row.apply(a, h, action)?;
+        let filing_sponsor = if matches!(
+            &action,
+            CivicActionV1::Petition(PetitionCommandV1 {
+                step: PetitionStepV1::File(_),
+                ..
+            })
+        ) {
+            state.admitted_fee_sponsor().map_err(|_| R::Evidence)?
+        } else {
+            None
+        };
+        observation = Some(journal::CivicInputs {
+            pulse: row.sync_pulse(state)?,
+            filing_sponsor: filing_sponsor.cloned(),
+        });
+        let outcome = row.apply_with_filing_sponsor(signer, height, action, filing_sponsor)?;
         service = after.civic(&row)?;
         if service != had_service {
             if service {
@@ -686,10 +704,10 @@ fn prepare(state: &StateTransaction<'_, '_>, a: &AccountId, op: &OperationV1) ->
     } = apply_entry(
         &mut b,
         &m,
-        a,
+        signer,
         op,
         previous,
-        h,
+        height,
         journal::CivicStep {
             had_service,
             hearing_funding,
@@ -704,6 +722,15 @@ fn prepare(state: &StateTransaction<'_, '_>, a: &AccountId, op: &OperationV1) ->
         if world.economic_records.get(&k).is_some() {
             return Err(R::Duplicate);
         }
+        // Reject the entire seal before it consumes the policy's one use.
+        // Subscription still has to acquire each title against current State.
+        b.check_seal_availability(
+            |id| {
+                world.economic_records.get(&key("order", id)).is_some()
+                    || world.economic_records.get(&key("book", id)).is_some()
+            },
+            |id| world.economic_records.get(&key("title", id)).is_some(),
+        )?;
         writes.push((k, encode_transaction(world, &op.operation)?));
     }
     if let Observe(x) = &op.action {
@@ -759,7 +786,7 @@ fn prepare(state: &StateTransaction<'_, '_>, a: &AccountId, op: &OperationV1) ->
     }
     let entry = Entry {
         active,
-        signer: a.clone(),
+        signer: signer.clone(),
         request: op.clone(),
         cash: cash.clone(),
         observation,
@@ -808,8 +835,12 @@ fn prepare(state: &StateTransaction<'_, '_>, a: &AccountId, op: &OperationV1) ->
     })
 }
 
+fn encumbered_titles(c: &CommitmentV1) -> impl Iterator<Item = Id> + '_ {
+    std::iter::once(c.title).chain(c.schedule.iter().map(|v| v.id))
+}
+
 fn encumbrances(c: &CommitmentV1) -> impl Iterator<Item = String> + '_ {
-    std::iter::once(key("title", c.title)).chain(c.schedule.iter().map(|v| key("title", v.id)))
+    encumbered_titles(c).map(|id| key("title", id))
 }
 // This policy may be sealed only once per facility, even after a later
 // amendment returns to the same allocation rule or a different officer.
@@ -849,6 +880,11 @@ impl Execute for ExecuteEconomicOperationV1 {
             attempt_sequence,
         } = &op.action
         {
+            use iroha_data_model::governance::{
+                anonymous_ballot::checked_anonymous_governance_attempt_id_v1,
+                types::{ProposalContentId, ProposalKind},
+            };
+
             let p: EconomicProposalV1 =
                 request_frame(&state.world, proposal, MAX_OPERATION_BYTES).map_err(refusal)?;
             let terms: MandateV1 =
@@ -858,8 +894,22 @@ impl Execute for ExecuteEconomicOperationV1 {
                 || op.business != op.facility
                 || op.mandate != terms.id().map_err(refusal)?
                 || op.prior.checked_add(1) != Some(terms.sequence)
-                || op.operation != digest(&p).map_err(refusal)?
             {
+                return Err(refusal(R::Stale));
+            }
+            // Keep the same proposal lineage across retries. Each signed submission
+            // names its exact anonymous attempt, including the retry sequence.
+            let kind = ProposalKind::EconomicMandate(Box::new(p));
+            let attempt = ProposalContentId::derive_checked_v1(&kind)
+                .and_then(|id| checked_anonymous_governance_attempt_id_v1(id, *attempt_sequence))
+                .map_err(|original| {
+                    state.attempt_error_to_instruction_error(
+                        crate::execution_attempt::canonical_decode_attempt_error(original, |_| {
+                            refusal(R::InvalidTerms)
+                        }),
+                    )
+                })?;
+            if op.operation != attempt.into_bytes() {
                 return Err(refusal(R::Stale));
             }
             return super::parliament_anonymous::create_economic_attempt(

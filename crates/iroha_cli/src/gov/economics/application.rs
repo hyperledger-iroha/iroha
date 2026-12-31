@@ -9,7 +9,10 @@ use std::{
 use eyre::{Result, WrapErr as _, ensure, eyre};
 use iroha::client::AccountClient;
 use iroha_data_model::governance::economics::{
-    CommitmentV1, Id, MAX_OPERATION_BYTES, MandateV1, digest, read_frame, reads::FacilityReadV1,
+    CommitmentV1, Id, MAX_OPERATION_BYTES, MandateV1, digest,
+    guidance::{SettlementKindV1, SettlementRiskV1, SettlementTermsV1},
+    read_frame,
+    reads::FacilityReadV1,
 };
 use norito::{json, json::Value};
 
@@ -71,7 +74,7 @@ pub struct Application {
     principal: Option<String>,
 }
 
-fn load<T: norito::NoritoSerialize + for<'a> norito::NoritoDeserialize<'a>>(
+pub(super) fn load<T: norito::NoritoSerialize + for<'a> norito::NoritoDeserialize<'a>>(
     path: &Path,
     field: &str,
 ) -> Result<T> {
@@ -79,6 +82,49 @@ fn load<T: norito::NoritoSerialize + for<'a> norito::NoritoDeserialize<'a>>(
     ensure!(file.metadata()?.is_file(), "{field}");
     let bytes = crate::read_cli_input_bounded(&mut file, MAX_OPERATION_BYTES, field)?;
     read_frame(&bytes).map_err(|e| eyre!("{field} ({e:?})"))
+}
+
+/// These are local review fields. The public order status omits role digests.
+fn commercial_terms(terms: SettlementTermsV1, lang: Language) -> Result<Value> {
+    let bill = match terms.kind {
+        SettlementKindV1::Design {
+            target,
+            public_cap,
+            files,
+            rights,
+        } => json!({
+            "kind":"Design","target":(target.to_string()),"public_cap":(public_cap.to_string()),
+            "files":(hex::encode(files)), "rights":(hex::encode(rights))
+        }),
+        SettlementKindV1::Import {
+            invoice,
+            substitution,
+            local_due,
+            local_currency,
+        } => json!({
+            "kind":"Import","invoice":(invoice.to_string()),"substitution":(substitution.to_string()),
+            "local_due":(local_due.to_string()), "local_currency":(hex::encode(local_currency))
+        }),
+        SettlementKindV1::Offset {
+            invoice,
+            allowance_cap,
+        } => json!({
+            "kind":"Offset", "invoice":(invoice.to_string()), "allowance_cap":(allowance_cap.to_string())
+        }),
+    };
+    let risk = match terms.residual_risk {
+        SettlementRiskV1::Local => lang.text("Local buyer", "現地の買い手"),
+        SettlementRiskV1::Foreign => lang.text("Foreign counterparty", "海外の取引相手"),
+    };
+    let id = digest(&terms).map_err(|e| eyre!("invalid settlement terms ({e:?})"))?;
+    Ok(json!({
+        "terms":(hex::encode(id)), "currency":(hex::encode(terms.currency)), "bill":(bill),
+        "local":(hex::encode(terms.local)), "common":(hex::encode(terms.common)),
+        "custodian":(hex::encode(terms.custodian)), "inspector":(hex::encode(terms.inspector)),
+        "foreign":(terms.foreign.map(hex::encode)),
+        "residual_risk":(format!("{:?}", terms.residual_risk)),
+        "risk_bearer":{"label":(lang.text("Residual risk bearer","残余リスクの負担者")),"value":(risk)}
+    }))
 }
 
 impl Application {
@@ -158,13 +204,18 @@ impl Application {
             .schedule
             .iter()
             .map(|row| {
-                json!({
+                let settlement = row
+                    .settlement
+                    .map(|s| commercial_terms(s, lang))
+                    .transpose()?;
+                Ok(json!({
                     "claim":(hex::encode(row.id)), "condition":(hex::encode(row.condition)),
                     "amount":(row.amount.to_string()), "junior":(row.junior.to_string()),
-                    "earliest":(row.earliest.to_string()), "deadline":(row.deadline.to_string())
-                })
+                    "earliest":(row.earliest.to_string()), "deadline":(row.deadline.to_string()),
+                    "settlement":(settlement)
+                }))
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
         Ok(json!({
             "heading":(t("Review financing application", "融資申請の確認")),
             "notice":(t("The transaction stays unsigned. Confirm all three fields to prepare the operation.",
@@ -172,6 +223,9 @@ impl Application {
             "network":(view.network), "height":(view.height.to_string()),
             "facility":(hex::encode(view.facility)), "mandate":(hex::encode(c.mandate)),
             "order":(hex::encode(c.order)), "operation":(self.operation.clone()),
+            "title":(hex::encode(c.title)), "title_until":(c.title_until.to_string()),
+            "purpose":(format!("{:?}",c.purpose)), "cluster":(hex::encode(c.cluster)),
+            "control_groups":(c.groups.iter().map(hex::encode).collect::<Vec<_>>()),
             "asset":(c.currency.asset.to_string()), "scale":(c.currency.scale),
             "producer":(c.producer.to_string()), "buyer":(c.buyer.to_string()),
             "supplier":(c.supplier.to_string()), "inspector":(c.inspector.to_string()),
@@ -383,6 +437,72 @@ mod tests {
             )
         };
         assert!(confirm(&view, "１０５", "８００").is_ok());
+        let mut terms = SettlementTermsV1 {
+            mandate: c.mandate,
+            order: c.order,
+            claim: c.schedule[0].id,
+            deadline: c.schedule[0].deadline,
+            currency: [60; 32],
+            custodian: digest(&m.custodian).unwrap(),
+            inspector: digest(&c.inspector).unwrap(),
+            local: digest(&c.buyer).unwrap(),
+            common: digest(&m.auditor).unwrap(),
+            foreign: Some(digest(&actor(26)).unwrap()),
+            residual_risk: SettlementRiskV1::Foreign,
+            kind: SettlementKindV1::Import {
+                invoice: 7_000,
+                substitution: 600,
+                local_due: 12_000,
+                local_currency: [61; 32],
+            },
+        };
+        c.schedule[0].settlement = Some(terms);
+        std::fs::write(&order, frame(&c).unwrap())?;
+        assert!(confirm(&view, "105", "800").is_err());
+        for (lang, expected) in [("ja", "海外の取引相手"), ("en", "Foreign counterparty")] {
+            let preview = render(&view, lang, &[])?;
+            let bill = &preview["schedule"].as_array().unwrap()[0]["settlement"];
+            assert_eq!(preview["title_until"].as_str(), Some("80"));
+            assert_eq!(preview["control_groups"].as_array().unwrap().len(), 4);
+            assert_eq!(
+                bill["custodian"].as_str(),
+                Some(hex::encode(terms.custodian).as_str())
+            );
+            assert_eq!(
+                bill["inspector"].as_str(),
+                Some(hex::encode(terms.inspector).as_str())
+            );
+            assert_eq!(bill["risk_bearer"]["value"].as_str(), Some(expected));
+            assert_eq!(bill["bill"]["local_due"].as_str(), Some("12000"));
+            assert_eq!(
+                bill["terms"].as_str(),
+                Some(hex::encode(digest(&terms).unwrap()).as_str())
+            );
+        }
+        terms.foreign = None;
+        terms.residual_risk = SettlementRiskV1::Local;
+        for kind in [
+            SettlementKindV1::Design {
+                target: 500,
+                public_cap: 20,
+                files: [53; 32],
+                rights: [54; 32],
+            },
+            SettlementKindV1::Offset {
+                invoice: 70,
+                allowance_cap: 5,
+            },
+        ] {
+            terms.kind = kind;
+            let preview = commercial_terms(terms, Language::En)?;
+            assert!(preview["foreign"].is_null());
+            assert_eq!(
+                preview["risk_bearer"]["value"].as_str(),
+                Some("Local buyer")
+            );
+        }
+        c.schedule[0].settlement = None;
+        std::fs::write(&order, frame(&c).unwrap())?;
         for bad in ["90", "00105", "10５", "105.0", "-105"] {
             let error = confirm(&view, bad, "800").unwrap_err();
             assert!(error.to_string().contains("融資日数"), "{bad}: {error}");

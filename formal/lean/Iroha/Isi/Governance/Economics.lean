@@ -159,7 +159,8 @@ def Clearing.valid (b : Clearing) (m : Terms) (height : Nat) : Bool :=
   b.rows.zipIdx.all (fun (r,i) =>
     r.order != 0 && r.title != 0 && r.sector == b.sector && r.requested > 0 &&
     r.paid > 0 && r.sponsored + r.own + r.financed ≤ r.paid &&
-    (b.rows.take i).all (fun prev => prev.order < r.order) && b.fill r ≤ r.requested) &&
+    (b.rows.take i).all (fun prev => prev.order < r.order) && b.fill r ≤ r.requested &&
+    (b.fill r == 0 || (height + 2 ≤ m.review && height + 2 < b.expires))) &&
   (b.rows.map b.fill).sum ≤ b.backed
 
 structure State where
@@ -307,7 +308,7 @@ inductive Attestation where
 
 /-- Projection from the bounded external receipt history before the current step.
 The host checks denomination, unique evidence and operation identities, aggregate
-limits, title bindings, complete file and license digests and the two role consents.
+limits, title bindings, complete file and license digests and authenticated roles.
 The expiry projection ranges only over the selected refund set, so a hold on one
 claim leaves the others independently serviceable. An unresolved objection
 holds its claim through its release deadline and joins the refund set later. -/
@@ -321,6 +322,13 @@ structure Outside where
   titleCount : Nat
   buyerConsent : Bool
   commonConsent : Bool
+  imported : Bool
+  foreign : Option AccountId
+  foreignRisk : Bool
+  foreignConsent : Bool
+  /-- Equality of the incoming consent digest to the original schedule terms,
+  including currency, invoice, foreign identity and residual risk bearer. -/
+  sameTerms : Bool
   inspected : Bool
   assigned : Bool
   consumed : Bool
@@ -335,15 +343,26 @@ structure Outside where
   allClear : Bool
   refundable : Bool
 
+def Outside.validRoles (o : Outside) (m : Terms) (order : Order) : Bool :=
+  match o.foreign with
+  | none => !o.imported && !o.foreignRisk && !o.foreignConsent
+  | some who => !([m.manager, m.custodian, m.auditor, m.appeal, m.publisher,
+      order.producer, order.buyer, order.inspector] ++ order.invited).contains who
+
+def Outside.consented (o : Outside) : Bool :=
+  o.buyerConsent && o.commonConsent && (!(o.imported || o.foreignRisk || o.foreign.isSome) ||
+    (o.foreign.isSome && o.foreignConsent))
+
 def Outside.backed (o : Outside) : Bool :=
-  !o.enabled || (o.finalized && !o.cancelled)
+  !o.enabled || (o.finalized && !o.cancelled && o.consented)
 
 def Outside.registration (o : Outside) : Bool :=
   o.change == .pledge || o.change == .registerParts
 
 structure Review where
   canonical : Bool
-  proposalDigest : Nat
+  /-- Host re-derives the anonymous ballot ID from the proposal and attempt number. -/
+  anonymousAttemptId : Nat
   proposer : AccountId
   recusals : List AccountId
   qualified : Bool
@@ -357,12 +376,16 @@ structure Review where
   retained : Bool
   admits : Bool
   /-- Book.guidance_period checks the dated quota, positive budget and brakes.
-  Calendar and market arithmetic are observations of the corresponding reducers. -/
+  A superseded path needs a new authenticated close. Calendar and market
+  arithmetic are observations of the corresponding reducers. -/
   guidanceReady : Bool
   stopped : Bool
   terminated : Bool
   noLiveOrders : Bool
   titleFree : Bool
+  /-- Global pre-dispatch indexes consulted for the bounded batch. -/
+  occupiedOrders : List Nat
+  occupiedTitles : List Nat
   /-- Includes the stored quotations, role approvals and claim proofs. -/
   currentEvidence : Bool
   /-- Includes principal reconciliation after accounting for senior and junior losses. -/
@@ -372,6 +395,8 @@ structure Review where
   networkXor : Bool
   infiniteMintability : Bool
   assetPolicy : Bool
+  /-- Filing freezes any admitted fee program owner and revision. The civic
+  reducer checks control groups and replays against the retained revision. -/
   civicAuthority : Bool
   civicCompletion : Bool
   civicPayment : CivicPayment
@@ -414,13 +439,14 @@ def authorized (a : Action) (m : Terms) (x : Request) (f : Review) : Bool :=
   | .repay | .payFee => x.actor == o.producer || x.actor == o.buyer
   | .inspect => x.actor == o.inspector
   | .resolve => x.actor == m.appeal
-  | .dispute => [o.producer, o.supplier, o.buyer, o.provider].contains x.actor
+  | .dispute => [o.producer, o.supplier, o.buyer, o.provider].contains x.actor ||
+      (f.outside.foreignConsent && !f.outside.cancelled && f.outside.foreign == some x.actor)
   | .reconcile => x.actor == (if f.claim.declared == .compensated then m.appeal else m.custodian)
   | .writeOff | .sealClearing => x.actor == m.auditor
   | .observe => x.actor == m.publisher
   | .settlement =>
     match f.outside.change with
-    | .consent => x.actor == o.buyer || x.actor == m.auditor
+    | .consent => x.actor == o.buyer || x.actor == m.auditor || f.outside.foreign == some x.actor
     | .acceptParts => x.actor == o.buyer
     | .inspectParts | .reproduce => x.actor == o.inspector
     | _ => x.actor == m.custodian
@@ -496,18 +522,22 @@ def settlementAllowed (s : State) (m : Terms) (x : Request) (f : Review) : Bool 
   let c := f.claim
   let o := f.outside
   (s.stage == .reserved || s.stage == .working) && !c.paid && !c.cancelled &&
-    o.enabled && !o.cancelled && o.available ≤ x.height && max c.deadline x.height < o.expires &&
+    o.enabled && o.validRoles m f.order && !o.cancelled && o.available ≤ x.height &&
+    max c.deadline x.height < o.expires &&
   if o.change == .cancel then o.events < 128 && c.deadline < o.available
   else
     !(s.stage == .reserved && startLapsed s m x f.order) &&
     o.events < 127 && !o.finalized && canRelease s m x f && x.height ≤ c.deadline &&
     (!c.objected || c.resolved) &&
     c.settlement.all (fun r => r.1 != .compensated && r.1 != .expired) &&
-    (o.change == .consent || (o.buyerConsent && o.commonConsent)) &&
+    (o.change == .consent || o.consented) &&
     (!o.registration || (o.titleCount < 96 && o.title != 0 && f.titleFree &&
       !s.titles.contains o.title)) &&
     match o.change with
-    | .consent => if x.actor == m.auditor then !o.commonConsent else !o.buyerConsent
+    | .consent => o.sameTerms &&
+        if x.actor == m.auditor then !o.commonConsent
+        else if x.actor == f.order.buyer then !o.buyerConsent
+        else o.foreign == some x.actor && !o.foreignConsent
     | .pledge => o.funded
     | .reproduce => o.filesAndRights
     | .acceptParts => o.inspected && !o.assigned && !o.consumed
@@ -573,14 +603,17 @@ def administrationReady (s : State) (m : Terms) : Bool :=
 
 def awardAllows (s : State) (m : Terms) (x : Request) (o : Order) (lock : Bool) : Bool :=
   m.priority.isNone || s.clearing.any (fun b =>
-    b.mandate == m.id && x.height < b.expires &&
+    b.mandate == m.id && x.height < b.expires && o.quoteUntil + 1 < b.expires &&
     o.contributions == 0 && o.junior == 0 &&
     b.rows.any (fun row => row.order == x.business && row.title == o.title &&
       row.producer == o.producer && o.principal ≤ b.fill row &&
       (!lock || o.principal * b.lossBp ≤ o.protection * 10000)))
 
-def sealAllowed (s : State) (m : Terms) (x : Request) (b : Clearing) : Bool :=
+def sealAllowed (s : State) (m : Terms) (x : Request) (f : Review) : Bool :=
+  let b := f.batch
   !s.seals.contains b.policy && s.clearing.all (fun old => old.mandate != b.mandate) &&
+  b.rows.all (fun r => b.fill r == 0 || (r.order != m.facility &&
+    !f.occupiedOrders.contains r.order && !f.occupiedTitles.contains r.title)) &&
   b.valid m x.height
 
 /-- Once the last legal reservation height passes, even a still-valid
@@ -603,18 +636,21 @@ def stepAllowed (s : State) (a : Action) (m : Terms) (x : Request) (f : Review) 
       (x.height > m.expires || f.terminated ||
        (s.renewalRequired && s.administrator == some x.actor)) && s.administrator.isSome
   | .observe => nextCarry s a f < 2^64
-  | .sealClearing => sealAllowed s m x f.batch &&
+  | .sealClearing => sealAllowed s m x f &&
       (!m.productive || !(f.batch.rows.any (fun r => f.batch.fill r != 0)) || f.guidanceReady)
   | .civic => s.administrator.isSome && civicBalanced s m f
   | .apply => s.stage == .absent && x.prior == 0 && administrationReady s m &&
-      x.height < o.quoteUntil && o.invited.length ≥ 2 && o.invited.length ≤ 8 &&
+      x.height < o.quoteUntil && o.quoteUntil < m.review && o.quoteUntil < o.titleUntil &&
+      o.quoteUntil < o.firstEarliest && o.invited.length ≥ 2 && o.invited.length ≤ 8 &&
       o.invited.contains o.serviceProvider && awardAllows s m x o false
   | .quote | .refuse => s.stage == .quoting && !answered.contains x.actor &&
       x.height ≤ o.quoteUntil && (a == .refuse || o.validUntil > o.quoteUntil)
   | .choose => s.stage == .quoting && x.height > o.quoteUntil && answered.length ≥ 2 &&
-      answered.contains o.serviceProvider && selected
+      answered.contains o.serviceProvider && selected && x.height ≤ o.firstEarliest &&
+      awardAllows s m x o false
   | .decline => s.stage == .quoting || (s.stage == .selected && !o.subscribed)
-  | .approve => s.stage == .selected && !(o.approvals.contains x.actor)
+  | .approve => s.stage == .selected && !(o.approvals.contains x.actor) && selected &&
+      x.height ≤ o.firstEarliest && awardAllows s m x o false
   | .subscribe => s.stage == .selected && !o.subscribed && f.titleFree && selected &&
       x.height ≤ o.firstEarliest && (approvers m o).all o.approvals.contains &&
       awardAllows s m x o true && (!m.productive || f.guidanceReady)
@@ -661,7 +697,7 @@ def admitted (w : World State) (a : Action) (m : Terms) (x : Request) (f : Revie
   m.facility == x.facility && m.id == x.mandate && x.prior < 2^64 - 1 &&
   if a == .createEconomicAttempt then
     x.business == x.facility && m.sequence == x.prior + 1 && m.network == x.network && f.qualified &&
-      x.operation == f.proposalDigest && f.anonymousAdmission &&
+      x.operation == f.anonymousAttemptId && f.anonymousAdmission &&
       !(s.attempts.contains (x.operation, x.attempt))
   else
     x.operation != 0 && x.business != 0 && f.retained && m.network == x.network &&
@@ -1183,6 +1219,21 @@ theorem release_covered {m x host w w'} (h : (exec .release m x host).run w = .o
     Action.createEconomicAttempt by decide), Bool.false_eq_true, if_false, Bool.and_eq_true] at ha
   exact ha.2.2
 
+/-- A foreign party cannot be replaced by either local approver. The host
+binds each authenticated role to this particular milestone's original terms. -/
+theorem foreign_release_consent {m x host w w' who}
+    (h : (exec .release m x host).run w = .ok ((), w'))
+    (external : (host w .release m x).outside.enabled = true)
+    (named : (host w .release m x).outside.foreign = some who) :
+    let o := (host w .release m x).outside
+    o.buyerConsent = true ∧ o.commonConsent = true ∧ o.foreignConsent = true ∧
+      o.finalized = true ∧ o.cancelled = false := by
+  have hr := release_covered h
+  simp only [releasable, Outside.backed, Outside.consented, external, named,
+    Option.isSome_some, Bool.or_true, Bool.not_true, Bool.false_or, Bool.true_and,
+    Bool.and_eq_true, Bool.not_eq_true'] at hr
+  grind
+
 /-- Later transfers cannot revive an extinguished order's power to draw. -/
 theorem no_revival {m x host w w'} (h : (exec .release m x host).run w = .ok ((), w')) :
     w.fam.extinguishedThrough < m.sequence ∧ x.height ≤ m.expires := by
@@ -1268,7 +1319,7 @@ theorem seal_checked {m x host w w'}
   simp only [Clearing.valid, Bool.and_eq_true, decide_eq_true_eq] at valid
   simp [events, legs, replay] at hr
   refine ⟨signer, ?_, valid.2, ?_, ?_, ?_⟩
-  · simpa using step.1.1.1
+  · simpa using step.1.1.1.1
   · simp [publish]
   · simp [hr]
   · intro productive positive
@@ -1339,7 +1390,7 @@ theorem service_provider_heard {m x host w w'}
     Action.createEconomicAttempt by decide), Bool.false_eq_true, if_false, Bool.and_eq_true] at ha
   have step := ha.2.2
   simp only [stepAllowed, Bool.and_eq_true, List.contains_iff_mem, List.mem_append] at step
-  exact step.1.2
+  exact step.1.1.1.2
 
 /-- A replay cannot re-enter the monetary path by changing signers, terms or branches. -/
 theorem no_second_entry {a m x host w w'} (h : (exec a m x host).run w = .ok ((), w'))
@@ -1389,7 +1440,8 @@ def order (a : Action) : Order :=
     quoteUntil := if [Action.apply, .quote, .refuse].contains a then 30 else 20,
     validUntil := 35, titleUntil := 60, title := 46,
     own := if a == .deposit || a == .start then 5 else 0, deposits := [],
-    firstEarliest := 30, firstDeadline := 50, due := 55,
+    firstEarliest := if [Action.apply, .quote, .refuse].contains a then 31 else 30,
+    firstDeadline := 50, due := 55,
     quotes := if [Action.apply, .quote, .refuse].contains a then [] else [⟨11⟩],
     refusals := if a == .apply then [] else [⟨12⟩],
     approvals := if a == .approve then [] else [⟨8⟩, ⟨10⟩, ⟨9⟩, ⟨4⟩, ⟨6⟩],
@@ -1401,12 +1453,13 @@ def order (a : Action) : Order :=
     providerRefund := 5, feeDue := true }
 
 def review (a : Action) : Review :=
-  { canonical := true, proposalDigest := 4, proposer := ⟨7⟩, recusals := [⟨7⟩, ⟨13⟩],
+  { canonical := true, anonymousAttemptId := 4, proposer := ⟨7⟩, recusals := [⟨7⟩, ⟨13⟩],
     qualified := true, anonymousAdmission := true,
     live := true, bookPresent := true,
     orderPresent := !facilityAction a && a != .apply && a != .createEconomicAttempt,
     retained := true, admits := true, guidanceReady := true, stopped := false, terminated := false,
-    noLiveOrders := true, titleFree := true, currentEvidence := true, validBooks := true,
+    noLiveOrders := true, titleFree := true, occupiedOrders := [], occupiedTitles := [],
+    currentEvidence := true, validBooks := true,
     matchingLoss := true, globalBalance := true, networkXor := true, infiniteMintability := true, assetPolicy := true,
     civicAuthority := true, civicCompletion := false, civicPayment := .lock 8, civicAfter := 8,
     serviceBefore := false, serviceAfter := true, bindings := [⟨⟨7⟩, 0, 1, false⟩],
@@ -1415,6 +1468,7 @@ def review (a : Action) : Review :=
     batch := clearing 50, order := order a, claim := ⟨true, false, false, a == .resolve, false, true, true, 50,
       if a == .release then some (.covered, 91) else none, .covered, 91⟩,
     outside := ⟨a == .settlement, .pledge, 20, 51, 98, 2, 0, true, true,
+      false, none, false, false, true,
       false, false, false, true, true, 0, 0, false, false, true, true, true⟩,
     charges := fun _ => [], nextRecords := 7 }
 
@@ -1634,6 +1688,28 @@ example : (exec .release productive (input .release)
     (fun _ a _ _ => { review a with outside := (review .settlement).outside })).succeeds
     (world .release) = false := by decide +kernel
 
+example :
+    let f := review .settlement
+    let bill := { f.outside with imported := true, foreign := some ⟨26⟩, foreignRisk := true }
+    let check := fun o => settlementAllowed (world .settlement).fam terms
+      { input .settlement with actor := ⟨26⟩ } { f with outside := o }
+    check bill = false ∧
+    check { bill with foreign := none } = false ∧
+    check { bill with change := .consent } = true ∧
+    check { bill with change := .consent, sameTerms := false } = false ∧
+    check { bill with foreignConsent := true, foreign := some terms.auditor } = false ∧
+    check { bill with foreignConsent := true } = true := by decide +kernel
+
+example :
+    let f := review .sealClearing
+    let check := fun g => sealAllowed (world .sealClearing).fam
+      (exampleTerms .sealClearing) (input .sealClearing) g
+    check { f with occupiedOrders := [6] } = false ∧
+    check { f with occupiedTitles := [46] } = false ∧
+    check { f with batch := { f.batch with expires := 27 } } = false ∧
+    check { f with batch := { f.batch with expires := 28 } } = true ∧
+    check { f with occupiedOrders := [6], occupiedTitles := [46], batch := { clearing 0 with expires := 27 } } = true := by decide +kernel
+
 -- Zero-contribution orders cannot create custody via a zero-value leg.
 example :
     let f := { review .start with order := { order .start with amount := 0, protection := 0, own := 0 } }
@@ -1804,6 +1880,8 @@ isi "iroha.governance.economics.execute.v1" where
     "crates/iroha_data_model/src/governance/economics/order.rs::pub struct ClaimV1",
     "crates/iroha_data_model/src/governance/economics/order.rs::pub struct CommitmentV1",
     "crates/iroha_data_model/src/governance/economics/guidance/settlement.rs::impl SettlementTermsV1",
+    "crates/iroha_data_model/src/governance/economics/guidance/settlement.rs::pub enum SettlementRiskV1",
+    "crates/iroha_data_model/src/governance/economics/guidance/settlement.rs::pub enum SettlementChangeV1",
     "crates/iroha_data_model/src/governance/economics/guidance/settlement.rs::impl SettlementActionV1",
     "crates/iroha_data_model/src/governance/economics/guidance/settlement.rs::impl SettlementV1",
     "crates/iroha_data_model/src/governance/economics/guidance/settlement.rs::impl Projection",
@@ -1820,6 +1898,8 @@ isi "iroha.governance.economics.execute.v1" where
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn custody_balance(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::pub(super) fn in_custody(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn encumbrances(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn encumbered_titles(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn check_seal_availability(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn is_live(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn completion(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(",
@@ -1834,6 +1914,7 @@ isi "iroha.governance.economics.execute.v1" where
     "crates/iroha_data_model/src/governance/economics/reads.rs::impl TotalsV1",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) struct Entry",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) struct CivicInputs",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs::impl References",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn verify(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/restore.rs::fn replay(",
@@ -1857,6 +1938,10 @@ isi "iroha.governance.economics.execute.v1" where
     "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn qualified(",
     "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn admit(",
     "crates/iroha_core/src/governance/economic_participation.rs::pub fn apply(",
+    "crates/iroha_core/src/governance/economic_participation.rs::pub(crate) fn apply_with_filing_sponsor(",
+    "crates/iroha_core/src/governance/economic_participation/petition.rs::pub(super) fn petition(",
+    "crates/iroha_core/src/executor_execution_fee.rs::pub(crate) fn begin_execution_fee_meter(",
+    "crates/iroha_core/src/executor_execution_fee.rs::pub(crate) fn admitted_fee_sponsor(",
     "crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub(crate) fn exclude_retained_bonds(",
     "crates/iroha_core/src/governance/parliament_anonymous/election.rs::fn any_bond_source(",
     "crates/iroha_core/src/governance/economic_participation/backing.rs::pub(super) fn exclude_references(",
@@ -1884,7 +1969,7 @@ isi "iroha.governance.economics.execute.v1" where
   characterization := [ok_iff]
   effects := [within]
   authority := [authority, restriction_checked, release_covered, no_revival, issuance_path, retirement_path,
-    reconciliation_checked, settlement_checked, administration_reauthorized, seal_checked, deposit_checked,
+    reconciliation_checked, settlement_checked, foreign_release_consent, administration_reauthorized, seal_checked, deposit_checked,
     service_provider_heard, lapsed_settlement, lapsed_refund]
   conservation := [funded_conserves, custody_surplus_preserved]
   invariant := [proposal_only, receipt_once, journal_step, no_second_entry, paid_fee_preserves_custody,

@@ -226,6 +226,9 @@ Executes multiple read-only view entrypoints in one HTTP round-trip.
   `scan_limit`, and `count_mode`.
 - The route walks the router mirror history, stitches it to indexed swap
   events, and returns trader-facing fill cards plus pagination metadata.
+- One request scans at most 5,000 mirror records and 150,000,000 gas of
+  contract views, whichever ends first. The candle and account rollups share
+  this walk and its limits.
 - `count_mode` defaults to `bounded`, the only supported mode. The response
   omits `total` and reports `count_mode: "bounded"`; `has_more` refers only to
   further visible rows in the scanned window, not the complete mirror history.

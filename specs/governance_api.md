@@ -673,8 +673,23 @@ Code Size Cap
 An observed attempt may report `ECONOMIC_MANDATE`. Both generic Parliament
 draft routes refuse that proposal. Opening the attempt requires a signed
 `ExecuteEconomicOperationV1` with `ActionV1::CreateEconomicAttempt` on a root
-that has selected the producer finance instruction. This binds the attempt
-to the facility, its mandate and the signer's operation identifier.
+that has selected the producer finance instruction. Derive the proposal content
+ID from `ProposalKind::EconomicMandate`. Use the bytes returned by
+`checked_anonymous_governance_attempt_id_v1(content_id, attempt_sequence)`
+for `OperationV1.operation`. A retry preserves the content ID and gets a
+distinct attempt ID. Opening an attempt creates no payment receipt.
+
+Use `AccountClient::prepare_economic_attempt` with a signed facility view,
+the incumbent mandate for a successor, the full proposal, its reviewed
+content ID and the zero-based attempt sequence. The CLI fetches that view
+when running `iroha app gov economics attempt --proposal FILE --sequence 0`.
+Include `--predecessor FILE` for a successor. Adding `--reviewed HEX` emits
+the unsigned operation after checking the pin. The mandate sequence, ballot
+attempt number and servicing revision are independent. The wallet checks
+the next height against the inclusive mandate review deadline. Suspension
+and termination remain possible after it. Neither preview nor
+preparation checks release qualification, election history or voting eligibility.
+Core enforces those rules before opening the ballot.
 
 All seven routes require a canonical account signature or witness, have no
 query parameters, and return a single canonical `application/x-norito` frame
@@ -693,10 +708,11 @@ payment or substitute for a finality proof.
 | `/v1/gov/economics/facilities/{id}/participation` | `ParticipationReadV1` carries aggregate service reports only. `Pending` applies through the last service block, `Capacity` suppresses an undersized cohort and `Closed` indicates no experiment. |
 | `/v1/gov/economics/facilities/{id}/participation/me` | `OwnParticipationReadV1` binds the verified account to its own invitation and current backing. The caller cannot select another account. |
 
-The [Node client](../javascript/iroha_js/README.md#signed-economic-reads)
-returns each signed query's original Norito bytes. The [Rust client](../crates/iroha/src/client/economics.rs)
-decodes the typed response and checks the requested subject and network.
-Both clients bound responses to 32 KiB.
+The [Node client](../javascript/iroha_js/README.md#signed-economic-reads),
+Python, Kotlin and Swift return each signed query's original Norito bytes.
+The [Rust client](../crates/iroha/src/client/economics.rs) decodes the typed
+response and checks the requested subject and network. All five clients
+bound responses to 32 KiB.
 
 Use `Client::get_own_economic_participation` or
 `iroha app gov economics own-participation --id <facility-id>` to read the
@@ -745,6 +761,12 @@ For productive lending, open junior principal equals junior releases less
 write-offs and ordinary repayments. Later recoveries also return capital
 but cannot reduce open principal again. Each order shows remaining protection
 and counts unresolved external claims without identifying the counterparties.
+The 16 slots of `status.external` correspond to the original schedule. Empty
+slots include domestic milestones without external terms. The CLI omits
+empty slots and reports a one-based `milestone`. Each entry shows the deadline,
+local and common consent, optional foreign consent, residual risk bearer,
+cover, finality, open dispute and disposition. Absent foreign consent means
+there is no foreign role. A named party that has yet to sign reports false.
 The four settlement counts distinguish pending, covered, expired and compensated
 milestones. `contested_claims` counts unresolved objections independently.
 `fee_waived` records a creditor's explicit surrender after sunset. It is
@@ -774,16 +796,33 @@ commitments identify materials whose availability the designated auditor
 attests before closing a hearing. The public `attested_root` identifies that
 exact docket revision. Another publication clears it. Public receipts and
 dockets omit proposed hearing orders until the panel reaches quorum.
-Source evidence stays in its originating
-data space. The aggregate service read uses the committed view height. Results
+Source evidence stays in its originating data space.
+
+For independent document review, retain the author-bound `docket.status.record`
+and the CLI's `docket.materials_digest`. The latter is the economic digest
+of the canonical Norito tuple of domain bytes
+`iroha.governance.economics.materials.v1`, network, facility, case, record
+and publications in order. Author identities stay private, so the ordered
+public list alone cannot authenticate the record. The Rust method
+`Client::verify_economic_materials` checks both pins against a fresh signed
+read, all required document classes, publication links and the archive files.
+Each name is the lowercase hexadecimal `Hash::new` of the exact bytes.
+Its local result leaves the auditor's attestation and outstanding objections
+unchanged.
+
+The aggregate service read uses the committed view height. Results
 become available after the inclusive claim deadline without a subsequent
 civic transaction. Original invitation cohorts include nonresponses and
-remain separate from substitution counts. The report withholds
-`alternate_paid` when fewer substitutes were invited than the cohort floor.
+remain separate from substitution counts. Only actual invitations count in
+`alternates`. Below the cohort floor the whole alternate cohort is absent.
+At the floor its response, attendance, departure, completion, unanswered
+question and payment totals are visible, including zero payments.
 
 The producer can preview a financing application with
 `iroha app gov economics application --mandate FILE --order FILE --operation HEX --language ja`.
 The CLI reads bounded canonical `MandateV1` and `CommitmentV1` frames locally.
+For each external milestone it displays the original bills, denomination
+digests, required roles, risk bearer and the terms digest used for consent.
 It fetches only the signed facility head. English (`en`, the default) and
 Japanese (`ja`) show the same principal in minor units and term in days.
 `repayment_window` also shows the actual and maximum number of blocks
@@ -810,7 +849,13 @@ intake window at the next height. The public head omits the civic policy.
 Core verifies that the policy exists and checks its separate filing deadline.
 Renewal of the administrative reserve does not block existing appeals.
 Both return unsigned payloads with an explicit `FeePaymentIntent`. A fee
-sponsor can cover consent without becoming a filing delegate. A delegate
+sponsor can cover consent without becoming a filing delegate. For a sponsored
+filing Core reads the fee program owner and revision from the admitted fee
+intent. The program owner must have current accreditation in this facility.
+A wallet sponsor without that standing cannot fund the filing. The applicant
+can still pay directly. Core checks the owner's control group for conflicts
+and retains the revision for replay after program closure. A sponsor of a later
+procedural step does not become the filing sponsor. A delegate
 can submit only the exact filing approved by the applicant and independently
 confirmed in Core. Direct and delegated submissions derive the same case
 digest. Each accepted operation consumes its own identifier and advances

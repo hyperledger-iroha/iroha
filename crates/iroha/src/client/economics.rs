@@ -1,5 +1,7 @@
 //! Signed economic reads and unsigned application and civic drafts for SORA Parliament.
 
+mod attempt;
+mod materials;
 mod reconciliation;
 
 use super::*;
@@ -292,22 +294,12 @@ fn check_materials(docket: &DocketV1) -> Result<()> {
         open.len() == usize::from(s.unanswered),
         "economic question count mismatch"
     );
-    if docket.attested_root.is_some() {
-        eyre::ensure!(
-            [
-                Kind::Proposal,
-                Kind::Competing,
-                Kind::NoAction,
-                Kind::Investigation
-            ]
-            .iter()
-            .all(|required| published.values().any(|kind| kind == required))
-                && published
-                    .values()
-                    .any(|kind| matches!(kind, Kind::Translation(_))),
-            "incomplete attested economic hearing"
-        );
-    }
+    let missing = materials::missing_kinds(docket);
+    eyre::ensure!(
+        published.len() + missing <= iroha_data_model::governance::economics::civic::MAX_MATERIALS
+            && (docket.attested_root.is_none() || missing == 0),
+        "inconsistent economic hearing material requirements"
+    );
     Ok(())
 }
 
@@ -619,7 +611,7 @@ mod tests {
     };
     use iroha_data_model::governance::economics::{civic::PublicationV1, frame};
 
-    fn pending_docket(
+    pub(super) fn pending_docket(
         network: iroha_data_model::NetworkId,
         facility: Id,
         case: Id,
@@ -976,7 +968,7 @@ mod tests {
         );
     }
 
-    fn response(bytes: Vec<u8>) -> Response<Vec<u8>> {
+    pub(super) fn response(bytes: Vec<u8>) -> Response<Vec<u8>> {
         Response::builder()
             .status(StatusCode::OK)
             .header("content-type", APPLICATION_NORITO)
@@ -1397,6 +1389,55 @@ mod tests {
                 .get_economic_participation(facility)
         });
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn public_economic_participation_checks_alternate_denominators() {
+        use iroha_data_model::governance::economics::civic::{CohortV1, ParticipationReportV1};
+
+        let client = client_with_base_url(base_url());
+        let facility = [11; 32];
+        let group = CohortV1 {
+            invited: 2,
+            available: 2,
+            attended: 1,
+            completed: 1,
+            paid: 22,
+            ..Default::default()
+        };
+        let mut report = ParticipationReportV1 {
+            prepaid: group,
+            ordinary: group,
+            before_seal: 1,
+            after_seal: 1,
+            alternates: Some(group),
+        };
+        let view =
+            ParticipationReadV1::project(client.network_id, 40, facility, Ok(report)).unwrap();
+        let read = |value: &ParticipationReadV1| {
+            capture_request(response(frame(value).unwrap()), |t| {
+                client
+                    .clone()
+                    .with_test_http_transport(t)
+                    .get_economic_participation(facility)
+            })
+            .0
+        };
+        assert_eq!(read(&view).unwrap(), view);
+        report.after_seal = 0;
+        assert!(
+            read(&ParticipationReadV1 {
+                report: Some(report),
+                ..view
+            })
+            .is_err()
+        );
+        report.alternates = None;
+        let hidden = ParticipationReadV1 {
+            report: Some(report),
+            ..view
+        };
+        assert_eq!(read(&hidden).unwrap(), hidden);
     }
 
     #[test]

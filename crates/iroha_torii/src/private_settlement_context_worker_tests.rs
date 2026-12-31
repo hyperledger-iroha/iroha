@@ -142,7 +142,9 @@ fn worker_boundary_case(revoke: bool) {
             // Dropping release_tx on an assertion failure also releases the original slot.
             let _ = release_rx.recv();
         });
-        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        started_rx
+            .recv_timeout(crate::test_utils::HANG_LIMIT)
+            .unwrap();
         let mut response = Box::pin(router.oneshot(request));
         let first = futures::future::poll_fn(|cx| Poll::Ready(response.as_mut().poll(cx))).await;
         assert!(first.is_pending(), "the real request is suspended");
@@ -155,11 +157,13 @@ fn worker_boundary_case(revoke: bool) {
         drop(release_tx);
         blocker.await.unwrap();
         // Do not poll response again: only the producer is allowed to make progress here.
-        let completed =
-            tokio::time::timeout(Duration::from_secs(30), general.clone().acquire_owned())
-                .await
-                .unwrap()
-                .unwrap();
+        let completed = tokio::time::timeout(
+            crate::test_utils::HANG_LIMIT,
+            general.clone().acquire_owned(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(
             heavy.available_permits(),
             1,
@@ -185,7 +189,7 @@ fn worker_boundary_case(revoke: bool) {
             tx.apply();
             block.commit_world_overlay_for_testing().unwrap();
         }
-        let response = tokio::time::timeout(Duration::from_secs(5), response)
+        let response = tokio::time::timeout(crate::test_utils::HANG_LIMIT, response)
             .await
             .unwrap()
             .unwrap();

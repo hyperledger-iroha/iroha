@@ -2979,7 +2979,10 @@ pub mod torii {
         /// TTL for app request nonces retained for replay detection (seconds).
         pub const NONCE_TTL_SECS: u64 = 300;
         /// Maximum number of app request nonces held in memory for replay detection.
-        pub const REPLAY_CACHE_CAPACITY: usize = 10_000;
+        ///
+        /// One account may hold an eighth of them, so with the default lifetime this admits about
+        /// 218 signed requests per second in all and 27 per second from one account.
+        pub const REPLAY_CACHE_CAPACITY: usize = 65_536;
     }
     /// Maximum pending webhook deliveries persisted on disk.
     pub const WEBHOOK_QUEUE_CAPACITY: usize = 10_000;

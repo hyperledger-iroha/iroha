@@ -1,9 +1,11 @@
 //! Replay an unfunded petition through extinction and discharge, checking
 //! the original standing and the administration reserve independently.
 use super::*;
-use crate::{governance::economic_participation::CivicObservationV1, state::World};
+use crate::state::World;
 use iroha_data_model::NetworkId;
-use journal::{CivicStep, Replay};
+use journal::{CivicInputs, CivicStep, Replay};
+
+mod sponsor;
 
 fn officer(i: u8) -> OfficerV1 {
     OfficerV1 {
@@ -115,7 +117,7 @@ fn civic_cash_is_private_across_facility_heads_and_financial_receipts() {
         } else {
             None
         };
-        let observation = outcome.as_ref().map(|_| CivicObservationV1::default());
+        let observation = outcome.as_ref().map(|_| CivicInputs::default());
         let accepted = apply_entry(
             &mut book,
             &m,
@@ -182,7 +184,10 @@ fn civic_cash_is_private_across_facility_heads_and_financial_receipts() {
                 .unwrap()
                 .receipt
                 .unwrap();
-        assert_eq!(public.totals, observation.is_none().then_some(expected));
+        assert_eq!(
+            public.totals,
+            entry.observation.is_none().then_some(expected)
+        );
     }
     for invalid in [1, book.totals.custody + 1] {
         book.civic_balance = invalid;
@@ -450,7 +455,7 @@ fn i17_a_zero_cash_appeal_keeps_paid_administration_through_termination() {
         let had_service = civic.outstanding_obligations();
         let mut observation = None;
         let outcome = if let ActionV1::Civic(bytes) = &op.action {
-            observation = Some(CivicObservationV1::default());
+            observation = Some(CivicInputs::default());
             Some(
                 civic
                     .apply(&signer, height, CivicActionV1::from_frame(bytes).unwrap())

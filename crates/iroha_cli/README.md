@@ -1132,9 +1132,27 @@ iroha app gov economics facility --id "$FACILITY_ID"
 iroha app gov economics order --id "$ORDER_ID"
 iroha app gov economics receipt --id "$OPERATION_ID"
 iroha app gov economics petition --id "$FACILITY_ID" --case "$FILING_DIGEST"
+iroha app gov economics verify-materials --id "$FACILITY_ID" --case "$FILING_DIGEST" \
+  --record "$RECORD" --reviewed "$MATERIALS_DIGEST" --archive "$ARCHIVE"
 iroha app gov economics participation --id "$FACILITY_ID"
 ```
 
+- For `verify-materials`, use independently reviewed `docket.status.record`
+  and `docket.materials_digest` from `petition`. Each archive entry must be
+  a single-link regular file named by its 64 lowercase hexadecimal content ID.
+  The command compares a fresh signed read and checks up to 64 documents of
+  1 to 32,768 bytes each and 1 MiB total. Files stay local. The auditor's
+  availability attestation is reported separately.
+- Order `external` entries use one-based milestone numbers. A missing
+  foreign role appears as null. A named party awaiting consent shows false.
+  Participation suppresses the `alternates` cohort below the approved minimum.
+- Preview a proposed ballot with
+  `iroha app gov economics attempt --proposal motion.nrt --sequence 0`.
+  Supply `--predecessor incumbent.nrt` for every successor. Check the complete
+  proposal, its content ID and the attempt number. Add `--reviewed HEX` to
+  obtain unsigned operation bytes. A new attempt on the same proposal uses
+  the same content ID and a different attempt number. Core checks whether
+  voting is allowed. The command cannot open a ballot or spend funds.
 - Use `iroha app gov economics mandate --id "$MANDATE_DIGEST"` to see
   application outcomes and balances attributed to the original mandate.
   Follow the predecessor digest through earlier mandates. Compare the same
@@ -1149,7 +1167,8 @@ iroha app gov economics participation --id "$FACILITY_ID"
   omits the assignment from the campaign's erasure height onward.
 - Review a local `MandateV1` and `CommitmentV1` against the signed facility
   head. Choose `en` or `ja` for the confirmation fields. The preview shows
-  the governed term ceiling and requested principal in minor units. Keep
+  the governed term ceiling, requested principal in minor units and any
+  external bills with their risk bearer and exact consent digest. Keep
   the output private. Repeating the command with the reviewed values emits
   unsigned `OperationV1` bytes as `operation_hex`. Neither step submits a
   transaction.

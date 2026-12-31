@@ -19,7 +19,9 @@ use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
 use iroha_version::codec::{DecodeVersioned, EncodeVersioned};
 use norito::{codec::Encode as _, core as ncore};
 
-use crate::utils::extractors::{JsonOrNoritoVersioned, SupportsVersionedJsonDecode};
+use crate::utils::extractors::{
+    JsonOrNoritoVersioned, SubmittedTransaction, SupportsVersionedJsonDecode,
+};
 
 const GOST: Algorithm = Algorithm::Gost3410_2012_256ParamSetA;
 
@@ -328,6 +330,49 @@ async fn assert_witness_key_is_not_parsed<T>(
         transaction.verify_signature(),
         Err(TransactionSignatureError::AuthorityWitnessMismatch)
     ));
+}
+
+#[tokio::test]
+async fn a_submitted_transaction_is_canonical_only_when_it_came_as_norito() {
+    async fn submit(body: Vec<u8>, content_type: &str) -> Result<SubmittedTransaction, Response> {
+        let request = Request::builder()
+            .header(CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap();
+        SubmittedTransaction::from_request(request, &()).await
+    }
+    let signed = signed_fixture();
+    let wire = signed.encode_versioned();
+    let json = versioned_json_with_witness_key(&signed, &ALICE_KEYPAIR.public_key().to_string());
+    assert!(matches!(
+        submit(wire.clone(), crate::utils::NORITO_MIME_TYPE).await,
+        Ok(SubmittedTransaction::Canonical(decoded)) if decoded.signed() == &signed
+    ));
+    assert!(matches!(
+        submit(json, "application/json").await,
+        Ok(SubmittedTransaction::Value(value)) if *value == signed
+    ));
+    // A refused body is reported exactly like one of the shared typed extractor.
+    for body in [Vec::new(), wire[..wire.len() - 1].to_vec(), {
+        let mut trailing = wire.clone();
+        trailing.push(0);
+        trailing
+    }] {
+        let submitted = submit(body.clone(), crate::utils::NORITO_MIME_TYPE)
+            .await
+            .expect_err("a malformed body is refused");
+        let typed = extract::<SignedTransaction>(body, crate::utils::NORITO_MIME_TYPE)
+            .await
+            .expect_err("a malformed body is refused");
+        assert_eq!(submitted.status(), typed.status());
+        assert_eq!(submitted.headers(), typed.headers());
+        let [submitted, typed] = [submitted, typed]
+            .map(|response| http_body_util::BodyExt::collect(response.into_body()));
+        assert_eq!(
+            submitted.await.unwrap().to_bytes(),
+            typed.await.unwrap().to_bytes()
+        );
+    }
 }
 
 #[tokio::test]

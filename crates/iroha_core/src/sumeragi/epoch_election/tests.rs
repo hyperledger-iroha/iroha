@@ -1128,7 +1128,7 @@ fn restore_installs_exact_current_and_undo_graph_owners_without_deep_cloning() {
     pinned.flush();
     assert_eq!(budget.reserved_bytes(), occupied);
     drop(pinned);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + crate::unit_test_support::HANG_LIMIT;
     while budget.reserved_bytes() != 0 {
         assert!(
             std::time::Instant::now() < deadline,

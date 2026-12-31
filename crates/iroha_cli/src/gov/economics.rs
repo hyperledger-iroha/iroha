@@ -1,6 +1,8 @@
 //! Signed economic observations and local review of unsigned applications.
 
 mod application;
+mod attempt;
+mod materials;
 
 use super::shared::{decode_hex32, parse_governance_proposal_id_v1};
 use crate::{Run, RunContext};
@@ -21,6 +23,8 @@ use norito::{json, json::Value};
 pub enum Command {
     /// Review an order in English or Japanese and optionally prepare its unsigned operation.
     Application(Box<application::Application>),
+    /// Review an economic motion or prepare an unsigned, sequence-bound ballot attempt.
+    Attempt(Box<attempt::Attempt>),
     /// Read a facility's authority, calendar and cumulative balances.
     Facility(Identifier),
     /// Reconcile orders and outcomes by original mandate, including later recoveries.
@@ -47,6 +51,8 @@ pub enum Command {
         #[arg(long,value_parser=parse_governance_proposal_id_v1)]
         case: String,
     },
+    /// Verify a reviewed hearing's public files against a fresh, signed docket read.
+    VerifyMaterials(Box<materials::VerifyMaterials>),
     /// Read aggregate service results or the reason they are withheld.
     Participation(Identifier),
     /// Read the signing account's own service invitation and experimental backing.
@@ -194,6 +200,27 @@ fn mandate(view: MandateReadV1) -> Value {
 
 fn order(view: OrderReadV1) -> Value {
     let status = view.status.map(|s| {
+        let external = s
+            .external
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, bill)| {
+                let bill = bill?;
+                Some(json!({
+                    "milestone":((i+1).to_string()),
+                    "deadline":(bill.deadline.to_string()),
+                    "residual_risk":(format!("{:?}", bill.residual_risk)),
+                    "local_consent":(bill.local_consent),
+                    "common_consent":(bill.common_consent),
+                    "foreign_consent":(bill.foreign_consent),
+                    "accepted":(bill.accepted()),
+                    "backed":(bill.backed),
+                    "finality":(bill.finality.map(|f|format!("{f:?}"))),
+                    "contested":(bill.contested),
+                    "disposition":(format!("{:?}",bill.disposition))
+                }))
+            })
+            .collect::<Vec<_>>();
         json!({
             "facility":(hex::encode(s.facility)),
             "mandate":(hex::encode(s.mandate)),
@@ -217,7 +244,8 @@ fn order(view: OrderReadV1) -> Value {
             "covered_settlements":(s.covered_settlements.to_string()),
             "expired_settlements":(s.expired_settlements.to_string()),
             "compensated_settlements":(s.compensated_settlements.to_string()),
-            "contested_claims":(s.contested_claims.to_string())
+            "contested_claims":(s.contested_claims.to_string()),
+            "external":(external)
         })
     });
     json!({
@@ -265,6 +293,12 @@ fn petition(view: PetitionReadV1) -> Result<Value> {
     // operation receipt retains its original clocks without this projection.
     let earliest = Client::economic_appeal_height(&view)?;
     let open = earliest.is_some_and(|height| Some(height) == view.height.checked_add(1));
+    let materials_digest = view
+        .docket
+        .as_ref()
+        .filter(|d| !d.materials.is_empty())
+        .map(|_| Client::economic_materials_digest(&view).map(hex::encode))
+        .transpose()?;
     let docket = view.docket.map(|record| {
         let materials = record
             .materials
@@ -283,6 +317,7 @@ fn petition(view: PetitionReadV1) -> Result<Value> {
         json!({
             "evidence":(hex::encode(record.evidence)),
             "attested_root":(record.attested_root.map(hex::encode)),
+            "materials_digest":(materials_digest),
             "status":(status(record.status)),
             "earliest_appeal_height":(earliest.map(|height| height.to_string())),
             "appeal_open_next_block":(open),
@@ -307,7 +342,7 @@ fn participation(view: ParticipationReadV1) -> Value {
         json!({
             "prepaid":(cohort(r.prepaid)), "ordinary":(cohort(r.ordinary)),
             "before_seal":(r.before_seal),"after_seal":(r.after_seal),
-            "alternate_paid":(r.alternate_paid.map(|amount|amount.to_string()))
+            "alternates":(r.alternates.map(cohort))
         })
     });
     json!({"network":(view.network),"height":(view.height.to_string()),"facility":(hex::encode(view.facility)),
@@ -374,9 +409,13 @@ impl Run for Command {
             Self::Application(args) => args.review(&client.account_client()?, |facility| {
                 client.get_economic_facility(facility)
             })?,
+            Self::Attempt(args) => args.review(&client.account_client()?, |facility| {
+                client.get_economic_facility(facility)
+            })?,
             Self::Petition { facility, case } => petition(
                 client.get_economic_petition(decode_hex32(&facility.id)?, decode_hex32(&case)?)?,
             )?,
+            Self::VerifyMaterials(args) => args.verify(&client)?,
             Self::Participation(args) => {
                 participation(client.get_economic_participation(decode_hex32(&args.id)?)?)
             }
@@ -529,10 +568,21 @@ mod tests {
         let show = |report| {
             participation(ParticipationReadV1::project(network, 50, [8; 32], Ok(report)).unwrap())
         };
-        assert!(show(report)["report"]["alternate_paid"].is_null());
+        assert!(show(report)["report"]["alternates"].is_null());
         report.before_seal = 1;
-        report.alternate_paid = Some(0);
-        assert_eq!(show(report)["report"]["alternate_paid"].as_str(), Some("0"));
+        report.alternates = Some(CohortV1 {
+            invited: 2,
+            available: 1,
+            departed: 1,
+            unanswered: 1,
+            ..Default::default()
+        });
+        let public = show(report);
+        let group = &public["report"]["alternates"];
+        assert_eq!(group["invited"].as_u64(), Some(2));
+        assert_eq!(group["unanswered"].as_u64(), Some(1));
+        assert_eq!(group["paid"].as_str(), Some("0"));
+        assert_eq!(public["report"]["ordinary"]["invited"].as_u64(), Some(4));
     }
 
     #[test]
@@ -691,7 +741,25 @@ mod tests {
                 budget: 0,
             }),
         };
+        use iroha_data_model::governance::economics::{
+            FinalityV1,
+            guidance::SettlementRiskV1,
+            reads::{ExternalClaimV1, ExternalDispositionV1},
+        };
+        let mut external = [None; 16];
+        external[3] = Some(ExternalClaimV1 {
+            deadline: 130,
+            foreign_consent: Some(true),
+            local_consent: true,
+            common_consent: true,
+            residual_risk: SettlementRiskV1::Foreign,
+            backed: false,
+            finality: Some(FinalityV1::Pending),
+            contested: true,
+            disposition: ExternalDispositionV1::Open,
+        });
         let position = OrderStatusV1 {
+            external,
             facility: id,
             mandate: h.mandate,
             order: [44; 32],
@@ -773,6 +841,13 @@ mod tests {
         assert_eq!(status["expired_settlements"].as_str(), Some("4"));
         assert_eq!(status["compensated_settlements"].as_str(), Some("5"));
         assert_eq!(status["contested_claims"].as_str(), Some("6"));
+        let bills = status["external"].as_array().unwrap();
+        assert_eq!(bills.len(), 1);
+        assert_eq!(bills[0]["milestone"].as_str(), Some("4"));
+        assert_eq!(bills[0]["residual_risk"].as_str(), Some("Foreign"));
+        assert_eq!(bills[0]["accepted"].as_bool(), Some(true));
+        assert_eq!(bills[0]["backed"].as_bool(), Some(false));
+        assert_eq!(bills[0]["finality"].as_str(), Some("Pending"));
     }
 
     #[test]

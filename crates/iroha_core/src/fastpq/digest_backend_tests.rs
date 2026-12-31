@@ -60,7 +60,7 @@ fn acceleration_test_guard_serializes_and_restores_shared_lane_state() {
         set_poseidon_digest_acceleration_enabled(!previous);
     });
     observed_contention
-        .recv_timeout(std::time::Duration::from_secs(5))
+        .recv_timeout(crate::unit_test_support::HANG_LIMIT)
         .expect("contender observes the shared acceleration lock");
     drop(guard);
     competing_worker

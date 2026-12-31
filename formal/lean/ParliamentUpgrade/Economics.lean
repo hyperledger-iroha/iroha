@@ -9,9 +9,10 @@ claim disjointness, original board recovery and correct installation of the serv
 are hypotheses. These theorems concern accepted integer operations in one unit and
 a single ordered State transaction. They do not certify external valuations, voters'
 identities, the empirical benefits of credit, or selection of an economic regime.
-The paid-cost projection takes eligibility and the allocator's map as input.
-It verifies the checked clearing fold, seal, reimbursement ceiling and loss
-protection independently of the allocation formula and of evidence quality. -/
+The paid-cost projection takes eligibility, the allocator's map and current
+index lookups as inputs. It verifies the checked clearing fold, seal window,
+receipt availability, reimbursement ceiling and loss protection independently
+of the allocation formula and of evidence quality. -/
 
 -- Rust: crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn validate_retained(
 -- Rust: crates/iroha_core/src/governance/economic_authority.rs::fn validate_attempt(
@@ -256,8 +257,8 @@ private theorem fills_checked {rows : List (Nat × Nat)} {backed left : Nat}
 /-- Even an erroneous allocator cannot seal a map whose observed fills
 exceed the available backing or any individual signed request. Every awarded
 order identity commits to this facility and the row's producer. -/
-theorem paid_clearing {batch : EconomicBatch} {height left : Nat}
-    (ok : rustEconomicClear batch height = some left) :
+theorem paid_clearing {batch : EconomicBatch} {review height left : Nat}
+    (ok : rustEconomicClear batch review height = some left) :
     batch.sameMandate ∧ batch.samePriority ∧ batch.ownIdentities ∧ batch.deadline < height ∧
     height < batch.expiresAt ∧ height ≤ batch.mandateEnd ∧
     (batch.rows.map Prod.snd).sum + left = batch.backed ∧
@@ -275,10 +276,66 @@ theorem auditor_seal {b : EconomicBook} {action : EconomicAction} {batch : Econo
     {g : EconomicGuidance}
     (ok : rustEconomicSeal b action batch review height signer auditor already g = some left) :
     signer = auditor ∧ rustEconomicReady b ∧ already = false ∧
-    rustEconomicClear batch height = some left ∧
+    rustEconomicClear batch review height = some left ∧
     (b.productive → batch.rows.any (fun r => r.2 != 0) → rustEconomicGuidance g) := by
   unfold rustEconomicSeal at ok
   split at ok <;> grind
+
+/-- For any positive award, filing at the seal block leaves a block to
+close quotes and a later block to select. The review block is usable,
+while the expiry block is already too late. -/
+theorem positive_seal_window {batch : EconomicBatch} {review height left : Nat}
+    (ok : rustEconomicClear batch review height = some left)
+    (positive : batch.rows.any (fun r => r.2 != 0)) :
+    height + 2 ≤ Iroha.Isi.Runtime.u64Max ∧ height + 2 ≤ review ∧
+      height + 2 < batch.expiresAt := by
+  unfold rustEconomicClear at ok
+  simp only [guard] at ok
+  split at ok
+  · grind
+  · simp [failure] at ok
+
+/-- Missing map entries are refused. Only an explicit zero is an exclusion,
+which can be published even if the corresponding receipt is occupied. -/
+theorem seal_available {rows : List EconomicSealRow} {row : EconomicSealRow}
+    {facility : Nat} {fill : Nat → Option Nat} {orders titles : Nat → Bool}
+    (ok : rustEconomicAvailable (some rows) facility fill orders titles)
+    (member : row ∈ rows) :
+    ∃ n, fill row.order = some n ∧
+      (0 < n → row.order ≠ facility ∧ orders row.order = false ∧ titles row.receipt = false) := by
+  simp only [rustEconomicAvailable, Option.any_some, List.all_eq_true] at ok
+  have one := ok row member
+  cases h : fill row.order with
+  | none => simp [h] at one
+  | some n =>
+    refine ⟨n, rfl, fun positive => ?_⟩
+    simp [h, Nat.ne_of_gt positive, and_assoc] at one
+    exact one
+
+theorem exclusion_needs_no_title (row : EconomicSealRow) (facility : Nat) :
+    rustEconomicAvailable (some [row]) facility (fun _ => some 0)
+      (fun _ => true) (fun _ => true) := by
+  simp [rustEconomicAvailable]
+
+theorem clearing_key_scope (facility priority other rule : Nat) :
+    rustEconomicClearingKey facility priority = rustEconomicClearingKey other rule ↔
+    facility = other ∧ priority = rule := by simp [rustEconomicClearingKey]
+
+/-- The live keys and the journal's reconstructed set cover the original
+title and every individual draw under one common title namespace. -/
+theorem title_coverage (title id : Nat) (claims : List Nat) :
+    ("title", id) ∈ rustEconomicEncumbrances title claims ↔ id = title ∨ id ∈ claims := by
+  simp [rustEconomicEncumbrances, rustEconomicTitles]
+
+theorem closed_title_retention (upfront : Bool) (payments : List Bool) :
+    rustEconomicRetained true true upfront payments ↔ upfront ∨ true ∈ payments := by
+  simp [rustEconomicRetained, rustEconomicHasPaid, List.any_eq_true]
+
+theorem selected_deadline (height first title quote : Nat) :
+    (∃ deadline, rustEconomicDeadline (some first) title true (some quote) = some deadline ∧
+      height ≤ deadline) ↔ height ≤ first ∧ height ≤ title ∧ height ≤ quote := by
+  simp [rustEconomicDeadline]
+  omega
 
 /-- Limb arithmetic in the Rust budget does not introduce a second
 minor-unit rounding, even when the path and every brake are fractional. -/
@@ -329,6 +386,34 @@ theorem current_guidance {b : EconomicBook} {s : EconomicReservation}
              bne_iff_ne] at hs
   exact ⟨hs.1.1.1.1.1.1.1.2, hs.1.1.1.1.1.2, hs.1.1.1.1.2, hs.1.1.1.1.1.1.2,
     Nat.pos_of_ne_zero hs.1.1.1.2, hs.1.2⟩
+
+/-- Even a numerically unchanged quota loses authority when its path
+changes. A later amendment alone cannot restore that approval. -/
+theorem path_change_invalidates_close {s : EconomicChange}
+    (ok : rustEconomicSuccessor s) (action : s.action = .amend ∨ s.action = .transfer)
+    (changed : s.pathChanged) (observed : s.hadVintage) :
+    rustEconomicSuperseded s := by
+  rcases action with h | h <;> simp [rustEconomicSuperseded, ok, h, changed, observed]
+
+theorem amendment_cannot_restore_close {s : EconomicChange} (stale : s.supersededBefore) :
+    rustEconomicSuperseded s := by simp [rustEconomicSuperseded, stale]
+
+theorem stale_close_blocks_new_reservations (b : EconomicBook) (s : EconomicReservation)
+    (productive : s.funding = .productive) (stale : s.schedule.guidance.superseded) :
+    rustEconomicReserve b s = false := by
+  simp [rustEconomicReserve, productive, rustEconomicSchedule, rustEconomicGuidance, stale]
+
+theorem stale_close_blocks_positive_seals {b : EconomicBook} {action : EconomicAction}
+    {batch : EconomicBatch} {review height signer auditor : Nat} {already : Bool}
+    {g : EconomicGuidance} (productive : b.productive) (stale : g.superseded)
+    (positive : batch.rows.any (fun r => r.2 != 0)) :
+    rustEconomicSeal b action batch review height signer auditor already g = none := by
+  unfold rustEconomicSeal
+  split
+  · rename_i admitted
+    have accepted := admitted.2.2.2.2 productive positive
+    simp [rustEconomicGuidance, stale] at accepted
+  · rfl
 
 private theorem first_slot_room {initial budget carry amount : Nat}
     {lead tail : List EconomicSlot} {first : EconomicSlot}
@@ -389,7 +474,8 @@ finances a second customer deposit, own contribution or junior tranche. -/
 theorem reimbursement {b : EconomicBook} {s : EconomicReservation}
     (ok : rustEconomicReserve b s) (paid : s.award.confirmedOrder = false) :
     s.award.sealed ∧ s.award.sameMandate ∧ s.award.currentTerms ∧
-    s.award.height < s.award.expiresAt ∧ s.award.sameReceipt ∧ s.award.sameProducer ∧
+    s.award.height < s.award.expiresAt ∧ s.award.quoteUntil + 1 < s.award.expiresAt ∧
+    s.award.sameReceipt ∧ s.award.sameProducer ∧
     s.award.own = 0 ∧ s.award.deposits = 0 ∧ s.junior = 0 ∧
     s.principal ≤ s.award.fill ∧
     (s.principal * s.award.firstLossBp + 9999) / 10000 ≤ s.protection := by

@@ -197,7 +197,7 @@ mod tests {
         let view = state.view();
         let stop = AtomicBool::new(false);
         let control = SccpNativeReadControl {
-            deadline: Instant::now() + std::time::Duration::from_secs(5),
+            deadline: Instant::now() + crate::unit_test_support::HANG_LIMIT,
             stop: &stop,
         };
         assert!(matches!(

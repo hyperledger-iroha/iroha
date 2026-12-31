@@ -6,7 +6,7 @@ async fn finite_finality_waits_in_order_without_holding_workers() {
     let waiters = app.app_routed_read_waiters.available_permits();
     let workers = app.query_inflight.available_permits();
     let heavy = app.query_heavy_inflight.available_permits();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + crate::test_utils::HANG_LIMIT;
     // Even a single occupied byte competes with the default full native owner.
     let held = pool.try_acquire_parts([1]).unwrap();
     let queue = || {
@@ -64,7 +64,7 @@ async fn finite_finality_cancellation_and_worker_races_refund_all_credit() {
         let mut waiting = Box::pin(acquire_finite_finality_memory(
             &app,
             try_acquire_query_admission(&app, true).unwrap(),
-            tokio::time::Instant::now() + Duration::from_secs(5),
+            tokio::time::Instant::now() + crate::test_utils::HANG_LIMIT,
         ));
         assert!(futures::poll!(waiting.as_mut()).is_pending());
         drop(held);
@@ -820,7 +820,7 @@ async fn signed_query_token_rotation_cannot_escape_origin_and_authority_budgets(
         ))
     ));
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn zero_query_queue_timeout_is_fail_fast_and_does_not_reserve_general_capacity() {
     let mut app = mk_app_state_for_tests();
     let app_mut = Arc::get_mut(&mut app).expect("unique Torii app fixture");
@@ -828,12 +828,13 @@ async fn zero_query_queue_timeout_is_fail_fast_and_does_not_reserve_general_capa
     app_mut.query_heavy_inflight = Arc::new(tokio::sync::Semaphore::new(0));
     app_mut.query_queue_timeout = Duration::ZERO;
     let query = Arc::clone(&app_mut.query_inflight);
-    let outcome = tokio::time::timeout(
-        Duration::from_millis(50),
-        acquire_query_admission(app.as_ref(), true),
-    )
-    .await
-    .expect("zero queue timeout must never wait");
+    let started = tokio::time::Instant::now();
+    let outcome = acquire_query_admission(app.as_ref(), true).await;
+    assert_eq!(
+        started.elapsed(),
+        Duration::ZERO,
+        "zero queue timeout must never wait"
+    );
     let error = match outcome {
         Ok(_) => panic!("saturated heavy admission must reject"),
         Err(error) => error,
@@ -866,7 +867,7 @@ async fn heavy_admission_waits_for_heavy_capacity_before_reserving_general_capac
         "a heavy waiter must not occupy general query capacity"
     );
     heavy.add_permits(1);
-    let admission = tokio::time::timeout(Duration::from_secs(1), admission_task)
+    let admission = tokio::time::timeout(crate::test_utils::HANG_LIMIT, admission_task)
         .await
         .expect("released heavy waiter completes")
         .expect("admission task")
@@ -877,7 +878,7 @@ async fn heavy_admission_waits_for_heavy_capacity_before_reserving_general_capac
     assert_eq!(query.available_permits(), 1);
     assert_eq!(heavy.available_permits(), 1);
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn heavy_admission_uses_one_end_to_end_queue_deadline() {
     let mut app = mk_app_state_for_tests();
     let app_mut = Arc::get_mut(&mut app).expect("unique Torii app fixture");
@@ -889,12 +890,13 @@ async fn heavy_admission_uses_one_end_to_end_queue_deadline() {
         tokio::time::sleep(Duration::from_millis(100)).await;
         heavy.add_permits(1);
     });
-    let outcome = tokio::time::timeout(
-        Duration::from_millis(550),
-        acquire_query_admission(app.as_ref(), true),
-    )
-    .await
-    .expect("both semaphore waits must share the configured 500ms deadline");
+    let started = tokio::time::Instant::now();
+    let outcome = acquire_query_admission(app.as_ref(), true).await;
+    let waited = started.elapsed();
+    assert!(
+        (Duration::from_millis(500)..=Duration::from_millis(501)).contains(&waited),
+        "both semaphore waits must share the configured 500ms deadline: {waited:?}"
+    );
     let error = match outcome {
         Ok(_) => panic!("general saturation must reject admission"),
         Err(error) => error,
@@ -955,20 +957,27 @@ async fn cancelled_query_cannot_release_admission_before_blocking_worker_finishe
         "request cancellation must not release the body permit"
     );
     release_tx.send(()).expect("release physical worker");
-    let query_permit =
-        tokio::time::timeout(Duration::from_secs(5), query_semaphore.acquire_owned())
-            .await
-            .expect("general permit is released after physical completion")
-            .expect("general query semaphore remains open");
-    let heavy_permit =
-        tokio::time::timeout(Duration::from_secs(5), heavy_semaphore.acquire_owned())
-            .await
-            .expect("heavy permit is released after physical completion")
-            .expect("heavy query semaphore remains open");
-    let body_permit = tokio::time::timeout(Duration::from_secs(5), body_semaphore.acquire_owned())
-        .await
-        .expect("body permit is released after physical completion")
-        .expect("body semaphore remains open");
+    let query_permit = tokio::time::timeout(
+        crate::test_utils::HANG_LIMIT,
+        query_semaphore.acquire_owned(),
+    )
+    .await
+    .expect("general permit is released after physical completion")
+    .expect("general query semaphore remains open");
+    let heavy_permit = tokio::time::timeout(
+        crate::test_utils::HANG_LIMIT,
+        heavy_semaphore.acquire_owned(),
+    )
+    .await
+    .expect("heavy permit is released after physical completion")
+    .expect("heavy query semaphore remains open");
+    let body_permit = tokio::time::timeout(
+        crate::test_utils::HANG_LIMIT,
+        body_semaphore.acquire_owned(),
+    )
+    .await
+    .expect("body permit is released after physical completion")
+    .expect("body semaphore remains open");
     drop((query_permit, heavy_permit, body_permit));
 }
 #[test]
@@ -1456,7 +1465,7 @@ async fn cancelled_soracloud_local_read_keeps_blocking_capacity_until_worker_sto
         Arc::clone(&runtime),
         request.clone(),
     ));
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
         while !started.load(Ordering::SeqCst) {
             tokio::task::yield_now().await;
         }
@@ -1481,7 +1490,7 @@ async fn cancelled_soracloud_local_read_keeps_blocking_capacity_until_worker_sto
     assert!(saturated.message.contains("capacity is saturated"));
 
     release_guard.release();
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
         while !finished.load(Ordering::SeqCst) || admission.available_permits() != 1 {
             tokio::task::yield_now().await;
         }

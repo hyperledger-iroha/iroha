@@ -111,6 +111,10 @@ pub fn long_poll_dispatch_capacity(max_inflight_dispatches: usize) -> usize {
         .clamp(1, MAX_MCP_LONG_POLL_DISPATCHES)
         .min(max_inflight_dispatches - 1)
 }
+/// How many of `capacity` long-poll dispatches one client address may hold.
+pub fn long_poll_share(capacity: usize) -> u64 {
+    u64::try_from(capacity.div_ceil(4)).unwrap_or(u64::MAX)
+}
 fn is_long_poll_tool(name: &str) -> bool {
     matches!(
         name,
@@ -2401,10 +2405,14 @@ async fn handle_named_tool_call(
     let arguments = arguments
         .as_object()
         .expect("validated tool arguments are an object");
-    let _long_poll_permit = if is_long_poll_tool(name) {
-        match app.mcp_long_poll_inflight.clone().try_acquire_owned() {
-            Ok(permit) => Some(permit),
-            Err(_) => {
+    let _long_poll_admission = if is_long_poll_tool(name) {
+        // One wait may last ten minutes, so no client may hold all of these slots.
+        let client = crate::shares::client_key(dispatched_remote_ip(inbound_headers));
+        let share = app.mcp_long_poll_shares.try_take(client, 1);
+        let permit = app.mcp_long_poll_inflight.clone().try_acquire_owned().ok();
+        match share.zip(permit) {
+            Some(admission) => Some(admission),
+            None => {
                 return jsonrpc_error_response(
                     id,
                     MCP_DISPATCH_CAPACITY_EXHAUSTED,

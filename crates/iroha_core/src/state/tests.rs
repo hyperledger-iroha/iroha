@@ -6463,7 +6463,7 @@ state_test! { sync query_view_retries_world_and_block_hashes_as_one_generation
     let generation = generation_notice.begin();
     let reader_state = Arc::clone(&state);
     let_row! { reader = std::thread::spawn(move || { let view = reader_state.query_view(); ( view.height(), view.latest_block_hash(), view.world().musubi_replication_shortfall_releases(), ) }) };
-    let contention_deadline = Instant::now() + Duration::from_secs(5);
+    let contention_deadline = Instant::now() + crate::unit_test_support::HANG_LIMIT;
     while state.view_lock_contention_log.lock().last_warn_at.is_none() {
         assert!(
             Instant::now() < contention_deadline,
@@ -17573,7 +17573,7 @@ state_test! { sync apply_without_execution_persists_da_shard_cursor_journal_in_b
     let _ = state_block.apply_without_execution(&committed, Vec::new());
     state_block.commit().expect("commit state block");
     let path = state.da_shard_cursor_journal_path();
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = Instant::now() + crate::unit_test_support::HANG_LIMIT;
     while !path.exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }

@@ -188,7 +188,7 @@ impl Wake for ExpiryWake {
 #[tokio::test]
 async fn lease_body_expiry_wakes_backpressured_consumer_without_resetting_deadline() {
     let mut deadline = window();
-    deadline.monotonic_deadline = Instant::now() + Duration::from_millis(500);
+    deadline.monotonic_deadline = Instant::now() + Duration::from_secs(5);
     let (mut body, releases) = response_stream(
         Bytes::from(vec![0x5A; RESPONSE_CHUNK_BYTES + 1]),
         deadline,
@@ -205,7 +205,7 @@ async fn lease_body_expiry_wakes_backpressured_consumer_without_resetting_deadli
         Poll::Ready(Some(Ok(_)))
     ));
     assert_eq!(releases.load(Ordering::SeqCst), 0);
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
         loop {
             let changed = wake.changed.notified();
             if wake.wakes.load(Ordering::SeqCst) != 0

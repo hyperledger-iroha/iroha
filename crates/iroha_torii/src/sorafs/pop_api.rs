@@ -3466,7 +3466,7 @@ mod tests {
         );
         registry.revision.store(8, Ordering::SeqCst);
         let exit = tokio::time::timeout(
-            Duration::from_secs(1),
+            crate::test_utils::HANG_LIMIT,
             runtime.spawn(iroha_futures::supervisor::ShutdownSignal::new()),
         )
         .await
@@ -3747,7 +3747,7 @@ mod tests {
                 .expect("runtime with rejecting authenticator");
         let service_guard = runtime.service.lock().await;
         let result = tokio::time::timeout(
-            Duration::from_secs(1),
+            crate::test_utils::HANG_LIMIT,
             runtime.enrollment_status(b"invalid credential", [0x91; 32]),
         )
         .await

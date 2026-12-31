@@ -20,10 +20,45 @@ pub enum InsertError {
     /// The configured lifetime cannot be represented by the monotonic clock.
     LifetimeOverflow,
 }
+/// Smallest number of live nonces one owner may always hold when the cache has room.
+const MIN_OWNER_CAPACITY: usize = 256;
+/// Owners that must cooperate before their nonces can fill a cache.
+const OWNER_SHARE_DIVISOR: usize = 8;
+/// The identity whose share of a cache a nonce uses.
+///
+/// A cache never evicts live evidence, so whoever fills it refuses everybody else. Each owner is
+/// therefore limited to one eighth of the capacity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ReplayOwner {
+    /// Every identity that the ledger does not know. Such keys are free, so they share one limit.
+    Unregistered,
+    /// One registered account, named by a digest of its canonical ID.
+    Registered(Hash),
+}
+impl ReplayOwner {
+    /// Name the owner of an authenticated request by `account`.
+    pub(crate) fn of(
+        account: &iroha_data_model::account::AccountId,
+        registered: bool,
+    ) -> Result<Self, norito::core::Error> {
+        if !registered {
+            return Ok(Self::Unregistered);
+        }
+        let mut result = Ok(());
+        let digest = Hash::new_from_writer(|mut writer| {
+            std::io::Write::write_all(&mut writer, b"iroha:torii:replay-owner:v1\0")?;
+            result = norito::core::write_canonical_to_writer(account, &mut writer);
+            Ok(())
+        })?;
+        result.map(|()| Self::Registered(digest))
+    }
+}
 struct Inner {
     ttl: Duration,
     capacity: NonZeroUsize,
     entries: HashMap<Hash, ReplayEntry>,
+    /// Live entries of each owner that has any.
+    owners: HashMap<ReplayOwner, usize>,
     expirations: BinaryHeap<Reverse<(Instant, Hash)>>,
     has_discarded_evidence: bool,
     admission_gate: AdmissionGate,
@@ -32,6 +67,7 @@ struct Inner {
 struct ReplayEntry {
     inserted_at: Instant,
     expires_at: Option<Instant>,
+    owner: Option<ReplayOwner>,
 }
 #[derive(Clone, Copy, Debug)]
 enum AdmissionGate {
@@ -51,8 +87,16 @@ impl Inner {
             if let Entry::Occupied(entry) = self.entries.entry(key)
                 && entry.get().expires_at == Some(expires_at)
             {
-                entry.remove();
+                let removed = entry.remove();
                 self.has_discarded_evidence = true;
+                if let Some(owner) = removed.owner
+                    && let Entry::Occupied(mut live) = self.owners.entry(owner)
+                {
+                    *live.get_mut() -= 1;
+                    if *live.get() == 0 {
+                        live.remove();
+                    }
+                }
             }
         }
     }
@@ -61,9 +105,17 @@ impl Inner {
         self.entries
             .try_reserve(additional)
             .map_err(|_| InsertError::Capacity)?;
+        self.owners
+            .try_reserve(additional)
+            .map_err(|_| InsertError::Capacity)?;
         self.expirations
             .try_reserve(additional)
             .map_err(|_| InsertError::Capacity)
+    }
+
+    fn owner_has_room(&self, owner: Option<ReplayOwner>) -> bool {
+        let share = (self.capacity.get() / OWNER_SHARE_DIVISOR).max(MIN_OWNER_CAPACITY);
+        owner.is_none_or(|owner| self.owners.get(&owner).is_none_or(|live| *live < share))
     }
 
     fn extend_live_expirations(&mut self, ttl: Duration) {
@@ -140,6 +192,7 @@ impl ReplayCache {
                 ttl,
                 capacity,
                 entries: HashMap::new(),
+                owners: HashMap::new(),
                 expirations: BinaryHeap::new(),
                 has_discarded_evidence: false,
                 admission_gate: AdmissionGate::Open,
@@ -172,26 +225,41 @@ impl ReplayCache {
     pub(crate) fn check_and_insert(&self, key: &str) -> Result<(), InsertError> {
         self.check_and_insert_at(key, Instant::now())
     }
-    /// Admit a caller-domain-separated fixed-size replay digest.
+    /// Admit a caller-domain-separated fixed-size replay digest against the whole capacity.
     ///
     /// Protocol paths that can stream their structured replay identity should
-    /// use this seam instead of first formatting an attacker-sized `String`.
+    /// use this seam instead of first formatting an attacker-sized `String`. Only callers that
+    /// already restricted their identities, such as operator keys, may omit the owner.
     pub(crate) fn check_and_insert_digest(&self, key: Hash) -> Result<(), InsertError> {
-        self.check_and_insert_digest_with_minimum_ttl(key, Duration::ZERO)
+        self.insert(key, None, Instant::now, |ttl| ttl)
     }
 
-    /// Admit a fixed-size replay digest while retaining it for at least the
+    /// Admit a fixed-size replay digest of `owner` while retaining it for at least the
     /// freshness-policy lifetime captured by the caller.
     ///
     /// A verifier snapshots freshness policy before doing signature work. If
     /// configuration shrinks concurrently, the mutable cache TTL must not
     /// shorten evidence for that already-admitted timestamp window.
-    pub(crate) fn check_and_insert_digest_with_minimum_ttl(
+    pub(crate) fn check_and_insert_with_minimum_ttl(
         &self,
         key: Hash,
+        owner: ReplayOwner,
         minimum_ttl: Duration,
     ) -> Result<(), InsertError> {
-        self.check_and_insert_digest_at_with_minimum_ttl(key, Instant::now, minimum_ttl)
+        self.insert(key, Some(owner), Instant::now, |ttl| ttl.max(minimum_ttl))
+    }
+
+    /// Admit a fixed-size replay digest of `owner` whose request expires by itself.
+    ///
+    /// `lifetime` must cover the time until every node refuses the request as expired. The
+    /// evidence is useless afterwards and leaves its slot, at the latest after the cache TTL.
+    pub(crate) fn check_and_insert_for(
+        &self,
+        key: Hash,
+        owner: ReplayOwner,
+        lifetime: Duration,
+    ) -> Result<(), InsertError> {
+        self.insert(key, Some(owner), Instant::now, |ttl| ttl.min(lifetime))
     }
     #[cfg(test)]
     fn check_and_insert_at(&self, key: &str, now: Instant) -> Result<(), InsertError> {
@@ -204,14 +272,15 @@ impl ReplayCache {
     }
     #[cfg(test)]
     fn check_and_insert_digest_at(&self, key: Hash, now: Instant) -> Result<(), InsertError> {
-        self.check_and_insert_digest_at_with_minimum_ttl(key, || now, Duration::ZERO)
+        self.insert(key, None, || now, |ttl| ttl)
     }
 
-    fn check_and_insert_digest_at_with_minimum_ttl(
+    fn insert(
         &self,
         key: Hash,
+        owner: Option<ReplayOwner>,
         clock: impl FnOnce() -> Instant,
-        minimum_ttl: Duration,
+        retention: impl FnOnce(Duration) -> Duration,
     ) -> Result<(), InsertError> {
         let mut inner = self
             .inner
@@ -227,12 +296,11 @@ impl ReplayCache {
         if !inner.admits_new_nonce_at(now) {
             return Err(InsertError::Capacity);
         }
-        if inner.entries.len() >= inner.capacity.get() {
+        if inner.entries.len() >= inner.capacity.get() || !inner.owner_has_room(owner) {
             return Err(InsertError::Capacity);
         }
-        let retention = inner.ttl.max(minimum_ttl);
         let expires_at = now
-            .checked_add(retention)
+            .checked_add(retention(inner.ttl))
             .ok_or(InsertError::LifetimeOverflow)?;
         inner.reserve_for_insert(1)?;
         inner.entries.insert(
@@ -240,8 +308,12 @@ impl ReplayCache {
             ReplayEntry {
                 inserted_at: now,
                 expires_at: Some(expires_at),
+                owner,
             },
         );
+        if let Some(owner) = owner {
+            *inner.owners.entry(owner).or_default() += 1;
+        }
         inner.expirations.push(Reverse((expires_at, key)));
         Ok(())
     }
@@ -265,7 +337,7 @@ mod tests {
         cache.configure_at(ttl, capacity, clock);
         let key = Hash::new(b"private-replay-identity");
         cache
-            .check_and_insert_digest_at_with_minimum_ttl(key, clock, ttl)
+            .insert(key, None, clock, |current| current.max(ttl))
             .unwrap();
         assert_eq!(format!("{cache:?}"), "ReplayCache { .. }");
         assert_eq!(
@@ -283,7 +355,7 @@ mod tests {
         let second = Hash::new(b"second");
         let third = Hash::new(b"third");
         cache
-            .check_and_insert_digest_at_with_minimum_ttl(first, || start, Duration::from_secs(60))
+            .insert(first, None, || start, |_| Duration::from_secs(60))
             .unwrap();
         cache
             .check_and_insert_digest_at(second, start + Duration::from_secs(1))
@@ -506,10 +578,11 @@ mod tests {
         );
         let key = Hash::new(b"in-flight-before-shrink");
         cache
-            .check_and_insert_digest_at_with_minimum_ttl(
+            .insert(
                 key,
+                None,
                 || start + Duration::from_secs(1),
-                verifier_snapshot_ttl,
+                |current| current.max(verifier_snapshot_ttl),
             )
             .expect("in-flight verifier retains its snapshotted lifetime");
 
@@ -562,5 +635,109 @@ mod tests {
         cache
             .check_and_insert_digest(second)
             .expect("a distinct structured digest uses the second slot");
+    }
+
+    #[test]
+    fn one_owner_cannot_refuse_the_others() {
+        let capacity = NonZeroUsize::new(4 * MIN_OWNER_CAPACITY).expect("non-zero");
+        let ttl = Duration::from_secs(300);
+        let cache = ReplayCache::new(ttl, capacity);
+        let start = Instant::now();
+        let insert = |owner, seed: usize, now| {
+            let key = Hash::new(seed.to_le_bytes());
+            cache.insert(key, Some(owner), || now, |ttl| ttl)
+        };
+        for seed in 0..MIN_OWNER_CAPACITY {
+            insert(ReplayOwner::Unregistered, seed, start).expect("within the shared limit");
+        }
+        assert_eq!(
+            insert(ReplayOwner::Unregistered, MIN_OWNER_CAPACITY, start),
+            Err(InsertError::Capacity)
+        );
+        assert_eq!(
+            insert(ReplayOwner::Unregistered, 0, start),
+            Err(InsertError::Replay),
+            "a full owner still learns about its replays"
+        );
+        let account = ReplayOwner::Registered(Hash::new(b"account"));
+        insert(account, MIN_OWNER_CAPACITY, start).expect("another owner has its own limit");
+        insert(
+            ReplayOwner::Unregistered,
+            MIN_OWNER_CAPACITY + 1,
+            start + ttl,
+        )
+        .expect("expired evidence returns the owner's room");
+        let inner = cache.inner.lock().unwrap();
+        assert_eq!(
+            inner.owners.len(),
+            1,
+            "an owner without evidence is forgotten"
+        );
+        assert_eq!(inner.owners.values().sum::<usize>(), inner.entries.len());
+    }
+
+    #[test]
+    fn owner_share_grows_with_the_cache_and_never_exceeds_it() {
+        let room = |capacity: usize, live: usize| {
+            let cache = ReplayCache::new(
+                Duration::from_secs(300),
+                NonZeroUsize::new(capacity).expect("non-zero"),
+            );
+            let mut inner = cache.inner.lock().unwrap();
+            inner.owners.insert(ReplayOwner::Unregistered, live);
+            inner.owner_has_room(Some(ReplayOwner::Unregistered))
+        };
+        assert!(room(65_536, 8_191));
+        assert!(!room(65_536, 8_192));
+        assert!(
+            room(16, MIN_OWNER_CAPACITY - 1),
+            "a small cache is not divided"
+        );
+        let cache = ReplayCache::new(Duration::from_secs(300), NonZeroUsize::MIN);
+        cache
+            .check_and_insert_for(Hash::new(b"a"), ReplayOwner::Unregistered, Duration::MAX)
+            .expect("the lifetime is limited by the cache TTL");
+        assert_eq!(
+            cache.check_and_insert_for(Hash::new(b"b"), ReplayOwner::Unregistered, Duration::MAX),
+            Err(InsertError::Capacity),
+            "the total capacity still binds"
+        );
+    }
+
+    #[test]
+    fn evidence_leaves_with_the_request_it_protects() {
+        let cache = ReplayCache::new(Duration::from_secs(300), NonZeroUsize::MIN);
+        let key = Hash::new(b"short-lived");
+        cache
+            .check_and_insert_for(key, ReplayOwner::Unregistered, Duration::from_secs(70))
+            .expect("first use");
+        let mut inner = cache.inner.lock().unwrap();
+        let entry = inner.entries[&key];
+        assert_eq!(
+            entry.expires_at,
+            Some(entry.inserted_at + Duration::from_secs(70))
+        );
+        inner.prune_expired(entry.inserted_at + Duration::from_secs(69));
+        assert_eq!(inner.entries.len(), 1);
+        inner.prune_expired(entry.inserted_at + Duration::from_secs(70));
+        assert!(inner.entries.is_empty() && inner.owners.is_empty());
+    }
+
+    #[test]
+    fn owners_are_named_by_registration_and_account() {
+        use iroha_test_samples::{ALICE_ID, BOB_ID};
+        let alice = ReplayOwner::of(&ALICE_ID, true).expect("canonical account");
+        assert_eq!(
+            alice,
+            ReplayOwner::of(&ALICE_ID, true).expect("canonical account")
+        );
+        assert_ne!(
+            alice,
+            ReplayOwner::of(&BOB_ID, true).expect("canonical account")
+        );
+        assert_eq!(
+            ReplayOwner::of(&ALICE_ID, false).expect("no encoding"),
+            ReplayOwner::of(&BOB_ID, false).expect("no encoding"),
+        );
     }
 }

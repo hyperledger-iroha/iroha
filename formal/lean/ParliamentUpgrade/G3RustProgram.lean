@@ -65,6 +65,13 @@ are external observations on the same child. -/
 -- Rust: crates/iroha_data_model/src/governance/economics/guidance.rs::pub fn mul_ceil(
 -- Rust: crates/iroha_data_model/src/governance/economics/guidance/paid_cost.rs::pub fn clear(
 -- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn seal_clearing(
+-- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn check_seal_availability(
+-- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn clearing_key(
+-- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn encumbered_titles(
+-- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn encumbrances(
+-- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn has_paid(
+-- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::pub(super) fn retained(
+-- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs::fn reservation_deadline(
 -- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn check_award(
 -- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn reserve(
 -- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs::pub(super) fn discharge(
@@ -498,6 +505,9 @@ structure EconomicChange where
   oldReplenishment : Nat
   extinguishedThrough : Nat
   renewalBefore : Bool
+  supersededBefore : Bool
+  pathChanged : Bool
+  hadVintage : Bool
   updated : EconomicBook
 
 def rustEconomicSuccessor (s : EconomicChange) : Bool :=
@@ -522,6 +532,13 @@ def rustEconomicSuccessor (s : EconomicChange) : Bool :=
 changes this sequence, so a later transfer never restores old drawing authority. -/
 def rustEconomicExtinction (s : EconomicChange) : Nat :=
   if rustEconomicSuccessor s && s.action == .terminate then s.version else s.extinguishedThrough
+
+/-- The staged successor can revoke the previous close's approval. It never
+reinstates it, even when a second amendment restores the earlier policy. -/
+def rustEconomicSuperseded (s : EconomicChange) : Bool :=
+  s.supersededBefore ||
+    (rustEconomicSuccessor s && (s.action == .amend || s.action == .transfer) &&
+      s.pathChanged && s.hadVintage)
 
 def rustEconomicClose (signer : Nat) (owner : Option Nat) (n live civic : Nat)
     (service renewal : Bool) (height expires : Nat) (action : EconomicAction) :
@@ -600,9 +617,10 @@ def rustEconomicBudget (q : EconomicQuota) : Nat :=
     (q.annualScaled % radix) * factors / radix
   scaled / (4 * unit ^ 4)
 
-/-- Both reported outputs and the entire reserve history must match
-the last stored close, including the regime recovery counters. -/
+/-- Tuple equality requires the recomputed budget, brake state and
+entire reserve history (including recovery counters) to match the stored close. -/
 structure EconomicGuidance where
+  superseded : Bool
   periodValid : Bool
   policyPresent : Bool
   quotaAccepted : Bool
@@ -614,7 +632,7 @@ structure EconomicGuidance where
 def EconomicGuidance.budget (g : EconomicGuidance) : Nat := rustEconomicBudget g.quota
 
 def rustEconomicGuidance (g : EconomicGuidance) : Bool :=
-  g.periodValid && g.policyPresent && g.quotaAccepted &&
+  !g.superseded && g.periodValid && g.policyPresent && g.quotaAccepted &&
   g.budget == g.storedBudget && g.sameBrakes && g.sameReserves && g.budget != 0
 
 /-- The sum of two u64 operands is exact in u128. -/
@@ -693,10 +711,12 @@ def rustEconomicFills : Nat → List (Nat × Nat) → Option Nat
   | left, (requested, fill) :: rest =>
     if fill ≤ requested ∧ fill ≤ left then rustEconomicFills (left - fill) rest else none
 
-def rustEconomicClear (batch : EconomicBatch) (height : Nat) : Option Nat := do
+def rustEconomicClear (batch : EconomicBatch) (review height : Nat) : Option Nat := do
   guard (batch.sameMandate ∧ batch.samePriority ∧ batch.requestsValid ∧ batch.ownIdentities ∧
     0 < batch.expiresAt ∧ batch.start ≤ batch.deadline ∧ batch.expiresAt - 1 ≤ batch.mandateEnd ∧
     batch.deadline < height ∧ height < batch.expiresAt ∧ batch.allocated ∧
+    (batch.rows.any (fun r => r.2 != 0) →
+      height + 2 ≤ u64Max ∧ height + 2 ≤ review ∧ height + 2 < batch.expiresAt) ∧
     batch.grantCount = batch.requestCount ∧ batch.ranksChecked)
   let left ← rustEconomicFills batch.backed batch.rows
   guard batch.allGrantsConsumed
@@ -708,8 +728,47 @@ def rustEconomicSeal (b : EconomicBook) (action : EconomicAction)
   if signer = auditor ∧ rustEconomicAdmits action batch.start review height ∧
       rustEconomicReady b ∧ alreadySealed = false ∧
       (b.productive → batch.rows.any (fun r => r.2 != 0) → rustEconomicGuidance g)
-  then rustEconomicClear batch height
+  then rustEconomicClear batch review height
   else none
+
+/-- The row identities and the fill map are observations of the
+staged seal. Live checks read the global indexes. Replay supplies indexes
+reconstructed at this facility's own sequence number. -/
+structure EconomicSealRow where
+  order : Nat
+  receipt : Nat
+
+def rustEconomicAvailable (rows : Option (List EconomicSealRow)) (facility : Nat)
+    (fill : Nat → Option Nat) (orderTaken titleTaken : Nat → Bool) : Bool :=
+  rows.any fun xs => xs.all fun row =>
+    (fill row.order).any fun n =>
+      n == 0 || (row.order != facility && !orderTaken row.order && !titleTaken row.receipt)
+
+/-- Keys project the literal table family and fixed-width ID components.
+The key encoder is a primitive contract. -/
+def rustEconomicClearingKey (facility priority : Nat) : String × Nat × Nat :=
+  ("clearing", facility, priority)
+
+def rustEconomicTitles (title : Nat) (claims : List Nat) : List Nat :=
+  title :: claims
+
+def rustEconomicEncumbrances (title : Nat) (claims : List Nat) : List (String × Nat) :=
+  (rustEconomicTitles title claims).map fun id => ("title", id)
+
+def rustEconomicHasPaid (upfront : Bool) (payments : List Bool) : Bool :=
+  upfront || payments.any id
+
+def rustEconomicRetained (subscribed closed upfront : Bool) (payments : List Bool) : Bool :=
+  subscribed && (!closed || rustEconomicHasPaid upfront payments)
+
+/-- An absent first draw or a missing selected quote is an error.
+Before selection the candidate quote is checked separately by the caller. -/
+def rustEconomicDeadline (first : Option Nat) (titleUntil : Nat)
+    (selected : Bool) (quoteUntil : Option Nat) : Option Nat := do
+  let earliest ← first
+  let deadline := min earliest titleUntil
+  if selected then return min deadline (← quoteUntil)
+  return deadline
 
 structure EconomicAward where
   confirmedOrder : Bool
@@ -717,6 +776,7 @@ structure EconomicAward where
   sameMandate : Bool
   currentTerms : Bool
   height : Nat
+  quoteUntil : Nat
   expiresAt : Nat
   hasApplication : Bool
   sameReceipt : Bool
@@ -730,7 +790,8 @@ structure EconomicAward where
 
 def rustEconomicAward (a : EconomicAward) (principal junior : Nat) (locked : Option Nat) : Bool :=
   a.confirmedOrder ||
-  (a.sealed && a.sameMandate && a.currentTerms && decide (a.height < a.expiresAt) &&
+  (a.sealed && a.sameMandate && a.currentTerms &&
+    decide (a.height < a.expiresAt ∧ a.quoteUntil + 1 ≤ u64Max ∧ a.quoteUntil + 1 < a.expiresAt) &&
     a.hasApplication && a.sameReceipt && a.sameProducer && a.own == 0 && a.deposits == 0 &&
     a.juniorChecked && junior == 0 && a.hasFill &&
     match rustEconomicCeil principal a.firstLossBp 10000 with

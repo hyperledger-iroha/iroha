@@ -141,11 +141,12 @@ fn i17_resume_cannot_reopen_the_original_start_window() {
 #[test]
 fn i13_amendment_stops_new_pledges_only_on_unstarted_orders() {
     use ActionV1::*;
-    use guidance::SettlementChangeV1::{Cancel, Consent, Finalize};
+    use guidance::SettlementChangeV1::{Cancel, Finalize};
 
     // Without upfront payment the same order may start before the FX pledges.
     let mut p = Pilot::new(sample_mandate());
     let mut c = dock_order().loan.c;
+    let consent = c.schedule[0].settlement.unwrap().consent().unwrap();
     c.own = 0;
     c.deposits.clear();
     p.loan = Loan::open(c, &p.original, &actor(6), 10).unwrap();
@@ -154,12 +155,13 @@ fn i13_amendment_stops_new_pledges_only_on_unstarted_orders() {
     let (next, amend) = change(&p.original, EconomicActionV1::Amend, 24);
     let mut empty = p.clone();
     empty.b.successor(&amend, &next).unwrap();
-    assert_eq!(empty.step(7, 24, outside(40, Consent)), Err(R::Closed));
+    assert_eq!(empty.step(7, 24, outside(40, consent)), Err(R::Closed));
     empty.step(8, 24, Expire).unwrap();
     assert_eq!(empty.b.totals, TotalsV1::default());
 
-    p.step(7, 22, outside(40, Consent)).unwrap();
-    p.step(3, 22, outside(41, Consent)).unwrap();
+    p.step(7, 22, outside(40, consent)).unwrap();
+    p.step(3, 22, outside(41, consent)).unwrap();
+    p.step(26, 22, outside(46, consent)).unwrap();
     p.step(2, 22, outside(42, pledge(70, 60, 6400))).unwrap();
     let mut working = p.clone();
     working.step(1, 23, Start).unwrap();
@@ -279,7 +281,7 @@ fn i17_an_unanswered_objection_cannot_hold_unused_funds_or_hide_the_loss() {
         [Cash::Refund(actor(11), 300)]
     );
     assert_eq!(p.b.totals, answered.b.totals);
-    let status = p.loan.status(p.original.facility, 81);
+    let status = p.loan.status(p.original.facility, 81).unwrap();
     assert_eq!(
         (status.stage, status.contested_claims),
         (StageV1::Current, 0)

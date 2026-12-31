@@ -94,7 +94,9 @@ fn signed_lifecycle_manifest_writer_refusal_retains_preflight_and_original_retry
             if commands.send(()).is_err() {
                 break;
             }
-            if let Ok((result, actual)) = response_rx.recv_timeout(Duration::from_secs(5)) {
+            if let Ok((result, actual)) =
+                response_rx.recv_timeout(crate::unit_test_support::HANG_LIMIT)
+            {
                 attempts.push(result);
                 identities.push(actual);
                 unchanged.push(
@@ -219,7 +221,9 @@ fn original_append_manifest_refusal_keeps_typed_wait_and_retries_the_same_frame(
             if commands.send(()).is_err() {
                 break;
             }
-            if let Ok((attempt, retained)) = response_rx.recv_timeout(Duration::from_secs(5)) {
+            if let Ok((attempt, retained)) =
+                response_rx.recv_timeout(crate::unit_test_support::HANG_LIMIT)
+            {
                 let wait = match &attempt {
                     Err(Attempt::Rejected(error))
                         if error.kind() == std::io::ErrorKind::WouldBlock =>
@@ -350,7 +354,8 @@ fn original_append_driver_retains_manifest_release_without_timer_or_foreign_wake
                 drop(state.crypto.read());
             }
             commands.send(phase).unwrap();
-            if let Ok(observation) = response_rx.recv_timeout(Duration::from_secs(5)) {
+            if let Ok(observation) = response_rx.recv_timeout(crate::unit_test_support::HANG_LIMIT)
+            {
                 observations.push(observation)
             } else {
                 returned_before_release = false;

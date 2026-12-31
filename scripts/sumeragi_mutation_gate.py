@@ -1596,7 +1596,7 @@ CORE_MUTATIONS = [
           ExpectedFailure("a lock-superseded body must not stop the availability worker",
           "crates/iroha_core/src/sumeragi/driver/payload_worker_tests.rs"))),
     m("HC829", "Delay released reader notification until the native directory sync succeeds",
-      ["sumeragi::bodies::tests::removal_sync_refusal_releases_only_the_unlinked_original_before_retry"],
+      ["sumeragi::bodies::tests::removal_sync_refusal_releases_only_the_unlinked_originals_before_retry"],
       causes=(ExpectedFailure("a failed directory sync must not strand the original released reader",
           "crates/iroha_core/src/sumeragi/bodies/tests.rs"),)),
 
@@ -2995,6 +2995,15 @@ CORE_MUTATIONS = [
       ["sumeragi::driver::ingress::tests::control_flood_preserves_proposal_and_bulk_turns"],
       causes=(ExpectedFailure("a continuous control backlog must allow the waiting proposal its turn",
           "crates/iroha_core/src/sumeragi/driver/ingress.rs"),)),
+
+    m("HC1114", "global availability: resume from a kept identity without reaching its tip from the present one",
+      ["sumeragi::runtime_availability::parent_ladder::tests::a_later_tip_uses_a_ladder_only_if_its_ancestry_reaches_the_owner"],
+      causes=(ExpectedFailure("a walk must not resume from an identity outside the ancestry of its own tip",
+          "crates/iroha_core/src/sumeragi/runtime_availability/parent_ladder.rs"),)),
+    m("HC1115", "global availability: restart every ascending parent read at the captured tip",
+      ["sumeragi::runtime_availability::tests::ascending_global_authority_does_not_restart_at_the_tip"],
+      causes=(ExpectedFailure("a peer that asks for the chain in order must not cost a walk from the tip for each block",
+          "crates/iroha_core/src/sumeragi/runtime_availability/tests.rs"),)),
 
     m("HC896", "Queue gossip: retain a retired admission in the send FIFO",
       ["queue::pending_order::tests::gossip_fifo_retains_one_position_per_live_admission"],

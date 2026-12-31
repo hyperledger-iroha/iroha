@@ -552,6 +552,20 @@ impl Kura {
         }
     }
 
+    /// Count one body decode, which must find the block store released.
+    #[cfg(test)]
+    fn observe_store_released_for_decode_for_tests(&self) {
+        BODY_DECODES_FOR_TESTS.with(|decodes| {
+            if let Some(count) = decodes.get() {
+                assert!(
+                    self.block_store.try_lock().is_some(),
+                    "a stored body is decoded while its store is locked"
+                );
+                decodes.set(Some(count + 1));
+            }
+        });
+    }
+
     fn build_block_height_index(block_data: &BlockData) -> BlockHeightIndex {
         let Some(entries) = block_data.dense_entries() else {
             return BTreeMap::new();
@@ -5831,7 +5845,9 @@ impl Kura {
                 self.set_block_height_index_entry(block_height.get(), expected_hash);
             }
         }
-        let block = {
+        // The store is released before decoding. An append waits for the same lock, and decoding a
+        // large block takes far longer than copying its bytes.
+        let (bytes, is_evicted) = {
             let mut block_store = self.block_store.lock();
             if self.prune_recovery_is_required() {
                 return Err(Error::CanonicalStoragePoisoned.into());
@@ -5897,24 +5913,13 @@ impl Kura {
                     let actual_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                     telemetry.add_storage_da_churn_bytes("kura", "rehydrated", actual_len);
                 }
-                let shell = reserve()?;
-                let decoded = match decode_framed_signed_block(&bytes) {
-                    Ok(decoded) => decoded,
-                    Err(error) => {
-                        error!(
-                            ?error,
-                            block_index, height, "Failed to decode evicted block payload"
-                        );
-                        return Err(canonical_decode_attempt_error(error, Error::CodecAttempt));
-                    }
-                };
-                shell.initialize(decoded)
+                (bytes, true)
             } else {
                 if let Some(block) = cached_block {
                     return Ok(Some(block));
                 }
                 let bytes = match block_store.block_bytes(start, length) {
-                    Ok(slice) => slice,
+                    Ok(slice) => slice.to_vec(),
                     Err(error) => {
                         error!(?error, block_index, "Failed to borrow block data slice");
                         drop(block_store);
@@ -5925,25 +5930,35 @@ impl Kura {
                         return Err(error.into());
                     }
                 };
-                let shell = reserve()?;
-                match decode_framed_signed_block(bytes) {
-                    Ok(decoded) => shell.initialize(decoded),
-                    Err(error) => {
-                        error!(?error, block_index, "Failed to decode block from disk");
-                        drop(block_store);
-                        // Only a completed byte rejection establishes corruption. A valid
-                        // body can exceed this caller's budget or need an absent key parser.
-                        return Err(canonical_decode_attempt_error(error, |invalid| {
-                            self.poison_corrupt_canonical_read(
-                                block_index,
-                                "committed inline block body is not decodable",
-                            );
-                            Error::CodecAttempt(invalid)
-                        }));
-                    }
-                }
+                (bytes, false)
             }
         };
+        #[cfg(test)]
+        self.observe_store_released_for_decode_for_tests();
+        let shell = reserve()?;
+        let block = match decode_framed_signed_block(&bytes) {
+            Ok(decoded) => shell.initialize(decoded),
+            Err(error) => {
+                error!(
+                    ?error,
+                    block_index, is_evicted, "Failed to decode a stored block"
+                );
+                // Only a completed byte rejection establishes corruption. A valid
+                // body can exceed this caller's budget or need an absent key parser.
+                return Err(canonical_decode_attempt_error(error, |invalid| {
+                    // The body of an evicted block comes from a side cache, whose damage says
+                    // nothing about the canonical files.
+                    if !is_evicted {
+                        self.poison_corrupt_canonical_read(
+                            block_index,
+                            "committed inline block body is not decodable",
+                        );
+                    }
+                    Error::CodecAttempt(invalid)
+                }));
+            }
+        };
+        drop(bytes);
         if self.prune_recovery_is_required() {
             return Err(Error::CanonicalStoragePoisoned.into());
         }

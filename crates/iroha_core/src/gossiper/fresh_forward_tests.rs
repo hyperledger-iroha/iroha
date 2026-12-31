@@ -67,7 +67,7 @@ async fn queue_admission_wakes_the_gossiper() {
     let wake = gossiper.queue.fresh_gossip_wake();
     admit_fresh(&gossiper, "admission wake");
     // The stored permit completes the gossiper's next wait without a timer.
-    let woke = tokio::time::timeout(Duration::from_secs(1), wake.notified())
+    let woke = tokio::time::timeout(crate::unit_test_support::HANG_LIMIT, wake.notified())
         .await
         .is_ok();
     assert!(woke, "an admission must wake the gossiper");

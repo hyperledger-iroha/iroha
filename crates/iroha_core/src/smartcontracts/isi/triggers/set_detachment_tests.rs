@@ -171,7 +171,7 @@ fn assert_all_writers_released(set: &Arc<Set>) {
         completion_sender.send(()).unwrap();
     });
     received
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(crate::unit_test_support::HANG_LIMIT)
         .expect("all twenty trigger MV writers must be released");
     worker.join().unwrap();
 }

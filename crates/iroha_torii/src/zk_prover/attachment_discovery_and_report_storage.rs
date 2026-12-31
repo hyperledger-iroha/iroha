@@ -166,6 +166,15 @@ impl AttachmentDirectoryStream {
                 }
             };
             let tenant_identity = &self.current_tenant.as_ref().expect("checked above").1;
+            // The tenant deleted its last attachment, which removes the directory, and stored a
+            // new one since the last window. The next sweep reads the new directory.
+            if !crate::secure_file_metadata::same_file(
+                tenant_identity,
+                &crate::secure_file_metadata::from_file(&tenant_pin)?,
+            ) {
+                self.current_tenant = None;
+                return Ok(AttachmentDirectoryStep::Advanced);
+            }
             if let Err(error) =
                 verify_tracked_prover_directory(&tenant_path, tenant_identity, &tenant_pin)
             {

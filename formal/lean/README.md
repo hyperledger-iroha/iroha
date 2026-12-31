@@ -387,8 +387,19 @@ The [civic servicing projection](ParliamentUpgrade/EconomicParticipation.lean) c
 investigation shortfall, distinct bases for panel votes, a representable permissionless
 close after the final inclusive block, exact pay or release of the reserve, fixed refund
 destinations, the prohibition on renewing a released pool hold and native pulse alignment.
-It assumes correct classification of eligible cases, attested evidence, owners and duties.
+It checks fee sponsor provenance and recusal against a retained program revision.
+Only invited substitutes contribute to the alternate denominator. Suppression of a
+small cohort leaves the exact private payment liability in the cash reconciliation.
+These results assume authenticated fee admission, immutable revision history,
+correct classification of eligible cases, attested evidence, owners and duties.
 Its Rust references are source review anchors. The generated G3 translation has separate scope.
+
+The [instruction model](Iroha/Isi/Governance/Economics.lean) proves that release
+against a named foreign counterparty requires all three consents and final cover.
+This assumes the host authenticates the original commercial terms and signers.
+The G3 translation checks positive award and quote windows, preflight lookups,
+retained titles and invalidation of guidance after a path change. Global index
+contents and correct assembly of independent per-facility histories remain inputs.
 
 The economic projection takes the canonical account roll, checked role disclosures, original board
 recovery, exact selection and currency checks, map scans and transaction isolation as inputs. It

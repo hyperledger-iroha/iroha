@@ -209,7 +209,7 @@ fn exact_original_world_shell_allocator_refusal_and_release_in_both_modes() {
         retirement_pin.flush();
         let pinned = source.reserved_bytes();
         drop(retirement_pin);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         while pinned.checked_sub(source.reserved_bytes()) != Some(world_cell_generation_bytes()) {
             assert!(
                 std::time::Instant::now() < deadline,

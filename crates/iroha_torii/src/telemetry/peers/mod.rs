@@ -832,7 +832,7 @@ mod tests {
             .expect("configured peer starts a worker");
 
         shutdown.send();
-        let exit = tokio::time::timeout(Duration::from_secs(1), worker)
+        let exit = tokio::time::timeout(crate::test_utils::HANG_LIMIT, worker)
             .await
             .expect("peer telemetry worker observes shutdown")
             .expect("peer telemetry worker stops cleanly");

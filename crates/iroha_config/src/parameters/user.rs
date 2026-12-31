@@ -13637,7 +13637,7 @@ pub struct Torii {
         default = "defaults::torii::ATTACHMENTS_TTL_SECS"
     )]
     pub attachments_ttl_secs: u64,
-    /// Maximum size per ZK attachment (bytes) for app API.
+    /// Maximum size per ZK attachment (bytes) for app API, at most what the background prover reads.
     #[config(
         env = "TORII_ATTACHMENTS_MAX_BYTES",
         default = "defaults::torii::ATTACHMENTS_MAX_BYTES"
@@ -14789,6 +14789,15 @@ impl Torii {
                 format!(
                     "torii.attachments_global_max_count must not exceed {}",
                     defaults::torii::ATTACHMENTS_GLOBAL_MAX_COUNT_MAX
+                ),
+            );
+        }
+        if self.attachments_max_bytes > defaults::torii::ZK_PROVER_ATTACHMENT_BODY_MAX_BYTES_V1 {
+            emit_torii_config_error(
+                emitter,
+                format!(
+                    "torii.attachments_max_bytes must not exceed {}, the largest body the background prover reads",
+                    defaults::torii::ZK_PROVER_ATTACHMENT_BODY_MAX_BYTES_V1
                 ),
             );
         }

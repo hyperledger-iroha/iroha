@@ -5,7 +5,6 @@ use std::{
     marker::PhantomData,
     rc::Rc,
     sync::mpsc::{Receiver, SyncSender},
-    time::Duration,
 };
 
 struct Pause {
@@ -72,7 +71,7 @@ pub(super) fn observe_overflow() {
         .expect("report actual writer overflow");
     pause
         .resume
-        .recv_timeout(Duration::from_secs(30))
+        .recv_timeout(crate::unit_test_support::HOLD_LIMIT)
         .expect("resume actual writer overflow");
 }
 

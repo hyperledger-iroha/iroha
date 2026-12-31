@@ -6,8 +6,12 @@
 //! implementation has. The memo recognizes both by value, so it changes no definition, identity
 //! or error: a descriptor it does not hold is validated and hashed as before.
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "membership only: nothing is published in hash-table order"
+)]
+use std::collections::HashSet;
 use std::{
-    collections::HashSet,
     hash::{Hash as StdHash, Hasher},
     sync::Arc,
 };
@@ -48,6 +52,10 @@ impl StdHash for ListKey {
 pub(super) struct BuildMemo {
     // Membership only. Many lists have a long identical prefix, so compare
     // values within one hash bucket. Never publish in hash-table order.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "membership only: nothing is published in hash-table order"
+    )]
     lists: HashSet<ListKey>,
     // A projection usually inherits all its lists. Retain the canonical allocations
     // in `lists` for the entire build so their addresses cannot be recycled.

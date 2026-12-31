@@ -161,7 +161,7 @@ async fn committed_retry_requires_full_carrier_including_authorization() {
             );
             let _ = send.send(result);
         });
-        let missed = recv.recv_timeout(std::time::Duration::from_secs(30));
+        let missed = recv.recv_timeout(crate::test_utils::HANG_LIMIT);
         drop(writer.take());
         missed
     });

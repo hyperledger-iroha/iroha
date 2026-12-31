@@ -29,7 +29,9 @@ GUIDANCE = "crates/iroha_data_model/src/governance/economics/guidance.rs"
 QUOTA = "crates/iroha_data_model/src/governance/economics/guidance/quota.rs"
 CAPITAL = "crates/iroha_data_model/src/governance/economics/guidance/capital.rs"
 PAID_COST = "crates/iroha_data_model/src/governance/economics/guidance/paid_cost.rs"
+FINANCE = "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs"
 BOOK = "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs"
+LOAN = "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs"
 ORIGIN = "crates/iroha_core/src/smartcontracts/isi/producer_finance/origin.rs"
 AUTHORITY_MODEL = "crates/iroha_data_model/src/governance/economics/authority.rs"
 TABLES = "crates/iroha_core/src/state/parliament_anonymous_tables.rs"
@@ -75,7 +77,7 @@ MODULES = {
     "crates/iroha_data_model/src/governance/economics.rs": ("pub mod guidance;", "pub mod authority;"),
     GUIDANCE: ("mod quota;", "mod capital;", "mod paid_cost;", "pub const BASIS: u64 = 10_000;"),
     "crates/iroha_core/src/smartcontracts/isi/mod.rs": ("pub mod producer_finance;",),
-    "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs": ("mod book;", "mod origin;"),
+    FINANCE: ("mod book;", "mod origin;", "mod loan;"),
     "crates/iroha_data_model/src/governance/anonymous_ballot.rs": ("mod purpose;", "mod governance_certificate;"),
 }
 
@@ -173,6 +175,13 @@ ITEMS = {
     "economic_ceil": (GUIDANCE, None, "pub fn mul_ceil("),
     "economic_clear": (PAID_COST, "PaidBatchV1", "pub fn clear("),
     "economic_seal": (BOOK, "Book", "pub(super) fn seal_clearing("),
+    "economic_availability": (BOOK, "Book", "pub(super) fn check_seal_availability("),
+    "economic_clearing_key": (FINANCE, None, "fn clearing_key("),
+    "economic_titles": (FINANCE, None, "fn encumbered_titles("),
+    "economic_encumbrances": (FINANCE, None, "fn encumbrances("),
+    "economic_paid": (LOAN, "Loan", "pub(super) fn has_paid("),
+    "economic_retained": (LOAN, "Loan", "pub(super) fn retained("),
+    "economic_deadline": (LOAN, "Loan", "fn reservation_deadline("),
     "economic_award": (BOOK, "Book", "pub(super) fn check_award("),
     "economic_reserve": (BOOK, "Book", "pub(super) fn reserve("),
     "economic_discharge": (BOOK, "Book", "pub(super) fn discharge("),
@@ -1345,6 +1354,9 @@ rule("economic_successor", """pub(super) fn successor(&mut self, auth: &Authoriz
         }
         if matches!(auth.action, Amend | Transfer) {
             next.renewal_required = self.administrator.is_some();
+            if old.path != m.path && self.vintage.is_some() {
+                next.vintage_superseded = true;
+            }
         }
         next.validate()?;
         *self = next;
@@ -1366,6 +1378,9 @@ structure EconomicChange where
   oldReplenishment : Nat
   extinguishedThrough : Nat
   renewalBefore : Bool
+  supersededBefore : Bool
+  pathChanged : Bool
+  hadVintage : Bool
   updated : EconomicBook
 
 def rustEconomicSuccessor (s : EconomicChange) : Bool :=
@@ -1390,6 +1405,13 @@ def rustEconomicSuccessor (s : EconomicChange) : Bool :=
 changes this sequence, so a later transfer never restores old drawing authority. -/
 def rustEconomicExtinction (s : EconomicChange) : Nat :=
   if rustEconomicSuccessor s && s.action == .terminate then s.version else s.extinguishedThrough
+
+/-- The staged successor can revoke the previous close's approval. It never
+reinstates it, even when a second amendment restores the earlier policy. -/
+def rustEconomicSuperseded (s : EconomicChange) : Bool :=
+  s.supersededBefore ||
+    (rustEconomicSuccessor s && (s.action == .amend || s.action == .transfer) &&
+      s.pathChanged && s.hadVintage)
 
 """)
 rule("economic_close", """pub(super) fn close_administration(
@@ -1667,6 +1689,9 @@ def rustEconomicBudget (q : EconomicQuota) : Nat :=
 
 """)
 rule("economic_guidance", """pub(super) fn guidance_period(&self, height: u64) -> Result<u64> {
+        if self.vintage_superseded {
+            return Err(R::Stale);
+        }
         let p = self.period(height)?;
         let policy = self.terms.path.ok_or(R::Unauthorized)?;
         let q = policy.quota(
@@ -1676,16 +1701,17 @@ rule("economic_guidance", """pub(super) fn guidance_period(&self, height: u64) -
             self.prior_reserves.as_ref(),
             self.vintage.as_ref(),
         )?;
-        if q.budget != self.budget || q.state != self.brakes || Some(q.reserves) != self.reserves {
+        if (q.budget, q.state, Some(q.reserves)) != (self.budget, self.brakes, self.reserves) {
             return Err(R::Stale);
         }
         if q.budget == 0 {
             return Err(R::Limit);
         }
         Ok(p)
-    }""", """/-- Both reported outputs and the entire reserve history must match
-the last stored close, including the regime recovery counters. -/
+    }""", """/-- Tuple equality requires the recomputed budget, brake state and
+entire reserve history (including recovery counters) to match the stored close. -/
 structure EconomicGuidance where
+  superseded : Bool
   periodValid : Bool
   policyPresent : Bool
   quotaAccepted : Bool
@@ -1697,7 +1723,7 @@ structure EconomicGuidance where
 def EconomicGuidance.budget (g : EconomicGuidance) : Nat := rustEconomicBudget g.quota
 
 def rustEconomicGuidance (g : EconomicGuidance) : Bool :=
-  g.periodValid && g.policyPresent && g.quotaAccepted &&
+  !g.superseded && g.periodValid && g.policyPresent && g.quotaAccepted &&
   g.budget == g.storedBudget && g.sameBrakes && g.sameReserves && g.budget != 0
 
 """)
@@ -1845,6 +1871,12 @@ rule("economic_clear", """pub fn clear(&self, mandate: &MandateV1, height: u64) 
             return Err(RefusalV1::Expired);
         }
         let mut grants = allocate(self.policy.backed, &requests)?;
+        if grants.values().any(|&fill| fill > 0)
+            && height.checked_add(2)
+                .is_none_or(|first| first > mandate.review || first >= self.policy.expires_at)
+        {
+            return Err(RefusalV1::Expired);
+        }
         if grants.len() != requests.len() {
             return Err(RefusalV1::Evidence);
         }
@@ -1889,10 +1921,12 @@ def rustEconomicFills : Nat → List (Nat × Nat) → Option Nat
   | left, (requested, fill) :: rest =>
     if fill ≤ requested ∧ fill ≤ left then rustEconomicFills (left - fill) rest else none
 
-def rustEconomicClear (batch : EconomicBatch) (height : Nat) : Option Nat := do
+def rustEconomicClear (batch : EconomicBatch) (review height : Nat) : Option Nat := do
   guard (batch.sameMandate ∧ batch.samePriority ∧ batch.requestsValid ∧ batch.ownIdentities ∧
     0 < batch.expiresAt ∧ batch.start ≤ batch.deadline ∧ batch.expiresAt - 1 ≤ batch.mandateEnd ∧
     batch.deadline < height ∧ height < batch.expiresAt ∧ batch.allocated ∧
+    (batch.rows.any (fun r => r.2 != 0) →
+      height + 2 ≤ u64Max ∧ height + 2 ≤ review ∧ height + 2 < batch.expiresAt) ∧
     batch.grantCount = batch.requestCount ∧ batch.ranksChecked)
   let left ← rustEconomicFills batch.backed batch.rows
   guard batch.allGrantsConsumed
@@ -1923,8 +1957,90 @@ rule("economic_seal", """pub(super) fn seal_clearing(
   if signer = auditor ∧ rustEconomicAdmits action batch.start review height ∧
       rustEconomicReady b ∧ alreadySealed = false ∧
       (b.productive → batch.rows.any (fun r => r.2 != 0) → rustEconomicGuidance g)
-  then rustEconomicClear batch height
+  then rustEconomicClear batch review height
   else none
+
+""")
+rule("economic_availability", """pub(super) fn check_seal_availability(
+        &self,
+        order_taken: impl Fn(Id) -> bool,
+        title_taken: impl Fn(Id) -> bool,
+    ) -> Result<()> {
+        let seal = self.clearing.as_ref().ok_or(R::Evidence)?;
+        for row in &seal.batch.applications {
+            if *seal.fills.get(&row.order).ok_or(R::Evidence)? == 0 {
+                continue;
+            }
+            if row.order == self.terms.facility || order_taken(row.order) {
+                return Err(R::Duplicate);
+            }
+            if title_taken(row.receipt) {
+                return Err(R::Conflict);
+            }
+        }
+        Ok(())
+    }""", """/-- The row identities and the fill map are observations of the
+staged seal. Live checks read the global indexes. Replay supplies indexes
+reconstructed at this facility's own sequence number. -/
+structure EconomicSealRow where
+  order : Nat
+  receipt : Nat
+
+def rustEconomicAvailable (rows : Option (List EconomicSealRow)) (facility : Nat)
+    (fill : Nat → Option Nat) (orderTaken titleTaken : Nat → Bool) : Bool :=
+  rows.any fun xs => xs.all fun row =>
+    (fill row.order).any fun n =>
+      n == 0 || (row.order != facility && !orderTaken row.order && !titleTaken row.receipt)
+
+""")
+rule("economic_clearing_key", """fn clearing_key(m: &MandateV1) -> String {
+    format!("clearing/{}/{}", hex::encode(m.facility), hex::encode(m.rules.priority))
+}""", """/-- Keys project the literal table family and fixed-width ID components.
+The key encoder is a primitive contract. -/
+def rustEconomicClearingKey (facility priority : Nat) : String × Nat × Nat :=
+  ("clearing", facility, priority)
+
+""")
+rule("economic_titles", """fn encumbered_titles(c: &CommitmentV1) -> impl Iterator<Item = Id> + '_ {
+    std::iter::once(c.title).chain(c.schedule.iter().map(|v| v.id))
+}""", """def rustEconomicTitles (title : Nat) (claims : List Nat) : List Nat :=
+  title :: claims
+
+""")
+rule("economic_encumbrances", """fn encumbrances(c: &CommitmentV1) -> impl Iterator<Item = String> + '_ {
+    encumbered_titles(c).map(|id| key("title", id))
+}""", """def rustEconomicEncumbrances (title : Nat) (claims : List Nat) : List (String × Nat) :=
+  (rustEconomicTitles title claims).map fun id => ("title", id)
+
+""")
+rule("economic_paid", """pub(super) fn has_paid(&self) -> bool {
+        self.upfront_released || self.milestones.values().any(|m| m.paid)
+    }""", """def rustEconomicHasPaid (upfront : Bool) (payments : List Bool) : Bool :=
+  upfront || payments.any id
+
+""")
+rule("economic_retained", """pub(super) fn retained(&self) -> bool {
+        self.subscribed && (self.stage != StageV1::Closed || self.has_paid())
+    }""", """def rustEconomicRetained (subscribed closed upfront : Bool) (payments : List Bool) : Bool :=
+  subscribed && (!closed || rustEconomicHasPaid upfront payments)
+
+""")
+rule("economic_deadline", """fn reservation_deadline(&self) -> Result<u64> {
+        let first = self.c.schedule.first().ok_or(R::Evidence)?.earliest;
+        let deadline = first.min(self.c.title_until);
+        Ok(if self.selected.is_some() {
+            deadline.min(self.quote()?.valid_until)
+        } else {
+            deadline
+        })
+    }""", """/-- An absent first draw or a missing selected quote is an error.
+Before selection the candidate quote is checked separately by the caller. -/
+def rustEconomicDeadline (first : Option Nat) (titleUntil : Nat)
+    (selected : Bool) (quoteUntil : Option Nat) : Option Nat := do
+  let earliest ← first
+  let deadline := min earliest titleUntil
+  if selected then return min deadline (← quoteUntil)
+  return deadline
 
 """)
 rule("economic_award", """pub(super) fn check_award(
@@ -1938,7 +2054,7 @@ rule("economic_award", """pub(super) fn check_award(
         if batch.mandate != c.mandate || c.mandate != self.terms.id()? {
             return Err(R::Stale);
         }
-        if height >= batch.policy.expires_at {
+        if height >= batch.policy.expires_at || add(c.quote_until, 1)? >= batch.policy.expires_at {
             return Err(R::Expired);
         }
         let application = batch.applications.iter().find(|row| row.order == c.order)
@@ -1960,6 +2076,7 @@ rule("economic_award", """pub(super) fn check_award(
   sameMandate : Bool
   currentTerms : Bool
   height : Nat
+  quoteUntil : Nat
   expiresAt : Nat
   hasApplication : Bool
   sameReceipt : Bool
@@ -1973,7 +2090,8 @@ rule("economic_award", """pub(super) fn check_award(
 
 def rustEconomicAward (a : EconomicAward) (principal junior : Nat) (locked : Option Nat) : Bool :=
   a.confirmedOrder ||
-  (a.sealed && a.sameMandate && a.currentTerms && decide (a.height < a.expiresAt) &&
+  (a.sealed && a.sameMandate && a.currentTerms &&
+    decide (a.height < a.expiresAt ∧ a.quoteUntil + 1 ≤ u64Max ∧ a.quoteUntil + 1 < a.expiresAt) &&
     a.hasApplication && a.sameReceipt && a.sameProducer && a.own == 0 && a.deposits == 0 &&
     a.juniorChecked && junior == 0 && a.hasFill &&
     match rustEconomicCeil principal a.firstLossBp 10000 with

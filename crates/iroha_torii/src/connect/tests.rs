@@ -4,6 +4,7 @@ use super::*;
 use iroha_crypto::{Hash, KeyPair};
 use std::{collections::BTreeMap, num::NonZeroU64};
 use tokio::time::{Duration, timeout};
+const CLIENT: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 7));
 fn test_session_identity(seed: u8) -> (Sid, proto::AppPublicKey, [u8; 16]) {
     let mut app_pk = [1; 1184];
     app_pk[1183] = seed;
@@ -48,7 +49,7 @@ async fn cleaner_stops_and_releases_its_bus_on_shutdown() {
     let cleaner = bus.start_cleaner(shutdown.clone());
     assert_eq!(std::sync::Arc::strong_count(&bus.inner), 2);
     shutdown.send();
-    let exit = timeout(Duration::from_secs(1), cleaner)
+    let exit = timeout(crate::test_utils::HANG_LIMIT, cleaner)
         .await
         .expect("Connect cleaner must observe shutdown")
         .expect("Connect cleaner must not panic");
@@ -61,6 +62,7 @@ async fn websocket_writer_panic_is_contained_and_disconnects_session() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x6d);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -106,7 +108,7 @@ async fn websocket_writer_panic_is_contained_and_disconnects_session() {
         !iroha_panic_hook::is_suppressed(),
         "panic-hook suppression must not leak into the caller"
     );
-    timeout(Duration::from_secs(1), async {
+    timeout(crate::test_utils::HANG_LIMIT, async {
         while bus.session_is_current(&sid, &session).await {
             tokio::task::yield_now().await;
         }
@@ -183,6 +185,7 @@ async fn register_tokens_rejects_duplicate_sid() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x11);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -197,6 +200,7 @@ async fn register_tokens_rejects_duplicate_sid() {
     .expect("first registration succeeds");
     let err = bus
         .register_tokens(
+            CLIENT,
             sid,
             app_pk,
             nonce,
@@ -216,6 +220,7 @@ async fn concurrent_registration_cannot_replace_session_identity() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x31);
     let first = bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -227,6 +232,7 @@ async fn concurrent_registration_cannot_replace_session_identity() {
         },
     );
     let second = bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -263,6 +269,7 @@ async fn register_tokens_stores_token_hashes() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x51);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -324,6 +331,7 @@ async fn dropped_role_token_reservation_can_be_retried() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x61);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -360,6 +368,7 @@ async fn remote_role_consumption_wins_over_reservation_rollback() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x62);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -396,6 +405,7 @@ async fn terminated_reserved_session_cannot_be_reattached_or_replace_retry() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x63);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -416,6 +426,7 @@ async fn terminated_reserved_session_cannot_be_reattached_or_replace_retry() {
     assert!(stale.commit_and_attach().await.is_err());
 
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -440,6 +451,7 @@ async fn stale_management_token_cannot_terminate_replacement_session() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x69);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -454,6 +466,7 @@ async fn stale_management_token_cannot_terminate_replacement_session() {
     .expect("register old session");
     assert!(bus.terminate_session(sid, "replace in test").await);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -487,6 +500,7 @@ async fn stale_relay_work_cannot_touch_deliver_to_or_terminate_replacement() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x6A);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -508,6 +522,7 @@ async fn stale_relay_work_cannot_touch_deliver_to_or_terminate_replacement() {
         .expect("old session");
     assert!(bus.terminate_session(sid, "replace in test").await);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -571,6 +586,7 @@ async fn committed_attach_drains_more_than_channel_capacity_in_order() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x64);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -596,11 +612,13 @@ async fn committed_attach_drains_more_than_channel_capacity_in_order() {
         .reserve_token(sid, proto::Role::Wallet, "wallet-token")
         .await
         .expect("reserve wallet role");
-    let (mut inbox, _endpoint_lease) =
-        timeout(Duration::from_millis(100), reservation.commit_and_attach())
-            .await
-            .expect("attach must not block on the 64-frame live channel")
-            .expect("attach succeeds");
+    let (mut inbox, _endpoint_lease) = timeout(
+        crate::test_utils::HANG_LIMIT,
+        reservation.commit_and_attach(),
+    )
+    .await
+    .expect("attach must not block on the 64-frame live channel")
+    .expect("attach succeeds");
     for seq in 1..=65 {
         let frame = inbox.recv().await.expect("buffered frame");
         assert_eq!(frame.seq, seq);
@@ -639,6 +657,7 @@ async fn offline_buffer_overflow_terminates_instead_of_creating_sequence_gap() {
     };
     let bus = Bus::from_config(&cfg, test_network_id());
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -666,7 +685,7 @@ async fn offline_buffer_overflow_terminates_instead_of_creating_sequence_gap() {
         bus.session_status(sid, "management-token").await.is_none(),
         "overflow must remove the irrecoverably gapped session"
     );
-    let close = timeout(Duration::from_millis(100), app_inbox.recv())
+    let close = timeout(crate::test_utils::HANG_LIMIT, app_inbox.recv())
         .await
         .expect("sender receives overflow close")
         .expect("close frame");
@@ -916,7 +935,7 @@ async fn p2p_relay_requires_prior_session_claim() {
     let mut wallet_inbox = bus.attach(sid, proto::Role::Wallet).await;
     bus.handle_p2p_message(proto::ConnectP2pMessageV1::RelayEnvelope(envelope))
         .await;
-    let delivered = timeout(Duration::from_millis(100), wallet_inbox.recv())
+    let delivered = timeout(crate::test_utils::HANG_LIMIT, wallet_inbox.recv())
         .await
         .expect("wallet receives relay after claim")
         .expect("frame delivered");
@@ -969,6 +988,7 @@ async fn session_creation_respects_global_cap() {
     let bus = Bus::from_config(&cfg, test_network_id());
     let (sid, app_pk, nonce) = test_session_identity(0xAB);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -986,6 +1006,49 @@ async fn session_creation_respects_global_cap() {
         .await
         .expect_err("cap enforced");
     assert_eq!(err.0, axum::http::StatusCode::TOO_MANY_REQUESTS);
+}
+#[tokio::test]
+async fn one_client_cannot_fill_the_session_table() {
+    let mut config = enabled_test_config();
+    config.ws_max_sessions = 32;
+    config.ws_per_ip_max_sessions = 1;
+    let bus = Bus::from_config(&config, test_network_id());
+    let register = |client: &str, seed: u8| {
+        let (sid, app_pk, nonce) = test_session_identity(seed);
+        let tokens = SessionTokens {
+            app: "t-app".into(),
+            wallet: "t-wallet".into(),
+            management: "t-management".into(),
+            relay: "t-relay".into(),
+        };
+        let client = client.parse().expect("client address");
+        let bus = &bus;
+        async move {
+            bus.register_tokens(client, sid, app_pk, nonce, tokens)
+                .await
+        }
+    };
+    // All of these addresses belong to one IPv6 host.
+    for seed in 0..4 {
+        register(&format!("2001:db8:1:2::{seed}"), seed)
+            .await
+            .expect("within the share of one client");
+    }
+    assert_eq!(
+        register("2001:db8:1:2:ffff::1", 4).await,
+        Err(RegisterSessionError::Capacity)
+    );
+    register("192.0.2.1", 5)
+        .await
+        .expect("another client still gets a session");
+    // An expired session gives its place back.
+    let removed = bus
+        .prune_expired_sessions(Instant::now() + config.session_ttl + Duration::from_secs(1))
+        .await;
+    assert_eq!(removed, 5);
+    register("2001:db8:1:2:ffff::1", 4)
+        .await
+        .expect("the client has room again");
 }
 #[tokio::test]
 async fn bus_attach_forward_detach() {
@@ -1066,7 +1129,7 @@ async fn dropped_ws_permit_releases_capacity() {
     let ip: IpAddr = "192.0.2.44".parse().expect("test IP");
     let permit = bus.pre_ws_handshake(ip).await.expect("reserve slot");
     drop(permit);
-    timeout(Duration::from_millis(100), async {
+    timeout(crate::test_utils::HANG_LIMIT, async {
         loop {
             if bus.status().await.sessions_total == 0 {
                 break;
@@ -1110,7 +1173,7 @@ async fn panicking_upgrade_callback_releases_ws_permit_capacity() {
     })
     .await;
     assert!(result.is_err());
-    timeout(Duration::from_millis(100), async {
+    timeout(crate::test_utils::HANG_LIMIT, async {
         while bus.status().await.sessions_total != 0 {
             tokio::task::yield_now().await;
         }
@@ -1157,7 +1220,7 @@ async fn cancelled_ws_reservation_cannot_leak_capacity_at_lock_boundaries() {
     let buckets_guard = bus.handshake_buckets.lock().await;
     let blocked_bus = bus.clone();
     let blocked = tokio::spawn(async move { blocked_bus.pre_ws_handshake(ip).await });
-    timeout(Duration::from_millis(100), async {
+    timeout(crate::test_utils::HANG_LIMIT, async {
         while bus.status().await.sessions_total == 0 {
             tokio::task::yield_now().await;
         }
@@ -1167,7 +1230,7 @@ async fn cancelled_ws_reservation_cannot_leak_capacity_at_lock_boundaries() {
     blocked.abort();
     drop(buckets_guard);
     assert!(blocked.await.is_err());
-    timeout(Duration::from_millis(100), async {
+    timeout(crate::test_utils::HANG_LIMIT, async {
         while bus.status().await.sessions_total != 0 {
             tokio::task::yield_now().await;
         }
@@ -1212,14 +1275,15 @@ async fn blocked_delivery_does_not_hold_global_session_map() {
     tokio::task::yield_now().await;
 
     timeout(
-        Duration::from_millis(100),
+        crate::test_utils::HANG_LIMIT,
         bus.terminate_session([0x66; SID_LEN], "unrelated test session"),
     )
     .await
     .expect("an unrelated map writer must not wait for a full role inbox");
+    assert!(!blocked.is_finished(), "the full inbox is still blocking");
     drop(wallet_inbox);
     assert_eq!(
-        timeout(Duration::from_millis(100), blocked)
+        timeout(crate::test_utils::HANG_LIMIT, blocked)
             .await
             .expect("blocked sender observes receiver close")
             .expect("delivery task completes")
@@ -1232,6 +1296,7 @@ async fn terminate_session_sends_close_frames() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x42);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -1250,7 +1315,7 @@ async fn terminate_session_sends_close_frames() {
         .terminate_session(sid, "connect_session_revoked_by_test")
         .await;
     assert!(removed);
-    let close_to_app = timeout(Duration::from_millis(100), app_inbox.recv())
+    let close_to_app = timeout(crate::test_utils::HANG_LIMIT, app_inbox.recv())
         .await
         .expect("app should receive close")
         .expect("close frame");
@@ -1259,7 +1324,7 @@ async fn terminate_session_sends_close_frames() {
         close_to_app.kind,
         proto::FrameKind::Control(proto::ConnectControlV1::Close { .. })
     ));
-    let close_to_wallet = timeout(Duration::from_millis(100), wallet_inbox.recv())
+    let close_to_wallet = timeout(crate::test_utils::HANG_LIMIT, wallet_inbox.recv())
         .await
         .expect("wallet should receive close")
         .expect("close frame");
@@ -1281,6 +1346,7 @@ async fn attached_transport_loss_terminates_session_and_notifies_survivor() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x67);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -1312,7 +1378,7 @@ async fn attached_transport_loss_terminates_session_and_notifies_survivor() {
 
     drop(app_inbox);
     drop(app_endpoint_lease);
-    let close = timeout(Duration::from_millis(100), wallet_inbox.recv())
+    let close = timeout(crate::test_utils::HANG_LIMIT, wallet_inbox.recv())
         .await
         .expect("surviving endpoint receives terminal control")
         .expect("terminal close frame");
@@ -1628,11 +1694,11 @@ async fn closes_session_on_non_contiguous_seq_frames() {
         kind: proto::FrameKind::Control(proto::ConnectControlV1::Ping { nonce: 8 }),
     };
     bus.relay(f3).await;
-    let close_to_wallet = timeout(Duration::from_millis(100), wallet_inbox.recv())
+    let close_to_wallet = timeout(crate::test_utils::HANG_LIMIT, wallet_inbox.recv())
         .await
         .expect("wallet close")
         .expect("close frame");
-    let close_to_app = timeout(Duration::from_millis(100), app_inbox.recv())
+    let close_to_app = timeout(crate::test_utils::HANG_LIMIT, app_inbox.recv())
         .await
         .expect("app close")
         .expect("close frame");
@@ -1711,11 +1777,11 @@ async fn closes_session_on_role_direction_mismatch() {
     };
     let accepted = bus.relay_from_role(proto::Role::App, mismatch).await;
     assert!(!accepted, "mismatched role/direction must be rejected");
-    let close_to_wallet = timeout(Duration::from_millis(100), wallet_inbox.recv())
+    let close_to_wallet = timeout(crate::test_utils::HANG_LIMIT, wallet_inbox.recv())
         .await
         .expect("wallet close")
         .expect("close frame");
-    let close_to_app = timeout(Duration::from_millis(100), app_inbox.recv())
+    let close_to_app = timeout(crate::test_utils::HANG_LIMIT, app_inbox.recv())
         .await
         .expect("app close")
         .expect("close frame");
@@ -1798,6 +1864,7 @@ async fn ciphertext_direction_substitution_terminates_session() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x6A);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -1823,7 +1890,7 @@ async fn ciphertext_direction_substitution_terminates_session() {
     })
     .await;
     for inbox in [&mut app_inbox, &mut wallet_inbox] {
-        let closed = timeout(Duration::from_millis(50), inbox.recv())
+        let closed = timeout(crate::test_utils::HANG_LIMIT, inbox.recv())
             .await
             .expect("peer receives direction-substitution close")
             .expect("close frame");
@@ -1918,6 +1985,7 @@ async fn broadcast_strategy_records_p2p_rebroadcast_when_network_attached() {
     }
     let (sid, app_pk, nonce) = test_session_identity(0xB1);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -2140,6 +2208,7 @@ async fn execution_transport_config_relays_complete_large_frames_after_signed_ap
         );
         let (sid, app_pk, nonce) = test_session_identity(0x76);
         bus.register_tokens(
+            CLIENT,
             sid,
             app_pk,
             nonce,
@@ -2212,7 +2281,7 @@ async fn execution_transport_config_relays_complete_large_frames_after_signed_ap
         assert!(wire.len() < 4 * 1024 * 1024 + 4096);
         bus.relay(large).await;
         if execution_transport {
-            let received = timeout(Duration::from_secs(1), wallet_inbox.recv())
+            let received = timeout(crate::test_utils::HANG_LIMIT, wallet_inbox.recv())
                 .await
                 .expect("configured relay delivers complete frame")
                 .expect("frame");
@@ -2308,6 +2377,7 @@ async fn frame_at_the_default_bound_is_relayed_within_the_p2p_connect_cap() {
     *bus.p2p.write().await = Some(corelib::IrohaNetwork::closed_for_tests());
     let (sid, app_pk, nonce) = test_session_identity(0x7A);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -2373,7 +2443,7 @@ async fn frame_at_the_default_bound_is_relayed_within_the_p2p_connect_cap() {
     assert_eq!(encoded_len(&frame), Some(cfg.frame_max_bytes));
     let rebroadcasts = bus.status().await.p2p_rebroadcasts_total;
     bus.relay(frame.clone()).await;
-    let delivered = timeout(Duration::from_secs(1), wallet_inbox.recv())
+    let delivered = timeout(crate::test_utils::HANG_LIMIT, wallet_inbox.recv())
         .await
         .expect("a frame at the bound is delivered")
         .expect("frame");
@@ -2407,6 +2477,7 @@ async fn ciphertext_before_verified_approval_terminates_session() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x70);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -2432,7 +2503,7 @@ async fn ciphertext_before_verified_approval_terminates_session() {
     })
     .await;
     for inbox in [&mut app_inbox, &mut wallet_inbox] {
-        let closed = timeout(Duration::from_millis(50), inbox.recv())
+        let closed = timeout(crate::test_utils::HANG_LIMIT, inbox.recv())
             .await
             .expect("peer receives pre-approval rejection close")
             .expect("close frame");
@@ -2449,6 +2520,7 @@ async fn drops_plaintext_control_after_approve() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(6);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -2556,6 +2628,7 @@ async fn wrong_network_open_is_rejected_before_wallet_delivery() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x71);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -2589,7 +2662,7 @@ async fn wrong_network_open_is_rejected_before_wallet_delivery() {
         }),
     })
     .await;
-    let wallet_closed = timeout(Duration::from_millis(50), wallet_inbox.recv())
+    let wallet_closed = timeout(crate::test_utils::HANG_LIMIT, wallet_inbox.recv())
         .await
         .expect("wallet receives rejection close")
         .expect("close frame");
@@ -2598,7 +2671,7 @@ async fn wrong_network_open_is_rejected_before_wallet_delivery() {
         proto::FrameKind::Control(proto::ConnectControlV1::Close { ref reason, .. })
             if reason == CLOSE_REASON_NETWORK_MISMATCH
     ));
-    let closed = timeout(Duration::from_millis(50), app_inbox.recv())
+    let closed = timeout(crate::test_utils::HANG_LIMIT, app_inbox.recv())
         .await
         .expect("app receives rejection close")
         .expect("close frame");
@@ -2614,6 +2687,7 @@ async fn substituted_wallet_approval_is_rejected_before_app_delivery() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x72);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -2665,7 +2739,7 @@ async fn substituted_wallet_approval_is_rejected_before_app_delivery() {
         kind: proto::FrameKind::Control(approve),
     })
     .await;
-    let closed = timeout(Duration::from_millis(50), app_inbox.recv())
+    let closed = timeout(crate::test_utils::HANG_LIMIT, app_inbox.recv())
         .await
         .expect("app receives invalid-approval close")
         .expect("close frame");
@@ -2685,6 +2759,7 @@ async fn relay_one_approval(
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(identity_seed);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -2722,7 +2797,7 @@ async fn relay_one_approval(
         kind: proto::FrameKind::Control(approve(&constraints, &sid, &app_pk)),
     })
     .await;
-    let received = timeout(Duration::from_millis(50), app_inbox.recv())
+    let received = timeout(crate::test_utils::HANG_LIMIT, app_inbox.recv())
         .await
         .expect("app receives a frame")
         .expect("frame");
@@ -2846,6 +2921,7 @@ async fn noncanonical_wallet_account_id_is_rejected_before_app_delivery() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0xA2);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -2912,7 +2988,7 @@ async fn noncanonical_wallet_account_id_is_rejected_before_app_delivery() {
         }),
     })
     .await;
-    let closed = timeout(Duration::from_millis(50), app_inbox.recv())
+    let closed = timeout(crate::test_utils::HANG_LIMIT, app_inbox.recv())
         .await
         .expect("app receives noncanonical-account rejection close")
         .expect("close frame");
@@ -2928,6 +3004,7 @@ async fn repeated_valid_wallet_approval_terminates_the_session() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x76);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -2990,7 +3067,7 @@ async fn repeated_valid_wallet_approval_terminates_the_session() {
         kind: proto::FrameKind::Control(approve),
     })
     .await;
-    let closed = timeout(Duration::from_millis(50), app_inbox.recv())
+    let closed = timeout(crate::test_utils::HANG_LIMIT, app_inbox.recv())
         .await
         .expect("app receives replay close")
         .expect("close frame");
@@ -3006,6 +3083,7 @@ async fn concurrent_wallet_approvals_cannot_both_reach_the_app() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x79);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -3090,7 +3168,7 @@ async fn server_events_do_not_advance_peer_seq() {
         kind: proto::FrameKind::Control(proto::ConnectControlV1::Ping { nonce: 1 }),
     };
     bus.relay(initial).await;
-    let got = timeout(Duration::from_millis(50), app_inbox.recv())
+    let got = timeout(crate::test_utils::HANG_LIMIT, app_inbox.recv())
         .await
         .expect("app frame")
         .expect("frame");
@@ -3115,7 +3193,7 @@ async fn server_events_do_not_advance_peer_seq() {
         proto::Role::App,
     )
     .await;
-    let server_frame = timeout(Duration::from_millis(50), app_inbox.recv())
+    let server_frame = timeout(crate::test_utils::HANG_LIMIT, app_inbox.recv())
         .await
         .expect("server event")
         .expect("frame");
@@ -3136,7 +3214,7 @@ async fn server_events_do_not_advance_peer_seq() {
         kind: proto::FrameKind::Control(proto::ConnectControlV1::Ping { nonce: 2 }),
     };
     bus.relay(next).await;
-    let got_next = timeout(Duration::from_millis(50), app_inbox.recv())
+    let got_next = timeout(crate::test_utils::HANG_LIMIT, app_inbox.recv())
         .await
         .expect("app frame")
         .expect("frame");
@@ -3185,7 +3263,7 @@ async fn stalled_server_event_delivery_is_bounded_and_quarantines_exact_session(
     assert_eq!(bus.status().await.frames_out_total, 64);
 
     timeout(
-        Duration::from_millis(100),
+        crate::test_utils::HANG_LIMIT,
         bus.send_server_event(
             &sid,
             session,
@@ -3216,7 +3294,7 @@ async fn notify_close_updates_activity_without_touching_peer_seq() {
     *session.last_activity.lock().await = before_activity;
     bus.notify_close(session.clone(), sid, proto::Role::Wallet, "test close")
         .await;
-    let close_frame = timeout(Duration::from_millis(50), wallet_inbox.recv())
+    let close_frame = timeout(crate::test_utils::HANG_LIMIT, wallet_inbox.recv())
         .await
         .expect("close frame")
         .expect("frame");
@@ -3277,7 +3355,7 @@ async fn broadcasts_block_proofs_to_app_and_wallet() {
     bus.broadcast_block_proof(&proofs)
         .await
         .expect("broadcast block proof");
-    let to_app = timeout(Duration::from_millis(100), app_inbox.recv())
+    let to_app = timeout(crate::test_utils::HANG_LIMIT, app_inbox.recv())
         .await
         .expect("app frame")
         .expect("frame");
@@ -3294,7 +3372,7 @@ async fn broadcasts_block_proofs_to_app_and_wallet() {
     } else {
         panic!("expected server event frame for app");
     }
-    let to_wallet = timeout(Duration::from_millis(100), wallet_inbox.recv())
+    let to_wallet = timeout(crate::test_utils::HANG_LIMIT, wallet_inbox.recv())
         .await
         .expect("wallet frame")
         .expect("frame");

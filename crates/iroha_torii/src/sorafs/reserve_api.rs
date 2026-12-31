@@ -2215,7 +2215,7 @@ mod tests {
             100,
         ));
         let first_ws_frame =
-            tokio::time::timeout(Duration::from_secs(1), buffered_ws_frames.next())
+            tokio::time::timeout(crate::test_utils::HANG_LIMIT, buffered_ws_frames.next())
                 .await
                 .expect("first buffered WebSocket frame timeout")
                 .expect("first buffered WebSocket frame");
@@ -2256,7 +2256,7 @@ mod tests {
         assert!(buffered_sse.next().await.is_none());
         release_first_flush.store(true, Ordering::Release);
         flush_waker.wake();
-        let buffered_ws_error = tokio::time::timeout(Duration::from_secs(1), buffered_ws)
+        let buffered_ws_error = tokio::time::timeout(crate::test_utils::HANG_LIMIT, buffered_ws)
             .await
             .expect("buffered WebSocket revocation timeout")
             .expect("buffered WebSocket task")
@@ -2267,7 +2267,7 @@ mod tests {
             "WebSocket must suppress its second already-buffered event"
         );
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), future_sse.next())
+            tokio::time::timeout(crate::test_utils::HANG_LIMIT, future_sse.next())
                 .await
                 .expect("future SSE revocation timeout"),
             Some(ReserveEventStreamFrameV1::TerminalError(
@@ -2276,7 +2276,7 @@ mod tests {
             "SSE must suppress events finalized after revocation"
         );
         assert!(future_sse.next().await.is_none());
-        let future_ws_error = tokio::time::timeout(Duration::from_secs(2), future_ws)
+        let future_ws_error = tokio::time::timeout(crate::test_utils::HANG_LIMIT, future_ws)
             .await
             .expect("future WebSocket revocation timeout")
             .expect("future WebSocket task")

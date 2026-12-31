@@ -603,7 +603,7 @@ impl LoopbackServer {
             return Ok(());
         };
         self.runtime.block_on(async {
-            tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            tokio::time::timeout(crate::test_utils::HANG_LIMIT, task)
                 .await
                 .map_err(|_| {
                     "reserve SDK fixture did not shut down within its deadline".to_owned()

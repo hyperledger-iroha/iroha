@@ -259,7 +259,7 @@ fn native_forgery_publication_requires_a_strictly_newer_pin() {
             &stx,
             &iroha_allocation::AllocationBudget::new(32_768),
             crate::smartcontracts::isi::sccp::read::native::SccpNativeReadControl {
-                deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
+                deadline: std::time::Instant::now() + crate::unit_test_support::HANG_LIMIT,
                 stop: &std::sync::atomic::AtomicBool::new(false),
             },
             std::iter::empty()

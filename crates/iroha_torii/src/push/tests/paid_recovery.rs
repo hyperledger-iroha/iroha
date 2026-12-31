@@ -1125,7 +1125,7 @@ async fn expiry_payment_first_delivery_retains_the_paid_successor() {
     );
     drop(held);
     assert!(
-        tokio::time::timeout(Duration::from_secs(5), retry)
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, retry)
             .await
             .unwrap()
     );
@@ -1929,7 +1929,7 @@ async fn deliver_to_loopback(
         stream.shutdown().await.unwrap();
         accepted
     };
-    let ((), accepted) = tokio::time::timeout(Duration::from_secs(15), async {
+    let ((), accepted) = tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
         tokio::join!(bridge.dispatch_due_once(), receive)
     })
     .await

@@ -43403,7 +43403,10 @@ mod state_view_lock_tests {
                     let found = state.any_active_soracloud_route(|_| panic!("no deployments"));
                     let _ = tx.send(found);
                 });
-                assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(false));
+                assert_eq!(
+                    rx.recv_timeout(crate::unit_test_support::HANG_LIMIT),
+                    Ok(false)
+                );
             });
         });
     }
@@ -43434,7 +43437,7 @@ mod state_view_lock_tests {
         drop(_generation_guard_notice);
         assert!(
             done_rx
-                .recv_timeout(Duration::from_secs(1))
+                .recv_timeout(crate::unit_test_support::HANG_LIMIT)
                 .expect("view should complete after generation guard drops"),
             "state view should expose the committed empty peer set"
         );
@@ -44694,7 +44697,7 @@ mod tiered_snapshot_diff_tests {
         // signed input and certified result, to the new process-local frontier.
         replay.commit(Vec::new());
         assert_eq!(replay.height(), required_height);
-        tokio::time::timeout(Duration::from_secs(1), wait)
+        tokio::time::timeout(crate::unit_test_support::HANG_LIMIT, wait)
             .await
             .expect("restored State must initialize a fresh process-local publication owner");
     }

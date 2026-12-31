@@ -285,7 +285,7 @@ fn plain_http_delivery_completes_after_headers_without_waiting_for_eof() {
         });
         let url = Url::parse(&format!("http://{address}/hook")).expect("valid webhook url");
         let status = tokio::time::timeout(
-            Duration::from_secs(1),
+            crate::test_utils::HANG_LIMIT,
             http_post_plain(&url, address, &address.to_string(), &[], b"event"),
         )
         .await
@@ -561,7 +561,7 @@ fn delivery_worker_stops_cleanly_and_can_restart() {
             let shutdown = ShutdownSignal::new();
             let worker = super::start_delivery_worker(shutdown.clone());
             shutdown.send();
-            let exit = tokio::time::timeout(Duration::from_secs(1), worker)
+            let exit = tokio::time::timeout(crate::test_utils::HANG_LIMIT, worker)
                 .await
                 .expect("delivery worker must observe shutdown")
                 .expect("delivery worker must not panic");

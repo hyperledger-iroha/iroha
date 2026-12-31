@@ -306,7 +306,7 @@ pub fn anchor_witness(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{sync::atomic::AtomicBool, time::Duration};
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn pause_view_rechecks_an_accepted_reserve_against_the_current_citizenship() {
@@ -378,7 +378,7 @@ mod tests {
         }
         let stop = AtomicBool::new(false);
         let control = SccpNativeReadControl {
-            deadline: Instant::now() + Duration::from_secs(1),
+            deadline: Instant::now() + crate::unit_test_support::HANG_LIMIT,
             stop: &stop,
         };
         let budget = AllocationBudget::new(4096);
@@ -436,7 +436,7 @@ mod tests {
         let view = state.view();
         let stop = AtomicBool::new(false);
         let control = SccpNativeReadControl {
-            deadline: Instant::now() + Duration::from_secs(1),
+            deadline: Instant::now() + crate::unit_test_support::HANG_LIMIT,
             stop: &stop,
         };
         let budget = AllocationBudget::new(4096);

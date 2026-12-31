@@ -34,6 +34,9 @@ pub(super) struct Book {
     // Only actual mints enter carry. A reserved claim may expire or remain disputed.
     drawn: BTreeMap<u64, u64>,
     vintage: Option<ObservationV1>,
+    // A path change revokes admission, including if a later amendment
+    // restores the old policy. Retain the close for carry and version checks.
+    vintage_superseded: bool,
     brakes: BrakeStateV1,
     prior_brakes: BrakeStateV1,
     // Revisions always recompute from the last independently closed quarter.
@@ -79,6 +82,28 @@ impl Book {
         Ok(())
     }
 
+    /// A positive award must still be fileable. Check only the bounded,
+    /// already allocated batch. Excluded rows make no claim on a receipt.
+    pub(super) fn check_seal_availability(
+        &self,
+        order_taken: impl Fn(Id) -> bool,
+        title_taken: impl Fn(Id) -> bool,
+    ) -> Result<()> {
+        let seal = self.clearing.as_ref().ok_or(R::Evidence)?;
+        for row in &seal.batch.applications {
+            if *seal.fills.get(&row.order).ok_or(R::Evidence)? == 0 {
+                continue;
+            }
+            if row.order == self.terms.facility || order_taken(row.order) {
+                return Err(R::Duplicate);
+            }
+            if title_taken(row.receipt) {
+                return Err(R::Conflict);
+            }
+        }
+        Ok(())
+    }
+
     /// Only a verified reimbursement can pay a producer for an invoice already
     /// paid. Own and sponsored contributions were counted in the certificate.
     /// Never collect them again as up-front transfers or pay the supplier twice.
@@ -96,7 +121,8 @@ impl Book {
         if batch.mandate != c.mandate || c.mandate != self.terms.id()? {
             return Err(R::Stale);
         }
-        if height >= batch.policy.expires_at {
+        // The first possible selection is strictly after the quote cutoff.
+        if height >= batch.policy.expires_at || add(c.quote_until, 1)? >= batch.policy.expires_at {
             return Err(R::Expired);
         }
         let application = batch
@@ -147,6 +173,7 @@ impl Book {
             clearing: None,
             drawn: BTreeMap::new(),
             vintage: None,
+            vintage_superseded: false,
             brakes: off,
             prior_brakes: off,
             prior_reserves: None,
@@ -201,6 +228,9 @@ impl Book {
         }
         if matches!(auth.action, Amend | Transfer) {
             next.renewal_required = self.administrator.is_some();
+            if old.path != m.path && self.vintage.is_some() {
+                next.vintage_superseded = true;
+            }
         }
         next.validate()?;
         *self = next;
@@ -293,19 +323,21 @@ impl Book {
         reads::ExposureV1 {
             administration_ready: self.administration_ready(),
             live_orders: self.live,
-            guidance: self.vintage.map(|x| reads::GuidanceV1 {
-                quarter: x.quarter,
-                version: x.version,
-                expires_at: x.expires_at,
-                disputed: x.disputed,
-                reserves: self.reserves.map(|s| reads::ReserveReadV1 {
-                    assessment: s.result,
-                    queued: x.capital.queued,
-                    protection: x.capital.protection,
-                    import_gap: x.capital.import_gap,
-                }),
-                carry: self.carry,
-                budget: self.budget,
+            guidance: self.vintage.filter(|_| !self.vintage_superseded).map(|x| {
+                reads::GuidanceV1 {
+                    quarter: x.quarter,
+                    version: x.version,
+                    expires_at: x.expires_at,
+                    disputed: x.disputed,
+                    reserves: self.reserves.map(|s| reads::ReserveReadV1 {
+                        assessment: s.result,
+                        queued: x.capital.queued,
+                        protection: x.capital.protection,
+                        import_gap: x.capital.import_gap,
+                    }),
+                    carry: self.carry,
+                    budget: self.budget,
+                }
             }),
         }
     }
@@ -382,6 +414,7 @@ impl Book {
         // A disputed critical vintage deliberately closes admission. Do not
         // reject the notice and leave a previous, undisputed price in effect.
         self.vintage = Some(x);
+        self.vintage_superseded = false;
         // Figures that cannot be assessed close admission in the same way. The
         // publisher can correct them with a later version.
         let assessed = if x.disputed || x.depth < policy.minimum_depth {
@@ -413,6 +446,9 @@ impl Book {
     /// Only reservation consumes dated capacity. Servicing an accepted draw
     /// continues under its original terms, even if the close is disputed.
     pub(super) fn guidance_period(&self, height: u64) -> Result<u64> {
+        if self.vintage_superseded {
+            return Err(R::Stale);
+        }
         let p = self.period(height)?;
         let policy = self.terms.path.ok_or(R::Unauthorized)?;
         let q = policy.quota(
@@ -422,7 +458,7 @@ impl Book {
             self.prior_reserves.as_ref(),
             self.vintage.as_ref(),
         )?;
-        if q.budget != self.budget || q.state != self.brakes || Some(q.reserves) != self.reserves {
+        if (q.budget, q.state, Some(q.reserves)) != (self.budget, self.brakes, self.reserves) {
             return Err(R::Stale);
         }
         if q.budget == 0 {

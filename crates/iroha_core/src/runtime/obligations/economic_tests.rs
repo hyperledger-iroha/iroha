@@ -3,8 +3,12 @@
 use iroha_data_model::{
     block::{BlockHeader, consensus::SumeragiRootScope},
     governance::{
-        anonymous_ballot::{ParliamentCandidateTestingPolicyV1, parliament_ballot_qualified_v1},
-        economics::{ActionV1, OperationV1, digest, frame, sample_mandate},
+        anonymous_ballot::{
+            ParliamentCandidateTestingPolicyV1, anonymous_governance_attempt_id_v1,
+            parliament_ballot_qualified_v1,
+        },
+        economics::{ActionV1, OperationV1, frame, sample_mandate},
+        types::{ProposalContentId, ProposalKind},
     },
     isi::producer_finance::ExecuteEconomicOperationV1,
     parameter::Parameter,
@@ -108,11 +112,13 @@ fn c6_selected_handler_and_candidate_testing_still_cannot_create_economic_author
     proposal.motion.root = terms.root;
     proposal.motion.mandate = frame(&terms).unwrap();
     assert_eq!(proposal.checked_mandate().unwrap(), terms);
+    let kind = ProposalKind::EconomicMandate(Box::new(proposal.clone()));
+    let content = ProposalContentId::derive_v1(&kind);
     let input = ExecuteEconomicOperationV1::new(&OperationV1 {
         facility: terms.facility,
         business: terms.facility,
         mandate: terms.id().unwrap(),
-        operation: digest(&proposal).unwrap(),
+        operation: anonymous_governance_attempt_id_v1(content, 0).into_bytes(),
         prior: 0,
         action: ActionV1::CreateEconomicAttempt {
             proposal: frame(&proposal).unwrap(),

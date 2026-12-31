@@ -510,6 +510,9 @@ impl BlockStore for KuraBlockStore {
             .unwrap_or(u64::MAX)
             .max(self.genesis_height)
     }
+    fn first_servable_height(&self) -> u64 {
+        self.kura.first_retained_height()
+    }
     fn lane_cut_tip(&self) -> Option<crate::sumeragi::lanes::original::LaneCutTip> {
         None
     }

@@ -163,7 +163,8 @@ impl PaidBatchV1 {
     ///
     /// # Errors
     /// Rejects a different mandate, uncommitted policy, invalid evidence, an
-    /// order identity of another producer or facility, or a seal height outside the mandate and batch windows.
+    /// order identity of another producer or facility, or an unusable award
+    /// under the mandate review and batch expiry clocks.
     pub fn clear(&self, mandate: &MandateV1, height: u64) -> Result<BTreeMap<Id, u64>, RefusalV1> {
         if self.mandate != mandate.id()? || digest(&self.policy)? != mandate.rules.priority {
             return Err(RefusalV1::Stale);
@@ -188,6 +189,16 @@ impl PaidBatchV1 {
             return Err(RefusalV1::Expired);
         }
         let mut grants = allocate(self.policy.backed, &requests)?;
+        // A producer can file at the seal height. Its quote window must
+        // close strictly later and only then can selection and reservation
+        // occur. Review is inclusive and batch expiry is exclusive.
+        if grants.values().any(|&fill| fill > 0)
+            && height
+                .checked_add(2)
+                .is_none_or(|first| first > mandate.review || first >= self.policy.expires_at)
+        {
+            return Err(RefusalV1::Expired);
+        }
         if grants.len() != requests.len() {
             return Err(RefusalV1::Evidence);
         }

@@ -59,7 +59,7 @@ use norito::{
 };
 use soranet_pq::MlKemSuite;
 use std::{
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet},
     fmt, fs, io,
     io::{Read as _, Write as _},
     path::{Path, PathBuf},
@@ -243,6 +243,25 @@ const SNAPSHOT_DECODE_LIMITS_V1: norito_core::DecodeLimits = norito_core::Decode
     SNAPSHOT_MAX_PLAINTEXT_BYTES_V1 * 4,
     32,
 );
+/// Sessions kept for each role, so that both roles together always fit into one snapshot.
+const SESSIONS_PER_ROLE: usize = SNAPSHOT_MAX_ENTRIES_V1 / 2;
+/// Make room for one more session. Every connected peer can start a session, so a session that
+/// exchanged no key yet gives way first; established sessions are never dropped for a new one.
+fn make_session_room(
+    sessions: &mut BTreeMap<PeerId, StreamingSession>,
+    limit: usize,
+) -> Result<(), StreamingProcessError> {
+    if sessions.len() < limit {
+        return Ok(());
+    }
+    let unkeyed = sessions
+        .iter()
+        .find(|(_, session)| session.transport_keys().is_none())
+        .map(|(peer, _)| peer.clone())
+        .ok_or(StreamingProcessError::SessionLimitExceeded { limit })?;
+    sessions.remove(&unkeyed);
+    Ok(())
+}
 #[cfg(feature = "quic")]
 const FEATURE_PRIVACY_REQUIRED: u32 = 1 << 10;
 const BUNDLE_ACCEL_CPU_SIMD_BIT: u32 = 1 << 13;
@@ -387,6 +406,12 @@ pub enum StreamingProcessError {
         expected: CapabilityRole,
         /// Endpoint role received from the peer.
         found: CapabilityRole,
+    },
+    /// Every session slot of the role belongs to a peer that already exchanged keys.
+    #[error("streaming session limit of {limit} reached")]
+    SessionLimitExceeded {
+        /// Sessions kept for each role.
+        limit: usize,
     },
     /// Viewer requires privacy overlay while the publisher cannot provide it.
     #[error(
@@ -1128,14 +1153,9 @@ impl StreamingHandle {
                 self.handle_content_key_update(peer, update)?;
                 persist = true;
             }
-            ControlFrame::FeedbackHint(hint) => {
-                self.handle_feedback_hint(peer, hint)?;
-                persist = true;
-            }
-            ControlFrame::ReceiverReport(report) => {
-                self.handle_receiver_report(peer, report)?;
-                persist = true;
-            }
+            // Feedback is not part of a session snapshot, so it must not cost a durable write.
+            ControlFrame::FeedbackHint(hint) => self.handle_feedback_hint(peer, hint)?,
+            ControlFrame::ReceiverReport(report) => self.handle_receiver_report(peer, report)?,
             ControlFrame::ManifestAnnounce(frame) => {
                 self.validate_manifest_transport_capabilities(peer.id(), &frame.manifest)?;
                 self.validate_manifest_ticket_and_routes(&frame.manifest)?;
@@ -1867,6 +1887,8 @@ impl StreamingHandle {
             dplpmtud: report.dplpmtud,
         })
     }
+    /// Change the session of `peer`, or start one. A new session is kept only when `mutate`
+    /// accepts it, so a refused frame leaves nothing behind.
     fn with_session<F, R>(
         &self,
         peer: &Peer,
@@ -1880,20 +1902,19 @@ impl StreamingHandle {
         let mut guard = map
             .write()
             .map_err(|_| StreamingProcessError::StatePoisoned)?;
-        let entry = guard.entry(peer.id().clone());
-        let session = match entry {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let mut session = StreamingSession::new(role);
-                if let Some(material) = &self.key_material {
-                    material
-                        .install_into_session(&mut session)
-                        .map_err(StreamingProcessError::from)?;
-                }
-                entry.insert(session)
-            }
-        };
-        mutate(session).map_err(StreamingProcessError::from)
+        if let Some(session) = guard.get_mut(peer.id()) {
+            return mutate(session).map_err(StreamingProcessError::from);
+        }
+        let mut session = StreamingSession::new(role);
+        if let Some(material) = &self.key_material {
+            material
+                .install_into_session(&mut session)
+                .map_err(StreamingProcessError::from)?;
+        }
+        let result = mutate(&mut session).map_err(StreamingProcessError::from)?;
+        make_session_room(&mut guard, SESSIONS_PER_ROLE)?;
+        guard.insert(peer.id().clone(), session);
+        Ok(result)
     }
     fn map_for_role(&self, role: CapabilityRole) -> &RwLock<BTreeMap<PeerId, StreamingSession>> {
         match role {
@@ -2868,8 +2889,8 @@ mod tests {
     use iroha_model_base::peer::PeerId;
     use iroha_primitives::addr::SocketAddr;
     use norito::streaming::{
-        CapabilityFlags, ChunkDescriptor, EncryptionSuite, EntropyMode, FecScheme,
-        FeedbackHintFrame, HpkeSuite, ManifestAnnounceFrame, ManifestV1, Multiaddr,
+        CapabilityFlags, ChunkDescriptor, ContentKeyUpdate, EncryptionSuite, EntropyMode,
+        FecScheme, FeedbackHintFrame, HpkeSuite, ManifestAnnounceFrame, ManifestV1, Multiaddr,
         PrivacyBucketGranularity, PrivacyCapabilities, PrivacyRelay, PrivacyRoute,
         PrivacyRouteUpdate, ProfileId, ReceiverReport, Resolution, SoranetAccessKind,
         SoranetChannelId, SoranetRoute, SoranetStreamTag, StreamMetadata,
@@ -3830,6 +3851,72 @@ mod tests {
         handle
             .process_control_frame(&viewer_peer, &frame)
             .expect("valid manifest must be accepted");
+    }
+    #[test]
+    fn feedback_writes_no_snapshot_and_a_refused_frame_leaves_no_session() {
+        let directory = tempfile::tempdir().expect("snapshot directory");
+        let path = directory.path().join("sessions.norito");
+        let handle = StreamingHandle::new()
+            .with_snapshot_path(path.clone())
+            .with_snapshot_encryption_key(&SessionKey::new(vec![0x31; 32]))
+            .expect("snapshot key");
+        let peer = make_peer(&checked_random_keypair(), 13_851);
+        let hint = FeedbackHintFrame {
+            stream_id: hash_with(0x99),
+            loss_ewma_q16: 5_243,
+            latency_gradient_q16: 0,
+            observed_rtt_ms: 42,
+            report_interval_ms: 0,
+            parity_chunks: 0,
+        };
+        handle
+            .process_control_frame(&peer, &ControlFrame::FeedbackHint(hint))
+            .expect("feedback hint accepted");
+        assert!(
+            !path.exists(),
+            "a peer must not cause a durable write with each feedback frame"
+        );
+        let stranger = make_peer(&checked_random_keypair(), 13_852);
+        let update = ContentKeyUpdate {
+            content_key_id: 1,
+            gck_wrapped: vec![0; 64],
+            valid_from_segment: 0,
+        };
+        handle
+            .process_control_frame(&stranger, &ControlFrame::ContentKeyUpdate(update))
+            .expect_err("no transport keys were negotiated");
+        let sessions = handle.inner.viewer_sessions.read().expect("sessions");
+        assert!(sessions.contains_key(peer.id()) && !sessions.contains_key(stranger.id()));
+    }
+    #[test]
+    fn a_full_session_table_gives_up_only_sessions_without_keys() {
+        let keyed = || {
+            let publisher = checked_random_ed25519_keypair();
+            let suite = EncryptionSuite::X25519ChaCha20Poly1305([0x42; 32]);
+            let update = StreamingSession::new(CapabilityRole::Publisher)
+                .build_key_update([0xC7; 32], &suite, 1, 1, publisher.private_key())
+                .expect("key update");
+            let mut session = StreamingSession::new(CapabilityRole::Viewer);
+            session
+                .process_remote_key_update(&update, publisher.public_key())
+                .expect("remote key update");
+            (PeerId::new(publisher.public_key().clone()), session)
+        };
+        let unkeyed = PeerId::new(checked_random_keypair().public_key().clone());
+        let mut sessions = BTreeMap::from([keyed(), keyed()]);
+        sessions.insert(
+            unkeyed.clone(),
+            StreamingSession::new(CapabilityRole::Viewer),
+        );
+        make_session_room(&mut sessions, 4).expect("room is left");
+        assert_eq!(sessions.len(), 3);
+        make_session_room(&mut sessions, 3).expect("the unkeyed session gives way");
+        assert!(sessions.len() == 2 && !sessions.contains_key(&unkeyed));
+        assert!(matches!(
+            make_session_room(&mut sessions, 2),
+            Err(StreamingProcessError::SessionLimitExceeded { limit: 2 })
+        ));
+        assert_eq!(sessions.len(), 2);
     }
     #[test]
     fn feedback_frames_update_handle_parity() {

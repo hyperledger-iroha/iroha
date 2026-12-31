@@ -136,7 +136,7 @@ fn filename(chain: &CertifiedTestChain, id: Hash, height: u64) -> String {
 }
 
 async fn wait_for_proof(dir: &PrivateDirectory, file: &str) {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(crate::unit_test_support::HANG_LIMIT, async {
         loop {
             match dir.read_optional(file, MAX_STATE_ROWS_FRAME_BYTES_V1) {
                 Ok(Some(_)) => break,

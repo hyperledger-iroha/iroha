@@ -25,6 +25,7 @@ use std::{
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 // no direct HTTP responses here
 use crate::json_macros::JsonSerialize;
+use crate::shares::{Share, Shares, client_address, client_key};
 #[cfg(test)]
 use iroha_crypto::Algorithm;
 #[cfg(test)]
@@ -110,6 +111,9 @@ pub struct Bus {
     shared: Arc<BusShared>,
     per_ip_counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
     handshake_buckets: Arc<Mutex<HashMap<IpAddr, TokenBucket>>>,
+    /// Stored sessions of each client. Creating one costs a client nothing, so it may fill only
+    /// a part of the table.
+    created: Shares,
 }
 /// Reservation for a Connect WebSocket slot, released on failure/close.
 pub(crate) struct WsPermit {
@@ -397,6 +401,8 @@ struct Session {
     expected_app_pk: Mutex<Option<proto::AppPublicKey>>,
     // Whether this session was created locally or learned from P2P.
     origin: SessionOrigin,
+    // Place in the table which the creating client holds until the session is removed.
+    _creator: Option<Share>,
     // Absolute validity ceiling advertised by the peer session claim. Local
     // sessions continue to use the configured idle TTL; a peer shadow must
     // never outlive the claim which authorized its installation.
@@ -459,7 +465,7 @@ impl SessionOrigin {
 pub enum RegisterSessionError {
     /// Session already exists for the given SID.
     Exists,
-    /// Session capacity reached.
+    /// Session capacity reached, by all clients together or by the creating client.
     Capacity,
     /// SID does not commit the supplied application key, nonce, and network.
     InvalidIdentity,
@@ -480,6 +486,7 @@ impl Default for Session {
             relay_key: Mutex::new(None),
             relay_auth_hash: Mutex::new(None),
             expected_app_pk: Mutex::new(None),
+            _creator: None,
             origin: SessionOrigin::Local,
             peer_claim_expires_at_ms: None,
             req_perms: Mutex::new(None),
@@ -571,6 +578,7 @@ impl Bus {
             shared: Arc::new(BusShared::default()),
             per_ip_counts: Arc::new(Mutex::new(HashMap::new())),
             handshake_buckets: Arc::new(Mutex::new(HashMap::new())),
+            created: Shares::new(Policy::default().sessions_per_creator()),
         }
     }
     /// Local WebSocket frame and retained session byte limits.
@@ -591,35 +599,37 @@ impl Bus {
         cfg: &iroha_config::parameters::actual::Connect,
         network_id: NetworkId,
     ) -> Self {
+        let policy = Policy {
+            frame_max_bytes: cfg.frame_max_bytes,
+            relay_enabled: cfg.relay_enabled,
+            relay_strategy: RelayStrategy::from_config(cfg.relay_strategy),
+            ws_max_sessions: cfg.ws_max_sessions,
+            ws_per_ip_max_sessions: cfg.ws_per_ip_max_sessions,
+            ws_rate_per_ip_per_min: cfg.ws_rate_per_ip_per_min,
+            session_ttl: cfg.session_ttl,
+            session_buffer_max_bytes: cfg.session_buffer_max_bytes,
+            heartbeat_interval: {
+                let interval = cfg.ping_interval.max(cfg.ping_min_interval);
+                if interval.is_zero() {
+                    Duration::from_secs(1)
+                } else {
+                    interval
+                }
+            },
+            heartbeat_miss_tolerance: cfg.ping_miss_tolerance.max(1),
+            heartbeat_min_interval: cfg.ping_min_interval,
+            p2p_ttl_hops: cfg.p2p_ttl_hops,
+        };
         Self {
             network_id,
             inner: Arc::new(RwLock::new(HashMap::new())),
             p2p: Arc::new(RwLock::new(None)),
             seen: Arc::new(Mutex::new(SeenCache::new(cfg.dedupe_cap, cfg.dedupe_ttl))),
-            policy: Policy {
-                frame_max_bytes: cfg.frame_max_bytes,
-                relay_enabled: cfg.relay_enabled,
-                relay_strategy: RelayStrategy::from_config(cfg.relay_strategy),
-                ws_max_sessions: cfg.ws_max_sessions,
-                ws_per_ip_max_sessions: cfg.ws_per_ip_max_sessions,
-                ws_rate_per_ip_per_min: cfg.ws_rate_per_ip_per_min,
-                session_ttl: cfg.session_ttl,
-                session_buffer_max_bytes: cfg.session_buffer_max_bytes,
-                heartbeat_interval: {
-                    let interval = cfg.ping_interval.max(cfg.ping_min_interval);
-                    if interval.is_zero() {
-                        Duration::from_secs(1)
-                    } else {
-                        interval
-                    }
-                },
-                heartbeat_miss_tolerance: cfg.ping_miss_tolerance.max(1),
-                heartbeat_min_interval: cfg.ping_min_interval,
-                p2p_ttl_hops: cfg.p2p_ttl_hops,
-            },
             shared: Arc::new(BusShared::default()),
             per_ip_counts: Arc::new(Mutex::new(HashMap::new())),
             handshake_buckets: Arc::new(Mutex::new(HashMap::new())),
+            created: Shares::new(policy.sessions_per_creator()),
+            policy,
         }
     }
     pub(crate) fn start_cleaner(
@@ -784,6 +794,7 @@ impl Bus {
                 "connect: global session cap".into(),
             ));
         }
+        let ip = client_address(ip);
         let mut counts = self.per_ip_counts.lock().await;
         if self.shared.sessions_total.load(Ordering::Acquire) >= self.policy.ws_max_sessions {
             return Err((
@@ -825,6 +836,7 @@ impl Bus {
             return Ok(());
         }
         // Handshake rate per minute token bucket
+        let ip = client_address(ip);
         let mut buckets = self.handshake_buckets.lock().await;
         let rate_per_sec = f64::from(self.policy.ws_rate_per_ip_per_min) / 60.0;
         let burst = f64::from(self.policy.ws_rate_per_ip_per_min.max(1));
@@ -841,6 +853,7 @@ impl Bus {
     }
     /// Record a closed WS session.
     pub async fn session_closed(&self, ip: IpAddr) {
+        let ip = client_address(ip);
         let mut counts = self.per_ip_counts.lock().await;
         if let Some(v) = counts.get_mut(&ip) {
             if *v > 0 {
@@ -867,9 +880,10 @@ impl Bus {
         let entry = w.entry(key).or_insert_with(|| Arc::new(Session::default()));
         entry.clone()
     }
-    /// Register one-time tokens for a new session.
+    /// Register one-time tokens for a new session, which counts against its creating client.
     pub async fn register_tokens(
         &self,
+        creator: IpAddr,
         sid: Sid,
         app_pk: proto::AppPublicKey,
         nonce: [u8; 16],
@@ -885,6 +899,10 @@ impl Bus {
         {
             return Err(RegisterSessionError::InvalidIdentity);
         }
+        let creator = self
+            .created
+            .try_take(client_key(Some(creator)), 1)
+            .ok_or(RegisterSessionError::Capacity)?;
         let app_hash = connect_sdk::token_auth_hash(connect_sdk::TokenKind::App, &sid, &token_app);
         let wallet_hash =
             connect_sdk::token_auth_hash(connect_sdk::TokenKind::Wallet, &sid, &token_wallet);
@@ -907,7 +925,10 @@ impl Bus {
             relay_auth_hash,
             expires_at_ms: expires_at_ms(self.policy.session_ttl),
         };
-        let sess = Arc::new(Session::new(SessionOrigin::Local, None));
+        let sess = Arc::new(Session {
+            _creator: Some(creator),
+            ..Session::new(SessionOrigin::Local, None)
+        });
         *sess.app_token_hash.lock().await = Some(app_hash);
         *sess.wallet_token_hash.lock().await = Some(wallet_hash);
         *sess.management_token_hash.lock().await = Some(management_hash);
@@ -2891,6 +2912,15 @@ struct Policy {
     heartbeat_miss_tolerance: u32,
     heartbeat_min_interval: Duration,
     p2p_ttl_hops: u8,
+}
+impl Policy {
+    /// How many stored sessions one client may have created.
+    fn sessions_per_creator(&self) -> u64 {
+        (self.ws_max_sessions / 8)
+            .max(self.ws_per_ip_max_sessions)
+            .try_into()
+            .unwrap_or(u64::MAX)
+    }
 }
 impl Default for Policy {
     fn default() -> Self {

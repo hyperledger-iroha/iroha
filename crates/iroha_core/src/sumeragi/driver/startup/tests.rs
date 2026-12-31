@@ -451,7 +451,7 @@ type TestPreparation =
     DriverPreparation<FakeNet, FakeRecords, FakeBodies, FakeBlocks, SystemClock, FakeExecutor>;
 
 fn next_pending_phase(pending: &mut PendingDriver) -> Option<StartupPoll> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + crate::unit_test_support::HANG_LIMIT;
     loop {
         let phase = pending.poll();
         if !matches!(phase, StartupPoll::Pending) {
@@ -526,7 +526,7 @@ fn pending_startup_exact_control_admission_precedes_original_thread() {
         },
     )
     .unwrap();
-    let charge = receive.recv_timeout(std::time::Duration::from_secs(5));
+    let charge = receive.recv_timeout(crate::unit_test_support::HANG_LIMIT);
     drop(pending);
     assert_eq!(charge.unwrap(), bytes);
     assert_eq!(SpawnProbe::attempts(), 1);
@@ -555,7 +555,7 @@ fn pending_startup_awaits_activation_and_transfers_original_joiner() {
         },
     )
     .unwrap();
-    let original = receive.recv_timeout(std::time::Duration::from_secs(5));
+    let original = receive.recv_timeout(crate::unit_test_support::HANG_LIMIT);
     let awaiting = next_pending_phase(&mut pending);
     let no_finished_worker = *owners.observer.finished.lock() == 0;
     let approved = pending.activate();
@@ -644,7 +644,7 @@ fn pending_startup_capacity_retry_retains_original_prepared_inputs() {
         },
     )
     .unwrap();
-    let prepared = receive.recv_timeout(std::time::Duration::from_secs(5));
+    let prepared = receive.recv_timeout(crate::unit_test_support::HANG_LIMIT);
     let foreign = AllocationBudget::new(1);
     let foreign_hold = foreign.try_reserve_bytes(1).unwrap();
     drop(foreign_hold);
@@ -954,7 +954,7 @@ fn pending_ready_with_finished_original_joiner_stays_owned_and_unexposed() {
         })
         .unwrap();
         let ended = matches!(
-            observed.recv_timeout(std::time::Duration::from_secs(5)),
+            observed.recv_timeout(crate::unit_test_support::HANG_LIMIT),
             Err(mpsc::RecvTimeoutError::Disconnected)
         ) && original.0.as_ref().unwrap().thread.is_finished();
         let mut pending =
@@ -979,7 +979,7 @@ fn pending_ready_with_finished_original_joiner_stays_owned_and_unexposed() {
 }
 
 fn startup_observed(mut observation: impl FnMut() -> bool) -> bool {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + crate::unit_test_support::HANG_LIMIT;
     while !observation() {
         if std::time::Instant::now() >= deadline {
             return false;
@@ -1170,7 +1170,7 @@ pub(super) fn after_transfer_observation() {
     if let Some((observed, release)) = observation {
         let _ = observed.send(std::thread::current().id());
         release
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(crate::unit_test_support::HOLD_LIMIT)
             .expect("release the original joining thread after its ownership observation");
     }
 }
@@ -1230,7 +1230,7 @@ fn cancelled_ready_transfer_keeps_original_joiner_until_every_worker_finishes() 
     };
     let awaiting = next_pending_phase(&mut pending);
     let activated = pending.activate();
-    let original_joiner = observation.recv_timeout(std::time::Duration::from_secs(5));
+    let original_joiner = observation.recv_timeout(crate::unit_test_support::HANG_LIMIT);
     // Hold actual work before cancelling Ready; idle startup never promises a build.
     if let Some(handle) = pending.ready_handle_for_test() {
         owners.executor.add_tx(1);
@@ -1529,7 +1529,7 @@ fn prepared_worker_refusal_and_unwind_join_all_before_payload_cleanup() {
                 let _ = prepared.finish_refusal(DriverError::StorageClosed);
             });
         });
-        let entered = observed.recv_timeout(std::time::Duration::from_secs(5));
+        let entered = observed.recv_timeout(crate::unit_test_support::HANG_LIMIT);
         let early = workers.premature.load(std::sync::atomic::Ordering::SeqCst);
         let retained = workers.budget.reserved_bytes();
         workers.release();

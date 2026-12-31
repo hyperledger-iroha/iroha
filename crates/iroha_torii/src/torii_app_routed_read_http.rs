@@ -220,6 +220,7 @@ enum AppLocalCollectionRead {
     SwapCandles,
     TraderActivity,
     TraderAccount,
+    UranaiMarketHistory,
     AssetMovements,
     RepoAgreements,
     SubscriptionPlans,
@@ -284,7 +285,7 @@ impl AppReadHttpRoute {
     }
 }
 #[cfg(feature = "app_api")]
-const APP_LOCAL_COLLECTION_HTTP_ROUTES_V1: [AppReadHttpRoute; 49] = [
+const APP_LOCAL_COLLECTION_HTTP_ROUTES_V1: [AppReadHttpRoute; 50] = [
     AppReadHttpRoute {
         endpoint: AppReadHttpIdentity::LocalCollection(AppLocalCollectionRead::AccountInspection),
         route: route_catalog::application_api::ACCOUNTS_INSPECT_POST,
@@ -331,6 +332,11 @@ const APP_LOCAL_COLLECTION_HTTP_ROUTES_V1: [AppReadHttpRoute; 49] = [
         endpoint: AppReadHttpIdentity::LocalCollection(AppLocalCollectionRead::TraderAccount),
         route: route_catalog::application_api::CONTRACTS_ROLLUPS_TRADER_ACCOUNT_GET,
         decoder: AppRoutedReadHttpDecoder::Query("TraderRollupAccountParams"),
+    },
+    AppReadHttpRoute {
+        endpoint: AppReadHttpIdentity::LocalCollection(AppLocalCollectionRead::UranaiMarketHistory),
+        route: route_catalog::application_api::CONTRACTS_ROLLUPS_URANAI_MARKETS_HISTORY_GET,
+        decoder: AppRoutedReadHttpDecoder::Query("UranaiMarketHistoryParams"),
     },
     AppReadHttpRoute {
         endpoint: AppReadHttpIdentity::LocalCollection(AppLocalCollectionRead::AssetMovements),

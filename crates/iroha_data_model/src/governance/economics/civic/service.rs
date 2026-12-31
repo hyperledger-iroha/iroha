@@ -185,8 +185,7 @@ pub enum ServiceActionV1 {
     Purge,
 }
 
-/// Counts by original treatment group. A substitute never replaces an original
-/// invitation in the denominator.
+/// Counts within one invitation cohort. Substitutes have their own denominator.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::governance::economics::civic::CohortV1")]
 pub struct CohortV1 {
@@ -208,6 +207,20 @@ pub struct CohortV1 {
     pub paid: u64,
 }
 
+impl CohortV1 {
+    /// Check the service outcomes that can coexist for these invitees.
+    /// Departures may be recorded before or after attendance.
+    #[must_use]
+    pub fn consistent(&self) -> bool {
+        usize::from(self.invited) <= MAX_CIVIC_ACCOUNTS
+            && u32::from(self.available) + u32::from(self.declined) <= u32::from(self.invited)
+            && self.attended <= self.available
+            && self.completed <= self.attended
+            && self.unanswered <= self.departed
+            && u32::from(self.completed) + u32::from(self.departed) <= u32::from(self.available)
+    }
+}
+
 /// Privacy-filtered results for one trial.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::governance::economics::civic::ParticipationReportV1")]
@@ -220,7 +233,7 @@ pub struct ParticipationReportV1 {
     pub before_seal: u16,
     /// Substitutions after an advisory seal.
     pub after_seal: u16,
-    /// Payments to alternates, excluded from original cohorts. Absent if the
-    /// number actually invited as substitutes is below the publication floor.
-    pub alternate_paid: Option<u64>,
+    /// Invited substitutes only. Absent when fewer than the approved cohort
+    /// floor received invitations, even if the standby list was larger.
+    pub alternates: Option<CohortV1>,
 }

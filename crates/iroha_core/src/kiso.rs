@@ -2124,7 +2124,7 @@ mod tests {
         })
         .await
         .expect("handshake update should succeed");
-        tokio::time::timeout(Duration::from_millis(30), handshake_rx.changed())
+        tokio::time::timeout(crate::unit_test_support::HANG_LIMIT, handshake_rx.changed())
             .await
             .expect("handshake watcher should resolve within timeout")
             .expect("handshake watcher should remain active");
