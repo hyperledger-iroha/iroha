@@ -81,7 +81,7 @@ test("the header value is bounded at 8,258 key bytes, 11,012 characters", () => 
   assert.throws(() => canonicalRequestPublicKeyHeaderValue(undefined), TypeError);
 });
 
-test("the shared signer sends the key only when switched on and signs the same preimage", () => {
+test("the shared signer always names its key and leaves it out of the signed message", () => {
   const input = {
     accountId: ACCOUNT,
     networkId: NETWORK,
@@ -93,29 +93,24 @@ test("the shared signer sends the key only when switched on and signs the same p
     timestampMs: 1_700_000_000_000,
     nonce: "a1".repeat(16),
   };
-  const unchanged = buildCanonicalRequestHeaders(input);
-  assert.deepEqual(headerNames(unchanged), SIGNED_HEADERS);
-  assert.deepEqual(buildCanonicalRequestHeaders({ ...input, includePublicKeyHeader: false }), unchanged);
-
-  const named = buildCanonicalRequestHeaders({ ...input, includePublicKeyHeader: true });
-  assert.equal(named["X-Iroha-Public-Key"], PUBLIC_KEY_HEADER);
-  const { "X-Iroha-Public-Key": _key, ...rest } = named;
-  assert.deepEqual(rest, unchanged, "the header does not enter the signed message");
+  const headers = buildCanonicalRequestHeaders(input);
+  assert.deepEqual(headerNames(headers), [
+    ...SIGNED_HEADERS.slice(0, 2),
+    "x-iroha-public-key",
+    ...SIGNED_HEADERS.slice(2),
+  ]);
+  assert.equal(headers["X-Iroha-Public-Key"], PUBLIC_KEY_HEADER);
   const message = canonicalRequestSignatureMessage({ ...input, query: "b=2&a=1" });
   assert.equal(message.includes(PUBLIC_KEY), false);
   assert.equal(message.includes(Buffer.from(PUBLIC_KEY_HEADER)), false);
-  assert.equal(ed25519.verify(Buffer.from(named["X-Iroha-Signature"], "base64"), message, PUBLIC_KEY), true);
+  assert.equal(ed25519.verify(Buffer.from(headers["X-Iroha-Signature"], "base64"), message, PUBLIC_KEY), true);
 
   // A 64-byte seed and public key names the same key.
   const expanded = buildCanonicalRequestHeaders({
     ...input,
     privateKey: Buffer.concat([SEED, PUBLIC_KEY]),
-    includePublicKeyHeader: true,
   });
-  assert.equal(expanded["X-Iroha-Public-Key"], PUBLIC_KEY_HEADER);
-  for (const value of ["true", 1, null]) {
-    assert.throws(() => buildCanonicalRequestHeaders({ ...input, includePublicKeyHeader: value }), TypeError);
-  }
+  assert.deepEqual(expanded, headers);
 });
 
 test("canonical JSON requests name the same signing key for private keys and callbacks", async () => {

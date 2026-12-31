@@ -169,9 +169,26 @@ impl Sora2TxHash {
     }
 }
 
+/// A burn's remark as SORA 2's history gives it. The reader of that history
+/// decides which form applies, and never drops a verified burn for its remark.
+#[derive(Clone, Debug, PartialEq, Eq, norito::Encode, norito::Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha::minamoto::claim::RemarkV1")]
+pub enum Remark {
+    /// Exactly the claim object, with an unsigned integer `version` and a text
+    /// `recipient`. The version may still have no recipient parser.
+    Claim {
+        /// The remark's `version` integer.
+        version: u64,
+        /// The original recipient literal, never accepted as a request alias.
+        recipient: String,
+    },
+    /// The original bytes of any other remark, empty when the burn has none.
+    /// Such a burn goes to review.
+    Unreadable(Vec<u8>),
+}
+
 /// One burn as SORA 2's history gives it: its transaction, its position in the
-/// transaction, block and amount, and its remark's `version` and `recipient`
-/// as written.
+/// transaction, block and amount, and its remark.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BurnRemark {
     /// The SORA 2 transaction hash.
@@ -182,11 +199,9 @@ pub struct BurnRemark {
     pub sora2_block: u64,
     /// The burned amount, exactly as SORA 2 records it.
     pub amount: Numeric,
-    /// The remark's `version` integer.
-    pub version: u64,
-    /// The original recipient literal. The index, table and reviews share
-    /// the same bytes even when the literal exceeds the decoder's bound.
-    pub recipient: Arc<str>,
+    /// The original remark. The index, table and reviews share the same bytes
+    /// even when its literal exceeds the decoder's bound.
+    pub remark: Arc<Remark>,
 }
 
 /// A claim request: the SORA 2 transaction it claims and, if it names one, a

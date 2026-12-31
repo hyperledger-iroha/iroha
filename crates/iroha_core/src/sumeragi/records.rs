@@ -56,8 +56,6 @@ use super::driver::{
     traits::{LogEntry, RecordStore},
 };
 
-pub mod before_exclusion;
-
 /// Name of the store-id file inside the records directory.
 pub const STORE_ID_FILE: &str = "store_id";
 /// Extension of a record file.

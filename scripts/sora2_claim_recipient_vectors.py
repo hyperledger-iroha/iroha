@@ -9,7 +9,9 @@ Purpose
     remarks, with the claims and store records that consume or hold them, and
     the answer pinned for every row of the recipient table: the row's identity
     (hash and burn index) in table order, its exact amount, whether it is
-    consumed, its holds, whether it is payable, and its resolution. The adoption
+    consumed, its holds, whether it is payable, and its resolution, and for the
+    claims which are mints of another asset and which are XOR mints by an
+    account that is not an approved claim signer. The adoption
     import's claim path (`iroha_adoption_import::sora2_claim`) and
     `scripts/sora2_claim_recipient_table.py` are both tested against the file.
 
@@ -30,7 +32,8 @@ Pinned answers
     first; and for rows the order of review (several burns, the reservation start
     block, the amount, the recipient, then the evidence for `D`), the order of
     rows within one transaction (by burn index, whatever the recipients), amounts
-    that network XOR does and does not represent, and consumption and holds.
+    that network XOR does and does not represent, consumption and holds, mints
+    of an asset that a stranger defined, and burns whose remark cannot be read.
 
 Review codes
     `surrounding_whitespace`; `retired:<category>` (a version 1 refusal of the
@@ -38,7 +41,7 @@ Review codes
     `resource_limit` for the literal bound); `derived_account`;
     `commitment:<ERR_*>` (a version 2 refusal of section 2's parser);
     `non_canonical_spelling`; `protocol_account`; `unassigned_curve`; and for
-    rows `remark` (unknown version), `several_burns`, `before_reservation_start`,
+    rows `remark` (unreadable, or an unknown version), `several_burns`, `before_reservation_start`,
     `zero_amount`, `amount_not_xor_quantity` and `derived_inventory_unattested`.
     Hold codes include `claimed_after_height`,
     `store_claimed_not_consumed_at_height`, `store_has_unparseable_claimed_hash`,
@@ -83,6 +86,11 @@ SPEC_PROVENANCE = "specs/account_id_commitment.md section 9.3.5"
 # The checkpoint `H` of every burn case: claims at or below it are consumed, above
 # it they hold the burn and paid an adopted ID.
 CHECKPOINT = 1000
+# The network XOR definition of every burn case, and an asset a stranger defined.
+XOR_DEFINITION = "00000000000040008000000000000001"
+OTHER_DEFINITION = "00000000000040008000000000000002"
+# The approved claim signer is R6's account, and the stranger is R7's.
+SIGNER, STRANGER = "R6", "R7"
 
 
 class VectorError(RuntimeError):
@@ -136,23 +144,45 @@ INVENTORY = {"height": CHECKPOINT, "count": 4,
              "sha256": "70c816b3b0c882cb267ba63869671f0c4bd9f0de4aad4522ebc6fccf907dec41"}
 
 
-def burn_rows(case: Dict[str, Any], rekey: Dict[str, Any], fixture: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """The recipient table's rows for a burn case, as the file records them."""
+def claim_authorities(rekey: Dict[str, Any]) -> List[str]:
+    """The approved claim signer's retired ID, at or below the checkpoint, and its adopted ID."""
+
+    return [rekey[SIGNER]["retired_id_hex"], rekey[SIGNER]["new_id_hex"]]
+
+
+def remark_of(burn: Dict[str, Any], rekey: Dict[str, Any]) -> Dict[str, str]:
+    """A burn's remark as the table reads it: the unreadable bytes, or the claim object."""
+
+    if "remark_hex" in burn:
+        return {"remark_hex": burn["remark_hex"]}
+    return {"remark": json.dumps({"type": table.CLAIM_REMARK_TYPE, "version": burn["version"],
+                                  "recipient": expand(burn["recipient"], rekey)}, separators=(",", ":"))}
+
+
+def burn_answer(case: Dict[str, Any], rekey: Dict[str, Any], fixture: Dict[str, Any]) -> Dict[str, Any]:
+    """The table's answer to a burn case, as the file records it: its rows, and the
+    positions in `claims` of the two evidence lists."""
 
     records = [{"sora2_tx_hash": b["sora2_tx_hash"], "burn_index": b["burn_index"], "block": b["sora2_block"],
-                "amount": b["amount"],
-                "remark": json.dumps({"type": table.CLAIM_REMARK_TYPE, "version": b["version"],
-                                      "recipient": expand(b["recipient"], rekey)}, separators=(",", ":"))}
-               for b in case["burns"]]
-    claims = [{"minamoto_tx_hash": f"{case['case_id']}-claim-{number}", "height": c["height"],
+                "amount": b["amount"], **remark_of(b, rekey)} for b in case["burns"]]
+    claims = [{"minamoto_tx_hash": f"{case['case_id']}-claim-{number}", "mint_index": 0, "height": c["height"],
                "outcome": "applied" if c["applied"] else "rejected", "amount": c["amount"],
+               "asset_definition_hex": c["asset_definition_hex"], "authority_hex": c["authority_hex"],
                "mint_destination_hex": c["destination_hex"], "sora_v2_claim_tx_hash": c["sora2_tx_hash"],
                "sora_nexus_claim_recipient": expand(c["recipient"], rekey)}
               for number, c in enumerate(case["claims"])]
     inventory = INVENTORY if case["derived"] == "attested" else None
     store = [{"sora_v2_claim_tx_hash": s["sora2_tx_hash"], "claimed": s["claimed"]} for s in case["store"]]
-    built = table.build_table(records, claims, CHECKPOINT, derived_records(fixture), store, inventory=inventory)
-    return [row_outcome(row) for row in built["rows"]]
+    built = table.build_table(records, claims, CHECKPOINT, derived_records(fixture), store,
+                              definition=XOR_DEFINITION, authorities=claim_authorities(rekey), inventory=inventory)
+    names = [claim["minamoto_tx_hash"] for claim in claims]
+
+    def positions(key: str) -> List[int]:
+        return sorted(names.index(entry["minamoto_tx_hash"]) for entry in built[key])
+
+    return {"rows": [row_outcome(row) for row in built["rows"]],
+            "other_asset_mints": positions("other_asset_mints"),
+            "unexpected_authorities": positions("unexpected_authorities")}
 
 
 # ---- keys ---------------------------------------------------------------------
@@ -407,11 +437,20 @@ def burn_cases(rekey: Dict[str, Any], vectors: Dict[str, Any]) -> List[Dict[str,
         return {"sora2_tx_hash": tx(n), "burn_index": index, "sora2_block": block, "amount": amount,
                 "version": version, "recipient": recipient}
 
-    def claim(n: int, height: int, paid: str, applied: bool = True) -> Dict[str, Any]:
+    def bad_remark(n: int, block: int, remark_hex: str, amount: str = "1", index: int = 0) -> Dict[str, Any]:
+        return {"sora2_tx_hash": tx(n), "burn_index": index, "sora2_block": block, "amount": amount,
+                "remark_hex": remark_hex}
+
+    def claim(n: int, height: int, paid: str, applied: bool = True, *, signer: str = SIGNER,
+              definition: str = XOR_DEFINITION, amount: str = "1") -> Dict[str, Any]:
         layout = "retired_id_hex" if height <= CHECKPOINT else "new_id_hex"
         recipient = {"rekey": paid} if height <= CHECKPOINT else rekey[paid]["new_i105"]["sora"]
         return {"height": height, "applied": applied, "sora2_tx_hash": "0x" + tx(n), "recipient": recipient,
-                "destination_hex": rekey[paid][layout], "amount": "1"}
+                "authority_hex": rekey[signer][layout], "asset_definition_hex": definition,
+                "destination_hex": rekey[paid][layout], "amount": amount}
+
+    def foreign(n: int, height: int, paid: str, amount: str = "1") -> Dict[str, Any]:
+        return claim(n, height, paid, signer=STRANGER, definition=OTHER_DEFINITION, amount=amount)
 
     def pays(case_id: str) -> Dict[str, Any]:
         if case_id in vectors:
@@ -430,9 +469,10 @@ def burn_cases(rekey: Dict[str, Any], vectors: Dict[str, Any]) -> List[Dict[str,
 
     def case(case_id: str, note: str, burns: List[Dict[str, Any]], rows: List[Dict[str, Any]], *,
              claims: Sequence[Dict[str, Any]] = (), store: Sequence[Dict[str, Any]] = (),
-             derived: str = "attested") -> Dict[str, Any]:
+             derived: str = "attested", other: Sequence[int] = (), unexpected: Sequence[int] = ()) -> Dict[str, Any]:
         return {"case_id": case_id, "note": note, "derived": derived, "burns": burns, "claims": list(claims),
-                "store": list(store), "rows": rows}
+                "store": list(store), "rows": rows, "other_asset_mints": list(other),
+                "unexpected_authorities": list(unexpected)}
 
     v1_literal = {"rekey": "R22"}  # R22's key is section 10's V1 key
     v1 = vectors["V1"]["i105"]["sora"]
@@ -503,6 +543,40 @@ def burn_cases(rekey: Dict[str, Any], vectors: Dict[str, Any]) -> List[Dict[str,
              [burn(24, start, r1, amount="0"), burn(25, start, v1, version=2, amount="0")],
              [row(24, review("zero_amount"), payable=False, amount="0"),
               row(25, review("zero_amount"), payable=False, amount="0")]),
+        case("B20", "a stranger's mints of its own asset at the checkpoint, for the exact amount and another "
+                    "one, consume nothing", [burn(26, start, r1), burn(27, start + 1, r2)],
+             [row(26, pays("R1"), payable=True), row(27, pays("R2"), payable=True)],
+             claims=[foreign(26, CHECKPOINT, "R1"), foreign(27, CHECKPOINT, "R2", amount="7")], other=[0, 1]),
+        case("B21", "the same mints after the checkpoint hold nothing",
+             [burn(28, start, r1), burn(29, start + 1, r2)],
+             [row(28, pays("R1"), payable=True), row(29, pays("R2"), payable=True)],
+             claims=[foreign(28, CHECKPOINT + 1, "R1"), foreign(29, CHECKPOINT + 1, "R2", amount="7")],
+             other=[0, 1]),
+        case("B22", "an unreadable hash on a mint of another asset holds nothing on either side of the checkpoint",
+             [burn(30, start, r1)], [row(30, pays("R1"), payable=True)],
+             claims=[{**foreign(30, CHECKPOINT, "R1"), "sora2_tx_hash": "0X" + tx(30)},
+                     {**foreign(30, CHECKPOINT + 1, "R1"), "sora2_tx_hash": "unknown"}], other=[0, 1]),
+        case("B23", "an XOR mint by an account that is not an approved claim signer still counts as a payment",
+             [burn(31, start, r1), burn(32, start + 1, r2)],
+             [row(31, pays("R1"), payable=False, consumed=True),
+              row(32, pays("R2"), payable=False, holds=["claimed_after_height"])],
+             claims=[claim(31, CHECKPOINT, "R1", signer=STRANGER),
+                     claim(32, CHECKPOINT + 1, "R2", signer=STRANGER)], unexpected=[0, 1]),
+        case("B24", "a remark that is not JSON, not UTF-8 or absent is reviewed beside a payable burn",
+             [bad_remark(33, start, b"not json".hex()), burn(34, start + 1, r1), bad_remark(35, start + 2, "ff00"),
+              bad_remark(36, start + 3, "")],
+             [row(33, review("remark"), payable=False), row(34, pays("R1"), payable=True),
+              row(35, review("remark"), payable=False), row(36, review("remark"), payable=False)]),
+        case("B25", "an unreadable remark is reviewed last: several burns, the start and a zero amount come first",
+             [bad_remark(38, start - 1, "ff00"), burn(37, start, r1), bad_remark(37, start, "ff00", index=1),
+              bad_remark(39, start + 1, "ff00", amount="0")],
+             [row(38, review("before_reservation_start"), payable=False),
+              row(37, review("several_burns"), payable=False),
+              row(37, review("several_burns"), payable=False, index=1),
+              row(39, review("zero_amount"), payable=False, amount="0")]),
+        case("B26", "a mint of another asset beside the payment is not a second payment", [burn(40, start, r1)],
+             [row(40, pays("R1"), payable=False, consumed=True)],
+             claims=[claim(40, CHECKPOINT, "R1"), foreign(40, CHECKPOINT, "R1")], other=[1]),
     ]
 
 
@@ -545,15 +619,18 @@ def build_fixture(root: Path) -> Dict[str, Any]:
 
     burns = burn_cases(rekey, vectors)
     for case in burns:
-        answer = burn_rows(case, rekey, fixture)
-        if answer != case["rows"]:
-            raise VectorError(f"{case['case_id']}: the tool answers {answer}, pinned {case['rows']}")
+        answer = burn_answer(case, rekey, fixture)
+        pinned = {key: case[key] for key in answer}
+        if answer != pinned:
+            raise VectorError(f"{case['case_id']}: the tool answers {answer}, pinned {pinned}")
 
     return {
         "schema": SCHEMA,
         "specification": SPEC_PROVENANCE,
         "generator": "scripts/sora2_claim_recipient_vectors.py",
         "checkpoint": CHECKPOINT,
+        "network_xor_definition_hex": XOR_DEFINITION,
+        "claim_authorities": claim_authorities(rekey),
         "derived_inventory": {"count": INVENTORY["count"], "sha256": INVENTORY["sha256"]},
         "conventions": {
             "hex": "lowercase, no prefix",
@@ -565,8 +642,12 @@ def build_fixture(root: Path) -> Dict[str, Any]:
             "outcome": "pay: the new ID and its class; review: the review code",
             "burns": "a burn case's derived is attested (D with its evidence at the checkpoint) or unattested "
                      "(D's records without it); its claims are committed at their height, the destination "
-                     "being the retired ID at or below the checkpoint and the adopted ID above it; its store "
-                     "is the claim application's store export",
+                     "and authority being retired IDs at or below the checkpoint and adopted IDs above it; its "
+                     "store is the claim application's store export; a burn has version and recipient, or the "
+                     "remark_hex of a remark that cannot be read (empty: no remark)",
+            "claims": "only an applied mint of network_xor_definition_hex is a payment; other_asset_mints and "
+                      "unexpected_authorities are positions in the case's claims: applied mints of another "
+                      "asset, and applied XOR mints by an account outside claim_authorities",
             "rows": "the recipient table's rows in its order (SORA 2 block, hash, burn index): identity, exact "
                     "amount, consumed, holds, payable, and the resolution (recipient: the ID the remark "
                     "resolves to, which a consumed or held row keeps; review: the review code)",

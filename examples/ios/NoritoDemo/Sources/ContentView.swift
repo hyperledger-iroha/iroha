@@ -141,7 +141,7 @@ final class DemoConnectViewModel: ObservableObject {
         privateKeyBytes: makeSampleKeyMaterial()
       ).publicKey
       let address = try AccountAddress.fromAccount(publicKey: sampleKey, algorithm: "ed25519")
-      let formats = try address.displayFormats()
+      let formats = address.displayFormats()
       return AddressPreview(
         i105: formats.i105,
         i105Warning: formats.i105Warning,

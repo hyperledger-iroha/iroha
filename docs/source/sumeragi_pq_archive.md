@@ -180,8 +180,9 @@ encoding. H is the final BLS voting height. The three satisfy
 - The original authority, chain ID and genesis header hash in the node
   configuration, with no replacement `genesis.file`. Select Strict Kura
   startup and enable authenticated snapshot restoration. Configure both the
-  exact height and block hash of F in `snapshot.upgrade_checkpoint`. Keep
-  this anchor unchanged across the encoding and voting transitions.
+  exact height and block hash of F in `snapshot.upgrade_checkpoint`, without
+  `adoption_record`, which Taira refuses. Keep this anchor unchanged across the
+  encoding and voting transitions.
 - An intact Kura store with the full original frames through A and the
   current-format certified blocks after A. Supply a signed current-format
   keyed State snapshot at S greater than A, containing the matching

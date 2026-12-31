@@ -50,7 +50,7 @@ fn signed_anchor(chain: &CertifiedTestChain, height: u64) -> RuntimeAdoptionAnch
         imported_state_root: [0; 32],
         committee: [0; 32],
         selection: crate::runtime::release_catalog().unwrap().baseline_id,
-        authorization: [0; 32],
+        authorization: [6; 32],
     };
     RuntimeAdoptionAnchorV1 {
         attestations: fixture_keys()

@@ -1228,7 +1228,13 @@ impl Root {
             .map(actual::GenesisSigningContext::new)
     }
     fn parse_with_files(self, files: &ConfigFiles<'_>) -> Result<actual::Root, ParseError> {
-        self.parse_with_genesis(files, Genesis::parse_with_file_source)
+        let root = self.parse_with_genesis(files, Genesis::parse_with_file_source)?;
+        // Only a runtime configuration names its network, so the pin rule is checked here.
+        root.snapshot
+            .upgrade_checkpoint
+            .checkpoint_for(&NetworkId::from_genesis_hash(root.genesis.expected_hash))
+            .map_err(|message| Report::new(ParseError::InvalidSnapshotConfig).attach(message))?;
+        Ok(root)
     }
     fn parse_with_genesis<G>(
         self,
@@ -12058,14 +12064,21 @@ pub struct Snapshot {
 /// live-upgrade foundation there (`specs/live_runtime_upgrades.md` §13).
 ///
 /// Blocks at or below the checkpoint are the predecessor's history: this release never
-/// re-executes or replays them, and restores a snapshot of its own above the checkpoint. The
-/// node refuses to start when the block it stores at `height` has another hash.
+/// re-executes or replays them. An independently approved import can restore exactly at
+/// the checkpoint. Later snapshots require their certified successor. Startup refuses any
+/// mismatch between the stored block at `height` and this hash.
 #[derive(Debug, Clone, Default, ReadConfig)]
 pub struct SnapshotUpgradeCheckpoint {
     /// Height of the last block the predecessor release executed.
     pub height: Option<u64>,
     /// Hex hash (64 digits) of that block.
     pub block_hash: Option<String>,
+    /// Hex identity (64 digits) of the approved adoption record. The original Taira network has
+    /// none; every other network with an upgrade checkpoint must set it.
+    ///
+    /// It is a trust anchor, like `genesis.expected_hash`: copy it from the approval, never
+    /// from the certificate that it authenticates.
+    pub adoption_record: Option<String>,
 }
 /// A validated [`SnapshotUpgradeCheckpoint`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12074,16 +12087,26 @@ pub struct UpgradeCheckpoint {
     pub height: u64,
     /// Hash of that block.
     pub block_hash: [u8; 32],
+    /// Pinned identity of the adoption record, `AdoptionRecordV1::id`.
+    pub adoption_record: Option<[u8; 32]>,
+}
+fn upgrade_checkpoint_digest(field: &str, value: &str) -> core::result::Result<[u8; 32], String> {
+    let mut bytes = [0_u8; 32];
+    hex::decode_to_slice(value.trim(), &mut bytes).map_err(|error| {
+        format!("snapshot.upgrade_checkpoint.{field} must be 64 hex digits: {error}")
+    })?;
+    Ok(bytes)
 }
 impl SnapshotUpgradeCheckpoint {
     /// The configured checkpoint, or `None` when this network has none.
     ///
     /// # Errors
-    /// Only one of `height` and `block_hash` is set, the height is below 2 (genesis is always
-    /// re-executed), or the hash is not 64 hex digits.
+    /// Only one of `height` and `block_hash` is set, `adoption_record` is set without them, the
+    /// height is below 2 (genesis is always re-executed), a hash is not 64 hex digits, or the
+    /// adoption record is zero.
     pub fn checkpoint(&self) -> core::result::Result<Option<UpgradeCheckpoint>, String> {
         let (height, block_hash) = match (self.height, self.block_hash.as_deref()) {
-            (None, None) => return Ok(None),
+            (None, None) if self.adoption_record.is_none() => return Ok(None),
             (Some(height), Some(block_hash)) => (height, block_hash),
             _ => {
                 return Err(
@@ -12094,14 +12117,45 @@ impl SnapshotUpgradeCheckpoint {
         if height < 2 {
             return Err("snapshot.upgrade_checkpoint.height must be at least 2".to_owned());
         }
-        let mut bytes = [0_u8; 32];
-        hex::decode_to_slice(block_hash.trim(), &mut bytes).map_err(|error| {
-            format!("snapshot.upgrade_checkpoint.block_hash must be 64 hex digits: {error}")
-        })?;
+        let block_hash = upgrade_checkpoint_digest("block_hash", block_hash)?;
+        let adoption_record = self
+            .adoption_record
+            .as_deref()
+            .map(|value| upgrade_checkpoint_digest("adoption_record", value))
+            .transpose()?;
+        if adoption_record == Some([0; 32]) {
+            return Err("snapshot.upgrade_checkpoint.adoption_record must not be zero".to_owned());
+        }
         Ok(Some(UpgradeCheckpoint {
             height,
-            block_hash: bytes,
+            block_hash,
+            adoption_record,
         }))
+    }
+    /// The configured checkpoint under the pin rule of `network`.
+    ///
+    /// The original Taira network adopted by node configuration alone, so it has no approved
+    /// record to pin. Any other network adopts only the record its operators pinned.
+    ///
+    /// # Errors
+    /// [`Self::checkpoint`] fails, the pin is set on Taira, or it is missing elsewhere.
+    pub fn checkpoint_for(
+        &self,
+        network: &NetworkId,
+    ) -> core::result::Result<Option<UpgradeCheckpoint>, String> {
+        let checkpoint = self.checkpoint()?;
+        let taira =
+            *network.as_bytes() == iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1;
+        match checkpoint {
+            Some(checkpoint) if taira && checkpoint.adoption_record.is_some() => Err(
+                "snapshot.upgrade_checkpoint.adoption_record must be absent on Taira".to_owned(),
+            ),
+            Some(checkpoint) if !taira && checkpoint.adoption_record.is_none() => Err(
+                "snapshot.upgrade_checkpoint needs adoption_record, the identity of the approved adoption record"
+                    .to_owned(),
+            ),
+            _ => Ok(checkpoint),
+        }
     }
 }
 #[cfg(test)]
@@ -12114,6 +12168,14 @@ mod upgrade_checkpoint_tests {
         SnapshotUpgradeCheckpoint {
             height,
             block_hash: block_hash.map(str::to_owned),
+            adoption_record: None,
+        }
+    }
+
+    fn pinned(record: &str) -> SnapshotUpgradeCheckpoint {
+        SnapshotUpgradeCheckpoint {
+            adoption_record: Some(record.to_owned()),
+            ..checkpoint(Some(5518), Some(HASH))
         }
     }
 
@@ -12130,6 +12192,42 @@ mod upgrade_checkpoint_tests {
             .expect("configured");
         assert_eq!(parsed.height, 5518);
         assert_eq!(hex::encode(parsed.block_hash), HASH);
+        assert_eq!(parsed.adoption_record, None);
+        let parsed = pinned(&"ab".repeat(32))
+            .checkpoint()
+            .expect("valid pinned checkpoint")
+            .expect("configured");
+        assert_eq!(parsed.adoption_record, Some([0xAB; 32]));
+    }
+
+    #[test]
+    fn malformed_adoption_record_is_refused() {
+        for record in ["", "zz", &HASH[2..], &format!("{HASH}00")] {
+            let error = pinned(record).checkpoint().unwrap_err();
+            assert!(
+                error.contains("adoption_record must be 64 hex digits"),
+                "{record}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_adoption_record_is_refused() {
+        let error = pinned(&"00".repeat(32)).checkpoint().unwrap_err();
+        assert!(error.contains("must not be zero"), "{error}");
+    }
+
+    #[test]
+    fn adoption_record_needs_the_checkpoint_it_pins() {
+        for (height, block_hash) in [(None, None), (Some(5518), None), (None, Some(HASH))] {
+            let error = SnapshotUpgradeCheckpoint {
+                adoption_record: Some(HASH.to_owned()),
+                ..checkpoint(height, block_hash)
+            }
+            .checkpoint()
+            .unwrap_err();
+            assert!(error.contains("both height and block_hash"), "{error}");
+        }
     }
 
     #[test]

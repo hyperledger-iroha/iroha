@@ -757,13 +757,11 @@ pub(crate) fn validate_persisted_policy_registry_runtime_v1(
         return Ok(());
     }
     let restored_timestamp_ms = state
-        .latest_block()
+        .latest_block_creation_time()
         .map_err(|error| error.map_rejection(|error| error.to_string()))?
         .ok_or_else(|| {
             "active fee policy restoration requires its retained block timestamp".to_owned()
         })?
-        .header()
-        .creation_time()
         .as_millis();
     let restored_timestamp_ms = u64::try_from(restored_timestamp_ms)
         .map_err(|_| "restored block timestamp overflow".to_owned())?;

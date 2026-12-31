@@ -93,7 +93,10 @@ fn original_frontier(
 ) -> Result<(), GenesisProviderOriginalsReadErrorV1> {
     let rejected =
         GenesisProviderOriginalsReadErrorV1::Admission(ProviderAdmissionErrorV1::Rejected);
-    if maximum == 0
+    // The approved genesis authenticates a header, not the initializer, original
+    // provider owners or transport intentions. Do not decode a retired transaction.
+    if view.kura().verified_adoption().is_some()
+        || maximum == 0
         || maximum > PROVIDER_ADMISSION_GENESIS_MAX_PROVIDERS_V1
         || view.block_hashes().is_empty()
     {

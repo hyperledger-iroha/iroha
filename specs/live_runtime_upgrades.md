@@ -978,7 +978,7 @@ What persists is the checkpoint:
 2. **Anchor.** The adoption record (`AdoptionRecordV1`) is the network's trust anchor. It names the
    network, `H` and its block hash, the predecessor's World root, the root of the imported State,
    the committee, the foundation's selection and the authorizing governance record, which is
-   zero for an adoption node configuration authorized. The root ratifies it once, in the
+   zero only for the original `TAIRA_NETWORK_ID_V1`. The root ratifies it once, in the
    kernel's own storage, with the statement of every validator: each derives the record from
    its own store and signs only after checking it against its own certified history, and those
    statements are the authority, so any account relays them

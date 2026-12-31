@@ -1,12 +1,14 @@
 //! Minamoto balance owners and burn beneficiaries share the same checked mapping.
 
+use std::sync::Arc;
+
 use super::*;
 use crate::{
     sora2_claim::{ClaimDecision, ClaimRefusal, decide_claims},
-    tests::{bytes, list, nested, rekey_with_derived, vectors},
+    tests::{bytes, list, nested, rekey_with_derived, text, vectors},
 };
 use iroha_claim_issuer::{
-    BurnRemark, ClaimRequest, IssuanceAccess, RESERVATION_START_BLOCK, Sora2TxHash,
+    BurnRemark, ClaimRequest, IssuanceAccess, RESERVATION_START_BLOCK, Remark, Sora2TxHash,
 };
 use iroha_data_model::{Registrable, account::AccountId};
 
@@ -63,11 +65,33 @@ fn definition_with_policy(
     norito::json::from_value(value).unwrap()
 }
 
+fn claim_remark(version: u64, recipient: &str) -> Arc<Remark> {
+    Arc::new(Remark::Claim {
+        version,
+        recipient: recipient.to_owned(),
+    })
+}
+
+/// `mint` as a stranger's applied mint of its own asset.
+fn foreign(mint: &CommittedClaim) -> CommittedClaim {
+    let mut uuid = mint.definition.aid_bytes();
+    uuid[15] ^= 0xFF;
+    CommittedClaim {
+        authority: vec![0x66; 36],
+        definition: AssetDefinitionId::from_uuid_bytes(uuid).unwrap(),
+        ..mint.clone()
+    }
+}
+
 fn exercise(test: impl FnOnce(XorSource<'_>, &AdoptionRekey)) {
+    exercise_at(100, test);
+}
+
+fn exercise_at(height: u64, test: impl FnOnce(XorSource<'_>, &AdoptionRekey)) {
     let root = vectors();
     let keys = list(&root, "positive");
     let rekey = rekey_with_derived(&root);
-    let derived = DerivedInventory::of(&rekey, 100);
+    let derived = DerivedInventory::of(&rekey, height);
     let mut uuid = [0; 16];
     uuid[6] = 0x40;
     uuid[8] = 0x80;
@@ -85,15 +109,19 @@ fn exercise(test: impl FnOnce(XorSource<'_>, &AdoptionRekey)) {
         burn_index: 0,
         sora2_block: RESERVATION_START_BLOCK + u64::from(n),
         amount: 5_u32.into(),
-        version: 1,
-        recipient: nested(&keys[usize::from(n)], "retired_i105", "sora").into(),
+        remark: claim_remark(1, nested(&keys[usize::from(n)], "retired_i105", "sora")),
     }))
     .unwrap();
+    // The claim signer holds nothing and is never mapped.
+    let signer = bytes(&keys[5], "retired_id_hex");
+    let claim_authorities = BTreeSet::from([signer.clone()]);
     let mints = [CommittedClaim {
-        height: 100,
+        height,
         applied: true,
         sora2_tx_hash: format!(" 0x{} ", "01".repeat(32)),
         recipient_literal: nested(&keys[0], "retired_i105", "sora").to_owned(),
+        authority: signer,
+        definition: definition.clone(),
         destination: bytes(&keys[0], "retired_id_hex"),
         amount: 5_u32.into(),
     }];
@@ -103,13 +131,15 @@ fn exercise(test: impl FnOnce(XorSource<'_>, &AdoptionRekey)) {
     }];
     test(
         XorSource {
-            height: NonZeroU64::new(100).unwrap(),
+            height: NonZeroU64::new(height).unwrap(),
             definition: &definition,
+            definition_owner: &bytes(&keys[0], "retired_id_hex"),
             total: &total,
             holdings,
             derived: &derived,
             burns: &burns,
             mints: &mints,
+            claim_authorities: &claim_authorities,
             reservations: &reservations,
         },
         &rekey,
@@ -143,6 +173,8 @@ fn one_inventory_preserves_balances_and_unpaid_claims_without_repaying_mints() {
             claims.exclusions.consumed().claims(&first)[0].carried_destination,
             Some(target(0))
         );
+        assert!(claims.exclusions.consumed().other_asset_mints().is_empty());
+        assert!(claims.unexpected.is_empty());
         let hashes = [
             "01".repeat(32),
             "02".repeat(32),
@@ -179,7 +211,8 @@ fn one_inventory_preserves_balances_and_unpaid_claims_without_repaying_mints() {
 #[test]
 fn refuses_missing_controller_consumption_burn_and_reservation_even_with_matching_supply() {
     exercise(|source, rekey| {
-        let definition = target_definition(source.definition, source.total.as_quantity());
+        let id = source.definition;
+        let definition = target_definition(id, source.total.as_quantity());
         let snapshot = XorCheckpoint::prepare(source, rekey).unwrap();
         let target = || {
             snapshot
@@ -210,7 +243,7 @@ fn refuses_missing_controller_consumption_burn_and_reservation_even_with_matchin
         };
         let unpaid = XorClaimInventory {
             exclusions: PaymentExclusions::new(
-                ConsumedBurns::at_checkpoint(&[], 100),
+                ConsumedBurns::at_checkpoint(&[], 100, id),
                 &[],
                 &[ClaimStoreRecord {
                     sora2_tx_hash: "02".repeat(32),
@@ -324,6 +357,70 @@ fn an_applied_hash_requires_one_matching_burn_amount_and_destination() {
             );
         });
     }
+}
+
+/// D1 through the import: a stranger mints its own asset with the hash of an
+/// unpaid burn. For the exact entitlement it once counted as the payment, for
+/// another amount it stopped the adoption, and so did a destination that `R`
+/// refuses. It is evidence only.
+#[test]
+fn a_foreign_mint_neither_pays_nor_blocks_the_checkpoint() {
+    let root = vectors();
+    let refused = list(&root, "negative")
+        .iter()
+        .find(|entry| text(entry, "refusal") == "invalid_multisig_policy")
+        .map(|entry| bytes(entry, "input_hex"))
+        .unwrap();
+    let beneficiary = bytes(&list(&root, "positive")[2], "retired_id_hex");
+    for amount in [5_u32, 1] {
+        for destination in [&beneficiary, &refused] {
+            exercise(|source, rekey| {
+                assert_eq!(rekey.rekey(destination).is_err(), destination == &refused);
+                let stranger = CommittedClaim {
+                    sora2_tx_hash: "03".repeat(32),
+                    destination: destination.clone(),
+                    amount: amount.into(),
+                    ..foreign(&source.mints[0])
+                };
+                let mints = [source.mints[0].clone(), stranger.clone()];
+                let source = XorSource {
+                    mints: &mints,
+                    ..source
+                };
+                let snapshot = XorCheckpoint::prepare(source, rekey).unwrap();
+                let rows = snapshot.recipients(rekey).unwrap();
+                assert!(rows[0].consumed);
+                assert!(!rows[2].consumed && rows[2].holds.is_empty());
+                assert!(rows[2].payable().is_some());
+                assert_eq!(snapshot.accounts().rows().len(), 3);
+                let claims = snapshot.claims();
+                assert_eq!(claims.exclusions.consumed().other_asset_mints(), [stranger]);
+                assert!(claims.unexpected.is_empty());
+            });
+        }
+    }
+}
+
+#[test]
+fn an_unexpected_claim_authority_is_reported_and_still_paid() {
+    exercise(|source, rekey| {
+        let paid = source.mints.to_vec();
+        let mints = [paid[0].clone(), foreign(&paid[0])];
+        for approved in [BTreeSet::new(), BTreeSet::from([vec![0x66; 36]])] {
+            let snapshot = XorCheckpoint::prepare(
+                XorSource {
+                    holdings: source.holdings.clone(),
+                    mints: &mints,
+                    claim_authorities: &approved,
+                    ..source
+                },
+                rekey,
+            )
+            .unwrap();
+            assert_eq!(snapshot.claims().unexpected, paid);
+            assert!(snapshot.recipients(rekey).unwrap()[0].consumed);
+        }
+    });
 }
 
 #[test]
@@ -441,9 +538,7 @@ fn transparent_claims_must_stay_usable_after_adoption() {
     use iroha_data_model::asset::definition::AssetConfidentialPolicy;
     exercise(|source, _| {
         let mut definition = target_definition(source.definition, source.total.as_quantity());
-        let check = |asset: &AssetDefinition| {
-            validate_network_currency(asset, source.height.get(), [AssetBalanceScope::Global])
-        };
+        let check = |asset: &AssetDefinition| validate_network_currency(asset, source.height.get());
         definition.set_confidential_policy(AssetConfidentialPolicy::convertible());
         check(&definition).unwrap();
         definition.set_confidential_policy(AssetConfidentialPolicy::shielded_only());
@@ -491,11 +586,7 @@ fn malformed_or_restrictive_issuer_rules_prevent_claim_activation() {
                 ASSET_ISSUER_USAGE_POLICY_METADATA_KEY.parse().unwrap(),
                 value,
             );
-            validate_network_currency(
-                &definition,
-                source.height.get(),
-                [AssetBalanceScope::Global],
-            )
+            validate_network_currency(&definition, source.height.get())
         };
         let mut policy = AssetIssuerUsagePolicyV1::default();
         check(Json::new(&policy)).unwrap();
@@ -591,46 +682,101 @@ fn empty_ledger_still_requires_the_certified_xor_definition() {
 
 #[test]
 fn signed_checkpoint_publication_restarts_without_double_issuance_or_balance_drift() {
-    use super::publication::{Access, Export, ExportPin, Target};
+    use super::publication::{Access, AdoptionPlan, Export, ExportPin, Target};
     use iroha_claim_issuer::{
         CertifiedHistory, ClaimService, FinalizedHeads, FreezeAnchor, HistoryView, Lookup, Outcome,
         Reservation, ServiceError,
     };
-    use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
-    use iroha_data_model::{
-        NetworkId,
-        runtime::{checkpoint::RuntimeAdoptionAnchorV1, definition::SelectionId},
+    use iroha_crypto::{Algorithm, KeyPair};
+    use iroha_data_model::runtime::{
+        adoption::certificate::{
+            AdoptionCertificateV1, test_fixtures::synthetic_adoption_certificate,
+        },
+        checkpoint::RuntimeAdoptionAnchorV1,
     };
-    exercise(|source, rekey| {
-        let network =
-            NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed([7; 32])));
+    let (fixture, keys) = synthetic_adoption_certificate();
+    let network = fixture.record.network;
+    let claim_signer = KeyPair::from_seed(vec![1; 32], Algorithm::Ed25519);
+    exercise_at(fixture.record.height, |mut source, rekey| {
         let anchor = FreezeAnchor {
             network: *network.as_bytes(),
-            checkpoint: 100,
-            checkpoint_hash: [9; 32],
+            checkpoint: fixture.record.height,
+            checkpoint_hash: fixture.record.block_hash,
             cutoff: RESERVATION_START_BLOCK + 2,
             cutoff_hash: [8; 32],
         };
         let definition = target_definition(source.definition, source.total.as_quantity());
-        let proofs = BTreeMap::from([(
-            (source.holdings[0].retired.clone(), source.holdings[0].scope),
-            Access {
-                control: [1; 32],
-                release: None,
-            },
-        )]);
+        // The exact supply is independent of these rows. Exercise Ed25519,
+        // multisig, both ML-DSA curves and a protocol escrow.
+        let root = vectors();
+        let positive = list(&root, "positive");
+        let escrow = &list(&root, "derived")[0];
+        let amounts = [
+            (&positive[0], "1.123456789"),
+            (&positive[2], "1.876543211"),
+            (&positive[9], "0.000000001"),
+            (&positive[24], "3"),
+            (escrow, "9"),
+        ];
+        let mut proofs = BTreeMap::new();
+        source.holdings.clear();
+        for (number, (entry, value)) in (1_u8..).zip(amounts) {
+            let row = RetiredXorBalance {
+                retired: bytes(entry, "retired_id_hex"),
+                definition: source.definition.clone(),
+                scope: AssetBalanceScope::Global,
+                amount: value.parse().unwrap(),
+            };
+            let release = (entry == escrow).then_some([8; 32]);
+            proofs.insert(
+                (row.retired.clone(), row.scope),
+                Access::bind(anchor, &row, [number; 32], release).unwrap(),
+            );
+            source.holdings.push(row);
+        }
         let rejected = CommittedClaim {
             applied: false,
             ..source.mints[0].clone()
         };
-        let mints = [source.mints[0].clone(), rejected.clone()];
+        // A stranger's own asset, minted for the unpaid beneficiary's exact
+        // entitlement with that burn's hash.
+        let stranger = CommittedClaim {
+            sora2_tx_hash: "03".repeat(32),
+            destination: bytes(&list(&vectors(), "positive")[2], "retired_id_hex"),
+            ..foreign(&source.mints[0])
+        };
+        let mints = [source.mints[0].clone(), rejected.clone(), stranger.clone()];
+        // A verified burn whose remark cannot be read.
+        let mut burns: Vec<_> = source.burns.in_table_order().into_iter().cloned().collect();
+        burns.push(BurnRemark {
+            sora2_tx_hash: Sora2TxHash::from_bytes([4; 32]),
+            burn_index: 0,
+            sora2_block: anchor.cutoff,
+            amount: 5_u32.into(),
+            remark: Arc::new(Remark::Unreadable(b"not json".to_vec())),
+        });
+        for (hash, entry) in [(5, &positive[24]), (6, &positive[2])] {
+            burns.push(BurnRemark {
+                sora2_tx_hash: Sora2TxHash::from_bytes([hash; 32]),
+                burn_index: 0,
+                sora2_block: anchor.cutoff,
+                amount: "0.000000001".parse().unwrap(),
+                remark: claim_remark(2, nested(entry, "new_i105", "sora")),
+            });
+        }
+        let burns = VerifiedBurns::new(&burns).unwrap();
+        // Without an approved list the import reports every payment.
+        let paid = source.mints[0].clone();
+        let claim_authorities = BTreeSet::new();
         let source = XorSource {
+            burns: &burns,
             mints: &mints,
+            claim_authorities: &claim_authorities,
             ..source
         };
         let export = Export::encode_source(
             anchor,
-            [2; 32],
+            fixture.record.predecessor_world_root,
             source,
             definition,
             signing_policy(),
@@ -645,9 +791,30 @@ fn signed_checkpoint_publication_restarts_without_double_issuance_or_balance_dri
         assert!(Export::read(export.as_slice(), pin, &AdoptionRekey::new()).is_err());
         let candidate = Export::read(export.as_slice(), pin, rekey).unwrap();
         let target = candidate.target().unwrap();
-        let keys = (1..=4)
-            .map(|n| KeyPair::from_seed(vec![n; 32], Algorithm::Ed25519))
-            .collect::<Vec<_>>();
+        assert_eq!(target.balances.len(), amounts.len());
+        assert_eq!(
+            target.definition.total_quantity(),
+            &"15.000000001".parse::<Quantity>().unwrap()
+        );
+        for (entry, value) in amounts {
+            let id = AccountIdBytes::parse(&bytes(entry, "new_id_hex")).unwrap();
+            let owner = AccountId::from_id_bytes(id);
+            let asset = AssetId::new(target.definition.id().clone(), owner.clone());
+            assert!(
+                target
+                    .balances
+                    .contains(&(asset.clone(), value.parse().unwrap()))
+            );
+            let (_, proof) = target.access.iter().find(|(key, _)| key == &asset).unwrap();
+            assert_eq!(proof.release.is_some(), entry == escrow);
+            assert_eq!(
+                target
+                    .controllers
+                    .iter()
+                    .any(|(account, _)| *account == owner),
+                entry != escrow
+            );
+        }
         let committee = keys
             .iter()
             .map(|key| key.public_key().clone())
@@ -661,13 +828,80 @@ fn signed_checkpoint_publication_restarts_without_double_issuance_or_balance_dri
         target.publish(&file).unwrap();
         let mut restored: Target =
             norito::decode_canonical(&std::fs::read(&file).unwrap()).unwrap();
-        let reconcile = |value: &Target| {
-            candidate.reconcile(value, network, [3; 32], SelectionId([4; 32]), &committee)
+        let reviewed = candidate.reconcile_evidence(&restored).unwrap();
+        let plan = AdoptionPlan {
+            network,
+            imported_state_root: fixture.record.imported_state_root,
+            selection: fixture.record.selection,
+            committee: &committee,
+            facts: &fixture.facts,
+            approval: fixture.authorization.approval,
         };
+        let reconcile = |value: &Target| candidate.reconcile(value, plan);
+        for invalid in [
+            AdoptionPlan {
+                network: iroha_data_model::NetworkId::from_genesis_hash(
+                    iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(
+                        b"other network",
+                    )),
+                ),
+                ..plan
+            },
+            AdoptionPlan {
+                imported_state_root: [0; 32],
+                ..plan
+            },
+            AdoptionPlan {
+                approval: [0; 32],
+                ..plan
+            },
+            AdoptionPlan {
+                committee: &committee[..3],
+                ..plan
+            },
+            AdoptionPlan {
+                committee: &vec![committee[0].clone(); 4],
+                ..plan
+            },
+        ] {
+            assert!(candidate.reconcile(&restored, invalid).is_err());
+        }
+        restored.controllers.push(restored.controllers[0].clone());
+        assert!(reconcile(&restored).is_err());
+        restored.controllers.pop();
+        let (one, rest) = restored.balances.split_first_mut().unwrap();
+        std::mem::swap(&mut one.1, &mut rest[0].1);
+        assert!(reconcile(&restored).is_err());
+        let (one, rest) = restored.balances.split_first_mut().unwrap();
+        std::mem::swap(&mut one.1, &mut rest[0].1);
         assert_eq!(restored.rejected, std::slice::from_ref(&rejected));
         restored.rejected.clear();
         assert!(reconcile(&restored).is_err());
         restored.rejected.push(rejected);
+        // The read-back must return the same evidence lists.
+        assert_eq!(restored.other_asset_mints, std::slice::from_ref(&stranger));
+        assert_eq!(restored.unexpected_authorities, std::slice::from_ref(&paid));
+        let refused = |value: &Target| {
+            matches!(
+                reconcile(value),
+                Err(super::publication::ExchangeError::Evidence(
+                    "claim execution evidence"
+                ))
+            )
+        };
+        restored.other_asset_mints.clear();
+        assert!(refused(&restored));
+        restored.other_asset_mints = vec![CommittedClaim {
+            amount: 1_u32.into(),
+            ..stranger.clone()
+        }];
+        assert!(refused(&restored));
+        restored.other_asset_mints = vec![stranger];
+        restored.unexpected_authorities.clear();
+        assert!(refused(&restored));
+        restored.unexpected_authorities = vec![paid.clone(), paid.clone()];
+        assert!(refused(&restored));
+        restored.unexpected_authorities = vec![paid];
         let original = restored.signing.clone();
         restored.signing.issuer = AccountId::new(keys[1].public_key().clone());
         assert!(reconcile(&restored).is_err());
@@ -679,8 +913,10 @@ fn signed_checkpoint_publication_restarts_without_double_issuance_or_balance_dri
             .unwrap();
         assert!(reconcile(&restored).is_err());
         restored.signing = original;
-        let record = reconcile(&restored).unwrap();
-        let approved = record;
+        let (record, authorization) = reconcile(&restored).unwrap();
+        assert_eq!(authorization.import_evidence, reviewed);
+        assert_eq!(authorization.boundary, fixture.facts.digest().unwrap());
+        assert_eq!(authorization.digest().unwrap(), record.authorization);
         let statements = keys
             .iter()
             .map(|key| {
@@ -689,36 +925,36 @@ fn signed_checkpoint_publication_restarts_without_double_issuance_or_balance_dri
                     .sign(key.private_key())
                     .unwrap()
             })
-            .collect::<Vec<_>>();
-        assert!(
-            candidate
-                .reopen(&file, &approved, &committee, &statements[..3])
-                .is_err()
-        );
-        for authorization in [[0_u8; 32], [9; 32]] {
-            let mut changed = approved;
-            changed.authorization = authorization;
-            let other_signatures = keys
-                .iter()
-                .map(|key| {
-                    RuntimeAdoptionAnchorV1::statement(&changed, key.public_key().clone())
-                        .unwrap()
-                        .sign(key.private_key())
-                        .unwrap()
-                })
-                .collect::<Vec<_>>();
-            assert!(
-                candidate
-                    .reopen(&file, &changed, &committee, &other_signatures)
-                    .is_err()
-            );
-        }
+            .collect();
+        let certificate = AdoptionCertificateV1 {
+            record,
+            authorization,
+            facts: fixture.facts.clone(),
+            statements,
+        };
+        let pin_id = record.id().unwrap();
+        let mut incomplete = certificate.clone();
+        incomplete.statements.pop();
+        assert!(incomplete.verify(network, &pin_id).is_err());
+        let mut changed = certificate.clone();
+        changed.authorization.approval[0] ^= 1;
+        assert!(changed.verify(network, &pin_id).is_err());
+        let mut changed = certificate.clone();
+        changed.authorization.import_evidence[0] ^= 1;
+        assert!(changed.verify(network, &pin_id).is_err());
+        let certificate =
+            AdoptionCertificateV1::decode_canonical(&certificate.encode_canonical().unwrap())
+                .unwrap();
+        let approved = certificate.verify(network, &pin_id).unwrap();
+        // Even a genuinely signed certificate for the same consensus facts
+        // must not provision this issuer with different import evidence.
+        let other_pin = fixture.record.id().unwrap();
+        let foreign = fixture.clone().verify(network, &other_pin).unwrap();
+        assert!(candidate.reopen(&file, &foreign).is_err());
         let restarted = Export::read(export.as_slice(), pin, rekey).unwrap();
-        let verified = restarted
-            .reopen(&file, &approved, &committee, &statements)
-            .unwrap();
+        let verified = restarted.reopen(&file, &approved).unwrap();
         assert_eq!(verified.target().balances, target.balances);
-        assert_eq!(verified.target().controllers.len(), 3);
+        assert_eq!(verified.target().controllers.len(), 5);
         assert_eq!(verified.target().claims, target.claims);
         let approved_digest = verified.recipients().digest();
         assert_eq!(verified.recipients().anchor(), anchor);
@@ -728,6 +964,28 @@ fn signed_checkpoint_publication_restarts_without_double_issuance_or_balance_dri
                 .lookup(Sora2TxHash::from_bytes([1; 32])),
             Lookup::Consumed
         ));
+        assert_eq!(
+            verified
+                .recipients()
+                .lookup(Sora2TxHash::from_bytes([4; 32])),
+            Lookup::Review
+        );
+        for (hash, entry) in [(5, &positive[24]), (6, &positive[2])] {
+            let Lookup::Resolved(payment) = verified
+                .recipients()
+                .lookup(Sora2TxHash::from_bytes([hash; 32]))
+            else {
+                panic!("current commitment must remain payable");
+            };
+            assert_eq!(
+                payment.recipient.id(),
+                AccountIdBytes::parse(&bytes(entry, "new_id_hex")).unwrap()
+            );
+            assert_eq!(
+                payment.amount,
+                "0.000000001".parse::<XorQuantity>().unwrap()
+            );
+        }
         let definition = verified.target().definition.id().clone();
         let root = vectors();
         let original = &list(&root, "positive")[2];
@@ -757,7 +1015,7 @@ fn signed_checkpoint_publication_restarts_without_double_issuance_or_balance_dri
                 registered_multisig: Some(policy.clone()),
             },
         };
-        let issuer = AccountId::new(keys[0].public_key().clone());
+        let issuer = AccountId::new(claim_signer.public_key().clone());
         let directory = path.join("issuer");
         let service = verified.initialize_issuer(&directory).unwrap();
         assert!(service.pending().unwrap().is_empty());
@@ -787,6 +1045,7 @@ fn signed_checkpoint_publication_restarts_without_double_issuance_or_balance_dri
                 _: Sora2TxHash,
             ) -> Result<HistoryView, ServiceError> {
                 Ok(HistoryView {
+                    prior_issuer_envelopes: BTreeSet::new(),
                     heads: previous,
                     subsequent_burns: vec![],
                     receipts: vec![],
@@ -804,6 +1063,8 @@ fn signed_checkpoint_publication_restarts_without_double_issuance_or_balance_dri
         };
         assert_eq!(check(&service, 1).unwrap(), Outcome::Paid);
         assert_eq!(check(&service, 2).unwrap(), Outcome::Held);
+        assert_eq!(check(&service, 4).unwrap(), Outcome::Review);
+        assert_eq!(check(&service, 7).unwrap(), Outcome::Missing);
         // A historical burn remains payable without accepting its original
         // spelling on a new request. Only the commitment reaches the signer.
         for field in ["retired_i105", "new_i105"] {
@@ -835,9 +1096,22 @@ fn signed_checkpoint_publication_restarts_without_double_issuance_or_balance_dri
         assert_eq!(check(&service, 1).unwrap(), Outcome::Paid);
         assert_eq!(check(&service, 2).unwrap(), Outcome::Held);
         drop(service);
-        settle_imported_multisig_claim(mint, approved_digest, anchor, network, &keys[0], || {
-            reopen(approved_digest).unwrap()
-        });
+        // Independently open the same approved inventory. Both instances
+        // must rely on one durable reservation and the same finalized receipt.
+        let second = restarted
+            .reopen(&file, &approved)
+            .unwrap()
+            .initialize_issuer(&path.join("issuer-two"))
+            .unwrap();
+        settle_imported_multisig_claim(
+            mint,
+            approved_digest,
+            anchor,
+            network,
+            &claim_signer,
+            &second,
+            || reopen(approved_digest).unwrap(),
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::{PermissionsExt as _, symlink};
@@ -855,19 +1129,11 @@ fn signed_checkpoint_publication_restarts_without_double_issuance_or_balance_dri
             let link = path.join("link");
             symlink(&file, &link).unwrap();
             assert!(target.publish(&link).is_err());
-            assert!(
-                restarted
-                    .reopen(&link, &approved, &committee, &statements)
-                    .is_err()
-            );
+            assert!(restarted.reopen(&link, &approved).is_err());
             std::fs::remove_file(link).unwrap();
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
             assert!(target.publish(&file).is_err());
-            assert!(
-                restarted
-                    .reopen(&file, &approved, &committee, &statements)
-                    .is_err()
-            );
+            assert!(restarted.reopen(&file, &approved).is_err());
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
         std::fs::remove_dir_all(directory).unwrap();
@@ -892,11 +1158,7 @@ fn signed_checkpoint_publication_restarts_without_double_issuance_or_balance_dri
         restored.balances[0].1 = "15".parse::<XorQuantity>().unwrap().as_quantity().clone();
         assert!(reconcile(&restored).is_err());
         std::fs::write(&file, norito::encode_canonical(&restored).unwrap()).unwrap();
-        assert!(
-            restarted
-                .reopen(&file, &approved, &committee, &statements)
-                .is_err()
-        );
+        assert!(restarted.reopen(&file, &approved).is_err());
         // Oversized sparse files fail at the metadata check, before allocation.
         let oversized = norito::core::max_archive_len().checked_add(4096).unwrap();
         std::fs::File::options()
@@ -905,10 +1167,8 @@ fn signed_checkpoint_publication_restarts_without_double_issuance_or_balance_dri
             .unwrap()
             .set_len(oversized)
             .unwrap();
-        assert!(
-            matches!(restarted.reopen(&file, &approved, &committee, &statements),
-            Err(super::publication::ExchangeError::Storage(error)) if error.kind() == std::io::ErrorKind::InvalidInput)
-        );
+        assert!(matches!(restarted.reopen(&file, &approved),
+            Err(super::publication::ExchangeError::Storage(error)) if error.kind() == std::io::ErrorKind::InvalidInput));
         std::fs::remove_file(file).unwrap();
         owner.close().unwrap();
     });
@@ -948,6 +1208,7 @@ fn settle_imported_multisig_claim(
     anchor: iroha_claim_issuer::FreezeAnchor,
     network: iroha_data_model::NetworkId,
     signer: &iroha_crypto::KeyPair,
+    second: &iroha_claim_issuer::ClaimService,
     reopen: impl Fn() -> iroha_claim_issuer::ClaimService,
 ) {
     use std::cell::OnceCell;
@@ -993,6 +1254,7 @@ fn settle_imported_multisig_claim(
             assert_eq!(burn, self.burn);
             assert!(previous.minamoto <= self.heads.minamoto);
             Ok(HistoryView {
+                prior_issuer_envelopes: BTreeSet::new(),
                 heads: self.heads,
                 subsequent_burns: vec![],
                 receipts: self.receipts.clone(),
@@ -1037,6 +1299,15 @@ fn settle_imported_multisig_claim(
         sora2_tx_hash: &hash,
         stated_recipient: Some(recipient),
     };
+    let policy = history.mint.access.registered_multisig.take().unwrap();
+    assert!(matches!(
+        reopen().process(request, &history, |_| panic!(
+            "an unregistered multisig cannot be paid"
+        )),
+        Err(ServiceError::Evidence)
+    ));
+    assert!(history.reserved.get().is_none());
+    history.mint.access.registered_multisig = Some(policy);
     let mut signed = Vec::new();
     let submitted = reopen()
         .process(request, &history, |payment| {
@@ -1081,6 +1352,12 @@ fn settle_imported_multisig_claim(
         reopen().process(request, history, |_| panic!("must not sign twice"))
     };
     assert_eq!(recover(&history).unwrap(), submitted);
+    let recover_second = |history: &PaymentHistory| {
+        second.process(request, history, |_| {
+            panic!("a second issuer must not sign again")
+        })
+    };
+    assert_eq!(recover_second(&history).unwrap(), submitted);
 
     let transaction: SignedTransaction = norito::decode_canonical(&signed).unwrap();
     history.heads.minamoto += 1;
@@ -1090,8 +1367,11 @@ fn settle_imported_multisig_claim(
         transaction_id: *transaction.hash_as_entrypoint().as_ref(),
         transaction,
         applied: true,
+        mints: vec![(history.mint.destination.clone(), 5_u32.into())],
     });
     assert_eq!(recover(&history).unwrap(), Outcome::Paid);
+    assert_eq!(recover_second(&history).unwrap(), Outcome::Paid);
+    assert!(second.pending().unwrap().is_empty());
     // Only the unrelated predecessor hold remains pending across restarts.
     assert_eq!(
         reopen().pending().unwrap(),
@@ -1127,34 +1407,24 @@ fn no_publication_without_exact_holder_proof_coverage() {
             .is_err()
         );
     });
-    for proof in [
-        Access {
-            control: [0; 32],
-            release: None,
-        },
-        Access {
-            control: [5; 32],
-            release: Some([9; 32]),
-        },
-    ] {
-        exercise(|source, rekey| {
-            let access = BTreeMap::from([(
-                (source.holdings[0].retired.clone(), source.holdings[0].scope),
-                proof,
-            )]);
-            let definition = target_definition(source.definition, source.total.as_quantity());
-            let bytes = Export::encode_source(
-                anchor,
-                [8; 32],
-                source,
-                definition,
-                signing_policy(),
-                access,
-            )
-            .unwrap();
-            assert!(Export::read(bytes.as_slice(), ExportPin::of(&bytes), rekey).is_err());
-        });
-    }
+    exercise(|source, rekey| {
+        let row = &source.holdings[0];
+        assert!(Access::bind(anchor, row, [0; 32], None).is_err());
+        assert!(Access::bind(anchor, row, [5; 32], Some([0; 32])).is_err());
+        let proof = Access::bind(anchor, row, [5; 32], Some([9; 32])).unwrap();
+        let access = BTreeMap::from([((row.retired.clone(), row.scope), proof)]);
+        let definition = target_definition(source.definition, source.total.as_quantity());
+        let bytes = Export::encode_source(
+            anchor,
+            [8; 32],
+            source,
+            definition,
+            signing_policy(),
+            access,
+        )
+        .unwrap();
+        assert!(Export::read(bytes.as_slice(), ExportPin::of(&bytes), rekey).is_err());
+    });
 }
 
 #[test]
@@ -1182,10 +1452,7 @@ fn approved_policy_must_admit_the_issuer_holders_and_outstanding_burns() {
         let definition = target_definition(source.definition, source.total.as_quantity());
         let access = BTreeMap::from([(
             (source.holdings[0].retired.clone(), source.holdings[0].scope),
-            Access {
-                control: [5; 32],
-                release: None,
-            },
+            Access::bind(anchor, &source.holdings[0], [5; 32], None).unwrap(),
         )]);
         let signing = publication::SigningPolicy {
             crypto: CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519]).unwrap(),
@@ -1226,8 +1493,7 @@ fn approved_policy_must_admit_the_issuer_holders_and_outstanding_burns() {
                 burn_index: 0,
                 sora2_block: anchor.cutoff,
                 amount: 1_u32.into(),
-                version,
-                recipient: nested(secp, field, "sora").into(),
+                remark: claim_remark(version, nested(secp, field, "sora")),
             });
             let burns = VerifiedBurns::new(&rows).unwrap();
             let source = XorSource {
@@ -1238,6 +1504,255 @@ fn approved_policy_must_admit_the_issuer_holders_and_outstanding_burns() {
                 check(source, rekey, signing_policy().issuer),
                 Err(ExchangeError::Evidence(reason)) if reason == error
             ));
+        });
+    }
+}
+
+#[test]
+fn zero_height_and_unreadable_applied_xor_mints_refuse_the_checkpoint() {
+    for case in ["height", "hash"] {
+        exercise(|source, rekey| {
+            let mut mints = source.mints.to_vec();
+            if case == "height" {
+                mints[0].height = 0;
+            } else {
+                mints[0].sora2_tx_hash = "unreadable".to_owned();
+            }
+            let result = XorCheckpoint::prepare(
+                XorSource {
+                    mints: &mints,
+                    ..source
+                },
+                rekey,
+            );
+            if case == "height" {
+                assert!(matches!(result, Err(XorCheckpointError::ClaimHeight(0))));
+            } else {
+                assert!(matches!(result, Err(XorCheckpointError::UnresolvedPayment)));
+            }
+        });
+    }
+}
+
+#[test]
+fn unfunded_multisig_definition_owner_must_survive_the_same_mapping() {
+    exercise(|source, rekey| {
+        let root = vectors();
+        let original = &list(&root, "positive")[2];
+        let owner = bytes(original, "retired_id_hex");
+        let definition =
+            target_definition_with_owner(source.definition, source.total.as_quantity(), 2);
+        let wrong_owner = target_definition(source.definition, source.total.as_quantity());
+        let snapshot = XorCheckpoint::prepare(
+            XorSource {
+                definition_owner: &owner,
+                burns: &VerifiedBurns::default(),
+                mints: &[],
+                reservations: &[],
+                ..source
+            },
+            rekey,
+        )
+        .unwrap();
+        assert!(matches!(
+            snapshot.controllers()[definition.owned_by().id_bytes()],
+            AccountController::Multisig(_)
+        ));
+        let reconcile = |candidate| {
+            snapshot.reconcile(
+                candidate,
+                snapshot
+                    .balances()
+                    .balances()
+                    .iter()
+                    .map(|(key, amount)| (key.clone(), amount.as_quantity().clone())),
+                snapshot.controllers(),
+                snapshot.claims(),
+            )
+        };
+        reconcile(&definition).unwrap();
+        assert!(matches!(
+            reconcile(&wrong_owner),
+            Err(XorCheckpointError::DefinitionOwner)
+        ));
+    });
+}
+
+#[test]
+fn a_reviewed_proof_cannot_be_moved_between_checkpoints_or_holdings() {
+    use super::publication::{Access, ExchangeError, Export};
+    use iroha_claim_issuer::FreezeAnchor;
+    let anchor = FreezeAnchor {
+        network: [5; 32],
+        checkpoint: 100,
+        checkpoint_hash: [6; 32],
+        cutoff: RESERVATION_START_BLOCK + 2,
+        cutoff_hash: [7; 32],
+    };
+    for case in [
+        "network",
+        "height",
+        "block",
+        "asset",
+        "owner",
+        "scope",
+        "amount",
+        "control",
+        "release",
+        "extra",
+        "duplicate",
+    ] {
+        exercise(|mut source, _| {
+            let mut proof_anchor = anchor;
+            let mut reviewed = source.holdings[0].clone();
+            match case {
+                "network" => proof_anchor.network[0] ^= 1,
+                "height" => proof_anchor.checkpoint -= 1,
+                "block" => proof_anchor.checkpoint_hash[0] ^= 1,
+                "asset" => reviewed.definition = foreign(&source.mints[0]).definition,
+                "owner" => {
+                    reviewed.retired = bytes(&list(&vectors(), "positive")[1], "retired_id_hex")
+                }
+                "scope" => reviewed.scope = AssetBalanceScope::Dataspace(7_u64.into()),
+                "amount" => reviewed.amount = "15".parse().unwrap(),
+                "duplicate" => source.holdings.push(reviewed.clone()),
+                _ => {}
+            }
+            let mut proof = Access::bind(proof_anchor, &reviewed, [1; 32], None).unwrap();
+            if case == "control" {
+                proof.control[0] ^= 1;
+            }
+            if case == "release" {
+                proof.release = Some([2; 32]);
+            }
+            let row = &source.holdings[0];
+            let mut proofs = BTreeMap::from([((row.retired.clone(), row.scope), proof)]);
+            if case == "extra" {
+                proofs.insert(
+                    (
+                        row.retired.clone(),
+                        AssetBalanceScope::Dataspace(7_u64.into()),
+                    ),
+                    proof,
+                );
+            }
+            let definition = target_definition(source.definition, source.total.as_quantity());
+            let result = Export::encode_source(
+                anchor,
+                [8; 32],
+                source,
+                definition,
+                signing_policy(),
+                proofs,
+            );
+            let expected = match case {
+                "extra" => "extraneous access proof",
+                "duplicate" => "missing or repeated access proof",
+                _ => "access proof binding",
+            };
+            assert!(
+                matches!(result, Err(ExchangeError::Evidence(reason)) if reason == expected),
+                "{case}"
+            );
+        });
+    }
+}
+
+#[test]
+fn pinned_export_requires_the_checkpoint_owner_and_escrow_release_evidence() {
+    use super::publication::{Access, ExchangeError, Export, ExportPin};
+    use iroha_claim_issuer::FreezeAnchor;
+    let anchor = FreezeAnchor {
+        network: [5; 32],
+        checkpoint: 100,
+        checkpoint_hash: [6; 32],
+        cutoff: RESERVATION_START_BLOCK + 2,
+        cutoff_hash: [7; 32],
+    };
+    for case in [
+        "owner",
+        "release",
+        "scope",
+        "height",
+        "root",
+        "supply",
+        "definition",
+    ] {
+        exercise(|mut source, rekey| {
+            let mut header = anchor;
+            let mut world_root = [8; 32];
+            let mut definition = target_definition(source.definition, source.total.as_quantity());
+            match case {
+                "owner" => {
+                    definition = target_definition_with_owner(
+                        source.definition,
+                        source.total.as_quantity(),
+                        1,
+                    )
+                }
+                "release" => {
+                    source.holdings[0].retired =
+                        bytes(&list(&vectors(), "derived")[0], "retired_id_hex")
+                }
+                "scope" => source.holdings[0].scope = AssetBalanceScope::Dataspace(7_u64.into()),
+                "height" => header.checkpoint -= 1,
+                "root" => world_root = [0; 32],
+                "supply" => definition = target_definition(source.definition, &Quantity::zero()),
+                "definition" => {
+                    definition = target_definition(
+                        &foreign(&source.mints[0]).definition,
+                        source.total.as_quantity(),
+                    )
+                }
+                _ => unreachable!(),
+            }
+            let row = &source.holdings[0];
+            let proof = Access::bind(header, row, [1; 32], None).unwrap();
+            let proofs = BTreeMap::from([((row.retired.clone(), row.scope), proof)]);
+            let result = Export::encode_source(
+                header,
+                world_root,
+                source,
+                definition,
+                signing_policy(),
+                proofs,
+            )
+            .and_then(|bytes| Export::read(bytes.as_slice(), ExportPin::of(&bytes), rekey));
+            match case {
+                "owner" => assert!(matches!(
+                    result,
+                    Err(ExchangeError::Inventory(
+                        XorCheckpointError::DefinitionOwner
+                    ))
+                )),
+                "release" => assert!(matches!(
+                    result,
+                    Err(ExchangeError::Evidence("control or release proof"))
+                )),
+                "scope" => {
+                    let import = result.unwrap();
+                    let audit = import.audited_balances();
+                    assert_eq!(
+                        audit.total(),
+                        &"15.000000001".parse::<XorQuantity>().unwrap()
+                    );
+                    let (key, amount) = audit.balances().iter().next().unwrap();
+                    assert_eq!(*key.scope(), AssetBalanceScope::Dataspace(7_u64.into()));
+                    assert_eq!(amount, audit.total());
+                    assert!(matches!(
+                        import.target(),
+                        Err(ExchangeError::Inventory(XorCheckpointError::ScopedHolding))
+                    ));
+                }
+                "height" | "root" => assert!(matches!(
+                    result,
+                    Err(ExchangeError::Evidence("source height or root"))
+                )),
+                _ => assert!(matches!(
+                    result,
+                    Err(ExchangeError::Evidence("proposed XOR definition or supply"))
+                )),
+            }
         });
     }
 }

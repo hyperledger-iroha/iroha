@@ -21,7 +21,7 @@
     "application_accumulators": 6,
     "classified_domain_literals": 1496,
     "construction_users": 62,
-    "state_hash_functions": 317,
+    "state_hash_functions": 318,
     "protocol_carriers": 12,
     "witness_families": 12,
     "open_defects": 11
@@ -447,6 +447,7 @@
       {"path":"crates/iroha_core/src/sumeragi/certified_chain/taira_resume.rs","function":"taira_root","count":1,"use":"result_binding","reason":"Returns the authenticated end of the original Taira archive, which was compared with the committed block hashes of the same reader: the certified identity and result of the last archived block, and the pinned identity and result of the first current block. It computes no digest of State content"},
       {"path":"crates/iroha_core/src/sumeragi/evidence.rs","function":"committed_evidence_prune_keys_from_state","count":1,"use":"record","reason":"Returns the identifier, content hash or stored digest of one record, transaction or message: no digest over a table or cell"},
       {"path":"crates/iroha_core/src/sumeragi/executor.rs","function":"for_state","count":1,"use":"result_binding","reason":"Carries the certified block identity and R of a committed height (the execution tip or a finality proof): it binds the listed roots and digests no State content of its own"},
+      {"path":"crates/iroha_core/src/sumeragi/finality.rs","function":"admitted_attestation_proof","count":1,"use":"result_binding","reason":"Carries the certified block identity and R of a committed height (the execution tip or a finality proof): it binds the listed roots and digests no State content of its own"},
       {"path":"crates/iroha_core/src/sumeragi/finality.rs","function":"attestation_genesis_proof","count":1,"use":"result_binding","reason":"Carries the certified block identity and R of a committed height (the execution tip or a finality proof): it binds the listed roots and digests no State content of its own"},
       {"path":"crates/iroha_core/src/sumeragi/finality.rs","function":"attestation_proofs","count":1,"use":"result_binding","reason":"Carries the certified block identity and R of a committed height (the execution tip or a finality proof): it binds the listed roots and digests no State content of its own"},
       {"path":"crates/iroha_core/src/sumeragi/finality.rs","function":"build_proof","count":1,"use":"result_binding","reason":"Carries the certified block identity and R of a committed height (the execution tip or a finality proof): it binds the listed roots and digests no State content of its own"},

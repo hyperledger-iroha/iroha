@@ -157,6 +157,62 @@ fn default_snapshot_decode_depth_matches_norito() {
         norito::core::MAX_VALUE_NESTING_DEPTH,
     );
 }
+// A complete node file for `network` with an upgrade checkpoint and, optionally, a pin.
+fn load_upgrade_checkpoint(
+    network: NetworkId,
+    adoption_record: Option<&str>,
+) -> std::result::Result<Option<super::UpgradeCheckpoint>, String> {
+    let mut table = base_table();
+    table
+        .get_mut("genesis")
+        .and_then(Value::as_table_mut)
+        .expect("genesis table")
+        .insert("expected_hash".into(), Value::String(network.to_string()));
+    let mut checkpoint = Table::new();
+    checkpoint.insert("height".into(), Value::Integer(44));
+    checkpoint.insert("block_hash".into(), Value::String("ab".repeat(32)));
+    if let Some(record) = adoption_record {
+        checkpoint.insert("adoption_record".into(), Value::String(record.into()));
+    }
+    table
+        .entry("snapshot")
+        .or_insert_with(|| Value::Table(Table::new()))
+        .as_table_mut()
+        .expect("snapshot table")
+        .insert("upgrade_checkpoint".into(), Value::Table(checkpoint));
+    let root = actual::Root::from_toml_source(TomlSource::inline(table))
+        .map_err(|error| format!("{error:?}"))?;
+    root.snapshot.upgrade_checkpoint.checkpoint_for(&network)
+}
+fn taira_network() -> NetworkId {
+    NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed(
+        iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1,
+    )))
+}
+fn other_network() -> NetworkId {
+    NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
+        b"network that adopts the foundation",
+    )))
+}
+#[test]
+fn checkpoint_without_adoption_record_is_refused() {
+    let error = load_upgrade_checkpoint(other_network(), None).unwrap_err();
+    assert!(error.contains("needs adoption_record"), "{error}");
+    let checkpoint = load_upgrade_checkpoint(other_network(), Some(&"cd".repeat(32)))
+        .expect("pinned checkpoint")
+        .expect("configured");
+    assert_eq!(checkpoint.height, 44);
+    assert_eq!(checkpoint.adoption_record, Some([0xCD; 32]));
+}
+#[test]
+fn taira_refuses_an_adoption_record() {
+    let error = load_upgrade_checkpoint(taira_network(), Some(&"cd".repeat(32))).unwrap_err();
+    assert!(error.contains("must be absent on Taira"), "{error}");
+    let checkpoint = load_upgrade_checkpoint(taira_network(), None)
+        .expect("Taira needs no pin")
+        .expect("configured");
+    assert_eq!(checkpoint.adoption_record, None);
+}
 #[test]
 fn snapshot_rejects_retired_bootstrap_authority() {
     for enabled in [false, true] {
@@ -226,8 +282,14 @@ fn kura_fastpq_artifact_policy_parses_nested_file_config_and_rejects_zero_or_inc
         );
         if valid {
             let parsed = parsed.unwrap().kura.fastpq_artifacts;
-            assert_eq!(parsed.max_artifact_bytes.get(), usize::try_from(artifact).unwrap());
-            assert_eq!(parsed.max_artifacts.get(), usize::try_from(records).unwrap());
+            assert_eq!(
+                parsed.max_artifact_bytes.get(),
+                usize::try_from(artifact).unwrap()
+            );
+            assert_eq!(
+                parsed.max_artifacts.get(),
+                usize::try_from(records).unwrap()
+            );
             assert_eq!(parsed.max_total_bytes.get(), u64::try_from(total).unwrap());
         }
     }

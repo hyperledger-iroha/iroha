@@ -9,12 +9,15 @@ Purpose
     * the recipient table: one row per burn with its SORA 2 hash, block, amount,
       the retired recipient, the new recipient or the reason for manual review,
       whether the burn is consumed at H, and whether it is payable;
-    * the consumed set at height H: every applied claim transaction at or below H
-      whose `sora_v2_claim_tx_hash` the executor accepts;
+    * the consumed set at height H: every applied mint of the network XOR
+      definition at or below H whose `sora_v2_claim_tx_hash` the executor accepts;
     * the SORA 2 hashes claimed more than once, and the claims that name no burn,
       carry a hash the executor does not accept, come after H, were rejected,
       name an alias recipient, pay a different amount or a different recipient,
       or whose metadata recipient is not the mint's destination;
+    * the applied mints of any other asset (`other_asset_mints`), and the applied
+      XOR mints signed by an account that is not an approved claim signer
+      (`unexpected_authorities`);
     * the reconciliation against an export of the claim application's store;
     * the payment exclusions (`payment_exclusions`) and `claim_refusal`, the
       predicate the claim application applies after adoption.
@@ -23,6 +26,17 @@ Purpose
     row order and canonical spellings, and carries the SHA-256 digest of its own
     canonical rendering without the `digest` field; it does not depend on the
     order of the input records.
+
+What counts as a payment
+    Any account can attach the claim metadata to any transaction, and can mint an
+    asset that it defined. Only an applied mint of the network XOR definition
+    (`--network-xor-definition`) therefore consumes a burn at or below H, holds
+    it above H, or holds every burn when its hash is unreadable. A mint of any
+    other asset is kept as evidence and never consumes, holds or blocks a claim:
+    its destination and authority are not decoded, since an ID that the
+    re-keying refuses must not refuse the whole input. An XOR mint by an
+    account outside `--claim-authorities` still counts as a payment. That list
+    only reports.
 
 Payability
     A row is payable (`payable: true`) only when its burn is not consumed at H, it
@@ -36,6 +50,9 @@ Payability
     network precision (more than nine fractional digits) before checking the
     remark and recipient. Finally, a version 1 recipient that would be paid
     requires inventory evidence for `D` (`derived_inventory_unattested`).
+    A verified burn whose remark cannot be read, a burn without a remark
+    included, stays in the table as a `remark` review with the remark's original
+    bytes (`remark_hex`). It is never dropped.
 
     Holds (`payment_holds`): an applied claim of the hash above H; a store record
     that marks the hash claimed while no applied claim at or below H does; a store
@@ -130,9 +147,13 @@ Amounts
 
 Inputs (JSON files without repeated keys; see `build_table` for the record fields)
     --burns   SORA 2 burn records
-    --claims  Minamoto claim transactions, with the mint's destination: the
-              retired ID at or below H, the adopted 50-byte ID above it
+    --claims  one record per mint of a Minamoto transaction that carries the claim
+              metadata, with the asset definition, the signing authority and the
+              mint's destination: retired IDs at or below H, adopted 50-byte IDs
+              above it
     --height  H
+    --network-xor-definition the network XOR asset definition (its UUID in hex)
+    --claim-authorities the approved claim signers, a list of IDs in hex
     --derived the records of `D` at H
     --derived-inventory independently authenticated evidence, required for version 1 payment
     --store   the claim application's store export
@@ -192,6 +213,8 @@ MAX_KEY_BYTES = max(entry[4] for entry in commitment.ALGORITHMS)
 MAX_RETIRED_ID_BYTES = 7 + 0xFFFF * (5 + MAX_KEY_BYTES)
 HEX_BYTES = re.compile(r"[0-9a-f]+")
 HISTORY_HASH = re.compile(r"[0-9a-f]{64}")
+# `AssetDefinitionId::from_uuid_bytes`: a version 4 UUID of the RFC 4122 variant.
+DEFINITION_HEX = re.compile(r"[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}")
 DECIMAL = re.compile(r"([0-9]+)(?:\.([0-9]+))?")
 
 # `char::is_whitespace` (Unicode White_Space), which Rust's `str::trim` removes.
@@ -327,16 +350,17 @@ def escaped(value: Any) -> str:
     return json.dumps(value, ensure_ascii=True, sort_keys=True)
 
 
-def remark_text(burn: Mapping[str, Any], what: str) -> str:
-    """The remark as text: `remark` (text) or `remark_hex` (its UTF-8 bytes in hex,
-    with or without `0x`). Exactly one of the two is given."""
+def read_remark(burn: Mapping[str, Any], what: str) -> Tuple[bytes, Optional[str]]:
+    """The remark's original bytes and its text, `None` when they are not UTF-8.
+    Exactly one of `remark` (text) and `remark_hex` (bytes in hex, with or without
+    `0x`) is given. A burn without a remark is given as an empty `remark_hex`."""
 
     if ("remark" in burn) == ("remark_hex" in burn):
         raise InputError(f"{what}: give exactly one of `remark` and `remark_hex`")
     if "remark" in burn:
         if not isinstance(burn["remark"], str):
             raise InputError(f"{what}: `remark` must be a string")
-        return burn["remark"]
+        return burn["remark"].encode("utf-8", "surrogatepass"), burn["remark"]
     raw = burn["remark_hex"]
     if not isinstance(raw, str):
         raise InputError(f"{what}: `remark_hex` must be a string")
@@ -348,9 +372,9 @@ def remark_text(burn: Mapping[str, Any], what: str) -> str:
     if data is None:
         raise InputError(f"{what}: `remark_hex` is not hex")
     try:
-        return data.decode("utf-8")
-    except UnicodeDecodeError as error:
-        raise Review("remark", "remark is not UTF-8") from error
+        return data, data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data, None
 
 
 def json_depth_exceeds(text: str, limit: int) -> bool:
@@ -767,6 +791,37 @@ def _mint_destination(claim: Mapping[str, Any], what: str, claim_height: int, he
     return value
 
 
+def _evidence_id(value: Any, what: str, key: str) -> str:
+    """An account ID kept only as evidence: lowercase hex of plausible size, never
+    decoded, because a stranger chooses the authority and the destination of its
+    own mint and any ID the re-keying refuses would refuse the whole input."""
+
+    if (not isinstance(value, str) or len(value) % 2 or not 0 < len(value) <= 2 * MAX_RETIRED_ID_BYTES
+            or HEX_BYTES.fullmatch(value) is None):
+        raise InputError(f"{what}: `{key}` must be an account ID in lowercase hex")
+    return value
+
+
+def _definition(value: Any, what: str) -> str:
+    """An asset definition ID as the lowercase hex of its UUID bytes."""
+
+    if not isinstance(value, str) or DEFINITION_HEX.fullmatch(value) is None:
+        raise InputError(f"{what} must be an asset definition's version 4 UUID in 32 lowercase hex digits")
+    return value
+
+
+def _claim_authorities(authorities: Any) -> List[str]:
+    """The approved claim signers, sorted. Retired and adopted IDs may both occur:
+    their layouts cannot collide."""
+
+    if not isinstance(authorities, Sequence) or isinstance(authorities, (str, bytes)):
+        raise InputError("`claim-authorities` must be a list of account IDs")
+    out = sorted(_evidence_id(value, f"claim authority {number}", "id") for number, value in enumerate(authorities))
+    if len(set(out)) != len(out):
+        raise InputError("`claim-authorities` repeats an account ID")
+    return out
+
+
 # ---- table ------------------------------------------------------------------
 
 
@@ -797,18 +852,17 @@ def _burns(burns: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
             "block": _integer(burn, "block", what),
             "amount": amount,
             "amount_literal": burn["amount"] if amount[0] == 0 else amount_text(amount),
-            "remark": None,
-            "remark_review": None,
         }
-        try:
-            record["remark"] = remark_text(burn, what)
-        except Review as review:
-            record["remark_review"] = review
+        original, record["remark"] = read_remark(burn, what)
+        record["remark_hex"] = original.hex()
         out.append(record)
     return sorted(out, key=lambda b: (b["block"], b["sora2_tx_hash"], b["burn_index"]))
 
 
-def _claims(claims: Sequence[Mapping[str, Any]], height: int) -> List[Dict[str, Any]]:
+def _claims(claims: Sequence[Mapping[str, Any]], height: int, definition: str) -> List[Dict[str, Any]]:
+    """The claim records by height, transaction and mint. Only the destination of a
+    mint of `definition`, the network XOR definition, is decoded."""
+
     out, seen = [], set()
     for number, claim in enumerate(claims):
         what = f"claim record {number}"
@@ -817,33 +871,43 @@ def _claims(claims: Sequence[Mapping[str, Any]], height: int) -> List[Dict[str, 
         tx_hash = claim.get("minamoto_tx_hash")
         if not isinstance(tx_hash, str) or not tx_hash or not is_text(tx_hash):
             raise InputError(f"{what}: `minamoto_tx_hash` must be a string")
-        if tx_hash in seen:
-            raise InputError(f"{what}: Minamoto transaction {tx_hash} repeats")
-        seen.add(tx_hash)
+        mint_index = _integer(claim, "mint_index", what, BURN_INDEX_LIMIT)
+        if (tx_hash, mint_index) in seen:
+            raise InputError(f"{what}: Minamoto transaction {tx_hash} mint {mint_index} repeats")
+        seen.add((tx_hash, mint_index))
         if claim.get("outcome") not in OUTCOMES:
             raise InputError(f"{what}: `outcome` must be one of {', '.join(OUTCOMES)}")
         if "sora_v2_claim_tx_hash" not in claim:
             raise InputError(f"{what}: `sora_v2_claim_tx_hash` metadata is missing")
         claim_height = _integer(claim, "height", what)
+        minted = _definition(claim.get("asset_definition_hex"), f"{what}: `asset_definition_hex`")
+        destination = (_mint_destination(claim, what, claim_height, height) if minted == definition
+                       else _evidence_id(claim.get("mint_destination_hex"), what, "mint_destination_hex"))
         out.append({
             "minamoto_tx_hash": tx_hash,
+            "mint_index": mint_index,
             "height": claim_height,
             "outcome": claim["outcome"],
             "metadata_hash": escaped(claim["sora_v2_claim_tx_hash"]),
             "sora2_tx_hash": normalize_claim_hash(claim["sora_v2_claim_tx_hash"]),
-            "mint_destination_hex": _mint_destination(claim, what, claim_height, height),
+            "asset_definition_hex": minted,
+            "authority_hex": _evidence_id(claim.get("authority_hex"), what, "authority_hex"),
+            "mint_destination_hex": destination,
             "recipient_metadata": claim_recipient(claim.get("sora_nexus_claim_recipient"), adopted=claim_height > height),
             "recipient_metadata_value": escaped(claim.get("sora_nexus_claim_recipient")),
             "amount": canonical_amount(claim.get("amount"), what),
         })
-    return sorted(out, key=lambda c: (c["height"], c["minamoto_tx_hash"]))
+    return sorted(out, key=lambda c: (c["height"], c["minamoto_tx_hash"], c["mint_index"]))
 
 
 def _claim_view(claim: Mapping[str, Any]) -> Dict[str, Any]:
     return {
         "minamoto_tx_hash": claim["minamoto_tx_hash"],
+        "mint_index": claim["mint_index"],
         "height": claim["height"],
         "sora2_tx_hash": claim["sora2_tx_hash"],
+        "asset_definition_hex": claim["asset_definition_hex"],
+        "authority_hex": claim["authority_hex"],
         "mint_destination_hex": claim["mint_destination_hex"],
         "recipient_metadata": claim["recipient_metadata"],
         "amount": amount_text(claim["amount"]),
@@ -851,14 +915,14 @@ def _claim_view(claim: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 def consumed_set(claims: Sequence[Mapping[str, Any]], height: int) -> List[str]:
-    """SORA 2 hashes of applied claims at or below `height` (records from `_claims`)."""
+    """SORA 2 hashes of applied claims at or below `height` (XOR records from `_claims`)."""
 
     return sorted({c["sora2_tx_hash"] for c in claims
                    if c["outcome"] == "applied" and c["height"] <= height and c["sora2_tx_hash"]})
 
 
 HOLD_REASONS = {
-    "unparseable_applied_claim_hash": "an applied mint has an unreadable SORA 2 hash, reconcile before payment",
+    "unparseable_applied_claim_hash": "an applied XOR mint has an unreadable SORA 2 hash, reconcile before payment",
     "claimed_after_height": "SORA 2 hash claimed after H",
     "store_claimed_not_consumed_at_height": "the claim application's store marks the SORA 2 hash claimed while "
                                             "no applied claim at or below H does: reconcile first",
@@ -873,6 +937,7 @@ class PaymentExclusions:
     """What excludes a SORA 2 hash from payment now (section 9.3.5, plan step 3),
     the adoption import's `PaymentExclusions`: the consumed set at H and the current
     holds. Every field is required: there is no exclusion set without the holds.
+    A claim here is a mint of the network XOR definition.
 
     `consumed_at_height`: normalized hashes of applied claims at or below H.
     `claimed_after_height`: normalized hashes of applied claims above H, and the
@@ -985,10 +1050,8 @@ def _digest(records: Any) -> str:
 
 
 def _input_view(burns: List[Dict[str, Any]], claims: List[Dict[str, Any]]) -> Tuple[Any, Any]:
-    burn_view = [{**b,
-                  "remark": None if b["remark"] is None else escaped(b["remark"]),
-                  "remark_review": None if b["remark_review"] is None else b["remark_review"].reason}
-                 for b in burns]
+    # `remark_hex` has the original bytes, so two unreadable remarks never look alike.
+    burn_view = [{key: value for key, value in b.items() if key != "remark"} for b in burns]
     for row in burn_view:
         row["amount"] = row.pop("amount_literal")
     claim_view = [{key: (amount_text(value) if key == "amount" else value) for key, value in c.items()}
@@ -1024,11 +1087,13 @@ def _row_review(burn: Mapping[str, Any], burns_in_tx: int, d_index: Mapping[str,
     then a version 1 recipient without evidence for `D`. Also the IDs a claim's
     destination is compared with, kept before any review."""
 
-    if burn["remark_review"] is not None:
-        resolved = {"version": None, "remark_recipient": None, "review_code": burn["remark_review"].code,
-                    "review_reason": burn["remark_review"].reason}
+    if burn["remark"] is None:
+        resolved = {"version": None, "remark_recipient": None, "review_code": "remark",
+                    "review_reason": "remark is not UTF-8"}
     else:
         resolved = resolve_recipient(burn["remark"], d_index)
+    if resolved["version"] is None:
+        resolved["remark_hex"] = burn["remark_hex"]
     comparison = _comparison(resolved, d_index)
     held: Optional[Tuple[str, str]] = None
     if burns_in_tx > 1:
@@ -1074,20 +1139,29 @@ def build_table(
     derived: Sequence[Mapping[str, Any]],
     store: Sequence[Mapping[str, Any]],
     *,
+    definition: str,
+    authorities: Sequence[str],
     inventory: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """The recipient table and its lists.
 
     Burn record: `sora2_tx_hash` (64 lowercase hex digits), `block`, `amount`
-    (decimal string), `remark` or `remark_hex`, and `burn_index`, the burn's
-    position in its SORA 2 transaction (0 when omitted). Claim record:
-    `minamoto_tx_hash`, `height`, `outcome` (`applied` or `rejected`), `amount`
-    (decimal string), `mint_destination_hex` (the ID the mint paid: retired at or
-    below H, adopted above it) and the transaction metadata values
-    `sora_v2_claim_tx_hash` and `sora_nexus_claim_recipient` as committed. Derived:
+    (decimal string), `remark` or `remark_hex` (empty for a burn without a
+    remark), and `burn_index`, the burn's position in its SORA 2 transaction (0
+    when omitted). Claim record, one for each mint that an applied transaction
+    executed (contracts and triggers included) or a rejected one names:
+    `minamoto_tx_hash`, `mint_index` (the mint's position in the transaction),
+    `height`, `outcome` (`applied` or `rejected`), `asset_definition_hex`,
+    `authority_hex` (the signer), `amount` (decimal string),
+    `mint_destination_hex` (the ID the mint paid), and the transaction metadata
+    values `sora_v2_claim_tx_hash` and `sora_nexus_claim_recipient` as
+    committed. IDs are retired at or below H and adopted above it. Derived:
     each record has `retired_id_hex`, `domain_ascii` and `fields_hex`.
     The independently published `inventory` attests D at H. Each store record
     carries `sora_v2_claim_tx_hash` and a boolean `claimed`.
+
+    `definition` is the network XOR definition. `authorities` are the approved
+    claim signers; the list changes nothing but `unexpected_authorities`.
     """
 
     if type(height) is not int or height < 0 or height > BLOCK_LIMIT:
@@ -1095,13 +1169,17 @@ def build_table(
     for name, records in (("burns", burns), ("claims", claims), ("store", store)):
         if not isinstance(records, Sequence) or isinstance(records, (str, bytes)):
             raise InputError(f"`{name}` must be a list of records")
+    definition = _definition(definition, "`network-xor-definition`")
+    approved = _claim_authorities(authorities)
     d_index, evidence = derived_inventory(derived, height, inventory)
-    burn_records, claim_records = _burns(burns), _claims(claims, height)
-    consumed = consumed_set(claim_records, height)
+    burn_records, claim_records = _burns(burns), _claims(claims, height, definition)
+    # Only a mint of network XOR can be a payment (see "What counts as a payment").
+    xor_records = [c for c in claim_records if c["asset_definition_hex"] == definition]
+    consumed = consumed_set(xor_records, height)
     consumed_lookup = frozenset(consumed)
     reconciliation = _reconcile(store, consumed)
-    applied = [c for c in claim_records if c["outcome"] == "applied" and c["height"] <= height]
-    after = [c for c in claim_records if c["outcome"] == "applied" and c["height"] > height]
+    applied = [c for c in xor_records if c["outcome"] == "applied" and c["height"] <= height]
+    after = [c for c in xor_records if c["outcome"] == "applied" and c["height"] > height]
     by_hash: Dict[str, List[Dict[str, Any]]] = {}
     for claim in applied:
         if claim["sora2_tx_hash"]:
@@ -1166,6 +1244,8 @@ def build_table(
             "derived_sha256": _digest(sorted(d_index.items())),
             "derived_inventory": evidence,
             "store_sha256": _digest(sorted(escaped(r) for r in store)),
+            "network_xor_definition_hex": definition,
+            "claim_authorities": approved,
         },
         "rows": rows,
         "payable_rows": sum(1 for row in rows if row["payable"]),
@@ -1187,19 +1267,24 @@ def build_table(
                           if c["sora2_tx_hash"] and c["sora2_tx_hash"] not in burn_hashes],
         "unparseable_claim_hashes": [
             {**_claim_view(c), "outcome": c["outcome"], "metadata_value": c["metadata_hash"]}
-            for c in claim_records if c["sora2_tx_hash"] is None
+            for c in xor_records if c["sora2_tx_hash"] is None
         ],
         "claims_after_height": [_claim_view(c) for c in after],
         "rejected_claims": [_claim_view(c) for c in claim_records if c["outcome"] == "rejected"],
+        "other_asset_mints": [
+            {**_claim_view(c), "metadata_value": c["metadata_hash"]}
+            for c in claim_records if c["outcome"] == "applied" and c["asset_definition_hex"] != definition
+        ],
+        "unexpected_authorities": [_claim_view(c) for c in applied + after if c["authority_hex"] not in approved],
         "alias_recipients_to_resolve_at_height": [
             {**_claim_view(c), "note": "resolve against State at H" if c["height"] <= height
                                        else "resolve against State at the claim height"}
-            for c in claim_records if c["recipient_metadata"]["kind"] == "alias"
+            for c in xor_records if c["recipient_metadata"]["kind"] == "alias"
         ],
-        "unparseable_claim_recipients": [_claim_view(c) for c in claim_records
+        "unparseable_claim_recipients": [_claim_view(c) for c in xor_records
                                          if c["recipient_metadata"]["kind"] in ("absent", "unparseable")],
         "metadata_recipient_not_mint_destination": [
-            _claim_view(c) for c in claim_records
+            _claim_view(c) for c in xor_records
             if c["recipient_metadata"]["kind"] in ("retired", "adopted")
             and c["recipient_metadata"]["retired_id_hex" if c["height"] <= height else "new_id_hex"]
             != c["mint_destination_hex"]
@@ -1250,6 +1335,10 @@ def main(arguments: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--burns", type=Path, required=True)
     parser.add_argument("--claims", type=Path, required=True)
     parser.add_argument("--height", type=int, required=True)
+    parser.add_argument("--network-xor-definition", required=True, metavar="HEX",
+                        help="the network XOR asset definition, its UUID bytes in lowercase hex")
+    parser.add_argument("--claim-authorities", type=Path, required=True,
+                        help="the list of approved claim signers' IDs in hex; XOR mints by others are reported")
     parser.add_argument("--derived", type=Path, required=True,
                         help="the list of derived records at H")
     parser.add_argument("--derived-inventory", type=Path,
@@ -1260,6 +1349,8 @@ def main(arguments: Optional[Sequence[str]] = None) -> int:
     try:
         table = build_table(_load(parsed.burns), _load(parsed.claims), parsed.height,
                             _load(parsed.derived), _load(parsed.store),
+                            definition=parsed.network_xor_definition,
+                            authorities=_load(parsed.claim_authorities),
                             inventory=_load(parsed.derived_inventory) if parsed.derived_inventory else None)
     except InputError as error:
         print(f"sora2 claim recipient table: {error}", file=sys.stderr)

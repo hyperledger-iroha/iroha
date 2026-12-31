@@ -321,6 +321,13 @@ impl KuraBlockStore {
         if height <= self.genesis_height || height > self.height() {
             return Ok(None);
         }
+        if self
+            .kura
+            .verified_adoption()
+            .is_some_and(|a| height <= a.record().height)
+        {
+            return Err(invalid("adopted history has no current body or sync entry").into());
+        }
         let index = usize::try_from(height)
             .ok()
             .and_then(NonZeroUsize::new)
@@ -412,6 +419,16 @@ impl KuraBlockStore {
     /// Metadata or stored-result corruption, I/O, invalid authority or local resource refusal.
     /// Refusal retains the original read owner; complete codeword checks belong to body reads.
     pub fn certified(&self, height: u64) -> Result<Option<(BlockHeader, Qc)>, Attempt<io::Error>> {
+        if let Some(approved) = self
+            .kura
+            .verified_adoption()
+            .filter(|a| height == a.record().height)
+        {
+            let header = self
+                .header(height)?
+                .ok_or_else(|| invalid("missing approved decision header"))?;
+            return Ok(Some((header, approved.facts().commit_qc.clone())));
+        }
         Ok(self
             .entry(height)?
             .map(|entry| (entry.manifest.header, entry.commit_qc)))
@@ -421,6 +438,18 @@ impl KuraBlockStore {
     /// # Errors
     /// Corruption, I/O, authority or resource refusal.
     pub fn header(&self, height: u64) -> Result<Option<BlockHeader>, Attempt<io::Error>> {
+        if height > self.genesis_height
+            && self
+                .kura
+                .verified_adoption()
+                .is_some_and(|a| height <= a.record().height)
+        {
+            return self
+                .startup_headers(height, height)?
+                .and_then(|mut headers| headers.pop())
+                .map(Some)
+                .ok_or_else(|| invalid("approved header is outside the retained history").into());
+        }
         Ok(self.certified(height)?.map(|(header, _)| header))
     }
     /// The committed tip above genesis.
@@ -531,7 +560,9 @@ impl BlockStore for KuraBlockStore {
         first: u64,
         last: u64,
     ) -> Result<Option<Vec<BlockHeader>>, Attempt<io::Error>> {
-        let floor = if self.kura.has_taira_archive() {
+        let floor = if let Some(approval) = self.kura.verified_adoption() {
+            approval.record().height
+        } else if self.kura.has_taira_archive() {
             self.kura
                 .taira_archived_parent()
                 .ok_or_else(|| invalid("Taira startup lacks an audited archive boundary"))?

@@ -274,7 +274,7 @@ public enum ConnectCrypto {
         do {
             let parsed = try exactCanonicalToriiAccountAddress(accountID)
             account = parsed.address
-            canonicalAccount = try parsed.address.toI105(networkPrefix: parsed.chainDiscriminant)
+            canonicalAccount = parsed.address.toI105(networkPrefix: parsed.chainDiscriminant)
         } catch {
             throw ConnectCryptoError.invalidApprovalInput("accountID")
         }
