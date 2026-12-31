@@ -431,11 +431,10 @@ def stateWriters : List String := [
   "propose.rs::propose_block | drop(SafetyRecord.proposal);",
   "propose.rs::propose_block | SafetyRecord.proposal = move _;",
   "propose.rs::propose_block | SafetyRecord.proposal = move _;",
-  "former | drop(SafetyRecord.proposal) -> [return: bb18, unwind terminate(cleanup)];",
-  "predecessor::give_back | drop(SafetyRecord.proposal);",
-  "predecessor::give_back | drop(SafetyRecord.proposal) -> [return: bb90, unwind terminate(cleanup)];",
-  "predecessor::give_back | drop(SafetyRecord.proposal);",
-  "predecessor::give_back | drop(SafetyRecord.proposal) -> [return: bb113, unwind terminate(cleanup)];"]
+  "give_back | drop(SafetyRecord.proposal);",
+  "give_back | drop(SafetyRecord.proposal) -> [return: bb90, unwind terminate(cleanup)];",
+  "give_back | drop(SafetyRecord.proposal);",
+  "give_back | drop(SafetyRecord.proposal) -> [return: bb113, unwind terminate(cleanup)];"]
 
 /-- The `Core` methods and closures run between a decision and `accept_proposal`; none
 writes or mutably borrows `Core.view` or `Core.high_tc`. -/
