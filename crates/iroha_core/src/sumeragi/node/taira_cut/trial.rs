@@ -368,8 +368,7 @@ impl Unvoted<'_> {
                 .epoch
                 .committee
                 .iter()
-                .map(|member| member.validator.clone())
-                .collect::<Vec<_>>(),
+                .map(|member| member.validator.clone()),
         );
         let custody = self
             .state

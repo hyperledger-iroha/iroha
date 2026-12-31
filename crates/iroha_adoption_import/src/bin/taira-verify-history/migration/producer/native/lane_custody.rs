@@ -124,9 +124,7 @@ impl OldAsset {
 
 /// One stake tenure, with the JSON text of both digests before and after conversion.
 struct Tenure {
-    owner_lane: u64,
-    activation_height: u64,
-    old: [String; 2],
+    original: Bound,
     new: [String; 2],
 }
 
@@ -198,9 +196,11 @@ fn target(record: OldValidator, asset: &OldAsset, addresses: &Addresses) -> Chec
     let new = SumeragiLaneStakeBinding::from_record(&converted, &asset.convert(addresses)?)
         .map_err(|_| 1655u32)?;
     Ok(Tenure {
-        owner_lane: converted.lane_id.as_u32().into(),
-        activation_height: converted.activation_height,
-        old,
+        original: Bound {
+            owner_lane: converted.lane_id.as_u32().into(),
+            activation_height: converted.activation_height,
+            digests: old,
+        },
         new: [text(&new.validator)?, text(&new.tenure)?],
     })
 }
@@ -330,15 +330,11 @@ pub(super) fn convert(lanes: &str, stake: Stake<'_>, addresses: &Addresses) -> C
     let mut expected = Vec::new();
     let mut swaps = BTreeSet::new();
     for bound in take(&mut cell(lanes)?)? {
-        let mut matching = known.iter().filter(|tenure| {
-            tenure.owner_lane == bound.owner_lane
-                && tenure.activation_height == bound.activation_height
-                && tenure.old == bound.digests
-        });
+        let mut matching = known.iter().filter(|tenure| tenure.original == bound);
         let (Some(tenure), None) = (matching.next(), matching.next()) else {
             return Err(1656);
         };
-        swaps.extend(tenure.old.iter().zip(&tenure.new));
+        swaps.extend(tenure.original.digests.iter().zip(&tenure.new));
         expected.push(Bound {
             digests: tenure.new.clone(),
             ..bound

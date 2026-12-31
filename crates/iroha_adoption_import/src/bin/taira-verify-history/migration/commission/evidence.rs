@@ -307,23 +307,30 @@ fn indented(lines: &[String]) -> Vec<String> {
 /// group ran, and the reasons are invented.
 #[cfg(test)]
 pub(super) fn example(release: &[u8]) -> Vec<u8> {
+    use std::fmt::Write as _;
+
     let release: Release = release::decode(release).unwrap();
     let mut text = release.evidence_head();
     let digest = "a1".repeat(32);
-    let not_run: String = NAMES
-        .iter()
-        .filter(|(kind, name)| *kind == Kind::Ran && *name != "chain")
-        .map(|(_, name)| format!("not-run {name} no machine\n"))
-        .collect();
-    text.push_str(&format!(
+    writeln!(
+        text,
         "rehearsal four-seat-votes 22508 {digest} passed log={digest}\n\
          rehearsal state-conversion 22508 {digest} passed log={digest}\n\
-         ran chain passed=7 failed=0 ignored=0 log={digest}\n\
-         {not_run}\
-         reviewed-by consensus {digest}\n\
+         ran chain passed=7 failed=0 ignored=0 log={digest}"
+    )
+    .unwrap();
+    for (kind, name) in NAMES {
+        if kind == Kind::Ran && name != "chain" {
+            writeln!(text, "not-run {name} no machine").unwrap();
+        }
+    }
+    writeln!(
+        text,
+        "reviewed-by consensus {digest}\n\
          reviewed-by signing {digest}\n\
-         reviewed-by state {digest}\n"
-    ));
+         reviewed-by state {digest}"
+    )
+    .unwrap();
     text.into_bytes()
 }
 

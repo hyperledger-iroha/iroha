@@ -1,6 +1,7 @@
 //! Tests of the evidence file. Every name, count and digest in them is synthetic.
 use super::*;
 use sha2::{Digest as _, Sha256};
+use std::fmt::Write as _;
 
 fn release() -> Vec<u8> {
     release::example(0x1a, 2, 5)
@@ -10,16 +11,17 @@ fn release() -> Vec<u8> {
 /// of one group were ignored.
 fn good() -> String {
     let digest = |byte: &str| byte.repeat(32);
-    let ran: String = NAMES
-        .iter()
-        .filter(|(kind, name)| *kind == Kind::Ran && !["chain", "commission"].contains(name))
-        .map(|(_, name)| {
-            format!(
-                "ran {name} passed=1 failed=0 ignored=0 log={}\n",
+    let mut ran = String::new();
+    for (kind, name) in NAMES {
+        if kind == Kind::Ran && !matches!(name, "chain" | "commission") {
+            writeln!(
+                ran,
+                "ran {name} passed=1 failed=0 ignored=0 log={}",
                 digest("b3")
             )
-        })
-        .collect();
+            .unwrap();
+        }
+    }
     format!(
         "taira-runtime-evidence:v1\n\
          commit {}\n\
@@ -278,9 +280,10 @@ fn an_incomplete_or_long_file_is_refused() {
     let long = "x".repeat(200);
     let wide = good.replacen("four-seat-votes", &long, 1);
     assert!(refusal(&wide).contains("short text"));
-    let many: String = (0..200)
-        .map(|n| format!("not-run test-{n:03} no time\n"))
-        .collect();
+    let mut many = String::new();
+    for n in 0..200 {
+        writeln!(many, "not-run test-{n:03} no time").unwrap();
+    }
     let many = good.replacen("reviewed-by signing", &(many + "reviewed-by signing"), 1);
     assert!(refusal(&many).contains("short text"));
 

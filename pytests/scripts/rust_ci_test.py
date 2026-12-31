@@ -1324,13 +1324,42 @@ def test_supported_feature_matrix_preserves_all_current_nonmutation_features() -
         assert not {"zk-stark", "proofs-stark", "proofs-full"} & set(inventory[package]), package
     assert "sim" in inventory["iroha_sumeragi"]
     assert "test-network-disposable-broker" in inventory["irohad_lib"]
-    for command in rust_ci.commands_for_checks(tuple(sorted(inventory)), ("clippy", "doc"),
-                                               features_by_package=inventory, workspace=True):
-        assert "--workspace" in command and "-p" not in command
-        selected = set(command[command.index("--features") + 1].split(","))
-        assert selected == {f"{package}/{feature}" for package, names in inventory.items()
-                            for feature in names}
-        assert not any(feature.endswith("/mutation-testing") for feature in selected)
+    for check in ("clippy", "doc"):
+        ordinary, offline = rust_ci.commands_for_checks(
+            tuple(sorted(inventory)), (check,), features_by_package=inventory, workspace=True,
+        )
+        assert "--workspace" in ordinary and "-p" not in ordinary
+        assert "--workspace" not in offline
+        assert [offline[i + 1] for i, arg in enumerate(offline) if arg == "-p"] == [
+            "iroha_core", "iroha_adoption_import",
+        ]
+        selected = set(ordinary[ordinary.index("--features") + 1].split(","))
+        cut = set(offline[offline.index("--features") + 1].split(","))
+        assert cut == {"iroha_core/taira-cut", "iroha_adoption_import/cut-run"}
+        assert selected.isdisjoint(cut)
+        assert selected | cut == {f"{package}/{feature}" for package, names in inventory.items()
+                                  for feature in names}
+        assert not any(feature.endswith("/mutation-testing") for feature in selected | cut)
+
+
+@pytest.mark.parametrize("host", ("irohad", "irohad_lib", "iroha_test_network", "integration_tests"))
+def test_node_and_cut_diagnostics_run_separately(host: str) -> None:
+    """Exercise the cut from its owner without building the daemon with the cut source."""
+
+    ordinary, offline = rust_ci.commands_for_checks(
+        ("iroha_core", host), ("clippy",),
+        features_by_package={"iroha_core": ("taira-cut",), host: ()},
+    )
+    assert host in ordinary and "--features" not in ordinary
+    assert offline == [
+        "cargo", "clippy", "--locked", "--all-targets", "--features", "iroha_core/taira-cut",
+        "-p", "iroha_core", "--", "-D", "warnings",
+    ]
+    tooling, = rust_ci.commands_for_checks(
+        ("iroha_adoption_import",), ("doc",),
+        features_by_package={"iroha_adoption_import": ("cut-run",)},
+    )
+    assert "iroha_adoption_import/cut-run" in tooling
 
 
 def test_feature_matrix_includes_implicit_optional_and_explicit_dep_aliases(tmp_path: Path) -> None:

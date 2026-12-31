@@ -99,8 +99,8 @@ mod tests {
     use super::*;
     use crate::Hash;
     use norito::core::{
-        DecodeFromSlice, DecodeLimits, SequenceSpan, WireLayout, WireLayoutGuard,
-        serialize_to_buffer, with_decode_limits_scope,
+        DecodeFromSlice, DecodeLimits, DecodeResourceError, SequenceSpan, WireLayout,
+        WireLayoutGuard, serialize_to_buffer, with_decode_limits_scope,
     };
 
     #[test]
@@ -118,20 +118,30 @@ mod tests {
                     serialize_to_buffer(&expected, &mut bytes).unwrap();
                     let budget = AllocationBudget::new(usize::MAX);
                     let read = || ChargedMerkleTree::<()>::decode_payload(&bytes, &budget);
-                    let logical =
-                        usize::from(len) * (size_of::<SequenceSpan>() + size_of::<HashOf<()>>());
+                    // Both decoders charge the scheme and the complete framed sequence,
+                    // then each leaf payload, span and nominal destination slot.
+                    let (_, field, _) = MerkleTree::<()>::serialized_fields(&bytes).unwrap();
+                    let per_leaf =
+                        Hash::LENGTH + size_of::<SequenceSpan>() + size_of::<HashOf<()>>();
+                    let logical = size_of::<u8>() + field.len() + usize::from(len) * per_leaf;
                     let limits = |storage| {
                         DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, storage, 32)
                     };
                     let owned = || MerkleTree::<()>::decode_from_slice(&bytes);
-                    if logical > 0 {
-                        assert!(with_decode_limits_scope(limits(logical - 1), owned).is_err());
-                        assert!(matches!(
-                            with_decode_limits_scope(limits(logical - 1), read),
-                            Err(DecodeIntoError::Codec(_))
-                        ));
-                        assert_eq!(budget.reserved_bytes(), 0);
-                    }
+                    let attempted = u64::try_from(logical).unwrap();
+                    let refusal = Some(DecodeResourceError::TotalAllocationExceeded {
+                        attempted,
+                        limit: attempted - 1,
+                    });
+                    assert!(matches!(
+                        with_decode_limits_scope(limits(logical - 1), owned),
+                        Err(error) if error.decode_resource_error() == refusal
+                    ));
+                    assert!(matches!(
+                        with_decode_limits_scope(limits(logical - 1), read),
+                        Err(DecodeIntoError::Codec(error)) if error.decode_resource_error() == refusal
+                    ));
+                    assert_eq!(budget.reserved_bytes(), 0);
                     let (ordinary, used) =
                         with_decode_limits_scope(limits(logical), owned).unwrap();
                     assert_eq!(used, bytes.len());

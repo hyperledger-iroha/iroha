@@ -924,7 +924,8 @@ fn consents_collected_before_the_cut_are_verified_at_the_cut() {
     assert!(!quiet);
     assert!(report.contains("void=1 "), "{report}");
     assert!(report.contains(&void_line(11)), "{report}");
-    assert!(report.contains(&format!("address={} change=updated", address(1))));
+    let updated = format!("address={} change=updated", address(1));
+    assert_eq!(report.matches(&updated).count(), 1, "{report}");
 
     // Supplied images are read from their private directory, and only admissible ones.
     assert!(supplied(&root).unwrap().is_empty());

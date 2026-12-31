@@ -933,6 +933,14 @@ fn outside(local: &Local<'_>, signed: &[Signed]) -> Vec<String> {
 
 /// Compare two contract sets program by program, then address by address.
 fn contract_changes(before: &ContractSet, after: &ContractSet) -> Vec<String> {
+    // Report each key once, in order, even when its value changed between the two sets.
+    fn combined_keys<'a, K: Ord, V>(
+        old: &'a BTreeMap<K, V>,
+        new: &'a BTreeMap<K, V>,
+    ) -> BTreeSet<&'a K> {
+        old.keys().chain(new.keys()).collect()
+    }
+
     let programs = |set: &ContractSet| -> Stored {
         let rows = set.stored.iter().cloned();
         rows.map(|row| (row.artifact, row.program)).collect()
@@ -943,7 +951,7 @@ fn contract_changes(before: &ContractSet, after: &ContractSet) -> Vec<String> {
     };
     let mut found = Vec::new();
     let (old, new) = (programs(before), programs(after));
-    for artifact in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
+    for artifact in combined_keys(&old, &new) {
         let change = match (old.get(artifact), new.get(artifact)) {
             (None, _) => "stored",
             (_, None) => "removed",
@@ -956,7 +964,7 @@ fn contract_changes(before: &ContractSet, after: &ContractSet) -> Vec<String> {
         ));
     }
     let (old, new) = (addresses(before), addresses(after));
-    for address in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
+    for address in combined_keys(&old, &new) {
         let change = match (old.get(address), new.get(address)) {
             (None, Some(row)) => format!("added code={}", row.artifact.code_hash),
             (Some(_), None) => "removed".to_owned(),

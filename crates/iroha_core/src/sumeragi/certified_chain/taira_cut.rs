@@ -27,9 +27,9 @@ mod tests;
 ///
 /// # Errors
 /// The published tip at A is not the audited decision.
-pub(crate) fn archived_tip<'v>(
-    view: &'v (impl StateReadOnly + ?Sized),
-) -> Result<Option<&'v TairaSourceAnchorV1>, ChainReadError> {
+pub(crate) fn archived_tip(
+    view: &(impl StateReadOnly + ?Sized),
+) -> Result<Option<&TairaSourceAnchorV1>, ChainReadError> {
     let Some([_, archived]) = view.kura().taira_cut_decisions() else {
         return Ok(None);
     };
