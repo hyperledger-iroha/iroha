@@ -525,6 +525,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         literals: &[r"iroha.governance.economics.electorate.v1"],
     },
     OtherDomains {
+        usage: Use::Record,
+        reason: "Network-wide identifier of one producer's order at one facility. It commits to the facility, the producer and a producer-chosen salt, and reads no State content",
+        literals: &[r"iroha.governance.economics.order.v1"],
+    },
+    OtherDomains {
         usage: Use::Test,
         reason: "File names for the funded mandate, administration request and receipt in the shared SDK fixtures.",
         literals: &[

@@ -19,7 +19,7 @@
     "table_catalog_readers": 255,
     "commitments": 42,
     "application_accumulators": 6,
-    "classified_domain_literals": 1493,
+    "classified_domain_literals": 1494,
     "construction_users": 62,
     "state_hash_functions": 317,
     "protocol_carriers": 12,
@@ -733,6 +733,7 @@
       {"literal":"iroha.governance.economics.confirmed.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance/economics.rs":1}},
       {"literal":"iroha.governance.economics.electorate.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance/economics/authority.rs":1}},
       {"literal":"iroha.governance.economics.execute.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/producer_finance.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
+      {"literal":"iroha.governance.economics.order.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance/economics/order.rs":1}},
       {"literal":"iroha.governance.economics.v1","owner":"use:name","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1}},
       {"literal":"iroha.governance.effect_preimage.v1","owner":"use:record","sources":{"crates/iroha_data_model/src/governance_fingerprint.rs":1}},
       {"literal":"iroha.governance.parliament.anonymous.attempt.create.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/governance/anonymous_ballot/instruction.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
@@ -2254,6 +2255,9 @@
       ]},
       {"use":"record","reason":"Digest of a single constitutional electorate with its eligibility rule","literals":[
         "iroha.governance.economics.electorate.v1"
+      ]},
+      {"use":"record","reason":"Network-wide identifier of one producer's order at one facility. It commits to the facility, the producer and a producer-chosen salt, and reads no State content","literals":[
+        "iroha.governance.economics.order.v1"
       ]},
       {"use":"test","reason":"File names for the funded mandate, administration request and receipt in the shared SDK fixtures.","literals":[
         "parliament_administration_v1.nrt",
