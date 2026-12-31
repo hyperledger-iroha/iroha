@@ -7099,8 +7099,19 @@ pub(crate) mod tests {
         assert_eq!(shares[0].1.bonded, Quantity::from(900_u64));
     }
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn exiting_and_exited_validator_block_capacity_while_custody_exists() {
+        // Debug builds retain several block and transaction overlays in this fixture.
+        std::thread::Builder::new()
+            .name("validator-capacity".into())
+            .stack_size(32 * 1024 * 1024)
+            .spawn(check_validator_capacity_during_exit)
+            .expect("spawn validator capacity fixture")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn check_validator_capacity_during_exit() {
         let mut state = setup_state();
         set_epoch_length(&mut state, 3);
         let block = new_block_with_height_and_time(1, 0);

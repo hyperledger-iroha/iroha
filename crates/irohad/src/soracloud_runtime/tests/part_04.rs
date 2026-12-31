@@ -2543,13 +2543,12 @@ fn small_inrou_responses_share_one_durable_write_and_a_restart_never_undercharge
         read_inrou_durable_egress_checkpoint(&path, &durable.reporter_key_digest)
     };
     let mut writes = 0;
-    // Every write replaces the file, so it changes the inode.
-    let mut inode = fs::metadata(&path)?.ino();
     let mut respond = |bytes: u64| -> Result<u32> {
+        // Compare adjacent versions. After settle replaces the file, the next
+        // precharge can reuse the inode of the previous reservation.
+        let before = fs::metadata(&path)?.ino();
         assert_eq!(accounting.precharge(bytes)?, bytes);
-        let current = fs::metadata(&path)?.ino();
-        writes += u32::from(current != inode);
-        inode = current;
+        writes += u32::from(fs::metadata(&path)?.ino() != before);
         assert!(
             on_disk()? >= accounting.reporter_accounted_egress_bytes(),
             "a response must be covered before it is sent"
@@ -2569,7 +2568,9 @@ fn small_inrou_responses_share_one_durable_write_and_a_restart_never_undercharge
     drop(crashed);
 
     // A clean stop records the exact counter. A late session raises the file again first.
+    let reserved = fs::metadata(&path)?.ino();
     accounting.reporter.settle()?;
+    assert_ne!(fs::metadata(&path)?.ino(), reserved);
     assert_eq!(on_disk()?, sent);
     let (_, restarted) = start()?;
     assert_eq!(restarted.reporter_accounted_egress_bytes(), sent);

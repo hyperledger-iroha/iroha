@@ -419,8 +419,8 @@ jobs:
   rust_source_guards:
     name: Validate repository source guards
     runs-on: ubuntu-24.04
-    # The full guard suite exceeded 100 minutes locally; it runs alongside compilation.
-    timeout-minutes: 180
+    # The native harness can take 105 minutes before another 75 minutes of source checks.
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -657,6 +657,16 @@ jobs:
           name: compile-units-${{ matrix.lane }}
           path: target/ci/iroha-data-model-compile-units.json
           if-no-files-found: error
+      - name: Prepare a private node fixture directory
+        if: matrix.lane == 'node' || matrix.node_slice != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The SoraFS site loader checks every ancestor of a binding file.
+          # Use a private root outside the world-writable system temp directory.
+          docker exec --user 0 --workdir / iroha-core-tests \
+            install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /iroha-tmp
+          docker exec iroha-core-tests test -w /iroha-tmp
       - name: Install OpenSSH for the CLI configuration-only probe
         if: (matrix.lane == 'node' || matrix.node_slice != '') && contains(format(',{0},', matrix.packages), ',iroha_cli_lib,')
         shell: bash
@@ -670,6 +680,7 @@ jobs:
           docker exec --env CARGO_BUILD_WARNINGS=deny
           --env CI --env GITHUB_ACTIONS --env GITHUB_WORKSPACE
           --env IROHA_CLI_DIR --env NEXTEST_PROFILE --env RUSTDOCFLAGS
+          ${{ (matrix.lane == 'node' || matrix.node_slice != '') && '--env TMPDIR=/iroha-tmp' || '' }}
           iroha-core-tests
           python3 scripts/rust_ci.py run
           --packages "${{ matrix.packages }}"

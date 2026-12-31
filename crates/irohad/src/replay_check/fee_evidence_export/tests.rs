@@ -342,6 +342,17 @@ fn one_replay_exports_consecutive_windows_of_one_anchor_in_order() {
 /// this test ends at the anchor and exports no fee window.
 #[test]
 fn the_original_taira_network_opens_its_anchor_above_the_archive() {
+    // The debug fixture retains the adopted store through anchor export and proof verification.
+    std::thread::Builder::new()
+        .name("taira-fee-anchor".into())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(check_original_taira_anchor)
+        .expect("spawn Taira fee anchor fixture")
+        .join()
+        .unwrap_or_else(|failure| std::panic::resume_unwind(failure));
+}
+
+fn check_original_taira_anchor() {
     let store = AdoptedTairaStore::new(3, 3);
     store.use_fixture_committee_for_checkpoints();
     let cut = store.last_archived();

@@ -1654,6 +1654,10 @@ def test_pr_runs_every_node_slice_with_the_same_host_prerequisites() -> None:
     job = workflow.split("\n  rust_affected_swap:\n", 1)[1].split("\n  rust_privacy:", 1)[0]
     node = "matrix.lane == 'node' || matrix.node_slice != ''"
     assert f"Free space for the Rust node build\n        if: {node}" in job
+    private_root = f"Prepare a private node fixture directory\n        if: {node}"
+    assert job.index("start-core-test-container") < job.index(private_root) < job.index("Run locked affected checks")
+    assert 'install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /iroha-tmp' in job
+    assert f"({node}) && '--env TMPDIR=/iroha-tmp' || ''" in job
     assert f"if: ({node}) && contains(format(',{{0}},', matrix.packages), ',iroha_cli_lib,')" in job
     assert job.count('--node-slice "${{ matrix.node_slice }}"') == 1
     assert "fail-fast: false" in job and "startsWith(matrix.lane, 'node') && 360" in job
