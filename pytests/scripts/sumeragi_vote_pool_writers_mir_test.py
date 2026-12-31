@@ -42,7 +42,7 @@ ON_VOTE_GET = "_60 = &((*_1).54: machine::votes::Pools);"
 ON_VOTE_INSERT = "_86 = votes::<impl Core>::pool_insert(copy _1, copy _87) -> [return: bb42, unwind: bb53];"
 ADVANCE_BORROW = "_19 = &mut ((*_1).54: machine::votes::Pools);"
 ADVANCE_RETAIN = "_18 = Pools::retain_views(move _19, copy _13, move _20) -> [return: bb14, unwind continue];"
-ENTER_NEW = "_54 = Pools::new(move _55) -> [return: bb32, unwind: bb88];"
+ENTER_NEW = "_54 = Pools::new(move _55) -> [return: bb32, unwind: bb90];"
 CLOSURE_RANGE = "_6 = std::ops::RangeInclusive::<u64>::new(move _7, move _8) -> [return: bb1, unwind continue];"
 
 
@@ -88,7 +88,7 @@ def test_inventory(gate, reducer_mir):
     (ON_VOTE, ON_VOTE_INSERT, ON_VOTE_INSERT + "\n        _999 = votes::<impl Core>::pool_insert as for<'a, 'b> "
      "fn(&'a mut Core, &'b Vote) (PointerCoercion(ReifyFnPointer, Implicit));"),
     # `enter_height` installs a pool that is not fresh.
-    (ENTER, ENTER_NEW, "_54 = <Pools as std::clone::Clone>::clone(move _55) -> [return: bb32, unwind: bb88];"),
+    (ENTER, ENTER_NEW, ENTER_NEW.replace("Pools::new", "<Pools as std::clone::Clone>::clone")),
     # The retain predicate writes the retained value.
     (RETAIN_CLOSURE, CLOSURE_RANGE, "_99 = std::vec::Vec::<std::option::Option<Vote>>::clear(copy _3) "
      "-> [return: bb3, unwind continue];\n    }\n\n    bb3: {\n        " + CLOSURE_RANGE),
