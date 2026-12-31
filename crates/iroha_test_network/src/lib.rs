@@ -3968,7 +3968,10 @@ impl Network {
         info!(%height, "network sync height");
         Ok(self)
     }
-    pub async fn ensure_blocks_with<F: Fn(BlockHeight) -> bool>(&self, f: F) -> Result<&Self> {
+    pub async fn ensure_blocks_with<F>(&self, f: F) -> Result<&Self>
+    where
+        F: Fn(BlockHeight) -> bool + Send + Sync,
+    {
         let running_peers: Vec<_> = self.all_peers().filter(|peer| peer.is_running()).collect();
         if running_peers.is_empty() {
             return Ok(self);
@@ -12226,7 +12229,7 @@ mod tests {
         ) {
             return;
         }
-        let network = NetworkBuilder::new().build();
+        let network = build_with_isolated_permit_async(NetworkBuilder::new()).await;
         let peer = network
             .peers()
             .first()
@@ -12956,7 +12959,7 @@ mod tests {
     #[test]
     fn canonical_genesis_bytes_roundtrip_signed_block() {
         init_instruction_registry();
-        let network = NetworkBuilder::new().build();
+        let network = build_with_isolated_permit(NetworkBuilder::new());
         let genesis = network.genesis();
         println!(
             "GENESIS contains {} transactions",
@@ -14567,7 +14570,7 @@ mod tests {
     }
     #[test]
     fn config_layers_allow_local_preauth_bypass() {
-        let network = NetworkBuilder::new().build();
+        let network = build_with_isolated_permit(NetworkBuilder::new());
         let layers: Vec<_> = network.config_layers().collect();
         let allowlist = layers
             .iter()
@@ -14928,7 +14931,7 @@ mod tests {
     }
     #[test]
     fn default_network_has_no_da_toggle() {
-        let network = NetworkBuilder::new().build();
+        let network = build_with_isolated_permit(NetworkBuilder::new());
         assert!(
             network.config_layers().all(|layer| get_nested_value(
                 &layer,
@@ -15135,7 +15138,7 @@ mod tests {
     }
     #[test]
     fn default_builder_omits_retired_da_parameter() {
-        let network = NetworkBuilder::new().build();
+        let network = build_with_isolated_permit(NetworkBuilder::new());
         let has_sumeragi_parameter = network.genesis_isi().iter().flatten().any(|instruction| {
             instruction
                 .as_any()
@@ -15242,10 +15245,11 @@ mod tests {
     fn permissioned_builder_rejects_npos_snapshot() {
         let parameter =
             Parameter::Custom(SumeragiNposParameters::default().into_custom_parameter());
-        let _ = NetworkBuilder::new()
-            .with_permissioned_consensus()
-            .with_genesis_instruction(SetParameter::new(parameter))
-            .build();
+        let _ = build_with_isolated_permit(
+            NetworkBuilder::new()
+                .with_permissioned_consensus()
+                .with_genesis_instruction(SetParameter::new(parameter)),
+        );
     }
     fn genesis_account_registration_count(network: &Network, account_id: &AccountId) -> usize {
         network
@@ -15479,11 +15483,12 @@ mod tests {
     fn npos_bootstrap_adds_validator_instructions() {
         init_instruction_registry();
         let stake_amount = SumeragiNposParameters::default().min_self_bond().clone();
-        let network = NetworkBuilder::new()
-            .with_peers(4)
-            .with_auto_populated_trusted_peers()
-            .with_npos_genesis_bootstrap(stake_amount)
-            .build();
+        let network = build_with_isolated_permit(
+            NetworkBuilder::new()
+                .with_peers(4)
+                .with_auto_populated_trusted_peers()
+                .with_npos_genesis_bootstrap(stake_amount),
+        );
         assert_eq!(
             network.consensus_bootstrap_profile().mode_tag,
             NPOS_TAG,
@@ -15827,11 +15832,12 @@ mod tests {
     #[test]
     fn npos_bootstrap_authors_stake_accounts_in_original_policy() {
         let stake_amount = SumeragiNposParameters::default().min_self_bond().clone();
-        let network = NetworkBuilder::new()
-            .with_peers(4)
-            .with_auto_populated_trusted_peers()
-            .with_npos_genesis_bootstrap(stake_amount)
-            .build();
+        let network = build_with_isolated_permit(
+            NetworkBuilder::new()
+                .with_peers(4)
+                .with_auto_populated_trusted_peers()
+                .with_npos_genesis_bootstrap(stake_amount),
+        );
         let mut merged = Table::new();
         for layer in network.config_layers() {
             merge_tables(&mut merged, layer.as_ref());
@@ -15862,11 +15868,12 @@ mod tests {
     #[test]
     fn npos_bootstrap_seeds_default_fee_asset_for_runtime_signers() {
         init_instruction_registry();
-        let network = NetworkBuilder::new()
-            .with_peers(4)
-            .with_auto_populated_trusted_peers()
-            .with_npos_consensus()
-            .build();
+        let network = build_with_isolated_permit(
+            NetworkBuilder::new()
+                .with_peers(4)
+                .with_auto_populated_trusted_peers()
+                .with_npos_consensus(),
+        );
         let genesis = network.genesis();
         let fee_asset_definition_id: AssetDefinitionId = defaults::nexus::fees::fee_asset_id()
             .parse()
@@ -17053,7 +17060,7 @@ mod tests {
     #[test]
     fn genesis_roundtrip_decodes() {
         init_instruction_registry();
-        let network = NetworkBuilder::new().build();
+        let network = build_with_isolated_permit(NetworkBuilder::new());
         let block = network.genesis();
         let framed = block.0.encode_wire().expect("encode versioned genesis");
         if let Ok(dump_path) = env::var("IROHA_TEST_DUMP_GENESIS") {
@@ -17573,7 +17580,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn shared_genesis_preparation_precedes_all_peer_configs_and_keeps_async_progress()
     -> Result<()> {
-        let network = NetworkBuilder::new().with_peers(4).build();
+        let network = build_with_isolated_permit_async(NetworkBuilder::new().with_peers(4)).await;
         let genesis = network.genesis();
         let expected = genesis.0.encode_wire()?;
         let async_thread = std::thread::current().id();
@@ -17633,7 +17640,7 @@ mod tests {
     #[tokio::test]
     async fn service_restart_requires_every_retained_genesis_and_prepares_no_fresh_copy()
     -> Result<()> {
-        let network = NetworkBuilder::new().with_peers(4).build();
+        let network = build_with_isolated_permit_async(NetworkBuilder::new().with_peers(4)).await;
         let initial = network
             .prepare_start_genesis(None)
             .await?
@@ -17659,7 +17666,7 @@ mod tests {
 
     #[tokio::test]
     async fn shared_genesis_preparation_error_never_publishes_bytes() -> Result<()> {
-        let network = NetworkBuilder::new().with_peers(4).build();
+        let network = build_with_isolated_permit_async(NetworkBuilder::new().with_peers(4)).await;
         let prepared = PreparedPeerGenesis::prepare_with_encoder(network.genesis(), |_| {
             Err(eyre!("canonical genesis preparation fixture failure"))
         })
@@ -17680,7 +17687,7 @@ mod tests {
     #[tokio::test]
     async fn peer_run_configs_reuse_exact_genesis_expected_hash_without_hashing_restart_artifact()
     -> Result<()> {
-        let network = NetworkBuilder::new().with_peers(4).build();
+        let network = build_with_isolated_permit_async(NetworkBuilder::new().with_peers(4)).await;
         let peer = network.peers()[0].clone();
         let genesis = network.genesis();
         let expected_hash = genesis.0.hash();

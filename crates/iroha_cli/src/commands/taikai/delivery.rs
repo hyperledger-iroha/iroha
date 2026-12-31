@@ -16,7 +16,6 @@ use iroha_data_model::da::ingest::{
 };
 use norito::codec::{Decode, Encode};
 use std::{
-    collections::BTreeMap,
     sync::{Condvar, Mutex, MutexGuard, PoisonError, mpsc::Sender},
     time::Instant,
 };
@@ -39,7 +38,9 @@ pub(super) struct Progress {
     pub(super) summary: Option<ReservedSummary>,
     /// Enough operators hold the fragment and its own watcher has reported it.
     pub(super) recorded: bool,
-    pins: BTreeMap<u32, Pin>,
+    /// Sorted by operator. A decoded map would charge eleven slots of the largest pin for one
+    /// short entry. One lagging operator would then exhaust the cursor's decode budget.
+    pins: Vec<(u32, Pin)>,
 }
 
 /// How far one operator has come. Every step is durable before the next one begins.
@@ -103,12 +104,29 @@ impl Progress {
             issued_at,
             summary: None,
             recorded: false,
-            pins: BTreeMap::new(),
+            pins: Vec::new(),
+        }
+    }
+
+    fn pin(&self, index: u32) -> Option<&Pin> {
+        let position = self
+            .pins
+            .binary_search_by_key(&index, |(operator, _)| *operator);
+        position.ok().map(|position| &self.pins[position].1)
+    }
+
+    fn set_pin(&mut self, index: u32, pin: Pin) {
+        match self
+            .pins
+            .binary_search_by_key(&index, |(operator, _)| *operator)
+        {
+            Ok(position) => self.pins[position].1 = pin,
+            Err(position) => self.pins.insert(position, (index, pin)),
         }
     }
 
     pub(super) fn captured(&self, index: u32) -> Option<CapturedPin> {
-        match self.pins.get(&index) {
+        match self.pin(index) {
             Some(Pin::Captured(pin)) => Some(*pin),
             _ => None,
         }
@@ -116,14 +134,28 @@ impl Progress {
 
     /// Whether this operator has at least proposed a pin for the fragment.
     pub(super) fn answered(&self, index: u32) -> bool {
-        self.pins.contains_key(&index)
+        self.pin(index).is_some()
+    }
+
+    /// A fragment whose evidence from each of `operators` is on disk.
+    #[cfg(test)]
+    pub(super) fn held_by(mut self, operators: std::ops::Range<u32>) -> Self {
+        let pin = CapturedPin {
+            source_expires_at_unix: self.issued_at,
+            acknowledged_unix_ms: self.issued_at,
+        };
+        for index in operators.rev() {
+            self.set_pin(index, Pin::Captured(pin));
+        }
+        self
     }
 
     /// Operators whose verified evidence is on disk.
     pub(super) fn held(&self) -> impl Iterator<Item = (u32, CapturedPin)> + '_ {
-        self.pins
-            .keys()
-            .filter_map(|index| Some((*index, self.captured(*index)?)))
+        self.pins.iter().filter_map(|(index, pin)| match pin {
+            Pin::Captured(pin) => Some((*index, *pin)),
+            _ => None,
+        })
     }
 }
 
@@ -178,7 +210,7 @@ impl PublisherJournal {
                         *sequence,
                         progress.media_sequence,
                         progress.issued_at,
-                        progress.pins.get(&index).cloned(),
+                        progress.pin(index).cloned(),
                     )
                 })
             });
@@ -220,7 +252,7 @@ impl PublisherJournal {
         // If this operator was detached in between, its evidence stays and changes nothing.
         self.update(|cursor| {
             if let Ok(progress) = cursor.progress(sequence) {
-                progress.pins.insert(
+                progress.set_pin(
                     index,
                     Pin::Captured(CapturedPin {
                         source_expires_at_unix: expires,
@@ -267,10 +299,8 @@ impl PublisherJournal {
             );
             let signed = authorized.pin_scope_signatures[0].clone();
             self.update(|cursor| {
-                cursor
-                    .progress(sequence)?
-                    .pins
-                    .insert(index, Pin::Witnessed(signed.clone()));
+                let progress = cursor.progress(sequence)?;
+                progress.set_pin(index, Pin::Witnessed(signed.clone()));
                 Ok(())
             })?;
             witness = Some(signed);
@@ -288,10 +318,8 @@ impl PublisherJournal {
                 .try_into()?,
         };
         self.update(|cursor| {
-            cursor
-                .progress(sequence)?
-                .pins
-                .insert(index, Pin::Acknowledged(completed.clone()));
+            let progress = cursor.progress(sequence)?;
+            progress.set_pin(index, Pin::Acknowledged(completed.clone()));
             Ok(())
         })?;
         Ok(completed)

@@ -287,6 +287,9 @@ fn abort_partial_then_complete(
         );
     }
 
+    // Every lock plane is empty again. The next Prepare changes only the voters' own planes.
+    let unregistered = wait_for_converged_fault_state_snapshot(case.network, "abort-second")?;
+
     // The released note now reaches a complete barrier, registration and Commit.
     let barrier = client.prepare_private_settlement_bundle_v1(
         &matrix,
@@ -295,7 +298,6 @@ fn abort_partial_then_complete(
         &second.deltas,
     )?;
     verify_prepare_barrier_in_harness(&second.manifest, &second.authorities, &barrier)?;
-    let unregistered = wait_for_converged_fault_state_snapshot(case.network, "abort-second")?;
     let registration =
         client.build_private_settlement_prepare_registration_request_v1(&barrier, allowance()?)?;
     client.submit_private_settlement_bundle_v1(&registration)?;
@@ -305,7 +307,7 @@ fn abort_partial_then_complete(
     )?;
     let held = wait_for_smoke_prepare_registration(case.network, &unregistered, 2)?;
     expiry::require_held(
-        &before,
+        &unregistered,
         &held,
         &held,
         registered.block_header.height().get(),

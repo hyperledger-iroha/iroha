@@ -161,7 +161,7 @@ pub(in crate::da) fn page(
             };
             // An earlier fragment may have been published since its probe, and the page
             // must not step over it.
-            for sequence in passed.drain(..) {
+            for sequence in std::mem::take(&mut passed) {
                 found.extend(readable(sequence)?.map(|fragment| (sequence, fragment)));
             }
             found.push_back((sequence, fragment));

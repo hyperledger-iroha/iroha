@@ -528,9 +528,9 @@ async fn receive_low<T>(receiver: &mut mpsc::Receiver<T>) -> (Option<T>, bool) {
 /// Consume an idle tick without winning the actor select. Polling the timer
 /// and checking externally mutable owners on every tick still detects a
 /// completed peer task or a closed subscriber while no other input arrives.
-async fn next_retry_tick<T: Pload>(
+async fn next_retry_tick<T: Pload + Sync>(
     interval: &mut tokio::time::Interval,
-    has_backlog: impl Fn() -> bool,
+    has_backlog: impl Fn() -> bool + Send,
     peers: &[AbortOnDropTask],
     subscribers: &[Subscriber<T>],
 ) {

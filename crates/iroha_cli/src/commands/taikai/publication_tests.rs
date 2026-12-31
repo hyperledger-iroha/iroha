@@ -2219,6 +2219,40 @@ fn summary_reservation_rejects_replacement_and_truncation_without_writing() -> R
 }
 
 #[test]
+fn a_cursor_with_a_long_backlog_can_be_read_again() -> Result<()> {
+    let tmp = tempdir();
+    let config = crate::fallback_config();
+    let mut args = signed_args(tmp.path(), "main");
+    args.da_journal_dir = Some(tmp.path().join("journal"));
+    let options = PublicationOptions::new(&args)?;
+    let layout = IngestOutputLayout::new(Some(tmp.path().join("out")))?;
+    let journal = PublisherJournal::open(&options, &config, &layout)?;
+    // One operator lags behind one other or behind the largest possible number of others.
+    let (backlog, operators) = (u64::try_from(2 * MAX_BACKLOG)?, u32::try_from(MAX_MIRRORS)?);
+    for (waiting, operators) in [(1, 1), (32, 1), (backlog, 1), (backlog, operators)] {
+        let (lock, mut cursor) = journal.locked()?;
+        cursor.backlog = (0..waiting)
+            .map(|sequence| {
+                (
+                    sequence,
+                    Progress::new("main", sequence, 1).held_by(0..operators),
+                )
+            })
+            .collect();
+        journal.save(&lock, &cursor)?;
+        drop(lock);
+        let complete = journal.read(|saved| {
+            let entries = saved.backlog.values();
+            let all =
+                |progress: &&Progress| progress.held().map(|(index, _)| index).eq(0..operators);
+            entries.filter(all).count()
+        })?;
+        assert_eq!(u64::try_from(complete)?, waiting);
+    }
+    Ok(())
+}
+
+#[test]
 fn corrupt_or_misdirected_publication_state_cannot_restart_the_da_sequence() -> Result<()> {
     let tmp = tempdir();
     let config = crate::fallback_config();

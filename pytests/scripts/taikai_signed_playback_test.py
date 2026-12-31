@@ -184,7 +184,10 @@ def _play_surviving_shards(root: Path, opening: str, publisher: str) -> None:
             row = json.loads(line)
             shards = root / "inventory" / row["storage_ticket"]
             chunks = json.loads(Path(row["da_manifest_json"]).read_text())["chunks"]
-            assert len(list(shards.glob("chunk_*.bin"))) == len(chunks) - 1
+            # One data shard was withheld. Recovery then reads one parity shard and no more.
+            names = {path.name for path in shards.glob("chunk_*.bin")}
+            parity = {f"chunk_{chunk['index']:05}.bin" for chunk in chunks if chunk["parity"]}
+            assert len(names & parity) == 1 and len(names - parity) == len(chunks) - len(parity) - 1
             missing = root / f"missing-{row['storage_ticket']}.car"
             assert not missing.exists()
             cmd.extend(_segment(dict(row, car=str(missing), shards=str(shards))))

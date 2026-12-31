@@ -1359,7 +1359,7 @@ mod tests {
                     } else {
                         at = visit(text, at, path, edits.as_deref_mut());
                     }
-                    first.get_or_insert(row..at + usize::from(bytes[at] == b','));
+                    first.get_or_insert_with(|| row..at + usize::from(bytes[at] == b','));
                 }
                 // Children come first, so a table loses a row and not its undo image.
                 if let (Some(edits), Some(row)) = (edits, first)

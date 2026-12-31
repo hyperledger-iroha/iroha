@@ -444,7 +444,8 @@ fn servicing_remains_executable_without_admitting_new_custody() {
         .find(|b| b.wire_id == ExecuteEconomicOperationV1::WIRE_ID)
         .unwrap();
     let civic = |action: Civic| Action::Civic(frame(&action).expect("civic action"));
-    for (action, expected) in [
+    // One action exceeds a kilobyte: keep the table on the heap.
+    for (action, expected) in vec![
         (Action::FundAdministration, None),
         (civic(Civic::Subscribe(1)), None),
         (civic(Civic::FundInvestigations(30)), None),

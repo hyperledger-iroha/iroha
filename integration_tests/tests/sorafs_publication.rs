@@ -1258,7 +1258,9 @@ async fn play_recording(
             .send()
             .await?
             .error_for_status()?;
-        let playlist = path.ends_with(".m3u8");
+        let playlist = std::path::Path::new(&path)
+            .extension()
+            .is_some_and(|extension| extension == "m3u8");
         let expected = if playlist {
             "application/vnd.apple.mpegurl"
         } else {

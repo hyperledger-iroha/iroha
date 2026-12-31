@@ -652,10 +652,14 @@ impl Watch<'_> {
 
     /// The latest reason of every operator that does not accept fragments.
     fn reasons(&self) -> String {
-        self.retrying
-            .iter()
-            .map(|(index, reason)| format!("; {}: {reason}", self.operator(*index)))
-            .collect()
+        use std::fmt::Write as _;
+
+        let mut reasons = String::new();
+        for (index, reason) in &self.retrying {
+            // Writing to a string cannot fail.
+            let _ = write!(reasons, "; {}: {reason}", self.operator(*index));
+        }
+        reasons
     }
 
     /// Give operators that fell behind the same time to receive what was already published.
