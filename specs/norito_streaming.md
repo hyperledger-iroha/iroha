@@ -158,6 +158,32 @@ following links, reads at most the ciphertext ceiling plus one byte, and handles
 the temporary and main candidates sequentially; an unusable temporary candidate
 is dropped before the main file is read. Persistence enforces the same entry,
 field, plaintext, and ciphertext ceilings before replacing the durable file.
+The node holds at most the same 4,096 viewer-plus-publisher sessions in memory,
+so every session fits in the snapshot. A session enters the table only after
+the frame or local request that opens it has been accepted, and peers that
+hold a session are always served. At the ceiling a new session retires the one
+that has gone longest without an accepted frame or local request. A session is
+protected from retirement when both hold: its peer is connected to the node,
+and its last accepted frame or local request is less than 5 minutes old, the
+rekey period. When every held session is protected, the new peer is refused
+with `SessionLimitReached`. A session that has been idle for 5 minutes is
+retired before any that has not, so the connection decides only when every
+held session was active within 5 minutes: then the idlest session of a peer
+that is not connected makes room, where the new peer would otherwise be
+refused. A peer that reaches the node only through a relay hub is not
+connected to it, and its session is not protected, because the node does not
+bound how many identities a hub forwards. The node
+therefore protects at most two sessions for each connection it admits
+(`network.max_total_connections`), however many identities opened a session
+before. A retired peer opens a new session with its next
+`KeyUpdate` and negotiates its capabilities again. The snapshot does not record
+when a session was last active, so a restored session counts as idle until it
+accepts a frame or local request and is retired before any other.
+The snapshot is rewritten after a `KeyUpdate` or `ContentKeyUpdate` is accepted
+or built and after capabilities are recorded; feedback frames do not rewrite
+it. On the node's runtime the write runs on a blocking thread, one write at a
+time and at most one per second; a crash can lose the session changes of the
+last second, and the node then restores the snapshot before them.
 - Deterministic session lifecycle — `StreamingSession::snapshot_state` persists `{session_id,
   key_counter, sts_root}` together with the negotiated suite, optional Kyber fingerprints, and the
   cadence tracker so restarts can resume without replaying earlier `KeyUpdate` frames. Restores
@@ -321,7 +347,8 @@ captures the key points so implementers can line them up with the codec spec.
   feedback snapshots. The first accepted `FeedbackHint` or `ReceiverReport`
   binds the feedback state to that `stream_id`; later feedback frames carrying a
   different stream id are rejected before counters, EWMA loss, parity, or
-  snapshot-visible fields are updated.
+  snapshot-visible fields are updated. A feedback frame from a peer that holds
+  no session is refused with `UnknownSession` and creates none.
 - The runtime records this parity inside `StreamingSession` snapshots so the
   `ManifestPublisher` (`iroha_core::streaming::ManifestPublisher`) can call
   `StreamingHandle::populate_manifest(peer_id, manifest, feedback_hint_frame)`

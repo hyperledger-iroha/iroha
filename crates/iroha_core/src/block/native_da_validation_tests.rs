@@ -953,6 +953,92 @@ fn native_da_relay_rejects_stale_cursors_and_reclaims_retired_epochs() {
 /// a witness that cannot authorize the owner is refused before any signature work. With every
 /// verifier present, block validation hands each witness to verification once. The probe
 /// stands in for a node lacking the verifier.
+/// A validator of the route receives the same pending pair on every relay tick, from every
+/// peer that holds it. Only the first copy is verified. A copy that settled or lost its
+/// authority is not pending, and a local submission always runs every check.
+#[test]
+fn native_da_relay_acknowledges_a_pending_pair_without_verifying_it_again() {
+    use crate::da::witness_probe::Watch;
+    let missing = iroha_crypto::UnsupportedImplementation {
+        algorithm: iroha_crypto::Algorithm::Ed25519,
+        operation: iroha_crypto::CryptoOperation::VerifySignature,
+    };
+    let mut fixture = NativeValidationFixture::new();
+    fixture.install_da_policy();
+    let state = Arc::clone(fixture.chain.state());
+    let intent = fixture.pin_intent(
+        LaneId::SINGLE,
+        1,
+        1,
+        StorageTicketId::new([0x91; 32]),
+        ManifestDigest::new([0x92; 32]),
+    );
+    let record = crate::da::test_pin_commitment(
+        &intent.authorization,
+        intent.storage_ticket,
+        intent.manifest_hash,
+    );
+    let local = fixture
+        .chain
+        .committed(fixture.chain.height())
+        .commitment()
+        .schedule
+        .current
+        .committee[0]
+        .validator
+        .clone();
+    let frame = crate::da::proposal_queue::relay_bytes_for_test(&record, &intent);
+    let relay = || state.accept_relayed_da_proposal_candidate(&local, &frame);
+    {
+        let watch = Watch::new(None);
+        relay().unwrap();
+        let first = watch.verified();
+        assert!(first > 0, "the first copy is verified");
+        relay().unwrap();
+        assert_eq!(watch.verified(), first, "the resend verifies nothing");
+        state
+            .enqueue_da_proposal_candidate(&record, &intent)
+            .unwrap();
+        assert_eq!(
+            watch.verified(),
+            2 * first,
+            "a local submission is verified in full"
+        );
+    }
+    assert_eq!(
+        crate::da::proposal_queue::pending_after_sweep(&state),
+        vec![record.clone()]
+    );
+    // A resend does not depend on what this build can verify; a pair that is not pending does.
+    let watch = Watch::new(Some(missing));
+    relay().unwrap();
+    assert_eq!(watch.verified(), 0);
+    let other = fixture.pin_intent(
+        LaneId::SINGLE,
+        1,
+        2,
+        StorageTicketId::new([0x93; 32]),
+        ManifestDigest::new([0x94; 32]),
+    );
+    let other_record = crate::da::test_pin_commitment(
+        &other.authorization,
+        other.storage_ticket,
+        other.manifest_hash,
+    );
+    let other_frame = crate::da::proposal_queue::relay_bytes_for_test(&other_record, &other);
+    assert!(
+        state
+            .accept_relayed_da_proposal_candidate(&local, &other_frame)
+            .is_err()
+    );
+    assert!(watch.verified() > 0);
+    drop(watch);
+    assert_eq!(
+        crate::da::proposal_queue::pending_after_sweep(&state),
+        vec![record]
+    );
+}
+
 #[test]
 fn native_validation_defers_an_unverifiable_pin_witness_unless_a_da_check_refuses() {
     use crate::da::witness_probe::Watch;

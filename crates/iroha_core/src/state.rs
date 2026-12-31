@@ -355,6 +355,8 @@ mod acquisition_fixture_tests;
 pub(crate) const MAX_AXT_SPEND_FRAME_BYTES_V1: usize = 4 * 1024 * 1024;
 mod axt_source_transfer;
 pub use axt_source_transfer::FinalizedAxtSourceTransferErrorV1;
+#[cfg(any(test, feature = "iroha-core-tests"))]
+pub use axt_source_transfer::ordinary::positive::prove_axt_transfers_for_testing;
 mod axt_spend_issuer;
 mod block_proofs;
 mod bounded_authority;
@@ -30447,10 +30449,7 @@ impl State {
             }
         }
         self.validate_kaigi_custody()?;
-        crate::smartcontracts::isi::producer_finance::validate_restore(
-            &self.world.view(),
-            &self.network_id,
-        )?;
+        self.validate_economic_custody()?;
         self.validate_private_swap_network_binding()?;
         self.validate_musubi_pin_outbox_high_waters()?;
         let leases = self.world.vpn_leases.view();
@@ -30484,10 +30483,7 @@ impl State {
         let kaigi_retained_timestamp_ceiling = self.latest_block_creation_time_ms_fast();
         self.rebuild_kaigi_dependency_layers(kaigi_retained_timestamp_ceiling)?;
         self.validate_kaigi_custody()?;
-        crate::smartcontracts::isi::producer_finance::validate_restore(
-            &self.world.view(),
-            &self.network_id,
-        )?;
+        self.validate_economic_custody()?;
         self.validate_private_swap_network_binding()?;
         if emergency_fast {
             iroha_logger::warn!(
@@ -30528,6 +30524,18 @@ impl State {
         crate::smartcontracts::isi::kaigi::settlement::validate_restored_kaigi_custody(
             &self.world.view(),
             &self.network_id,
+        )
+    }
+
+    /// Reconcile economic obligations at the authenticated block-hash journal tip.
+    fn validate_economic_custody(&self) -> core::result::Result<(), String> {
+        let height = u64::try_from(self.committed_height())
+            .map_err(|_| "economic restore height exceeds u64".to_owned())?;
+        crate::smartcontracts::isi::producer_finance::validate_restore(
+            &self.world.view(),
+            &self.network_id,
+            height,
+            self.latest_block_creation_time_ms_fast(),
         )
     }
 
@@ -43403,7 +43411,10 @@ mod state_view_lock_tests {
                     let found = state.any_active_soracloud_route(|_| panic!("no deployments"));
                     let _ = tx.send(found);
                 });
-                assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(false));
+                assert_eq!(
+                    rx.recv_timeout(crate::unit_test_support::HANG_LIMIT),
+                    Ok(false)
+                );
             });
         });
     }
@@ -43434,7 +43445,7 @@ mod state_view_lock_tests {
         drop(_generation_guard_notice);
         assert!(
             done_rx
-                .recv_timeout(Duration::from_secs(1))
+                .recv_timeout(crate::unit_test_support::HANG_LIMIT)
                 .expect("view should complete after generation guard drops"),
             "state view should expose the committed empty peer set"
         );
@@ -44694,7 +44705,7 @@ mod tiered_snapshot_diff_tests {
         // signed input and certified result, to the new process-local frontier.
         replay.commit(Vec::new());
         assert_eq!(replay.height(), required_height);
-        tokio::time::timeout(Duration::from_secs(1), wait)
+        tokio::time::timeout(crate::unit_test_support::HANG_LIMIT, wait)
             .await
             .expect("restored State must initialize a fresh process-local publication owner");
     }

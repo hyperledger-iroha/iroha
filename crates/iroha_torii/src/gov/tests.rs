@@ -3389,7 +3389,7 @@ async fn generic_parliament_drafts_refuse_a_valid_economic_motion() {
                 funded_alternative: [10; 32],
                 challenges: [11; 32],
                 electorate_review: [12; 32],
-                electorate: [13; 32],
+                round: 0,
                 interval_ms: 100,
                 notice_ms: 20,
             }),

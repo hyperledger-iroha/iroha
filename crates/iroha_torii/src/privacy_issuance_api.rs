@@ -720,9 +720,9 @@ fn bind_authenticated_issue_and_acquire_validation_lease_v1(
     BootleLanternIssuanceApiErrorV1,
 > {
     let principal = authentication?;
-    if !constant_time_equal_32_v1(
-        authorization.requester_authorization_digest(),
-        principal.principal_digest,
+    if !iroha_crypto::constant_time_eq(
+        &authorization.requester_authorization_digest(),
+        &principal.principal_digest,
     ) || authorization.issued_at_height() == 0
         || authorization.issued_at_height() > committed_height
         || authorization.expires_at_height() < authorization.issued_at_height()
@@ -1066,7 +1066,7 @@ fn issue_registered_request_v1(
         current_height,
     )
     .map_err(map_public_request_error_v1)?;
-    if !constant_time_equal_32_v1(locally_validated_digest, request_digest) {
+    if !iroha_crypto::constant_time_eq(&locally_validated_digest, &request_digest) {
         return Err(BootleLanternIssuanceApiErrorV1::InvalidRequest);
     }
     current_height = guard.assert_current(
@@ -1091,7 +1091,7 @@ fn issue_registered_request_v1(
         Some(authorization.expires_at_height()),
         principal_expires_at_height,
     )?;
-    if !constant_time_equal_32_v1(provider_validated_digest, request_digest) {
+    if !iroha_crypto::constant_time_eq(&provider_validated_digest, &request_digest) {
         return Err(BootleLanternIssuanceApiErrorV1::ProviderUnavailable);
     }
     current_height = guard.assert_current(
@@ -1389,13 +1389,6 @@ fn hash_frame_v1(hasher: &mut Sha256, value: &[u8]) -> Result<(), BootleLanternI
     hasher.update(value);
     Ok(())
 }
-fn constant_time_equal_32_v1(left: [u8; 32], right: [u8; 32]) -> bool {
-    let mut difference = 0_u8;
-    for index in 0..32 {
-        difference |= left[index] ^ right[index];
-    }
-    difference == 0
-}
 fn validate_authenticated_principal_v1(
     principal: BootleLanternIssuanceAuthenticatedPrincipalV1,
     committed_height: u64,
@@ -1418,7 +1411,7 @@ fn validate_authorization_output_fields_v1(
     expected_issued_at_height: u64,
     expected_expires_at_height: u64,
 ) -> Result<(), BootleLanternIssuanceApiErrorV1> {
-    if !constant_time_equal_32_v1(actual_principal_digest, expected_principal_digest)
+    if !iroha_crypto::constant_time_eq(&actual_principal_digest, &expected_principal_digest)
         || actual_issued_at_height != expected_issued_at_height
         || actual_expires_at_height != expected_expires_at_height
     {
@@ -1919,7 +1912,6 @@ mod tests {
             atomic::{AtomicBool, AtomicUsize, Ordering},
             mpsc,
         },
-        time::Duration,
     };
     fn raw(byte: u8) -> [u8; 32] {
         [byte; 32]
@@ -3178,7 +3170,7 @@ iroha_core_privacy::privacy_engines::bootle_lantern::issuer::BootleLanternIssuan
             "request cancellation must not detach capacity from running crypto"
         );
         release_tx.send(()).expect("release blocking operation");
-        let _reacquired = tokio::time::timeout(Duration::from_secs(30), async {
+        let _reacquired = tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
             loop {
                 match admission.try_acquire_global() {
                     Ok(permit) => break permit,

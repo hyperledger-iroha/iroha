@@ -447,7 +447,7 @@ async fn taikai_anchor_independent_fragments_reach_the_receiver_concurrently() {
         peak: AtomicUsize::new(0),
     };
     tokio::time::timeout(
-        Duration::from_secs(20),
+        crate::test_utils::HANG_LIMIT,
         process_batch(&spool, &taikai_anchor_config(None), &sender),
     )
     .await

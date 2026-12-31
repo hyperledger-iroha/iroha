@@ -715,7 +715,7 @@ fn canonical_summary_read_does_not_acquire_unrelated_world_publication() {
             scope.spawn(move || {
                 let _ = sender.send(state.read_canonical_history_block(height, &owner));
             });
-            receiver.recv_timeout(std::time::Duration::from_secs(2))
+            receiver.recv_timeout(crate::unit_test_support::HANG_LIMIT)
         })
     });
     let block = completed

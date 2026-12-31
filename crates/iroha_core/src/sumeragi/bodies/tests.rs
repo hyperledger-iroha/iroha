@@ -677,12 +677,14 @@ fn prune_during_child_validation<T>(
     height: u64,
     read: impl FnOnce() -> T,
 ) -> (T, bool) {
-    use std::{sync::mpsc, time::Duration};
+    use std::sync::mpsc;
 
     let (start_tx, start_rx) = mpsc::sync_channel(0);
     let (observed_tx, observed_rx) = mpsc::sync_channel(0);
     let worker = std::thread::spawn(move || {
-        start_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        start_rx
+            .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+            .unwrap();
         let probe = File::open(store.dir().join(LOCK_NAME)).unwrap();
         let blocked = match probe.try_lock() {
             Ok(()) => false,
@@ -702,7 +704,9 @@ fn prune_during_child_validation<T>(
     let result = crate::sumeragi::artifact_read::with_child_revalidation_hook(
         move || {
             start_tx.send(()).unwrap();
-            observed_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            observed_rx
+                .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+                .unwrap();
         },
         read,
     );
@@ -1175,11 +1179,12 @@ fn release_cancels_only_readers_of_the_original_file_after_republication() {
 }
 
 #[test]
-fn removal_sync_refusal_releases_only_the_unlinked_original_before_retry() {
+fn removal_sync_refusal_releases_only_the_unlinked_originals_before_retry() {
     let root = test_root();
     let budget = AllocationBudget::new(1 << 25);
     let (first, source) = fixture_in(1025, 2, &budget);
     let (second, sibling) = fixture_in(2048, 2, &budget);
+    let (kept, kept_source) = fixture_in(3072, 2, &budget);
     let faults = Arc::new(FailPublishedSync::default());
     let store = FileBodyStore::open_with_faults(
         root.path(),
@@ -1193,31 +1198,102 @@ fn removal_sync_refusal_releases_only_the_unlinked_original_before_retry() {
     let hashes = [source.block_hash(), sibling.block_hash()];
     store.put(&hashes[0], &first).unwrap();
     store.put(&hashes[1], &second).unwrap();
-    let mut read = store.begin_read(source.clone()).unwrap();
+    store.put(&kept_source.block_hash(), &kept).unwrap();
+    let mut reads = [&source, &sibling, &kept_source]
+        .map(|source| (source, store.begin_read(source.clone()).unwrap()));
     let limit = budget.limit_bytes();
     budget.set_limit_bytes(budget.reserved_bytes());
-    assert!(matches!(read.poll(&budget), Ok(BodyReadPoll::Pending(_))));
+    for (_, read) in &mut reads {
+        assert!(matches!(read.poll(&budget), Ok(BodyReadPoll::Pending(_))));
+    }
     budget.set_limit_bytes(limit);
 
-    // Stop at the first native directory sync, before the second unlink.
+    // Both names are gone, and the one directory sync that makes that durable is refused.
     faults.0.store(true, Ordering::SeqCst);
     let error = store.release(source.height(), &hashes).unwrap_err();
     assert_eq!(error.to_string(), "directory sync refused");
     assert!(!store.retirement_authorized(source.height()));
-    assert!(
-        matches!(read.poll(&budget), Ok(BodyReadPoll::Absent)),
-        "a failed directory sync must not strand the original released reader"
-    );
-    assert_eq!(read.source(), &source);
-    // Even a retry containing only the already absent name owes a barrier.
+    let [first_read, second_read, (_, mut kept_read)] = reads;
+    for (source, mut read) in [first_read, second_read] {
+        assert!(
+            matches!(read.poll(&budget), Ok(BodyReadPoll::Absent)),
+            "a failed directory sync must not strand the original released reader"
+        );
+        assert_eq!(read.source(), source);
+    }
+    // Even a retry containing only an already absent name owes a barrier.
     let retry = store.release(source.height(), &hashes[..1]).unwrap_err();
     assert_eq!(retry.to_string(), "directory sync refused");
     faults.0.store(false, Ordering::SeqCst);
-    assert_eq!(restored(&store, &sibling, &budget), second);
+    let BodyReadPoll::Ready(job) = kept_read.poll(&budget).unwrap() else {
+        panic!("a body outside the release keeps its original read")
+    };
+    let actual = job
+        .complete(&budget, &BlsCrypto::new())
+        .unwrap_or_else(|_| panic!("full signed restoration"));
+    assert_eq!(actual, kept);
     store.release(source.height(), &hashes).unwrap();
-    assert_eq!(store.bytes().unwrap(), 0);
+    let left: Vec<_> = store
+        .stored()
+        .unwrap()
+        .into_iter()
+        .map(|body| body.1)
+        .collect();
+    assert_eq!(left, [kept_source.block_hash()]);
     store.put(&hashes[0], &first).unwrap();
     assert_eq!(restored(&store, &source, &budget), first);
+}
+
+#[test]
+fn a_release_syncs_its_directory_once_for_all_bodies() {
+    /// Count the directory syncs of removals: a publication marks its own file first.
+    #[derive(Default)]
+    struct Removals {
+        removing: AtomicBool,
+        syncs: AtomicUsize,
+    }
+    impl Faults for Removals {
+        fn before(&self, step: FsStep, _: &Path) -> io::Result<()> {
+            match step {
+                FsStep::Remove => self.removing.store(true, Ordering::SeqCst),
+                FsStep::SyncDir if self.removing.load(Ordering::SeqCst) => {
+                    self.syncs.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    let root = test_root();
+    let budget = AllocationBudget::new(1 << 25);
+    let bodies: Vec<_> = (0..4)
+        .map(|index| fixture_in(1024 + index, 2, &budget))
+        .collect();
+    let removals = Arc::new(Removals::default());
+    let store = FileBodyStore::open_with_faults(
+        root.path(),
+        &bodies[0].1.instance(),
+        Arc::new(BlsCrypto::new()),
+        BodyLimits::default(),
+        budget,
+        removals.clone(),
+    )
+    .unwrap();
+    let hashes: Vec<_> = bodies
+        .iter()
+        .map(|(body, source)| {
+            store.put(&source.block_hash(), body).unwrap();
+            source.block_hash()
+        })
+        .collect();
+    store.release(2, &hashes).unwrap();
+    assert!(store.stored().unwrap().is_empty());
+    assert_eq!(
+        removals.syncs.load(Ordering::SeqCst),
+        1,
+        "body reads wait for this lock, so it must not be held for a sync per body"
+    );
 }
 
 #[test]

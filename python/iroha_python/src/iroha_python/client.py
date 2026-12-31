@@ -50,6 +50,8 @@ from iroha_torii_client._strict_json_response import (
     expect_status_without_body,
     read_bounded_identity_response,
 )
+from iroha_torii_client.account_id_commitment import AccountIdBytes
+from iroha_torii_client.canonical_request_v1 import CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1
 from iroha_torii_client.canonical_request_v1 import (
     require_zero_retry_adapter as _require_zero_retry_adapter,
 )
@@ -753,11 +755,14 @@ def _copy_prepared_transaction(
     signature = prepared.get("server_signature")
     if (
         not isinstance(signature, str)
-        or re.fullmatch(r"[0-9A-F]{128}", signature) is None
+        or not 2 <= len(signature) <= 2 * CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1
+        or len(signature) % 2 != 0
+        or re.fullmatch(r"[0-9A-F]+", signature) is None
         or not any(bytes.fromhex(signature))
     ):
         raise ValueError(
-            f"{context}.server_signature must be one nonzero uppercase Ed25519 signature"
+            f"{context}.server_signature must be nonzero uppercase hex encoding "
+            f"1..{CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1} signature bytes"
         )
     if expected_operation == "onboarding":
         receipt = _require_mapping(prepared.get("receipt"), f"{context}.receipt")
@@ -932,7 +937,7 @@ def _verify_prepared_transaction_authentication_v1(
 ) -> None:
     from .crypto import (
         hash_blake2b_32,
-        verify_ed25519,
+        verify,
         verify_prepared_transaction_context_v1,
     )
 
@@ -982,10 +987,15 @@ def _verify_prepared_transaction_authentication_v1(
     # and binds the carried authority witness to it before the signature, so
     # the envelope key is the pinned authority's key; it is never read from the
     # account ID (`specs/account_id_commitment.md` sections 5.3 and 6.2).
+    algorithm = AccountIdBytes.from_i105_for_discriminant(
+        envelope.authority, chain_discriminant
+    ).single_key_algorithm
+    if algorithm is None:
+        raise ValueError(f"{context} authority must identify a single-key signature algorithm")
     public_key = bytes(envelope.public_key)
     signature = bytes.fromhex(str(prepared["server_signature"]))
     digest = hash_blake2b_32(_prepared_signature_transcript(prepared, context))
-    if not verify_ed25519(public_key, digest, signature):
+    if not verify(algorithm, public_key, digest, signature):
         raise ValueError(f"{context} server signature is invalid")
 
 

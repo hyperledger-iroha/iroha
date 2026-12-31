@@ -4,7 +4,7 @@
 use super::{
     Desktop, LocalnetDialog, View,
     brand::{self, Mood},
-    theme,
+    jump, preferences, theme,
     widgets::{self, Tone, icon},
 };
 use eframe::egui::{
@@ -29,6 +29,24 @@ impl View {
             Self::Logs => icon::LOGS,
         }
     }
+
+    /// Other words a developer may type to find this view.
+    pub(super) fn words(self) -> &'static str {
+        match self {
+            Self::Home => "overview dashboard validators balances",
+            Self::Accounts => "balances holdings mint send burn tokens wallet",
+            Self::Blocks => "chain explorer height",
+            Self::Activity => "events stream feed notes",
+            Self::State => "query world domains peers assets",
+            Self::Composer => "transaction instructions json draft sign",
+            Self::Transactions => "history hash explorer",
+            Self::Contracts => "deploy kotodama call view resume",
+            Self::Proofs => "verify kernel theorems garden",
+            Self::Packages => "musubi publish registry",
+            Self::Endpoints => "torii url mcp sdk connect metrics terminal",
+            Self::Logs => "supervisor errors output debug",
+        }
+    }
 }
 
 /// Environment-menu choices, applied after the popup closes.
@@ -41,10 +59,7 @@ enum EnvironmentChoice {
 impl Desktop {
     pub(super) fn header(&mut self, ui: &mut Ui) {
         let palette = widgets::palette(ui);
-        let phase = self
-            .selected
-            .as_ref()
-            .map(|selected| self.display_phase(selected));
+        let phase = self.shown_phase();
         ui.horizontal(|ui| {
             brand::lockup(
                 ui,
@@ -58,17 +73,21 @@ impl Desktop {
                 self.lifecycle_controls(ui);
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                self.theme_toggle(ui);
+                self.settings_menu(ui);
                 self.workspace_menu(ui);
+                self.jump_button(ui);
                 if self.busy && self.foreground {
                     // Quick work shows no counter; longer work shows that it is still moving.
                     let running = self.busy_since.elapsed();
-                    let label = if running.as_secs() < 2 {
-                        "Working…".to_owned()
-                    } else {
-                        format!("Working… {}", widgets::elapsed(running))
-                    };
-                    ui.label(RichText::new(label).color(palette.muted));
+                    let mut label = self.working.to_owned();
+                    if let Some(name) = &self.starting {
+                        label = format!("{label} {name}");
+                    }
+                    label.push('…');
+                    if running.as_secs() >= 2 {
+                        label = format!("{label} {}", widgets::elapsed(running));
+                    }
+                    ui.add(egui::Label::new(RichText::new(label).color(palette.muted)).truncate());
                     ui.add(egui::Spinner::new().color(palette.sakura));
                 }
             });
@@ -77,18 +96,16 @@ impl Desktop {
 
     fn environment_menu(&mut self, ui: &mut Ui) {
         let palette = widgets::palette(ui);
-        let current = self.selected.as_ref().map(|selected| {
-            (
-                selected.network.prepared().context.name.clone(),
-                self.display_phase(selected),
-            )
-        });
-        let color = current.as_ref().map_or(palette.faint, |(_, phase)| {
-            theme::phase_colors(palette, *phase).0
-        });
-        let label = current
+        let current = self
+            .selected
             .as_ref()
-            .map_or_else(|| "Choose environment".to_owned(), |(name, _)| name.clone());
+            .map(|selected| selected.network.prepared().context.name.clone());
+        let color = self
+            .shown_phase()
+            .map_or(palette.faint, |phase| theme::phase_colors(palette, phase).0);
+        let label = current
+            .clone()
+            .unwrap_or_else(|| "Choose environment".to_owned());
         let response = egui::Frame::new()
             .fill(palette.inset)
             .corner_radius(egui::CornerRadius::same(theme::CONTROL_RADIUS))
@@ -113,7 +130,7 @@ impl Desktop {
                 ui.label(RichText::new("None yet").color(palette.faint));
             }
             for name in &self.names {
-                let selected = current.as_ref().is_some_and(|(current, _)| current == name);
+                let selected = current.as_ref() == Some(name);
                 if ui.selectable_label(selected, name.as_str()).clicked() && !selected {
                     choice = Some(EnvironmentChoice::Select(name.clone()));
                 }
@@ -164,91 +181,178 @@ impl Desktop {
             }
             return;
         }
-        let startable = phase != Some(ManagedPhase::Ready);
-        let start = if startable {
-            widgets::primary_button(palette, &format!("{}  Start", icon::START))
-        } else {
-            widgets::tonal_button(
-                &format!("{}  Start", icon::START),
-                palette.muted,
+        // Only the actions this phase allows are shown, so the next step is never one of
+        // several greyed-out buttons.
+        let startable = matches!(phase, Some(ManagedPhase::Stopped | ManagedPhase::Failed));
+        if startable {
+            if ui
+                .add_enabled(
+                    self.workspace.is_some(),
+                    widgets::primary_button(palette, &format!("{}  Start", icon::START)),
+                )
+                .on_hover_text("Start this environment's validators")
+                .clicked()
+            {
+                self.lifecycle(true);
+            }
+        } else if ui
+            .add(widgets::tonal_button(
+                &format!("{}  Stop", icon::STOP),
+                palette.text,
                 palette.inset,
-            )
-        };
-        if ui
-            .add_enabled(self.workspace.is_some() && startable, start)
-            .on_hover_text("Start this environment's validators")
-            .clicked()
-        {
-            self.lifecycle(true);
-        }
-        if ui
-            .add_enabled(
-                matches!(phase, Some(ManagedPhase::Ready | ManagedPhase::Starting)),
-                widgets::tonal_button(
-                    &format!("{}  Stop", icon::STOP),
-                    palette.text,
-                    palette.inset,
-                ),
-            )
+            ))
             .on_hover_text("Stop the validators; keys, ledger and selection are kept")
             .clicked()
         {
             self.lifecycle(false);
         }
-        if ui
+        let refresh = ui
             .add(
                 widgets::tonal_button(icon::REFRESH, palette.text, palette.inset)
                     .min_size(Vec2::new(34.0, 32.0)),
             )
-            .on_hover_text("Refresh")
-            .clicked()
-        {
-            self.error = None;
-            self.ledger_stale = true;
-            self.refresh_selection();
+            .on_hover_text(format!(
+                "Refresh ({})",
+                ui.ctx().format_shortcut(&jump::REFRESH)
+            ));
+        refresh.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Refresh")
+        });
+        if refresh.clicked() {
+            self.refresh_now();
         }
-        if ui
-            .add_enabled(
-                matches!(phase, Some(ManagedPhase::Stopped | ManagedPhase::Failed)),
-                widgets::tonal_button(
+        if startable
+            && ui
+                .add(widgets::tonal_button(
                     &format!("{}  Reset…", icon::RESET),
                     palette.aka,
                     palette.aka_soft,
-                ),
-            )
-            .on_hover_text("Erase this stopped environment's local ledger and keys")
-            .clicked()
+                ))
+                .on_hover_text("Erase this stopped environment's local ledger and keys")
+                .clicked()
         {
             self.reset_intent = true;
         }
     }
 
-    fn theme_toggle(&mut self, ui: &mut Ui) {
+    /// Read the selected environment, and with it the balances, again.
+    pub(super) fn refresh_now(&mut self) {
+        if self.busy || self.selected.is_none() {
+            return;
+        }
+        self.error = None;
+        self.ledger_stale = true;
+        // The open State or Logs view reads its own content again.
+        self.state_read = None;
+        self.logs_view.read = None;
+        self.refresh_selection();
+    }
+
+    /// Show a view. Choosing Blocks again leaves an opened block for the list.
+    pub(super) fn open_view(&mut self, view: View) {
+        if view == View::Blocks && self.view == View::Blocks {
+            self.block_view = None;
+        }
+        self.view = view;
+    }
+
+    fn jump_button(&mut self, ui: &mut Ui) {
         let palette = widgets::palette(ui);
-        let dark = ui.ctx().theme() == egui::Theme::Dark;
-        let (glyph, next, tip) = if dark {
-            (
-                icon::LIGHT,
-                ThemePreference::Light,
-                "Switch to the light theme",
-            )
-        } else {
-            (
-                icon::DARK,
-                ThemePreference::Dark,
-                "Switch to the dark theme",
-            )
-        };
+        let keys = ui.ctx().format_shortcut(&jump::OPEN);
         if ui
-            .add(
-                widgets::tonal_button(glyph, palette.text, palette.inset)
-                    .min_size(Vec2::new(34.0, 32.0)),
-            )
-            .on_hover_text(tip)
+            .add(widgets::tonal_button(
+                &format!("Go to…  {keys}"),
+                palette.muted,
+                palette.inset,
+            ))
+            .on_hover_text("Find a view, environment, account, token, block or action")
             .clicked()
         {
-            ui.ctx().set_theme(next);
+            self.jump = Some(jump::Jump::default());
         }
+    }
+
+    /// Appearance choices and the window's keyboard shortcuts.
+    fn settings_menu(&mut self, ui: &mut Ui) {
+        let palette = widgets::palette(ui);
+        let response = ui
+            .add(
+                widgets::tonal_button(icon::SETTINGS, palette.text, palette.inset)
+                    .min_size(Vec2::new(34.0, 32.0)),
+            )
+            .on_hover_text("Appearance and keyboard shortcuts");
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Settings")
+        });
+        egui::Popup::from_toggle_button_response(&response)
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .width(300.0)
+            .show(|ui| {
+                let context = ui.ctx().clone();
+                ui.label(widgets::eyebrow(palette, "Theme"));
+                let mut theme = context.options(|options| options.theme_preference);
+                if widgets::segmented(
+                    ui,
+                    &mut theme,
+                    &[
+                        (ThemePreference::System, "System"),
+                        (ThemePreference::Light, "Light"),
+                        (ThemePreference::Dark, "Dark"),
+                    ],
+                ) {
+                    context.set_theme(theme);
+                }
+                ui.add_space(4.0);
+                ui.label(widgets::eyebrow(palette, "Text size"));
+                ui.horizontal(|ui| {
+                    let zoom = context.zoom_factor();
+                    for (label, larger, name) in
+                        [("−", false, "Smaller text"), ("+", true, "Larger text")]
+                    {
+                        let next = preferences::zoom_step(zoom, larger);
+                        let button = ui.add_enabled(
+                            (next - zoom).abs() > f32::EPSILON,
+                            egui::Button::new(label).min_size(Vec2::new(32.0, 28.0)),
+                        );
+                        button.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, name)
+                        });
+                        if button.on_hover_text(name).clicked() {
+                            context.set_zoom_factor(next);
+                        }
+                    }
+                    ui.label(RichText::new(format!("{:.0}%", zoom * 100.0)).color(palette.muted));
+                    if (zoom - 1.0).abs() > f32::EPSILON && ui.button("Reset").clicked() {
+                        context.set_zoom_factor(1.0);
+                    }
+                });
+                ui.add_space(4.0);
+                let mut reduced = ui.style().animation_time <= 0.0;
+                if ui.checkbox(&mut reduced, "Reduce motion").changed() {
+                    preferences::set_reduced_motion(&context, reduced);
+                }
+                ui.separator();
+                ui.label(widgets::eyebrow(palette, "Keyboard"));
+                egui::Grid::new("mochi-shortcuts")
+                    .num_columns(2)
+                    .spacing([18.0, 6.0])
+                    .show(ui, |ui| {
+                        let first = jump::view_shortcut(View::ALL[0]);
+                        let views = first.map_or_else(String::new, |shortcut| {
+                            format!("{} – 9", context.format_shortcut(&shortcut))
+                        });
+                        for (keys, action) in [
+                            (context.format_shortcut(&jump::OPEN), "Go to anything"),
+                            (views, "Open a view, in sidebar order"),
+                            (context.format_shortcut(&jump::REFRESH), "Refresh"),
+                            ("Esc".to_owned(), "Close a record or dialog"),
+                        ] {
+                            ui.label(RichText::new(keys).monospace().color(palette.text));
+                            ui.label(RichText::new(action).color(palette.muted));
+                            ui.end_row();
+                        }
+                    });
+            });
     }
 
     fn workspace_menu(&mut self, ui: &mut Ui) {
@@ -297,13 +401,8 @@ impl Desktop {
                         self.workspace_path = super::WorkspacePath::new(workspace.project_path().to_owned());
                     }
                 }
-                ui.separator();
-                let mut reduced = ui.style().animation_time <= 0.0;
-                if ui.checkbox(&mut reduced, "Reduce motion").changed() {
-                    let duration = if reduced { 0.0 } else { egui::Style::default().animation_time };
-                    ui.ctx().all_styles_mut(|style| style.animation_time = duration);
-                }
                 if let Some(workspace) = &self.workspace {
+                    ui.separator();
                     ui.label(
                         RichText::new(format!("State: {}", workspace.state_root().display()))
                             .small()
@@ -324,10 +423,10 @@ impl Desktop {
                 let prepared = selected.network.prepared();
                 let context = &prepared.context;
                 widgets::stat(ui, "Status", |ui| {
-                    widgets::phase_pill(ui, self.display_phase(selected));
+                    widgets::phase_pill(ui, self.shown_phase().unwrap_or(selected.phase));
                 });
                 widgets::stat(ui, "Validators", |ui| {
-                    if self.starting_selected {
+                    if self.starting_selected() {
                         ui.label("Checking…");
                         return;
                     }
@@ -393,6 +492,11 @@ impl Desktop {
                         .color(palette.muted),
                     );
                 }
+            } else if let Some(name) = &self.starting {
+                ui.label(
+                    RichText::new(format!("Creating {name}. It is selected when its validators are ready."))
+                        .color(palette.text),
+                );
             } else if self.workspace.is_some() {
                 ui.label(
                     RichText::new(
@@ -424,29 +528,23 @@ impl Desktop {
                         ui.label(widgets::eyebrow(palette, section));
                         last = Some(section);
                     }
-                    let badge = match view {
-                        View::Blocks => Some(self.blocks_feed.len()),
-                        View::Accounts => self
-                            .ledger
-                            .as_ref()
-                            .map(|ledger| ledger.accounts.entries.len()),
-                        _ => None,
-                    };
-                    if widgets::nav_item(
+                    let badge = (view == View::Accounts)
+                        .then_some(self.ledger.as_ref())
+                        .flatten()
+                        .map(|ledger| ledger.accounts.entries.len());
+                    let mut item = widgets::nav_item(
                         ui,
                         self.view == view,
                         view.icon(),
                         view.label(),
                         badge,
                         compact,
-                    )
-                    .clicked()
-                    {
-                        // Choosing Blocks again leaves an opened block for the list.
-                        if view == View::Blocks && self.view == View::Blocks {
-                            self.block_view = None;
-                        }
-                        self.view = view;
+                    );
+                    if let Some(shortcut) = jump::view_shortcut(view) {
+                        item = item.on_hover_text(ui.ctx().format_shortcut(&shortcut));
+                    }
+                    if item.clicked() {
+                        self.open_view(view);
                     }
                 }
                 if let Some(selected) = &self.selected {
@@ -495,11 +593,7 @@ impl Desktop {
         if ui.available_height() > 190.0 && self.view != View::Proofs {
             ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
                 ui.add_space(12.0);
-                let mood = Mood::for_phase(
-                    self.selected
-                        .as_ref()
-                        .map(|selected| self.display_phase(selected)),
-                );
+                let mood = Mood::for_phase(self.shown_phase());
                 brand::speech_bubble(ui, mood.caption(), palette.inset, palette.muted);
                 brand::mascot(ui, self.brand.as_ref(), 92.0, mood);
             });
@@ -537,9 +631,7 @@ impl Desktop {
                     }
                 } else if self.selected.is_some() {
                     if ui.add_enabled(!self.busy, egui::Button::new("Read validator logs")).clicked() {
-                        self.view = View::Logs;
-                        self.logs_source = Some(self.peer);
-                        self.read_logs();
+                        self.show_logs(Some(self.peer));
                     }
                     if ui.button("Check endpoints").clicked() {
                         self.endpoint_peer = self.peer;
@@ -557,7 +649,7 @@ impl Desktop {
         {
             self.notice = None;
         }
-        if !self.starting_selected
+        if !self.starting_selected()
             && let Some(failure) = self
                 .selected
                 .as_ref()
@@ -587,7 +679,7 @@ mod tests {
         desktop.workspace = Some(workspace);
         desktop.busy = true;
         desktop.foreground = true;
-        desktop.starting_selected = true;
+        desktop.starting = Some("original".into());
         let context = egui::Context::default();
         let frame = |desktop: &mut Desktop| {
             render_frame(&context, vec![], &mut |ui| {
@@ -603,7 +695,7 @@ mod tests {
         for label in [
             "Starting",
             "Checking…",
-            "Waiting for all four validators to start.",
+            "Four validators check their genesis and connect. Mochi waits up to 30 s for them.",
         ] {
             assert!(text_position(&pending, label).is_some(), "{label}");
         }
@@ -624,7 +716,7 @@ mod tests {
             ))
             .unwrap();
         desktop.poll();
-        assert!(!desktop.starting_selected);
+        assert_eq!(desktop.starting, None);
         let _ = frame(&mut desktop);
         let failed = frame(&mut desktop);
         for label in ["Failed", "Start refused", "Previous listener timeout"] {
@@ -678,5 +770,43 @@ mod tests {
         click_label(&context, "Transactions", &mut draw);
         assert_eq!(desktop.view, View::Transactions);
         assert_ne!(View::Composer.section(), View::Transactions.section());
+    }
+
+    #[test]
+    fn settings_change_the_theme_and_motion_the_window_uses() {
+        let context = egui::Context::default();
+        let mut desktop = Desktop::model("unused".into());
+        let mut draw = |ui: &mut Ui| {
+            egui::CentralPanel::default().show(ui, |ui| desktop.header(ui));
+        };
+        click_label(&context, icon::SETTINGS, &mut draw);
+        click_label(&context, "Dark", &mut draw);
+        assert_eq!(
+            context.options(|options| options.theme_preference),
+            ThemePreference::Dark
+        );
+        assert!(!preferences::Preferences::of(&context).reduce_motion);
+        click_label(&context, "Reduce motion", &mut draw);
+        assert!(preferences::Preferences::of(&context).reduce_motion);
+    }
+
+    #[test]
+    fn refreshing_without_an_environment_or_during_work_does_nothing() {
+        let mut desktop = Desktop::model("unused".into());
+        desktop.error = Some("still relevant".into());
+        desktop.refresh_now();
+        assert!(!desktop.ledger_stale && desktop.observation.is_none());
+        assert_eq!(desktop.error.as_deref(), Some("still relevant"));
+    }
+
+    #[test]
+    fn choosing_blocks_again_returns_to_the_list() {
+        let mut desktop = Desktop::model("unused".into());
+        desktop.view = View::Blocks;
+        desktop.open_block(4);
+        desktop.open_view(View::Blocks);
+        assert!(desktop.block_view.is_none());
+        desktop.open_view(View::Logs);
+        assert_eq!(desktop.view, View::Logs);
     }
 }

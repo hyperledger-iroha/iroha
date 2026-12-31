@@ -244,7 +244,7 @@ fn stable_bounded_sidecar_read_refuses_post_admission_symlink_before_read() {
 #[cfg(unix)]
 #[test]
 fn stable_bounded_sidecar_read_refuses_post_admission_fifo_without_a_writer() {
-    use std::{os::unix::fs::OpenOptionsExt as _, sync::mpsc, time::Duration};
+    use std::{os::unix::fs::OpenOptionsExt as _, sync::mpsc};
 
     let root = tempfile::tempdir().expect("create bounded-read root");
     let path = root.path().join("bounded.norito");
@@ -280,9 +280,9 @@ fn stable_bounded_sidecar_read_refuses_post_admission_fifo_without_a_writer() {
         result_send.send(refused_regular_open).unwrap();
     });
     admitted_receive
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(crate::unit_test_support::HANG_LIMIT)
         .unwrap();
-    let early = result_receive.recv_timeout(Duration::from_secs(2));
+    let early = result_receive.recv_timeout(crate::unit_test_support::HANG_LIMIT);
     // Keep the regression finite against the old blocking File::open: only after observing
     // its failure to finish without a writer, release that open and join the original reader.
     let release = if matches!(early, Err(mpsc::RecvTimeoutError::Timeout)) {
@@ -292,7 +292,9 @@ fn stable_bounded_sidecar_read_refuses_post_admission_fifo_without_a_writer() {
             .custom_flags(i32::try_from(rustix::fs::OFlags::NONBLOCK.bits()).unwrap())
             .open(&path)
             .expect("release an old blocked FIFO open for bounded regression cleanup");
-        result_receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        result_receive
+            .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+            .unwrap();
         Some(file)
     } else {
         None

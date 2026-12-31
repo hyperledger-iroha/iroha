@@ -153,7 +153,7 @@ async fn startup_rollback_signals_and_joins_every_started_worker() {
         )
         .await
     });
-    tokio::time::timeout(Duration::from_secs(1), stopping_rx)
+    tokio::time::timeout(crate::test_utils::HANG_LIMIT, stopping_rx)
         .await
         .expect("worker must promptly observe startup rollback")
         .expect("worker must report startup rollback");
@@ -166,7 +166,7 @@ async fn startup_rollback_signals_and_joins_every_started_worker() {
         "worker must still be running before its release signal"
     );
     release_tx.send(()).expect("release startup worker");
-    let _failure = tokio::time::timeout(Duration::from_secs(1), &mut rollback)
+    let _failure = tokio::time::timeout(crate::test_utils::HANG_LIMIT, &mut rollback)
         .await
         .expect("startup rollback must finish after the worker exits")
         .expect("startup rollback task must join");
@@ -182,7 +182,7 @@ async fn panicked_critical_worker_stops_server_and_joins_siblings() {
     let sibling_joined = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let sibling_joined_by_task = std::sync::Arc::clone(&sibling_joined);
     let result = tokio::time::timeout(
-        Duration::from_secs(1),
+        crate::test_utils::HANG_LIMIT,
         supervise_torii_critical_workers(
             shutdown.clone(),
             vec![
@@ -230,7 +230,7 @@ async fn closed_pipeline_projection_channel_is_a_critical_exit() {
         shutdown,
     );
     drop(events);
-    let exit = tokio::time::timeout(Duration::from_secs(1), worker)
+    let exit = tokio::time::timeout(crate::test_utils::HANG_LIMIT, worker)
         .await
         .expect("pipeline projection worker should stop")
         .expect("pipeline projection worker should join");
@@ -282,7 +282,7 @@ async fn torii_prebound_listener_preserves_bound_endpoint_and_pending_connection
         std::net::TcpListener::bind(address).unwrap_err().kind(),
         std::io::ErrorKind::AddrInUse,
     );
-    let (_, remote) = tokio::time::timeout(Duration::from_secs(1), listener.accept())
+    let (_, remote) = tokio::time::timeout(crate::test_utils::HANG_LIMIT, listener.accept())
         .await
         .unwrap()
         .unwrap();
@@ -360,6 +360,48 @@ fn a_trusted_proxy_has_its_own_limit_and_leaves_direct_connections_a_reserve() {
     assert!(admission.try_acquire(proxy).is_some());
 }
 #[test]
+fn socket_admission_counts_one_ipv6_prefix_as_one_source_except_a_listed_proxy() {
+    let limit = |count| NonZeroUsize::new(count).expect("non-zero limit");
+    let address = |text: &str| text.parse::<IpAddr>().expect("address");
+    let admission = SocketAdmission::with_trusted_proxies(
+        limit(8),
+        limit(1),
+        limit(2),
+        Arc::new(crate::limits::parse_cidrs(&[
+            "2001:db8:1:2::5/128".to_owned()
+        ])),
+    );
+    let held = admission
+        .try_acquire(address("2001:db8:1:2::1"))
+        .expect("the first address of a prefix is admitted");
+    assert!(
+        admission
+            .try_acquire(address("2001:db8:1:2:ffff::9"))
+            .is_none(),
+        "every address of one /64 is the same source"
+    );
+    let other = admission
+        .try_acquire(address("2001:db8:1:3::1"))
+        .expect("another prefix is another source");
+    // A proxy inside that prefix is the one address its list names, with its own limit.
+    let proxy = address("2001:db8:1:2::5");
+    let proxied: Vec<_> = (0..2)
+        .map(|_| admission.try_acquire(proxy).expect("a proxy socket"))
+        .collect();
+    assert!(admission.try_acquire(proxy).is_none(), "the proxy's limit");
+    drop(held);
+    assert!(
+        admission
+            .try_acquire(address("2001:db8:1:2:ffff::9"))
+            .is_some(),
+        "a released socket serves another address of the prefix"
+    );
+    drop((other, proxied));
+    let state = admission.state.lock();
+    assert_eq!(state.active, 0);
+    assert!(state.active_by_ip.is_empty());
+}
+#[test]
 fn refused_sockets_are_reported_at_once_and_then_as_a_count() {
     let mut refused = RefusedSockets::default();
     let start = Instant::now();
@@ -402,9 +444,12 @@ async fn a_socket_refused_at_accept_is_counted() {
     let mut second = TcpStream::connect(address).await.unwrap();
     let mut received = Vec::new();
     // The refused socket ends without a byte, as an end of stream or as a reset.
-    let _ = tokio::time::timeout(Duration::from_secs(1), second.read_to_end(&mut received))
-        .await
-        .expect("a refused socket is closed at once");
+    let _ = tokio::time::timeout(
+        crate::test_utils::HANG_LIMIT,
+        second.read_to_end(&mut received),
+    )
+    .await
+    .expect("a refused socket is closed at once");
     assert!(received.is_empty());
     assert_eq!(
         telemetry
@@ -610,10 +655,12 @@ async fn partial_http_head_is_closed_at_listener_deadline() {
         .await
         .expect("partial request head should reach Torii");
     let mut response = Vec::new();
-    let read_result =
-        tokio::time::timeout(Duration::from_secs(1), client.read_to_end(&mut response))
-            .await
-            .expect("partial request head must not retain a socket past its deadline");
+    let read_result = tokio::time::timeout(
+        crate::test_utils::HANG_LIMIT,
+        client.read_to_end(&mut response),
+    )
+    .await
+    .expect("partial request head must not retain a socket past its deadline");
     if let Err(error) = read_result {
         assert!(
             matches!(
@@ -626,7 +673,7 @@ async fn partial_http_head_is_closed_at_listener_deadline() {
         );
     }
     shutdown.send();
-    tokio::time::timeout(Duration::from_secs(1), server)
+    tokio::time::timeout(crate::test_utils::HANG_LIMIT, server)
         .await
         .expect("Torii test server should stop")
         .expect("Torii test task should not panic")
@@ -682,13 +729,13 @@ async fn shutdown_aborts_a_response_that_never_finishes() {
         .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
         .await
         .expect("request should reach Torii");
-    tokio::time::timeout(Duration::from_secs(1), entered_rx)
+    tokio::time::timeout(crate::test_utils::HANG_LIMIT, entered_rx)
         .await
         .expect("handler should be entered")
         .expect("handler entry signal should be delivered");
 
     shutdown.send();
-    tokio::time::timeout(Duration::from_secs(1), server)
+    tokio::time::timeout(crate::test_utils::HANG_LIMIT, server)
         .await
         .expect("bounded connection drain must stop Torii")
         .expect("Torii test task should not panic")

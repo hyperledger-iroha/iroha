@@ -601,6 +601,7 @@ impl JsonDeserialize for AbiVersion {
 /// Bounding every number-encoded `u64` at `2^53 - 1` keeps those values exact without giving
 /// structurally shared runtime, Musubi, or SCCP types a context-specific string encoding.
 pub const FIRST_RELEASE_MAX_EXACT_JSON_U64: u64 = (1_u64 << 53) - 1;
+
 /// Governance proposal kinds supported today.
 #[allow(
     clippy::large_enum_variant,

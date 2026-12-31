@@ -94,6 +94,10 @@ The SoraFS-scoped Torii reputation family is read-only:
   publications. If a client falls behind, Torii sends an `event = "lagged"`
   frame so the client can resynchronize through the REST event list.
 
+Both streams send a live publication when the runtime commits it. A stream
+ends with a terminal error when the committed reader stops answering: at the
+next commit, or within five seconds when nothing is committed.
+
 Every route in this family has the same hard-cut transport contract. The
 request method must be `GET`, the body must be empty, and canonical request
 authentication is mandatory. Supply exactly one of:
@@ -191,8 +195,10 @@ top-score trends, and low-score threshold crossings. Install
 ## Proof Verification
 
 For a provider lookup, call `snapshot.merkle_proof(provider_id)` and return the
-matching `ProviderReputationV1` plus `ReputationMerkleProofV1`. Consumers verify
-with:
+matching `ProviderReputationV1` plus `ReputationMerkleProofV1`. Each call hashes
+every provider record; a service that answers many lookups for one snapshot
+builds `ReputationMerkleTreeV1` once and reads the same proofs from it, as Torii
+does. Consumers verify with:
 
 ```rust
 proof.verify(&provider_record, snapshot.merkle_root)?;

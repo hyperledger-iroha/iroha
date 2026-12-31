@@ -510,9 +510,12 @@ async fn reported_return_before_carrier_assignment_retains_binding_and_wakes_pro
     );
     assert!(report.reported_return_json()["original_transaction_hash"].is_null());
     assert!(runtime.pending_return_transactions().is_empty());
-    tokio::time::timeout(Duration::from_secs(1), runtime.projection_work_available())
-        .await
-        .unwrap();
+    tokio::time::timeout(
+        crate::test_utils::HANG_LIMIT,
+        runtime.projection_work_available(),
+    )
+    .await
+    .unwrap();
     assert!(runtime.update_message_context(
         "early-original",
         IsoMessageContext {
@@ -523,9 +526,12 @@ async fn reported_return_before_carrier_assignment_retains_binding_and_wakes_pro
     ));
     let hash = "21".repeat(32);
     runtime.mark_accepted("early-original", &hash);
-    tokio::time::timeout(Duration::from_secs(1), runtime.projection_work_available())
-        .await
-        .unwrap();
+    tokio::time::timeout(
+        crate::test_utils::HANG_LIMIT,
+        runtime.projection_work_available(),
+    )
+    .await
+    .unwrap();
     let pending = runtime.pending_return_transactions();
     assert_eq!(pending[&hash], vec!["early-report"]);
     runtime
@@ -712,9 +718,12 @@ async fn reported_return_pre_carrier_rejection_recovers_as_local_observation_onl
                 &reported_return_message("unsubmitted-original", "unsubmitted-report", "5", "USD"),
             )
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(1), runtime.projection_work_available())
-            .await
-            .unwrap();
+        tokio::time::timeout(
+            crate::test_utils::HANG_LIMIT,
+            runtime.projection_work_available(),
+        )
+        .await
+        .unwrap();
         runtime.resolve_unsubmitted_return_reports().unwrap();
         assert_eq!(
             runtime
@@ -732,9 +741,12 @@ async fn reported_return_pre_carrier_rejection_recovers_as_local_observation_onl
             Some("local payment construction failed".to_owned()),
             None
         ));
-        tokio::time::timeout(Duration::from_secs(1), runtime.projection_work_available())
-            .await
-            .unwrap();
+        tokio::time::timeout(
+            crate::test_utils::HANG_LIMIT,
+            runtime.projection_work_available(),
+        )
+        .await
+        .unwrap();
         let before = persisted_record_value(
             "unsubmitted-original",
             &runtime.records.get("unsubmitted-original").unwrap(),

@@ -570,3 +570,75 @@ def test_current_js_binding_parser_rejects_retail_inventory_drift(
     js_source.write_text(changed, encoding="utf-8")
     with pytest.raises(ValueError, match=error):
         MODULE._extract_js_instruction_type_map(js_source)  # type: ignore[attr-defined]
+
+
+def test_checked_in_android_tree_covers_the_generated_payloads() -> None:
+    """Catch stale records even when docs and instruction metadata still agree."""
+    root = MODULE_PATH.parents[1]
+    generated = root / "specs/sdk/android/generated"
+    output = generated / "codegen_hash_tree.json"
+    rows = []
+    for path in sorted(generated.rglob("*")):
+        assert not path.is_symlink()
+        if path != output and not path.is_dir():
+            data = path.read_bytes()
+            rows.append({
+                "path": path.relative_to(root).as_posix(),
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "size": len(data),
+            })
+    assert rows
+    body = "\n".join(f"{row['sha256']}  {row['path']}" for row in rows).encode()
+    assert MODULE._load_json(output) == {
+        "root": generated.relative_to(root).as_posix(),
+        "files": rows,
+        "tree_sha256": hashlib.sha256(body).hexdigest(),
+    }
+
+
+def test_checked_in_android_summary_matches_manifest_and_builders() -> None:
+    """Require both the observed and expected records to match current metadata."""
+    root = MODULE_PATH.parents[1]
+    summary = MODULE._load_json(root / "artifacts/android/codegen_parity_summary.json")
+    metadata = MODULE._load_metadata(root / "specs/sdk/android/generated/codegen_manifest_metadata.json")
+    assert summary["status"] == "ok"
+    assert summary["errors"] == []
+    for name in ("instruction_manifest", "builder_index"):
+        expected = metadata[name]
+        assert summary[name] == {
+            "path": f"target-codex/android_codegen/{name}.json",
+            "entry_count": expected["entry_count"],
+            "expected_entry_count": expected["entry_count"],
+            "sha256": expected["sha256"],
+            "expected_sha256": expected["sha256"],
+        }
+
+
+def test_checked_in_android_summary_binds_current_js_and_catalog() -> None:
+    """Check the whole JS binding digest and the overlap with the Android catalog."""
+    root = MODULE_PATH.parents[1]
+    generated = root / "specs/sdk/android/generated"
+    summary = MODULE._load_json(root / "artifacts/android/codegen_parity_summary.json")
+    source = "javascript/iroha_js/src/norito.js"
+    bindings = MODULE._extract_js_instruction_type_map(root / source)
+    catalog = {}
+    for line in (generated / "manifest_catalog.md").read_text(encoding="utf-8").splitlines():
+        if line.startswith("| `"):
+            wire_id, type_name, schema_hash = line.split("`")[1:6:2]
+            assert wire_id not in catalog
+            assert schema_hash == hashlib.sha256(b"norito:v1:type-name\0" + type_name.encode()).hexdigest()[:32]
+            catalog[wire_id] = type_name
+    metadata = MODULE._load_metadata(generated / "codegen_manifest_metadata.json")
+    assert len(catalog) == metadata["instruction_manifest"]["entry_count"]
+    shared = {wire: name for wire, name in bindings.items() if wire in catalog or name in catalog}
+    assert shared
+    for wire, name in shared.items():
+        assert catalog.get(wire, catalog.get(name)) == name
+    encoded = json.dumps(bindings, sort_keys=True, separators=(",", ":")).encode()
+    assert summary["javascript_instruction_schema_map"] == {
+        "source_path": source,
+        "entry_count": len(bindings),
+        "manifest_matched_entry_count": len(shared),
+        "wire_binding_sha256": hashlib.sha256(encoded).hexdigest(),
+        "derived_from_type_names": True,
+    }

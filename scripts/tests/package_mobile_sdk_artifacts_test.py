@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -60,6 +61,49 @@ def run_isolated_package_case(
         if owns_result:
             result.stopTestRun()
     return result
+
+
+class MobileSdkShellSyntaxTests(unittest.TestCase):
+    def test_workflow_parses_every_mobile_script_without_executing_it(self) -> None:
+        workflow = (REPOSITORY_ROOT / ".github/workflows/mobile_sdk_artifacts.yml").read_text()
+        checker = workflow.split("  checker-self-test:\n", 1)[1].split("\n  apple-mobile-sdk:", 1)[0]
+        step = checker.split("      - name: Shell syntax\n", 1)[1].split("\n      - ", 1)[0]
+        command = textwrap.dedent(step.split("        run: ", 1)[1].removeprefix("|\n"))
+        scripts = (
+            "scripts/publish_android_sdk.sh",
+            "scripts/android_publish_snapshot.sh",
+            "scripts/android_sbom_provenance.sh",
+            "scripts/android_keystore_attestation.sh",
+            "scripts/build_norito_xcframework.sh",
+            "scripts/check_kotlin_no_reflection.sh",
+            "scripts/check_mobile_sdk_artifacts.sh",
+            "scripts/check_mobile_sdk_artifacts_test.sh",
+            "scripts/deploy_localnet.sh",
+            "scripts/package_mobile_sdk_artifacts.sh",
+            "scripts/tests/mobile_sdk_python312_contract.sh",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "scripts/tests").mkdir(parents=True)
+
+            def run_step():
+                return subprocess.run(
+                    ["/bin/bash", "-e", "-o", "pipefail", "-c", command],
+                    cwd=root, env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True,
+                )
+
+            valid = "exit 97\n"
+            for script in scripts:
+                (root / script).write_text(valid)
+            clean = run_step()
+            self.assertEqual(clean.returncode, 0, clean.stderr)
+            for script in scripts:
+                with self.subTest(script=script):
+                    (root / script).write_text("if ; then\n")
+                    failure = run_step()
+                    (root / script).write_text(valid)
+                    self.assertNotEqual(failure.returncode, 0)
+                    self.assertIn(script, failure.stderr)
 
 
 class MobileSdkPackagePublisherTests(unittest.TestCase):
@@ -265,6 +309,7 @@ class MobileSdkPackagePublisherTests(unittest.TestCase):
         *,
         mode: str = "android",
         version: str = VERSION,
+        umask: int = -1,
         **updates: str,
     ) -> subprocess.CompletedProcess[str]:
         platform_arguments = [] if mode == "all" else [f"--{mode}"]
@@ -280,6 +325,7 @@ class MobileSdkPackagePublisherTests(unittest.TestCase):
                 version,
             ],
             env=self._environment(**updates),
+            umask=umask,
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -614,7 +660,10 @@ class MobileSdkPackagePublisherTests(unittest.TestCase):
     def _inject_copied_payload_mutation(self, restore):
         owner = self.repository / "scripts/package_mobile_sdk_artifacts.sh"
         source = owner.read_text()
-        original = '(cd "$stage_container" && zip -qr "$android_zip" "$(basename "$stage")")'
+        original = (
+            'run_isolated_python "$ROOT_DIR/scripts/mobile_sdk_android_package_inputs.py" archive \\\n'
+            '    --snapshot "$snapshot" --snapshot-sha256 "$snapshot_sha" --stage "$stage" --archive "$android_zip"'
+        )
         replacement = ('saved_original="$stage_container/original-core.jar"\n'
                        '  cp "$stage/core-jvm/core-jvm-${VERSION#v}.jar" "$saved_original"\n'
                        '  printf "substituted copied payload" > "$stage/core-jvm/core-jvm-${VERSION#v}.jar"\n'
@@ -637,6 +686,96 @@ class MobileSdkPackagePublisherTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Android ZIP payload", result.stderr)
         self.assertFalse(self.output.exists())
+
+    def test_android_package_is_reproducible_across_hosts(self) -> None:
+        packages = []
+        for label, zone, mask, timestamp in (
+            ("first", "UTC0", 0o022, 1_600_000_000),
+            ("second", "JST-9", 0o077, 1_700_000_000),
+        ):
+            for path in self.artifacts.rglob("*"):
+                if path.is_file():
+                    os.utime(path, (timestamp, timestamp))
+            output = self.output.parent / label / self.output.name
+            output.parent.mkdir(mode=0o700)
+            result = self._package(
+                MOBILE_SDK_PACKAGE_OUT_DIR=str(output), TZ=zone, umask=mask,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            packages.append({path.name: path.read_bytes() for path in output.iterdir()})
+        self.assertEqual(packages[0].keys(), packages[1].keys())
+        for name, payload in packages[0].items():
+            with self.subTest(artifact=name):
+                self.assertEqual(hashlib.sha256(payload).hexdigest(),
+                                 hashlib.sha256(packages[1][name]).hexdigest())
+
+    def test_android_package_has_canonical_order_and_private_modes(self) -> None:
+        result = self._package()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        archive = self.output / f"iroha-mobile-sdk-android-{VERSION}.zip"
+        with zipfile.ZipFile(archive) as bundle:
+            names = bundle.namelist()
+            self.assertEqual(names[0], f"iroha-mobile-sdk-android-{VERSION}/")
+            with self.subTest(order=True):
+                self.assertEqual(names, sorted(set(names)))
+            self.assertEqual(bundle.comment, b"")
+            for entry in bundle.infolist():
+                with self.subTest(member=entry.filename):
+                    self.assertEqual(entry.create_system, 3)
+                    self.assertEqual(entry.external_attr >> 16, 0o40700 if entry.is_dir() else 0o100600)
+                    self.assertEqual(entry.date_time, (1980, 1, 1, 0, 0, 0))
+                    self.assertEqual(entry.compress_type, zipfile.ZIP_STORED)
+                    self.assertEqual((entry.extra, entry.comment), (b"", b""))
+
+    def test_android_zip64_keeps_required_sizes_and_offsets(self) -> None:
+        owner = runpy.run_path(str(self.repository / "scripts/mobile_sdk_android_package_inputs.py"))
+        stage = self.temporary_root / "bundle"
+        stage.mkdir(mode=0o700)
+        payload = b"x" * 128
+        (stage / "large").write_bytes(payload)
+        (stage / "SHA256SUMS.txt").write_bytes(b"checksums")
+        archive = self.temporary_root / "bundle.zip"
+        records = {"large": {"identity": [0, 0, len(payload)], "sha256": hashlib.sha256(payload).hexdigest()}}
+        # Cross the size and offset thresholds without a multi-gigabyte fixture.
+        with mock.patch.object(zipfile, "ZIP64_LIMIT", 64):
+            owner["write_archive"](stage, archive, {"records": [{"destination": "large"}]})
+            with zipfile.ZipFile(archive) as bundle:
+                self.assertTrue(bundle.getinfo("bundle/large").extra)
+            owner["verify_archive"](archive, stage.name, records, b"checksums")
+
+    def test_android_verifier_rejects_reordered_or_retagged_members(self) -> None:
+        result = self._package()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        archive = self.output / f"iroha-mobile-sdk-android-{VERSION}.zip"
+        stage_root, = self.output.parent.glob(".iroha-mobile-sdk-android-*.stage.*")
+        snapshot = stage_root / "android-source-inputs.json"
+        for change in ("order", "mode", "date", "extra"):
+            with self.subTest(change=change):
+                copy = self.temporary_root / f"{change}.zip"
+                with zipfile.ZipFile(archive) as source, zipfile.ZipFile(copy, "x") as target:
+                    members = source.infolist()
+                    if change == "order":
+                        members.reverse()
+                    for entry in members:
+                        data = source.read(entry)
+                        if entry.filename.endswith("/SHA256SUMS.txt"):
+                            if change == "mode":
+                                entry.external_attr ^= 0o100 << 16
+                            elif change == "date":
+                                entry.date_time = (2026, 1, 1, 0, 0, 0)
+                            elif change == "extra":
+                                entry.extra = bytes.fromhex("555405000300000000")
+                        target.writestr(entry, data)
+                checked = subprocess.run(
+                    [sys.executable, "-I", "-S", "-B",
+                     str(self.repository / "scripts/mobile_sdk_android_package_inputs.py"),
+                     "verify", "--snapshot", str(snapshot),
+                     "--snapshot-sha256", hashlib.sha256(snapshot.read_bytes()).hexdigest(),
+                     "--stage", str(stage_root / archive.stem), "--archive", str(copy)],
+                    text=True, capture_output=True,
+                )
+                self.assertNotEqual(checked.returncode, 0, checked.stderr)
+                self.assertIn("Android ZIP", checked.stderr)
 
     def test_success_publishes_only_to_absent_destination(self) -> None:
         result = self._package()

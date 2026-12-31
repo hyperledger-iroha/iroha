@@ -3,6 +3,7 @@ use color_eyre::eyre::{Result, WrapErr, ensure};
 use iroha_model_base::peer::PeerId;
 use std::{
     fs,
+    io::Write as _,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -13,19 +14,37 @@ pub struct PopFixture {
     pub pop_hex: String,
 }
 /// Run `kagami keys --pop --out-dir` with the provided 32-byte hexadecimal seed.
+///
+/// The seed reaches the child through an owner-only file in the temporary directory, which is
+/// removed together with the generated custody when this function returns.
 pub fn generate_pop(seed: &str) -> Result<PopFixture> {
     let directory = tempfile::tempdir().wrap_err("create PoP custody parent")?;
+    // The parent is restricted to its owner whatever the process umask is: `kagami` refuses a
+    // seed file below a directory that another account can write.
+    #[cfg(unix)]
+    fs::set_permissions(
+        directory.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .wrap_err("restrict the PoP custody parent")?;
     let custody = directory.path().join("custody");
+    let seed_file = directory.path().join("keygen.seed");
+    let mut seed_record = iroha_fs::RetainedFile::create_new_private(&seed_file)
+        .wrap_err("create the key-generation seed file")?;
+    writeln!(seed_record.file_mut(), "{seed}").wrap_err("write the key-generation seed file")?;
+    seed_record
+        .file()
+        .sync_all()
+        .wrap_err("flush the key-generation seed file")?;
+    seed_record
+        .revalidate()
+        .wrap_err("retain the key-generation seed file")?;
+    // The child opens the file by name, so the writer's handle is released first.
+    drop(seed_record);
     let output = Command::new(env!("CARGO_BIN_EXE_kagami"))
-        .args([
-            "keys",
-            "--algorithm",
-            "bls_normal",
-            "--seed-hex",
-            seed,
-            "--pop",
-            "--out-dir",
-        ])
+        .args(["keys", "--algorithm", "bls_normal", "--seed-file"])
+        .arg(&seed_file)
+        .args(["--pop", "--out-dir"])
         .arg(&custody)
         .output()
         .wrap_err_with(|| format!("failed to run `kagami keys --pop` for seed `{seed}`"))?;

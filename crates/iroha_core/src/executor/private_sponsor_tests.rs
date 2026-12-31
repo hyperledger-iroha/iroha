@@ -191,6 +191,12 @@ fn private_fee_sponsor_quotes_reserves_charges_and_revokes_local_funds() {
     assert_eq!(approved.quote.charges[0].max_bound, Quantity::from(57u32));
     crate::queue::check_private_sponsor_reservation(&tx.world, &BOB_ID, ds, approved.quote);
     let signed = build(approved.recommended_intent);
+    crate::queue::check_private_sponsor_hold_outlives_its_window(
+        &tx.world,
+        &nexus,
+        ds,
+        signed.clone(),
+    );
     let asset = |owner: &AccountId| {
         AssetId::with_scope(
             currency.clone(),
@@ -420,14 +426,14 @@ fn private_fee_sponsor_matches_only_payer_owned_local_payment_assets() {
             ALICE_ID.clone()
         }
     };
-    let atomic = |payer: &AccountId, bucket| -> InstructionBox {
+    let settle = |payer: &AccountId, bucket, to: AccountId, amount: u32| -> InstructionBox {
         SettleAtomic::new(
             state.network_id,
             SettlementId::new(BOB_ID.clone(), "direct".parse().unwrap()),
             AtomicSettlementMovements::try_from(vec![AtomicSettlementMovement {
                 source: source(payer, bucket),
-                recipient: recipient(payer),
-                quantity: 1u32.into(),
+                recipient: to,
+                quantity: amount.into(),
             }])
             .unwrap(),
             AtomicSettlementEscrows::empty(),
@@ -436,6 +442,7 @@ fn private_fee_sponsor_matches_only_payer_owned_local_payment_assets() {
         )
         .into()
     };
+    let atomic = |payer: &AccountId, bucket| settle(payer, bucket, recipient(payer), 1);
     let transfer = |payer: &AccountId, bucket| -> InstructionBox {
         Transfer::asset_quantity(source(payer, bucket), 1u32, recipient(payer)).into()
     };
@@ -508,7 +515,24 @@ fn private_fee_sponsor_matches_only_payer_owned_local_payment_assets() {
     }
     limited.rules[0].effect = FeeSponsorRuleEffect::Deny;
     limited.rules.push(revision.rules[0].clone());
-    assert!(check(&limited, vec![transfer(&BOB_ID, scope)]).is_err());
+    // A deny covers its recipient at every principal, including above `max_amount`.
+    let pay = |to: &AccountId, amount: u32| -> [InstructionBox; 2] {
+        [
+            Transfer::asset_quantity(source(&BOB_ID, scope), amount, to.clone()).into(),
+            settle(&BOB_ID, scope, to.clone(), amount),
+        ]
+    };
+    for paid in [1, 2].into_iter().flat_map(|amount| pay(&ALICE_ID, amount)) {
+        let refused = check(&limited, vec![paid.clone()])
+            .expect_err(&format!("the deny must refuse {paid:?}"));
+        assert_eq!(
+            crate::execution_attempt::expect_completed_rejection(refused).code(),
+            FeeRejectionCode::OperationDenied
+        );
+    }
+    for paid in pay(&CARPENTER_ID, 2) {
+        assert!(check(&limited, vec![paid]).is_ok());
+    }
     assert!(
         check(
             &limited,

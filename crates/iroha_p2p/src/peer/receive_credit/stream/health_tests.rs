@@ -497,6 +497,53 @@ async fn delayed_pong_keeps_one_outstanding_local_probe() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn only_a_grant_pass_that_can_park_registers_for_release() {
+    let p = pool(3);
+    let mut f = Fixture::with_pool(&p);
+    let class = Class::Lane;
+    let i = class.index();
+    let held: Vec<_> = (0..p.counts[i])
+        .map(|_| f.stream.ledger.source.reserve(class, 200).unwrap())
+        .collect();
+    let header = Header::request(f.stream.binding.incoming, class, 1, 200).unwrap();
+    f.stream.ledger.request(header).unwrap();
+    f.stream.request_ping().unwrap();
+    // Try the blocked grant before the ready ping. The ping guarantees
+    // forward progress, so a release subscription would only add work.
+    f.stream.cursor = 2;
+    let skipped: Option<()> = f
+        .stream
+        .schedule_with_wait(true, || panic!("writer cannot park"))
+        .unwrap();
+    assert!(skipped.is_none());
+    assert_eq!(f.stream.ledger.reservation_attempts[i], 1);
+    assert_eq!(f.flush_health().await.kind().unwrap(), Kind::Ping);
+
+    // The sole remaining rank can park. A release after the pass but
+    // before the first poll of the notification must still be observed.
+    let (registration, changed) = f
+        .stream
+        .schedule_with_wait(true, || {
+            (BlockedOnRelease::register(&p), p.changed.notified())
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(p.blocked.load(Ordering::SeqCst), 1);
+    assert_eq!(f.stream.ledger.reservation_attempts[i], 2);
+    drop(held);
+    assert!(futures::FutureExt::now_or_never(changed).is_some());
+    drop(registration);
+    let funded = f
+        .stream
+        .schedule_with_wait(true, || BlockedOnRelease::register(&p))
+        .unwrap();
+    assert!(funded.is_none());
+    assert_eq!(p.blocked.load(Ordering::SeqCst), 0);
+    assert_eq!(f.stream.ledger.reservation_attempts[i], 3);
+    assert_eq!(f.flush_health().await, header.with_kind(Kind::Grant));
+}
+
+#[tokio::test(start_paused = true)]
 async fn funded_grant_waits_only_for_the_socket_when_the_writer_is_full() {
     use futures::FutureExt as _;
 
@@ -1883,6 +1930,81 @@ async fn buffered_low_requests_share_grant_writes_only_after_the_first_reply() {
     }
     assert_eq!(link.receiver.ledger.granted[low], 0);
     assert_eq!(link.receiver.ledger.unspent_bytes[low], 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn equal_low_grants_share_one_reservation_but_keep_exact_class_owners() {
+    let low = Class::Low.index();
+    let size = 256 * 1024;
+    let charge = size + ENVELOPE_BYTES;
+    let mut link = GossipLink::with_bulk_limit(4 * charge);
+    let stream = &mut link.receiver;
+    let ledger = &mut stream.ledger;
+    let pool = Arc::clone(&ledger.source.pool);
+    for sequence in 1..=4 {
+        ledger
+            .request(Header::request(stream.binding.incoming, Class::Low, sequence, size).unwrap())
+            .unwrap();
+    }
+    let first = ledger.next_grant().unwrap().unwrap();
+    let cursor = ledger.cursor;
+    let mut slots = [first; 3];
+    assert_eq!(ledger.extend_low_grants(&mut slots).unwrap(), 3);
+    assert_eq!(ledger.cursor, cursor);
+    assert_eq!(ledger.reservation_attempts[low], 2);
+    assert_eq!(ledger.unspent_bytes[low], 4 * charge);
+    assert_eq!(ledger.granted[low], 4);
+    assert!(ledger.requests[low].iter().all(|r| !r.advance));
+    for (n, grant) in [first, slots[0], slots[1], slots[2]]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(grant.kind().unwrap(), Kind::Grant);
+        assert_eq!(grant.sequence, n as u64 + 1);
+        let owner = ledger.consume(&grant.with_kind(Kind::Data)).unwrap();
+        assert_eq!(owner.scope, GrantScope::Class);
+        assert_eq!(pool.class_bytes[low].retained_total(), (4 - n) * charge);
+        drop(owner);
+        assert_eq!(ledger.source.partition.counts[low].retained_total(), 3 - n);
+        assert_eq!(used(&pool.frames.low_decode_scratch), (3 - n) * charge);
+        assert_eq!(used(&pool.frames.low), (3 - n) * charge);
+        assert_eq!(used(&pool.dispatch.low), (3 - n) * charge);
+    }
+    assert_eq!(ledger.unspent_bytes[low], 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn low_triple_pressure_releases_partial_charges_and_sends_funded_prefix() {
+    let low = Class::Low.index();
+    let size = MEDIUM_LOW_MIN;
+    let charge = size + ENVELOPE_BYTES;
+    let mut link = GossipLink::with_bulk_limit(4 * charge);
+    let stream = &mut link.receiver;
+    let ledger = &mut stream.ledger;
+    let pool = Arc::clone(&ledger.source.pool);
+    let dispatch = &pool.dispatch.low;
+    let held = dispatch
+        .try_reserve(dispatch.max_bytes - 2 * charge, false)
+        .unwrap();
+    for sequence in 1..=4 {
+        ledger
+            .request(Header::request(stream.binding.incoming, Class::Low, sequence, size).unwrap())
+            .unwrap();
+    }
+    let first = ledger.next_grant().unwrap().unwrap();
+    let mut slots = [first; 3];
+    assert_eq!(ledger.extend_low_grants(&mut slots).unwrap(), 1);
+    assert_eq!(slots[0].sequence, 2);
+    assert_eq!(ledger.granted[low], 2);
+    assert_eq!(ledger.unspent_bytes[low], 2 * charge);
+    assert_eq!(ledger.source.partition.counts[low].retained_total(), 2);
+    assert_eq!(pool.class_bytes[low].retained_total(), 2 * charge);
+    assert_eq!(used(&pool.frames.low_decode_scratch), 2 * charge);
+    assert_eq!(used(&pool.frames.low), 2 * charge);
+    drop(held);
+    assert_eq!(ledger.extend_low_grants(&mut slots).unwrap(), 2);
+    assert_eq!([slots[0].sequence, slots[1].sequence], [3, 4]);
+    assert_eq!(ledger.unspent_bytes[low], 4 * charge);
 }
 
 #[tokio::test(start_paused = true)]

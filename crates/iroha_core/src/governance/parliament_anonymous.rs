@@ -84,6 +84,7 @@ use iroha_data_model::{
             ParliamentBallotPurposeV1, checked_anonymous_execution_failure_root_v1,
             checked_anonymous_governance_attempt_id_v1, digests::proposal_digest_v1,
         },
+        economics::roll::RollErrorV1,
         types::{
             DeliberationPhaseV1, GovernanceAttemptId, GovernanceAttemptStatusV1,
             GovernanceExpectedHeadV1, GovernanceStageV1, ParliamentBody, ProposalContentId,
@@ -104,6 +105,7 @@ mod capacity;
 mod codec_refusal;
 pub mod credentials;
 pub mod deliberation;
+mod economic;
 pub mod election;
 pub(crate) mod pass;
 pub(crate) mod qualification;
@@ -120,6 +122,7 @@ pub use self::{
         AnonymousBodyStateV1, AnonymousFindingDecisionV1, AnonymousFindingV1,
         AnonymousFindingVerdictV1, AnonymousPhaseV1, AnonymousQualificationV1,
     },
+    economic::AnonymousRequestLapseV1,
     election::{
         AnonymousDrawOutcomeV1, AnonymousDrawV1, AnonymousElectionClosedV1, AnonymousElectionV1,
         AnonymousGenerationStatusV1, AnonymousGenerationV1, AnonymousInvitationCloseV1,
@@ -289,6 +292,18 @@ pub enum AnonymousParliamentErrorV1 {
     /// No body awaits a retry.
     #[error("no body's election ended without a roster")]
     NoRetryDue,
+    /// An economic attempt waited seven days for this draw request; `LapseRequest` ends it.
+    #[error("the time to request the draw of {body:?} is over, and this attempt ends")]
+    RequestWindowClosed {
+        /// The body.
+        body: ParliamentBody,
+    },
+    /// An assembly on a constitutional motion redraws only once every election closed.
+    #[error("an election of this assembly is still open")]
+    ElectionsOpen,
+    /// The voter roll of a constitutional motion cannot carry this attempt.
+    #[error(transparent)]
+    Roll(#[from] RollErrorV1),
     /// A retry is registered no later than a generation it retries.
     #[error("a retry must follow the registration of the generation it retries")]
     RetryTooEarly,
@@ -523,6 +538,9 @@ pub enum AnonymousAttemptRejectionV1 {
     /// remained: `ConfirmationJuryCapacityUnavailable`, with that closure record.
     #[codec(index = 3)]
     ConfirmationCapacityUnavailable(Box<BallotClosureRecordV1>),
+    /// Nobody requested the draw an economic attempt waited for.
+    #[codec(index = 4)]
+    RequestLapsed(AnonymousRequestLapseV1),
 }
 
 /// How the certified effect of a production attempt ended.
@@ -1621,6 +1639,9 @@ impl AnonymousParliamentAttemptStateV1 {
             AnonymousAttemptRejectionV1::SortitionExhausted(exhaustion) => {
                 self.validate_restored_exhaustion(exhaustion)
             }
+            AnonymousAttemptRejectionV1::RequestLapsed(lapse) => {
+                self.validate_restored_lapse(lapse)
+            }
             AnonymousAttemptRejectionV1::ConfirmationCapacityUnavailable(closure) => {
                 let policy = self
                     .policy
@@ -1682,6 +1703,8 @@ mod credentials_tests;
 mod interface_tests;
 #[cfg(test)]
 mod lifecycle_tests;
+#[cfg(test)]
+mod motion_tests;
 #[cfg(test)]
 mod test_driver;
 #[cfg(test)]

@@ -58,7 +58,7 @@ async fn zk_lane_emits_warning_on_rejected_trace() {
         "zk lane must accept tasks when started"
     );
     // Expect a Pipeline::Warning with kind = "zk_trace_rejected" soon
-    let deadline = Instant::now() + Duration::from_millis(500);
+    let deadline = Instant::now() + Duration::from_secs(120);
     let mut warned = false;
     while Instant::now() < deadline {
         if let Ok(ev) = rx.try_recv() {

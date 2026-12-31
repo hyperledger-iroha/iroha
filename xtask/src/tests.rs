@@ -360,22 +360,139 @@ fn parse_sorafs_adoption_check_accepts_relaxation_with_override_id() {
         _ => panic!("expected sorafs-adoption-check command"),
     }
 }
+/// Write `seed_hex` as one line to a new file under `directory` that only its owner can access:
+/// the only form in which `sm-operator-snippet` accepts a seed.
+fn write_sm_seed_file(directory: &Path, seed_hex: &str) -> PathBuf {
+    use std::io::Write as _;
+    // The directory is restricted to its owner whatever the process umask is: the reader
+    // refuses a file below a directory that another account can write.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+            .expect("restrict the seed directory");
+    }
+    let path = directory.join("sm2.seed");
+    let mut file = iroha_fs::RetainedFile::create_new_private(&path).expect("create the seed file");
+    writeln!(file.file_mut(), "{seed_hex}").expect("write the seed file");
+    file.file().sync_all().expect("flush the seed file");
+    file.revalidate().expect("retain the seed file");
+    path
+}
+#[test]
+fn sm_operator_snippet_takes_the_seed_only_as_a_file_path() {
+    const SEED: &str = "00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF";
+    let args = ["xtask", "sm-operator-snippet", "--seed-hex", SEED];
+    let err = match parse_command(args.into_iter().map(String::from)) {
+        Ok(_) => panic!("a literal seed must not be an accepted option"),
+        Err(err) => err,
+    };
+    let message = err.to_string();
+    assert!(
+        message.contains("unknown flag for sm-operator-snippet: --seed-hex"),
+        "unexpected error: {message}"
+    );
+    assert!(!message.contains(SEED), "unexpected error: {message}");
+    for (argument, shown) in [
+        (format!("--seed-hex={SEED}"), "--seed-hex"),
+        (SEED.to_owned(), "<argument>"),
+    ] {
+        let args = [
+            "xtask".to_owned(),
+            "sm-operator-snippet".to_owned(),
+            argument,
+        ];
+        let message = match parse_command(args.into_iter()) {
+            Ok(_) => panic!("a literal seed must not be an accepted argument"),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            message.contains(&format!("unknown flag for sm-operator-snippet: {shown}")),
+            "unexpected error: {message}"
+        );
+        assert!(!message.contains(SEED), "unexpected error: {message}");
+    }
+    let args = [
+        "xtask",
+        "sm-operator-snippet",
+        "--seed-file",
+        "/private/run/sm2.seed",
+    ];
+    match parse_command(args.into_iter().map(String::from)).expect("the seed file option parses") {
+        CommandKind::SmOperatorSnippet { options } => {
+            assert_eq!(
+                options.seed_file.as_deref(),
+                Some(Path::new("/private/run/sm2.seed"))
+            );
+        }
+        _ => panic!("expected sm-operator-snippet command"),
+    }
+}
+#[cfg(unix)]
+#[test]
+fn sm_operator_snippet_refuses_shared_linked_relative_and_malformed_seed_files() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    const SEED: &str = "00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF";
+    let temp = TempDir::new().expect("temp dir");
+    let json_path = temp.path().join("sm2-key.json");
+    let refused = |seed_file: PathBuf| {
+        let options = crate::sm::SmOperatorSnippetOptions {
+            distid: Some("CN12345678901234".to_string()),
+            seed_file: Some(seed_file),
+            json_out: Some(crate::sm::OutputTarget::file(json_path.clone())),
+            snippet_out: Some(crate::sm::OutputTarget::file(
+                temp.path().join("client-sm2.toml"),
+            )),
+        };
+        let message = match crate::sm::generate_sm_operator_snippet(options) {
+            Ok(()) => panic!("an unsafe seed file must be refused"),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            message.contains("--seed-file"),
+            "unexpected error: {message}"
+        );
+        assert!(!message.contains(SEED), "unexpected error: {message}");
+        assert!(!json_path.exists(), "nothing is written for a refused seed");
+    };
+    let seed_file = write_sm_seed_file(temp.path(), SEED);
+    let link = temp.path().join("sm2-link.seed");
+    symlink(&seed_file, &link).expect("create the seed symlink");
+    refused(link);
+    refused(PathBuf::from("sm2.seed"));
+    // The seed itself in place of the path is a relative path, and is not repeated.
+    refused(PathBuf::from(SEED));
+    std::fs::set_permissions(&seed_file, std::fs::Permissions::from_mode(0o644))
+        .expect("share the seed file");
+    refused(seed_file);
+    let malformed = TempDir::new().expect("temp dir");
+    refused(write_sm_seed_file(malformed.path(), "not hexadecimal"));
+}
 #[test]
 fn sm_operator_snippet_with_seed_emits_expected_files() {
+    const SEED: &str = "00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF";
     let temp = TempDir::new().expect("temp dir");
     let json_path = temp.path().join("output").join("sm2-key.json");
     let snippet_path = temp.path().join("output").join("client-sm2.toml");
     let options = crate::sm::SmOperatorSnippetOptions {
         distid: Some("CN12345678901234".to_string()),
-        seed_hex: Some(
-            "00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF".to_string(),
-        ),
+        seed_file: Some(write_sm_seed_file(temp.path(), SEED)),
         json_out: Some(crate::sm::OutputTarget::file(json_path.clone())),
         snippet_out: Some(crate::sm::OutputTarget::file(snippet_path.clone())),
     };
     crate::sm::generate_sm_operator_snippet(options).expect("generate snippet");
     let json_text = std::fs::read_to_string(&json_path).expect("read sm2-key.json");
     let value: Value = norito::json::from_str(&json_text).expect("parse sm2 json");
+    // The key is the one derived from the seed that the file holds.
+    let expected = iroha_crypto::sm::Sm2PrivateKey::from_seed(
+        "CN12345678901234",
+        &hex::decode(SEED).expect("fixture seed"),
+    )
+    .expect("derive the key of the fixture seed");
+    assert_eq!(
+        value["private_key_hex"].as_str(),
+        Some(hex::encode_upper(expected.secret_bytes()).as_str())
+    );
     assert_eq!(
         value["distid"],
         norito::json!("CN12345678901234"),
@@ -421,9 +538,10 @@ fn sm_operator_snippet_supports_stdout_targets() {
     let snippet_path = temp.path().join("client-sm2.toml");
     let options = crate::sm::SmOperatorSnippetOptions {
         distid: Some("CN5555444433332222".to_string()),
-        seed_hex: Some(
-            "AA11223344556677889900AABBCCDDEEFF00112233445566778899AABBCCDD00".to_string(),
-        ),
+        seed_file: Some(write_sm_seed_file(
+            temp.path(),
+            "AA11223344556677889900AABBCCDDEEFF00112233445566778899AABBCCDD00",
+        )),
         json_out: Some(crate::sm::OutputTarget::Stdout),
         snippet_out: Some(crate::sm::OutputTarget::file(snippet_path.clone())),
     };

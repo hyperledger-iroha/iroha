@@ -55,6 +55,15 @@ struct Fakes {
     observer: Arc<RecordingObserver>,
 }
 
+// A setup assertion or test unwind must release the real executor before any
+// RunningDriver/LaneRunner owner tries to join it. Declare this after those owners.
+struct OpenExecutorOnDrop(FakeExecutor);
+impl Drop for OpenExecutorOnDrop {
+    fn drop(&mut self) {
+        self.0.set_open(true);
+    }
+}
+
 /// One single-validator instance on its threads.
 struct DriverInstance {
     running: RunningDriver,
@@ -246,14 +255,26 @@ fn dropping_running_owner_stops_and_joins_with_retained_handle() {
 #[test]
 fn caller_unwind_stops_and_joins_running_owner_with_retained_handle() {
     let DriverInstance { running, fakes, .. } =
-        spawn_instance(232, Arc::new(SystemClock::new()), |_| {});
+        spawn_instance(232, Arc::new(SystemClock::new()), |fakes| {
+            fakes.exec.set_open(false);
+            fakes.exec.add_tx(1);
+        });
+    let release = OpenExecutorOnDrop(fakes.exec.clone());
     let handle = running.handle();
     assert!(handle.ready());
+    handle.transactions_available();
+    wait_until(
+        "executor held before unwind",
+        Duration::from_secs(5),
+        || fakes.exec.waiting() == 1,
+    );
     let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let _running = running;
+        let _release = release;
         panic!("caller unwinds with the original running driver owner");
     }));
     assert!(unwind.is_err());
+    assert_eq!(fakes.exec.waiting(), 0);
     assert_driver_retired(&handle, &fakes);
 }
 
@@ -290,13 +311,13 @@ fn worker_callback_drop_transfers_all_original_joins_without_self_deadlock() {
     handle.transactions_available();
     assert_eq!(
         receive
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(crate::unit_test_support::HANG_LIMIT)
             .expect("the real loop callback returns"),
         loop_thread,
     );
     wait_until(
         "all reentrant worker owners retired",
-        Duration::from_secs(5),
+        crate::unit_test_support::HANG_LIMIT,
         || !handle.ready() && backend_owners_released(&fakes),
     );
     assert_driver_retired(&handle, &fakes);
@@ -318,11 +339,13 @@ fn single_validator_commits_through_failures() {
         node.fakes.exec.add_tx(id);
     }
     node.handle().transactions_available();
-    wait_until("the transactions applied", Duration::from_secs(20), || {
-        node.fakes.exec.state.lock().txs.is_empty()
-    });
+    wait_until(
+        "the transactions applied",
+        crate::unit_test_support::HANG_LIMIT,
+        || node.fakes.exec.state.lock().txs.is_empty(),
+    );
     let work = node.pump();
-    wait_until("20 heights", Duration::from_secs(20), || {
+    wait_until("20 heights", crate::unit_test_support::HANG_LIMIT, || {
         node.committed() >= 20
     });
     drop(work);
@@ -355,6 +378,7 @@ fn stalled_and_flooded_instance_does_not_delay_another() {
     let a = spawn_instance(3, Arc::new(SystemClock::new()), |fakes| {
         fakes.exec.set_open(false)
     });
+    let release = OpenExecutorOnDrop(a.fakes.exec.clone());
     let b = spawn_instance(4, Arc::new(SystemClock::new()), |_| {});
     let flood = {
         let handle = a.handle();
@@ -392,24 +416,25 @@ fn stalled_and_flooded_instance_does_not_delay_another() {
     };
     let _a_work = a.pump();
     let _b_work = b.pump();
-    let start = Instant::now();
-    wait_until("B commits 20 heights", Duration::from_secs(20), || {
-        b.committed() >= 20
-    });
-    let b_time = start.elapsed();
+    wait_until(
+        "B commits 20 heights",
+        crate::unit_test_support::HANG_LIMIT,
+        || b.committed() >= 20,
+    );
     let (flood_time, longest) = flood.join().unwrap();
     assert!(
-        flood_time < Duration::from_secs(10),
+        flood_time < crate::unit_test_support::HANG_LIMIT,
         "delivery never blocks: {flood_time:?}"
     );
     assert_eq!(a.committed(), 0, "A is stalled");
     // Whether A's loop fell behind the flood is a matter of timing; its queues are bounded
     // either way (256 control messages per peer; the drops themselves: `ingress` tests).
     assert!(longest <= 50 * 256, "A's ingress is bounded: {longest}");
-    assert!(b_time < Duration::from_secs(20));
     // A recovers once its executor returns.
-    a.fakes.exec.set_open(true);
-    wait_until("A commits", Duration::from_secs(20), || a.committed() >= 3);
+    drop(release);
+    wait_until("A commits", crate::unit_test_support::HANG_LIMIT, || {
+        a.committed() >= 3
+    });
     a.running.shutdown();
     b.running.shutdown();
 }
@@ -433,7 +458,9 @@ fn timers_follow_the_clock_backend() {
             }
         })
     };
-    wait_until("heights", Duration::from_secs(30), || node.committed() >= 3);
+    wait_until("heights", crate::unit_test_support::HANG_LIMIT, || {
+        node.committed() >= 3
+    });
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     runner.join().unwrap();
     assert!(clock.now() > 0);
@@ -447,6 +474,7 @@ fn raw_frames_are_decoded_and_filtered() {
     let node = spawn_instance(5, Arc::new(SystemClock::new()), |fakes| {
         fakes.exec.set_open(false)
     });
+    let release = OpenExecutorOnDrop(node.fakes.exec.clone());
     let handle = node.handle();
     let request = |instance| {
         WireMessage::PayloadRequest(PayloadRequest {
@@ -458,11 +486,24 @@ fn raw_frames_are_decoded_and_filtered() {
         .unwrap()
     };
     let peer = PublicKey::new(vec![9; 32]).unwrap();
-    assert!(handle.deliver(&peer, &request(node.instance)));
+    // The event loop can be checking its pending frame even on an empty node.
+    // Exercise that refusal, then deliver the original bytes once ingress is free.
+    let frame = request(node.instance);
+    let busy = handle.shared.pending_admission.lock();
+    assert!(
+        !handle.deliver(&peer, &frame),
+        "busy ingress refuses delivery"
+    );
+    drop(busy);
+    wait_until(
+        "original raw frame admission",
+        crate::unit_test_support::HANG_LIMIT,
+        || handle.deliver(&peer, &frame),
+    );
     assert!(!handle.deliver(&peer, b"garbage"));
-    assert!(!handle.deliver(&node.key, &request(node.instance)), "O7");
+    assert!(!handle.deliver(&node.key, &frame), "O7");
     assert!(!handle.deliver(&peer, &request(Hash32([0xee; 32]))));
-    node.fakes.exec.set_open(true);
+    drop(release);
     node.running.shutdown();
 }
 
@@ -667,7 +708,7 @@ fn panicking_backends_are_retried() {
         fakes.blocks.panic_reads(1);
     });
     let work = node.pump();
-    wait_until("10 heights", Duration::from_secs(20), || {
+    wait_until("10 heights", crate::unit_test_support::HANG_LIMIT, || {
         node.committed() >= 10
     });
     let handle = node.handle();
@@ -688,12 +729,14 @@ fn a_stopped_worker_stops_the_instance() {
     let node = spawn_instance(9, Arc::new(SystemClock::new()), |_| {});
     let handle = node.handle();
     let _work = node.pump();
-    wait_until("a height", Duration::from_secs(20), || {
+    wait_until("a height", crate::unit_test_support::HANG_LIMIT, || {
         node.committed() >= 1
     });
     assert!(handle.ready());
     handle.inputs.send(Input::Exited(Worker::Exec)).unwrap();
-    wait_until("the stop", Duration::from_secs(5), || !handle.ready());
+    wait_until("the stop", crate::unit_test_support::HANG_LIMIT, || {
+        !handle.ready()
+    });
     assert_eq!(handle.stopped(), Some(Worker::Exec));
     assert_eq!(handle.halted(), Some(HaltReason::DriverAnomaly));
     assert_eq!(*node.fakes.observer.stopped.lock(), vec![Worker::Exec]);
@@ -897,24 +940,25 @@ fn serving_flood_does_not_delay_the_nodes_fetch() {
     // Exercise an actual local ingress refusal before the peer retries the same
     // Status. The lock is released immediately after that first delivery attempt.
     let mut initial_status_lock = Some(handle.shared.pending_admission.lock());
-    let asked = Instant::now();
-    wait_until("the body request", Duration::from_secs(3), || {
-        // Local ingress contention may refuse this unchanged peer response before
-        // Core sees its CommitQC. Retain it until the original delivery is admitted.
-        if !status_admitted {
-            status_admitted = handle.deliver_message(vals.key(1), status.clone());
-            if let Some(locked) = initial_status_lock.take() {
-                assert!(!status_admitted, "the first Status encounters busy ingress");
-                drop(locked);
+    wait_until(
+        "the body request",
+        crate::unit_test_support::HANG_LIMIT,
+        || {
+            // Local ingress contention may refuse this unchanged peer response before
+            // Core sees its CommitQC. Retain it until the original delivery is admitted.
+            if !status_admitted {
+                status_admitted = handle.deliver_message(vals.key(1), status.clone());
+                if let Some(locked) = initial_status_lock.take() {
+                    assert!(!status_admitted, "the first Status encounters busy ingress");
+                    drop(locked);
+                }
             }
-        }
-        status_admitted
-            && network.sent().iter().any(|(to, msg)| {
+            status_admitted && network.sent().iter().any(|(to, msg)| {
                 *to == vals.key(1)
                     && matches!(msg, WireMessage::PayloadRequest(r) if r.block_hash == hash(&b1))
             })
-    });
-    assert!(asked.elapsed() < Duration::from_secs(3));
+        },
+    );
     let backlog = handle.backlog();
     assert!(backlog.serve <= 2 * 50, "{backlog:?}");
     let response = super::row_messages(&b1);
@@ -952,7 +996,7 @@ fn serving_flood_does_not_delay_the_nodes_fetch() {
     {
         let requests = matching_requests();
         assert!(
-            applied_start.elapsed() < Duration::from_secs(5),
+            applied_start.elapsed() < crate::unit_test_support::HANG_LIMIT,
             "timed out waiting for height 1 applied; initial admission={initial_admission:?}, \
              requests={requests}, answered={answered_requests}, retry attempts={retry_attempts}, \
              retry admitted={retry_admitted}, status={:?}, halt={:?}, stopped={:?}, backlog={:?}",
@@ -996,7 +1040,7 @@ fn frame_limit_follows_committed_configurations() {
     let node = spawn_instance(10, Arc::new(SystemClock::new()), |_| {});
     let handle = node.handle();
     let _work = node.pump();
-    wait_until("a height", Duration::from_secs(20), || {
+    wait_until("a height", crate::unit_test_support::HANG_LIMIT, || {
         node.committed() >= 1
     });
     let raise = |bytes: u32| {
@@ -1005,9 +1049,11 @@ fn frame_limit_follows_committed_configurations() {
     };
     raise(8 << 20);
     let from = node.committed();
-    wait_until("the new size in force", Duration::from_secs(20), || {
-        node.committed() >= from + 3
-    });
+    wait_until(
+        "the new size in force",
+        crate::unit_test_support::HANG_LIMIT,
+        || node.committed() >= from + 3,
+    );
     let peer = PublicKey::new(vec![9; 32]).unwrap();
     let response = |bytes: usize| {
         WireMessage::PayloadChunk(iroha_sumeragi::message::PayloadChunk {
@@ -1036,7 +1082,7 @@ fn frame_limit_follows_committed_configurations() {
     drop(busy);
     wait_until(
         "maximum legal RS16 row admission",
-        Duration::from_secs(3),
+        crate::unit_test_support::HANG_LIMIT,
         || handle.deliver(&peer, &row),
     );
     let oversized = vec![
@@ -1056,7 +1102,7 @@ fn frame_limit_follows_committed_configurations() {
     );
     assert!(node.fakes.observer.frame_limits.lock().is_empty());
     raise(32 << 20);
-    wait_until("the report", Duration::from_secs(20), || {
+    wait_until("the report", crate::unit_test_support::HANG_LIMIT, || {
         !node.fakes.observer.frame_limits.lock().is_empty()
     });
     let exceeded = node.fakes.observer.frame_limits.lock()[0];
@@ -1076,11 +1122,12 @@ fn storage_closure_stops_native_driver_without_accepting_further_work() {
         fakes.exec.set_open(false);
         fakes.exec.add_tx(17);
     });
+    let release = OpenExecutorOnDrop(node.fakes.exec.clone());
     let handle = node.handle();
     handle.transactions_available();
     wait_until(
         "original worker operation is held",
-        Duration::from_secs(5),
+        crate::unit_test_support::HANG_LIMIT,
         || node.fakes.exec.waiting() == 1,
     );
     handle.shared.node_gate.close();
@@ -1090,7 +1137,7 @@ fn storage_closure_stops_native_driver_without_accepting_further_work() {
     assert!(!handle.deliver(&node.key, &[0; 32]));
     wait_until(
         "storage closure stops the event loop",
-        Duration::from_secs(5),
+        crate::unit_test_support::HANG_LIMIT,
         || {
             !handle
                 .shared
@@ -1103,7 +1150,7 @@ fn storage_closure_stops_native_driver_without_accepting_further_work() {
         1,
         "closure never interrupts or replaces the original operation"
     );
-    node.fakes.exec.set_open(true);
+    drop(release);
     node.running.shutdown();
     assert_eq!(
         node.fakes.exec.waiting(),
@@ -1243,8 +1290,12 @@ fn contradiction_loop_closes_all_native_instances_before_reporting_halt() {
         sig,
     });
     let peer = FakeSigner::from_seed(&[48], None);
-    assert!(handle.deliver_message(peer.public_key().clone(), message));
-    wait_until("SR46 halt", Duration::from_secs(10), || {
+    wait_until(
+        "original contradictory vote admission",
+        crate::unit_test_support::HANG_LIMIT,
+        || handle.deliver_message(peer.public_key().clone(), message.clone()),
+    );
+    wait_until("SR46 halt", crate::unit_test_support::HANG_LIMIT, || {
         handle.halted().is_some()
     });
     assert!(

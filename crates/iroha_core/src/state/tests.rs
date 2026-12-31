@@ -6463,7 +6463,7 @@ state_test! { sync query_view_retries_world_and_block_hashes_as_one_generation
     let generation = generation_notice.begin();
     let reader_state = Arc::clone(&state);
     let_row! { reader = std::thread::spawn(move || { let view = reader_state.query_view(); ( view.height(), view.latest_block_hash(), view.world().musubi_replication_shortfall_releases(), ) }) };
-    let contention_deadline = Instant::now() + Duration::from_secs(5);
+    let contention_deadline = Instant::now() + crate::unit_test_support::HANG_LIMIT;
     while state.view_lock_contention_log.lock().last_warn_at.is_none() {
         assert!(
             Instant::now() < contention_deadline,
@@ -17573,12 +17573,15 @@ state_test! { sync apply_without_execution_persists_da_shard_cursor_journal_in_b
     let _ = state_block.apply_without_execution(&committed, Vec::new());
     state_block.commit().expect("commit state block");
     let path = state.da_shard_cursor_journal_path();
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while !path.exists() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
     assert!(
-        path.exists(),
+        state.da_shard_cursor_persistor.worker.is_some(),
+        "exercise the real background writer"
+    );
+    // State drains the queued snapshot and joins its writer before the store
+    // can be reopened. Keep the Kura directory alive across that handoff.
+    drop(state);
+    assert!(
+        path.is_file(),
         "journal path should exist after background persist"
     );
     let journal = DaShardCursorJournal::load(&lane_config, &path).expect("load journal");
@@ -21530,6 +21533,53 @@ fn indexed_deploy_contract_proposal(created_height: u64) -> GovernanceProposalRe
         created_height,
         status: GovernanceProposalStatus::Proposed,
     }
+}
+state_test! { sync governance_proposal_record_roundtrips_a_global_trigger_grant
+    use iroha_data_model::governance::types::{
+        GlobalDataTriggerPermissionGovernanceActionV1, GlobalDataTriggerPermissionGovernanceProposalV1,
+    };
+
+    let record = GovernanceProposalRecord {
+        proposer: ALICE_ID.clone(),
+        kind: ProposalKind::GlobalDataTriggerPermissionGovernance(
+            GlobalDataTriggerPermissionGovernanceProposalV1 {
+                authority: BOB_ID.clone(),
+                action: GlobalDataTriggerPermissionGovernanceActionV1::Grant,
+            },
+        ),
+        created_height: iroha_data_model::parliament_types::FIRST_RELEASE_MAX_EXACT_JSON_U64,
+        status: GovernanceProposalStatus::Enacted,
+    };
+    let frame = norito::encode_canonical(&record).unwrap();
+    let json = norito::json::to_json(&record).unwrap();
+    assert_eq!(norito::json::to_json_bounded(&record, json.len()).unwrap(), json);
+    for decoded in [
+        norito::decode_canonical::<GovernanceProposalRecord>(&frame).unwrap(),
+        norito::json::from_str::<GovernanceProposalRecord>(&json).unwrap(),
+    ] {
+        assert_eq!(decoded.proposer, record.proposer);
+        assert_eq!(decoded.kind, record.kind);
+        assert_eq!(decoded.created_height, record.created_height);
+        assert_eq!(decoded.status, record.status);
+    }
+}
+state_test! { sync governance_proposal_table_keeps_its_row_when_refusing_an_economic_mandate
+    let canonical = indexed_validation_fee_proposal(7);
+    let proposal_id = canonical.kind.fingerprint();
+    let mut economic = canonical.clone();
+    economic.kind = ProposalKind::EconomicMandate(Box::new(
+        crate::governance::economic_authority::tests::example(),
+    ));
+    assert_eq!(economic.kind.first_release_exact_json_u64_invariant_error(), None);
+
+    let state = blank_test_state();
+    let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 0, 0));
+    let mut transaction = block.transaction();
+    let world = &mut transaction.world;
+    world.put_governance_proposal(proposal_id, canonical.clone()).unwrap();
+    assert!(world.put_governance_proposal(proposal_id, economic).is_err());
+    assert_eq!(world.governance_proposals.get(&proposal_id).unwrap().kind, canonical.kind);
+    assert!(world.validation_fee_proposal_index.get(&(7, proposal_id)).is_some());
 }
 state_test! { sync governance_proposal_first_release_shape_is_strict
     let record = indexed_validation_fee_proposal(7);

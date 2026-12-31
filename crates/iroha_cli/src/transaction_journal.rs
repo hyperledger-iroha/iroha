@@ -152,7 +152,8 @@ pub fn validate_globals(args: &Args) -> Result<()> {
         "journal commands reject --stdin-instructions and --emit-instructions; prepare reads its own stdin"
     );
     if preparing {
-        args.fee_payment.selection()?;
+        // `prepare` resolves the program after the client configuration selects its network.
+        args.fee_payment.sponsor_literal()?;
     } else {
         ensure!(
             args.metadata.is_none()

@@ -36,7 +36,7 @@ fn grant() -> EconomicProposalV1 {
                 funded_alternative: [10; 32],
                 challenges: [11; 32],
                 electorate_review: [12; 32],
-                electorate: [13; 32],
+                round: 0,
                 interval_ms: 100,
                 notice_ms: 20,
             }),
@@ -160,11 +160,6 @@ fn c5_missing_evidence_wrong_stage_duplicate_and_excess_terms_refuse() {
         }
         assert!(p.checked_mandate().is_err(), "fault {fault}");
     }
-    let voter = sample_mandate().manager;
-    assert_ne!(
-        ConstitutionalTermsV1::electorate_digest(&[voter]).unwrap(),
-        ConstitutionalTermsV1::electorate_digest(&[]).unwrap()
-    );
 }
 
 #[test]
@@ -220,4 +215,77 @@ fn c6_receipt_does_not_follow_a_changed_mandate() {
     assert_eq!(orphan.validate(&m), Err(RefusalV1::Unauthorized));
     m.limits.loss += 1;
     assert_eq!(auth.validate(&m), Err(RefusalV1::Unauthorized));
+}
+
+/// A mandate whose five officers are the actors `officers`.
+fn officers(officers: [u8; 5]) -> MandateV1 {
+    let actor = |i: u8| {
+        AccountId::new(
+            iroha_crypto::KeyPair::from_seed(vec![i; 32], iroha_crypto::Algorithm::Ed25519)
+                .public_key()
+                .clone(),
+        )
+    };
+    let [manager, custodian, auditor, appeal, publisher] = officers.map(actor);
+    MandateV1 {
+        manager,
+        custodian,
+        auditor,
+        appeal,
+        publisher,
+        ..sample_mandate()
+    }
+}
+
+#[test]
+fn only_people_with_a_new_office_sign_for_it() {
+    let terms = officers([1, 2, 3, 4, 5]);
+    let named = |proposer: &AccountId, terms: &MandateV1, held: Option<&MandateV1>| {
+        EconomicProposalV1::required_acceptances(proposer, terms, held).unwrap()
+    };
+    let sorted = |people: &[&AccountId]| {
+        let mut people: Vec<_> = people.iter().copied().cloned().collect();
+        people.sort_unstable();
+        people
+    };
+    // Nobody held an office. The proposer signs the motion itself.
+    assert_eq!(
+        named(&terms.manager, &terms, None),
+        sorted(&[
+            &terms.custodian,
+            &terms.auditor,
+            &terms.appeal,
+            &terms.publisher
+        ])
+    );
+    // An incumbent who keeps the office accepted it before. Otherwise an officer could stop
+    // the motion that ends their own power.
+    assert!(named(&terms.manager, &terms, Some(&terms)).is_empty());
+    // A new person signs, and so does an incumbent who gets another office.
+    let changed = officers([1, 3, 2, 4, 6]);
+    assert_eq!(
+        named(&terms.manager, &changed, Some(&terms)),
+        sorted(&[&changed.custodian, &changed.auditor, &changed.publisher])
+    );
+}
+
+#[test]
+fn an_acceptance_covers_one_text_in_one_round_at_every_vote() {
+    let first = grant();
+    let id = first.motion.digest().unwrap();
+    let mut second = first.clone();
+    second.stage = EconomicStageV1::SecondAssembly(GovernanceAttemptId::new([22; 32]));
+    assert_eq!(second.motion.digest().unwrap(), id);
+    let changes: [fn(&mut EconomicMotionV1); 4] = [
+        |motion| motion.constitution.as_mut().unwrap().round = 1,
+        |motion| motion.findings.rules = [77; 32],
+        |motion| motion.mandate.push(0),
+        |motion| motion.recusals.truncate(1),
+    ];
+    let mut seen = std::collections::BTreeSet::from([id]);
+    for change in changes {
+        let mut motion = first.motion.clone();
+        change(&mut motion);
+        assert!(seen.insert(motion.digest().unwrap()));
+    }
 }

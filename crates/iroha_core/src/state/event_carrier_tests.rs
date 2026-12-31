@@ -486,8 +486,8 @@ fn event_carrier_returns_from_original_writer_refusal_without_waiting() {
             };
             returned_tx.send(observed).unwrap();
         }));
-        let entered = entered_rx.recv_timeout(Duration::from_secs(5));
-        let returned = returned_rx.recv_timeout(Duration::from_secs(2));
+        let entered = entered_rx.recv_timeout(crate::unit_test_support::HANG_LIMIT);
+        let returned = returned_rx.recv_timeout(crate::unit_test_support::HANG_LIMIT);
         (entered, returned)
     });
     // Retire the genuine writer before join/assert on every outcome: baseline
@@ -620,10 +620,13 @@ fn event_carrier_post_read_writer_refusal_retires_carrier_and_preserves_original
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let writer_state = Arc::clone(&state);
     let writer = std::thread::spawn(move || {
-        if begin_rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+        if begin_rx
+            .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+            .is_ok()
+        {
             writer_state.with_held_view_publication_for_reader_test(|wait| {
                 held_tx.send(wait).unwrap();
-                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                let _ = release_rx.recv_timeout(crate::unit_test_support::HOLD_LIMIT);
             });
         }
     });
@@ -632,7 +635,9 @@ fn event_carrier_post_read_writer_refusal_retires_carrier_and_preserves_original
     let (result, counts) = relation_counts::measure(|| {
         state.read_finalized_event_carrier_after_read(height, work, bytes, || {
             if begin_tx.send(()).is_ok() {
-                expected = held_rx.recv_timeout(Duration::from_secs(5)).ok();
+                expected = held_rx
+                    .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+                    .ok();
             }
         })
     });

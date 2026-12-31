@@ -12,7 +12,7 @@ use iroha_data_model::{
         GovernanceAnchorV1,
         anonymous_ballot::{
             AnonymousBodyResultV1, AnonymousClosePhaseEarlyV1, AnonymousParliamentBodyBindingV1,
-            BallotClosureRecordV1, MIN_SEALED_SEATS_V1, checked_anonymous_governance_attempt_id_v1,
+            BallotClosureRecordV1, checked_anonymous_governance_attempt_id_v1,
         },
         types::{
             AssignmentId, BeaconSessionId, BodyElectionAttemptId, DeliberationPhaseV1,
@@ -51,15 +51,15 @@ fn later_of(left: GovernanceAnchorV1, right: GovernanceAnchorV1) -> GovernanceAn
 
 /// The height of the item or transaction at which `election` of `generation` ended
 /// without a roster, if it did.
-fn no_roster_height(
+pub(super) fn no_roster_height(
     generation: &AnonymousGenerationV1,
     election: &AnonymousElectionV1,
 ) -> Option<u64> {
-    match &generation.status {
-        AnonymousGenerationStatusV1::CapacityEvidence { .. } => Some(generation.request_height),
-        AnonymousGenerationStatusV1::Drawn(draw) if draw.assignment_cap.is_none() => {
-            Some(draw.at.height)
+    match (&generation.status, generation.draw()) {
+        (AnonymousGenerationStatusV1::CapacityEvidence { .. }, _) => {
+            Some(generation.request_height)
         }
+        (_, Some(draw)) if draw.assignment_cap.is_none() => Some(draw.at.height),
         _ => election
             .closed
             .filter(|closed| closed.no_roster.is_some())
@@ -91,6 +91,7 @@ impl AnonymousParliamentAttemptStateV1 {
                 }
                 AnonymousAttemptRejectionV1::PublicFinding(failure) => failure.at,
                 AnonymousAttemptRejectionV1::SortitionExhausted(exhaustion) => exhaustion.at,
+                AnonymousAttemptRejectionV1::RequestLapsed(lapse) => lapse.at,
             },
             (
                 GovernanceAttemptStatusV1::Superseded | GovernanceAttemptStatusV1::ExecutionFailed,
@@ -145,12 +146,12 @@ impl AnonymousParliamentAttemptStateV1 {
             || self.qualification.ended.is_some_and(future);
         let future_generation = self.generations.iter().any(|generation| {
             generation.request_height > height
-                || matches!(&generation.status, AnonymousGenerationStatusV1::Drawn(draw)
-                    if generation.slot > height || future(draw.at))
+                || generation
+                    .draw()
+                    .is_some_and(|draw| generation.slot > height || future(draw.at))
                 || generation.elections.iter().any(|election| {
                     election.request.request_height > height
-                        || (matches!(generation.status, AnonymousGenerationStatusV1::Drawn(_))
-                            && election.request.pulse_height > height)
+                        || (generation.draw().is_some() && election.request.pulse_height > height)
                         || election.closed.is_some_and(|closed| future(closed.at))
                 })
         });
@@ -174,6 +175,7 @@ impl AnonymousParliamentAttemptStateV1 {
             Some(AnonymousAttemptRejectionV1::SortitionExhausted(exhaustion)) => {
                 future(exhaustion.at)
             }
+            Some(AnonymousAttemptRejectionV1::RequestLapsed(lapse)) => future(lapse.at),
             None => false,
         };
         if future_qualification
@@ -201,6 +203,8 @@ impl AnonymousParliamentAttemptStateV1 {
         self.validate_attempt_capacity()?;
         self.validate_restored_anchors()?;
         self.validate_restored_qualification()?;
+        self.validate_restored_assembly_order()?;
+        self.validate_restored_assent()?;
         self.validate_restored_generations(network_id)?;
         self.validate_restored_phases()?;
         self.validate_restored_findings()?;
@@ -235,7 +239,7 @@ impl AnonymousParliamentAttemptStateV1 {
             .chain(qualification.ended)
             .collect();
         for generation in &self.generations {
-            if let AnonymousGenerationStatusV1::Drawn(draw) = &generation.status {
+            if let Some(draw) = generation.draw() {
                 checked.push(draw.at);
             }
             checked.extend(
@@ -275,6 +279,10 @@ impl AnonymousParliamentAttemptStateV1 {
             Some(AnonymousAttemptRejectionV1::SortitionExhausted(exhaustion)) => {
                 checked.push(exhaustion.at);
                 Some(exhaustion.at)
+            }
+            Some(AnonymousAttemptRejectionV1::RequestLapsed(lapse)) => {
+                checked.push(lapse.at);
+                Some(lapse.at)
             }
             None => None,
         };
@@ -408,7 +416,7 @@ impl AnonymousParliamentAttemptStateV1 {
                 return Err(restore("generations"));
             }
             let evidence = bodies.iter().any(|body| is_binding(*body))
-                && generation.candidates.len() < usize::from(MIN_SEALED_SEATS_V1);
+                && generation.candidates.len() < self.least_jury();
             let shape_matches = match generation.status {
                 AnonymousGenerationStatusV1::CapacityEvidence { .. } => evidence,
                 _ => !evidence && !generation.candidates.is_empty(),
@@ -588,7 +596,7 @@ impl AnonymousParliamentAttemptStateV1 {
         // closure would have rejected the attempt. Only a retry may record that evidence.
         let admissible = if sequence == 0 {
             generation.request_height == policy.result_height
-                && generation.candidates.len() >= usize::from(MIN_SEALED_SEATS_V1)
+                && generation.candidates.len() >= self.least_jury()
         } else {
             generation.request_height > policy.result_height
         };
@@ -629,7 +637,7 @@ impl AnonymousParliamentAttemptStateV1 {
                     && election.closed.is_none()
             })
         };
-        let AnonymousGenerationStatusV1::Drawn(draw) = &generation.status else {
+        let Some(draw) = generation.draw() else {
             return if untouched(generation) {
                 Ok(())
             } else {
@@ -676,7 +684,7 @@ impl AnonymousParliamentAttemptStateV1 {
         let seats = election.seated();
         let no_roster = if seats.is_empty() {
             Some(AnonymousNoRosterKindV1::EmptyRoster)
-        } else if is_binding(body) && seats.len() < usize::from(MIN_SEALED_SEATS_V1) {
+        } else if is_binding(body) && seats.len() < self.least_jury() {
             Some(AnonymousNoRosterKindV1::InsufficientRoster)
         } else {
             None
@@ -714,7 +722,7 @@ impl AnonymousParliamentAttemptStateV1 {
     /// The anchor of the item that moved the attempt to `body`'s stage: the end of
     /// qualification for the first body, the admitting closure for the Confirmation Jury,
     /// and otherwise the previous public body's conclusion.
-    fn stage_entry(&self, body: ParliamentBody) -> Option<GovernanceAnchorV1> {
+    pub(super) fn stage_entry(&self, body: ParliamentBody) -> Option<GovernanceAnchorV1> {
         let required = &self.policy.required_bodies;
         let position = required.iter().position(|entry| entry.body == body)?;
         if position == 0 {
@@ -1008,9 +1016,10 @@ impl AnonymousParliamentAttemptStateV1 {
                 exhausted_bodies.push(entry.body());
             }
         }
-        let item_matches = match (&generation.status, exhaustion.kind) {
+        let item_matches = match (&generation.status, generation.draw(), exhaustion.kind) {
             (
                 AnonymousGenerationStatusV1::CapacityEvidence { recorded_at_ms },
+                _,
                 AnonymousNoRosterKindV1::InsufficientElectorate,
             ) => {
                 generation_index + 1 == self.generations.len()
@@ -1020,12 +1029,12 @@ impl AnonymousParliamentAttemptStateV1 {
                         == Some(exhaustion.body)
                     && !exhausted_bodies.is_empty()
             }
+            (_, Some(draw), AnonymousNoRosterKindV1::AllocationInfeasible) => {
+                draw.at == exhaustion.at && exhausted_bodies.first() == Some(&exhaustion.body)
+            }
             (
-                AnonymousGenerationStatusV1::Drawn(draw),
-                AnonymousNoRosterKindV1::AllocationInfeasible,
-            ) => draw.at == exhaustion.at && exhausted_bodies.first() == Some(&exhaustion.body),
-            (
-                AnonymousGenerationStatusV1::Drawn(_),
+                _,
+                Some(_),
                 AnonymousNoRosterKindV1::EmptyRoster | AnonymousNoRosterKindV1::InsufficientRoster,
             ) => {
                 // An invitation failure rejects immediately, one body per item. The

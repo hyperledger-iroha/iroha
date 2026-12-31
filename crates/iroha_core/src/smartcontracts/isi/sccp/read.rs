@@ -250,7 +250,7 @@ mod tests {
             view,
             &budget,
             native::SccpNativeReadControl {
-                deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
+                deadline: std::time::Instant::now() + crate::unit_test_support::HANG_LIMIT,
                 stop: &stop,
             },
             std::iter::empty(),

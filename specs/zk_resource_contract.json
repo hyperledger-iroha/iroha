@@ -20635,7 +20635,7 @@
         ]
       },
       {
-        "reason": "The SoraFS services of Torii: request, response, page, scan, cache, queue, timing and file ceilings of its gateway, registry, moderation, orderbook, proof-of-possession, proof-of-retrievability, reserve, publication-proof, discovery, delegated-routing, evidence-viewer and billing endpoints and of their background workers. They are local serving limits of one HTTP service: a refused request can be sent again or to another node, and none decides validity. Two buffer sizes are found by use: the chunk in which a stream-token response body is handed to the HTTP stack (64 KiB) and the read buffer of the compliance feed transport (8 KiB, also its first allocation when a response states no length). Neither refuses anything. The paid stream-token path stores the unsigned original of one resumable signed-account request in at most 8 KiB, and one paid grant refreshes the current signer state at most eight times while the chain advances before it is refused as unavailable. A routing lookup computes its answer at most three times while the routing state changes under it.",
+        "reason": "The SoraFS services of Torii: request, response, page, scan, cache, queue, timing and file ceilings of its gateway, registry, moderation, orderbook, proof-of-possession, proof-of-retrievability, reserve, publication-proof, discovery, delegated-routing, evidence-viewer and billing endpoints and of their background workers. They are local serving limits of one HTTP service: a refused request can be sent again or to another node, and none decides validity. Two buffer sizes are found by use: the chunk in which a stream-token response body is handed to the HTTP stack (64 KiB) and the read buffer of the compliance feed transport (8 KiB, also its first allocation when a response states no length). Neither refuses anything. The paid stream-token path stores the unsigned original of one resumable signed-account request in at most 8 KiB, and one paid grant refreshes the current signer state at most eight times while the chain advances before it is refused as unavailable. A routing lookup computes its answer at most three times while the routing state changes under it. The alias and replication listings keep one key index per table for the committed tip, within the bytes one full replication page may carry; the bytes accounted for one indexed row are found by use. A table whose index would be larger keeps none and is walked for each request, with the same rows.",
         "files": [
           {
             "path": "crates/iroha_torii/src/routing.rs",
@@ -21038,14 +21038,20 @@
               "REPLICATION_ORDER_PAGE_MAX_ITEMS_V1",
               "ALIAS_PAGE_MAX_ITEMS_V1",
               "REPLICATION_ORDER_DECODE_LIMITS_V1",
-              "MAX_LINEAGE_DEPTH"
+              "MAX_LINEAGE_DEPTH",
+              "PIN_LISTING_INDEX_MAX_BYTES_V1",
+              "REPLICATION_ORDER_INDEX_ROW_BYTES",
+              "ALIAS_INDEX_ROW_BYTES"
             ],
             "exprs": {
               "REPLICATION_ORDER_MAX_CANONICAL_BYTES_V1": "256 * 1024",
               "REPLICATION_ORDER_PAGE_MAX_ITEMS_V1": "500",
               "ALIAS_PAGE_MAX_ITEMS_V1": "500",
               "REPLICATION_ORDER_DECODE_LIMITS_V1": "DecodeLimits::new( sorafs_manifest::capacity::MAX_CAPACITY_METADATA_VALUE_BYTES, REPLICATION_ORDER_MAX_CANONICAL_BYTES_V1, 131_072, REPLICATION_ORDER_MAX_CANONICAL_BYTES_V1 * 4, 32, )",
-              "MAX_LINEAGE_DEPTH": "64"
+              "MAX_LINEAGE_DEPTH": "64",
+              "PIN_LISTING_INDEX_MAX_BYTES_V1": "REPLICATION_ORDER_PAGE_MAX_ITEMS_V1 * REPLICATION_ORDER_MAX_CANONICAL_BYTES_V1",
+              "REPLICATION_ORDER_INDEX_ROW_BYTES": "std::mem::size_of::<(ReplicationOrderId, ReplicationStatusFilter)>() + std::mem::size_of::<(ManifestDigest, ListingPosition)>() + 3 * std::mem::size_of::<ListingPosition>()",
+              "ALIAS_INDEX_ROW_BYTES": "std::mem::size_of::<(ManifestAliasId, ManifestDigest)>() + std::mem::size_of::<(ManifestDigest, ListingPosition)>()"
             }
           },
           {
@@ -22603,13 +22609,143 @@
         ]
       },
       {
+        "reason": "The import scan reaches other public ROUNDS constants by name when resolving the RAM-LFE projection counts. These constants govern the respective permutations, fold claims, Keccak and SHA-256 rounds. They do not change the six rounds per affine prime.",
+        "files": [
+          {
+            "path": "crates/fastpq_prover/src/state_commitment_prototypes/poseidon2.rs",
+            "symbols": [
+              "FULL_ROUNDS",
+              "PARTIAL_ROUNDS",
+              "ROUNDS"
+            ],
+            "exprs": {
+              "FULL_ROUNDS": "8",
+              "PARTIAL_ROUNDS": "22",
+              "ROUNDS": "FULL_ROUNDS + PARTIAL_ROUNDS"
+            },
+            "term_of": {
+              "ROUNDS": [
+                "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs: EQUATIONS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs: ROWS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs: EQUATIONS"
+              ],
+              "FULL_ROUNDS": [
+                "crates/fastpq_prover/src/state_commitment_prototypes/poseidon2.rs: ROUNDS"
+              ],
+              "PARTIAL_ROUNDS": [
+                "crates/fastpq_prover/src/state_commitment_prototypes/poseidon2.rs: ROUNDS"
+              ]
+            }
+          },
+          {
+            "path": "crates/fastpq_prover/src/state_commitment_prototypes/rescue.rs",
+            "symbols": [
+              "ROUNDS"
+            ],
+            "exprs": {
+              "ROUNDS": "7"
+            },
+            "term_of": {
+              "ROUNDS": [
+                "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs: EQUATIONS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs: ROWS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs: EQUATIONS"
+              ]
+            }
+          },
+          {
+            "path": "crates/iroha_fold/src/claims.rs",
+            "symbols": [
+              "ROUNDS"
+            ],
+            "exprs": {
+              "ROUNDS": "16"
+            },
+            "term_of": {
+              "ROUNDS": [
+                "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs: EQUATIONS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs: ROWS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs: EQUATIONS"
+              ]
+            }
+          },
+          {
+            "path": "crates/iroha_parliament_ballot_proof/src/keccak_relation.rs",
+            "symbols": [
+              "ROUNDS"
+            ],
+            "exprs": {
+              "ROUNDS": "24"
+            },
+            "term_of": {
+              "ROUNDS": [
+                "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs: EQUATIONS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs: ROWS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs: EQUATIONS"
+              ]
+            }
+          },
+          {
+            "path": "crates/iroha_pasta/src/poseidon/mod.rs",
+            "symbols": [
+              "FULL_ROUNDS",
+              "PARTIAL_ROUNDS",
+              "ROUNDS"
+            ],
+            "exprs": {
+              "FULL_ROUNDS": "8",
+              "PARTIAL_ROUNDS": "57",
+              "ROUNDS": "FULL_ROUNDS + PARTIAL_ROUNDS"
+            },
+            "term_of": {
+              "ROUNDS": [
+                "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs: EQUATIONS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs: ROWS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs: EQUATIONS"
+              ],
+              "FULL_ROUNDS": [
+                "crates/iroha_pasta/src/poseidon/mod.rs: ROUNDS"
+              ],
+              "PARTIAL_ROUNDS": [
+                "crates/iroha_pasta/src/poseidon/mod.rs: ROUNDS"
+              ]
+            }
+          },
+          {
+            "path": "crates/iroha_plonk_gadgets/src/sha256/native.rs",
+            "symbols": [
+              "ROUNDS"
+            ],
+            "exprs": {
+              "ROUNDS": "64"
+            },
+            "term_of": {
+              "ROUNDS": [
+                "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs: EQUATIONS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs: ROWS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs: EQUATIONS"
+              ]
+            }
+          }
+        ]
+      },
+      {
         "path": "crates/iroha_core_zk/src/ram_lfe_proof/batch.rs",
-        "reason": "The RAM-LFE worker prepares at most four jobs per local Rayon batch. Callers process the full block sequence in successive windows, including the final partial window. The check limits concurrent staging independently of the number of blocks in the proof.",
+        "reason": "The RAM-LFE worker prepares at most four jobs per local Rayon batch. Callers process the full block sequence in successive windows, including the final partial window. All projection chains use six rounds per prime.",
         "symbols": [
-          "WINDOW"
+          "WINDOW",
+          "ROUNDS"
         ],
         "exprs": {
-          "WINDOW": "4"
+          "WINDOW": "4",
+          "ROUNDS": "6"
+        },
+        "term_of": {
+          "ROUNDS": [
+            "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs: EQUATIONS",
+            "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs: ROWS",
+            "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs: EQUATIONS"
+          ]
         }
       },
       {
@@ -22667,8 +22803,43 @@
         }
       },
       {
-        "reason": "The affine profile fixes 32,768 coefficients per execution row. Input proofs partition them into 128 blocks of 256 records. Decryption uses 256 blocks of 128 records. Each verifier requires its exact block count.",
+        "reason": "The affine profile fixes 32,768 coefficients per row. Input proofs partition them into 128 blocks of 256 records, decryption into 256 blocks of 128 and key registration into 1,024 blocks of 32. Key registration uses all six main primes and both special primes. Input uses six main primes and decryption uses two. The source scan attributes both EQUATIONS constants to both referencing modules by name.",
         "files": [
+          {
+            "path": "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs",
+            "symbols": [
+              "N",
+              "MAIN",
+              "LIMBS",
+              "WIDTH",
+              "ROWS",
+              "BLOCKS"
+            ],
+            "exprs": {
+              "N": "32_768",
+              "MAIN": "6",
+              "LIMBS": "MAIN + 2",
+              "WIDTH": "32",
+              "ROWS": "LIMBS * ROUNDS",
+              "BLOCKS": "N / WIDTH"
+            },
+            "term_of": {
+              "LIMBS": [
+                "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs: ROWS"
+              ]
+            }
+          },
+          {
+            "path": "crates/iroha_core_zk/src/ram_lfe_proof/key_generation/relation.rs",
+            "symbols": [
+              "BITS",
+              "ROWS"
+            ],
+            "exprs": {
+              "BITS": "60",
+              "ROWS": "ROWS"
+            }
+          },
           {
             "path": "crates/iroha_core_zk/src/ram_lfe_proof/input.rs",
             "symbols": [
@@ -22685,30 +22856,42 @@
           {
             "path": "crates/iroha_core_zk/src/ram_lfe_proof/input/relation.rs",
             "symbols": [
+              "ROWS",
               "BLOCKS"
             ],
             "exprs": {
+              "ROWS": "EQUATIONS",
               "BLOCKS": "128"
             }
           },
           {
             "path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs",
             "symbols": [
+              "EQUATIONS",
               "N",
               "BLOCKS"
             ],
             "exprs": {
+              "EQUATIONS": "2 * ROUNDS",
               "N": "32_768",
               "BLOCKS": "N / WIDTH"
+            },
+            "term_of": {
+              "EQUATIONS": [
+                "crates/iroha_core_zk/src/ram_lfe_proof/decryption/relation.rs: ROWS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/input/relation.rs: ROWS"
+              ]
             }
           },
           {
             "path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption/relation.rs",
             "symbols": [
-              "WIDTH"
+              "WIDTH",
+              "ROWS"
             ],
             "exprs": {
-              "WIDTH": "128"
+              "WIDTH": "128",
+              "ROWS": "super::EQUATIONS"
             }
           },
           {
@@ -22724,12 +22907,22 @@
       },
       {
         "path": "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs",
-        "reason": "The shared transition trait declares the block count without a default. Its index check uses the exact number of blocks supplied by its implementation. The input and decryption counts are pinned separately.",
+        "reason": "The shared transition trait requires each implementation to declare its row and block counts. The six-prime EQUATIONS count is for client input. Decryption and key registration supply their own row counts.",
         "symbols": [
+          "EQUATIONS",
+          "ROWS",
           "BLOCKS"
         ],
         "exprs": {
+          "EQUATIONS": "6 * ROUNDS",
+          "ROWS": "",
           "BLOCKS": ""
+        },
+        "term_of": {
+          "EQUATIONS": [
+            "crates/iroha_core_zk/src/ram_lfe_proof/decryption/relation.rs: ROWS",
+            "crates/iroha_core_zk/src/ram_lfe_proof/input/relation.rs: ROWS"
+          ]
         }
       },
       {
@@ -22750,7 +22943,7 @@
         }
       },
       {
-        "reason": "The shared arithmetic, client encryption, decryption and encrypted product circuits use 50-bit residues. Machine registers and packed transform words each use nine bits. These widths determine the representation of one operand.",
+        "reason": "The main primes in the shared arithmetic, client encryption, decryption and encrypted product circuits use 50-bit residues. The shared reduction also accepts the 60-bit special primes for key generation. Machine registers and packed transform words each use nine bits. These widths determine the representation of one operand.",
         "files": [
           {
             "path": "crates/iroha_core_zk/src/ram_lfe_proof/arithmetic.rs",
@@ -24169,7 +24362,7 @@
         }
       },
       {
-        "reason": "Torii's HTTP, app, operator and MCP services other than transaction submission: request, query-string, header, body and response ceilings of single routes, pagination limits, scan and cache budgets, rate-limiter and pre-authentication tables, webhook, push, ISO 20022 bridge, VPN, Soracloud, explorer, native account-literal inspection, account-history multisig evidence (the ceiling of one stored original it reads), telemetry, private-settlement control and contract-source endpoints, and benchmark profiles. They are local serving limits below the listed request-body ceiling transport.torii_max_content_len: a refused request can be sent again or to another node, and none decides the validity of a transaction or block. The app API's transaction payload field is the listed transaction.torii_app_api_payload_max_bytes. Three values are found by use and are no ceilings: the buckets per shard from which the rate limiter derives its shard count, and two defaults a request may omit, the block depth a trigger-completion listing scans (under its named ceiling) and the candle width of the trader read API (at least one minute). The ledger State-rows request body and the operator's push signing-key PEM file are local serving inputs of the same kind. The largest piece of a buffered tenant response handed to the HTTP writer at once splits a body and refuses nothing. A VPN quote is valid a short time before its signature, and its id is chosen anew a few times until an address slot is free; the client can ask again, and the ledger judges the lease by its own rules.",
+        "reason": "Torii's HTTP, app, operator and MCP services other than transaction submission: request, query-string, header, body and response ceilings of single routes, pagination limits, scan and cache budgets, rate-limiter and pre-authentication tables, webhook, push, ISO 20022 bridge, VPN, Soracloud, explorer, native account-literal inspection, account-history multisig evidence (the ceiling of one stored original it reads), telemetry, private-settlement control and contract-source endpoints, and benchmark profiles. They are local serving limits below the listed request-body ceiling transport.torii_max_content_len: a refused request can be sent again or to another node, and none decides the validity of a transaction or block. The app API's transaction payload field is the listed transaction.torii_app_api_payload_max_bytes. Three values are found by use and are no ceilings: the buckets per shard from which the rate limiter derives its shard count, and two defaults a request may omit, the block depth a trigger-completion listing scans (under its named ceiling) and the candle width of the trader read API (at least one minute). The ledger State-rows request body and the operator's push signing-key PEM file are local serving inputs of the same kind. The largest piece of a buffered tenant response handed to the HTTP writer at once splits a body and refuses nothing. A VPN quote is valid a short time before its signature, and its id is chosen anew a few times until an address slot is free; the client can ask again, and the ledger judges the lease by its own rules. The push bridge keeps a provider access token no longer than the hour its signed assertion asks for, whatever lifetime the token endpoint states: it bounds how long one node reuses a credential and refuses nothing. The peer monitor reads at most a fixed number of addresses for the host name of one monitored node.",
         "files": [
           {
             "path": "crates/iroha_torii/src/app_api.rs",
@@ -24542,7 +24735,8 @@
               "MAX_FCM_SERVICE_ACCOUNT_BYTES",
               "MAX_APNS_PRIVATE_KEY_BYTES",
               "MAX_PUSH_PROVIDER_RESPONSE_BYTES",
-              "PUSH_STORAGE_LIMITS"
+              "PUSH_STORAGE_LIMITS",
+              "FCM_TOKEN_MAX_LIFETIME"
             ],
             "exprs": {
               "MAX_BACKOFF": "Duration::from_hours(1)",
@@ -24562,7 +24756,8 @@
               "MAX_FCM_SERVICE_ACCOUNT_BYTES": "64 * 1024",
               "MAX_APNS_PRIVATE_KEY_BYTES": "16 * 1024",
               "MAX_PUSH_PROVIDER_RESPONSE_BYTES": "64 * 1024",
-              "PUSH_STORAGE_LIMITS": "PushStorageLimits { max_devices: MAX_PUSH_DEVICES, max_queue_jobs: MAX_PUSH_QUEUE_JOBS, max_device_record_bytes: MAX_PUSH_DEVICE_RECORD_BYTES, max_queue_job_bytes: MAX_PUSH_QUEUE_JOB_BYTES, dispatch_batch_size: PUSH_DISPATCH_BATCH_SIZE, }"
+              "PUSH_STORAGE_LIMITS": "PushStorageLimits { max_devices: MAX_PUSH_DEVICES, max_queue_jobs: MAX_PUSH_QUEUE_JOBS, max_device_record_bytes: MAX_PUSH_DEVICE_RECORD_BYTES, max_queue_job_bytes: MAX_PUSH_QUEUE_JOB_BYTES, dispatch_batch_size: PUSH_DISPATCH_BATCH_SIZE, }",
+              "FCM_TOKEN_MAX_LIFETIME": "Duration::from_hours(1)"
             }
           },
           {
@@ -24754,14 +24949,16 @@
               "GEO_RESPONSE_MAX_BYTES",
               "CONFIG_RESPONSE_MAX_BYTES",
               "PEERS_RESPONSE_MAX_BYTES",
-              "STATUS_RESPONSE_MAX_BYTES"
+              "STATUS_RESPONSE_MAX_BYTES",
+              "PEER_DNS_MAX_ADDRESSES"
             ],
             "exprs": {
               "GET_CONFIG_MAX_INTERVAL": "Duration::from_mins(2)",
               "GEO_RESPONSE_MAX_BYTES": "16 * 1024",
               "CONFIG_RESPONSE_MAX_BYTES": "4 * 1024 * 1024",
               "PEERS_RESPONSE_MAX_BYTES": "1024 * 1024",
-              "STATUS_RESPONSE_MAX_BYTES": "64 * 1024"
+              "STATUS_RESPONSE_MAX_BYTES": "64 * 1024",
+              "PEER_DNS_MAX_ADDRESSES": "16"
             }
           },
           {
@@ -25323,15 +25520,6 @@
             ],
             "exprs": {
               "HEADER_LEN": "4 + 1 + 32 + 2"
-            }
-          },
-          {
-            "path": "crates/iroha_torii/src/webhook.rs",
-            "symbols": [
-              "BLOCK"
-            ],
-            "exprs": {
-              "BLOCK": "64"
             }
           },
           {
@@ -25912,7 +26100,7 @@
         ]
       },
       {
-        "reason": "Node-local work sizing compared by name: the parallel and GPU thresholds of digest finalization and the number of accelerator digests it recomputes on the CPU before accepting a batch (a mismatch only sends that node back to its CPU result), the candidate window of a history checkpoint, a peer cache, the partition count of query projections, a staging retry count, the top-holder count of a rendered list, and the scan and eviction batch sizes of the webhook queue and the prover report store. They size how one node does its own work or renders one response; no peer decides anything on them. Also the block quantum in which the telemetry status journal is classified and the five simultaneous representations of one signed-query body by which Torii divides an ingress memory slot. So are the manifest-chunk digit selection, grow and shrink thresholds and writer threads of a tiered State snapshot, the heights one background archive-finality audit slice verifies, the records and bytes one finalized provider-ingest retention compaction prunes, and the worker split of portable finality page verification. Likewise the payment count, word width and process-wide allocation budget of the optional transfer-digest preparation (a refused allocation or a longer payment hashes inline), the shortest unmerged tail of a quantity archive map, and the records per generation and shard of the node-local Ed25519 signature-evidence cache (a miss verifies in full).",
+        "reason": "Node-local work sizing compared by name: the parallel and GPU thresholds of digest finalization and the number of accelerator digests it recomputes on the CPU before accepting a batch (a mismatch only sends that node back to its CPU result), the candidate window of a history checkpoint, a peer cache, the partition count of query projections, a staging retry count, the top-holder count of a rendered list, and the scan and eviction batch sizes of the webhook queue and the prover report store. They size how one node does its own work or renders one response; no peer decides anything on them. Also the block quantum in which the telemetry status journal is classified and the five simultaneous representations of one signed-query body by which Torii divides an ingress memory slot. So are the manifest-chunk digit selection, grow and shrink thresholds and writer threads of a tiered State snapshot, the heights one background archive-finality audit slice verifies, the records and bytes one finalized provider-ingest retention compaction prunes, and the worker split of portable finality page verification. Likewise the payment count, word width and process-wide allocation budget of the optional transfer-digest preparation (a refused allocation or a longer payment hashes inline), the shortest unmerged tail of a quantity archive map, and the records per generation and shard of the node-local Ed25519 signature-evidence cache (a miss verifies in full). Likewise the size ratio above which a transaction-history lookup asks a locator-index entry for membership of its candidates instead of copying the entry: the heights found are the same either way.",
         "files": [
           {
             "path": "crates/iroha_core/src/fastpq/mod.rs",
@@ -26085,6 +26273,15 @@
             ],
             "exprs": {
               "ENTRIES_PER_GENERATION": "512"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/kura/canonical_cache_and_outbox.rs",
+            "symbols": [
+              "PROBE_COST"
+            ],
+            "exprs": {
+              "PROBE_COST": "256"
             }
           }
         ]
@@ -26905,7 +27102,7 @@
         ]
       },
       {
-        "reason": "Torii's HTTP and app services other than transaction submission, defined in the shared API crate, the configuration defaults and the Kotodama linker and compared only in Torii: response and reader ceilings of the account-capability, faucet-policy, authority-original, resource-name, multisig-evidence and validation-fee proof routes; the request body of the data-availability queries; cursor, page, offset and query-pair limits; the backends one retention-status response summarizes; the configured list limits, page cost, replay-cache capacity, prover report and in-flight counts, native-issuance concurrency, TLS certificate-chain length and key-file size and drand endpoint count; the MCP request and response envelope ceiling of torii.mcp (MAX_REQUEST_BYTES, reached because the account-inspection route of Torii compares its own constant of that name; it bounds MCP request bodies, tools/list pages and batch responses); and the source count and source bytes of one contract-source module graph. They are local serving limits like the ones Torii defines itself (excluded above): that route refuses or truncates a larger request or response, and no transaction, proof or block is judged by them.",
+        "reason": "Torii's HTTP and app services other than transaction submission, defined in the shared API crate, the configuration defaults and the Kotodama linker and compared only in Torii: response and reader ceilings of the account-capability, faucet-policy, authority-original, resource-name, multisig-evidence and validation-fee proof routes; the request body of the data-availability queries; cursor, page, offset and query-pair limits; the backends one retention-status response summarizes; the configured list limits, page cost, replay-cache capacities (10,000 operator signatures and 65,536 app requests), prover report and in-flight counts, native-issuance concurrency, TLS certificate-chain length and key-file size and drand endpoint count; the MCP request and response envelope ceiling of torii.mcp (MAX_REQUEST_BYTES, reached because the account-inspection route of Torii compares its own constant of that name; it bounds MCP request bodies, tools/list pages and batch responses); and the source count and source bytes of one contract-source module graph. They are local serving limits like the ones Torii defines itself (excluded above): that route refuses or truncates a larger request or response, and no transaction, proof or block is judged by them.",
         "files": [
           {
             "path": "crates/iroha_torii_shared/src/account_capabilities.rs",
@@ -27021,7 +27218,7 @@
               "DRAND_MAX_ENDPOINTS": "8",
               "PROOF_MAX_LIST_LIMIT": "200",
               "MAX_INFLIGHT_HARD": "64",
-              "REPLAY_CACHE_CAPACITY": "10_000 | 10_000",
+              "REPLAY_CACHE_CAPACITY": "10_000 | 65_536",
               "APP_API_DEFAULT_LIST_LIMIT": "100",
               "APP_API_MAX_LIST_LIMIT": "500",
               "APP_API_RATE_LIMIT_COST_PER_PAGE": "1",
@@ -29746,6 +29943,16 @@
         }
       },
       {
+        "path": "crates/iroha_core/src/sumeragi/amx/native/retained/global/snapshot/fixed.rs",
+        "reason": "The retained snapshot parser sizes its fixed scratch buffer to the longest accepted enum tag, retain_and_cancel. This width follows the closed tag vocabulary and has no independent effect on transaction or proof size.",
+        "symbols": [
+          "MAX_TAG_BYTES"
+        ],
+        "exprs": {
+          "MAX_TAG_BYTES": "\"retain_and_cancel\".len()"
+        }
+      },
+      {
         "path": "crates/iroha_torii/src/routing/collection_sources/account_aliases.rs",
         "reason": "Conservative byte accounting for the optional account-alias collection join. ALIAS_TRANSIENT_BYTES reserves room under the original admitted scratch owner for temporary canonical literals, scope and permission selectors; MAX_SCOPE_BYTES bounds one scope string from two already bounded Names and its separator. Scratch exhaustion refuses the read, while alias visibility and SNS decoding keep their original authority. The canonical Name ceiling is separately listed; these derived local projection allowances are not independent transaction or block limits.",
         "symbols": [
@@ -31078,13 +31285,48 @@
         }
       },
       {
-        "path": "crates/iroha_core/src/sumeragi/amx/native/retained/global/snapshot/fixed.rs",
-        "reason": "Stack buffer for the variant name of a tagged value in a retained global snapshot: consensus mode, result scope, AMX outcome, epoch decision and beacon binding. Its capacity is the length of retain_and_cancel, the longest accepted name. A longer name fails before the buffer is built, and it could match no variant. This is the width of a fixed vocabulary; it does not limit the payload beside the tag.",
+        "reason": "The certified Taira lane cut identifies the stored frames with original encoding. A fixed-width entry tag bounds the count that can fit in those bytes. The certificate read ceiling covers its metadata, signer bitmap and fixed aggregate. Both checks apply only to archived lane frames.",
+        "files": [
+          {
+            "path": "crates/iroha_core/src/sumeragi/lanes/original.rs",
+            "symbols": [
+              "ENTRY_TAG_BYTES"
+            ],
+            "exprs": {
+              "ENTRY_TAG_BYTES": "size_of::<u32>()"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/sumeragi/lanes/record/original.rs",
+            "symbols": [
+              "MAX_ORIGINAL_QC_BYTES"
+            ],
+            "exprs": {
+              "MAX_ORIGINAL_QC_BYTES": "1024 + MAX_BITMAP_BYTES + SIGNATURE_LEN"
+            }
+          }
+        ]
+      },
+      {
+        "path": "crates/iroha_torii/src/connect.rs",
+        "reason": "The share of Torii's Connect session table that sessions claimed by other nodes may hold is divided between the peers that are online: between at least this many, and one peer may hold at least this many claims while the share has room. Both are found by use and size a node-local table below the configured session capacity. A refused claim leaves the session on the node that created it; neither decides a transaction or block.",
         "symbols": [
-          "MAX_TAG_BYTES"
+          "PEER_CLAIM_MIN_SHARERS",
+          "PEER_CLAIM_QUOTA_FLOOR"
         ],
         "exprs": {
-          "MAX_TAG_BYTES": "\"retain_and_cancel\".len()"
+          "PEER_CLAIM_MIN_SHARERS": "3",
+          "PEER_CLAIM_QUOTA_FLOOR": "16"
+        }
+      },
+      {
+        "path": "crates/iroha_core/src/peers_gossiper.rs",
+        "reason": "Most trust records one peer-gossip message may carry: one more than the default connection capacity, which is the most a node on that capacity signs (itself and the peers it trusts). A longer message is refused whole before any signature is checked. It bounds trust gossip between peers only; the frame that carries the message has its own cap, and no transaction, proof or block is judged by it.",
+        "symbols": [
+          "MAX_TRUST_RECORDS"
+        ],
+        "exprs": {
+          "MAX_TRUST_RECORDS": "iroha_config::parameters::defaults::network::lane_profile::CORE_MAX_TOTAL_CONNECTIONS + 1"
         }
       },
       {
@@ -31097,6 +31339,20 @@
         "exprs": {
           "MAX_MANDATE_BYTES": "super::MAX_OPERATION_BYTES",
           "MAX_RECUSALS": "256"
+        }
+      },
+      {
+        "path": "crates/iroha_data_model/src/governance/economics/roll.rs",
+        "symbols": [
+          "ROBUST_JURY_SEATS_V1",
+          "SMALLEST_ROLL_V1",
+          "REQUEST_WINDOW_MS_V1"
+        ],
+        "reason": "Constitutional voting rules: the smallest jury that one absent person cannot stop, the smallest voter roll, and the seven days an attempt waits for a draw request. They decide who may vote and until when. The seats of one ballot stay bounded by MAX_SEALED_SEATS_V1.",
+        "exprs": {
+          "ROBUST_JURY_SEATS_V1": "4",
+          "SMALLEST_ROLL_V1": "3 * 2 * ROBUST_JURY_SEATS_V1",
+          "REQUEST_WINDOW_MS_V1": "7 * 24 * 60 * 60 * 1_000"
         }
       },
       {
@@ -31178,27 +31434,119 @@
         }
       },
       {
-        "reason": "The certified Taira lane cut identifies the stored frames with original encoding. A fixed-width entry tag bounds the count that can fit in those bytes. The certificate read ceiling covers its metadata, signer bitmap and fixed aggregate. Both checks apply only to archived lane frames.",
+        "reason": "How Torii divides its node-local tables among their users, so that one user cannot fill a table and thereby refuse everybody else: one owner holds at most an eighth of the nonces in a replay cache, but always at least 256 while the cache has room, and one client address holds a part of the pending operator challenges. The whole capacity of each table is listed or excluded separately. A refused caller can try again later or on another node, and no transaction, proof or block is judged by a share.",
         "files": [
           {
-            "path": "crates/iroha_core/src/sumeragi/lanes/original.rs",
+            "path": "crates/iroha_torii/src/bounded_replay_cache.rs",
             "symbols": [
-              "ENTRY_TAG_BYTES"
+              "MIN_OWNER_CAPACITY",
+              "OWNER_SHARE_DIVISOR"
             ],
             "exprs": {
-              "ENTRY_TAG_BYTES": "size_of::<u32>()"
+              "MIN_OWNER_CAPACITY": "256",
+              "OWNER_SHARE_DIVISOR": "8"
             }
           },
           {
-            "path": "crates/iroha_core/src/sumeragi/lanes/record/original.rs",
+            "path": "crates/iroha_torii/src/operator_auth.rs",
             "symbols": [
-              "MAX_ORIGINAL_QC_BYTES"
+              "CLIENT_SHARE_DIVISOR"
             ],
             "exprs": {
-              "MAX_ORIGINAL_QC_BYTES": "1024 + MAX_BITMAP_BYTES + SIGNATURE_LEN"
+              "CLIENT_SHARE_DIVISOR": "16"
             }
           }
         ]
+      },
+      {
+        "reason": "Durations. The clock skew that Torii's data-availability ingest allows between a publisher's Taikai issue time and its own queue time, and how long the payload worker keeps a response to a peer whose transport admits none of its frames. The requester repeats an unanswered request on its own timer, and the submitter may sign a manifest with a correct time. A time window is not a byte, count or work bound.",
+        "files": [
+          {
+            "path": "crates/iroha_torii/src/da/ingest.rs",
+            "symbols": [
+              "ISSUE_TIME_SKEW_SECS"
+            ],
+            "exprs": {
+              "ISSUE_TIME_SKEW_SECS": "5 * 60"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/sumeragi/driver/payload_worker.rs",
+            "symbols": [
+              "RESPONSE_IDLE_LIMIT"
+            ],
+            "exprs": {
+              "RESPONSE_IDLE_LIMIT": "Duration::from_secs(30)"
+            }
+          }
+        ]
+      },
+      {
+        "reason": "Test only: how long a test waits for an event that must happen, and how long a test fixture holds a resource that the test releases itself. Both are failure limits for a hung test. The modules are declared under #[cfg(test)] in the node and under test or the test-fixtures feature in Torii, so no node contains the constants.",
+        "files": [
+          {
+            "path": "crates/iroha_core/src/unit_test_support.rs",
+            "symbols": [
+              "HANG_LIMIT",
+              "HOLD_LIMIT"
+            ],
+            "exprs": {
+              "HANG_LIMIT": "std::time::Duration::from_secs(120)",
+              "HOLD_LIMIT": "std::time::Duration::from_secs(300)"
+            }
+          },
+          {
+            "path": "crates/iroha_torii/src/test_utils.rs",
+            "symbols": [
+              "HANG_LIMIT",
+              "HOLD_LIMIT"
+            ],
+            "exprs": {
+              "HANG_LIMIT": "Duration::from_secs(120)",
+              "HOLD_LIMIT": "Duration::from_secs(300)"
+            }
+          }
+        ]
+      },
+      {
+        "reason": "The ladder of authenticated parent identities that the global availability authority keeps to shorten its own reads: the distance between two rungs, the rungs of the longest chain, the neighbouring identities kept where the last long walk ended and the length of a walk that leaves them in place. It is node-local. Without it, or past its end, the same frames are read from the captured tip and the same parent is returned, so no transaction, proof or block is judged by these values.",
+        "files": [
+          {
+            "path": "crates/iroha_core/src/sumeragi/runtime_availability/parent_ladder.rs",
+            "symbols": [
+              "RUNG_DISTANCE",
+              "RUNGS",
+              "RUN",
+              "STEP"
+            ],
+            "exprs": {
+              "RUNG_DISTANCE": "64",
+              "RUNGS": "16_384",
+              "RUN": "256",
+              "STEP": "2"
+            }
+          }
+        ]
+      },
+      {
+        "path": "crates/iroha_core/src/runtime/catalog/build_memo.rs",
+        "reason": "The number of identities that choose the hash bucket of a long access list while one catalog is built. Full equality decides every hit, so the sample count changes the cost of a lookup and no definition, identity or verdict.",
+        "symbols": [
+          "SAMPLES"
+        ],
+        "exprs": {
+          "SAMPLES": "16"
+        }
+      },
+      {
+        "path": "crates/iroha_config/src/parameters/defaults.rs",
+        "reason": "Largest record in the durable authorization store of the Bootle-Lantern issuer, a node-local service. The configuration parser multiplies it by the record count to check the byte budget of that store. It never meets a transaction, proof or block.",
+        "symbols": [
+          "MAX_RECORD_BYTES"
+        ],
+        "exprs": {
+          "MAX_RECORD_BYTES": "3_310"
+        }
       }
     ],
     "literals": {
@@ -31206,177 +31554,6 @@
       "minimum": 2,
       "why": "A comparison with 0 or 1 tests presence, emptiness, sign or a single item. It is not a size, count or work bound and is not scanned.",
       "groups": [
-        {
-          "reason": "Civic participation rules require a publishable group of at least two people in each invitation arm. A report with fewer than two substitutions must omit the alternate payment total. These thresholds govern disclosure of aggregates and allocate no proof or transaction resources.",
-          "files": [
-            {
-              "path": "crates/iroha_data_model/src/governance/economics/civic/service.rs",
-              "sites": {
-                "self.cohort_floor < 2": 1,
-                "self.invitations / 2 < self.cohort_floor": 1
-              }
-            },
-            {
-              "path": "crates/iroha_data_model/src/governance/economics/reads.rs",
-              "sites": {
-                "r.prepaid.invited >= 2": 1,
-                "r.ordinary.invited >= 2": 1,
-                "u32::from(r.before_seal) + u32::from(r.after_seal) >= 2": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "The civic hearing policy permits up to eight deferrals and requires at least two endorsements from a panel of at most 32 reviewers. These are procedural and membership rules for a hearing, independent of proof admission and execution budgets.",
-          "files": [
-            {
-              "path": "crates/iroha_data_model/src/governance/economics/civic.rs",
-              "sites": {
-                "self.max_deferrals > 8": 1,
-                "self.review_quorum < 2": 1,
-                "self.reviewers.len() > 32": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "FIFO settlement accepts up to 1,024 exit requests in one reserve book. This bounds the financial records sorted by the settlement calculation and sets no transaction batch or proof limit.",
-          "files": [
-            {
-              "path": "crates/iroha_data_model/src/governance/economics/guidance/capital.rs",
-              "sites": {
-                "requests.len() > 1024": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "Import reserve guidance caps the forecast rise at one quarter of the latest value and checks the last four closes using up to three earlier observations. Up to four recent exit observations feed the liquidity forecast. Phoenix replay retains the same seven and four observations. These windows and ratios define economic projections without setting verifier or transport budgets.",
-          "files": [
-            {
-              "path": "crates/iroha_data_model/src/governance/economics/guidance/capital.rs",
-              "sites": {
-                "rise.min(last.div_ceil(4))": 1,
-                "quarter.min(7)": 1,
-                "history.len() >= 4": 1,
-                "i + 4 >= history.len()": 1,
-                "fresh.len() > 4": 1
-              }
-            },
-            {
-              "path": "crates/iroha_data_model/src/governance/economics/guidance/phoenix.rs",
-              "sites": {
-                "self.imports.len() > 7": 1,
-                "self.fresh.len() > 4": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "Bid prices are quoted per 100 XOR units. The comparison checks that the bid has enough outside funds after rounding up. The denominator is a price scale independent of transaction and proof sizes.",
-          "files": [
-            {
-              "path": "crates/iroha_data_model/src/governance/economics/guidance/market.rs",
-              "sites": {
-                "mul_ceil(bid.quantity, bid.price, 100)? > bid.held": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "Phoenix limits the synthetic producer-credit replay to 256 receipts. This history belongs to a simulation whose flows are never posted to the ledger and sets no block or proof capacity.",
-          "files": [
-            {
-              "path": "crates/iroha_data_model/src/governance/economics/guidance/phoenix.rs",
-              "sites": {
-                "self.history.len() >= 256": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "Quarterly guidance uses up to four completed quarters for annual output and projects a draw schedule up to 256 quarters ahead. These are economic time horizons for calculating issuance, independent of block and proof processing limits.",
-          "files": [
-            {
-              "path": "crates/iroha_data_model/src/governance/economics/guidance/quota.rs",
-              "sites": {
-                "completed.min(4)": 1,
-                "slots.len() > 256": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "One producer-finance order admits up to sixteen customer advances, one to sixteen milestones and two to eight independent providers. These counts constrain the terms of that order and set no transaction envelope or proof budget.",
-          "files": [
-            {
-              "path": "crates/iroha_data_model/src/governance/economics/order.rs",
-              "sites": {
-                "self.deposits.len() > 16": 1,
-                "(1..=16).contains(&self.schedule.len())": 1,
-                "(2..=8).contains(&self.providers.len())": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "The first four order roles are producer, buyer, supplier and inspector. The index selects those roles for the control-group conflict check before provider entries. It has no role in sizing transactions or proofs.",
-          "files": [
-            {
-              "path": "crates/iroha_data_model/src/governance/economics/order.rs",
-              "sites": {
-                "i < 4": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "Economic participation reporting requires a minimum disclosure threshold of two invitations per arm. The draw assigns the first half of ranked invitations to the advance arm. These rules determine who is invited and which totals may be published.",
-          "files": [
-            {
-              "path": "crates/iroha_core/src/governance/economic_participation/service.rs",
-              "sites": {
-                "floor < 2": 1,
-                "index < count / 2": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "The producer finance book admits draw periods at offsets 0 through 255 and tracks at most 1,024 distinct credit clusters. These are capacities of an individual economic State record. The enclosing transaction and any proof retain their separate limits.",
-          "files": [
-            {
-              "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs",
-              "sites": {
-                "index >= 256": 1,
-                "next.clusters.len() > 1024": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "A loan can have up to five approvals. Provider selection requires a response from at least two providers, counting quotes and refusals. Both rules govern one loan's decision process.",
-          "files": [
-            {
-              "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs",
-              "sites": {
-                "self.approvals.len() > 5": 1,
-                "self.quotes.len() + self.refusals.len() < 2": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "Local service order for the node's bounded ingress queues. After eight other pops the next turn favors a waiting proposal unless bulk is due. This selects a queue without changing admission, validity or execution budgets.",
-          "files": [
-            {
-              "path": "crates/iroha_core/src/sumeragi/driver/ingress.rs",
-              "sites": {
-                "self.since_proposal.saturating_add(1) >= 9": 1
-              }
-            }
-          ]
-        },
         {
           "reason": "An identifier claim must have an original lease of at most two minutes. Restoration checks the interval between verification and expiry independently of work and payload budgets.",
           "files": [
@@ -31389,7 +31566,7 @@
           ]
         },
         {
-          "reason": "The internal row builder checks the supported RAM-LFE profile. Input, execution and decryption pass the fixed degree of 32,768 for every row. The modulus checks validate the parameter domain.",
+          "reason": "The internal row builder checks the supported RAM-LFE profile. Input, execution, key registration and decryption pass the fixed degree of 32,768 for every row. The modulus checks validate the parameter domain.",
           "files": [
             {
               "path": "crates/iroha_core_zk/src/ram_lfe_proof/batch.rs",
@@ -31425,9 +31602,13 @@
             {
               "path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs",
               "sites": {
-                "plan.output_shape().bound().bit_len() > 63": 1,
-                "profile.error_bound() > 31": 1,
-                "error.unsigned_abs() > 31": 1
+                "plan.output_shape().bound().bit_len() > 63": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs",
+              "sites": {
+                "self.profile.error_bound() > 31": 1
               }
             },
             {
@@ -31436,6 +31617,17 @@
                 "scalar <= 256": 1,
                 "scalar > 128": 1,
                 "limb < 2": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The transform selects one of 64 entries with the low six bits of each field element. The high three bits are handled separately. This split fixes the polynomial degree without limiting the input length.",
+          "files": [
+            {
+              "path": "crates/iroha_core_zk/src/ram_lfe_proof/packing/transform.rs",
+              "sites": {
+                "word.iter().enumerate().take(6)": 1
               }
             }
           ]
@@ -33193,7 +33385,7 @@
           ]
         },
         {
-          "reason": "A literal given to `.min`, `.max`, `.clamp`, `.take` or `.truncate`. The call clamps a value the code computed or cuts an iterator or list the code built, and refuses nothing where it is written: a pre-allocation hint or a preview length, the page window of a listing, the exponent of a retry backoff, a queue depth derived from a worker count, the bytes a reader takes for one field, the padding of a circuit row, a ratio clamped to its denominator, a height raised to the first block after genesis. Where a clamped value is later a bound, the comparison that refuses is elsewhere and is scanned there. One clamp is a structure cap: the fold arity of a STARK/FRI proof, clamped to 32 in crates/iroha_core_zk/src/stark.rs, belongs with the excluded structure caps of that verifier. A literal inside the clamped expression is recorded with the call: the two predecessors of a tip in `height.saturating_sub(2).max(1)`. The lifecycle witness reader (its 16-height batches and response demand), the lifecycle preflight report (its twenty largest actions and level estimate), the trigger lifecycle journal frame budget and the KAGEMUSHA suffix preparation batch clamp in the same way, and so does the chunk length (one to 32 rows per worker) of the optional transfer-digest preparation.",
+          "reason": "A literal given to `.min`, `.max`, `.clamp`, `.take` or `.truncate`. The call clamps a value the code computed or cuts an iterator or list the code built, and refuses nothing where it is written: a pre-allocation hint or a preview length, the page window of a listing, the exponent of a retry backoff, a queue depth derived from a worker count, the bytes a reader takes for one field, the padding of a circuit row, a ratio clamped to its denominator, a height raised to the first block after genesis, the share of the Connect session table that one client may fill. Where a clamped value is later a bound, the comparison that refuses is elsewhere and is scanned there. One clamp is a structure cap: the fold arity of a STARK/FRI proof, clamped to 32 in crates/iroha_core_zk/src/stark.rs, belongs with the excluded structure caps of that verifier. A literal inside the clamped expression is recorded with the call: the two predecessors of a tip in `height.saturating_sub(2).max(1)`. The lifecycle witness reader (its 16-height batches and response demand), the lifecycle preflight report (its twenty largest actions and level estimate), the trigger lifecycle journal frame budget and the KAGEMUSHA suffix preparation batch clamp in the same way, and so does the chunk length (one to 32 rows per worker) of the optional transfer-digest preparation.",
           "files": [
             {
               "path": "crates/iroha_core/src/gas.rs",
@@ -33364,7 +33556,8 @@
             {
               "path": "crates/iroha_torii/src/connect.rs",
               "sites": {
-                "pending_base.saturating_mul(4).max(8)": 1
+                "pending_base.saturating_mul(4).max(8)": 1,
+                "(self.ws_max_sessions / 8) .max(self.ws_per_ip_max_sessions)": 1
               }
             },
             {
@@ -33561,6 +33754,12 @@
               "path": "crates/iroha_core/src/fastpq/transfer_digest_plan.rs",
               "sites": {
                 "rows.len().div_ceil(pool.current_num_threads()).clamp(1, 32)": 1
+              }
+            },
+            {
+              "path": "crates/iroha_torii/src/routing/contract_events_sse.rs",
+              "sites": {
+                "next.max(2)": 1
               }
             }
           ]
@@ -34790,6 +34989,12 @@
               "path": "crates/iroha_core/src/runtime/ironwood/test_activation.rs",
               "sites": {
                 "height >= chain.height() + 2": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/state/axt_source_transfer/ordinary/positive.rs",
+              "sites": {
+                "(1..=2).contains(&pairs)": 1
               }
             }
           ]
@@ -36673,6 +36878,224 @@
               "path": "crates/iroha_core/src/sumeragi/amx/native/retained/global/snapshot/space.rs",
               "sites": {
                 "(4..=MAX_VALIDATORS).contains(&count)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The dependency walk of a runtime obligation doubles its identifier buffer when it is full and starts with one slot. The caller's allocation budget decides how much the buffer may hold; this floor refuses nothing.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/runtime/obligation.rs",
+              "sites": {
+                "ids .capacity() .checked_mul(2) .ok_or(AllocationRefusal::DemandOverflow)? .max(1)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "An assembly gives a third of its people to the Confirmation Jury, and the citizens present must be at least two thirds of those who can vote now. These shares are voting rules. They only lower seat counts that the frozen ballot policy already bounds.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/roll.rs",
+              "sites": {
+                ".min(ROBUST_JURY_SEATS_V1.max(most / 3))": 1,
+                "present.saturating_mul(3) < eligible.saturating_mul(2)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Civic participation rules require a publishable group of at least two people in each invitation arm. The report omits the group of alternates unless it also has at least two people. These thresholds govern disclosure of aggregates and allocate no proof or transaction resources.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/civic/service.rs",
+              "sites": {
+                "self.cohort_floor < 2": 1,
+                "self.invitations / 2 < self.cohort_floor": 1
+              }
+            },
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/reads.rs",
+              "sites": {
+                "r.prepaid.invited < 2": 1,
+                "r.ordinary.invited < 2": 1,
+                "group.invited < 2": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "An order has at most 16 milestones, and each can have one outside bill. The public order status refuses a row whose settlements, open bills or contested claims exceed that count, because such a row contradicts its schedule. The check judges a stored row when it is read and admits no transaction, proof or block.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/reads.rs",
+              "sites": {
+                "s.external .iter() .flatten() .filter(|bill| bill.finality.is_none()) .count() as u128 > 16": 1,
+                "s.contested_claims > 16": 1,
+                "s.unresolved_external_claims > 16": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The civic hearing policy permits up to eight deferrals and requires at least two endorsements from a panel of at most 32 reviewers. These are procedural and membership rules for a hearing, independent of proof admission and execution budgets.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/civic.rs",
+              "sites": {
+                "self.max_deferrals > 8": 1,
+                "self.review_quorum < 2": 1,
+                "self.reviewers.len() > 32": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "FIFO settlement accepts up to 1,024 exit requests in one reserve book. This bounds the financial records sorted by the settlement calculation and sets no transaction batch or proof limit.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/guidance/capital.rs",
+              "sites": {
+                "requests.len() > 1024": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Import reserve guidance caps the forecast rise at one quarter of the latest value and checks the last four closes using up to three earlier observations. Up to four recent exit observations feed the liquidity forecast. Phoenix replay retains the same seven and four observations. These windows and ratios define economic projections without setting verifier or transport budgets.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/guidance/capital.rs",
+              "sites": {
+                "rise.min(last.div_ceil(4))": 1,
+                "quarter.min(7)": 1,
+                "history.len() >= 4": 1,
+                "i + 4 >= history.len()": 1,
+                "fresh.len() > 4": 1
+              }
+            },
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/guidance/phoenix.rs",
+              "sites": {
+                "self.imports.len() > 7": 1,
+                "self.fresh.len() > 4": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Bid prices are quoted per 100 XOR units. The comparison checks that the bid has enough outside funds after rounding up. The denominator is a price scale independent of transaction and proof sizes.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/guidance/market.rs",
+              "sites": {
+                "mul_ceil(bid.quantity, bid.price, 100)? > bid.held": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Phoenix limits the synthetic producer-credit replay to 256 receipts. This history belongs to a simulation whose flows are never posted to the ledger and sets no block or proof capacity.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/guidance/phoenix.rs",
+              "sites": {
+                "self.history.len() >= 256": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Quarterly guidance uses up to four completed quarters for annual output and projects a draw schedule up to 256 quarters ahead. These are economic time horizons for calculating issuance, independent of block and proof processing limits.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/guidance/quota.rs",
+              "sites": {
+                "completed.min(4)": 1,
+                "slots.len() > 256": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "One producer-finance order admits up to sixteen customer advances, one to sixteen milestones and two to eight independent providers. These counts constrain the terms of that order and set no transaction envelope or proof budget.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/order.rs",
+              "sites": {
+                "self.deposits.len() > 16": 1,
+                "(1..=16).contains(&self.schedule.len())": 1,
+                "(2..=8).contains(&self.providers.len())": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The first four order roles are producer, buyer, supplier and inspector. The index selects those roles for the control-group conflict check before provider entries. It has no role in sizing transactions or proofs.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/order.rs",
+              "sites": {
+                "i < 4": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Economic participation reporting requires a minimum disclosure threshold of two invitations per arm. The draw assigns the first half of ranked invitations to the advance arm. These rules determine who is invited and which totals may be published.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/governance/economic_participation/service.rs",
+              "sites": {
+                "floor < 2": 1,
+                "index < count / 2": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The producer finance book admits draw periods at offsets 0 through 255 and tracks at most 1,024 distinct credit clusters. These are capacities of an individual economic State record. The enclosing transaction and any proof retain their separate limits.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs",
+              "sites": {
+                "index >= 256": 1,
+                "next.clusters.len() > 1024": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "A loan can have up to five approvals. Provider selection requires a response from at least two providers, counting quotes and refusals. Both rules govern one loan's decision process.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/loan.rs",
+              "sites": {
+                "self.approvals.len() > 5": 1,
+                "self.quotes.len() + self.refusals.len() < 2": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Local service order for the node's bounded ingress queues. After eight other pops the next turn favors a waiting proposal unless bulk is due. This selects a queue without changing admission, validity or execution budgets.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/sumeragi/driver/ingress.rs",
+              "sites": {
+                "self.since_proposal.saturating_add(1) >= 9": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The operator warning about Kura capacity starts at 70 percent of the configured disk budget. It writes a log line. The exact comparison with the budget decides whether a block write is refused.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/kura.rs",
+              "sites": {
+                "after >= 70": 1
               }
             }
           ]

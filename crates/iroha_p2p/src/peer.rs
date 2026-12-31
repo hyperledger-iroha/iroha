@@ -7965,7 +7965,7 @@ pub mod message {
                 _owner: Some(self.clone()),
             })
         }
-        /// Take the three optional Low permits in one operation. Each split
+        /// Take three equal Low permits in one operation. Each split
         /// retains the authenticated owner independently across reconnects.
         pub(super) fn try_low_successors(&self) -> Option<[AuthenticatedSourceCreditGuard; 3]> {
             let mut permits = Arc::clone(&self.owner.low).try_acquire_many_owned(3).ok()?;

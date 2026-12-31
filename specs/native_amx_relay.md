@@ -321,8 +321,11 @@ anchor with the funded prefix reader. Terminal archive selection charges origina
 headers, certificate metadata and tables, payload availability, authority and
 schedule storage. The immutable parent reader binds the complete SignedBlockWire
 before admitting the table ledger. It charges the entrypoint, output and AXT
-envelope arrays and their temporary element spans to the same pool. Canonical
-comparison sees the installed arrays. Shared readers retain the original charges
+envelope arrays and their temporary element spans to the same pool. The
+output Merkle cache uses funded leaf spans and one exact node array including
+the ragged parents. It consumes canonical leaf hashes directly, without an
+intermediate queue or a second leaf hash. Canonical comparison sees the
+installed arrays and reconstructed cache. Shared readers retain the original charges
 until the last reader releases the block.
 
 Only full verification can install a portable checkpoint for reuse. A staged
@@ -333,11 +336,16 @@ the source for retry, including after the successor entered the gap cursor.
 The returned receipt keeps its schedule coverage after the walk retires.
 
 Native completion selects the captured bindings and retained restrictions from
-the current root by borrowing dependency edges. It reserves the selection arrays,
+the current root by borrowing dependency edges. The execution pool charges the
+pending stack and the visited IDs. Each reachable ID enters once and a growing
+array retains its previous backing through the copy. The dependency walk keeps
+the original last-in, first-out order for failure reporting, then sorts the
+result to emit the canonical selection. It reserves the selection arrays,
 operation arrays and wire strings in the execution pool before materialization.
 The ordinary registration path still includes the originally selected host roots.
 
-TODO: account for remaining temporary dependency sets, nested transaction bodies,
+TODO: account for creation, closure validation and retirement indexes, persistent
+capture storage, nested transaction bodies,
 result maps, receipts and diagnostics. Measure combined peak storage across cold
 startup, independent full proof verification and recovery with overlapping State
 generations.

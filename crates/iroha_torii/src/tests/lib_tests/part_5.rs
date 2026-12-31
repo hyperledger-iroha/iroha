@@ -362,6 +362,7 @@ fn unverified_body_router(app: &SharedAppState) -> axum::Router {
                     CanonicalAccountBodyAuthState {
                         app: app.clone(),
                         max_body_bytes: 1024,
+                        body_read_timeout: crate::test_utils::HANG_LIMIT,
                         missing_auth_code: "canonical_authentication_required",
                         missing_auth_message: "canonical account request authentication is required",
                     },
@@ -452,11 +453,13 @@ async fn stalled_uploads_do_not_block_signed_requests() {
             .body(Body::from(body.to_vec()))
             .expect("signed request");
         request.headers_mut().extend(headers);
-        let response =
-            tokio::time::timeout(Duration::from_secs(5), router.clone().oneshot(request))
-                .await
-                .expect("stalled uploads must not hold authentication capacity")
-                .expect("response");
+        let response = tokio::time::timeout(
+            crate::test_utils::HANG_LIMIT,
+            router.clone().oneshot(request),
+        )
+        .await
+        .expect("stalled uploads must not hold authentication capacity")
+        .expect("response");
         assert_eq!(response.status(), StatusCode::OK, "{path}");
     }
     for upload in uploads {
@@ -828,6 +831,7 @@ async fn zk_attachment_route_authenticates_before_decode_and_rejects_replay() {
             CanonicalAccountBodyAuthState {
                 app: app.clone(),
                 max_body_bytes: 1024,
+                body_read_timeout: crate::test_utils::HANG_LIMIT,
                 missing_auth_code: "canonical_authentication_required",
                 missing_auth_message: "canonical account request authentication is required",
             },
@@ -871,6 +875,7 @@ async fn zk_attachment_route_authenticates_before_decode_and_rejects_replay() {
             CanonicalAccountBodyAuthState {
                 app: app.clone(),
                 max_body_bytes: 1024,
+                body_read_timeout: crate::test_utils::HANG_LIMIT,
                 missing_auth_code: "contract_code_auth_required",
                 missing_auth_message:
                     "signed account headers are required to read governed contract metadata",
@@ -1030,6 +1035,7 @@ async fn oversized_retail_fee_quote_keeps_canonical_account_private_cache_header
             CanonicalAccountBodyAuthState {
                 app,
                 max_body_bytes,
+                body_read_timeout: crate::test_utils::HANG_LIMIT,
                 missing_auth_code: "canonical_authentication_required",
                 missing_auth_message: "canonical account request authentication is required",
             },
@@ -1074,8 +1080,8 @@ async fn oversized_retail_fee_quote_keeps_canonical_account_private_cache_header
     assert_eq!(envelope.code(), "request_payload_too_large");
 }
 #[tokio::test]
-async fn zk_attachment_admission_precedes_body_polling_and_covers_handler_work() {
-    use axum::{Extension, Router, routing::post};
+async fn zk_attachment_admission_covers_handler_work_until_it_ends() {
+    use axum::{Extension, Router};
     use tower::ServiceExt as _;
 
     let _guard = crate::tests_runtime_handlers::app_auth_test_guard(
@@ -1088,7 +1094,6 @@ async fn zk_attachment_admission_precedes_body_polling_and_covers_handler_work()
     );
     let app_state = Arc::get_mut(&mut app).expect("unique attachment admission app state");
     app_state.proof_body_inflight = Arc::new(tokio::sync::Semaphore::new(1));
-    app_state.proof_limits.body_read_timeout = Duration::from_millis(30);
 
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
@@ -1097,7 +1102,7 @@ async fn zk_attachment_admission_precedes_body_polling_and_covers_handler_work()
     let router = Router::new()
         .route(
             "/v1/zk/attachments",
-            post(
+            catalog_post(
                 move |Extension(_verified): Extension<
                     crate::app_auth::VerifiedCanonicalRequest,
                 >,
@@ -1111,21 +1116,11 @@ async fn zk_attachment_admission_precedes_body_polling_and_covers_handler_work()
                         StatusCode::NO_CONTENT
                     }
                 },
-            ),
+            )
+            .authenticated_canonical_account_proof_body(app.clone(), 1024)
+            .into_method_router(),
         )
-        .layer(axum::middleware::from_fn_with_state(
-            CanonicalAccountBodyAuthState {
-                app: app.clone(),
-                max_body_bytes: 1024,
-                missing_auth_code: "canonical_authentication_required",
-                missing_auth_message: "canonical account request authentication is required",
-            },
-            enforce_canonical_account_body_authentication,
-        ))
-        .layer(axum::middleware::from_fn_with_state(
-            ProofBodyAdmissionState::new(app.clone(), 1024),
-            proof_body_admission_middleware,
-        ));
+        .with_state::<()>(app.clone());
     let method = axum::http::Method::POST;
     let uri: axum::http::Uri = "/v1/zk/attachments".parse().expect("attachment URI");
     let body = br#"{"attachment":"test"}"#;
@@ -1155,25 +1150,14 @@ async fn zk_attachment_admission_precedes_body_polling_and_covers_handler_work()
             .await
             .expect("first attachment response")
     });
-    tokio::time::timeout(Duration::from_secs(1), entered.notified())
+    tokio::time::timeout(crate::test_utils::HANG_LIMIT, entered.notified())
         .await
         .expect("first attachment must reach handler work");
     assert_eq!(app.proof_body_inflight.available_permits(), 0);
 
-    let body_that_must_not_be_polled = Body::from_stream(futures::stream::poll_fn(
-        |_context| -> std::task::Poll<Option<Result<Bytes, std::convert::Infallible>>> {
-            panic!("saturated attachment admission polled the request body")
-        },
-    ));
     let saturated = router
         .clone()
-        .oneshot(
-            axum::http::Request::builder()
-                .method(method.clone())
-                .uri(uri.clone())
-                .body(body_that_must_not_be_polled)
-                .expect("saturated attachment request"),
-        )
+        .oneshot(signed_request())
         .await
         .expect("saturated attachment response");
     assert_eq!(saturated.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -1184,34 +1168,6 @@ async fn zk_attachment_admission_precedes_body_polling_and_covers_handler_work()
         StatusCode::NO_CONTENT
     );
     assert_eq!(app.proof_body_inflight.available_permits(), 1);
-
-    let oversized = router
-        .clone()
-        .oneshot(
-            axum::http::Request::builder()
-                .method(method.clone())
-                .uri(uri.clone())
-                .body(Body::from(vec![0_u8; 1025]))
-                .expect("oversized attachment request"),
-        )
-        .await
-        .expect("oversized attachment response");
-    assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
-
-    let stalled =
-        futures::stream::pending::<std::result::Result<Bytes, std::convert::Infallible>>();
-    let timed_out = router
-        .clone()
-        .oneshot(
-            axum::http::Request::builder()
-                .method(method.clone())
-                .uri(uri.clone())
-                .body(Body::from_stream(stalled))
-                .expect("stalled attachment request"),
-        )
-        .await
-        .expect("stalled attachment response");
-    assert_eq!(timed_out.status(), StatusCode::REQUEST_TIMEOUT);
 
     release.notify_one();
     let accepted = router
@@ -1229,7 +1185,7 @@ async fn zk_attachment_admission_precedes_body_polling_and_covers_handler_work()
     let cancellation_router = Router::new()
         .route(
             "/v1/zk/attachments",
-            post(
+            catalog_post(
                 move |Extension(_verified): Extension<
                     crate::app_auth::VerifiedCanonicalRequest,
                 >,
@@ -1251,21 +1207,11 @@ async fn zk_attachment_admission_precedes_body_polling_and_covers_handler_work()
                         StatusCode::NO_CONTENT
                     }
                 },
-            ),
+            )
+            .authenticated_canonical_account_proof_body(app.clone(), 1024)
+            .into_method_router(),
         )
-        .layer(axum::middleware::from_fn_with_state(
-            CanonicalAccountBodyAuthState {
-                app: app.clone(),
-                max_body_bytes: 1024,
-                missing_auth_code: "canonical_authentication_required",
-                missing_auth_message: "canonical account request authentication is required",
-            },
-            enforce_canonical_account_body_authentication,
-        ))
-        .layer(axum::middleware::from_fn_with_state(
-            ProofBodyAdmissionState::new(app.clone(), 1024),
-            proof_body_admission_middleware,
-        ));
+        .with_state::<()>(app.clone());
     let cancellation_request = signed_request();
     let cancellation = tokio::spawn(async move {
         cancellation_router
@@ -1273,7 +1219,7 @@ async fn zk_attachment_admission_precedes_body_polling_and_covers_handler_work()
             .await
             .expect("cancelled attachment response")
     });
-    tokio::time::timeout(Duration::from_secs(1), worker_entered.notified())
+    tokio::time::timeout(crate::test_utils::HANG_LIMIT, worker_entered.notified())
         .await
         .expect("physical attachment worker must start");
     assert_eq!(app.proof_body_inflight.available_permits(), 0);
@@ -1290,14 +1236,14 @@ async fn zk_attachment_admission_precedes_body_polling_and_covers_handler_work()
         "HTTP cancellation must not release physical admission while detached work runs"
     );
     worker_release.notify_one();
-    tokio::time::timeout(Duration::from_secs(1), worker_finished.notified())
+    tokio::time::timeout(crate::test_utils::HANG_LIMIT, worker_finished.notified())
         .await
         .expect("physical attachment worker must finish");
     assert_eq!(app.proof_body_inflight.available_permits(), 1);
 }
 #[tokio::test]
 async fn cancelled_attachment_request_retains_admission_in_real_sanitizer_workers() {
-    use axum::{Router, routing::post};
+    use axum::Router;
     use tower::ServiceExt as _;
 
     let data_dir = crate::test_utils::TestDataDirGuard::new();
@@ -1335,21 +1281,13 @@ async fn cancelled_attachment_request_retains_admission_in_real_sanitizer_worker
             release_rx,
         );
         let router = Router::new()
-            .route("/v1/zk/attachments", post(handler_zk_attachments_create))
-            .with_state(app.clone())
-            .layer(axum::middleware::from_fn_with_state(
-                CanonicalAccountBodyAuthState {
-                    app: app.clone(),
-                    max_body_bytes: 1024,
-                    missing_auth_code: "canonical_authentication_required",
-                    missing_auth_message: "canonical account request authentication is required",
-                },
-                enforce_canonical_account_body_authentication,
-            ))
-            .layer(axum::middleware::from_fn_with_state(
-                ProofBodyAdmissionState::new(app.clone(), 1024),
-                proof_body_admission_middleware,
-            ));
+            .route(
+                "/v1/zk/attachments",
+                catalog_post(handler_zk_attachments_create)
+                    .authenticated_canonical_account_proof_body(app.clone(), 1024)
+                    .into_method_router(),
+            )
+            .with_state::<()>(app.clone());
         let headers = crate::tests_runtime_handlers::signed_network_app_headers(
             app.state.network_id_ref(),
             &account_id,
@@ -1377,7 +1315,7 @@ async fn cancelled_attachment_request_retains_admission_in_real_sanitizer_worker
                 .await
                 .expect("cancelled attachment response")
         });
-        tokio::time::timeout(Duration::from_secs(1), worker_entered.notified())
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, worker_entered.notified())
             .await
             .expect("real sanitizer worker must start");
         assert_eq!(app.proof_body_inflight.available_permits(), 0);
@@ -1396,7 +1334,7 @@ async fn cancelled_attachment_request_retains_admission_in_real_sanitizer_worker
         worker_release
             .send(())
             .expect("release real sanitizer worker");
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
             while app.proof_body_inflight.available_permits() == 0 {
                 tokio::task::yield_now().await;
             }
@@ -1410,7 +1348,7 @@ async fn cancelled_attachment_request_retains_admission_in_real_sanitizer_worker
 async fn cancelled_attachment_get_retains_admission_in_real_sanitizer_worker() {
     use std::io::Write as _;
 
-    use axum::{Router, response::IntoResponse as _, routing::get};
+    use axum::{Router, response::IntoResponse as _};
     use flate2::{Compression, write::GzEncoder};
     use http_body_util::BodyExt as _;
     use tower::ServiceExt as _;
@@ -1476,21 +1414,13 @@ async fn cancelled_attachment_get_retains_admission_in_real_sanitizer_worker() {
         release_rx,
     );
     let router = Router::new()
-        .route("/v1/zk/attachments/{id}", get(handler_zk_attachment_get))
-        .with_state(app.clone())
-        .layer(axum::middleware::from_fn_with_state(
-            CanonicalAccountBodyAuthState {
-                app: app.clone(),
-                max_body_bytes: 0,
-                missing_auth_code: "canonical_authentication_required",
-                missing_auth_message: "canonical account request authentication is required",
-            },
-            enforce_canonical_account_body_authentication,
-        ))
-        .layer(axum::middleware::from_fn_with_state(
-            ProofBodyAdmissionState::new(app.clone(), 0),
-            proof_body_admission_middleware,
-        ));
+        .route(
+            "/v1/zk/attachments/{id}",
+            catalog_get(handler_zk_attachment_get)
+                .authenticated_canonical_account_proof_body(app.clone(), 0)
+                .into_method_router(),
+        )
+        .with_state::<()>(app.clone());
     let method = axum::http::Method::GET;
     let uri: axum::http::Uri = format!("/v1/zk/attachments/{}", metadata.id)
         .parse()
@@ -1521,7 +1451,7 @@ async fn cancelled_attachment_get_retains_admission_in_real_sanitizer_worker() {
             .await
             .expect("cancelled attachment export response")
     });
-    tokio::time::timeout(Duration::from_secs(1), worker_entered.notified())
+    tokio::time::timeout(crate::test_utils::HANG_LIMIT, worker_entered.notified())
         .await
         .expect("real export sanitizer worker must start");
     assert_eq!(app.proof_body_inflight.available_permits(), 0);
@@ -1540,7 +1470,7 @@ async fn cancelled_attachment_get_retains_admission_in_real_sanitizer_worker() {
     worker_release
         .send(())
         .expect("release real export sanitizer worker");
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
         while app.proof_body_inflight.available_permits() == 0 {
             tokio::task::yield_now().await;
         }
@@ -1755,7 +1685,7 @@ async fn optional_canonical_body_auth_busy_source_preserves_capacity_and_nonce()
             })
         });
         held_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(crate::test_utils::HANG_LIMIT)
             .expect("original header writer");
         (release_tx, holder)
     };

@@ -144,11 +144,12 @@ class EconomicReadsV1Mixin:
         )
 
     def get_economic_facility_wire_v1(self, facility_id: str, *, canonical_auth: Any) -> bytes:
-        """Read ``FacilityReadV1``: admission, limits and public exposure."""
+        """Read ``FacilityReadV1``: admission, limits, public exposure and what the facility
+        holds for the signer. Do not cache it."""
 
         name = _require_id(facility_id, "facility_id")
         return self._read_economic_wire_v1(
-            f"facilities/{name}", _FACILITY, (name,), canonical_auth=canonical_auth
+            f"facilities/{name}", _FACILITY, (name,), canonical_auth=canonical_auth, own=True
         )
 
     def get_economic_mandate_wire_v1(self, mandate_id: str, *, canonical_auth: Any) -> bytes:

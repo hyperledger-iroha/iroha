@@ -1168,6 +1168,18 @@ impl Kura {
             .map(|verified| verified.checkpoint().header().height().get())
     }
 
+    /// Lowest height whose complete original body this journal can hold: the one after the
+    /// portable prefix or after the archived Taira predecessor, whichever ends later.
+    pub(crate) fn first_retained_height(&self) -> u64 {
+        let archived = self
+            .taira_history
+            .as_ref()
+            .map(|history| history.boundary.last_archived);
+        self.checkpoint_prefix_height()
+            .max(archived)
+            .map_or(1, |missing| missing.saturating_add(1))
+    }
+
     /// Rewalk original durable proof files against this exact journal for State authentication.
     /// No result grants a native full-body receipt or replay authority.
     pub(crate) fn walk_checkpoint_prefix(

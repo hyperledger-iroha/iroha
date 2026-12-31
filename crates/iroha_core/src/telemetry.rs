@@ -10009,7 +10009,9 @@ mod tests {
         let metrics = telemetry.metrics();
         assert_eq!(metrics.connected_peers.get(), 0);
     }
-    #[tokio::test]
+    // This checks publication order. Scheduling delays must not consume the
+    // status deadline while the mock chain clock is stationary.
+    #[tokio::test(start_paused = true)]
     async fn metrics_sync_excludes_unpublished_kura_blocks_and_catches_up_once() {
         for already_applied in [false, true] {
             for report_before_publication in [false, true] {

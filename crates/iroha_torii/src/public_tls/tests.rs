@@ -35,7 +35,7 @@ use tokio_rustls::{
 };
 
 const HOST: &str = "provider.localhost";
-const IO_TIMEOUT: Duration = Duration::from_secs(3);
+const IO_TIMEOUT: Duration = crate::test_utils::HANG_LIMIT;
 struct Identity {
     root: tempfile::TempDir,
     directory: PrivateDirectory,

@@ -177,6 +177,7 @@ async fn monitor_start_shares_one_client_across_urls_config_retry_and_status_rec
     let second = RecordingPeer::new(configuration, false, false).await;
     let service = PeerTelemetryService::new(
         vec![first.url.clone(), second.url.clone(), first.url.clone()],
+        Vec::new(),
         GeoLookupConfig::disabled(),
         crate::signed_query_test_network_id(),
         Some(cfg.common.key_pair.clone()),
@@ -187,10 +188,10 @@ async fn monitor_start_shares_one_client_across_urls_config_retry_and_status_rec
     let worker = service
         .start_with_http_factory(shutdown.clone(), move || {
             builds.fetch_add(1, Ordering::SeqCst);
-            monitor::peer_monitor_http_client()
+            monitor::peer_monitor_http_client(&monitor::PeerDialPolicy::default())
         })
         .unwrap();
-    let observed = tokio::time::timeout(Duration::from_secs(30), async {
+    let observed = tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
         loop {
             if first.count("/v1/configuration") >= 3
                 && first.count("/status") >= 2
@@ -275,6 +276,7 @@ async fn monitor_shutdown_joins_blocked_initialization_without_http_or_worker_la
                 .parse()
                 .unwrap(),
         ],
+        Vec::new(),
         GeoLookupConfig::disabled(),
         crate::signed_query_test_network_id(),
         None,
@@ -288,15 +290,17 @@ async fn monitor_shutdown_joins_blocked_initialization_without_http_or_worker_la
     let worker = service
         .start_with_http_factory(shutdown.clone(), move || {
             entered_tx.take().unwrap().send(()).unwrap();
-            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-            let result = monitor::peer_monitor_http_client();
+            release_rx
+                .recv_timeout(crate::test_utils::HOLD_LIMIT)
+                .unwrap();
+            let result = monitor::peer_monitor_http_client(&monitor::PeerDialPolicy::default());
             finished.store(true, Ordering::SeqCst);
             result
         })
         .unwrap();
     // This current-thread Tokio executor can receive the entry while native construction is
     // held on a separate blocking worker; synchronous construction would prevent that progress.
-    tokio::time::timeout(Duration::from_secs(2), entered_rx)
+    tokio::time::timeout(crate::test_utils::HANG_LIMIT, entered_rx)
         .await
         .unwrap()
         .unwrap();
@@ -323,6 +327,7 @@ async fn monitor_shutdown_joins_blocked_initialization_without_http_or_worker_la
 async fn monitor_initialization_preserves_build_backoff_and_empty_urls_do_not_initialize() {
     let empty = PeerTelemetryService::new(
         vec![],
+        Vec::new(),
         GeoLookupConfig::disabled(),
         crate::signed_query_test_network_id(),
         None,
@@ -344,7 +349,7 @@ async fn monitor_initialization_preserves_build_backoff_and_empty_urls_do_not_in
                 .user_agent("invalid\nheader")
                 .build()
         } else {
-            monitor::peer_monitor_http_client()
+            monitor::peer_monitor_http_client(&monitor::PeerDialPolicy::default())
         }
     })
     .await
@@ -364,6 +369,7 @@ async fn monitor_initialization_cancels_retry_without_rebuilding_or_dispatch() {
                 .parse()
                 .unwrap(),
         ],
+        Vec::new(),
         GeoLookupConfig::disabled(),
         crate::signed_query_test_network_id(),
         None,
@@ -387,7 +393,7 @@ async fn monitor_initialization_cancels_retry_without_rebuilding_or_dispatch() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(!worker.is_finished());
     shutdown.send();
-    let exit = tokio::time::timeout(Duration::from_secs(2), worker)
+    let exit = tokio::time::timeout(crate::test_utils::HANG_LIMIT, worker)
         .await
         .unwrap()
         .unwrap();
@@ -405,6 +411,7 @@ async fn monitor_initialization_cancels_retry_without_rebuilding_or_dispatch() {
 async fn monitor_initialization_preserves_factory_panic_after_shutdown() {
     let service = PeerTelemetryService::new(
         vec!["http://127.0.0.1:9".parse().unwrap()],
+        Vec::new(),
         GeoLookupConfig::disabled(),
         crate::signed_query_test_network_id(),
         None,
@@ -428,6 +435,7 @@ async fn monitor_initialization_preserves_factory_panic_after_shutdown() {
 async fn monitor_already_stopped_start_does_not_initialize() {
     let service = PeerTelemetryService::new(
         vec!["http://127.0.0.1:9".parse().unwrap()],
+        Vec::new(),
         GeoLookupConfig::disabled(),
         crate::signed_query_test_network_id(),
         None,

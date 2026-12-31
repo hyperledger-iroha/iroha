@@ -3018,7 +3018,10 @@ pub mod torii {
         /// TTL for app request nonces retained for replay detection (seconds).
         pub const NONCE_TTL_SECS: u64 = 300;
         /// Maximum number of app request nonces held in memory for replay detection.
-        pub const REPLAY_CACHE_CAPACITY: usize = 10_000;
+        ///
+        /// One account may hold an eighth of them, so with the default lifetime this admits about
+        /// 218 signed requests per second in all and 27 per second from one account.
+        pub const REPLAY_CACHE_CAPACITY: usize = 65_536;
     }
     /// Maximum pending webhook deliveries persisted on disk.
     pub const WEBHOOK_QUEUE_CAPACITY: usize = 10_000;
@@ -3062,6 +3065,8 @@ pub mod torii {
     pub const PUSH_MAX_TOPICS_PER_DEVICE: NonZeroUsize = nonzero!(32_usize);
     /// First-release hard ceiling for topics recorded per registered device.
     pub const PUSH_MAX_TOPICS_PER_DEVICE_V1: usize = 256;
+    /// Maximum devices one account may keep registered for push delivery.
+    pub const PUSH_MAX_DEVICES_PER_ACCOUNT: NonZeroUsize = nonzero!(8_usize);
     /// Default APNs environment for provider-token delivery.
     pub const PUSH_APNS_ENVIRONMENT: &str = "sandbox";
     /// Base directory for Torii persistence (attachments, webhooks, DA queues).

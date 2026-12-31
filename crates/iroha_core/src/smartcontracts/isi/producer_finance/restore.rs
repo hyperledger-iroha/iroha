@@ -2,6 +2,7 @@
 //! from the authorized terms and orders. No repair or reclassification on read.
 
 use super::*;
+use iroha_data_model::NetworkId;
 use std::collections::BTreeSet;
 
 #[derive(Default)]
@@ -22,6 +23,7 @@ pub(super) struct Reconciliation {
     junior_recovered: u64,
     released: u64,
     clusters: BTreeMap<Id, u64>,
+    producers: BTreeMap<AccountId, (Id, u64)>,
 }
 
 impl Reconciliation {
@@ -48,6 +50,14 @@ impl Reconciliation {
         self.junior_recovered = add(self.junior_recovered, loan.junior_recovered)?;
         self.released = add(self.released, loan.released()?)?;
         if remaining != 0 {
+            let (group, principal) = self
+                .producers
+                .entry(loan.c.producer.clone())
+                .or_insert((loan.c.cluster, 0));
+            if *group != loan.c.cluster {
+                return Err(R::Evidence);
+            }
+            *principal = add(*principal, remaining)?;
             let sum = self.clusters.entry(loan.c.cluster).or_default();
             *sum = add(*sum, remaining)?;
         }
@@ -55,7 +65,10 @@ impl Reconciliation {
     }
 
     pub(super) fn check(&self, b: &Book) -> Result<()> {
-        if self.clusters != b.clusters || self.pending_fees != b.pending_fees {
+        if self.producers != b.producers
+            || self.clusters != b.clusters
+            || self.pending_fees != b.pending_fees
+        {
             return Err(R::Evidence);
         }
         self.check_amounts(b.totals, b.live, b.civic_balance, b.terms.funding)
@@ -71,7 +84,10 @@ impl Reconciliation {
         funding: FundingV1,
     ) -> Result<()> {
         add(self.fees, self.pending_fees)?;
-        let held = add(add(self.owed, civic)?, t.administration)?;
+        let held = add(
+            add(add(self.owed, civic)?, t.administration)?,
+            t.reserved_payouts,
+        )?;
         let senior_paid = sub(self.released, self.junior_released)?;
         let senior_open = sub(self.outstanding, self.junior_open)?;
         let collected = add(
@@ -113,7 +129,7 @@ impl Reconciliation {
     }
 }
 
-fn indexed<T: norito::NoritoSerialize>(
+pub(super) fn indexed<T: norito::NoritoSerialize>(
     world: &impl WorldReadOnly,
     name: String,
     expected: &T,
@@ -133,6 +149,7 @@ fn replay(
     book: &Book,
     chain: &[(MandateV1, AuthorizationV1)],
     seen: &mut BTreeSet<String>,
+    references: &mut References,
 ) -> Result<()> {
     let mut changes = chain.iter().rev().peekable();
     let (first, grant) = changes.next().ok_or(R::Evidence)?;
@@ -168,6 +185,22 @@ fn replay(
         state.advance(next, auth)?;
     }
     if state.book != *book {
+        return Err(R::Evidence);
+    }
+    let mut total = 0;
+    let mut private = 0;
+    for (owner, row) in state.payouts {
+        let amount = row.total()?;
+        if amount == 0 || owner.class() == AccountClass::Protocol {
+            return Err(R::Evidence);
+        }
+        let id = payout::payout_id(first.facility, &owner)?;
+        indexed(world, key("payout", id), &row, seen)?;
+        references.payout(&owner)?;
+        total = add(total, amount)?;
+        private = add(private, row.civic)?;
+    }
+    if total != book.totals.reserved_payouts || private != book.civic_reserved {
         return Err(R::Evidence);
     }
     if let Some(civic) = state.civic {
@@ -220,15 +253,32 @@ fn validate_live_currency(world: &impl WorldReadOnly, m: &MandateV1) -> Result<(
     Ok(())
 }
 
-fn check(world: &impl WorldReadOnly, network: &iroha_data_model::NetworkId) -> Result<()> {
+// The receipt supplies replay's clock. Check it against the authenticated cut
+// before using it to decide whether the corresponding operation was timely.
+fn receipt_at(bytes: &[u8], height: u64) -> Result<FacilityReceiptV1> {
+    let receipt: FacilityReceiptV1 = decode(bytes)?;
+    if !(1..=height).contains(&receipt.height) {
+        return Err(R::Evidence);
+    }
+    Ok(receipt)
+}
+
+fn reconcile_cut(
+    world: &impl WorldReadOnly,
+    network: &NetworkId,
+    height: u64,
+    tip_ms: Option<u64>,
+) -> Result<()> {
     let records = world.economic_records();
     if records.is_empty() {
         return Ok(());
     }
-    if !storage_installed(world.runtime_selection()) || !parliament_ballot_qualified_v1() {
+    if !storage_installed(world.runtime_selection()) || !ballots_bind() {
         return Err(R::Unauthorized);
     }
     let mut seen = BTreeSet::new();
+    office::restore_acceptances(world, height, tip_ms, &mut seen)?;
+    office::restore_nominees(world, &mut seen)?;
     let mut counters = BTreeMap::<String, u64>::new();
     let mut references = References::default();
     let mut balances = BTreeMap::<Id, Reconciliation>::new();
@@ -260,10 +310,9 @@ fn check(world: &impl WorldReadOnly, network: &iroha_data_model::NetworkId) -> R
                 indexed(world, due_key(c), &c.order, &mut seen)?;
             }
         } else if k.starts_with("receipt/") {
-            let r: FacilityReceiptV1 = decode(v)?;
+            let r = receipt_at(v, height)?;
             let m: MandateV1 = read(world, "terms", r.mandate)?.ok_or(R::Evidence)?;
             if k != &key("receipt", r.operation)
-                || r.height == 0
                 || r.request == [0; 32]
                 || m.facility != r.facility
                 || r.revision == 0
@@ -291,6 +340,9 @@ fn check(world: &impl WorldReadOnly, network: &iroha_data_model::NetworkId) -> R
         loop {
             let id = cursor.id()?;
             let auth = authorization(world, id)?.ok_or(R::Evidence)?;
+            if !(1..=height).contains(&auth.activated_at) {
+                return Err(R::Evidence);
+            }
             crate::governance::economic_authority::check_authorization(world, &auth, &cursor)?;
             if cursor == *m && auth.action != b.action {
                 return Err(R::Evidence);
@@ -335,7 +387,7 @@ fn check(world: &impl WorldReadOnly, network: &iroha_data_model::NetworkId) -> R
         } else if b.civic_balance != 0 {
             return Err(R::Evidence);
         }
-        replay(world, network, &b, &chain, &mut seen)?;
+        replay(world, network, &b, &chain, &mut seen, &mut references)?;
         balances.remove(&m.facility).unwrap_or_default().check(&b)?;
         references.book(&b, service)?;
         if is_live(&b) || service {
@@ -377,9 +429,11 @@ fn check(world: &impl WorldReadOnly, network: &iroha_data_model::NetworkId) -> R
 
 pub(crate) fn validate_restore(
     world: &impl WorldReadOnly,
-    network: &iroha_data_model::NetworkId,
+    network: &NetworkId,
+    height: u64,
+    tip_ms: Option<u64>,
 ) -> core::result::Result<(), String> {
-    check(world, network)
+    reconcile_cut(world, network, height, tip_ms)
         .map_err(|reason| format!("economic State reconciliation failed ({reason:?})"))
 }
 
@@ -390,6 +444,31 @@ mod tests {
     use iroha_data_model::{Registrable, account::Account, asset::AssetDefinition};
     use iroha_primitives::numeric::NumericSpec;
     use iroha_test_samples::ALICE_ID;
+
+    #[test]
+    fn i18_restore_rejects_a_receipt_beyond_the_committed_height() {
+        let m = sample_mandate();
+        let mut receipt = FacilityReceiptV1 {
+            request: [1; 32],
+            facility: m.facility,
+            mandate: m.id().unwrap(),
+            business: [2; 32],
+            operation: [3; 32],
+            height: 50,
+            revision: 1,
+            stage: StageV1::Current,
+            totals: TotalsV1::default(),
+            civic: None,
+        };
+        let frame = encode(&receipt).unwrap();
+        assert_eq!(receipt_at(&frame, 49), Err(R::Evidence));
+        assert_eq!(receipt_at(&frame, 50), Ok(receipt.clone()));
+        assert_eq!(receipt_at(&frame, 51), Ok(receipt.clone()));
+        for invalid in [0, 51] {
+            receipt.height = invalid;
+            assert_eq!(receipt_at(&encode(&receipt).unwrap(), 50), Err(R::Evidence));
+        }
+    }
 
     #[test]
     fn live_custody_rechecks_registry_scale_and_network_identity_even_at_zero() {

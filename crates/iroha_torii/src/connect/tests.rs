@@ -4,12 +4,21 @@ use super::*;
 use iroha_crypto::{Hash, KeyPair};
 use std::{collections::BTreeMap, num::NonZeroU64};
 use tokio::time::{Duration, timeout};
+const CLIENT: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 7));
 fn test_session_identity(seed: u8) -> (Sid, proto::AppPublicKey, [u8; 16]) {
     let mut app_pk = [1; 1184];
     app_pk[1183] = seed;
     let nonce = [seed.wrapping_add(1).max(1); 16];
     let sid = connect_sdk::derive_session_id(&test_network_id(), &app_pk, &nonce);
     (sid, app_pk, nonce)
+}
+fn test_peer(seed: u8) -> PeerId {
+    PeerId::new(
+        KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
+            .expect("peer keypair")
+            .public_key()
+            .clone(),
+    )
 }
 fn enabled_test_config() -> iroha_config::parameters::actual::Connect {
     iroha_config::parameters::actual::Connect {
@@ -48,7 +57,7 @@ async fn cleaner_stops_and_releases_its_bus_on_shutdown() {
     let cleaner = bus.start_cleaner(shutdown.clone());
     assert_eq!(std::sync::Arc::strong_count(&bus.inner), 2);
     shutdown.send();
-    let exit = timeout(Duration::from_secs(1), cleaner)
+    let exit = timeout(crate::test_utils::HANG_LIMIT, cleaner)
         .await
         .expect("Connect cleaner must observe shutdown")
         .expect("Connect cleaner must not panic");
@@ -61,6 +70,7 @@ async fn websocket_writer_panic_is_contained_and_disconnects_session() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x6d);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -106,7 +116,7 @@ async fn websocket_writer_panic_is_contained_and_disconnects_session() {
         !iroha_panic_hook::is_suppressed(),
         "panic-hook suppression must not leak into the caller"
     );
-    timeout(Duration::from_secs(1), async {
+    timeout(crate::test_utils::HANG_LIMIT, async {
         while bus.session_is_current(&sid, &session).await {
             tokio::task::yield_now().await;
         }
@@ -183,6 +193,7 @@ async fn register_tokens_rejects_duplicate_sid() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x11);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -197,6 +208,7 @@ async fn register_tokens_rejects_duplicate_sid() {
     .expect("first registration succeeds");
     let err = bus
         .register_tokens(
+            CLIENT,
             sid,
             app_pk,
             nonce,
@@ -216,6 +228,7 @@ async fn concurrent_registration_cannot_replace_session_identity() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x31);
     let first = bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -227,6 +240,7 @@ async fn concurrent_registration_cannot_replace_session_identity() {
         },
     );
     let second = bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -263,6 +277,7 @@ async fn register_tokens_stores_token_hashes() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x51);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -324,6 +339,7 @@ async fn dropped_role_token_reservation_can_be_retried() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x61);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -360,6 +376,7 @@ async fn remote_role_consumption_wins_over_reservation_rollback() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x62);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -376,12 +393,13 @@ async fn remote_role_consumption_wins_over_reservation_rollback() {
         .reserve_token(sid, proto::Role::App, "app-token")
         .await
         .expect("reserve app role");
-    bus.handle_p2p_message(proto::ConnectP2pMessageV1::RoleConsumed(
-        proto::ConnectSessionRoleConsumedV1 {
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::RoleConsumed(proto::ConnectSessionRoleConsumedV1 {
             sid,
             role: proto::Role::App,
-        },
-    ))
+        }),
+    )
     .await;
     drop(reservation);
     assert!(
@@ -396,6 +414,7 @@ async fn terminated_reserved_session_cannot_be_reattached_or_replace_retry() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x63);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -416,6 +435,7 @@ async fn terminated_reserved_session_cannot_be_reattached_or_replace_retry() {
     assert!(stale.commit_and_attach().await.is_err());
 
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -440,6 +460,7 @@ async fn stale_management_token_cannot_terminate_replacement_session() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x69);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -454,6 +475,7 @@ async fn stale_management_token_cannot_terminate_replacement_session() {
     .expect("register old session");
     assert!(bus.terminate_session(sid, "replace in test").await);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -487,6 +509,7 @@ async fn stale_relay_work_cannot_touch_deliver_to_or_terminate_replacement() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x6A);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -508,6 +531,7 @@ async fn stale_relay_work_cannot_touch_deliver_to_or_terminate_replacement() {
         .expect("old session");
     assert!(bus.terminate_session(sid, "replace in test").await);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -571,6 +595,7 @@ async fn committed_attach_drains_more_than_channel_capacity_in_order() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x64);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -596,11 +621,13 @@ async fn committed_attach_drains_more_than_channel_capacity_in_order() {
         .reserve_token(sid, proto::Role::Wallet, "wallet-token")
         .await
         .expect("reserve wallet role");
-    let (mut inbox, _endpoint_lease) =
-        timeout(Duration::from_millis(100), reservation.commit_and_attach())
-            .await
-            .expect("attach must not block on the 64-frame live channel")
-            .expect("attach succeeds");
+    let (mut inbox, _endpoint_lease) = timeout(
+        crate::test_utils::HANG_LIMIT,
+        reservation.commit_and_attach(),
+    )
+    .await
+    .expect("attach must not block on the 64-frame live channel")
+    .expect("attach succeeds");
     for seq in 1..=65 {
         let frame = inbox.recv().await.expect("buffered frame");
         assert_eq!(frame.seq, seq);
@@ -639,6 +666,7 @@ async fn offline_buffer_overflow_terminates_instead_of_creating_sequence_gap() {
     };
     let bus = Bus::from_config(&cfg, test_network_id());
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -666,7 +694,7 @@ async fn offline_buffer_overflow_terminates_instead_of_creating_sequence_gap() {
         bus.session_status(sid, "management-token").await.is_none(),
         "overflow must remove the irrecoverably gapped session"
     );
-    let close = timeout(Duration::from_millis(100), app_inbox.recv())
+    let close = timeout(crate::test_utils::HANG_LIMIT, app_inbox.recv())
         .await
         .expect("sender receives overflow close")
         .expect("close frame");
@@ -688,8 +716,11 @@ async fn p2p_session_claim_installs_shadow_session() {
         "relay-token",
     );
     let sid = claim.sid;
-    bus.handle_p2p_message(proto::ConnectP2pMessageV1::SessionClaim(claim))
-        .await;
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::SessionClaim(claim),
+    )
+    .await;
     let status = bus
         .session_status(sid, "management-token")
         .await
@@ -718,8 +749,11 @@ async fn peer_claim_absolute_expiry_is_retained_and_pruned() {
     claim.expires_at_ms = crate::utils::unix_now_ms().saturating_add(60_000);
     let sid = claim.sid;
     let expires_at_ms = claim.expires_at_ms;
-    bus.handle_p2p_message(proto::ConnectP2pMessageV1::SessionClaim(claim))
-        .await;
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::SessionClaim(claim),
+    )
+    .await;
     let session = bus
         .inner
         .read()
@@ -789,14 +823,18 @@ async fn p2p_role_consumed_clears_peer_token_hash() {
         "relay-token",
     );
     let sid = claim.sid;
-    bus.handle_p2p_message(proto::ConnectP2pMessageV1::SessionClaim(claim))
-        .await;
-    bus.handle_p2p_message(proto::ConnectP2pMessageV1::RoleConsumed(
-        proto::ConnectSessionRoleConsumedV1 {
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::SessionClaim(claim),
+    )
+    .await;
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::RoleConsumed(proto::ConnectSessionRoleConsumedV1 {
             sid,
             role: proto::Role::App,
-        },
-    ))
+        }),
+    )
     .await;
     assert!(
         bus.reserve_token(sid, proto::Role::App, "app-token")
@@ -817,17 +855,282 @@ async fn p2p_session_terminated_removes_peer_session() {
         "relay-token",
     );
     let sid = claim.sid;
-    bus.handle_p2p_message(proto::ConnectP2pMessageV1::SessionClaim(claim))
-        .await;
-    bus.handle_p2p_message(proto::ConnectP2pMessageV1::SessionTerminated(
-        proto::ConnectSessionTerminatedV1 {
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::SessionClaim(claim),
+    )
+    .await;
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::SessionTerminated(proto::ConnectSessionTerminatedV1 {
             sid,
             reason: "connect_session_revoked_by_test".into(),
-        },
-    ))
+        }),
+    )
     .await;
     assert!(bus.session_status(sid, "management-token").await.is_none());
     assert_eq!(bus.status().await.p2p_session_terminated_total, 1);
+}
+#[tokio::test]
+async fn p2p_session_terminated_from_another_peer_keeps_peer_session() {
+    let bus = Bus::new();
+    let claim = test_claim(
+        0x57,
+        "app-token",
+        "wallet-token",
+        "management-token",
+        "relay-token",
+    );
+    let sid = claim.sid;
+    let terminated =
+        proto::ConnectP2pMessageV1::SessionTerminated(proto::ConnectSessionTerminatedV1 {
+            sid,
+            reason: "connect_session_revoked_by_test".into(),
+        });
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::SessionClaim(claim),
+    )
+    .await;
+    bus.handle_p2p_message(&test_peer(2), terminated.clone())
+        .await;
+    assert!(
+        bus.session_status(sid, "management-token").await.is_some(),
+        "only the claiming peer ends its shadow"
+    );
+    let status = bus.status().await;
+    assert_eq!(status.p2p_session_terminated_total, 0);
+    assert_eq!(
+        status.p2p_auth_failures_total, 0,
+        "a report from a node that holds a role is not an authentication failure"
+    );
+
+    bus.handle_p2p_message(&test_peer(1), terminated).await;
+    assert!(bus.session_status(sid, "management-token").await.is_none());
+    assert_eq!(bus.status().await.p2p_session_terminated_total, 1);
+}
+#[tokio::test]
+async fn p2p_role_consumed_from_another_peer_keeps_peer_token() {
+    let bus = Bus::new();
+    let claim = test_claim(
+        0x58,
+        "app-token",
+        "wallet-token",
+        "management-token",
+        "relay-token",
+    );
+    let sid = claim.sid;
+    let consumed = proto::ConnectP2pMessageV1::RoleConsumed(proto::ConnectSessionRoleConsumedV1 {
+        sid,
+        role: proto::Role::Wallet,
+    });
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::SessionClaim(claim),
+    )
+    .await;
+    bus.handle_p2p_message(&test_peer(2), consumed.clone())
+        .await;
+    drop(
+        bus.reserve_token(sid, proto::Role::Wallet, "wallet-token")
+            .await
+            .expect("another peer cannot burn the wallet token of a shadow"),
+    );
+    let status = bus.status().await;
+    assert_eq!(status.p2p_role_consumed_total, 0);
+    assert_eq!(
+        status.p2p_auth_failures_total, 0,
+        "a report from a node that holds a role is not an authentication failure"
+    );
+
+    bus.handle_p2p_message(&test_peer(1), consumed).await;
+    assert!(
+        bus.reserve_token(sid, proto::Role::Wallet, "wallet-token")
+            .await
+            .is_err(),
+        "the claiming peer consumes the wallet token"
+    );
+}
+#[tokio::test]
+async fn local_session_takes_a_termination_report_from_a_peer() {
+    let bus = Bus::new();
+    let (sid, app_pk, nonce) = test_session_identity(0x59);
+    bus.register_tokens(
+        CLIENT,
+        sid,
+        app_pk,
+        nonce,
+        crate::connect::SessionTokens {
+            app: "app-token".into(),
+            wallet: "wallet-token".into(),
+            management: "management-token".into(),
+            relay: "relay-token".into(),
+        },
+    )
+    .await
+    .expect("register session");
+    bus.handle_p2p_message(
+        &test_peer(2),
+        proto::ConnectP2pMessageV1::SessionTerminated(proto::ConnectSessionTerminatedV1 {
+            sid,
+            reason: "connect_transport_closed".into(),
+        }),
+    )
+    .await;
+    assert!(
+        bus.session_status(sid, "management-token").await.is_none(),
+        "the creating node ends its session when the node holding a role reports the close"
+    );
+    assert_eq!(bus.status().await.p2p_session_terminated_total, 1);
+}
+#[tokio::test]
+async fn p2p_session_claim_beyond_the_session_lifetime_is_dropped() {
+    let bus = Bus::new();
+    let mut claim = test_claim(
+        0x5a,
+        "app-token",
+        "wallet-token",
+        "management-token",
+        "relay-token",
+    );
+    claim.expires_at_ms = expires_at_ms(Duration::from_mins(60));
+    let sid = claim.sid;
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::SessionClaim(claim),
+    )
+    .await;
+    assert!(!bus.inner.read().await.contains_key(&sid.to_vec()));
+    let status = bus.status().await;
+    assert_eq!(status.p2p_session_claims_installed_total, 0);
+    assert_eq!(status.p2p_session_claim_conflicts_total, 1);
+}
+#[tokio::test]
+async fn peer_claims_leave_room_for_local_sessions() {
+    let bus = Bus::from_config(&enabled_test_config(), test_network_id());
+    let table = bus.policy.ws_max_sessions;
+    for seed in 0..u8::try_from(table).expect("small test table") {
+        let claim = test_claim(
+            seed,
+            "app-token",
+            "wallet-token",
+            "management-token",
+            "relay-token",
+        );
+        bus.handle_p2p_message(
+            &test_peer(2),
+            proto::ConnectP2pMessageV1::SessionClaim(claim),
+        )
+        .await;
+    }
+    let installed = bus.inner.read().await.len();
+    assert_eq!(installed, bus.peer_claim_table_share());
+    assert!(installed < table, "peer claims never fill the table");
+
+    bus.pre_session_create("198.51.100.9".parse().unwrap())
+        .await
+        .expect("a full claim share does not stop local session creation");
+    let (sid, app_pk, nonce) = test_session_identity(0xf0);
+    bus.register_tokens(
+        CLIENT,
+        sid,
+        app_pk,
+        nonce,
+        crate::connect::SessionTokens {
+            app: "app-token".into(),
+            wallet: "wallet-token".into(),
+            management: "management-token".into(),
+            relay: "relay-token".into(),
+        },
+    )
+    .await
+    .expect("local session registers beside a full claim share");
+}
+#[tokio::test]
+async fn one_peer_cannot_take_the_claim_places_of_another() {
+    let cfg = iroha_config::parameters::actual::Connect {
+        ws_max_sessions: 256,
+        ..enabled_test_config()
+    };
+    let bus = Bus::from_config(&cfg, test_network_id());
+    let quota = bus.peer_claim_quota().await;
+    assert!(quota < bus.peer_claim_table_share());
+    let offered = u8::try_from(quota.saturating_add(8)).expect("small test quota");
+    let (first_sid, _, _) = test_session_identity(0);
+    for seed in 0..offered {
+        let claim = test_claim(
+            seed,
+            "app-token",
+            "wallet-token",
+            "management-token",
+            "relay-token",
+        );
+        bus.handle_p2p_message(
+            &test_peer(2),
+            proto::ConnectP2pMessageV1::SessionClaim(claim),
+        )
+        .await;
+    }
+    assert_eq!(bus.inner.read().await.len(), quota);
+
+    let other = test_claim(
+        0xf1,
+        "app-token",
+        "wallet-token",
+        "management-token",
+        "relay-token",
+    );
+    let other_sid = other.sid;
+    bus.handle_p2p_message(
+        &test_peer(3),
+        proto::ConnectP2pMessageV1::SessionClaim(other),
+    )
+    .await;
+    assert!(
+        bus.inner.read().await.contains_key(&other_sid.to_vec()),
+        "a peer at its quota does not use up another peer's places"
+    );
+
+    // Ending one of its shadows gives the peer that place back.
+    let again = test_claim(
+        0xf2,
+        "app-token",
+        "wallet-token",
+        "management-token",
+        "relay-token",
+    );
+    let again_sid = again.sid;
+    bus.handle_p2p_message(
+        &test_peer(2),
+        proto::ConnectP2pMessageV1::SessionClaim(again),
+    )
+    .await;
+    assert!(!bus.inner.read().await.contains_key(&again_sid.to_vec()));
+    bus.handle_p2p_message(
+        &test_peer(2),
+        proto::ConnectP2pMessageV1::SessionTerminated(proto::ConnectSessionTerminatedV1 {
+            sid: first_sid,
+            reason: "connect_closed".into(),
+        }),
+    )
+    .await;
+    bus.handle_p2p_message(
+        &test_peer(2),
+        proto::ConnectP2pMessageV1::SessionClaim(again),
+    )
+    .await;
+    assert!(bus.inner.read().await.contains_key(&again_sid.to_vec()));
+}
+#[test]
+fn peer_claim_quota_is_an_equal_part_of_the_share_with_a_floor() {
+    assert_eq!(
+        peer_claim_quota_for(5_000, 0),
+        5_000 / PEER_CLAIM_MIN_SHARERS
+    );
+    assert_eq!(peer_claim_quota_for(5_000, 30), 5_000 / 30);
+    assert_eq!(peer_claim_quota_for(5_000, 1_000), PEER_CLAIM_QUOTA_FLOOR);
+    assert_eq!(peer_claim_quota_for(8, 30), 8, "never above the share");
+    assert_eq!(peer_claim_quota_for(0, 30), 0);
 }
 #[tokio::test]
 async fn p2p_conflicting_session_claim_is_ignored() {
@@ -840,8 +1143,11 @@ async fn p2p_conflicting_session_claim_is_ignored() {
         "relay-token",
     );
     let sid = claim.sid;
-    bus.handle_p2p_message(proto::ConnectP2pMessageV1::SessionClaim(claim))
-        .await;
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::SessionClaim(claim),
+    )
+    .await;
     let conflict = test_claim(
         0x55,
         "app-token",
@@ -849,8 +1155,11 @@ async fn p2p_conflicting_session_claim_is_ignored() {
         "management-token",
         "other-relay-token",
     );
-    bus.handle_p2p_message(proto::ConnectP2pMessageV1::SessionClaim(conflict))
-        .await;
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::SessionClaim(conflict),
+    )
+    .await;
     let status = bus.status().await;
     assert_eq!(status.p2p_session_claim_conflicts_total, 1);
     assert!(
@@ -870,12 +1179,18 @@ async fn p2p_matching_claim_cannot_extend_absolute_deadline() {
     );
     let sid = claim.sid;
     let original_expiry = claim.expires_at_ms;
-    bus.handle_p2p_message(proto::ConnectP2pMessageV1::SessionClaim(claim))
-        .await;
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::SessionClaim(claim),
+    )
+    .await;
     let mut extension = claim;
     extension.expires_at_ms = extension.expires_at_ms.saturating_add(60_000);
-    bus.handle_p2p_message(proto::ConnectP2pMessageV1::SessionClaim(extension))
-        .await;
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::SessionClaim(extension),
+    )
+    .await;
 
     let session = bus
         .inner
@@ -901,8 +1216,11 @@ async fn p2p_relay_requires_prior_session_claim() {
     };
     let envelope =
         connect_sdk::seal_relay_envelope(&relay_key, frame.clone(), 1).expect("envelope");
-    bus.handle_p2p_message(proto::ConnectP2pMessageV1::RelayEnvelope(envelope.clone()))
-        .await;
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::RelayEnvelope(envelope.clone()),
+    )
+    .await;
     assert_eq!(bus.status().await.p2p_unknown_session_drops_total, 1);
     let claim = test_claim(
         0x56,
@@ -911,12 +1229,18 @@ async fn p2p_relay_requires_prior_session_claim() {
         "management-token",
         relay_token,
     );
-    bus.handle_p2p_message(proto::ConnectP2pMessageV1::SessionClaim(claim))
-        .await;
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::SessionClaim(claim),
+    )
+    .await;
     let mut wallet_inbox = bus.attach(sid, proto::Role::Wallet).await;
-    bus.handle_p2p_message(proto::ConnectP2pMessageV1::RelayEnvelope(envelope))
-        .await;
-    let delivered = timeout(Duration::from_millis(100), wallet_inbox.recv())
+    bus.handle_p2p_message(
+        &test_peer(1),
+        proto::ConnectP2pMessageV1::RelayEnvelope(envelope),
+    )
+    .await;
+    let delivered = timeout(crate::test_utils::HANG_LIMIT, wallet_inbox.recv())
         .await
         .expect("wallet receives relay after claim")
         .expect("frame delivered");
@@ -969,6 +1293,7 @@ async fn session_creation_respects_global_cap() {
     let bus = Bus::from_config(&cfg, test_network_id());
     let (sid, app_pk, nonce) = test_session_identity(0xAB);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -986,6 +1311,49 @@ async fn session_creation_respects_global_cap() {
         .await
         .expect_err("cap enforced");
     assert_eq!(err.0, axum::http::StatusCode::TOO_MANY_REQUESTS);
+}
+#[tokio::test]
+async fn one_client_cannot_fill_the_session_table() {
+    let mut config = enabled_test_config();
+    config.ws_max_sessions = 32;
+    config.ws_per_ip_max_sessions = 1;
+    let bus = Bus::from_config(&config, test_network_id());
+    let register = |client: &str, seed: u8| {
+        let (sid, app_pk, nonce) = test_session_identity(seed);
+        let tokens = SessionTokens {
+            app: "t-app".into(),
+            wallet: "t-wallet".into(),
+            management: "t-management".into(),
+            relay: "t-relay".into(),
+        };
+        let client = client.parse().expect("client address");
+        let bus = &bus;
+        async move {
+            bus.register_tokens(client, sid, app_pk, nonce, tokens)
+                .await
+        }
+    };
+    // All of these addresses belong to one IPv6 host.
+    for seed in 0..4 {
+        register(&format!("2001:db8:1:2::{seed}"), seed)
+            .await
+            .expect("within the share of one client");
+    }
+    assert_eq!(
+        register("2001:db8:1:2:ffff::1", 4).await,
+        Err(RegisterSessionError::Capacity)
+    );
+    register("192.0.2.1", 5)
+        .await
+        .expect("another client still gets a session");
+    // An expired session gives its place back.
+    let removed = bus
+        .prune_expired_sessions(Instant::now() + config.session_ttl + Duration::from_secs(1))
+        .await;
+    assert_eq!(removed, 5);
+    register("2001:db8:1:2:ffff::1", 4)
+        .await
+        .expect("the client has room again");
 }
 #[tokio::test]
 async fn bus_attach_forward_detach() {
@@ -1066,7 +1434,7 @@ async fn dropped_ws_permit_releases_capacity() {
     let ip: IpAddr = "192.0.2.44".parse().expect("test IP");
     let permit = bus.pre_ws_handshake(ip).await.expect("reserve slot");
     drop(permit);
-    timeout(Duration::from_millis(100), async {
+    timeout(crate::test_utils::HANG_LIMIT, async {
         loop {
             if bus.status().await.sessions_total == 0 {
                 break;
@@ -1110,7 +1478,7 @@ async fn panicking_upgrade_callback_releases_ws_permit_capacity() {
     })
     .await;
     assert!(result.is_err());
-    timeout(Duration::from_millis(100), async {
+    timeout(crate::test_utils::HANG_LIMIT, async {
         while bus.status().await.sessions_total != 0 {
             tokio::task::yield_now().await;
         }
@@ -1157,7 +1525,7 @@ async fn cancelled_ws_reservation_cannot_leak_capacity_at_lock_boundaries() {
     let buckets_guard = bus.handshake_buckets.lock().await;
     let blocked_bus = bus.clone();
     let blocked = tokio::spawn(async move { blocked_bus.pre_ws_handshake(ip).await });
-    timeout(Duration::from_millis(100), async {
+    timeout(crate::test_utils::HANG_LIMIT, async {
         while bus.status().await.sessions_total == 0 {
             tokio::task::yield_now().await;
         }
@@ -1167,7 +1535,7 @@ async fn cancelled_ws_reservation_cannot_leak_capacity_at_lock_boundaries() {
     blocked.abort();
     drop(buckets_guard);
     assert!(blocked.await.is_err());
-    timeout(Duration::from_millis(100), async {
+    timeout(crate::test_utils::HANG_LIMIT, async {
         while bus.status().await.sessions_total != 0 {
             tokio::task::yield_now().await;
         }
@@ -1212,14 +1580,15 @@ async fn blocked_delivery_does_not_hold_global_session_map() {
     tokio::task::yield_now().await;
 
     timeout(
-        Duration::from_millis(100),
+        crate::test_utils::HANG_LIMIT,
         bus.terminate_session([0x66; SID_LEN], "unrelated test session"),
     )
     .await
     .expect("an unrelated map writer must not wait for a full role inbox");
+    assert!(!blocked.is_finished(), "the full inbox is still blocking");
     drop(wallet_inbox);
     assert_eq!(
-        timeout(Duration::from_millis(100), blocked)
+        timeout(crate::test_utils::HANG_LIMIT, blocked)
             .await
             .expect("blocked sender observes receiver close")
             .expect("delivery task completes")
@@ -1232,6 +1601,7 @@ async fn terminate_session_sends_close_frames() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x42);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -1250,7 +1620,7 @@ async fn terminate_session_sends_close_frames() {
         .terminate_session(sid, "connect_session_revoked_by_test")
         .await;
     assert!(removed);
-    let close_to_app = timeout(Duration::from_millis(100), app_inbox.recv())
+    let close_to_app = timeout(crate::test_utils::HANG_LIMIT, app_inbox.recv())
         .await
         .expect("app should receive close")
         .expect("close frame");
@@ -1259,7 +1629,7 @@ async fn terminate_session_sends_close_frames() {
         close_to_app.kind,
         proto::FrameKind::Control(proto::ConnectControlV1::Close { .. })
     ));
-    let close_to_wallet = timeout(Duration::from_millis(100), wallet_inbox.recv())
+    let close_to_wallet = timeout(crate::test_utils::HANG_LIMIT, wallet_inbox.recv())
         .await
         .expect("wallet should receive close")
         .expect("close frame");
@@ -1281,6 +1651,7 @@ async fn attached_transport_loss_terminates_session_and_notifies_survivor() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x67);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -1312,7 +1683,7 @@ async fn attached_transport_loss_terminates_session_and_notifies_survivor() {
 
     drop(app_inbox);
     drop(app_endpoint_lease);
-    let close = timeout(Duration::from_millis(100), wallet_inbox.recv())
+    let close = timeout(crate::test_utils::HANG_LIMIT, wallet_inbox.recv())
         .await
         .expect("surviving endpoint receives terminal control")
         .expect("terminal close frame");
@@ -1628,11 +1999,11 @@ async fn closes_session_on_non_contiguous_seq_frames() {
         kind: proto::FrameKind::Control(proto::ConnectControlV1::Ping { nonce: 8 }),
     };
     bus.relay(f3).await;
-    let close_to_wallet = timeout(Duration::from_millis(100), wallet_inbox.recv())
+    let close_to_wallet = timeout(crate::test_utils::HANG_LIMIT, wallet_inbox.recv())
         .await
         .expect("wallet close")
         .expect("close frame");
-    let close_to_app = timeout(Duration::from_millis(100), app_inbox.recv())
+    let close_to_app = timeout(crate::test_utils::HANG_LIMIT, app_inbox.recv())
         .await
         .expect("app close")
         .expect("close frame");
@@ -1711,11 +2082,11 @@ async fn closes_session_on_role_direction_mismatch() {
     };
     let accepted = bus.relay_from_role(proto::Role::App, mismatch).await;
     assert!(!accepted, "mismatched role/direction must be rejected");
-    let close_to_wallet = timeout(Duration::from_millis(100), wallet_inbox.recv())
+    let close_to_wallet = timeout(crate::test_utils::HANG_LIMIT, wallet_inbox.recv())
         .await
         .expect("wallet close")
         .expect("close frame");
-    let close_to_app = timeout(Duration::from_millis(100), app_inbox.recv())
+    let close_to_app = timeout(crate::test_utils::HANG_LIMIT, app_inbox.recv())
         .await
         .expect("app close")
         .expect("close frame");
@@ -1798,6 +2169,7 @@ async fn ciphertext_direction_substitution_terminates_session() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x6A);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -1823,7 +2195,7 @@ async fn ciphertext_direction_substitution_terminates_session() {
     })
     .await;
     for inbox in [&mut app_inbox, &mut wallet_inbox] {
-        let closed = timeout(Duration::from_millis(50), inbox.recv())
+        let closed = timeout(crate::test_utils::HANG_LIMIT, inbox.recv())
             .await
             .expect("peer receives direction-substitution close")
             .expect("close frame");
@@ -1918,6 +2290,7 @@ async fn broadcast_strategy_records_p2p_rebroadcast_when_network_attached() {
     }
     let (sid, app_pk, nonce) = test_session_identity(0xB1);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -2140,6 +2513,7 @@ async fn execution_transport_config_relays_complete_large_frames_after_signed_ap
         );
         let (sid, app_pk, nonce) = test_session_identity(0x76);
         bus.register_tokens(
+            CLIENT,
             sid,
             app_pk,
             nonce,
@@ -2212,7 +2586,7 @@ async fn execution_transport_config_relays_complete_large_frames_after_signed_ap
         assert!(wire.len() < 4 * 1024 * 1024 + 4096);
         bus.relay(large).await;
         if execution_transport {
-            let received = timeout(Duration::from_secs(1), wallet_inbox.recv())
+            let received = timeout(crate::test_utils::HANG_LIMIT, wallet_inbox.recv())
                 .await
                 .expect("configured relay delivers complete frame")
                 .expect("frame");
@@ -2308,6 +2682,7 @@ async fn frame_at_the_default_bound_is_relayed_within_the_p2p_connect_cap() {
     *bus.p2p.write().await = Some(corelib::IrohaNetwork::closed_for_tests());
     let (sid, app_pk, nonce) = test_session_identity(0x7A);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -2373,7 +2748,7 @@ async fn frame_at_the_default_bound_is_relayed_within_the_p2p_connect_cap() {
     assert_eq!(encoded_len(&frame), Some(cfg.frame_max_bytes));
     let rebroadcasts = bus.status().await.p2p_rebroadcasts_total;
     bus.relay(frame.clone()).await;
-    let delivered = timeout(Duration::from_secs(1), wallet_inbox.recv())
+    let delivered = timeout(crate::test_utils::HANG_LIMIT, wallet_inbox.recv())
         .await
         .expect("a frame at the bound is delivered")
         .expect("frame");
@@ -2407,6 +2782,7 @@ async fn ciphertext_before_verified_approval_terminates_session() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x70);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -2432,7 +2808,7 @@ async fn ciphertext_before_verified_approval_terminates_session() {
     })
     .await;
     for inbox in [&mut app_inbox, &mut wallet_inbox] {
-        let closed = timeout(Duration::from_millis(50), inbox.recv())
+        let closed = timeout(crate::test_utils::HANG_LIMIT, inbox.recv())
             .await
             .expect("peer receives pre-approval rejection close")
             .expect("close frame");
@@ -2449,6 +2825,7 @@ async fn drops_plaintext_control_after_approve() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(6);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -2556,6 +2933,7 @@ async fn wrong_network_open_is_rejected_before_wallet_delivery() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x71);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -2589,7 +2967,7 @@ async fn wrong_network_open_is_rejected_before_wallet_delivery() {
         }),
     })
     .await;
-    let wallet_closed = timeout(Duration::from_millis(50), wallet_inbox.recv())
+    let wallet_closed = timeout(crate::test_utils::HANG_LIMIT, wallet_inbox.recv())
         .await
         .expect("wallet receives rejection close")
         .expect("close frame");
@@ -2598,7 +2976,7 @@ async fn wrong_network_open_is_rejected_before_wallet_delivery() {
         proto::FrameKind::Control(proto::ConnectControlV1::Close { ref reason, .. })
             if reason == CLOSE_REASON_NETWORK_MISMATCH
     ));
-    let closed = timeout(Duration::from_millis(50), app_inbox.recv())
+    let closed = timeout(crate::test_utils::HANG_LIMIT, app_inbox.recv())
         .await
         .expect("app receives rejection close")
         .expect("close frame");
@@ -2614,6 +2992,7 @@ async fn substituted_wallet_approval_is_rejected_before_app_delivery() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x72);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -2665,7 +3044,7 @@ async fn substituted_wallet_approval_is_rejected_before_app_delivery() {
         kind: proto::FrameKind::Control(approve),
     })
     .await;
-    let closed = timeout(Duration::from_millis(50), app_inbox.recv())
+    let closed = timeout(crate::test_utils::HANG_LIMIT, app_inbox.recv())
         .await
         .expect("app receives invalid-approval close")
         .expect("close frame");
@@ -2685,6 +3064,7 @@ async fn relay_one_approval(
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(identity_seed);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -2722,7 +3102,7 @@ async fn relay_one_approval(
         kind: proto::FrameKind::Control(approve(&constraints, &sid, &app_pk)),
     })
     .await;
-    let received = timeout(Duration::from_millis(50), app_inbox.recv())
+    let received = timeout(crate::test_utils::HANG_LIMIT, app_inbox.recv())
         .await
         .expect("app receives a frame")
         .expect("frame");
@@ -2846,6 +3226,7 @@ async fn noncanonical_wallet_account_id_is_rejected_before_app_delivery() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0xA2);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -2912,7 +3293,7 @@ async fn noncanonical_wallet_account_id_is_rejected_before_app_delivery() {
         }),
     })
     .await;
-    let closed = timeout(Duration::from_millis(50), app_inbox.recv())
+    let closed = timeout(crate::test_utils::HANG_LIMIT, app_inbox.recv())
         .await
         .expect("app receives noncanonical-account rejection close")
         .expect("close frame");
@@ -2928,6 +3309,7 @@ async fn repeated_valid_wallet_approval_terminates_the_session() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x76);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -2990,7 +3372,7 @@ async fn repeated_valid_wallet_approval_terminates_the_session() {
         kind: proto::FrameKind::Control(approve),
     })
     .await;
-    let closed = timeout(Duration::from_millis(50), app_inbox.recv())
+    let closed = timeout(crate::test_utils::HANG_LIMIT, app_inbox.recv())
         .await
         .expect("app receives replay close")
         .expect("close frame");
@@ -3006,6 +3388,7 @@ async fn concurrent_wallet_approvals_cannot_both_reach_the_app() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x79);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -3090,7 +3473,7 @@ async fn server_events_do_not_advance_peer_seq() {
         kind: proto::FrameKind::Control(proto::ConnectControlV1::Ping { nonce: 1 }),
     };
     bus.relay(initial).await;
-    let got = timeout(Duration::from_millis(50), app_inbox.recv())
+    let got = timeout(crate::test_utils::HANG_LIMIT, app_inbox.recv())
         .await
         .expect("app frame")
         .expect("frame");
@@ -3115,7 +3498,7 @@ async fn server_events_do_not_advance_peer_seq() {
         proto::Role::App,
     )
     .await;
-    let server_frame = timeout(Duration::from_millis(50), app_inbox.recv())
+    let server_frame = timeout(crate::test_utils::HANG_LIMIT, app_inbox.recv())
         .await
         .expect("server event")
         .expect("frame");
@@ -3136,7 +3519,7 @@ async fn server_events_do_not_advance_peer_seq() {
         kind: proto::FrameKind::Control(proto::ConnectControlV1::Ping { nonce: 2 }),
     };
     bus.relay(next).await;
-    let got_next = timeout(Duration::from_millis(50), app_inbox.recv())
+    let got_next = timeout(crate::test_utils::HANG_LIMIT, app_inbox.recv())
         .await
         .expect("app frame")
         .expect("frame");
@@ -3185,7 +3568,7 @@ async fn stalled_server_event_delivery_is_bounded_and_quarantines_exact_session(
     assert_eq!(bus.status().await.frames_out_total, 64);
 
     timeout(
-        Duration::from_millis(100),
+        crate::test_utils::HANG_LIMIT,
         bus.send_server_event(
             &sid,
             session,
@@ -3216,7 +3599,7 @@ async fn notify_close_updates_activity_without_touching_peer_seq() {
     *session.last_activity.lock().await = before_activity;
     bus.notify_close(session.clone(), sid, proto::Role::Wallet, "test close")
         .await;
-    let close_frame = timeout(Duration::from_millis(50), wallet_inbox.recv())
+    let close_frame = timeout(crate::test_utils::HANG_LIMIT, wallet_inbox.recv())
         .await
         .expect("close frame")
         .expect("frame");
@@ -3277,7 +3660,7 @@ async fn broadcasts_block_proofs_to_app_and_wallet() {
     bus.broadcast_block_proof(&proofs)
         .await
         .expect("broadcast block proof");
-    let to_app = timeout(Duration::from_millis(100), app_inbox.recv())
+    let to_app = timeout(crate::test_utils::HANG_LIMIT, app_inbox.recv())
         .await
         .expect("app frame")
         .expect("frame");
@@ -3294,7 +3677,7 @@ async fn broadcasts_block_proofs_to_app_and_wallet() {
     } else {
         panic!("expected server event frame for app");
     }
-    let to_wallet = timeout(Duration::from_millis(100), wallet_inbox.recv())
+    let to_wallet = timeout(crate::test_utils::HANG_LIMIT, wallet_inbox.recv())
         .await
         .expect("wallet frame")
         .expect("frame");

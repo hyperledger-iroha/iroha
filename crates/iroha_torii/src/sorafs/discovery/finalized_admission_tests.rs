@@ -241,6 +241,63 @@ fn live_finalized_revocation_fences_prepared_adverts_and_survives_registry_resta
 }
 
 #[test]
+fn completed_prune_stands_until_the_committed_tip_or_the_second_changes() {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut native = ProviderAdmissionTestFixtureV1::new_at(now.saturating_sub(10));
+    native.admit();
+    let registry = Arc::new(AdmissionRegistry::from_state(Arc::clone(native.state())));
+    let mut advert: ProviderAdvertV1 = norito::decode_from_bytes(include_bytes!(
+        "../../../../../fixtures/sorafs_manifest/provider_admission/advert_v1.to"
+    ))
+    .unwrap();
+    let key = SigningKey::from_bytes(&[0x21; 32]);
+    advert.network_id = *registry.network_id();
+    advert.body = native.envelope().advert_body.clone();
+    advert.issued_at = now - 1;
+    advert.expires_at = now + 60;
+    advert.signature = AdvertSignature {
+        algorithm: SignatureAlgorithm::Ed25519,
+        public_key: key.verifying_key().as_bytes().to_vec(),
+        signature: vec![0; 64],
+    };
+    advert.signature.signature = key
+        .sign(&advert.signature_payload_bytes().unwrap())
+        .to_bytes()
+        .to_vec();
+    let capabilities = advert
+        .body
+        .capabilities
+        .iter()
+        .map(|capability| capability.cap_type)
+        .collect::<Vec<_>>();
+    let mut cache = ProviderAdvertCache::new(capabilities, registry);
+    let prepared = cache.validation_policy().prepare(advert, now).unwrap();
+    cache.commit_prepared(prepared, now).unwrap();
+    assert!(
+        !cache.prune_is_current(now),
+        "a cache that never pruned has no verdict to reuse"
+    );
+    assert_eq!(cache.prune_stale(now).unwrap(), 0);
+    assert_eq!(cache.len(), 1);
+    assert!(cache.prune_is_current(now));
+    assert!(
+        !cache.prune_is_current(now + 1),
+        "a later second can expire an advert or an admission"
+    );
+    native.revoke();
+    assert!(
+        !cache.prune_is_current(now),
+        "a committed block ends the reuse of an earlier prune"
+    );
+    assert_eq!(cache.prune_stale(now).unwrap(), 1);
+    assert!(cache.is_empty());
+    assert!(cache.prune_is_current(now));
+}
+
+#[test]
 fn production_registry_cannot_reload_local_authority() {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)

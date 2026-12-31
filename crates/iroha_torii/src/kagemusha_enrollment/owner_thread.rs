@@ -224,7 +224,7 @@ mod tests {
         )
         .unwrap();
         drop(owner);
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
             while !dropped.load(Ordering::Acquire) {
                 tokio::task::yield_now().await;
             }
@@ -302,24 +302,18 @@ mod tests {
                 reply,
             })
             .unwrap();
-        began
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
+        began.recv_timeout(crate::test_utils::HANG_LIMIT).unwrap();
         drop(owner);
         assert!(matches!(dropped.try_recv(), Err(mpsc::TryRecvError::Empty)));
         release.send(()).unwrap();
         assert_eq!(
             result
-                .recv_timeout(std::time::Duration::from_secs(5))
+                .recv_timeout(crate::test_utils::HANG_LIMIT)
                 .unwrap()
                 .unwrap(),
             EnrollmentServiceResponseV1::Pending
         );
-        assert!(
-            dropped
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap()
-        );
+        assert!(dropped.recv_timeout(crate::test_utils::HANG_LIMIT).unwrap());
     }
 
     fn empty_call() -> HttpCall {
@@ -388,11 +382,9 @@ mod tests {
                 reply,
             })
             .unwrap();
-        began
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
+        began.recv_timeout(crate::test_utils::HANG_LIMIT).unwrap();
         shutdown.send();
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
             while !slots.is_closed() {
                 tokio::task::yield_now().await;
             }
@@ -406,7 +398,7 @@ mod tests {
             Err(IssuerError::Unavailable)
         ));
         release.send(()).unwrap();
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), worker)
+        let outcome = tokio::time::timeout(crate::test_utils::HANG_LIMIT, worker)
             .await
             .unwrap()
             .unwrap();
@@ -455,7 +447,7 @@ mod tests {
             if shutdown_requested {
                 shutdown.send();
             }
-            let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), worker)
+            let outcome = tokio::time::timeout(crate::test_utils::HANG_LIMIT, worker)
                 .await
                 .unwrap()
                 .unwrap();

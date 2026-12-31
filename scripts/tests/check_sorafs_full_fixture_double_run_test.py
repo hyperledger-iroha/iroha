@@ -111,17 +111,17 @@ def test_sf1_owner_requires_external_signer_only_for_manifest_drift() -> None:
     """A changed signed manifest cannot be published without explicit authority."""
 
     owner = sf1_owner()
-    assert '"--signing-key-file must be a regular non-symbolic file"' in owner
-    assert '"--signing-key-file must not grant group or other permissions"' in owner
+    assert "iroha_crypto::secret_file::read_line(path)" in owner
+    assert '"invalid --signing-key-file: {error}"' in owner
     assert "let manifest_changed = blake3::hash(&read_regular_file(&live_manifest)?)" in owner
     assert "if manifest_changed" in owner
-    assert "if staged_cli.signing_key_hex.is_none()" in owner
+    assert "if staged_cli.signing_key.is_none()" in owner
     assert (
         '"manifest digest changed; explicit signing-key authority is required"'
         in owner
     )
     assert "read_regular_file(&live_signature)?" in owner
-    assert "MAX_SIGNING_KEY_FILE_BYTES" in owner
+    assert "MAX_SIGNING_KEY_FILE_BYTES" not in owner
     assert "MAX_GENERATED_FILE_BYTES" in owner
 
 

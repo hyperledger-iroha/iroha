@@ -16,9 +16,9 @@ def closeQualification (a : Attempt) (id now : Nat) : Step :=
 
 def firstStage (a : Attempt) : Nat := (a.policy.required.head?.map Body.stage).getD 0
 
-def initialSortition (f : Nat → Body → Nat → Nat) (a : Attempt) (id h now : Nat) (snapshot : Bool)
+def initialSortition (least : Nat) (f : Nat → Body → Nat → Nat) (a : Attempt) (id h now : Nat) (snapshot : Bool)
     (cs : List AccountId) : Step :=
-  let t := registerGeneration f a ((a.policy.required.filter (· != .confirmation)).map (·, 0)) h now snapshot cs
+  let t := registerGeneration least f a ((a.policy.required.filter (· != .confirmation)).map (·, 0)) h now snapshot cs
   ([(a.isActive id, .policy), (a.stage == firstStage a, .policy), (a.generations.isEmpty, .alreadyExists)] ++ t.1,
    t.2)
 
@@ -26,12 +26,16 @@ def initialSortition (f : Nat → Body → Nat → Nat) (a : Attempt) (id h now 
 def Attempt.jury (a : Attempt) : List AccountId :=
   ((a.bodies.get .policy).map (fun b => b.seats.map Seat.member)).getD []
 
-def retrySortition (f : Nat → Body → Nat → Nat) (a : Attempt) (id h now : Nat) (snapshot : Bool)
+def Attempt.retryPool (a : Attempt) (cs : List AccountId) : List AccountId :=
+  if a.failed.any (·.1 == .confirmation) then cs.filter (fun c => !a.jury.contains c) else cs
+
+def retrySortition (least : Nat) (f : Nat → Body → Nat → Nat) (a : Attempt) (id h now : Nat)
+    (snapshot : List AccountId → Bool)
     (cs : List AccountId) : Step :=
   let failed := a.failed
   let confirm := failed.any (·.1 == .confirmation)
-  let pool := if confirm then cs.filter (fun c => !a.jury.contains c) else cs
-  let t := registerGeneration f a (failed.map (fun b => (b.1, b.2 + 1))) h now snapshot pool
+  let pool := a.retryPool cs
+  let t := registerGeneration least f a (failed.map (fun b => (b.1, b.2 + 1))) h now (snapshot pool) pool
   ([(a.isActive id, .policy), (!a.exhausted, .policy), (!failed.isEmpty, .policy),
     (failed.all (fun b => (a.active b.1).any (fun x => decide (x.1.requestHeight < h))), .policy),
     (!confirm || (failed.length == 1 && (a.bodies.get .policy).isSome), .policy)] ++ t.1, t.2)

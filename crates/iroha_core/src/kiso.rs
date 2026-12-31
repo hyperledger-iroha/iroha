@@ -1092,6 +1092,7 @@ mod tests {
                 internal_api_trusted_cidrs:
                     iroha_config::parameters::defaults::torii::internal_api_trusted_cidrs(),
                 peer_telemetry_urls: Vec::new(),
+                peer_telemetry_allow_cidrs: Vec::new(),
                 peer_geo: iroha_config::parameters::actual::ToriiPeerGeo::default(),
                 soranet_privacy_ingest: iroha_config::parameters::actual::SoranetPrivacyIngest::default(),
                 privacy_bootle_lantern_issuer: None,
@@ -1344,6 +1345,8 @@ mod tests {
                     ),
                     max_topics_per_device:
                         iroha_config::parameters::defaults::torii::PUSH_MAX_TOPICS_PER_DEVICE,
+                    max_devices_per_account:
+                        iroha_config::parameters::defaults::torii::PUSH_MAX_DEVICES_PER_ACCOUNT,
                     fcm_project_id: None,
                     fcm_service_account_path: None,
                     apns_environment:
@@ -2124,7 +2127,7 @@ mod tests {
         })
         .await
         .expect("handshake update should succeed");
-        tokio::time::timeout(Duration::from_millis(30), handshake_rx.changed())
+        tokio::time::timeout(crate::unit_test_support::HANG_LIMIT, handshake_rx.changed())
             .await
             .expect("handshake watcher should resolve within timeout")
             .expect("handshake watcher should remain active");

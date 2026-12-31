@@ -8,7 +8,7 @@
 use super::certified_chain::CertifiedChain;
 use crate::execution_attempt::ExecutionAttemptError as Attempt;
 use parking_lot::Mutex;
-use std::{io, num::NonZeroUsize, sync::Arc};
+use std::{io, sync::Arc};
 
 use iroha_data_model::{
     NetworkId,
@@ -19,7 +19,7 @@ use iroha_sumeragi::{availability::SourceConfig, types::Hash32};
 
 use super::{
     availability_schedule::AvailabilitySchedule,
-    certified_chain::{ChainReadError, authenticated_instance, committed_block},
+    certified_chain::authenticated_instance,
     crypto::BlsCrypto,
     lanes::{
         incarnation_instance,
@@ -36,9 +36,11 @@ use crate::{
 };
 
 pub mod history;
+mod parent_ladder;
 mod selection;
 mod taira;
 use history::HistoryScan;
+use parent_ladder::ParentLadder;
 
 fn invalid(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
@@ -73,6 +75,8 @@ pub struct NativeGlobalAvailability {
     // Node-local descending progress only, bound to the complete original published tip.
     // No State view, frame, schedule or certificate verdict survives a call here.
     parent_cursor: Mutex<Option<(NativeExecutionTip, AuthenticatedExecutionIdentity)>>,
+    // Resumption points for long walks. A later tip must prove that it descends from the owner.
+    parent_ladder: Mutex<Option<ParentLadder>>,
 }
 impl NativeGlobalAvailability {
     /// Bind the supplied instance to State's authenticated signed genesis and configured chain.
@@ -103,6 +107,7 @@ impl NativeGlobalAvailability {
             instance,
             crypto,
             parent_cursor: Mutex::new(None),
+            parent_ladder: Mutex::new(None),
         })
     }
 
@@ -176,56 +181,8 @@ impl NativeGlobalAvailability {
         // selected identity's original journal/frame/core/R/scope and every lower parent.
         // Copy fixed values before source I/O so callbacks never run beneath this mutex.
         let parent_height = height - 1;
-        let cursor = *self.parent_cursor.lock();
-        let start = cursor
-            .filter(|(original_tip, parent)| {
-                *original_tip == tip && parent.height() >= parent_height
-            })
-            .map(|(_, parent)| parent)
-            .filter(|_| !cfg!(all(test, sumeragi_core_mutation = "HC493")));
-        let parent = start
-            .map_or_else(
-                || committed_block(&view, parent_height),
-                |start| {
-                    let index = usize::try_from(parent_height)
-                        .ok()
-                        .and_then(NonZeroUsize::new)
-                        .ok_or_else(|| {
-                            Attempt::Rejected(ChainReadError::NotCommitted {
-                                height: parent_height,
-                            })
-                        });
-                    index.and_then(|index| {
-                        let mut parent = None;
-                        view.canonical_history()
-                            .visit_executed_backwards_from_identity(
-                                start,
-                                index,
-                                |_, _| Ok(()),
-                                |receipt| {
-                                    if receipt.height() == parent_height {
-                                        parent = Some(receipt);
-                                    }
-                                    Ok(())
-                                },
-                            )
-                            .map_err(|error| {
-                                error.map_rejection(|error| ChainReadError::Malformed {
-                                    height: parent_height,
-                                    reason: error.to_string(),
-                                })
-                            })?;
-                        parent.ok_or_else(|| {
-                            Attempt::Rejected(ChainReadError::Malformed {
-                                height: parent_height,
-                                reason:
-                                    "requested execution was absent from its authenticated interval"
-                                        .into(),
-                            })
-                        })
-                    })
-                },
-            )
+        let parent = self
+            .parent_receipt(&view, tip, parent_height)
             .map_err(|error| {
                 if cfg!(all(test, sumeragi_core_mutation = "HC47")) {
                     invalid(error).into()

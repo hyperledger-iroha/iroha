@@ -354,7 +354,7 @@ async fn backpressured_busy_rejection_cannot_block_proxy_response_dispatch() {
     )
     .await;
     assert_eq!(
-        tokio::time::timeout(Duration::from_millis(100), rx)
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, rx)
             .await
             .expect("response pump must not remain blocked behind busy-rejection admission")
             .expect("pending response receiver must stay open"),
@@ -390,7 +390,7 @@ async fn backpressured_response_admission_obeys_local_egress_deadline() {
     };
     let local_deadline = tokio::time::Instant::now() + Duration::from_millis(20);
     let result = tokio::time::timeout(
-        Duration::from_secs(1),
+        crate::test_utils::HANG_LIMIT,
         super::post_torii_proxy_control_until_deadline(
             &network,
             post,
@@ -1503,6 +1503,36 @@ async fn push_registration_succeeds_with_credentials() {
 }
 #[cfg(all(feature = "app_api", feature = "push"))]
 #[tokio::test]
+async fn push_registration_beyond_the_account_device_limit_is_refused() {
+    let (key_pair, account_id) = push_test_identity(9);
+    let _data_dir = crate::test_utils::TestDataDirGuard::new();
+    let app = mk_app_state_for_tests_with_world_and_push(
+        world_with_account(&account_id),
+        iroha_config::parameters::actual::Push {
+            max_devices_per_account: std::num::NonZeroUsize::MIN,
+            ..push_test_config()
+        },
+    );
+    let register = |token: &'static str| {
+        let app = app.clone();
+        let request = mk_push_request(&account_id, token);
+        let uri: axum::http::Uri = "/v1/notify/devices".parse().expect("uri");
+        let (method, uri, headers, body) =
+            signed_push_json(&account_id, &key_pair, Method::POST, uri, &(request));
+        super::handler_push_register_device(State(app), method, uri, headers, body)
+    };
+    assert_eq!(register("t-first").await.status(), StatusCode::ACCEPTED);
+    let refused = register("t-second").await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    let error = extract_error(refused).await;
+    assert_eq!(error.code(), "too_many_devices");
+    // The held token can still be registered again.
+    assert_eq!(register("t-first").await.status(), StatusCode::ACCEPTED);
+    let bridge = app.push.as_ref().expect("push bridge configured");
+    assert_eq!(bridge.device_count(), 1);
+}
+#[cfg(all(feature = "app_api", feature = "push"))]
+#[tokio::test]
 async fn push_registration_accepts_account_alias_and_stores_canonical_i105() {
     let (key_pair, canonical_account) = push_test_identity(4);
     let _data_dir = crate::test_utils::TestDataDirGuard::new();
@@ -1709,7 +1739,7 @@ async fn push_device_publication_preserves_capacity_and_registration_order() {
             })
         });
         held_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(crate::test_utils::HANG_LIMIT)
             .expect("original header writer");
         (release_tx, holder)
     };

@@ -13,7 +13,7 @@ summary: Quick validation workflow for chunk-range endpoints and orchestrator in
 ## Workflow Outline
 
 1. Generate a stream token via the built-in CLI (`iroha app sorafs storage token issue`) and run `iroha app sorafs toolkit pack ./payload.bin --pin-retention-epoch "$SORAFS_RETENTION_EPOCH" --pin-min-replicas 3 --manifest-out manifest.to --json-out manifest_report.json`. The versioned report embeds `chunk_fetch_specs` together with its required whole-payload digest.
-2. Obtain the gateway's authenticated 32-byte Ed25519 token-verification key, then run `iroha app sorafs fetch --manifest manifest.to --manifest-report manifest_report.json --manifest-id <manifest_digest_hex> --gateway-provider "name=primary,provider-id=<hex32>,gateway-key=<ed25519-public-key-hex>,base-url=https://gateway.example/,stream-token=<base64>" --max-peers 4 --retry-budget 3`. Use `--plan chunk_fetch_plan.json` only with the separately emitted strict `sorafs.chunk_fetch_plan.v1` object; a bare array or the whole report is not a plan.
+2. Obtain the gateway's authenticated 32-byte Ed25519 token-verification key, then run `iroha app sorafs fetch --manifest manifest.to --manifest-report manifest_report.json --manifest-id <manifest_digest_hex> --gateway-provider "name=primary,provider-id=<hex32>,gateway-key=<ed25519-public-key-hex>,base-url=https://gateway.example/,stream-token-file=<absolute-path>" --max-peers 4 --retry-budget 3`. Use `--plan chunk_fetch_plan.json` only with the separately emitted strict `sorafs.chunk_fetch_plan.v1` object; a bare array or the whole report is not a plan.
 3. CLI verifies chunks + proofs, records summary metrics and (optionally) writes the assembled payload (`--output`) / JSON report (`--json-out`).
 4. Compare results with expected digest/metrics thresholds.
 
@@ -65,8 +65,10 @@ JSON document describing the token body, signature, and encoded payload:
 nonce: 4c1f8e9d97c84d61b9d3c8c5
 ```
 
-Use either `token.encoded` or `token_base64` as the `stream-token=<base64>` component in
-`--gateway-provider` when invoking `iroha app sorafs fetch`. The provider hex identifier in
+Write either `token.encoded` or `token_base64` as one line to a file that only its owner can
+access (mode 0600) and name its absolute path in the `stream-token-file=<path>` component of
+`--gateway-provider` when invoking `iroha app sorafs fetch`; the token itself is never an
+argument. The provider hex identifier in
 that flag must match the `provider_id_hex` you passed to the token issuer or the gateway
 will reject the request. Supply the separately authenticated `X-SoraFS-Verifying-Key` value
 as `gateway-key=<64-hex>` only after comparing it with the provider's approved deployment

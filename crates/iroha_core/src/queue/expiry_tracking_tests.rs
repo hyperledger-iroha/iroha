@@ -268,10 +268,11 @@ async fn custom_expired_transaction_is_rejected() {
         .push(tx, state.view())
         .expect("Failed to push tx into queue");
     // Avoid indefinite hang if events are not delivered
-    let queued_tx_event = tokio::time::timeout(Duration::from_secs(2), event_receiver.recv())
-        .await
-        .expect("timed out waiting for queued event")
-        .unwrap();
+    let queued_tx_event =
+        tokio::time::timeout(crate::unit_test_support::HANG_LIMIT, event_receiver.recv())
+            .await
+            .expect("timed out waiting for queued event")
+            .unwrap();
     assert_eq!(
         queued_tx_event,
         TransactionEvent {
@@ -308,10 +309,11 @@ async fn custom_expired_transaction_is_rejected() {
         .expect("deadline sweep keeps queue healthy");
     assert!(swept.is_empty());
     assert_eq!(queue.active_len(), 0);
-    let expired_tx_event = tokio::time::timeout(Duration::from_secs(2), event_receiver.recv())
-        .await
-        .expect("timed out waiting for expired event")
-        .unwrap();
+    let expired_tx_event =
+        tokio::time::timeout(crate::unit_test_support::HANG_LIMIT, event_receiver.recv())
+            .await
+            .expect("timed out waiting for expired event")
+            .unwrap();
     assert!(txs.is_empty());
     assert_eq!(
         expired_tx_event,

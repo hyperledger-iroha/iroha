@@ -2563,14 +2563,16 @@ async fn run_budgeted_scan_reserved(
     // bounded window. Otherwise a large directory can consume the entire
     // deadline repeatedly without allowing any discovered item to progress.
     let discovery_max_millis = max_millis.div_ceil(2).max(1);
-    let discovery = {
-        let _store_guard = super::zk_attachments::attachment_store_read_lock();
-        discover_pending_attachment_locations(
-            AttachmentDiscoveryGeometry::from_scan_bytes(max_bytes),
-            start,
-            discovery_max_millis,
-        )?
-    };
+    let discovery = super::zk_attachments::STORE_LANE
+        .run(move || {
+            let _store_guard = super::zk_attachments::attachment_store_read_lock();
+            discover_pending_attachment_locations(
+                AttachmentDiscoveryGeometry::from_scan_bytes(max_bytes),
+                start,
+                discovery_max_millis,
+            )
+        })
+        .await??;
     let mut remaining = discovery.pending_estimate();
     let discovery_budget_reason = discovery.budget_reason();
     let discovery_work_exhausted = discovery_budget_reason == Some("work");
@@ -2995,7 +2997,11 @@ mod tests {
                 .unwrap();
             prepare_identity_fixture(identity, 53).unwrap().commit();
         });
-        assert!(observed_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(
+            observed_rx
+                .recv_timeout(crate::test_utils::HANG_LIMIT)
+                .unwrap()
+        );
         assert_eq!(with_cfg(|cfg| cfg.scan_period_secs), Some(51));
         pending.commit();
         worker.join().unwrap();
@@ -3255,7 +3261,7 @@ mod tests {
         shutdown.send();
 
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(1), worker)
+            tokio::time::timeout(crate::test_utils::HANG_LIMIT, worker)
                 .await
                 .expect("prover worker observes shutdown")
                 .expect("prover worker joins"),
@@ -3268,7 +3274,7 @@ mod tests {
         let failed_worker =
             super::start_worker(failure_shutdown).expect("worker startup preflight succeeds");
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(1), failed_worker)
+            tokio::time::timeout(crate::test_utils::HANG_LIMIT, failed_worker)
                 .await
                 .expect("prover storage failure is visible")
                 .expect("prover worker joins"),

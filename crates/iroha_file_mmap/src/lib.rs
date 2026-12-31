@@ -185,8 +185,9 @@ impl ReadOnlyMmap {
         let mut options = MmapOptions::new();
         options.len(len);
         // Safety: we request a read-only copy-on-write mapping. Callers guarantee that
-        // the file is not truncated while the mapping is live, and Iroha invalidates
-        // mirrors before resizing files, so the mapped region remains valid.
+        // the file is not cut below the mapped length while the mapping is live. Iroha
+        // drops a mirror before it cuts its file or rewrites mapped bytes, and keeps one
+        // only while the file grows past its end, so the mapped region remains valid.
         let mmap = unsafe { options.map_copy_read_only(file) };
         // Windows can reject an oversized view before returning a mapping. Check
         // the same handle after either outcome so only a confirmed short file

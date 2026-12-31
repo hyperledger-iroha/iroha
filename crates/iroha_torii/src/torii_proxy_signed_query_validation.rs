@@ -15,6 +15,7 @@ fn decode_verified_proxy_signed_query(
     admission: &routing::SignedQueryAdmission,
     limits: norito::DecodeLimits,
     replay_scope: ProxySignedQueryReplayScope,
+    state: &CoreState,
 ) -> Result<iroha_data_model::query::QueryRequestWithAuthority, Response> {
     let decode = || {
         <SignedQuery as iroha_version::codec::DecodeVersioned>::decode_all_versioned(query_bytes)
@@ -47,7 +48,7 @@ fn decode_verified_proxy_signed_query(
     })?;
     match replay_scope {
         ProxySignedQueryReplayScope::Client => {
-            routing::verify_signed_query_request(query, admission)
+            routing::verify_signed_query_request(query, admission, state)
         }
         ProxySignedQueryReplayScope::RouteScanDeferred => {
             routing::authenticate_signed_query_route_scan_request(query, admission)

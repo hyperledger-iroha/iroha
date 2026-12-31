@@ -1199,34 +1199,31 @@ fn parse_sign_kind(value: &str) -> Result<SignKind, CliError> {
         ))),
     }
 }
-fn read_signing_seed(args: &SignArgs) -> Result<[u8; 32], CliError> {
-    match (&args.key_hex, &args.key) {
-        (Some(_), Some(_)) => Err(CliError::Config(
-            "sign accepts either --key-hex or --key, not both".to_owned(),
-        )),
-        (Some(key_hex), None) => parse_ed25519_seed_hex(key_hex, "--key-hex"),
-        (None, Some(path)) => {
-            let contents = fs::read_to_string(path).map_err(|err| {
-                CliError::Io(format!(
-                    "failed to read signing key {}: {err}",
-                    path.display()
-                ))
-            })?;
-            parse_ed25519_seed_hex(&contents, "--key")
-        }
-        (None, None) => Err(CliError::Config(
-            "sign requires --key-hex <32-byte-hex-seed> or --key <path>".to_owned(),
-        )),
-    }
+/// Read the signing seed from the owner-only file that `--key` names.
+///
+/// No flag takes the seed itself: the argument vector of a running command is readable by every
+/// local account. The seed is wiped when the returned value is dropped.
+fn read_signing_seed(args: &SignArgs) -> Result<zeroize::Zeroizing<[u8; 32]>, CliError> {
+    let path = args
+        .key
+        .as_deref()
+        .ok_or_else(|| CliError::Config("sign requires --key <path>".to_owned()))?;
+    let contents = crate::operator_key::load_secret_text_file(path).map_err(|error| {
+        CliError::Io(format!(
+            "failed to read signing key {}: {error:#}",
+            path.display()
+        ))
+    })?;
+    parse_ed25519_seed_hex(&contents, "--key").map(zeroize::Zeroizing::new)
 }
 fn parse_ed25519_seed_hex(value: &str, flag: &str) -> Result<[u8; 32], CliError> {
     require_canonical_seed_hex(value, flag)?;
-    let bytes = hex::decode(value).map_err(|err| {
+    let bytes = zeroize::Zeroizing::new(hex::decode(value).map_err(|err| {
         CliError::Config(format!(
             "{flag} must contain a 32-byte Ed25519 seed encoded as hex: {err}"
         ))
-    })?;
-    let seed: [u8; 32] = bytes.try_into().map_err(|bytes: Vec<u8>| {
+    })?);
+    let seed: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
         CliError::Config(format!(
             "{flag} must contain exactly 32 seed bytes, got {}",
             bytes.len()

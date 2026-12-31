@@ -4,9 +4,7 @@
 //! has no World or execution interface and never releases a real bond.
 
 use super::*;
-use crate::governance::parliament_anonymous::{
-    AnonymousGenerationStatusV1, AnonymousParliamentAttemptStateV1,
-};
+use crate::governance::parliament_anonymous::AnonymousParliamentAttemptStateV1;
 use iroha_data_model::governance::types::GovernanceAttemptId;
 
 /// Pending slots retaining the caller's bond. A sealed seat in a different
@@ -20,10 +18,7 @@ pub fn pending_slots(attempt: &AnonymousParliamentAttemptStateV1, member: &Accou
         .generations()
         .iter()
         .filter(|generation| {
-            matches!(
-                generation.status(),
-                AnonymousGenerationStatusV1::AwaitingPulse
-            ) && generation.candidates().binary_search(member).is_ok()
+            generation.awaits_pulse() && generation.candidates().binary_search(member).is_ok()
         })
         .map(|generation| generation.slot())
         .collect()

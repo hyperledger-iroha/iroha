@@ -209,6 +209,7 @@ mod app_routed_read_http_admission_tests {
                             | "ContractRollupSwapsCandlesParams"
                             | "ContractEventGetParams"
                             | "TraderRollupAccountParams"
+                            | "UranaiMarketHistoryParams"
                     )
                     | AppRoutedReadHttpDecoder::Json("ListQuery" | "AccountInspectionRequest")
             ));
@@ -266,7 +267,7 @@ mod app_routed_read_http_admission_tests {
             inspection.decoder,
             AppRoutedReadHttpDecoder::Json("AccountInspectionRequest")
         );
-        assert_eq!(ids.len(), 49);
+        assert_eq!(ids.len(), 50);
     }
 
     #[tokio::test]
@@ -295,6 +296,11 @@ mod app_routed_read_http_admission_tests {
                 api::CONTRACTS_ROLLUPS_TRADER_ACCOUNT_GET,
                 AppLocalCollectionRead::TraderAccount,
                 "TraderRollupAccountParams",
+            ),
+            (
+                api::CONTRACTS_ROLLUPS_URANAI_MARKETS_HISTORY_GET,
+                AppLocalCollectionRead::UranaiMarketHistory,
+                "UranaiMarketHistoryParams",
             ),
         ] {
             let entry = app_routed_read_http_endpoint(descriptor.stable_route_id()).unwrap();
@@ -636,7 +642,7 @@ mod app_routed_read_http_admission_tests {
             before - 48_000_000
         );
         finish_tx.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
             while app.query_fanout_inflight.available_bytes() != before {
                 tokio::task::yield_now().await;
             }

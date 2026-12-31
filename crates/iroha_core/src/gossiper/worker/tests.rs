@@ -91,7 +91,7 @@ async fn blocked_incoming_work_allows_executor_progress() {
                     .send(())
                     .unwrap();
                 release_rx
-                    .recv_timeout(Duration::from_secs(2))
+                    .recv_timeout(crate::unit_test_support::HOLD_LIMIT)
                     .expect("another Tokio task must run while gossip work blocks");
                 stop.send();
             }
@@ -105,7 +105,7 @@ async fn blocked_incoming_work_allows_executor_progress() {
         tokio::task::yield_now().await;
         release_tx.send(()).unwrap();
     });
-    timeout(Duration::from_secs(5), supervisor.start())
+    timeout(crate::unit_test_support::HANG_LIMIT, supervisor.start())
         .await
         .unwrap()
         .unwrap();
@@ -130,7 +130,7 @@ async fn blocked_periodic_work_allows_executor_progress() {
                 .send(())
                 .unwrap();
             release_rx
-                .recv_timeout(Duration::from_secs(2))
+                .recv_timeout(crate::unit_test_support::HOLD_LIMIT)
                 .expect("executor must make progress");
             stop.send();
         })
@@ -141,7 +141,7 @@ async fn blocked_periodic_work_allows_executor_progress() {
         tokio::task::yield_now().await;
         release_tx.send(()).unwrap();
     });
-    timeout(Duration::from_secs(5), supervisor.start())
+    timeout(crate::unit_test_support::HANG_LIMIT, supervisor.start())
         .await
         .unwrap()
         .unwrap();
@@ -172,7 +172,7 @@ async fn cooperative_shutdown_waits_for_owned_message_and_skips_pending_work() {
                         .send(())
                         .unwrap();
                     release_rx
-                        .recv_timeout(Duration::from_secs(2))
+                        .recv_timeout(crate::unit_test_support::HOLD_LIMIT)
                         .expect("test releases physical work");
                     assert!(Arc::strong_count(owned_message.payload()) >= 1);
                 }
@@ -185,7 +185,7 @@ async fn cooperative_shutdown_waits_for_owned_message_and_skips_pending_work() {
     let first_weak = Arc::downgrade(first.payload());
     sender.send(first).await.unwrap();
     let mut supervision = tokio::spawn(supervisor.start());
-    timeout(Duration::from_secs(1), entered_rx)
+    timeout(crate::unit_test_support::HANG_LIMIT, entered_rx)
         .await
         .unwrap()
         .unwrap();
@@ -207,7 +207,7 @@ async fn cooperative_shutdown_waits_for_owned_message_and_skips_pending_work() {
         "transport credit survives queued and active work"
     );
     release_tx.send(()).unwrap();
-    timeout(Duration::from_secs(3), supervision)
+    timeout(crate::unit_test_support::HANG_LIMIT, supervision)
         .await
         .unwrap()
         .unwrap()
@@ -234,7 +234,7 @@ async fn already_signalled_shutdown_wins_over_ready_tick_and_message() {
         })
         .expect("valid multithreaded gossip worker"),
     );
-    timeout(Duration::from_secs(1), supervisor.start())
+    timeout(crate::unit_test_support::HANG_LIMIT, supervisor.start())
         .await
         .unwrap()
         .unwrap();
@@ -414,7 +414,7 @@ fn assert_original_admission_after_pressure(
 async fn restricted_gossip_preserves_original_on_authority_refusal_and_rechecks_membership() {
     use crate::gossiper::{
         GossipTransaction,
-        tests::{build_transaction, payload_for, restricted_gossip_fixture},
+        tests::{build_transaction, payload_for, publish_state_fixture, restricted_gossip_fixture},
     };
     use crate::queue::{RoutingDecision, RoutingPlan};
 
@@ -443,17 +443,22 @@ async fn restricted_gossip_preserves_original_on_authority_refusal_and_rechecks_
         assert!(Arc::ptr_eq(message.payload(), &source.upgrade().unwrap()));
         assert_eq!(gossiper.queue.queued_len(), 0);
         if replace {
-            let world = &gossiper.state.world;
-            let replacements = crate::gossiper::restricted::tests::install_members(world, 41, true);
-            let mut block = world.block();
-            let record = block
-                .sumeragi_lanes
-                .get_mut()
-                .lane_mut(route.lane_id)
-                .unwrap();
-            record.incarnation = [42; 32];
-            record.committee = replacements;
-            block.commit();
+            // The committee changes between the two attempts, published as a block commit
+            // publishes it.
+            publish_state_fixture(&gossiper.state, || {
+                let world = &gossiper.state.world;
+                let replacements =
+                    crate::gossiper::restricted::tests::install_members(world, 41, true);
+                let mut block = world.block();
+                let record = block
+                    .sumeragi_lanes
+                    .get_mut()
+                    .lane_mut(route.lane_id)
+                    .unwrap();
+                record.incarnation = [42; 32];
+                record.committee = replacements;
+                block.commit();
+            });
         }
         drop(original);
         assert!(attempt(message, &mut gossiper).is_none());
@@ -662,7 +667,7 @@ async fn shutdown_cancels_actual_refused_source_without_retry_or_rejection() {
         )
         .unwrap(),
     );
-    timeout(Duration::from_secs(5), supervisor.start())
+    timeout(crate::unit_test_support::HANG_LIMIT, supervisor.start())
         .await
         .unwrap()
         .unwrap();
@@ -736,7 +741,7 @@ async fn assert_periodic_retry_keeps_original_source(with_attachment: bool, lazy
             }
             assert_eq!(call, 1);
             self.resume
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(crate::unit_test_support::HOLD_LIMIT)
                 .expect("test queued the waiting original before allowing retry completion");
             self.gossiper.handle_retained_gossip(message)?;
             assert_original_admission_after_pressure(
@@ -804,7 +809,7 @@ async fn assert_periodic_retry_keeps_original_source(with_attachment: bool, lazy
         .unwrap(),
     );
     let supervision = tokio::spawn(supervisor.start());
-    timeout(Duration::from_secs(5), first_receiver)
+    timeout(crate::unit_test_support::HANG_LIMIT, first_receiver)
         .await
         .unwrap()
         .unwrap();
@@ -812,7 +817,7 @@ async fn assert_periodic_retry_keeps_original_source(with_attachment: bool, lazy
     // the original source owns its inline retry slot. Shutdown cancels it later.
     sender.send(waiting).await.unwrap();
     resume_sender.send(()).unwrap();
-    timeout(Duration::from_secs(5), supervision)
+    timeout(crate::unit_test_support::HANG_LIMIT, supervision)
         .await
         .unwrap()
         .unwrap()
@@ -1057,7 +1062,7 @@ async fn full_forward_batches_and_queued_messages_both_advance() {
             turn: 0,
         },
     );
-    timeout(Duration::from_secs(5), worker)
+    timeout(crate::unit_test_support::HANG_LIMIT, worker)
         .await
         .expect("worker stopped after two forwards and two incoming messages");
 }
@@ -1117,7 +1122,7 @@ async fn forward_after_wake(linger: Duration, backlog: FreshBacklog) -> (Option<
     );
     let running = tokio::spawn(supervisor.start());
     // The interval's first tick fires at start; the wake, not a tick, must forward.
-    timeout(Duration::from_secs(5), async {
+    timeout(crate::unit_test_support::HANG_LIMIT, async {
         while ticks.load(Ordering::SeqCst) == 0 {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -1127,14 +1132,14 @@ async fn forward_after_wake(linger: Duration, backlog: FreshBacklog) -> (Option<
     *waiting.lock().unwrap() = backlog;
     let woke = Instant::now();
     wake.notify_one();
-    let delay = timeout(Duration::from_secs(10), forwarded.recv())
+    let delay = timeout(crate::unit_test_support::HANG_LIMIT, forwarded.recv())
         .await
         .ok()
         .flatten()
         .map(|at| at.duration_since(woke));
     let ticked = ticks.load(Ordering::SeqCst);
     shutdown.send();
-    timeout(Duration::from_secs(5), running)
+    timeout(crate::unit_test_support::HANG_LIMIT, running)
         .await
         .expect("worker stops")
         .expect("supervisor task")

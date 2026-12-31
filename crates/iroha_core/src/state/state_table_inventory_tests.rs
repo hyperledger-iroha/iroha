@@ -2235,7 +2235,7 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
     },
     ConstructionUse {
         path: "crates/iroha_data_model/src/block/prepared_signatures/immutable.rs",
-        uses: &[("MerkleTree", 2)],
+        uses: &[("MerkleTree", 8)],
         owner: UseOwner::Other(
             Use::BlockContent,
             "The immutable block reader decodes the execution output tree carried in BlockResult.output_merkle",
@@ -10370,7 +10370,7 @@ fn snapshot_and_block_readers_keep_distinct_construction_owners() {
     assert_eq!(world.uses, &[("WORLD_STATE_ACCUMULATOR_LANES", 11)]);
     assert!(matches!(world.owner, UseOwner::Roots(["world_state_root"])));
     let block = listed("crates/iroha_data_model/src/block/prepared_signatures/immutable.rs");
-    assert_eq!(block.uses, &[("MerkleTree", 2)]);
+    assert_eq!(block.uses, &[("MerkleTree", 8)]);
     assert!(matches!(block.owner, UseOwner::Other(Use::BlockContent, _)));
 }
 

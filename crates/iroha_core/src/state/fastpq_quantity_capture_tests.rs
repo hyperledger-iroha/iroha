@@ -5160,7 +5160,7 @@ fn completed_quantity_source_retains_original_tape_graph_and_credit_after_state_
     drop(retirement_pin);
     // Drive the real grace period before requiring the whole State pool empty.
     // A retained generation or leaked graph still fails the exact zero check.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + crate::unit_test_support::HANG_LIMIT;
     while pool.reserved_bytes() != 0 {
         assert!(
             std::time::Instant::now() < deadline,

@@ -409,7 +409,7 @@ async fn cancelled_interval_http_future_keeps_original_worker_credit_until_physi
         pool.try_acquire_parts([48_000_000]).is_none() && query.available_permits() == 0;
     release.send(()).unwrap();
     let (stopped, codec_debit) = result.await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
         // The query permit can retire before the worker's final allocation owner.
         // Wait for both independent resources before checking physical retirement.
         while query.available_permits() != 1 || pool.available_bytes() != 48_000_000 {
@@ -513,14 +513,14 @@ async fn failed_and_timed_out_workers_keep_original_credit_until_unpolled_stop_c
             }
         };
         let initially_pending = initial.is_none();
-        let entered = tokio::time::timeout(std::time::Duration::from_secs(2), entered).await;
+        let entered = tokio::time::timeout(crate::test_utils::HANG_LIMIT, entered).await;
         let released = release.send(()).is_ok();
         // This is the sole JoinHandle's completion wake, after the physical operation
         // and the finality worker's admission/TLS owners have retired. The HTTP
         // future is deliberately not polled again until after the observations.
         let physically_closed = initially_pending
             && matches!(
-                tokio::time::timeout(std::time::Duration::from_secs(2), notified).await,
+                tokio::time::timeout(crate::test_utils::HANG_LIMIT, notified).await,
                 Ok(Ok(()))
             );
         let control_charge = metadata.reserved_bytes();
@@ -683,7 +683,7 @@ async fn stopped_interval_request_unparks_its_worker_from_a_busy_state_wait() {
     request.abort(); // Cancel only the HTTP future; its native worker observes the stop.
     let cancelled = request.await.is_err_and(|error| error.is_cancelled());
     // The publication is still held, so only the stop control's unpark ends the wait.
-    let retired = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let retired = tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
         while query.available_permits() != 1 || pool.available_bytes() != 48_000_000 {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
@@ -944,7 +944,7 @@ async fn adjacent_publication_is_opt_in_one_height_only_and_bounded() {
     let state = chain.state();
     let slots = tokio::sync::Semaphore::new(1);
     let mut headers = axum::http::HeaderMap::new();
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + crate::test_utils::HANG_LIMIT;
     let single = Selection::Single(2);
     let started = tokio::time::Instant::now();
     wait_if_adjacent(state, single, &headers, deadline, &slots).await;
@@ -975,7 +975,7 @@ async fn adjacent_publication_is_cancellable_exclusive_and_wakes_on_commit() {
     let slots = tokio::sync::Semaphore::new(1);
     let mut headers = axum::http::HeaderMap::new();
     headers.insert("x-iroha-finality-wait", "next".parse().unwrap());
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + crate::test_utils::HANG_LIMIT;
     let read = || wait_if_adjacent(&state, Selection::Single(2), &headers, deadline, &slots);
     let started = tokio::time::Instant::now();
     let mut cancelled = Box::pin(read());

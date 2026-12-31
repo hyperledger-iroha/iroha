@@ -2,6 +2,18 @@
 
 pub(crate) mod archive;
 
+/// How long a test waits for something that must happen before it reports a hang.
+///
+/// The wait only separates "late" from "never": it is not a performance bound, so a loaded
+/// host must not reach it. Assert a bound the code promises with a controlled clock instead.
+pub(crate) const HANG_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// How long a test keeps a lock or a worker held if nobody releases it.
+///
+/// It exceeds [`HANG_LIMIT`], so an observer that wrongly waits for the holder reports the
+/// hang before the holder lets go.
+pub(crate) const HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
+
 use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::{NetworkId, block::BlockHeader};
 

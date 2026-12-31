@@ -342,6 +342,49 @@ fn journal_grammar_requires_preparation_fee_and_rejects_recovery_overrides() {
 }
 
 #[test]
+fn preparation_accepts_a_sponsor_program_from_another_network_prefix() {
+    use iroha::data_model::account::address::ChainDiscriminantGuard;
+
+    const TAIRA: u16 = 369;
+    let sponsor = crate::fallback_config()
+        .account
+        .to_i105_for_discriminant(TAIRA)
+        .unwrap();
+    let program = format!("{sponsor}/dpn-app");
+    let parse = |fee_arguments: &[&str]| {
+        Args::try_parse_from(
+            ["iroha", "--fee-payer", "sponsor"]
+                .iter()
+                .chain(fee_arguments)
+                .chain(&["tx", "prepare", "--journal", "/private/operation"]),
+        )
+        .unwrap()
+    };
+
+    let args = parse(&["--fee-program", &program, "--fee-program-revision", "1"]);
+    validate_globals(&args).expect("no network is selected before the configuration loads");
+    assert!(args.fee_payment.selection().is_err());
+    let _taira = ChainDiscriminantGuard::enter(TAIRA);
+    assert!(matches!(
+        args.fee_payment.selection().unwrap(),
+        FeePaymentIntent::Sponsor(_)
+    ));
+
+    for incomplete in [
+        &["--fee-program", program.as_str()][..],
+        &["--fee-program-revision", "1"][..],
+        &[
+            "--fee-program",
+            program.as_str(),
+            "--fee-program-revision",
+            "0",
+        ][..],
+    ] {
+        assert!(validate_globals(&parse(incomplete)).is_err());
+    }
+}
+
+#[test]
 fn retained_applied_evidence_without_the_original_intent_never_authorizes_dispatch() {
     let (_, transaction, operation) = fixture("unexpected evidence");
     let directory = tempfile::tempdir().unwrap();

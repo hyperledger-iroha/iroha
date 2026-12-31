@@ -21331,7 +21331,8 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         )
     }
 
-    /// Read `FacilityReadV1`: admission, limits and public exposure of one economic facility.
+    /// Read `FacilityReadV1`: admission, limits and public exposure of one economic facility,
+    /// and the income it holds for the signer. Do not cache or share it.
     ///
     /// This and the six economic reads below return the node's original canonical Norito frame.
     /// The client first checks its record type, checksum, network and requested identity.
@@ -21340,7 +21341,8 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         facilityId: String,
         canonicalAuth: ToriiCanonicalRequestAuth
     ) async throws -> Data {
-        try await readEconomicWireV1(.facility(facilityId), canonicalAuth: canonicalAuth)
+        try await readEconomicWireV1(
+            .facility(facilityId, accountId: canonicalAuth.accountId), canonicalAuth: canonicalAuth)
     }
 
     /// Read `MandateReadV1` for one exact mandate digest.

@@ -387,17 +387,9 @@ impl Desktop {
                             self.private_dialog = true;
                         }
                     });
-                    if self.busy && self.foreground {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(
-                                RichText::new(format!(
-                                    "Preparing validators… {}",
-                                    widgets::elapsed(self.busy_since.elapsed())
-                                ))
-                                .color(palette.muted),
-                            );
-                        });
+                    if let Some(name) = &self.starting {
+                        ui.add_space(6.0);
+                        self.startup_status(ui, name);
                     }
                 });
             });
@@ -422,6 +414,7 @@ impl Desktop {
                 }
             });
         }
+        self.environments(ui);
         ui.add_space(12.0);
         let tiles = [
             (
@@ -463,57 +456,63 @@ impl Desktop {
             }
             widgets::hint(ui, "Prove a sample contract without starting a network.");
         });
-        if !self.names.is_empty() {
-            ui.add_space(16.0);
-            ui.label(
-                RichText::new("Your environments")
-                    .size(18.0)
-                    .strong()
-                    .color(palette.text),
-            );
-            widgets::hint(
-                ui,
-                "Kept by this workspace and shared with Kagami. Opening one does not start it.",
-            );
-            ui.add_space(4.0);
-            let mut chosen = None;
-            ui.horizontal_wrapped(|ui| {
-                for name in &self.names {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(220.0, 0.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            widgets::card(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    widgets::icon_badge(
-                                        ui,
-                                        icon::BLOCKS,
-                                        palette.sky,
-                                        palette.sky_soft,
-                                    );
-                                    ui.label(RichText::new(name).strong().color(palette.text));
-                                });
-                                if ui
-                                    .add_enabled(!self.busy, egui::Button::new("Open"))
-                                    .clicked()
-                                {
-                                    chosen = Some(name.clone());
-                                }
-                            });
-                        },
-                    );
-                }
-            });
-            if let Some(name) = chosen {
-                self.select(name);
-            }
-        }
         ui.add_space(12.0);
         ui.horizontal_wrapped(|ui| {
             widgets::hint(ui, "Closing Mochi leaves your networks running, and");
             ui.code("kagami localnet up");
             widgets::hint(ui, "works on the same environments.");
         });
+    }
+
+    /// Environments this workspace already has, first in reach of a returning developer.
+    fn environments(&mut self, ui: &mut Ui) {
+        if self.names.is_empty() {
+            return;
+        }
+        let palette = widgets::palette(ui);
+        ui.add_space(16.0);
+        ui.label(
+            RichText::new("Your environments")
+                .size(18.0)
+                .strong()
+                .color(palette.text),
+        );
+        widgets::hint(
+            ui,
+            "Kept by this workspace and shared with Kagami. Opening one does not start it.",
+        );
+        ui.add_space(4.0);
+        let mut chosen = None;
+        ui.horizontal_wrapped(|ui| {
+            for name in &self.names {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(220.0, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        widgets::card(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                widgets::icon_badge(
+                                    ui,
+                                    icon::BLOCKS,
+                                    palette.sky,
+                                    palette.sky_soft,
+                                );
+                                ui.label(RichText::new(name).strong().color(palette.text));
+                            });
+                            if ui
+                                .add_enabled(!self.busy, egui::Button::new("Open"))
+                                .clicked()
+                            {
+                                chosen = Some(name.clone());
+                            }
+                        });
+                    },
+                );
+            }
+        });
+        if let Some(name) = chosen {
+            self.select(name);
+        }
     }
 
     /// Each path leads to an explicit action. Opening a tutorial never signs or submits.
@@ -585,12 +584,75 @@ impl Desktop {
         }
     }
 
+    /// The one next step of an environment that is not running.
+    fn resume_card(&mut self, ui: &mut Ui, phase: ManagedPhase) {
+        let palette = widgets::palette(ui);
+        let mut start = false;
+        let mut logs = false;
+        widgets::accent_card(ui, Some(palette.sakura), |ui| {
+            if let Some(name) = &self.starting {
+                self.startup_status(ui, name);
+                logs = ui.link("Watch the supervisor log").clicked();
+                return;
+            }
+            if phase == ManagedPhase::Starting {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().color(palette.sakura));
+                    ui.label(
+                        RichText::new("Waiting for all four validators to start.")
+                            .strong()
+                            .color(palette.text),
+                    );
+                });
+                logs = ui.link("Watch the supervisor log").clicked();
+                return;
+            }
+            ui.horizontal(|ui| {
+                brand::mascot(ui, self.brand.as_ref(), 72.0, Mood::for_phase(Some(phase)));
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(if phase == ManagedPhase::Failed {
+                            "The validators did not start"
+                        } else {
+                            "This environment is stopped"
+                        })
+                        .size(18.0)
+                        .strong()
+                        .color(palette.text),
+                    );
+                    widgets::hint(
+                        ui,
+                        "Your keys, balances and blocks are kept. Start it to send transactions or deploy.",
+                    );
+                    ui.add_space(4.0);
+                    start = ui
+                        .add_enabled(
+                            !self.busy && self.workspace.is_some(),
+                            widgets::primary_button(
+                                palette,
+                                &format!("{}  Start validators", icon::START),
+                            )
+                            .min_size(Vec2::new(170.0, 36.0)),
+                        )
+                        .on_disabled_hover_text(self.blocked_locally().unwrap_or_default())
+                        .clicked();
+                });
+            });
+        });
+        if start {
+            self.lifecycle(true);
+        }
+        if logs {
+            self.show_logs(None);
+        }
+    }
+
     fn overview(&mut self, ui: &mut Ui) {
         let palette = widgets::palette(ui);
         let Some(selected) = &self.selected else {
             return;
         };
-        let phase = self.display_phase(selected);
+        let phase = self.shown_phase().unwrap_or(selected.phase);
         let context = &selected.network.prepared().context;
         let account = context.account_id.clone();
         ui.horizontal_wrapped(|ui| {
@@ -613,14 +675,9 @@ impl Desktop {
                 .show_unindented(ui, |ui| self.first_steps(ui));
             ui.add_space(2.0);
         } else {
-            widgets::hint(
-                ui,
-                if phase == ManagedPhase::Starting {
-                    "Waiting for all four validators to start."
-                } else {
-                    "Choose Start to work with this environment. Your keys and ledger are retained."
-                },
-            );
+            ui.add_space(4.0);
+            self.resume_card(ui, phase);
+            ui.add_space(12.0);
         }
         self.home_ledger(ui, &account, ready);
         ui.add_space(12.0);
@@ -651,7 +708,7 @@ impl Desktop {
             return;
         };
         let prepared = selected.network.prepared();
-        let phase = self.display_phase(selected);
+        let phase = self.shown_phase().unwrap_or(selected.phase);
         // Blocks are compared only while every validator is supervised as ready.
         let tips = (phase == ManagedPhase::Ready).then_some(&self.block_tips.observed);
         let sync = tips.map_or_else(Vec::new, |tips| tip_sync(tips, self.block_tips.settled));
@@ -727,11 +784,11 @@ impl Desktop {
             self.observe_peer(index);
         }
         if let Some((view, peer)) = open {
-            self.view = view;
-            if let Some(peer) = peer {
-                self.logs_source = Some(peer);
-                self.endpoint_peer = peer;
+            match view {
+                View::Logs => self.show_logs(peer),
+                _ => self.view = view,
             }
+            self.endpoint_peer = peer.unwrap_or(self.endpoint_peer);
         }
     }
 

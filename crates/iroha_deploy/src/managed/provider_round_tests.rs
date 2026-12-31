@@ -61,20 +61,45 @@ fn independent_workers_join_before_ordered_results_and_partial_failure() {
 }
 
 #[test]
-fn panicked_worker_does_not_leave_other_workers_owned_by_caller() {
+fn worker_panic_survives_an_earlier_refusal_and_joins_both_siblings() {
     let finished = AtomicUsize::new(0);
-    let result = run(
-        [0, 1, 2],
-        true,
-        |slot| {
-            assert!(slot != 0, "scheduler-only injected panic");
-            finished.fetch_add(1, Ordering::SeqCst);
-            Ok::<_, &'static str>(slot)
-        },
-        || "worker failed",
-    );
-    assert_eq!(result, Err("worker failed"));
+    let panic = std::panic::catch_unwind(|| {
+        run(
+            [0_u8, 1, 2],
+            true,
+            |slot| {
+                if slot == 1 {
+                    std::panic::resume_unwind(Box::new(slot));
+                }
+                finished.fetch_add(1, Ordering::SeqCst);
+                if slot == 0 { Err("refused") } else { Ok(slot) }
+            },
+            || "worker failed",
+        )
+    })
+    .expect_err("an ordinary refusal must not hide a worker panic");
     assert_eq!(finished.load(Ordering::SeqCst), 2);
+    assert_eq!(panic.downcast_ref::<u8>(), Some(&1));
+}
+
+#[test]
+fn parallel_and_serial_rounds_propagate_the_first_provider_panic() {
+    let check = |parallel| {
+        let panic = std::panic::catch_unwind(|| {
+            run(
+                [0_u8, 1, 2],
+                parallel,
+                |slot| -> Result<(), _> { std::panic::resume_unwind(Box::new(slot)) },
+                || "worker failed",
+            )
+        })
+        .expect_err("provider panic must propagate");
+        assert_eq!(panic.downcast_ref::<u8>(), Some(&0));
+    };
+    check(false);
+    check(true);
+    let limits = norito::DecodeLimits::new(1024, 1024, 1024, 0, 8);
+    norito::core::DecodeBudgetContext::new(limits).with(|| check(true));
 }
 
 #[test]

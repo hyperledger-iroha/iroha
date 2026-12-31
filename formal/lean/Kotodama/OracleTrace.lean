@@ -1,4 +1,5 @@
 import Kotodama.TraceBudget
+import Kotodama.SubscriptionBudget
 
 /-!
 # Ordered Oracle queues in a directly billed execution
@@ -658,6 +659,127 @@ theorem restaged_return (earlier body : List Event) (peak : Nat) (costs : List N
     have bill : limit - (v - 280 - paid.sum) = limit - v + 280 + paid.sum := by omega
     simp [TraceBudget.publish, stop, project, bill]
 
+open Kotodama.SubscriptionBudget (Instruction queue cost)
+
+/-- Unselected Oracle only. Assume the branch, payment and renewal flags,
+bounded final JSON lengths and successful output retention of SubscriptionBudget.
+An underfunded gas preflight reports the entire reserve as its explicit charge. -/
+def subscriptionEvent (a : SubscriptionBudget.Action) : Event :=
+  .scall fun budget =>
+    let actual := SubscriptionBudget.accumulated 0 (queue a)
+    let reply := if budget < actual then Reply.trap (some budget) else Reply.ok actual
+    TraceBudget.reserveAll (minimum .subscription) (some reply) budget
+
+/-- The opcode, the minimum for preparation and the measured queue price
+are three separate checks. Only a successful callback refunds gas. -/
+theorem subscription_step (a : SubscriptionBudget.Action) (inside : v ≤ limit)
+    (valid : limit ≤ ceiling) :
+    step limit v (subscriptionEvent a) = some (
+      if 5 + max 4096 (cost a) ≤ v then ⟨v - (5 + cost a), .success⟩
+      else ⟨if v < 5 then v else if v - 5 < 4096 then v - 5 else 0, .trap⟩) := by
+  by_cases op : v < 5
+  · simp [step, subscriptionEvent, op, show ¬5 + max 4096 (cost a) ≤ v by omega]
+  simp only [step, subscriptionEvent, op, ↓reduceIte, invoke, TraceBudget.reserveAll,
+    minimum, SubscriptionBudget.measured]
+  by_cases low : v - 5 < 4096
+  · simp only [low, ↓reduceIte, show ¬5 + max 4096 (cost a) ≤ v by omega]
+    rfl
+  have bound : v - 5 ≤ limit := by omega
+  simp only [low, ↓reduceIte]
+  rw [Dispatch.clean_dispatch _ _ _ _ (.inr rfl), Dispatch.quote_debited _ _ _ (Nat.le_refl _)]
+  by_cases short : v - 5 < cost a
+  · simp only [short, ↓reduceIte, show ¬5 + max 4096 (cost a) ≤ v by omega]
+    rw [(Dispatch.records _ _).1,
+        Dispatch.charged_trap _ _ bound valid (Nat.le_refl _) (Nat.le_refl _), Nat.sub_self]
+    rfl
+  simp only [short, ↓reduceIte, show 5 + max 4096 (cost a) ≤ v by omega, Nat.sub_add_eq]
+  rw [(Dispatch.records _ _).1,
+      Dispatch.charged_return _ _ bound valid (Nat.le_refl _) (Nat.le_of_not_lt short)]
+  rfl
+
+/-- Once preparation succeeds, the stage and the VM agree on completion.
+A failed preflight preserves the prior queue even if publication is permitted. -/
+theorem subscription_stage (prior : List Instruction) (a : SubscriptionBudget.Action)
+    (accepted : Bool) (inside : v ≤ limit) (valid : limit ≤ ceiling) (entry : 5 + 4096 ≤ v) :
+    SubscriptionBudget.dispatch prior limit (v - 5) accepted a =
+      (step limit v (subscriptionEvent a),
+        if accepted ∧ 5 + cost a ≤ v then prior ++ queue a else prior) := by
+  rw [SubscriptionBudget.admission prior a accepted valid (by omega),
+      subscription_step a inside valid]
+  have op : ¬v < 5 := by omega
+  have floor : ¬v - 5 < 4096 := by omega
+  by_cases short : v - 5 < cost a
+  · simp [op, floor, short, show ¬5 + max 4096 (cost a) ≤ v by omega,
+      show ¬5 + cost a ≤ v by omega, Nat.not_le.mpr short, Nat.sub_eq_zero_of_le (Nat.le_of_lt short)]
+  simp [floor, short, show 5 + max 4096 (cost a) ≤ v by omega,
+    show 5 + cost a ≤ v by omega, Nat.le_of_not_lt short, Nat.sub_add_eq]
+
+/-- After the reservation, a completed output error traps without a meter.
+A resource refusal defers the invocation. Assume accurate error classification. -/
+def subscriptionRefusal (isLocal : Bool) (owner : Nat) : Event :=
+  let reply := if isLocal then Reply.deferHost owner else Reply.trap none
+  .scall (TraceBudget.reserveAll (minimum .subscription) (some reply))
+
+private theorem refusal_after_entry (earlier later : List Event) (isLocal : Bool) (owner : Nat)
+    (rate : Tariff) (recordGas : Nat) (fits : Bool) (tail : Tail) (valid : limit ≤ ceiling)
+    (start : trace limit earlier limit = some ⟨v, .success⟩) (entry : 5 + 4096 ≤ v) :
+    let events := earlier ++ subscriptionRefusal isLocal owner :: later
+    trace limit events limit = (if isLocal then none else some ⟨0, .trap⟩) ∧
+    TraceBudget.publish rate recordGas limit events false fits tail =
+      (if isLocal then none else DirectBudget.rejected rate limit recordGas tail) := by
+  have inside : v ≤ limit := (TraceBudget.trace_bound start).1
+  have refused : step limit v (subscriptionRefusal isLocal owner) =
+      (if isLocal then none else some ⟨0, .trap⟩) := by
+    cases isLocal
+    · exact TraceBudget.full_unmetered inside valid entry
+    have op : ¬v < 5 := by omega
+    have floor : ¬v - 5 < 4096 := by omega
+    simp only [step, subscriptionRefusal, op, ↓reduceIte, invoke, TraceBudget.reserveAll,
+      minimum, floor]
+    rw [Dispatch.clean_dispatch _ _ _ _ (.inr rfl), Dispatch.quote_debited _ _ _ (Nat.le_refl _),
+        (Dispatch.records _ _).1, Dispatch.body_local _ _ (by omega) valid (Nat.le_refl _)]
+    rfl
+  simp only [TraceBudget.publish, TraceBudget.append, start, trace, refused]
+  cases isLocal <;> simp [project]
+
+/-- A checked document error can follow other staged effects, including a
+payment. Restore even that prefix and settle only the completed error. -/
+theorem subscription_error (prior pending : List Instruction) (earlier later : List Event)
+    (isLocal : Bool) (owner : Nat) (rate : Tariff) (recordGas : Nat) (fits : Bool) (tail : Tail)
+    (valid : limit ≤ ceiling) (start : trace limit earlier limit = some ⟨v, .success⟩)
+    (entry : 5 + 4096 ≤ v) :
+    let events := earlier ++ subscriptionRefusal isLocal owner :: later
+    SubscriptionBudget.failed prior pending limit (v - 5) isLocal =
+      (trace limit events limit, prior) ∧
+    TraceBudget.publish rate recordGas limit events false fits tail =
+      (if isLocal then none else DirectBudget.rejected rate limit recordGas tail) := by
+  have inside : v ≤ limit := (TraceBudget.trace_bound start).1
+  have rb := SubscriptionBudget.partial_rollback prior pending valid (show v - 5 ≤ limit by omega)
+  have out := refusal_after_entry earlier later isLocal owner rate recordGas fits tail valid start entry
+  refine ⟨?_, out.2⟩
+  rw [out.1]
+  cases isLocal
+  · exact rb.2
+  · exact rb.1
+
+/-- The sticky output check precedes gas preflight. No affordability of
+the attempted queue is required. No suffix executes or affects the fee. -/
+theorem subscription_sticky (prior : List Instruction) (a : SubscriptionBudget.Action)
+    (first : Fin (queue a).length) (why : SubscriptionBudget.Sticky) (owner : Nat)
+    (earlier later : List Event) (rate : Tariff) (recordGas : Nat) (fits : Bool) (tail : Tail)
+    (valid : limit ≤ ceiling) (start : trace limit earlier limit = some ⟨v, .success⟩)
+    (entry : 5 + 4096 ≤ v) :
+    let obs := SubscriptionBudget.blocked prior limit (v - 5) why a first
+    let events := earlier ++ subscriptionRefusal (SubscriptionBudget.deferred why) owner :: later
+    obs.internal = prior ∧ obs.exported = none ∧ obs.completed = trace limit events limit ∧
+    TraceBudget.publish rate recordGas limit events false fits tail =
+      (if SubscriptionBudget.deferred why then none else DirectBudget.rejected rate limit recordGas tail) := by
+  have inside : v ≤ limit := (TraceBudget.trace_bound start).1
+  have rb := SubscriptionBudget.no_export prior valid (show v - 5 ≤ limit by omega) why a first
+  have out := refusal_after_entry earlier later (SubscriptionBudget.deferred why) owner rate
+    recordGas fits tail valid start entry
+  exact ⟨rb.2.2, rb.1, rb.2.1.trans out.1.symm, out.2⟩
+
 /-! A single path may interleave ordinary debits, formula-18 rows and queues
 that reserve the remaining gas. Assume the same decoded requests, measured
 charges and healthy dispatch as above. Ordinary debits have no other effects.
@@ -669,17 +791,20 @@ inductive Action where
   | plain (amount : Nat)
   | fixed (call : Call)
   | dynamic (call : NativeGas.Dynamic)
+  | subscription (call : SubscriptionBudget.Action)
 
 def encode : Action → Event
   | .plain n => .debit n false
   | .fixed c => event c
   | .dynamic c => dynamicEvent c
+  | .subscription a => subscriptionEvent a
 
 /-- The successful debit includes exactly one opcode for each dispatch. -/
 def charge : Action → Nat
   | .plain n => n
   | .fixed c => 5 + (prices c).sum
   | .dynamic c => 5 + measured c
+  | .subscription a => 5 + cost a
 
 /-- Gas needed at entry, including the opcode. A dynamic queue also has
 to pass the floor before it can test its measured price. -/
@@ -687,6 +812,7 @@ def demand : Action → Nat
   | .plain n => n
   | .fixed c => 5 + quote c
   | .dynamic c => 5 + max (minimum (dynamicFloor c)) (measured c)
+  | .subscription a => 5 + max 4096 (cost a)
 
 /-- No amount of gas can make a decoded empty batch succeed. -/
 def allowed : Action → Bool
@@ -700,12 +826,14 @@ def unspent (v : Nat) : Action → Nat
   | .fixed _ => if v < 5 then v else v - 5
   | .dynamic c =>
     if v < 5 then v else if v - 5 < minimum (dynamicFloor c) then v - 5 else 0
+  | .subscription _ =>
+    if v < 5 then v else if v - 5 < 4096 then v - 5 else 0
 
 theorem covered (a : Action) : charge a ≤ demand a := by
   cases a with
   | plain n => exact Nat.le_refl _
   | fixed c => exact Nat.add_le_add_left (covers c).1 _
-  | dynamic c => exact Nat.add_le_add_left (Nat.le_max_right _ _) _
+  | dynamic _ | subscription _ => exact Nat.add_le_add_left (Nat.le_max_right _ _) _
 
 theorem step_exact (a : Action) (inside : v ≤ limit) (valid : limit ≤ ceiling) :
     step limit v (encode a) = some (
@@ -732,6 +860,8 @@ theorem step_exact (a : Action) (inside : v ≤ limit) (valid : limit ≤ ceilin
         Nat.sub_eq_zero_of_le (Nat.le_of_lt short)]
     cases emptyBatch c <;>
       simp [low, floor, short, show 5 + max (minimum (dynamicFloor c)) (measured c) ≤ v by omega]
+  | subscription b =>
+    simp only [encode, subscription_step b inside valid, allowed, demand, charge, unspent, true_and]
 
 def peak : List Action → Nat
   | [] => 0
@@ -835,6 +965,19 @@ theorem mixed_boundaries :
     (peak forward, debit forward, peak reverse, debit reverse,
       allowed (.dynamic (.batch 0)), unspent 20 batch, unspent 184 batch, unspent 384 mint) =
     (392, 392, 572, 392, false, 15, 0, 379) := by
+  rfl
+
+/-- With usage first, the batch can spend part of the returned reserve.
+At the preparation floor, one more state byte changes success to a trap. -/
+theorem subscription_boundaries :
+    let usage := Action.subscription (.usage 3840)
+    let batch := Action.dynamic (.batch 1)
+    (peak [usage, batch], debit [usage, batch], peak [batch, usage], debit [batch, usage],
+      step 4101 4100 (encode usage), step 4101 4101 (encode (.subscription (.usage 4032))),
+      step 4101 4101 (encode (.subscription (.usage 4033))),
+      step 4101 4101 (subscriptionRefusal true 0), step 4101 4101 (subscriptionRefusal false 0)) =
+    (4101, 4094, 4286, 4094, some ⟨4095, .trap⟩, some ⟨0, .success⟩, some ⟨0, .trap⟩,
+      none, some ⟨0, .trap⟩) := by
   rfl
 
 end Mixed

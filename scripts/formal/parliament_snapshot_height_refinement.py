@@ -9,6 +9,7 @@ from sumeragi_rust_source import _declaration, _source_code, read_body
 
 ROOT = Path(__file__).resolve().parents[2]
 ATTEMPT = "crates/iroha_core/src/governance/parliament_anonymous/restore.rs"
+ELECTION = "crates/iroha_core/src/governance/parliament_anonymous/election.rs"
 WORLD = "crates/iroha_core/src/state/parliament_anonymous_tables.rs"
 PARAMETERS = "crates/iroha_data_model/src/parameter/parliament_ballot.rs"
 OUTPUT = ROOT / "formal/lean/ParliamentUpgrade/SnapshotHeightSource.lean"
@@ -16,6 +17,13 @@ OUTPUT = ROOT / "formal/lean/ParliamentUpgrade/SnapshotHeightSource.lean"
 # Match both passes and all intervening guards, including bootstrap-authority caching
 # and the per-attempt credential lookup over registered assignments and stored boards.
 RULES = {
+    "generation_draw": (ELECTION, "AnonymousGenerationV1", "pub(super) fn draw(", """pub(super) fn draw(&self) -> Option<&AnonymousDrawV1> {
+        match &self.status {
+            AnonymousGenerationStatusV1::Drawn(draw)
+            | AnonymousGenerationStatusV1::AssentDrawn { draw, .. } => Some(draw.as_ref()),
+            _ => None,
+        }
+    }"""),
     "height": (ATTEMPT, "AnonymousParliamentAttemptStateV1", "pub(crate) fn validate_restored_height_v1(", """pub(crate) fn validate_restored_height_v1(&self, height: u64) -> Result<(), Error> {
         let future = |anchor: GovernanceAnchorV1| anchor.height $anchor_op:tt height;
         let future_closure = |closure: &BallotClosureRecordV1| {
@@ -35,12 +43,12 @@ RULES = {
             || self.qualification.ended.is_some_and(future);
         let future_generation = self.generations.iter().any(|generation| {
             generation.request_height $gen_request_op:tt height
-                || matches!(&generation.status, AnonymousGenerationStatusV1::Drawn(draw)
-                    if generation.slot $slot_op:tt height || future(draw.at))
+                || generation
+                    .draw()
+                    .is_some_and(|draw| generation.slot $slot_op:tt height || future(draw.at))
                 || generation.elections.iter().any(|election| {
                     election.request.request_height $election_request_op:tt height
-                        || (matches!(generation.status, AnonymousGenerationStatusV1::Drawn(_))
-                            && election.request.pulse_height $election_pulse_op:tt height)
+                        || (generation.draw().is_some() && election.request.pulse_height $election_pulse_op:tt height)
                         || election.closed.is_some_and(|closed| future(closed.at))
                 })
         });
@@ -64,6 +72,7 @@ RULES = {
             Some(AnonymousAttemptRejectionV1::SortitionExhausted(exhaustion)) => {
                 future(exhaustion.at)
             }
+            Some(AnonymousAttemptRejectionV1::RequestLapsed(lapse)) => future(lapse.at),
             None => false,
         };
         if future_qualification
@@ -125,6 +134,7 @@ RULES = {
         ));
     }
     let mut accepted = BTreeSet::new();
+    let mut proposers = BTreeSet::new();
     let mut pending_production = false;
     for (id, attempt) in attempts.iter() {
         if attempt.attempt().id != *id {
@@ -147,6 +157,12 @@ RULES = {
                     Invalid(format!("economic attempt {id:?}: {error}"))
                 }
             })?;
+            // Admission allows each proposer one open economic motion.
+            if !attempt.is_terminal() && !proposers.insert(&proposal.motion.proposer) {
+                return Err(Invalid(format!(
+                    "economic attempt {id:?}: its proposer has another open motion"
+                )));
+            }
         }
         if attempt.purpose().is_production() {
             if !crate::governance::parliament_anonymous::supports_production_effect(
@@ -336,6 +352,7 @@ CONSTANTS = {
 
 def sources(root=ROOT):
     for path, name in (("crates/iroha_core/src/governance/parliament_anonymous.rs", "mod restore;"),
+                       ("crates/iroha_core/src/governance/parliament_anonymous.rs", "pub mod election;"),
                        ("crates/iroha_core/src/state.rs", "pub(crate) mod parliament_anonymous_tables;")):
         _declaration(_source_code((root / path).read_text()), name, None, path)
     items = {}
@@ -371,6 +388,7 @@ def generate(items=None):
 unsigned fields, erasing positions and timestamps. Every realized anchor inspected
 by the native method is represented. The full World gate binds the same attempt
 map to both validation passes, with separate observations for external services. -/
+-- Rust: {ELECTION}::pub(super) fn draw(
 -- Rust: {ATTEMPT}::pub(crate) fn validate_restored_height_v1(
 -- Rust: {ATTEMPT}::pub(crate) fn validate_restored_retry_v1<
 -- Rust: {WORLD}::pub(crate) fn validate_cut(
@@ -402,13 +420,28 @@ structure Election where
   closed : Option Nat
   deriving Inhabited
 
+/-- Preserve the first assent request's historical count. Its coverage
+belongs to structural validation and has no effect on the height checks. -/
+inductive GenerationStatus
+  | awaitingPulse
+  | capacityEvidence
+  | drawn (atHeight : Nat)
+  | assentAwaitingPulse (eligible : Nat)
+  | assentDrawn (eligible atHeight : Nat)
+  deriving Inhabited
+
 structure Generation where
   requested : Nat
   slot : Nat
-  /-- Present exactly for AnonymousGenerationStatusV1::Drawn. -/
-  drawnAt : Option Nat
+  status : GenerationStatus
   elections : List Election
   deriving Inhabited
+
+/-- The draw accessor is shared by the slot and election pulse checks. -/
+def Generation.drawnAt (g : Generation) : Option Nat :=
+  match g.status with
+  | .drawn h | .assentDrawn _ h => some h
+  | _ => none
 
 structure Body where
   sealedAt : Nat
@@ -423,6 +456,7 @@ inductive Rejection
   | confirmationCapacity (closure : Closure)
   | publicFinding (atHeight : Nat)
   | exhausted (atHeight : Nat)
+  | requestLapsed (atHeight : Nat)
   deriving Inhabited
 
 structure Facts where
@@ -459,7 +493,7 @@ def futureBody (cut : Nat) (b : Body) : Bool :=
 
 def futureRejection (cut : Nat) : Rejection → Bool
   | .ballot c | .confirmationCapacity c => futureClosure cut c
-  | .publicFinding h | .exhausted h => future cut h
+  | .publicFinding h | .exhausted h | .requestLapsed h => future cut h
 
 def validate (cut : Nat) (facts : Facts) (results : List Row) (certificate : Option (List Row)) : Bool :=
   !(facts.qualificationStart.any (future cut) || facts.qualificationEnd.any (future cut) ||
@@ -517,6 +551,8 @@ structure WorldChecks (A : Type) where
   supportedKind : A → Bool
   /-- Mandatory retained-motion, qualification, recusal and predecessor check for economic attempts. -/
   economicAdmission : Nat → List (Nat × A) → A → Bool
+  /-- The proposer's canonical account on an economic attempt, absent for other kinds. -/
+  economicProposer : A → Option Nat
   /-- Selected G3 owner and unrestricted production handlers on this cut. -/
   productionSupport : Bool
   /-- The retry validator observes the exact predecessor in the same immutable map. -/
@@ -534,6 +570,9 @@ structure WorldChecks (A : Type) where
 def tablesAdmitted (w : WorldChecks A) (attempts : List (Nat × A)) : Bool :=
   w.installed.any fun has => (has 0 || attempts.isEmpty) && (has 1 || w.registrations.isEmpty) &&
     (has 2 || w.boards.isEmpty) && (has 3 || w.due.isEmpty) && (has 4 || w.receipts.isEmpty)
+
+def openProposers (w : WorldChecks A) (attempts : List (Nat × A)) : List Nat :=
+  attempts.filterMap fun (_, a) => if w.terminal a then none else w.economicProposer a
 
 def derivedDue (w : WorldChecks A) (attempts : List (Nat × A)) : List (Nat × List Nat) :=
   attempts.filterMap fun (id, a) => if w.terminal a then none else
@@ -577,6 +616,7 @@ def validateWorldCut (cut network : Nat) (heights : A → StoredAttempt) (struct
     (w : WorldChecks A) (attempts : List (Nat × A)) : Bool :=
   let accepted := attempts.flatMap (fun pair => w.accepted pair.2)
   tablesAdmitted w attempts &&
+    decide (openProposers w attempts).Nodup &&
     (attempts.all fun pair => w.economicAdmission network attempts pair.2 &&
       (!w.production pair.2 || (w.supportedKind pair.2 && (w.terminal pair.2 || w.productionSupport)))) &&
     decide (w.due.length ≤ 16) &&

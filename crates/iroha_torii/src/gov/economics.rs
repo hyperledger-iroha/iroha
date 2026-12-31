@@ -43,10 +43,10 @@ fn response<T: norito::NoritoSerialize>(value: &T) -> Result<Response, Error> {
         .into_response())
 }
 
-/// Return the current terms and balances without personal material.
+/// Return public financial balances and only the signing viewer's claimable income.
 pub(crate) async fn facility(
     State(app): State<SharedAppState>,
-    Extension(_): Extension<VerifiedCanonicalRequest>,
+    Extension(verified): Extension<VerifiedCanonicalRequest>,
     headers: HeaderMap,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     Path(id): Path<String>,
@@ -58,7 +58,19 @@ pub(crate) async fn facility(
     let view = app.state.query_view();
     let row = producer_finance::summary(view.world(), id).map_err(unavailable)?;
     let height = u64::try_from(view.height()).map_err(|_| unavailable(RefusalV1::Overflow))?;
-    response(&FacilityReadV1::project(*view.network_id(), height, id, row).map_err(unavailable)?)
+    let mut observed = FacilityReadV1::project(
+        *view.network_id(),
+        height,
+        id,
+        verified.account.clone(),
+        row,
+    )
+    .map_err(unavailable)?;
+    if observed.head.is_some() {
+        observed.claimable = producer_finance::claimable(view.world(), id, &verified.account)
+            .map_err(unavailable)?;
+    }
+    response(&observed)
 }
 
 /// Read one retained mandate's financial position by its exact digest.

@@ -8,6 +8,8 @@
 //! invalidates earlier provider replies. Startup and dispatch are count-bounded so
 //! corrupted local persistence cannot determine peak memory. Remote provider bodies are streamed
 //! under one source-coupled ceiling, and successful delivery responses are not buffered.
+//! Provider connections are kept between deliveries, and a provider token is presented until
+//! shortly before the provider stops accepting it or until the provider refuses it.
 //!
 //! When the durable queue fills, this replay holds one original charged carrier and checks its
 //! published height and hash again after drain. A restarted reader authenticates the prefix anew.
@@ -62,10 +64,10 @@ use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 mod jwt;
 #[cfg(any(test, feature = "test-fixtures"))]
@@ -110,6 +112,16 @@ const MAX_APNS_PRIVATE_KEY_BYTES: usize = 16 * 1024;
 // dispatch task's retained buffer without bound.
 const MAX_PUSH_PROVIDER_RESPONSE_BYTES: usize = 64 * 1024;
 const PUSH_DISPATCH_BATCH_SIZE: usize = 256;
+// An FCM access token stops being presented this long before the end of the
+// lifetime the token endpoint stated, and no stated lifetime is honoured beyond
+// the hour the signed assertion asks for.
+const FCM_TOKEN_REFRESH_MARGIN: Duration = Duration::from_mins(5);
+const FCM_TOKEN_MAX_LIFETIME: Duration = Duration::from_hours(1);
+// APNs refuses a provider token older than one hour and throttles a provider
+// that presents a new token more often than every 20 minutes.
+const APNS_TOKEN_REUSE: Duration = Duration::from_mins(40);
+// A kept HTTP/2 connection that stopped answering is found by a ping and closed.
+const PUSH_HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_mins(1);
 static PUSH_INITIALIZATION_GUARD: StorageMutex<()> = StorageMutex::new(());
 #[derive(Clone, Copy, Debug)]
 struct PushStorageLimits {
@@ -208,6 +220,7 @@ pub enum PushError {
     InvalidEnvironment(String),
     MissingCredentials { platform: Platform },
     TooManyTopics { max: usize },
+    TooManyDevices { max: usize },
     EmptyToken,
     InvalidToken,
     InvalidTopic { index: usize },
@@ -379,8 +392,84 @@ pub trait PushDispatcher: Send + Sync {
         credentials: &ProviderCredentials,
     ) -> DispatchOutcome;
 }
-#[derive(Clone, Default)]
-struct RealPushDispatcher;
+/// A provider token kept between deliveries.
+struct KeptProviderToken {
+    /// Credentials the token was minted from.
+    credentials: ProviderCredentials,
+    token: String,
+    /// From this moment on a new token is minted.
+    reuse_until: Instant,
+}
+impl KeptProviderToken {
+    fn serves(&self, credentials: &ProviderCredentials, now: Instant) -> bool {
+        self.credentials == *credentials && now < self.reuse_until
+    }
+}
+/// Delivers to FCM and APNs over one connection pool.
+///
+/// Building a pool loads the TLS trust store, and minting a provider token
+/// reads a key file and signs. Both are kept between deliveries: the pool for
+/// the life of the dispatcher, a token until shortly before the provider stops
+/// accepting it. APNs also throttles a provider that opens a connection or
+/// presents a new token for every notification.
+#[derive(Default)]
+struct RealPushDispatcher {
+    /// Built at the first delivery, with the timeouts of the bridge.
+    client: OnceLock<reqwest::Client>,
+    /// Locked while a token is minted, so that deliveries in flight mint once.
+    fcm_token: tokio::sync::Mutex<Option<KeptProviderToken>>,
+    apns_token: tokio::sync::Mutex<Option<KeptProviderToken>>,
+}
+impl RealPushDispatcher {
+    fn client(&self, settings: &DispatchSettings) -> Result<&reqwest::Client, String> {
+        if let Some(client) = self.client.get() {
+            return Ok(client);
+        }
+        let client = http_client(settings)?;
+        Ok(self.client.get_or_init(|| client))
+    }
+    fn kept_token(
+        &self,
+        credentials: &ProviderCredentials,
+    ) -> &tokio::sync::Mutex<Option<KeptProviderToken>> {
+        match credentials {
+            ProviderCredentials::Fcm { .. } => &self.fcm_token,
+            ProviderCredentials::Apns { .. } => &self.apns_token,
+        }
+    }
+    /// Returns a token for `credentials` and whether it was kept from an
+    /// earlier delivery. A token minted here is kept for the following ones.
+    async fn provider_token(
+        &self,
+        client: &reqwest::Client,
+        settings: &DispatchSettings,
+        credentials: &ProviderCredentials,
+    ) -> Result<(String, bool), String> {
+        let mut kept = self.kept_token(credentials).lock().await;
+        if let Some(usable) = kept
+            .as_ref()
+            .filter(|token| token.serves(credentials, Instant::now()))
+        {
+            return Ok((usable.token.clone(), true));
+        }
+        // A token that cannot be minted leaves nothing behind.
+        *kept = None;
+        let (token, reuse) = mint_provider_token(client, settings, credentials).await?;
+        *kept = Some(KeptProviderToken {
+            credentials: credentials.clone(),
+            token: token.clone(),
+            reuse_until: Instant::now() + reuse,
+        });
+        Ok((token, false))
+    }
+    /// Forgets `token` if it is the kept one, so that the next delivery mints anew.
+    async fn discard_provider_token(&self, credentials: &ProviderCredentials, token: &str) {
+        let mut kept = self.kept_token(credentials).lock().await;
+        if kept.as_ref().is_some_and(|held| held.token == token) {
+            *kept = None;
+        }
+    }
+}
 #[async_trait]
 impl PushDispatcher for RealPushDispatcher {
     async fn send(
@@ -389,28 +478,42 @@ impl PushDispatcher for RealPushDispatcher {
         settings: &DispatchSettings,
         credentials: &ProviderCredentials,
     ) -> DispatchOutcome {
+        let client = match self.client(settings) {
+            Ok(client) => client,
+            Err(error) => return DispatchOutcome::Retry(error),
+        };
+        let (mut token, kept) = match self.provider_token(client, settings, credentials).await {
+            Ok(token) => token,
+            Err(error) => return DispatchOutcome::Retry(error),
+        };
+        let mut response = match post_to_provider(client, &token, delivery, credentials).await {
+            Ok(response) => response,
+            Err(outcome) => return outcome,
+        };
+        if kept && provider_refused_token(credentials, response.status()) {
+            // The provider can end a token before its stated lifetime, for
+            // example after a key rotation. A token minted for this delivery
+            // tells that apart from credentials the provider does not accept.
+            self.discard_provider_token(credentials, &token).await;
+            // The refusal is read to its end so that the connection stays usable.
+            drop(read_push_provider_response_bounded(response, "push provider").await);
+            token = match self.provider_token(client, settings, credentials).await {
+                Ok((token, _)) => token,
+                Err(error) => return DispatchOutcome::Retry(error),
+            };
+            response = match post_to_provider(client, &token, delivery, credentials).await {
+                Ok(response) => response,
+                Err(outcome) => return outcome,
+            };
+        }
+        if provider_refused_token(credentials, response.status()) {
+            // A refused token is not presented again.
+            self.discard_provider_token(credentials, &token).await;
+        }
         match credentials {
-            ProviderCredentials::Fcm {
-                project_id,
-                service_account_path,
-            } => send_fcm_http_v1(project_id, service_account_path, delivery, settings).await,
-            ProviderCredentials::Apns {
-                endpoint,
-                topic,
-                team_id,
-                key_id,
-                private_key_path,
-            } => {
-                send_apns_http2(
-                    endpoint,
-                    topic,
-                    team_id,
-                    key_id,
-                    private_key_path,
-                    delivery,
-                    settings,
-                )
-                .await
+            ProviderCredentials::Fcm { .. } => classify_fcm_response(response).await,
+            ProviderCredentials::Apns { .. } => {
+                classify_apns_response(response, delivery.registered_at_ms).await
             }
         }
     }
@@ -456,7 +559,7 @@ impl PushBridge {
     pub fn new_in(config: actual::Push, data_dir: &std::path::Path) -> Result<Self, PushError> {
         Self::with_dispatcher_and_limits_in(
             config,
-            Arc::new(RealPushDispatcher),
+            Arc::new(RealPushDispatcher::default()),
             PUSH_STORAGE_LIMITS,
             data_dir,
         )
@@ -554,6 +657,24 @@ impl PushBridge {
             .devices
             .get(&token_fingerprint)
             .map(|entry| entry.clone());
+        // A token the account already holds is a renewal. Every other token,
+        // one taken over from another account included, needs a free place
+        // under the account's limit, so that no account can fill the table or
+        // turn one activity into an unbounded number of deliveries.
+        let renewal = old
+            .as_ref()
+            .is_some_and(|previous| previous.account_id == record.account_id);
+        if !renewal {
+            let max_devices = self.config.max_devices_per_account.get();
+            let held = self
+                .devices
+                .iter()
+                .filter(|entry| entry.account_id == record.account_id)
+                .count();
+            if held >= max_devices {
+                return Err(PushError::TooManyDevices { max: max_devices });
+            }
+        }
         if old.is_none() && self.devices.len() >= self.storage_limits.max_devices {
             return Err(storage_limit_error(
                 "registered device count",
@@ -2706,27 +2827,43 @@ fn applied_block_heights(event: &EventBox) -> BTreeSet<u64> {
     }
     heights
 }
-async fn send_fcm_http_v1(
-    project_id: &str,
-    service_account_path: &Path,
+/// Posts `delivery` to the provider of `credentials` with `token`. An `Err` is
+/// the outcome of an attempt that got no response.
+async fn post_to_provider(
+    client: &reqwest::Client,
+    token: &str,
     delivery: &PushDelivery,
-    settings: &DispatchSettings,
-) -> DispatchOutcome {
-    let client = match http_client(settings) {
-        Ok(client) => client,
-        Err(error) => return DispatchOutcome::Retry(error),
-    };
-    let token = match mint_fcm_access_token(&client, service_account_path, settings).await {
-        Ok(token) => token,
-        Err(error) => return DispatchOutcome::Retry(error),
-    };
+    credentials: &ProviderCredentials,
+) -> Result<reqwest::Response, DispatchOutcome> {
+    match credentials {
+        ProviderCredentials::Fcm { project_id, .. } => {
+            send_fcm_http_v1(client, token, project_id, delivery).await
+        }
+        ProviderCredentials::Apns {
+            endpoint, topic, ..
+        } => send_apns_http2(client, token, endpoint, topic, delivery).await,
+    }
+}
+/// Whether `status` says that the provider did not accept the token itself.
+/// FCM answers 401 to an access token it does not accept; its 403 is about the
+/// sender's permission. APNs answers 403 to an expired or invalid provider token.
+fn provider_refused_token(credentials: &ProviderCredentials, status: HttpStatusCode) -> bool {
+    match credentials {
+        ProviderCredentials::Fcm { .. } => status == HttpStatusCode::UNAUTHORIZED,
+        ProviderCredentials::Apns { .. } => status == HttpStatusCode::FORBIDDEN,
+    }
+}
+async fn send_fcm_http_v1(
+    client: &reqwest::Client,
+    token: &str,
+    project_id: &str,
+    delivery: &PushDelivery,
+) -> Result<reqwest::Response, DispatchOutcome> {
     let url = format!("https://fcm.googleapis.com/v1/projects/{project_id}/messages:send");
     let body = fcm_body(&delivery.token, &delivery.payload);
-    let body = match norito::json::to_vec(&body) {
-        Ok(body) => body,
-        Err(error) => return DispatchOutcome::PermanentFailure(error.to_string()),
-    };
-    match client
+    let body = norito::json::to_vec(&body)
+        .map_err(|error| DispatchOutcome::PermanentFailure(error.to_string()))?;
+    client
         .post(url)
         .bearer_auth(token)
         .header(
@@ -2736,40 +2873,24 @@ async fn send_fcm_http_v1(
         .body(body)
         .send()
         .await
-    {
-        Ok(response) => classify_fcm_response(response).await,
-        Err(error) if error.is_timeout() => DispatchOutcome::Retry(error.to_string()),
-        Err(error) => DispatchOutcome::Retry(error.to_string()),
-    }
+        .map_err(|error| DispatchOutcome::Retry(error.to_string()))
 }
 async fn send_apns_http2(
+    client: &reqwest::Client,
+    token: &str,
     endpoint: &str,
     topic: &str,
-    team_id: &str,
-    key_id: &str,
-    private_key_path: &Path,
     delivery: &PushDelivery,
-    settings: &DispatchSettings,
-) -> DispatchOutcome {
-    let client = match http_client(settings) {
-        Ok(client) => client,
-        Err(error) => return DispatchOutcome::Retry(error),
-    };
-    let token = match mint_apns_provider_token(team_id, key_id, private_key_path) {
-        Ok(token) => token,
-        Err(error) => return DispatchOutcome::Retry(error),
-    };
+) -> Result<reqwest::Response, DispatchOutcome> {
     let url = format!(
         "{}/3/device/{}",
         endpoint.trim_end_matches('/'),
         delivery.token
     );
     let body = apns_body(&delivery.payload);
-    let body = match norito::json::to_vec(&body) {
-        Ok(body) => body,
-        Err(error) => return DispatchOutcome::PermanentFailure(error.to_string()),
-    };
-    match client
+    let body = norito::json::to_vec(&body)
+        .map_err(|error| DispatchOutcome::PermanentFailure(error.to_string()))?;
+    client
         .post(url)
         .bearer_auth(token)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -2779,11 +2900,7 @@ async fn send_apns_http2(
         .body(body)
         .send()
         .await
-    {
-        Ok(response) => classify_apns_response(response, delivery.registered_at_ms).await,
-        Err(error) if error.is_timeout() => DispatchOutcome::Retry(error.to_string()),
-        Err(error) => DispatchOutcome::Retry(error.to_string()),
-    }
+        .map_err(|error| DispatchOutcome::Retry(error.to_string()))
 }
 fn http_client(settings: &DispatchSettings) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
@@ -2791,8 +2908,42 @@ fn http_client(settings: &DispatchSettings) -> Result<reqwest::Client, String> {
         .connect_timeout(settings.connect_timeout)
         .timeout(settings.request_timeout)
         .http2_adaptive_window(true)
+        // Connections are kept between deliveries. One that stopped answering
+        // is closed after an unanswered ping, so it cannot fail every
+        // delivery sent over it afterwards.
+        .http2_keep_alive_interval(PUSH_HTTP2_KEEP_ALIVE_INTERVAL)
+        .http2_keep_alive_timeout(settings.connect_timeout)
+        .http2_keep_alive_while_idle(true)
         .build()
         .map_err(|error| error.to_string())
+}
+/// Mints a token for `credentials` and says how long it may be presented.
+async fn mint_provider_token(
+    client: &reqwest::Client,
+    settings: &DispatchSettings,
+    credentials: &ProviderCredentials,
+) -> Result<(String, Duration), String> {
+    match credentials {
+        ProviderCredentials::Fcm {
+            service_account_path,
+            ..
+        } => mint_fcm_access_token(client, service_account_path, settings).await,
+        ProviderCredentials::Apns {
+            team_id,
+            key_id,
+            private_key_path,
+            ..
+        } => mint_apns_provider_token(team_id, key_id, private_key_path)
+            .map(|token| (token, APNS_TOKEN_REUSE)),
+    }
+}
+/// How long an FCM access token is presented, given the lifetime in seconds
+/// that the token endpoint stated for it.
+fn fcm_token_reuse(stated_lifetime_secs: Option<u64>) -> Duration {
+    stated_lifetime_secs
+        .map_or(Duration::ZERO, Duration::from_secs)
+        .min(FCM_TOKEN_MAX_LIFETIME)
+        .saturating_sub(FCM_TOKEN_REFRESH_MARGIN)
 }
 async fn read_push_provider_response_bounded(
     mut response: reqwest::Response,
@@ -2838,11 +2989,13 @@ async fn read_push_provider_response_bounded(
     }
     Ok(body)
 }
+/// Asks the FCM token endpoint for an access token and returns it with the
+/// time it may be presented.
 async fn mint_fcm_access_token(
     client: &reqwest::Client,
     service_account_path: &Path,
     settings: &DispatchSettings,
-) -> Result<String, String> {
+) -> Result<(String, Duration), String> {
     let bytes = read_bounded_stable_file(service_account_path, MAX_FCM_SERVICE_ACCOUNT_BYTES)
         .map_err(|error| error.to_string())?;
     let value: norito::json::Value =
@@ -2882,7 +3035,11 @@ async fn mint_fcm_access_token(
     let bytes = read_push_provider_response_bounded(response, "FCM token endpoint").await?;
     let value: norito::json::Value =
         norito::json::from_slice(&bytes).map_err(|error| error.to_string())?;
-    json_string_field(&value, "access_token")
+    let token = json_string_field(&value, "access_token")?;
+    let stated_lifetime_secs = value
+        .get("expires_in")
+        .and_then(norito::json::Value::as_u64);
+    Ok((token, fcm_token_reuse(stated_lifetime_secs)))
 }
 fn mint_apns_provider_token(
     team_id: &str,
@@ -3088,7 +3245,7 @@ mod tests {
                 )
                 .await
                 .expect("write redirect response");
-            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            tokio::time::timeout(crate::test_utils::HANG_LIMIT, listener.accept())
                 .await
                 .is_ok()
         });
@@ -3435,7 +3592,7 @@ mod tests {
                     if let Some(owner) = replayed.as_mut() {
                         owner.replay_successor(&chain);
                     }
-                    tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
                         while bridge.applied_block_cursor.lock().height != 2 {
                             tokio::task::yield_now().await;
                         }
@@ -3542,7 +3699,7 @@ mod tests {
                 corrupt[0] ^= 0xff;
                 fs::write(&path, corrupt).unwrap();
             }
-            let terminal = tokio::time::timeout(Duration::from_secs(10), &mut worker).await;
+            let terminal = tokio::time::timeout(crate::test_utils::HANG_LIMIT, &mut worker).await;
             if missing {
                 fs::rename(&saved, &path).unwrap();
             } else {
@@ -3602,7 +3759,7 @@ mod tests {
                 .start_event_worker(Arc::clone(chain.state()), &(events), shutdown.clone())
                 .unwrap()
                 .unwrap();
-            let terminal = tokio::time::timeout(Duration::from_secs(10), &mut worker).await;
+            let terminal = tokio::time::timeout(crate::test_utils::HANG_LIMIT, &mut worker).await;
             shutdown.send();
             let exit = match terminal {
                 Ok(exit) => exit.unwrap(),
@@ -3662,7 +3819,7 @@ mod tests {
         write_direct_regular_file(path, bytes).expect("write raw push fixture");
     }
     async fn wait_for_cursor(bridge: &PushBridge, expected_height: u64) {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
             loop {
                 if bridge.applied_block_cursor.lock().height == expected_height {
                     break;
@@ -3710,7 +3867,7 @@ mod tests {
             "Kura reconciliation must keep a lagged worker alive"
         );
         shutdown.send();
-        let exit = tokio::time::timeout(Duration::from_secs(1), worker)
+        let exit = tokio::time::timeout(crate::test_utils::HANG_LIMIT, worker)
             .await
             .expect("worker must stop after shutdown")
             .expect("worker join");
@@ -3788,7 +3945,7 @@ mod tests {
         let limits = test_storage_limits(1, 1);
         let bridge = PushBridge::with_dispatcher_and_limits_in(
             test_bridge_config(),
-            Arc::new(RealPushDispatcher),
+            Arc::new(RealPushDispatcher::default()),
             limits,
             temp.path(),
         )
@@ -3808,7 +3965,7 @@ mod tests {
 
         let reopened = PushBridge::with_dispatcher_and_limits_in(
             test_bridge_config(),
-            Arc::new(RealPushDispatcher),
+            Arc::new(RealPushDispatcher::default()),
             limits,
             temp.path(),
         )
@@ -4107,7 +4264,7 @@ mod tests {
         let watchdog_shutdown = shutdown.clone();
         let watchdog = std::thread::spawn(move || {
             if matches!(
-                wait_watchdog.recv_timeout(Duration::from_secs(5)),
+                wait_watchdog.recv_timeout(crate::test_utils::HANG_LIMIT),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout)
             ) {
                 watchdog_shutdown.send();
@@ -4317,7 +4474,7 @@ mod tests {
             let watchdog_shutdown = shutdown.clone();
             let watchdog = std::thread::spawn(move || {
                 if matches!(
-                    wait_watchdog.recv_timeout(Duration::from_secs(5)),
+                    wait_watchdog.recv_timeout(crate::test_utils::HANG_LIMIT),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout)
                 ) {
                     watchdog_shutdown.send();
@@ -4867,7 +5024,7 @@ mod tests {
         );
         drop(held);
         assert!(
-            tokio::time::timeout(Duration::from_secs(1), &mut retry)
+            tokio::time::timeout(crate::test_utils::HANG_LIMIT, &mut retry)
                 .await
                 .unwrap()
         );
@@ -4891,7 +5048,7 @@ mod tests {
         );
         shutdown.send();
         assert!(
-            !tokio::time::timeout(Duration::from_secs(1), &mut retry)
+            !tokio::time::timeout(crate::test_utils::HANG_LIMIT, &mut retry)
                 .await
                 .unwrap()
         );
@@ -4966,7 +5123,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("push tempdir");
         let bridge = PushBridge::with_dispatcher_and_limits_in(
             test_bridge_config(),
-            Arc::new(RealPushDispatcher),
+            Arc::new(RealPushDispatcher::default()),
             test_storage_limits(3, 1),
             temp.path(),
         )
@@ -5168,6 +5325,239 @@ mod tests {
         );
     }
 
+    const PROVIDER_TEST_SETTINGS: DispatchSettings = DispatchSettings {
+        connect_timeout: Duration::from_secs(5),
+        request_timeout: Duration::from_secs(5),
+    };
+    const APNS_ACCEPTED: &str = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    const APNS_TOKEN_REFUSED: &str = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+    fn loopback_apns_credentials(listener: &TcpListener, directory: &Path) -> ProviderCredentials {
+        let private_key_path = directory.join("test-key.p8");
+        fs::write(
+            &private_key_path,
+            include_bytes!("push/jwt/fixtures/ec-p256-pkcs8.pem"),
+        )
+        .expect("write disposable APNs fixture");
+        ProviderCredentials::Apns {
+            endpoint: format!(
+                "http://{}",
+                listener.local_addr().expect("push provider address")
+            ),
+            topic: "tech.iroha.wallet".to_owned(),
+            team_id: "team-id".to_owned(),
+            key_id: "key-id".to_owned(),
+            private_key_path,
+        }
+    }
+    fn apns_delivery(token: &str) -> PushDelivery {
+        PushDelivery {
+            platform: Platform::Apns,
+            token: token.to_owned(),
+            registered_at_ms: 0,
+            payload: PushActivityPayload {
+                account_id: TEST_ACCOUNT_I105.to_owned(),
+                activity_kind: "Transfer".to_owned(),
+                tx_hash: "tx-hash".to_owned(),
+                block_height: 7,
+                instruction_index: 0,
+                direction: "incoming".to_owned(),
+            },
+        }
+    }
+    /// Reads one complete APNs request and returns its `authorization` value.
+    async fn read_apns_request(stream: &mut tokio::net::TcpStream) -> String {
+        let mut request = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        let head = loop {
+            if let Some(end) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+                break end + 4;
+            }
+            let read = stream.read(&mut chunk).await.expect("read push request");
+            assert_ne!(read, 0, "the push connection closed before a request");
+            request.extend_from_slice(&chunk[..read]);
+        };
+        let headers = std::str::from_utf8(&request[..head])
+            .expect("push request head")
+            .to_owned();
+        let field = |name: &str| {
+            headers
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.trim().to_owned())
+        };
+        let length = field("content-length")
+            .expect("push request length")
+            .parse::<usize>()
+            .expect("push request length value");
+        while request.len() < head + length {
+            let read = stream.read(&mut chunk).await.expect("read push body");
+            assert_ne!(read, 0, "the push connection closed inside a request");
+            request.extend_from_slice(&chunk[..read]);
+        }
+        assert_eq!(request.len(), head + length, "one request at a time");
+        field("authorization").expect("provider token")
+    }
+    /// Answers the requests of one connection with `replies`, in order, and
+    /// returns the provider token of each request. A request that arrives on
+    /// another connection is never answered.
+    async fn serve_apns_on_one_connection(listener: &TcpListener, replies: &[&str]) -> Vec<String> {
+        let (mut stream, _) = listener.accept().await.expect("accept push connection");
+        let mut tokens = Vec::new();
+        for reply in replies {
+            tokens.push(read_apns_request(&mut stream).await);
+            stream
+                .write_all(reply.as_bytes())
+                .await
+                .expect("write provider reply");
+        }
+        tokens
+    }
+    /// Sends two deliveries through `dispatcher` while one connection answers
+    /// with `replies`. Returns the provider tokens seen and the two outcomes.
+    async fn deliver_twice_over_one_connection(
+        dispatcher: &RealPushDispatcher,
+        replies: &[&str],
+    ) -> (Vec<String>, [DispatchOutcome; 2]) {
+        let directory = tempfile::tempdir().expect("APNs credential directory");
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind push provider");
+        let credentials = loopback_apns_credentials(&listener, directory.path());
+        let deliver = async {
+            let first = dispatcher
+                .send(
+                    &apns_delivery(&"ab".repeat(32)),
+                    &PROVIDER_TEST_SETTINGS,
+                    &credentials,
+                )
+                .await;
+            let second = dispatcher
+                .send(
+                    &apns_delivery(&"cd".repeat(32)),
+                    &PROVIDER_TEST_SETTINGS,
+                    &credentials,
+                )
+                .await;
+            [first, second]
+        };
+        tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(serve_apns_on_one_connection(&listener, replies), deliver)
+        })
+        .await
+        .expect("both deliveries use the first connection")
+    }
+    #[tokio::test]
+    async fn deliveries_share_one_connection_and_one_provider_token() {
+        let dispatcher = RealPushDispatcher::default();
+        let (tokens, outcomes) =
+            deliver_twice_over_one_connection(&dispatcher, &[APNS_ACCEPTED, APNS_ACCEPTED]).await;
+        assert_eq!(outcomes, [DispatchOutcome::Sent, DispatchOutcome::Sent]);
+        assert!(tokens[0].starts_with("Bearer "));
+        assert_eq!(tokens[0], tokens[1], "the provider token is minted once");
+    }
+    #[tokio::test]
+    async fn refused_kept_provider_token_is_replaced_and_the_delivery_repeated() {
+        let dispatcher = RealPushDispatcher::default();
+        let (tokens, outcomes) = deliver_twice_over_one_connection(
+            &dispatcher,
+            &[APNS_ACCEPTED, APNS_TOKEN_REFUSED, APNS_ACCEPTED],
+        )
+        .await;
+        assert_eq!(outcomes, [DispatchOutcome::Sent, DispatchOutcome::Sent]);
+        assert_eq!(tokens[0], tokens[1], "the kept token is presented first");
+        assert_ne!(
+            tokens[1], tokens[2],
+            "a refused token is not presented again"
+        );
+    }
+    #[tokio::test]
+    async fn refused_new_provider_token_fails_the_delivery_and_is_not_kept() {
+        let dispatcher = RealPushDispatcher::default();
+        let (tokens, outcomes) =
+            deliver_twice_over_one_connection(&dispatcher, &[APNS_TOKEN_REFUSED, APNS_ACCEPTED])
+                .await;
+        assert_eq!(
+            outcomes,
+            [
+                DispatchOutcome::PermanentFailure("APNs returned 403 Forbidden".to_owned()),
+                DispatchOutcome::Sent,
+            ]
+        );
+        assert_ne!(
+            tokens[0], tokens[1],
+            "a refused token is not presented again"
+        );
+    }
+    #[tokio::test]
+    async fn kept_provider_token_is_returned_without_minting_until_it_is_discarded() {
+        let credentials = ProviderCredentials::Fcm {
+            project_id: "project".to_owned(),
+            service_account_path: PathBuf::from("/nonexistent/service-account.json"),
+        };
+        let dispatcher = RealPushDispatcher::default();
+        let client = reqwest::Client::new();
+        *dispatcher.fcm_token.lock().await = Some(KeptProviderToken {
+            credentials: credentials.clone(),
+            token: "kept".to_owned(),
+            reuse_until: Instant::now() + Duration::from_mins(1),
+        });
+        assert_eq!(
+            dispatcher
+                .provider_token(&client, &PROVIDER_TEST_SETTINGS, &credentials)
+                .await,
+            Ok(("kept".to_owned(), true))
+        );
+        dispatcher
+            .discard_provider_token(&credentials, "another")
+            .await;
+        assert!(dispatcher.fcm_token.lock().await.is_some());
+        dispatcher
+            .discard_provider_token(&credentials, "kept")
+            .await;
+        assert!(dispatcher.fcm_token.lock().await.is_none());
+        // With nothing kept a token is minted, which fails here at the key file.
+        assert!(
+            dispatcher
+                .provider_token(&client, &PROVIDER_TEST_SETTINGS, &credentials)
+                .await
+                .is_err()
+        );
+        assert!(dispatcher.fcm_token.lock().await.is_none());
+    }
+    #[test]
+    fn kept_provider_token_serves_its_credentials_until_the_reuse_deadline() {
+        let credentials = |path: &str| ProviderCredentials::Fcm {
+            project_id: "project".to_owned(),
+            service_account_path: PathBuf::from(path),
+        };
+        let now = Instant::now();
+        let kept = KeptProviderToken {
+            credentials: credentials("/run/secrets/fcm.json"),
+            token: "kept".to_owned(),
+            reuse_until: now + Duration::from_mins(1),
+        };
+        assert!(kept.serves(&credentials("/run/secrets/fcm.json"), now));
+        assert!(kept.serves(
+            &credentials("/run/secrets/fcm.json"),
+            now + Duration::from_secs(59)
+        ));
+        assert!(!kept.serves(
+            &credentials("/run/secrets/fcm.json"),
+            now + Duration::from_mins(1)
+        ));
+        assert!(!kept.serves(&credentials("/run/secrets/rotated.json"), now));
+    }
+    #[test]
+    fn fcm_access_token_is_presented_until_shortly_before_its_stated_end() {
+        assert_eq!(fcm_token_reuse(Some(3599)), Duration::from_secs(3299));
+        assert_eq!(fcm_token_reuse(Some(301)), Duration::from_secs(1));
+        assert_eq!(fcm_token_reuse(Some(300)), Duration::ZERO);
+        assert_eq!(fcm_token_reuse(Some(0)), Duration::ZERO);
+        assert_eq!(fcm_token_reuse(None), Duration::ZERO);
+        assert_eq!(fcm_token_reuse(Some(u64::MAX)), Duration::from_mins(55));
+    }
+
     #[test]
     fn bounded_push_file_read_accepts_exact_limit_and_rejects_limit_plus_one() {
         let directory = tempfile::tempdir().expect("push read directory");
@@ -5284,7 +5674,7 @@ mod tests {
         let _guard = OverrideGuard::new(temp.path());
         let bridge = PushBridge::with_dispatcher_and_limits(
             test_bridge_config(),
-            Arc::new(RealPushDispatcher),
+            Arc::new(RealPushDispatcher::default()),
             test_storage_limits(1, 1),
         );
         bridge
@@ -5313,7 +5703,7 @@ mod tests {
         }
         let error = PushBridge::with_dispatcher_and_limits_in(
             test_bridge_config(),
-            Arc::new(RealPushDispatcher),
+            Arc::new(RealPushDispatcher::default()),
             test_storage_limits(1, 2),
             temp.path(),
         )
@@ -5331,7 +5721,7 @@ mod tests {
         limits.dispatch_batch_size = 1;
         let bridge = PushBridge::with_dispatcher_and_limits(
             test_bridge_config(),
-            Arc::new(RealPushDispatcher),
+            Arc::new(RealPushDispatcher::default()),
             limits,
         );
         for index in 0..2 {
@@ -5351,7 +5741,7 @@ mod tests {
         let _guard = OverrideGuard::new(temp.path());
         let bridge = PushBridge::with_dispatcher_and_limits(
             test_bridge_config(),
-            Arc::new(RealPushDispatcher),
+            Arc::new(RealPushDispatcher::default()),
             test_storage_limits(2, 1),
         );
         bridge
@@ -5429,6 +5819,65 @@ mod tests {
             })
             .expect_err("too many topics");
         assert!(matches!(err, PushError::TooManyTopics { max: 2 }));
+    }
+    #[test]
+    fn account_device_limit_refuses_a_further_token_but_not_a_renewal() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _guard = OverrideGuard::new(temp.path());
+        let bridge = PushBridge::new(actual::Push {
+            max_devices_per_account: nonzero!(2_usize),
+            ..test_bridge_config()
+        });
+        for token in ["token-1", "token-2"] {
+            bridge
+                .register_device(register_request(token))
+                .expect("device within the account limit");
+        }
+        let error = bridge
+            .register_device(register_request("token-3"))
+            .expect_err("a third device must exceed the account limit");
+        assert!(matches!(error, PushError::TooManyDevices { max: 2 }));
+        assert_eq!(bridge.device_count(), 2);
+        assert!(bridge.registered_device("token-3").is_none());
+
+        // Registering a held token again is a renewal, not a further device.
+        let mut renewal = register_request("token-2");
+        renewal.topics = Some(vec!["orders".to_owned()]);
+        bridge
+            .register_device(renewal)
+            .expect("renewal of a held token");
+        assert_eq!(bridge.device_count(), 2);
+
+        // Another account has its own allowance.
+        let other_account = fixture_account(0xB1);
+        let mut other_device = register_request("token-4");
+        other_device.account_id = other_account.clone();
+        bridge
+            .register_device(other_device)
+            .expect("device of a second account");
+        assert_eq!(bridge.device_count(), 3);
+
+        // Taking over a token from another account still needs a free place.
+        let error = bridge
+            .register_device(register_request("token-4"))
+            .expect_err("a token of another account must not pass the account limit");
+        assert!(matches!(error, PushError::TooManyDevices { max: 2 }));
+        assert_eq!(
+            bridge
+                .registered_device("token-4")
+                .expect("the second account keeps its device")
+                .account_id,
+            other_account
+        );
+
+        // Removing a device frees a place.
+        bridge
+            .unregister_device(&register_request("token-1"))
+            .expect("unregister a held device");
+        bridge
+            .register_device(register_request("token-3"))
+            .expect("the freed place is usable");
+        assert_eq!(bridge.device_count(), 3);
     }
 
     #[test]

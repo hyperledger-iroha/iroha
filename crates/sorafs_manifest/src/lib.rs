@@ -464,9 +464,9 @@ pub use reputation::{
     REPUTATION_PROVIDER_INPUT_VERSION_V1, REPUTATION_PROVIDER_METRICS_VERSION_V1,
     REPUTATION_SNAPSHOT_EVENT_VERSION_V1, REPUTATION_SNAPSHOT_VERSION_V1,
     REPUTATION_TRUST_EDGE_VERSION_V1, REPUTATION_WEIGHTS_VERSION_V1, ReputationDegradationFlagV1,
-    ReputationMerkleProofV1, ReputationProviderInputV1, ReputationProviderMetricsV1,
-    ReputationReserveStageV1, ReputationSnapshotEventV1, ReputationSnapshotV1,
-    ReputationTrustEdgeV1, ReputationValidationError, ReputationWeightsV1,
+    ReputationMerkleProofV1, ReputationMerkleTreeV1, ReputationProviderInputV1,
+    ReputationProviderMetricsV1, ReputationReserveStageV1, ReputationSnapshotEventV1,
+    ReputationSnapshotV1, ReputationTrustEdgeV1, ReputationValidationError, ReputationWeightsV1,
     build_reputation_snapshot, build_reputation_snapshot_with_trust_edges,
     compute_reputation_merkle_root, score_provider_reputation,
 };

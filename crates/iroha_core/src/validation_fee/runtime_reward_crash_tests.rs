@@ -24,8 +24,9 @@ const CASE: &str = "IROHA_REWARD_CRASH_TEST_CASE";
 const ROOT: &str = "IROHA_REWARD_CRASH_TEST_ROOT";
 // Both modes execute real certificates; recovery also rebuilds and replays twice.
 // A contended host took 211 seconds to reach an intended crash, while recovery
-// completed in 79 seconds. Keep a finite bound without removing authenticated work.
-const CHILD_TIMEOUT: Duration = Duration::from_secs(600);
+// completed in 79 seconds. Four children run at a time. Keep a finite bound without
+// removing authenticated work.
+const CHILD_TIMEOUT: Duration = Duration::from_secs(1_800);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Transition {
@@ -75,30 +76,43 @@ fn process_crashes_preserve_funding_entitlements_claims_and_checkpoints() {
             .unwrap();
         return;
     }
-    for (case, (transition, boundary)) in cases().into_iter().enumerate() {
-        let directory = tempfile::Builder::new()
-            .prefix("iroha-reward-process-crash-")
-            .tempdir()
-            .unwrap();
-        let root = fs::canonicalize(directory.path()).unwrap();
-        for mode in ["crash", "recover"] {
-            let (status, stdout, stderr) = run_child(&root, case, mode);
-            let expected = if mode == "crash" {
-                process_crash::EXIT_CODE
-            } else {
-                0
-            };
-            assert_eq!(
-                status.code(),
-                Some(expected),
-                "{transition:?}/{boundary:?}/{mode} failed\nstdout:\n{stdout}\nstderr:\n{stderr}",
-            );
-            if mode == "recover" {
-                assert!(stdout.contains("test result: ok. 1 passed; 0 failed;"));
-            }
+    // Every case owns its directory and its processes. The transitions overlap, because each
+    // process rebuilds a certified chain of over twenty heights on one thread.
+    let cases: Vec<_> = cases().into_iter().enumerate().collect();
+    std::thread::scope(|scope| {
+        for transition in cases.chunk_by(|left, right| left.1.0 == right.1.0) {
+            scope.spawn(move || {
+                for &(case, (transition, boundary)) in transition {
+                    qualify(case, transition, boundary);
+                }
+            });
         }
-        eprintln!("qualified process crash: {transition:?}/{boundary:?}");
+    });
+}
+
+fn qualify(case: usize, transition: Transition, boundary: Boundary) {
+    let directory = tempfile::Builder::new()
+        .prefix("iroha-reward-process-crash-")
+        .tempdir()
+        .unwrap();
+    let root = fs::canonicalize(directory.path()).unwrap();
+    for mode in ["crash", "recover"] {
+        let (status, stdout, stderr) = run_child(&root, case, mode);
+        let expected = if mode == "crash" {
+            process_crash::EXIT_CODE
+        } else {
+            0
+        };
+        assert_eq!(
+            status.code(),
+            Some(expected),
+            "{transition:?}/{boundary:?}/{mode} failed\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        );
+        if mode == "recover" {
+            assert!(stdout.contains("test result: ok. 1 passed; 0 failed;"));
+        }
     }
+    eprintln!("qualified process crash: {transition:?}/{boundary:?}");
 }
 
 fn run_child(root: &Path, case: usize, mode: &str) -> (std::process::ExitStatus, String, String) {

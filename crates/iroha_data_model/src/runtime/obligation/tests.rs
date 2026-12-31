@@ -233,6 +233,143 @@ fn native_capture_omits_independent_host_roots_and_preserves_canonical_bindings(
 }
 
 #[test]
+fn charged_dependency_runs_keep_first_visits_across_every_carry() {
+    let pool = AllocationBudget::new(1 << 20);
+    let mut seen = ChargedBuffer::new(4, &pool).unwrap();
+    let mut expected = BTreeSet::new();
+    for byte in (0..=u8::MAX).rev() {
+        let id = DefinitionId([byte; 32]);
+        assert!(discover_dependency(&mut seen, id, &pool).unwrap());
+        expected.insert(id);
+        for &prior in &expected {
+            assert!(!discover_dependency(&mut seen, prior, &pool).unwrap());
+        }
+        assert_eq!(seen.as_slice().len(), expected.len());
+        assert_eq!(
+            pool.reserved_bytes(),
+            seen.capacity() * std::mem::size_of::<DefinitionId>()
+        );
+    }
+    // At a power of two the entire backing is one sorted run.
+    assert!(seen.as_slice().iter().eq(&expected));
+    drop(seen);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+// Exercise just the traversal with the ordinary output allocator. The visited set
+// must remain funded throughout the calls that materialize the context.
+struct MeteredWalk(AllocationBudget);
+
+impl ExecutionSelectionStorage for MeteredWalk {
+    type Error = ObligationError;
+
+    fn dependency_scratch(&self) -> Option<ExecutionScratch<'_, Self::Error>> {
+        Some((&self.0, |error| panic!("unexpected refusal: {error}")))
+    }
+
+    fn begin(&mut self, _: usize) -> Result<(), Self::Error> {
+        assert!(self.0.reserved_bytes() > 0);
+        Ok(())
+    }
+
+    fn array<T>(&mut self, len: usize) -> Result<Vec<T>, Self::Error> {
+        assert!(self.0.reserved_bytes() > 0);
+        OrdinaryStorage.array(len)
+    }
+}
+
+#[test]
+fn charged_dependency_walk_keeps_ties_restrictions_and_canonical_order() {
+    let mut root = root(true);
+    let mut alternative = root.catalog[&root.bundle].clone();
+    let DefinitionDescriptorV1::Implementation(descriptor) = &mut alternative else {
+        unreachable!()
+    };
+    descriptor.code = ImplementationCodeV1::Native {
+        module: "iroha.test.alternative".to_owned(),
+        reference_closure: [9; 32],
+    };
+    let alternate = publish(&mut root.catalog, alternative);
+    root.selection.active.push(alternate);
+    root.selection.active.sort_unstable();
+    root.selection
+        .bindings
+        .iter_mut()
+        .find(|entry| entry.wire_id == MINT)
+        .unwrap()
+        .implementation = alternate;
+    root.selection.check_closure(&root.catalog).unwrap();
+    let capture =
+        CompletionCaptureV1::capture_native(&root.selection, &root.catalog, &[TRANSFER], 10)
+            .unwrap();
+    assert_eq!(
+        capture.default_implementation,
+        Some(root.bundle.min(root.fix).min(alternate))
+    );
+    root.selection.restrictions = sorted(vec![root.host, root.bundle])
+        .into_iter()
+        .map(|definition| RestrictionEntryV1 {
+            definition,
+            restriction: RestrictionV1::CompletionOnly(20),
+        })
+        .collect();
+    let mut storage = MeteredWalk(AllocationBudget::new(1 << 20));
+    let selection = capture
+        .execution_selection_with(&root.selection, &root.catalog, &mut storage)
+        .unwrap();
+    assert_eq!(
+        selection,
+        capture
+            .execution_selection(&root.selection, &root.catalog)
+            .unwrap()
+    );
+    assert_eq!(selection.bindings, root.selection.bindings);
+    assert_eq!(selection.restrictions.len(), 1);
+    assert_eq!(selection.restrictions[0].definition, root.bundle);
+    assert_eq!(storage.0.reserved_bytes(), 0);
+}
+
+#[test]
+fn charged_dependency_walk_reports_unpublished_children_before_inactive_parents() {
+    let mut root = root(false);
+    let capture =
+        CompletionCaptureV1::capture_native(&root.selection, &root.catalog, &[TRANSFER], 10)
+            .unwrap();
+    let mut storage = MeteredWalk(AllocationBudget::new(1 << 20));
+    let mut check = |selection: &RootSelectionV1, catalog: &Catalog| {
+        let original = capture.execution_selection(selection, catalog).unwrap_err();
+        let observed = capture
+            .execution_selection_with(selection, catalog, &mut storage)
+            .unwrap_err();
+        assert_eq!(observed, original);
+        assert_eq!(storage.0.reserved_bytes(), 0);
+        observed
+    };
+    let mut without_storage = root.selection.clone();
+    without_storage.installed_storage.clear();
+    assert!(matches!(
+        check(&without_storage, &root.catalog),
+        ObligationError::ExecutionContext(_)
+    ));
+    root.selection.active.retain(|id| *id != root.bundle);
+    assert!(matches!(
+        check(&root.selection, &root.catalog),
+        ObligationError::ExecutionContext(_)
+    ));
+    // A direct slot lookup would incorrectly stop at the inactive implementation.
+    root.catalog.remove(&root.table);
+    assert_eq!(
+        check(&root.selection, &root.catalog),
+        ObligationError::Unpublished(root.table)
+    );
+    root.catalog.remove(&root.bundle);
+    assert_eq!(
+        check(&root.selection, &root.catalog),
+        ObligationError::Unpublished(root.bundle)
+    );
+}
+
+#[test]
 fn borrowed_dependencies_keep_declaration_order_and_repeated_edges() {
     use crate::runtime::definition::DefinitionKind as K;
     let root = root(true);

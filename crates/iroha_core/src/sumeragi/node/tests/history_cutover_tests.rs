@@ -108,7 +108,7 @@ fn stored_disks(chain: &NodeTestChain) -> Vec<Disk> {
 
 /// Wait until `handle` is the only owner left, failing with what is still held.
 fn await_sole_owner<T>(handle: &Arc<T>, what: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + crate::unit_test_support::HANG_LIMIT;
     while Arc::strong_count(handle) > 1 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -195,7 +195,7 @@ fn commit_work(chain: &NodeTestChain, validators: &[Validator], label: &str, cou
         let hash = submit(chain, validators, &format!("{label} {index}"));
         wait_until(
             validators,
-            Duration::from_secs(30),
+            crate::unit_test_support::HANG_LIMIT,
             "history committed",
             || committed_everywhere(validators, hash),
         );

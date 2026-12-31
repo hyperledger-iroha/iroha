@@ -2,10 +2,12 @@
 //!
 //! A first or second assembly has a G3 receipt but cannot change a facility. Each
 //! subsequent attempt names an earlier receipt on exactly the same text and head.
-//! Citizen assent uses a separate anonymous attempt with every eligible account
-//! seated. If the electorate exceeds the anonymous ballot bound or anyone is
-//! missing at seal, there is no mandate. A standalone referendum is never read.
-//! All monetary effects remain closed without the independently qualified release.
+//! Citizen assent uses a separate anonymous attempt with a seat for every citizen on the
+//! roll that the first assembly took ([`roll`]). It needs ballots from two thirds of that
+//! roll, so one absent person cannot stop it. Retries, rounds and the 90 days of a motion
+//! are in [`lineage`], the consent of the people it names in [`offices`]. A standalone
+//! referendum is never read. All monetary effects remain closed without the independently
+//! qualified release.
 
 use std::collections::BTreeSet;
 
@@ -14,15 +16,13 @@ use iroha_data_model::{
     account::AccountId,
     governance::{
         anonymous_ballot::{
-            AnonymousBodyResultV1, FrozenParliamentAttemptPolicyV1, MAX_SEALED_SEATS_V1,
-            MIN_SEALED_SEATS_V1, ParliamentBallotPurposeV1,
-            checked_anonymous_governance_certificate_id_v1,
+            AnonymousBodyResultV1, FrozenParliamentAttemptPolicyV1, ParliamentBallotPurposeV1,
+            checked_anonymous_governance_certificate_id_v1, parliament_ballot_qualified_v1,
         },
         economics::{
             AuthorizationV1, FundingV1, MandateV1, RefusalV1,
             authority::{
-                ConstitutionalTermsV1, ECONOMIC_REVIEW_BODIES_V1, EconomicActionV1,
-                EconomicProposalV1, EconomicStageV1,
+                ECONOMIC_REVIEW_BODIES_V1, EconomicActionV1, EconomicProposalV1, EconomicStageV1,
             },
             civic::CivicPolicyV1,
         },
@@ -44,12 +44,20 @@ use mv::storage::StorageReadOnly;
 use super::parliament_anonymous::{AnonymousParliamentAttemptStateV1 as Attempt, qualification};
 use crate::{
     execution_attempt::{ExecutionAttemptError, canonical_decode_attempt_error},
-    smartcontracts::isi::producer_finance,
+    smartcontracts::isi::producer_finance::{self, office::Retained},
     state::{
         StateReadOnly, StateTransaction, WorldReadOnly,
         parliament_anonymous_tables::eligible_citizens,
     },
 };
+
+mod lineage;
+mod offices;
+mod roll;
+
+use lineage::Opening;
+pub(crate) use lineage::slot_limit;
+pub(crate) use roll::{confirmation_voters, register_first_draw, voters};
 
 type Checked<T> = Result<T, ExecutionAttemptError<Error>>;
 
@@ -66,6 +74,25 @@ pub(crate) fn qualified(purpose: &ParliamentBallotPurposeV1) -> bool {
     matches!(purpose, ParliamentBallotPurposeV1::Qualified(_))
         && purpose.require_production().is_ok()
         && qualification::qualified_record().is_some()
+}
+
+/// Whether ballots of `purpose` bind: [`qualified`], and nothing else outside this crate's
+/// unit tests. No test could otherwise reach the rules behind the switch while it is off.
+pub(crate) fn binds(purpose: &ParliamentBallotPurposeV1) -> bool {
+    #[cfg(test)]
+    if tests::StandIn::active() {
+        return true;
+    }
+    qualified(purpose)
+}
+
+/// Whether this release may hold economic State: only once its ballots are qualified.
+pub(crate) fn ballots_bind() -> bool {
+    #[cfg(test)]
+    if tests::StandIn::active() {
+        return true;
+    }
+    parliament_ballot_qualified_v1()
 }
 
 /// Pending decisions retain authority to complete their exact action. A restricted handler
@@ -184,25 +211,6 @@ fn check_frozen_campaign(
     Ok(())
 }
 
-/// Rebuild exclusions using the prior immutable revision. For fixed nominees the
-/// list is deterministic. Naming an eligible officer excludes them before consent.
-fn check_recusals(
-    read: impl FnOnce([u8; 32]) -> Result<Option<MandateV1>, RefusalV1>,
-    proposal: &EconomicProposalV1,
-    mandate: &MandateV1,
-) -> Result<(), RefusalV1> {
-    let prior = mandate
-        .predecessor
-        .map(|id| read(id)?.ok_or(RefusalV1::Evidence))
-        .transpose()?;
-    let expected =
-        EconomicProposalV1::required_recusals(&proposal.motion.proposer, mandate, prior.as_ref())?;
-    if expected != proposal.motion.recusals {
-        return Err(RefusalV1::Conflict);
-    }
-    Ok(())
-}
-
 /// Predecessor and version must already match on admission. The ordinary G3 owner independently
 /// detects a winning competing motion between admission and execution.
 fn head_matches(head: GovernanceExpectedHeadV1, terms: &MandateV1) -> bool {
@@ -267,7 +275,7 @@ fn predecessor<'a>(
         || receipt.governance_attempt_id != id
         || previous.attempt().status != GovernanceAttemptStatusV1::Enacted
         || receipt.status != GovernanceAttemptStatusV1::Enacted
-        || !qualified(previous.purpose())
+        || !binds(previous.purpose())
         || previous.expected_head() != head
     {
         return Err(RefusalV1::Unauthorized);
@@ -276,70 +284,23 @@ fn predecessor<'a>(
     Ok(Some(previous))
 }
 
-fn assembly(attempt: &Attempt) -> BTreeSet<&AccountId> {
-    PARLIAMENT_BODIES_V1
-        .into_iter()
-        .filter_map(|body| attempt.body(body))
-        .flat_map(|state| state.seats().iter().map(|seat| &seat.member))
-        .collect()
-}
-
-/// Exclude every disclosed party before inviting anyone. A second assembly excludes every
-/// member of the first one, including public bodies and any contingent confirmation seats.
-pub(crate) fn filter_candidates(
-    world: &impl WorldReadOnly,
-    proposal: &EconomicProposalV1,
-    candidates: &mut Vec<AccountId>,
-) -> Result<(), norito::core::DecodeAttemptError> {
-    candidates.retain(|id| proposal.motion.recusals.binary_search(id).is_err());
-    // A new entrant cannot fill a disjoint Confirmation seat on a narrowly approved
-    // all-citizen vote. Freeze the roll before removing any first assembly members.
-    if let Some(terms) = &proposal.motion.constitution
-        && (candidates.len() > usize::from(MAX_SEALED_SEATS_V1)
-            || ConstitutionalTermsV1::electorate_digest(candidates)? != terms.electorate)
-    {
-        candidates.clear();
-        return Ok(());
-    }
-    if let EconomicStageV1::SecondAssembly(id) = proposal.stage {
-        let Some(first) = world.parliament_anonymous_attempts().get(&id) else {
-            candidates.clear();
-            return Ok(());
-        };
-        let excluded = assembly(first);
-        candidates.retain(|id| !excluded.contains(id));
-    }
-    Ok(())
-}
-
-fn check_electorate(constitution: &ConstitutionalTermsV1, citizens: &[AccountId]) -> Checked<u16> {
-    if !(usize::from(MIN_SEALED_SEATS_V1)..=usize::from(MAX_SEALED_SEATS_V1))
-        .contains(&citizens.len())
-    {
-        return Err(refused(RefusalV1::Capacity));
-    }
-    if ConstitutionalTermsV1::electorate_digest(citizens)
-        .map_err(|original| canonical_decode_attempt_error(original, invalid))?
-        != constitution.electorate
-    {
-        return Err(refused(RefusalV1::Stale));
-    }
-    u16::try_from(citizens.len()).map_err(|_| refused(RefusalV1::Capacity))
-}
-
-/// Freeze the complete constitutional electorate before invitations, against the actual eligible
-/// registry. On assent, only the complete electorate may seal. The ordinary Policy and Confirmation
-/// thresholds still apply. A narrow assent that cannot form a fresh confirmation therefore fails.
+/// Admit an economic attempt that opens now, fix its sizes and keep the accounts of the
+/// people who signed for an office.
+///
+/// The live part is the switch, the handler, the currency, that these accounts exist, the
+/// proposer's own standing and the electorate of a new motion. Everything else is shared with restore: the people the
+/// motion names and the order of its votes.
 pub(crate) fn admit(
-    state: &StateTransaction<'_, '_>,
+    state: &mut StateTransaction<'_, '_>,
     proposal: &EconomicProposalV1,
+    sequence: u32,
     purpose: &ParliamentBallotPurposeV1,
     head: GovernanceExpectedHeadV1,
     created_ms: u64,
     policy: &mut FrozenParliamentAttemptPolicyV1,
 ) -> Checked<()> {
     crate::runtime::change_set::anonymous::require_global(state)?;
-    if !qualified(purpose) || !selected(state.world.runtime_selection()) {
+    if !binds(purpose) || !selected(state.world.runtime_selection()) {
         return Err(refused(RefusalV1::Unauthorized));
     }
     let mandate = proposal
@@ -349,34 +310,22 @@ pub(crate) fn admit(
         return Err(refused(RefusalV1::Stale));
     }
     live_terms(state, &mandate, proposal.motion.action)?;
-    check_recusals(
-        |id| producer_finance::transaction_mandate(&state.world, id),
-        proposal,
-        &mandate,
-    )
-    .map_err(refused)?;
-    predecessor(&*state.world, proposal, head, created_ms).map_err(refused)?;
-    if let Some(terms) = &proposal.motion.constitution {
-        let mut citizens = eligible_citizens(
-            &state.world.citizens,
-            &policy.sortition_policy.minimum_citizenship_bond,
-        );
-        citizens.retain(|id| proposal.motion.recusals.binary_search(id).is_err());
-        let size = check_electorate(terms, &citizens)?;
-        if matches!(proposal.stage, EconomicStageV1::CitizenAssent(_)) {
-            let jury = policy
-                .required_bodies
-                .iter_mut()
-                .find(|r| r.body == ParliamentBody::PolicyJury)
-                .ok_or_else(|| refused(RefusalV1::InvalidTerms))?;
-            jury.target_seats = size;
-            jury.alternate_cap = 0;
-            policy
-                .validate()
-                .map_err(|e| ExecutionAttemptError::Rejected(invalid(e)))?;
-        }
-    }
-    Ok(())
+    let nominees = offices::check(&*state.world, proposal, &mandate, created_ms, None)?;
+    offices::check_registered(&*state.world, &nominees)?;
+    let opening = Opening {
+        sequence,
+        head,
+        created_ms,
+    };
+    lineage::check_opening(&*state.world, proposal, opening)?;
+    let eligible = eligible_citizens(
+        &state.world.citizens,
+        &policy.sortition_policy.minimum_citizenship_bond,
+    );
+    lineage::check_proposer(&*state.world, &proposal.motion.proposer, &eligible)?;
+    roll::fit_opening(&*state.world, proposal, sequence, &eligible, policy)?;
+    producer_finance::office::keep_nominees(&mut state.world, &nominees, created_ms)
+        .map_err(refused)
 }
 
 /// The only admissible positive finding for the body named by this sealed instance.
@@ -394,7 +343,13 @@ pub(crate) fn finding_matches(
     })
 }
 
-fn validate_approval(attempt: &Attempt, proposal: &EconomicProposalV1) -> Checked<()> {
+/// Every finding of the approved motion, and for the vote of all citizens ballots from two
+/// thirds of the roll in a voting window that closed within the 90 days.
+fn validate_approval(
+    world: &impl WorldReadOnly,
+    attempt: &Attempt,
+    proposal: &EconomicProposalV1,
+) -> Checked<()> {
     for body in ECONOMIC_REVIEW_BODIES_V1 {
         let Some(AnonymousBodyResultV1::PublicFinding(finding)) =
             attempt.result(body).map(|r| &r.result)
@@ -405,25 +360,26 @@ fn validate_approval(attempt: &Attempt, proposal: &EconomicProposalV1) -> Checke
             return Err(refused(RefusalV1::Evidence));
         }
     }
-    if matches!(proposal.stage, EconomicStageV1::CitizenAssent(_)) {
-        let terms = proposal
-            .motion
-            .constitution
-            .as_ref()
-            .ok_or_else(|| refused(RefusalV1::Evidence))?;
-        let jury = attempt
-            .body(ParliamentBody::PolicyJury)
-            .ok_or_else(|| refused(RefusalV1::Evidence))?;
-        let mut citizens: Vec<_> = jury.seats().iter().map(|s| s.member.clone()).collect();
-        citizens.sort_unstable();
-        let size = check_electorate(terms, &citizens)?;
-        if attempt
-            .policy()
-            .required_body(ParliamentBody::PolicyJury)
-            .is_none_or(|r| r.target_seats != size || r.alternate_cap != 0)
-        {
-            return Err(refused(RefusalV1::Capacity));
-        }
+    if !matches!(proposal.stage, EconomicStageV1::CitizenAssent(_)) {
+        return Ok(());
+    }
+    let closure = &attempt
+        .result(ParliamentBody::PolicyJury)
+        .and_then(|result| result.ballot())
+        .ok_or_else(|| refused(RefusalV1::Evidence))?
+        .closure;
+    let needed = roll::ballots_needed(attempt).map_err(refused)?;
+    if closure.accepted_ballots < needed {
+        return Err(ExecutionAttemptError::Rejected(invalid(format_args!(
+            "{} citizens voted, and two thirds of the roll are {needed}",
+            closure.accepted_ballots
+        ))));
+    }
+    let end = lineage::motion_end(world, proposal)
+        .map_err(refused)?
+        .ok_or_else(|| refused(RefusalV1::Evidence))?;
+    if closure.closing_ms > end {
+        return Err(refused(RefusalV1::Expired));
     }
     Ok(())
 }
@@ -435,9 +391,7 @@ pub(crate) fn validate_retained(
     attempt: &Attempt,
     proposal: &EconomicProposalV1,
 ) -> Checked<MandateV1> {
-    let mandate = validate_attempt(world, network_id, attempt, proposal, |id| {
-        producer_finance::mandate(world, id)
-    })?;
+    let mandate = validate_attempt(world, network_id, attempt, proposal, &Retained(world))?;
     check_frozen_campaign(&mandate, proposal.motion.action, attempt.policy())?;
     Ok(mandate)
 }
@@ -449,13 +403,13 @@ fn validate_attempt(
     network_id: &NetworkId,
     attempt: &Attempt,
     proposal: &EconomicProposalV1,
-    read: impl FnOnce([u8; 32]) -> Result<Option<MandateV1>, RefusalV1>,
+    records: &impl producer_finance::office::AuthorityRecords,
 ) -> Checked<MandateV1> {
     let mandate = proposal
         .checked_mandate()
         .map_err(|e| canonical_decode_attempt_error(e, invalid))?;
     loan_funding(mandate.funding).map_err(refused)?;
-    if !qualified(attempt.purpose())
+    if !binds(attempt.purpose())
         || (!attempt.is_terminal() && !selected(world.runtime_selection()))
         || &mandate.root != network_id.as_bytes()
         || !head_matches(attempt.expected_head(), &mandate)
@@ -469,33 +423,19 @@ fn validate_attempt(
     {
         return Err(refused(RefusalV1::Unauthorized));
     }
-    check_recusals(read, proposal, &mandate).map_err(refused)?;
-    let prior = predecessor(
-        world,
+    let qualification = attempt.qualification();
+    let nominees = offices::check(
+        records,
         proposal,
-        attempt.expected_head(),
-        attempt.qualification().created_at_ms(),
-    )
-    .map_err(refused)?;
-    let excluded = if matches!(proposal.stage, EconomicStageV1::SecondAssembly(_)) {
-        assembly(prior.ok_or_else(|| refused(RefusalV1::Evidence))?)
-    } else {
-        BTreeSet::new()
-    };
-    // An invalid invitation pool can influence the draw even if nobody ineligible ultimately
-    // took a seat. Check every retained snapshot, including retries and Confirmation.
-    if attempt
-        .generations()
-        .iter()
-        .flat_map(|g| g.candidates())
-        .any(|account| {
-            proposal.motion.recusals.binary_search(account).is_ok() || excluded.contains(account)
-        })
-    {
-        return Err(refused(RefusalV1::Conflict));
-    }
+        &mandate,
+        qualification.created_at_ms(),
+        qualification.started().map(|anchor| anchor.height),
+    )?;
+    offices::check_kept(records, &nominees, qualification.created_at_ms())?;
+    lineage::check_opening(world, proposal, Opening::of(attempt))?;
+    roll::check_retained(world, attempt, proposal)?;
     if attempt.attempt().status == GovernanceAttemptStatusV1::Enacted {
-        validate_approval(attempt, proposal)?;
+        validate_approval(world, attempt, proposal)?;
         if proposal.stage.final_stage() {
             let authorization =
                 producer_finance::authorization(world, mandate.id().map_err(refused)?)
@@ -538,7 +478,7 @@ pub(crate) fn check_authorization(
     let ProposalKind::EconomicMandate(proposal) = attempt.proposal() else {
         return Err(RefusalV1::Unauthorized);
     };
-    if !qualified(attempt.purpose())
+    if !binds(attempt.purpose())
         || auth.attempt != attempt.attempt().id
         || receipt.governance_attempt_id != auth.attempt
         || receipt.anchor.height != auth.activated_at
@@ -613,11 +553,15 @@ pub(crate) fn enact(
     let ProposalKind::EconomicMandate(proposal) = attempt.proposal() else {
         return Err(refused(RefusalV1::Unauthorized));
     };
-    let mandate = validate_attempt(&*state.world, state.network_id(), attempt, proposal, |id| {
-        producer_finance::transaction_mandate(&state.world, id)
-    })?;
+    let mandate = validate_attempt(
+        &*state.world,
+        state.network_id(),
+        attempt,
+        proposal,
+        &*state.world,
+    )?;
     live_terms(state, &mandate, proposal.motion.action)?;
-    validate_approval(attempt, proposal)?;
+    validate_approval(&*state.world, attempt, proposal)?;
     if !proposal.stage.final_stage() {
         return Ok(());
     }

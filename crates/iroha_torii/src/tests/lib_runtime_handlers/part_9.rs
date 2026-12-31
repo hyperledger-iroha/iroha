@@ -258,7 +258,7 @@ async fn solo_finality_walk_fits_the_proof_egress_budget() {
         "proof-submit responses need 2 MiB of shared egress headroom"
     );
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn solo_heavy_read_waits_for_a_bounded_permit_instead_of_immediate_429() {
     let mut app = mk_app_state_for_tests();
     let state = Arc::get_mut(&mut app).expect("unique Torii app fixture");
@@ -2654,6 +2654,7 @@ async fn contract_compute_routes_bind_authenticated_authority_before_work() {
             super::CanonicalAccountBodyAuthState {
                 app: app.clone(),
                 max_body_bytes: 4096,
+                body_read_timeout: crate::test_utils::HANG_LIMIT,
                 missing_auth_code: "canonical_authentication_required",
                 missing_auth_message: "canonical account request authentication is required",
             },

@@ -578,6 +578,7 @@ impl Desktop {
                         !self.busy && self.ready(),
                         egui::Button::new(format!("{}  Refresh accounts", icon::REFRESH)),
                     )
+                    .on_disabled_hover_text(self.blocked().unwrap_or_default())
                     .clicked();
             },
         );
@@ -585,14 +586,11 @@ impl Desktop {
             self.refresh_ledger();
         }
         let Some(selected) = &self.selected else {
-            widgets::card(ui, |ui| {
-                widgets::empty_state(
-                    ui,
-                    icon::ACCOUNTS,
-                    "No environment selected",
-                    "Quickstart a localnet: it comes with a funded developer account.",
-                );
-            });
+            self.network_prompt(
+                ui,
+                icon::ACCOUNTS,
+                "Each environment comes with a funded developer account.",
+            );
             return;
         };
         let developer = selected.network.prepared().context.account_id.clone();
@@ -944,6 +942,9 @@ impl Desktop {
                     .add_enabled(
                         !self.busy && self.ready() && problem.is_none(),
                         widgets::primary_button(palette, label),
+                    )
+                    .on_disabled_hover_text(
+                        self.blocked().or(problem.as_deref()).unwrap_or_default(),
                     )
                     .clicked()
                 {

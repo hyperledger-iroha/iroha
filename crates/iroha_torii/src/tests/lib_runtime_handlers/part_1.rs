@@ -2638,6 +2638,7 @@ fn mk_app_state_for_tests_with_native_scope(
     #[cfg(all(feature = "app_api", feature = "telemetry"))]
     let peer_telemetry = telemetry::peers::PeerTelemetryService::new(
         Vec::new(),
+        Vec::new(),
         telemetry::peers::GeoLookupConfig::disabled(),
         *state.network_id_ref(),
         None,
@@ -2700,6 +2701,9 @@ fn mk_app_state_for_tests_with_native_scope(
     let mcp = iroha_config::parameters::actual::ToriiMcp::default();
     let mcp_rate_per_minute = mcp.rate_per_minute.map(std::num::NonZeroU32::get);
     let mcp_burst = mcp.burst.map(std::num::NonZeroU32::get);
+    let mcp_long_poll_shares = shares::Shares::new(mcp::long_poll_share(
+        mcp::long_poll_dispatch_capacity(mcp.max_inflight_dispatches.get()),
+    ));
     let mcp_rate_limiter = limits::RateLimiter::new_per_minute(mcp_rate_per_minute, mcp_burst);
     let mcp_tools = Arc::new(if mcp.enabled {
         mcp::build_tool_specs(&mcp)
@@ -2897,12 +2901,15 @@ fn mk_app_state_for_tests_with_native_scope(
         },
         queue,
         pipeline_status_cache,
+        #[cfg(feature = "app_api")]
+        live_contract_events: routing::LiveContractEvents::default(),
         mcp,
         mcp_rate_limiter,
         mcp_tools,
         mcp_discovery_catalog: std::sync::OnceLock::new(),
         mcp_dispatch_inflight,
         mcp_long_poll_inflight,
+        mcp_long_poll_shares,
         mcp_inflight_requests: Arc::new(mcp::McpInflightRegistry::default()),
         mcp_allowed_origins: Arc::new(Vec::new()),
         mcp_dispatch_router: McpDispatchRouterSlot::default(),
@@ -2972,6 +2979,8 @@ fn mk_app_state_for_tests_with_native_scope(
         sorafs_routing_authority_cache: Arc::new(
             sorafs::delegated_routing::RoutingAuthorityCache::default(),
         ),
+        #[cfg(feature = "app_api")]
+        sorafs_pin_listings: sorafs::registry::PinListingCache::default(),
         sorafs_node,
         #[cfg(feature = "app_api")]
         sorafs_proof_outcome_signer: None,
@@ -3476,9 +3485,6 @@ async fn torii_ram_lfe_uses_config_runtime() {
         "Torii should build an in-process identifier resolver from config"
     );
 }
-fn versioned_signed_for_test(tx: &SignedTransaction) -> JsonOrNoritoVersioned<SignedTransaction> {
-    JsonOrNoritoVersioned(tx.clone())
-}
 fn versioned_entrypoint_for_test(
     entrypoint: TransactionEntrypoint,
 ) -> JsonOrNoritoVersioned<TransactionEntrypoint> {
@@ -3489,11 +3495,17 @@ async fn post_signed_transaction_for_test(
     headers: HeaderMap,
     transaction: &SignedTransaction,
 ) -> Result<Response, Error> {
+    let decoded = iroha_core::tx::DecodedVersionedSignedTransaction::decode_versioned(
+        &<SignedTransaction as iroha_version::codec::EncodeVersioned>::encode_versioned(
+            transaction,
+        ),
+    )
+    .expect("a signed transaction decodes from its canonical bytes");
     let response = super::handler_post_transaction(
         State(app),
         headers,
         None,
-        versioned_signed_for_test(transaction),
+        crate::utils::extractors::SubmittedTransaction::Canonical(Box::new(decoded)),
     )
     .await?;
     Ok(response.into_response())

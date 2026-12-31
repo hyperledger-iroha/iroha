@@ -35,7 +35,7 @@ fn affine_opening_proves_derivation_and_rejects_substitutions() {
 }
 
 #[test]
-#[ignore = "498 proofs totalling 3.14 GB, streamed without persistent storage"]
+#[ignore = "1,024 registration proofs and 498 claim proofs, streamed without persistent storage"]
 fn complete_affine_claim_stream() {
     exercise_claim(true);
 }
@@ -143,6 +143,15 @@ fn exercise_claim(complete: bool) {
         output: result.ciphertext(),
     };
     let execution_material = material;
+    let keys = key_generation::KeyMaterial {
+        policy: &policy,
+        profile: &profile,
+        public: &public,
+        evaluation: &evaluation,
+    };
+    let (blinds, verified_keys, registered) =
+        key_generation::tests::registration(keys, &prover, complete);
+    let seals = &blinds;
 
     let context = || OpeningContext {
         policy: &policy,
@@ -206,7 +215,7 @@ fn exercise_claim(complete: bool) {
         let opener_context = context();
         let (secret, owner, evaluated) = (&key, &prover, &result);
         let opener = scope.spawn(move || {
-            opener_context.prove_opening(secret, owner, material, evaluated, |part| {
+            opener_context.prove_opening(secret, owner, seals, material, evaluated, |part| {
                 openings.send(part).map_err(|_| Error::Incomplete)?;
                 if complete {
                     Ok(())
@@ -225,65 +234,81 @@ fn exercise_claim(complete: bool) {
             decryption_bytes,
             derivation_bytes,
         ] = &mut bytes;
-        let verified = context().verify_claim(
-            execution_material,
-            input_rx.into_iter().inspect(|part| match part {
-                input::InputPart::Commitments { message, blocks } => {
-                    assert_eq!(blocks.len(), input::BLOCKS);
-                    if !complete {
-                        input_prefix.push(input::InputPart::Commitments {
-                            message: *message,
-                            blocks: blocks.clone(),
-                        });
-                    }
+        let input_stream = input_rx.into_iter().inspect(|part| match part {
+            input::InputPart::Commitments { message, blocks } => {
+                assert_eq!(blocks.len(), input::BLOCKS);
+                if !complete {
+                    input_prefix.push(input::InputPart::Commitments {
+                        message: *message,
+                        blocks: blocks.clone(),
+                    });
                 }
-                input::InputPart::Block { next, proof } => {
-                    if !complete {
-                        input_prefix.push(input::InputPart::Block {
-                            next: *next,
-                            proof: proof.clone(),
-                        });
-                    }
-                    *input_blocks += 1;
-                    *input_bytes += proof.len() as u64;
-                    if complete && (*input_blocks).is_multiple_of(16) {
-                        eprintln!("Received {input_blocks} client blocks");
-                    }
+            }
+            input::InputPart::Block { next, proof } => {
+                if !complete {
+                    input_prefix.push(input::InputPart::Block {
+                        next: *next,
+                        proof: proof.clone(),
+                    });
                 }
-            }),
-            execution_rx.into_iter().inspect(|part| match part {
-                execution::ExecutionPart::Projection(p) => {
-                    *columns += 1;
-                    if complete && (*columns).is_multiple_of(16) {
-                        eprintln!("Received {columns} columns");
-                    }
-                    *projection_bytes += p.proof.len() as u64
+                *input_blocks += 1;
+                *input_bytes += proof.len() as u64;
+                if complete && (*input_blocks).is_multiple_of(16) {
+                    eprintln!("Received {input_blocks} client blocks");
                 }
-                execution::ExecutionPart::Product { proof, .. } => {
-                    *blocks += 1;
-                    if complete && (*blocks).is_multiple_of(16) {
-                        eprintln!("Received {blocks} blocks");
-                    }
-                    *product_bytes += proof.len() as u64
+            }
+        });
+        let execution_stream = execution_rx.into_iter().inspect(|part| match part {
+            execution::ExecutionPart::Projection(p) => {
+                *columns += 1;
+                if complete && (*columns).is_multiple_of(16) {
+                    eprintln!("Received {columns} columns");
                 }
-            }),
-            opening_rx.into_iter().inspect(|part| match part {
-                decryption::OpeningPart::Derivation(sent, commitments) => {
-                    assert_eq!(commitments.len(), decryption::BLOCKS);
-                    *derivation_bytes += sent.proof.len() as u64;
-                    assert_eq!(sent.identifier, expected.identifier);
-                    first_packed = Some(sent.packed_plaintext);
-                    *headers += 1;
+                *projection_bytes += p.proof.len() as u64
+            }
+            execution::ExecutionPart::Product { proof, .. } => {
+                *blocks += 1;
+                if complete && (*blocks).is_multiple_of(16) {
+                    eprintln!("Received {blocks} blocks");
                 }
-                decryption::OpeningPart::Block(p) => {
-                    *transitions += 1;
-                    if complete && (*transitions).is_multiple_of(32) {
-                        eprintln!("Received {transitions} transitions");
-                    }
-                    *decryption_bytes += p.proof.len() as u64
+                *product_bytes += proof.len() as u64
+            }
+        });
+        let opening_stream = opening_rx.into_iter().inspect(|part| match part {
+            decryption::OpeningPart::Derivation(sent, commitments) => {
+                assert_eq!(commitments.len(), decryption::BLOCKS);
+                *derivation_bytes += sent.proof.len() as u64;
+                assert_eq!(sent.identifier, expected.identifier);
+                first_packed = Some(sent.packed_plaintext);
+                *headers += 1;
+            }
+            decryption::OpeningPart::Block(p) => {
+                *transitions += 1;
+                if complete && (*transitions).is_multiple_of(32) {
+                    eprintln!("Received {transitions} transitions");
                 }
-            }),
-        );
+                *decryption_bytes += p.proof.len() as u64
+            }
+        });
+        let verified = if let Some(keys) = verified_keys.as_ref() {
+            context().verify_claim(
+                keys,
+                execution_material,
+                input_stream,
+                execution_stream,
+                opening_stream,
+            )
+        } else {
+            // A prefix test can only exercise rejection. It never constructs
+            // a verified registration or reaches the public success path.
+            context().verify_streams(
+                &registered,
+                execution_material,
+                input_stream,
+                execution_stream,
+                opening_stream,
+            )
+        };
         let client_result = sender.join().unwrap();
         let execution_result = evaluator.join().unwrap();
         let opening_result = opener.join().unwrap();
@@ -298,7 +323,7 @@ fn exercise_claim(complete: bool) {
                 bytes,
                 schedule.map(|row| row.repetitions * row.proof_bytes as u64)
             );
-            assert_eq!(bytes.iter().sum::<u64>(), 3_141_303_188);
+            assert_eq!(bytes.iter().sum::<u64>(), 2_460_950_636);
             eprintln!("Verified {counts:?} proofs and {bytes:?} proof bytes by relation");
         } else {
             assert!(matches!(client_result, Err(Error::Incomplete)));
@@ -323,8 +348,15 @@ fn exercise_claim(complete: bool) {
     );
     drop(input_prefix);
     execution::check_real_execution(&execution, execution_material, &tape);
-    let mut proof =
-        decryption::tests::check_real_opening(&context(), &key, &prover, material, &result);
+    let mut proof = decryption::tests::check_real_opening(
+        &context(),
+        &key,
+        &prover,
+        seals,
+        &registered,
+        material,
+        &result,
+    );
     assert_ne!(first_packed.unwrap(), proof.packed_plaintext);
     let header = |evidence: &DerivationProof| {
         decryption::OpeningPart::Derivation(
@@ -333,7 +365,7 @@ fn exercise_claim(complete: bool) {
         )
     };
     assert!(matches!(
-        context().verify_claim(execution_material, [], [], [header(&proof)]),
+        context().verify_streams(&registered, execution_material, [], [], [header(&proof)]),
         Err(Error::Incomplete)
     ));
     context().verify_derivation(&proof).unwrap();
@@ -344,7 +376,13 @@ fn exercise_claim(complete: bool) {
     proof.packed_plaintext[47] ^= 1;
     let no_execution = std::iter::from_fn(|| panic!("invalid opening consumed execution"));
     assert!(matches!(
-        context().verify_claim(execution_material, [], no_execution, [header(&proof)]),
+        context().verify_streams(
+            &registered,
+            execution_material,
+            [],
+            no_execution,
+            [header(&proof)]
+        ),
         Err(Error::Rejected)
     ));
     assert!(matches!(
@@ -391,7 +429,13 @@ fn exercise_claim(complete: bool) {
         let no_read = std::iter::from_fn(|| panic!("invalid authority consumed a proof"));
         assert!(
             changed
-                .verify_claim(execution_material, [], no_read, [header(&proof)])
+                .verify_streams(
+                    &registered,
+                    execution_material,
+                    [],
+                    no_read,
+                    [header(&proof)]
+                )
                 .is_err()
         );
     }
@@ -412,7 +456,7 @@ fn exercise_claim(complete: bool) {
     ));
     assert!(
         replay
-            .prove_opening(&key, &prover, material, &result, |_| panic!(
+            .prove_opening(&key, &prover, seals, material, &result, |_| panic!(
                 "invalid request produced a proof"
             ))
             .is_err()

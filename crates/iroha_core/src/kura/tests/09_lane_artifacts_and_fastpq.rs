@@ -520,9 +520,9 @@ fn consensus_sidecar_enqueues_do_not_wait_for_unrelated_prune_lock_holder() {
             .expect("report enqueue results");
     });
     started_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(crate::unit_test_support::HANG_LIMIT)
         .expect("enqueue worker started");
-    let results = result_rx.recv_timeout(Duration::from_secs(2));
+    let results = result_rx.recv_timeout(crate::unit_test_support::HANG_LIMIT);
     drop(prune_guard);
     enqueuer.join().expect("enqueue worker");
     let (pipeline_result, fastpq_result) =
@@ -767,7 +767,7 @@ fn fastpq_retry_requeue_respects_cap_during_concurrent_enqueue() {
     let flusher = thread::spawn(move || {
         flush_kura.flush_fastpq_proof_snapshots(&mut flush_kura.sidecar_lock.defer_notifications())
     });
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + crate::unit_test_support::HANG_LIMIT;
     let drained = loop {
         if kura.fastpq_proof_queue.lock().is_empty() {
             break true;

@@ -1,11 +1,14 @@
-//! Local two-component BGV decryption relation for a prover holding the key.
+//! Local BGV key and two-component decryption checks for a prover holding the key.
 //!
-//! The public-key error comes directly from key generation. The phase is a
-//! transient coefficient-form witness at the ciphertext's exact level. An
-//! explicit secret-key owner can borrow the checked values for local proving.
+//! The public-key error and optional Galois digit errors come directly from
+//! key generation. The phase is a transient coefficient-form witness at the
+//! ciphertext's exact level. The key owner can borrow the checked values
+//! for local proving.
 
 use super::{
-    BgvError, BgvProfile, PublicKey, RnsPoly, SecretKey, masked_error, small_to_evaluation,
+    BgvError, BgvProfile, EvaluationKeys, GaloisKeyErrors, PublicKey, RnsPoly, SecretKey,
+    SwitchingKey, SwitchingKeyKind, galois_power, masked_error, small_automorphism,
+    small_to_evaluation,
 };
 use crate::{
     bgv::{Ciphertext, CiphertextShape, Plaintext, cipher::decode_inner_product},
@@ -104,6 +107,61 @@ impl DecryptionKeyWitness {
             identity: *profile.identity(),
             error,
         }
+    }
+
+    /// Lend the original private inputs to a trusted key prover after
+    /// checking the ternary secret and all public and Galois key equations.
+    /// Every digit uses one bounded error across all main and special primes.
+    /// This does not check the relinearization key or prove honest sampling.
+    /// The callback must clear any private copies it creates.
+    ///
+    /// # Errors
+    /// Rejects foreign profiles, mismatched Galois sets, malformed error
+    /// vectors or a failed key equation before invoking the callback.
+    pub fn with_key_generation_witness<T>(
+        &self,
+        profile: &BgvProfile,
+        (secret, public): (&SecretKey, &PublicKey),
+        evaluation: &EvaluationKeys,
+        errors: &GaloisKeyErrors,
+        callback: impl FnOnce(&[i64], &[i64], &GaloisKeyErrors) -> T,
+    ) -> Result<T, BgvError> {
+        evaluation.relinearization().check_profile(profile)?;
+        if errors.0.keys().ne(evaluation.galois.keys())
+            || errors
+                .0
+                .values()
+                .any(|digits| digits.len() != profile.digit_count())
+        {
+            return Err(BgvError::WrongSwitchingKey);
+        }
+        self.check_key(profile, secret, public)?;
+        for (&element, key) in &evaluation.galois {
+            key.check_profile(profile)?;
+            if key.kind() != SwitchingKeyKind::Galois(element)
+                || key.digits.len() != profile.digit_count()
+            {
+                return Err(BgvError::WrongSwitchingKey);
+            }
+            let power = galois_power(profile, element)?;
+            let image = small_automorphism(secret.coefficients(), power);
+            let source = small_to_evaluation(profile, &image, profile.full_limbs())?;
+            for (digit, (b, a)) in key.digits.iter().enumerate() {
+                let error = errors
+                    .digit(element, digit)
+                    .ok_or(BgvError::WrongSwitchingKey)?;
+                if error.len() != profile.degree()
+                    || error.iter().fold(0_u64, |invalid, e| {
+                        invalid | u64::from(e.unsigned_abs() > profile.error_bound())
+                    }) != 0
+                {
+                    return Err(BgvError::DecryptionWitnessMismatch);
+                }
+                let expected = SwitchingKey::body(profile, secret, &source, digit, a, error)?;
+                check_words(expected.words(), b.words())?;
+            }
+        }
+        Ok(callback(secret.coefficients(), &self.error, errors))
     }
 
     /// Check a local decryption claim for an independently bound output shape.

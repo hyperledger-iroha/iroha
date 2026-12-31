@@ -714,7 +714,7 @@ mod tests {
             let response = router.clone().oneshot(request).await.unwrap();
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
             drop(response);
-            tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
                 while (
                     query.available_permits(),
                     heavy.available_permits(),
@@ -768,7 +768,7 @@ mod tests {
             move |owner, cancelled| {
                 let consumed = owner.allocation_context().consumed_allocated_bytes();
                 started.send(()).unwrap();
-                held.recv_timeout(Duration::from_secs(5)).unwrap();
+                held.recv_timeout(crate::test_utils::HANG_LIMIT).unwrap();
                 let stopped = matches!(
                     certified_tip(
                         &state,
@@ -791,7 +791,7 @@ mod tests {
         assert!(pool.try_acquire_parts([working as u64]).is_none());
         release.send(()).unwrap();
         assert_eq!(result.await.unwrap(), (true, 0));
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
             while query.available_permits() != 1 || pool.available_bytes() != initial_available {
                 tokio::task::yield_now().await;
             }

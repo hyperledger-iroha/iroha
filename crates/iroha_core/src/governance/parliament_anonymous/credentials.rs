@@ -40,8 +40,8 @@ use iroha_parliament_ballot::board::{
 };
 
 use super::{
-    AnonymousGenerationStatusV1, AnonymousInvitationCloseV1, AnonymousLifecycleItemV1,
-    AnonymousParliamentAttemptStateV1, AnonymousParliamentErrorV1 as Error, is_binding,
+    AnonymousInvitationCloseV1, AnonymousLifecycleItemV1, AnonymousParliamentAttemptStateV1,
+    AnonymousParliamentErrorV1 as Error, is_binding,
 };
 
 /// The compact credential records of one binding election, as World keeps them.
@@ -459,10 +459,7 @@ impl AnonymousParliamentAttemptStateV1 {
         B: IntoIterator<Item = (&'b BallotScopeV1, &'b ParliamentBallotBoardRecordV1)>,
     {
         for generation in &self.generations {
-            let drawn_at = match &generation.status {
-                AnonymousGenerationStatusV1::Drawn(draw) => Some(draw.at.height),
-                _ => None,
-            };
+            let drawn_at = generation.draw().map(|draw| draw.at.height);
             for election in &generation.elections {
                 let records = credentials(election.id(), &election.accepted);
                 if !is_binding(election.body()) {

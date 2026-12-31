@@ -23,6 +23,8 @@ pub(super) struct Weights {
 
 impl Equation for Weights {
     type Bounds = u16;
+    const ROWS: usize = EQUATIONS;
+    const RESIDUE_BITS: usize = 50;
     const BLOCK_DOMAIN: &'static [u8] = b"iroha.ram_lfe.v1.input.block";
     const MESSAGE_DOMAIN: &'static [u8] = b"iroha.ram_lfe.v1.input.message";
     const CARRY_DOMAIN: &'static [u8] = b"iroha.ram_lfe.v1.input.carry";
@@ -127,8 +129,8 @@ mod tests {
             next_salt: &[0; 32],
         };
         let trace = block.trace(&private).unwrap();
-        assert_eq!(block.witness_bits(), 2_190_792);
-        assert_eq!(block.constraints(), 2_186_940);
+        assert_eq!(block.witness_bits(), 1_850_712);
+        assert_eq!(block.constraints(), 1_846_860);
         assert_eq!(trace.images.block, commitment::<Weights>(0, &records));
         assert_eq!(trace.images.previous, endpoint::<Weights>());
         // 16 + 3 - 42 + 21 + 2 = 0 in every projected equation.

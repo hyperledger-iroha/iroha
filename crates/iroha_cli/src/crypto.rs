@@ -9,11 +9,29 @@ use iroha_crypto::{
 };
 use norito::json;
 use rand::{rand_core::TryCryptoRng, rngs::SysRng};
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 use zeroize::{Zeroize, Zeroizing};
-enum PrivateInput {
-    Hex(String),
-    Pem(String),
+
+/// Write secret `bytes` to a new file at `path` that only its owner can read.
+///
+/// The file must not exist yet: an existing file keeps the permissions and links its creator
+/// chose, and a link at `path` would send the secret somewhere else. On Unix the file is created
+/// with mode 0600 whatever the process umask is.
+pub(crate) fn write_new_secret_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 #[derive(Subcommand, Debug)]
 pub enum Command {
@@ -184,10 +202,11 @@ pub struct Sm2KeygenArgs {
     /// Distinguishing identifier embedded into SM2 signatures (defaults to `1234567812345678`).
     #[arg(long, value_name = "DISTID")]
     distid: Option<String>,
-    /// Optional seed (hex) for deterministic key generation. Helpful for tests/backups.
-    #[arg(long, value_name = "HEX")]
-    seed_hex: Option<String>,
-    /// Write the generated JSON payload to a file instead of stdout.
+    /// Absolute path to an owner-only file (mode 0600) holding a 32-byte seed as 64 hex digits,
+    /// for deterministic key generation. Helpful for tests/backups.
+    #[arg(long, value_name = "PATH")]
+    seed_file: Option<PathBuf>,
+    /// Write the generated JSON payload, private key included, to a new owner-only file.
     #[arg(long, value_name = "PATH")]
     output: Option<PathBuf>,
     /// Suppress stdout printing of the JSON payload.
@@ -200,9 +219,10 @@ impl Sm2KeygenArgs {
     }
     fn material_with_rng<R: TryCryptoRng>(&self, rng: &mut R) -> Result<Sm2KeyMaterial> {
         let distid = parse_distid(self.distid.clone())?;
-        let private = if let Some(seed_hex) = &self.seed_hex {
-            let seed = decode_hex_bytes("seed", seed_hex)?;
-            Sm2PrivateKey::from_seed(distid.clone(), &seed)
+        let private = if let Some(path) = &self.seed_file {
+            let seed = crate::operator_key::load_hex_secret_file::<32>(path)
+                .wrap_err("invalid --seed-file")?;
+            Sm2PrivateKey::from_seed(distid.clone(), &seed[..])
                 .wrap_err("failed to derive SM2 key from seed")?
         } else {
             let mut seed = Zeroizing::new([0_u8; 32]);
@@ -218,9 +238,9 @@ impl Run for Sm2KeygenArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let material = self.material()?;
         if let Some(path) = &self.output {
-            fs::write(path, material.as_json_pretty().as_bytes()).with_context(|| {
-                format!("failed to write SM2 key material to {}", path.display())
-            })?;
+            write_new_secret_file(path, material.as_json_pretty().as_bytes()).with_context(
+                || format!("failed to write SM2 key material to {}", path.display()),
+            )?;
         }
         if !self.quiet {
             context.print_data(&material.json)?;
@@ -230,33 +250,12 @@ impl Run for Sm2KeygenArgs {
 }
 #[derive(Args, Debug)]
 pub struct Sm2ImportArgs {
-    /// Existing SM2 private key in hex (32 bytes).
-    #[arg(
-        long,
-        value_name = "HEX",
-        conflicts_with_all = ["private_key_file", "private_key_pem", "private_key_pem_file"]
-    )]
-    private_key_hex: Option<String>,
-    /// Path to a file containing a hex-encoded SM2 private key (32 bytes).
-    #[arg(
-        long,
-        value_name = "PATH",
-        conflicts_with_all = ["private_key_hex", "private_key_pem", "private_key_pem_file"]
-    )]
+    /// Absolute path to an owner-only file (mode 0600) holding the 32-byte SM2 private key as
+    /// 64 hex digits.
+    #[arg(long, value_name = "PATH", conflicts_with = "private_key_pem_file")]
     private_key_file: Option<PathBuf>,
-    /// Existing SM2 private key encoded as PKCS#8 PEM.
-    #[arg(
-        long,
-        value_name = "PEM",
-        conflicts_with_all = ["private_key_hex", "private_key_file", "private_key_pem_file"]
-    )]
-    private_key_pem: Option<String>,
-    /// Path to a PKCS#8 PEM file containing an SM2 private key.
-    #[arg(
-        long,
-        value_name = "PATH",
-        conflicts_with_all = ["private_key_hex", "private_key_file", "private_key_pem"]
-    )]
+    /// Absolute path to an owner-only PKCS#8 PEM file (mode 0600) holding the SM2 private key.
+    #[arg(long, value_name = "PATH", conflicts_with = "private_key_file")]
     private_key_pem_file: Option<PathBuf>,
     /// Optional SM2 public key in PEM (verified against derived public key).
     #[arg(long, value_name = "PEM", conflicts_with = "public_key_pem_file")]
@@ -267,7 +266,7 @@ pub struct Sm2ImportArgs {
     /// Distinguishing identifier used by the signer (defaults to `1234567812345678`).
     #[arg(long, value_name = "DISTID")]
     distid: Option<String>,
-    /// Write the derived JSON payload to a file instead of stdout.
+    /// Write the derived JSON payload, private key included, to a new owner-only file.
     #[arg(long, value_name = "PATH")]
     output: Option<PathBuf>,
     /// Suppress stdout printing of the JSON payload.
@@ -277,9 +276,7 @@ pub struct Sm2ImportArgs {
 impl Run for Sm2ImportArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let Sm2ImportArgs {
-            private_key_hex,
             private_key_file,
-            private_key_pem,
             private_key_pem_file,
             public_key_pem,
             public_key_pem_file,
@@ -288,42 +285,11 @@ impl Run for Sm2ImportArgs {
             quiet,
         } = self;
         let distid = parse_distid(distid)?;
-        let source = match (
-            private_key_hex,
-            private_key_file,
-            private_key_pem,
-            private_key_pem_file,
-        ) {
-            (Some(hex), None, None, None) => PrivateInput::Hex(hex.trim().to_string()),
-            (None, Some(path), None, None) => {
-                let data = fs::read_to_string(&path).with_context(|| {
-                    format!("failed to read private key from {}", path.display())
-                })?;
-                PrivateInput::Hex(data.trim().to_string())
-            }
-            (None, None, Some(pem), None) => PrivateInput::Pem(pem),
-            (None, None, None, Some(path)) => {
-                let data = fs::read_to_string(&path).with_context(|| {
-                    format!("failed to read PKCS#8 private key from {}", path.display())
-                })?;
-                PrivateInput::Pem(data)
-            }
-            _ => {
-                return Err(eyre!(
-                    "provide exactly one of --private-key-hex, --private-key-file, \
- --private-key-pem, or --private-key-pem-file"
-                ));
-            }
-        };
-        let private = match source {
-            PrivateInput::Hex(hex) => {
-                let key_bytes = decode_hex_fixed::<32>("SM2 private key", &hex)?;
-                Sm2PrivateKey::from_bytes(distid.clone(), &key_bytes)
-                    .wrap_err("invalid SM2 key material")?
-            }
-            PrivateInput::Pem(pem) => Sm2PrivateKey::from_pkcs8_pem(distid.clone(), pem.trim())
-                .wrap_err("invalid SM2 PKCS#8 key")?,
-        };
+        let private = load_sm2_private_key(
+            &distid,
+            private_key_file.as_deref(),
+            private_key_pem_file.as_deref(),
+        )?;
         let provided_public_pem =
             match (public_key_pem, public_key_pem_file) {
                 (Some(_), Some(_)) => {
@@ -348,9 +314,9 @@ impl Run for Sm2ImportArgs {
         }
         let material = Sm2KeyMaterial::new(&private);
         if let Some(path) = &output {
-            fs::write(path, material.as_json_pretty().as_bytes()).with_context(|| {
-                format!("failed to write SM2 key material to {}", path.display())
-            })?;
+            write_new_secret_file(path, material.as_json_pretty().as_bytes()).with_context(
+                || format!("failed to write SM2 key material to {}", path.display()),
+            )?;
         }
         if !quiet {
             context.print_data(&material.json)?;
@@ -360,38 +326,17 @@ impl Run for Sm2ImportArgs {
 }
 #[derive(Args, Debug)]
 pub struct Sm2ExportArgs {
-    /// Existing SM2 private key in hex (32 bytes).
-    #[arg(
-        long,
-        value_name = "HEX",
-        conflicts_with_all = ["private_key_file", "private_key_pem", "private_key_pem_file"]
-    )]
-    private_key_hex: Option<String>,
-    /// Path to a file containing a hex-encoded SM2 private key (32 bytes).
-    #[arg(
-        long,
-        value_name = "PATH",
-        conflicts_with_all = ["private_key_hex", "private_key_pem", "private_key_pem_file"]
-    )]
+    /// Absolute path to an owner-only file (mode 0600) holding the 32-byte SM2 private key as
+    /// 64 hex digits.
+    #[arg(long, value_name = "PATH", conflicts_with = "private_key_pem_file")]
     private_key_file: Option<PathBuf>,
-    /// PKCS#8 PEM-encoded SM2 private key.
-    #[arg(
-        long,
-        value_name = "PEM",
-        conflicts_with_all = ["private_key_hex", "private_key_file", "private_key_pem_file"]
-    )]
-    private_key_pem: Option<String>,
-    /// Path to a PKCS#8 PEM SM2 private key.
-    #[arg(
-        long,
-        value_name = "PATH",
-        conflicts_with_all = ["private_key_hex", "private_key_file", "private_key_pem"]
-    )]
+    /// Absolute path to an owner-only PKCS#8 PEM file (mode 0600) holding the SM2 private key.
+    #[arg(long, value_name = "PATH", conflicts_with = "private_key_file")]
     private_key_pem_file: Option<PathBuf>,
     /// Distinguishing identifier used by the signer (defaults to `1234567812345678`).
     #[arg(long, value_name = "DISTID")]
     distid: Option<String>,
-    /// Write the TOML snippet to a file.
+    /// Write the TOML snippet, private key included, to a new owner-only file.
     #[arg(long, value_name = "PATH")]
     snippet_output: Option<PathBuf>,
     /// Emit the JSON key material alongside the config snippet.
@@ -404,45 +349,14 @@ pub struct Sm2ExportArgs {
 impl Run for Sm2ExportArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let distid = parse_distid(self.distid.clone())?;
-        let source = match (
-            self.private_key_hex,
-            self.private_key_file,
-            self.private_key_pem,
-            self.private_key_pem_file,
-        ) {
-            (Some(hex), None, None, None) => PrivateInput::Hex(hex.trim().to_string()),
-            (None, Some(path), None, None) => {
-                let data = fs::read_to_string(&path).with_context(|| {
-                    format!("failed to read private key from {}", path.display())
-                })?;
-                PrivateInput::Hex(data.trim().to_string())
-            }
-            (None, None, Some(pem), None) => PrivateInput::Pem(pem),
-            (None, None, None, Some(path)) => {
-                let data = fs::read_to_string(&path).with_context(|| {
-                    format!("failed to read PKCS#8 private key from {}", path.display())
-                })?;
-                PrivateInput::Pem(data)
-            }
-            _ => {
-                return Err(eyre!(
-                    "provide exactly one of --private-key-hex, --private-key-file, \
- --private-key-pem, or --private-key-pem-file when exporting SM2 keys"
-                ));
-            }
-        };
-        let private = match source {
-            PrivateInput::Hex(hex) => {
-                let key_bytes = decode_hex_fixed::<32>("SM2 private key", &hex)?;
-                Sm2PrivateKey::from_bytes(distid.clone(), &key_bytes)
-                    .wrap_err("invalid SM2 key material")?
-            }
-            PrivateInput::Pem(pem) => Sm2PrivateKey::from_pkcs8_pem(distid.clone(), pem.trim())
-                .wrap_err("invalid SM2 PKCS#8 key")?,
-        };
+        let private = load_sm2_private_key(
+            &distid,
+            self.private_key_file.as_deref(),
+            self.private_key_pem_file.as_deref(),
+        )?;
         let material = Sm2KeyMaterial::new(&private);
         if let Some(path) = &self.snippet_output {
-            fs::write(path, material.snippet.as_bytes())
+            write_new_secret_file(path, material.snippet.as_bytes())
                 .with_context(|| format!("failed to write SM2 snippet to {}", path.display()))?;
         }
         if !self.quiet {
@@ -509,9 +423,10 @@ impl Run for Sm3HashArgs {
 }
 #[derive(Args, Debug)]
 pub struct Sm4GcmSealArgs {
-    /// SM4 key (16 bytes hex).
-    #[arg(long, value_name = "HEX32")]
-    key_hex: String,
+    /// Absolute path to an owner-only file (mode 0600) holding the 16-byte SM4 key as 32 hex
+    /// digits.
+    #[arg(long, value_name = "PATH")]
+    key_file: PathBuf,
     /// GCM nonce (12 bytes hex).
     #[arg(long, value_name = "HEX24")]
     nonce_hex: String,
@@ -536,7 +451,7 @@ pub struct Sm4GcmSealArgs {
 }
 impl Run for Sm4GcmSealArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let key = decode_hex_fixed::<16>("SM4 key", &self.key_hex)?;
+        let key = load_sm4_key(&self.key_file)?;
         let nonce = decode_hex_fixed::<12>("SM4 nonce", &self.nonce_hex)?;
         let aad = if self.aad_hex.trim().is_empty() {
             Vec::new()
@@ -548,7 +463,6 @@ impl Run for Sm4GcmSealArgs {
             self.plaintext_file.as_ref(),
             "plaintext",
         )?;
-        let key = Sm4Key::new(key);
         let (ciphertext, tag) = key
             .encrypt_gcm(&nonce, &aad, &plaintext)
             .wrap_err("failed to encrypt with SM4-GCM")?;
@@ -582,9 +496,10 @@ impl Run for Sm4GcmSealArgs {
 }
 #[derive(Args, Debug)]
 pub struct Sm4GcmOpenArgs {
-    /// SM4 key (16 bytes hex).
-    #[arg(long, value_name = "HEX32")]
-    key_hex: String,
+    /// Absolute path to an owner-only file (mode 0600) holding the 16-byte SM4 key as 32 hex
+    /// digits.
+    #[arg(long, value_name = "PATH")]
+    key_file: PathBuf,
     /// GCM nonce (12 bytes hex).
     #[arg(long, value_name = "HEX24")]
     nonce_hex: String,
@@ -612,7 +527,7 @@ pub struct Sm4GcmOpenArgs {
 }
 impl Run for Sm4GcmOpenArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let key = decode_hex_fixed::<16>("SM4 key", &self.key_hex)?;
+        let key = load_sm4_key(&self.key_file)?;
         let nonce = decode_hex_fixed::<12>("SM4 nonce", &self.nonce_hex)?;
         let aad = if self.aad_hex.trim().is_empty() {
             Vec::new()
@@ -634,7 +549,6 @@ impl Run for Sm4GcmOpenArgs {
         }
         let mut tag = [0u8; 16];
         tag.copy_from_slice(&tag_bytes);
-        let key = Sm4Key::new(key);
         let plaintext = key
             .decrypt_gcm(&nonce, &aad, &ciphertext, &tag)
             .wrap_err("failed to decrypt with SM4-GCM")?;
@@ -662,9 +576,10 @@ impl Run for Sm4GcmOpenArgs {
 }
 #[derive(Args, Debug)]
 pub struct Sm4CcmSealArgs {
-    /// SM4 key (16 bytes hex).
-    #[arg(long, value_name = "HEX32")]
-    key_hex: String,
+    /// Absolute path to an owner-only file (mode 0600) holding the 16-byte SM4 key as 32 hex
+    /// digits.
+    #[arg(long, value_name = "PATH")]
+    key_file: PathBuf,
     /// CCM nonce (7–13 bytes hex).
     #[arg(long, value_name = "HEX14-26")]
     nonce_hex: String,
@@ -692,7 +607,7 @@ pub struct Sm4CcmSealArgs {
 }
 impl Run for Sm4CcmSealArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let key = decode_hex_fixed::<16>("SM4 key", &self.key_hex)?;
+        let key = load_sm4_key(&self.key_file)?;
         let nonce = decode_ccm_nonce(&self.nonce_hex)?;
         let tag_len = normalize_ccm_tag_len(self.tag_len)?;
         let aad = if self.aad_hex.trim().is_empty() {
@@ -705,7 +620,6 @@ impl Run for Sm4CcmSealArgs {
             self.plaintext_file.as_ref(),
             "plaintext",
         )?;
-        let key = Sm4Key::new(key);
         let (ciphertext, tag) = key
             .encrypt_ccm(&nonce, &aad, &plaintext, tag_len)
             .wrap_err("failed to encrypt with SM4-CCM")?;
@@ -740,9 +654,10 @@ impl Run for Sm4CcmSealArgs {
 }
 #[derive(Args, Debug)]
 pub struct Sm4CcmOpenArgs {
-    /// SM4 key (16 bytes hex).
-    #[arg(long, value_name = "HEX32")]
-    key_hex: String,
+    /// Absolute path to an owner-only file (mode 0600) holding the 16-byte SM4 key as 32 hex
+    /// digits.
+    #[arg(long, value_name = "PATH")]
+    key_file: PathBuf,
     /// CCM nonce (7–13 bytes hex).
     #[arg(long, value_name = "HEX14-26")]
     nonce_hex: String,
@@ -773,7 +688,7 @@ pub struct Sm4CcmOpenArgs {
 }
 impl Run for Sm4CcmOpenArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let key = decode_hex_fixed::<16>("SM4 key", &self.key_hex)?;
+        let key = load_sm4_key(&self.key_file)?;
         let nonce = decode_ccm_nonce(&self.nonce_hex)?;
         let aad = if self.aad_hex.trim().is_empty() {
             Vec::new()
@@ -794,7 +709,6 @@ impl Run for Sm4CcmOpenArgs {
                 "tag length mismatch: expected {expected} bytes, got {inferred_len}"
             ));
         }
-        let key = Sm4Key::new(key);
         let plaintext = key
             .decrypt_ccm(&nonce, &aad, &ciphertext, &tag)
             .wrap_err("failed to decrypt with SM4-CCM")?;
@@ -949,6 +863,37 @@ sm2_distid_default = "{distid}"
         private_key_pem = artifacts.private_key_pem.trim_end(),
         distid = artifacts.distid
     )
+}
+/// Read the SM2 private key from the one file flag that is set.
+///
+/// A private key is accepted only from an owner-only file: the argument vector of a running
+/// command is readable by every local account.
+fn load_sm2_private_key(
+    distid: &str,
+    hex_file: Option<&Path>,
+    pem_file: Option<&Path>,
+) -> Result<Sm2PrivateKey> {
+    match (hex_file, pem_file) {
+        (Some(path), None) => {
+            let key = crate::operator_key::load_hex_secret_file::<32>(path)
+                .wrap_err("invalid --private-key-file")?;
+            Sm2PrivateKey::from_bytes(distid, &key[..]).wrap_err("invalid SM2 key material")
+        }
+        (None, Some(path)) => {
+            let pem = crate::operator_key::load_secret_text_file(path)
+                .wrap_err("invalid --private-key-pem-file")?;
+            Sm2PrivateKey::from_pkcs8_pem(distid, pem.trim()).wrap_err("invalid SM2 PKCS#8 key")
+        }
+        _ => Err(eyre!(
+            "provide exactly one of --private-key-file or --private-key-pem-file"
+        )),
+    }
+}
+/// Read the SM4 key from the owner-only file that `--key-file` names.
+fn load_sm4_key(path: &Path) -> Result<Sm4Key> {
+    let key =
+        crate::operator_key::load_hex_secret_file::<16>(path).wrap_err("invalid --key-file")?;
+    Ok(Sm4Key::new(*key))
 }
 fn parse_distid(distid: Option<String>) -> Result<String> {
     let value = distid
@@ -1188,14 +1133,20 @@ mod tests {
         }
     }
     impl TryCryptoRng for FailingSm2SeedRng {}
+    /// Write `text` to a new owner-only file in `directory` and return its path.
+    fn secret_file(directory: &Path, name: &str, text: &str) -> PathBuf {
+        let path = directory.join(name);
+        crate::operator_key::write_private_test_file(&path, text.as_bytes());
+        path
+    }
     #[test]
     fn sm2_keygen_seed_produces_expected_public_key() {
+        let (_guard, directory) = crate::operator_key::private_test_directory();
+        let seed_hex = "00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF";
         let mut ctx = TestContext::new();
         let args = Sm2KeygenArgs {
             distid: Some("CN12345678901234".to_string()),
-            seed_hex: Some(
-                "00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF".into(),
-            ),
+            seed_file: Some(secret_file(&directory, "seed.hex", seed_hex)),
             output: None,
             quiet: false,
         };
@@ -1206,6 +1157,18 @@ mod tests {
         assert_eq!(
             obj.get("distid").expect("distid").as_str().expect("string"),
             "CN12345678901234"
+        );
+        let expected = Sm2PrivateKey::from_seed(
+            "CN12345678901234",
+            &hex::decode(seed_hex).expect("seed fixture"),
+        )
+        .expect("derive the key from the seed bytes");
+        assert_eq!(
+            obj.get("private_key_hex")
+                .and_then(|v| v.as_str())
+                .expect("private hex"),
+            hex::encode_upper(expected.secret_bytes()),
+            "the seed file derives the key of its seed bytes"
         );
         assert!(
             !obj.get("public_key_sec1_hex")
@@ -1234,7 +1197,7 @@ mod tests {
     fn sm2_keygen_random_reports_rng_failure() {
         let args = Sm2KeygenArgs {
             distid: Some("CN12345678901234".to_string()),
-            seed_hex: None,
+            seed_file: None,
             output: None,
             quiet: false,
         };
@@ -1248,6 +1211,108 @@ mod tests {
         assert!(message.contains("failing SM2 seed RNG"));
     }
     #[test]
+    fn secret_file_is_new_and_owner_only() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("secret");
+        write_new_secret_file(&path, b"first").expect("create the secret file");
+        assert_eq!(fs::read(&path).expect("read back"), b"first");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&path).expect("metadata").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "secret file must be owner-only");
+        }
+        let error = write_new_secret_file(&path, b"second").expect_err("an existing file is kept");
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).expect("read back"), b"first");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn secret_file_does_not_follow_a_link() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let target = dir.path().join("target");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).expect("dangling link");
+        let error =
+            write_new_secret_file(&link, b"secret").expect_err("a link is not written through");
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(!target.exists(), "nothing may be created behind the link");
+    }
+    #[test]
+    fn sm2_private_key_outputs_are_owner_only_and_never_overwritten() {
+        let (_guard, dir) = crate::operator_key::private_test_directory();
+        let seed_path = secret_file(
+            &dir,
+            "seed.hex",
+            "00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF",
+        );
+        let keygen = |path: &Path| Sm2KeygenArgs {
+            distid: Some("CN12345678901234".to_string()),
+            seed_file: Some(seed_path.clone()),
+            output: Some(path.to_path_buf()),
+            quiet: true,
+        };
+        let keygen_path = dir.join("keygen.json");
+        keygen(&keygen_path)
+            .run(&mut TestContext::new())
+            .expect("sm2 keygen");
+        let written = fs::read_to_string(&keygen_path).expect("keygen output");
+        let value: json::Value = json::from_str(&written).expect("valid JSON output");
+        let private_key_hex = value
+            .as_object()
+            .and_then(|object| object.get("private_key_hex"))
+            .and_then(|field| field.as_str())
+            .expect("private key hex")
+            .to_owned();
+        assert!(
+            keygen(&keygen_path).run(&mut TestContext::new()).is_err(),
+            "keygen must not overwrite a key file"
+        );
+        assert_eq!(fs::read_to_string(&keygen_path).expect("kept"), written);
+        let private_key_path = secret_file(&dir, "private.hex", &private_key_hex);
+
+        let import_path = dir.join("import.json");
+        Sm2ImportArgs {
+            private_key_file: Some(private_key_path.clone()),
+            private_key_pem_file: None,
+            public_key_pem: None,
+            public_key_pem_file: None,
+            distid: Some("CN12345678901234".to_string()),
+            output: Some(import_path.clone()),
+            quiet: true,
+        }
+        .run(&mut TestContext::new())
+        .expect("sm2 import");
+
+        let snippet_path = dir.join("snippet.toml");
+        Sm2ExportArgs {
+            private_key_file: Some(private_key_path),
+            private_key_pem_file: None,
+            distid: Some("CN12345678901234".to_string()),
+            snippet_output: Some(snippet_path.clone()),
+            emit_json: false,
+            quiet: true,
+        }
+        .run(&mut TestContext::new())
+        .expect("sm2 export");
+
+        for path in [&keygen_path, &import_path, &snippet_path] {
+            assert!(
+                fs::read_to_string(path)
+                    .expect("secret output")
+                    .contains("private_key"),
+                "{} holds the private key",
+                path.display()
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = fs::metadata(path).expect("metadata").permissions().mode();
+                assert_eq!(mode & 0o777, 0o600, "{} must be owner-only", path.display());
+            }
+        }
+    }
+    #[test]
     fn sm2_import_accepts_pkcs8_pem() {
         let private =
             Sm2PrivateKey::from_seed("cli-import-pem", b"cli-import-pem").expect("seeded key");
@@ -1256,12 +1321,11 @@ mod tests {
             .public_key()
             .to_public_key_pem()
             .expect("public pem");
+        let (_guard, directory) = crate::operator_key::private_test_directory();
         let mut ctx = TestContext::new();
         Sm2ImportArgs {
-            private_key_hex: None,
             private_key_file: None,
-            private_key_pem: Some(private_pem),
-            private_key_pem_file: None,
+            private_key_pem_file: Some(secret_file(&directory, "private.pem", &private_pem)),
             public_key_pem: Some(public_pem),
             public_key_pem_file: None,
             distid: Some("cli-import-pem".into()),
@@ -1288,12 +1352,11 @@ mod tests {
             .public_key()
             .to_public_key_pem()
             .expect("other public pem");
+        let (_guard, directory) = crate::operator_key::private_test_directory();
         let mut ctx = TestContext::new();
         let err = Sm2ImportArgs {
-            private_key_hex: None,
             private_key_file: None,
-            private_key_pem: Some(private_pem),
-            private_key_pem_file: None,
+            private_key_pem_file: Some(secret_file(&directory, "private.pem", &private_pem)),
             public_key_pem: Some(other_public),
             public_key_pem_file: None,
             distid: Some("cli-import-pem".into()),
@@ -1313,11 +1376,10 @@ mod tests {
         let private =
             Sm2PrivateKey::from_seed("cli-export-pem", b"cli-export-pem").expect("seeded key");
         let private_hex = hex::encode_upper(private.secret_bytes());
+        let (_guard, directory) = crate::operator_key::private_test_directory();
         let mut ctx = TestContext::new();
         Sm2ExportArgs {
-            private_key_hex: Some(private_hex),
-            private_key_file: None,
-            private_key_pem: None,
+            private_key_file: Some(secret_file(&directory, "private.hex", &private_hex)),
             private_key_pem_file: None,
             distid: Some("cli-export-pem".into()),
             snippet_output: None,
@@ -1354,12 +1416,11 @@ mod tests {
         let private =
             Sm2PrivateKey::from_seed("cli-export-pem", b"cli-export-pem").expect("seeded key");
         let private_pem = private.to_pkcs8_pem().expect("encode pem");
+        let (_guard, directory) = crate::operator_key::private_test_directory();
         let mut ctx = TestContext::new();
         Sm2ExportArgs {
-            private_key_hex: None,
             private_key_file: None,
-            private_key_pem: Some(private_pem),
-            private_key_pem_file: None,
+            private_key_pem_file: Some(secret_file(&directory, "private.pem", &private_pem)),
             distid: Some("cli-export-pem".into()),
             snippet_output: None,
             emit_json: false,
@@ -1393,12 +1454,13 @@ mod tests {
     }
     #[test]
     fn sm4_gcm_roundtrip() {
-        let key = "00112233445566778899AABBCCDDEEFF";
+        let (_guard, directory) = crate::operator_key::private_test_directory();
+        let key = secret_file(&directory, "sm4.key", "00112233445566778899AABBCCDDEEFF");
         let nonce = "0102030405060708090A0B0C";
         let plaintext_hex = "DEADBEEF";
         let mut ctx = TestContext::new();
         Sm4GcmSealArgs {
-            key_hex: key.into(),
+            key_file: key.clone(),
             nonce_hex: nonce.into(),
             aad_hex: String::new(),
             plaintext_hex: Some(plaintext_hex.into()),
@@ -1422,7 +1484,7 @@ mod tests {
             .expect("tag");
         let mut ctx_open = TestContext::new();
         Sm4GcmOpenArgs {
-            key_hex: key.into(),
+            key_file: key,
             nonce_hex: nonce.into(),
             aad_hex: String::new(),
             ciphertext_hex: Some(ciphertext_hex.into()),
@@ -1446,12 +1508,13 @@ mod tests {
     }
     #[test]
     fn sm4_ccm_roundtrip() {
-        let key = "00112233445566778899AABBCCDDEEFF";
+        let (_guard, directory) = crate::operator_key::private_test_directory();
+        let key = secret_file(&directory, "sm4.key", "00112233445566778899AABBCCDDEEFF");
         let nonce = "01020304050607";
         let plaintext_hex = "CAFEF00D";
         let mut ctx = TestContext::new();
         Sm4CcmSealArgs {
-            key_hex: key.into(),
+            key_file: key.clone(),
             nonce_hex: nonce.into(),
             aad_hex: String::new(),
             plaintext_hex: Some(plaintext_hex.into()),
@@ -1476,7 +1539,7 @@ mod tests {
             .expect("tag");
         let mut ctx_open = TestContext::new();
         Sm4CcmOpenArgs {
-            key_hex: key.into(),
+            key_file: key,
             nonce_hex: nonce.into(),
             aad_hex: String::new(),
             ciphertext_hex: Some(ciphertext_hex.into()),
@@ -1497,6 +1560,175 @@ mod tests {
                 .and_then(|v| v.as_str())
                 .expect("plaintext"),
             plaintext_hex
+        );
+    }
+    #[test]
+    fn literal_secret_flags_are_rejected_by_the_parser() {
+        use clap::Parser;
+
+        let crypto = ["iroha", "tools", "crypto"];
+        for literal in [
+            vec!["sm2", "keygen", "--seed-hex", "00"],
+            vec!["sm2", "import", "--private-key-hex", "00"],
+            vec!["sm2", "import", "--private-key-pem", "pem"],
+            vec!["sm2", "export", "--private-key-hex", "00"],
+            vec!["sm2", "export", "--private-key-pem", "pem"],
+            vec!["sm4", "gcm-seal", "--key-hex", "00", "--nonce-hex", "00"],
+            vec!["sm4", "gcm-open", "--key-hex", "00", "--nonce-hex", "00"],
+            vec!["sm4", "ccm-seal", "--key-hex", "00", "--nonce-hex", "00"],
+            vec!["sm4", "ccm-open", "--key-hex", "00", "--nonce-hex", "00"],
+        ] {
+            let error =
+                crate::Args::try_parse_from(crypto.into_iter().chain(literal.iter().copied()))
+                    .expect_err("a secret is never accepted as an argument");
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{literal:?}"
+            );
+        }
+        for file in [
+            vec!["sm2", "keygen", "--seed-file", "/secrets/seed"],
+            vec!["sm2", "import", "--private-key-file", "/secrets/sm2.hex"],
+            vec![
+                "sm2",
+                "import",
+                "--private-key-pem-file",
+                "/secrets/sm2.pem",
+            ],
+            vec!["sm2", "export", "--private-key-file", "/secrets/sm2.hex"],
+            vec![
+                "sm2",
+                "export",
+                "--private-key-pem-file",
+                "/secrets/sm2.pem",
+            ],
+            vec![
+                "sm4",
+                "gcm-seal",
+                "--key-file",
+                "/secrets/sm4",
+                "--nonce-hex",
+                "00",
+            ],
+            vec![
+                "sm4",
+                "gcm-open",
+                "--key-file",
+                "/secrets/sm4",
+                "--nonce-hex",
+                "00",
+            ],
+            vec![
+                "sm4",
+                "ccm-seal",
+                "--key-file",
+                "/secrets/sm4",
+                "--nonce-hex",
+                "00",
+            ],
+            vec![
+                "sm4",
+                "ccm-open",
+                "--key-file",
+                "/secrets/sm4",
+                "--nonce-hex",
+                "00",
+            ],
+        ] {
+            let parsed =
+                crate::Args::try_parse_from(crypto.into_iter().chain(file.iter().copied()));
+            assert!(parsed.is_ok(), "{file:?}");
+        }
+    }
+    #[test]
+    fn sm4_key_file_must_hold_exact_hex_in_owner_only_custody() {
+        let (_guard, directory) = crate::operator_key::private_test_directory();
+        let seal = |key_file: PathBuf| {
+            Sm4GcmSealArgs {
+                key_file,
+                nonce_hex: "0102030405060708090A0B0C".into(),
+                aad_hex: String::new(),
+                plaintext_hex: Some("DEADBEEF".into()),
+                plaintext_file: None,
+                ciphertext_file: None,
+                tag_file: None,
+                quiet: true,
+            }
+            .run(&mut TestContext::new())
+        };
+        let key = "00112233445566778899AABBCCDDEEFF";
+        for (name, text) in [
+            ("short.key", &key[2..]),
+            ("long.key", "00112233445566778899AABBCCDDEEFF00"),
+            ("not-hex.key", "00112233445566778899AABBCCDDEEFG"),
+            ("prefixed.key", "0x00112233445566778899AABBCCDDEEFF"),
+        ] {
+            let error =
+                seal(secret_file(&directory, name, text)).expect_err("inexact SM4 key file");
+            let report = format!("{error:#}");
+            assert!(report.contains("--key-file"), "{report}");
+            assert!(report.contains("exactly 32 hexadecimal digits"), "{report}");
+        }
+        let error = seal(PathBuf::from("sm4.key")).expect_err("a relative key path is refused");
+        assert!(format!("{error:#}").contains("--key-file"));
+        let exact = secret_file(&directory, "exact.key", key);
+        seal(exact.clone()).expect("exact owner-only SM4 key file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let link = directory.join("link.key");
+            std::os::unix::fs::symlink(&exact, &link).expect("link to the key file");
+            assert!(seal(link).is_err(), "a link to the key file is refused");
+            fs::set_permissions(&exact, fs::Permissions::from_mode(0o644))
+                .expect("loosen key file permissions");
+            let error = seal(exact).expect_err("a key file that others can read is refused");
+            assert!(format!("{error:#}").contains("mode 0400 or 0600"));
+        }
+    }
+    #[test]
+    fn sm2_secret_files_must_hold_exact_hex() {
+        let (_guard, directory) = crate::operator_key::private_test_directory();
+        let keygen = |seed_file: PathBuf| {
+            Sm2KeygenArgs {
+                distid: None,
+                seed_file: Some(seed_file),
+                output: None,
+                quiet: true,
+            }
+            .run(&mut TestContext::new())
+        };
+        for (name, text) in [
+            ("short.seed", "11".repeat(31)),
+            ("long.seed", "11".repeat(33)),
+            ("not-hex.seed", "zz".repeat(32)),
+        ] {
+            let error =
+                keygen(secret_file(&directory, name, &text)).expect_err("inexact seed file");
+            let report = format!("{error:#}");
+            assert!(report.contains("--seed-file"), "{report}");
+            assert!(report.contains("exactly 64 hexadecimal digits"), "{report}");
+        }
+        let import = |private_key_file: Option<PathBuf>| {
+            Sm2ImportArgs {
+                private_key_file,
+                private_key_pem_file: None,
+                public_key_pem: None,
+                public_key_pem_file: None,
+                distid: None,
+                output: None,
+                quiet: true,
+            }
+            .run(&mut TestContext::new())
+        };
+        let short = secret_file(&directory, "short.hex", &"11".repeat(31));
+        let error = import(Some(short)).expect_err("inexact SM2 private key file");
+        assert!(format!("{error:#}").contains("--private-key-file"));
+        let error = import(None).expect_err("an SM2 private key file is required");
+        assert!(
+            error
+                .to_string()
+                .contains("--private-key-file or --private-key-pem-file")
         );
     }
     struct TestContext {

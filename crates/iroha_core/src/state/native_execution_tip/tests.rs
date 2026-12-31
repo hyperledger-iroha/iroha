@@ -106,7 +106,7 @@ fn authenticated_root_scope_requires_native_execution_and_survives_publication()
                 send.send(retained.authenticated_root_scope()).unwrap();
             });
             (
-                receive.recv_timeout(std::time::Duration::from_secs(1)),
+                receive.recv_timeout(crate::unit_test_support::HANG_LIMIT),
                 reader,
             )
         });
@@ -695,7 +695,7 @@ fn restore_preserves_original_pool_refusal_release_and_same_source_retry() {
 }
 
 fn collect_retired_restore_owners(pool: &AllocationBudget) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + crate::unit_test_support::HANG_LIMIT;
     while pool.reserved_bytes() != 0 {
         assert!(
             std::time::Instant::now() < deadline,

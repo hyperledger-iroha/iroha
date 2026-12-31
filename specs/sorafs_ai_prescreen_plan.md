@@ -322,7 +322,9 @@ Implemented locally:
 - Torii exposes the local screening/quarantine evidence surface through
   canonical-authenticated `POST /v1/sorafs/moderation/screening-results`,
   bounded `GET /v1/sorafs/moderation/screening-results?limit=N`, and bounded
-  `GET /v1/sorafs/moderation/quarantine?limit=N`. The screening POST requires a
+  `GET /v1/sorafs/moderation/quarantine?limit=N`. These public lists omit who
+  reviewed or released a record and their notes; the operator routes return
+  them. The screening POST requires a
   non-zero idempotency key plus canonical Norito `signed_result` evidence or a
   `committee_aggregate` and its complete signed-member inventory; unsigned
   local screening JSON is rejected. Canonical-authenticated
@@ -741,7 +743,7 @@ cargo run -p sorafs_orchestrator --bin sorafs_cli -- \
   moderation honey-audit \
   --manifest-id=<hex32> \
   --honey=<digest_hex> \
-  --provider name=<alias>,provider-id=<hex32>,gateway-key=<ed25519-public-key-hex>,base-url=https://gateway.example/,stream-token=<base64>
+  --provider name=<alias>,provider-id=<hex32>,gateway-key=<ed25519-public-key-hex>,base-url=https://gateway.example/,stream-token-file=<absolute-path-of-owner-only-token-file>
 
 iroha sorafs moderation quarantine list --limit 25
 

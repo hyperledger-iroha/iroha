@@ -97,6 +97,36 @@ pub(crate) fn pause_panel_ranking<'a>(
     Ok(Some(count))
 }
 
+/// The best `limit` of `candidates` under one future pulse, in account order: the people an
+/// economic assembly may still invite. Its own domain keeps this rank independent of the
+/// rank of the same person for any body.
+pub(crate) fn assembly_pool_checked_v1(
+    network_id: &NetworkId,
+    pulse_height: u64,
+    future_beacon: &[u8; 32],
+    candidates: &[AccountId],
+    limit: usize,
+) -> Result<Vec<AccountId>, DecodeAttemptError> {
+    let snapshot = candidate_snapshot(candidates);
+    let seed = sortition::compute_seed(
+        network_id,
+        pulse_height,
+        future_beacon,
+        b"gov:parliament:economic-assembly:v1",
+    );
+    let prefix = score_prefix(
+        b"iroha:beacon-sortition:v1:parliament:economic-assembly|",
+        &seed,
+    );
+    let mut best: Vec<AccountId> =
+        ranked_indices(&snapshot, limit, |index| score(&prefix, &snapshot[index]))?
+            .into_iter()
+            .map(|index| snapshot[index].clone())
+            .collect();
+    best.sort_unstable();
+    Ok(best)
+}
+
 /// Derive the bounded body plan of [`bounded_plan_from_rankings`] while retaining original
 /// account-encoding refusals of the per-body ranking scores.
 pub(crate) fn derive_bounded_body_plan_checked_v1(

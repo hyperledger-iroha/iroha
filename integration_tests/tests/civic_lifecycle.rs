@@ -430,6 +430,8 @@ impl Town {
                             "code": (code),
                             "referendum_id": REFERENDUM,
                             "governance_attempt_id": null,
+                            "pending_pulse_slots": [],
+                            "pulse_remedy": null,
                         })
                     })
                     .collect::<Vec<_>>();

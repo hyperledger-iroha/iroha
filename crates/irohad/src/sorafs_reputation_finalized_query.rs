@@ -693,7 +693,25 @@ impl ReputationFinalizedArchiveActivationV1 {
     ///
     /// Empty bootstrap waits for genesis; every nonempty archive must authenticate its exact
     /// retained coverage through the current certified chain before it becomes visible.
+    /// A local capacity refusal (`ExecutionDeferred`) or a busy archive index keeps the gate
+    /// closed for this attempt only; the next attempt retries. Other errors fail closed.
     pub(crate) fn activation_ready(&self) -> Result<bool, ReputationFinalizedArchiveError> {
+        match self.activation_attempt() {
+            Err(
+                error @ (ReputationFinalizedArchiveError::Deferred(_)
+                | ReputationFinalizedArchiveError::IndexBusy { .. }),
+            ) => {
+                iroha_logger::warn!(
+                    %error,
+                    "SoraFS reputation archive activation waits: local refusal, retrying on the next attempt"
+                );
+                Ok(false)
+            }
+            attempt => attempt,
+        }
+    }
+
+    fn activation_attempt(&self) -> Result<bool, ReputationFinalizedArchiveError> {
         let view = self.state.query_view();
         if !std::ptr::eq(view.kura(), self.kura.as_ref()) || view.network_id() != &self.network_id {
             return Err(ReputationFinalizedArchiveError::FinalityAuthentication {

@@ -285,7 +285,7 @@ fn plain_http_delivery_completes_after_headers_without_waiting_for_eof() {
         });
         let url = Url::parse(&format!("http://{address}/hook")).expect("valid webhook url");
         let status = tokio::time::timeout(
-            Duration::from_secs(1),
+            crate::test_utils::HANG_LIMIT,
             http_post_plain(&url, address, &address.to_string(), &[], b"event"),
         )
         .await
@@ -561,7 +561,7 @@ fn delivery_worker_stops_cleanly_and_can_restart() {
             let shutdown = ShutdownSignal::new();
             let worker = super::start_delivery_worker(shutdown.clone());
             shutdown.send();
-            let exit = tokio::time::timeout(Duration::from_secs(1), worker)
+            let exit = tokio::time::timeout(crate::test_utils::HANG_LIMIT, worker)
                 .await
                 .expect("delivery worker must observe shutdown")
                 .expect("delivery worker must not panic");
@@ -2006,25 +2006,120 @@ fn webhook_delivery_guard_rejects_private_ip_literal_when_enabled() {
 }
 #[cfg(feature = "app_api_https")]
 #[test]
-fn https_delivery_dns_override_pins_vetted_domain_addresses() {
+fn https_delivery_pin_carries_the_vetted_addresses_of_the_destination() {
     let url = Url::parse("https://example.test/hook").expect("valid url");
-    let addrs = vec![
+    let addrs: Vec<SocketAddr> = vec![
         "203.0.113.10:443".parse().expect("addr"),
         "203.0.113.11:443".parse().expect("addr"),
     ];
-    let override_addrs = super::https_delivery_dns_override(&url, &addrs).expect("domain override");
-    assert_eq!(override_addrs.0, "example.test");
-    assert_eq!(override_addrs.1, addrs);
+    assert_eq!(
+        super::https_delivery_pin(&url, &addrs),
+        super::HttpsDeliveryPin::Vetted {
+            host: "example.test".to_owned(),
+            addrs: addrs.clone(),
+        }
+    );
+    // No address is vetted only when the destination policy is disabled.
+    assert_eq!(
+        super::https_delivery_pin(&url, &[]),
+        super::HttpsDeliveryPin::SystemDns
+    );
 }
 #[cfg(feature = "app_api_https")]
 #[test]
-fn https_delivery_dns_override_skips_ip_literals() {
-    let url = Url::parse("https://203.0.113.10/hook").expect("valid url");
-    let addrs = vec!["203.0.113.10:443".parse().expect("addr")];
-    assert!(
-        super::https_delivery_dns_override(&url, &addrs).is_none(),
-        "ip-literal URLs should not install a DNS override"
-    );
+fn https_delivery_resolver_answers_only_with_the_vetted_addresses() {
+    use futures_util::FutureExt as _;
+
+    let addrs: Vec<SocketAddr> = vec![
+        "203.0.113.10:443".parse().expect("addr"),
+        "203.0.113.11:443".parse().expect("addr"),
+    ];
+    let pin = || super::HttpsDeliveryPin::Vetted {
+        host: "example.test".to_owned(),
+        addrs: addrs.clone(),
+    };
+    // An answer that is ready at the first poll was given without a lookup.
+    let resolved = super::resolve_https_delivery_host(Some(pin()), "EXAMPLE.test".to_owned())
+        .now_or_never()
+        .expect("vetted addresses need no lookup")
+        .expect("the vetted host resolves");
+    assert_eq!(resolved.collect::<Vec<_>>(), addrs);
+    for (granted, host) in [(Some(pin()), "other.test"), (None, "example.test")] {
+        let error = super::resolve_https_delivery_host(granted, host.to_owned())
+            .now_or_never()
+            .expect("a refusal needs no lookup")
+            .err()
+            .expect("a host that was not vetted must not resolve");
+        assert!(error.to_string().contains("no vetted address"), "{error}");
+    }
+}
+#[cfg(feature = "app_api_https")]
+#[test]
+fn https_delivery_client_is_built_once_per_timeout_configuration() {
+    let timeouts = super::HttpTimeoutConfig::default();
+    let other_timeouts = super::HttpTimeoutConfig {
+        read: timeouts.read + Duration::from_secs(1),
+        ..timeouts
+    };
+    let mut shared = super::HttpsDeliveryClient::new();
+    for _ in 0..3 {
+        shared.for_timeouts(timeouts).expect("build webhook client");
+    }
+    assert_eq!(shared.builds, 1, "deliveries share one client");
+    for _ in 0..2 {
+        shared
+            .for_timeouts(other_timeouts)
+            .expect("build webhook client");
+    }
+    assert_eq!(shared.builds, 2, "other timeouts need one other client");
+}
+#[cfg(feature = "app_api_https")]
+#[test]
+fn https_deliveries_to_one_host_each_connect_to_their_own_vetted_address() {
+    let runtime = Runtime::new().expect("tokio runtime");
+    runtime.block_on(async {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        async fn answer_one_delivery(listener: &tokio::net::TcpListener, status: u16) {
+            let (mut socket, _) = listener.accept().await.expect("accept delivery");
+            let mut request = [0_u8; 2_048];
+            let _ = socket.read(&mut request).await.expect("read delivery");
+            let response = format!(
+                "HTTP/1.1 {status} Reply\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("write reply");
+        }
+
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind first destination");
+        let second = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind second destination");
+        let first_addr = first.local_addr().expect("first destination address");
+        let second_addr = second.local_addr().expect("second destination address");
+        // The name has no address of its own. Both deliveries go through the
+        // shared client at the same time, and each one can only reach the
+        // listener that was vetted for it.
+        let url = Url::parse("http://webhook.invalid/hook").expect("valid url");
+        let (first_addrs, second_addrs) = ([first_addr], [second_addr]);
+        let (first_status, second_status, (), ()) =
+            tokio::time::timeout(Duration::from_secs(30), async {
+                tokio::join!(
+                    super::http_post_https(&url, &first_addrs, &[], b"event"),
+                    super::http_post_https(&url, &second_addrs, &[], b"event"),
+                    answer_one_delivery(&first, 201),
+                    answer_one_delivery(&second, 202),
+                )
+            })
+            .await
+            .expect("both deliveries complete");
+        assert_eq!(first_status.expect("first delivery"), 201);
+        assert_eq!(second_status.expect("second delivery"), 202);
+    });
 }
 #[cfg(feature = "app_api_https")]
 #[test]
@@ -2058,9 +2153,7 @@ fn https_delivery_client_does_not_follow_redirects() {
                 .expect("write redirect");
         });
 
-        let client = super::webhook_https_client_builder()
-            .build()
-            .expect("build webhook client");
+        let client = super::webhook_https_client().expect("build webhook client");
         let response = client
             .post(format!("http://{source_address}/hook"))
             .body("event")

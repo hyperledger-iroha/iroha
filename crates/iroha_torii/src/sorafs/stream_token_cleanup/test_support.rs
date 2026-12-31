@@ -34,7 +34,7 @@ impl BlockingGate {
         let open = self.open.lock().unwrap();
         let (open, timeout) = self
             .wake
-            .wait_timeout_while(open, Duration::from_secs(5), |v| !*v)
+            .wait_timeout_while(open, crate::test_utils::HANG_LIMIT, |v| !*v)
             .unwrap();
         assert!(
             *open && !timeout.timed_out(),
@@ -202,7 +202,7 @@ pub fn request(nonce: &str) -> StreamTokenGatewayAdmissionRequestV1 {
 
 /// Wait a bounded duration for an actual physical call/state transition.
 pub async fn wait_until(ready: impl Fn() -> bool + Send + Sync) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
         while !ready() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }

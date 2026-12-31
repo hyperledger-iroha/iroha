@@ -572,6 +572,13 @@ where
         }
     }
 }
+#[cfg(test)]
+impl<S, A> CatalogMethodRouter<S, A> {
+    /// Mount the same layers as a catalog route in a test router.
+    pub(crate) fn into_method_router(self) -> axum::routing::MethodRouter<S> {
+        self.inner
+    }
+}
 impl CatalogMethodRouter<SharedAppState, ToriiDefaultAuthentication> {
     /// Install the exact-account `SoraCloud` command boundary before extraction.
     ///
@@ -623,12 +630,20 @@ impl CatalogMethodRouter<SharedAppState, ToriiDefaultAuthentication> {
         missing_auth_code: &'static str,
         missing_auth_message: &'static str,
     ) -> CatalogMethodRouter<SharedAppState, SealedAuthentication> {
-        let state = crate::CanonicalAccountBodyAuthState {
+        let body_read_timeout = app_state.app_api_routed_read_body_read_timeout;
+        self.authenticated_body(crate::CanonicalAccountBodyAuthState {
             app: app_state,
             max_body_bytes,
+            body_read_timeout,
             missing_auth_code,
             missing_auth_message,
-        };
+        })
+    }
+    fn authenticated_body(
+        self,
+        state: crate::CanonicalAccountBodyAuthState,
+    ) -> CatalogMethodRouter<SharedAppState, SealedAuthentication> {
+        let max_body_bytes = state.max_body_bytes;
         let layer = axum::middleware::from_fn_with_state(
             state,
             crate::enforce_canonical_account_body_authentication,
@@ -679,45 +694,35 @@ impl CatalogMethodRouter<SharedAppState, ToriiDefaultAuthentication> {
                 .layer(layer),
         }
     }
-    /// Admit, bound, and authenticate an expensive proof body before handler work.
+    /// Authenticate an expensive proof body, then admit it before handler work.
     ///
-    /// Physical body admission is outermost, canonical exact-network account
-    /// authentication follows over the retained bytes, and only then may a
-    /// handler inspect media types or decode the request.
+    /// Canonical exact-network account authentication reads the whole body under the client's
+    /// share of unverified bytes. Only then does the request take one of the few proof slots, so
+    /// a caller without an account or a slow upload holds none of them.
     #[must_use]
     pub(crate) fn authenticated_canonical_account_proof_body(
         self,
         app_state: SharedAppState,
         max_body_bytes: usize,
     ) -> CatalogMethodRouter<SharedAppState, SealedAuthentication> {
-        let auth = axum::middleware::from_fn_with_state(
-            crate::CanonicalAccountBodyAuthState {
-                app: app_state.clone(),
-                max_body_bytes,
-                missing_auth_code: "canonical_authentication_required",
-                missing_auth_message: "canonical account request authentication is required",
-            },
-            crate::enforce_canonical_account_body_authentication,
-        );
+        let body_read_timeout = app_state.proof_limits.body_read_timeout;
         let admission = axum::middleware::from_fn_with_state(
-            crate::ProofBodyAdmissionState::new(app_state, max_body_bytes),
+            app_state.clone(),
             crate::proof_body_admission_middleware,
         );
-        CatalogMethodRouter {
-            method: self.method,
-            authentication: SealedAuthentication(AuthenticationPolicy::CanonicalAccountSignature),
-            inner: self
-                .inner
-                .layer(axum::extract::DefaultBodyLimit::max(max_body_bytes))
-                .layer(auth)
-                .layer(admission),
-        }
+        self.layer(admission)
+            .authenticated_body(crate::CanonicalAccountBodyAuthState {
+                app: app_state,
+                max_body_bytes,
+                body_read_timeout,
+                missing_auth_code: "canonical_authentication_required",
+                missing_auth_message: "canonical account request authentication is required",
+            })
     }
-    /// Admit a verified-source body before authentication and compilation.
+    /// Authenticate a verified-source body, then admit it before compilation.
     ///
-    /// The outer admission layer owns one complete compiler slot before polling
-    /// the body, enforces an absolute body-read deadline, and hands that exact
-    /// slot to the blocking compiler worker after canonical authentication.
+    /// The request takes one complete compiler slot after its account and body are verified and
+    /// hands that exact slot to the blocking compiler worker.
     #[cfg(feature = "app_api")]
     #[must_use]
     pub(crate) fn authenticated_canonical_account_verified_source_body(
@@ -725,28 +730,19 @@ impl CatalogMethodRouter<SharedAppState, ToriiDefaultAuthentication> {
         app_state: SharedAppState,
         max_body_bytes: usize,
     ) -> CatalogMethodRouter<SharedAppState, SealedAuthentication> {
-        let auth = axum::middleware::from_fn_with_state(
-            crate::CanonicalAccountBodyAuthState {
-                app: app_state.clone(),
-                max_body_bytes,
-                missing_auth_code: "canonical_authentication_required",
-                missing_auth_message: "canonical account request authentication is required",
-            },
-            crate::enforce_canonical_account_body_authentication,
-        );
+        let body_read_timeout = app_state.verified_source_body_read_timeout;
         let admission = axum::middleware::from_fn_with_state(
-            app_state,
+            app_state.clone(),
             crate::verified_source_body_admission_middleware,
         );
-        CatalogMethodRouter {
-            method: self.method,
-            authentication: SealedAuthentication(AuthenticationPolicy::CanonicalAccountSignature),
-            inner: self
-                .inner
-                .layer(axum::extract::DefaultBodyLimit::max(max_body_bytes))
-                .layer(auth)
-                .layer(admission),
-        }
+        self.layer(admission)
+            .authenticated_body(crate::CanonicalAccountBodyAuthState {
+                app: app_state,
+                max_body_bytes,
+                body_read_timeout,
+                missing_auth_code: "canonical_authentication_required",
+                missing_auth_message: "canonical account request authentication is required",
+            })
     }
     /// Apply exact operator authentication and the `SoraNet` collector guard before body decoding.
     ///

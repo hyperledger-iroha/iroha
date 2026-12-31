@@ -2271,7 +2271,7 @@ mod tests {
             let rows: Vec<_> = (0..n)
                 .map(|i: u32| {
                     let value = (!(256..512).contains(&i) && i % 3 != 1).then_some(i);
-                    (u64::from(i), value, i % 2 == 0)
+                    (u64::from(i), value, i.is_multiple_of(2))
                 })
                 .collect();
             let mut bytes = vec![ADAPTIVE_TAG_NCB];

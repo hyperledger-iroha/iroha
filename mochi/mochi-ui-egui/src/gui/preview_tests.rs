@@ -33,6 +33,8 @@ struct Renderer {
     size: Vec2,
     pixels_per_point: f32,
     time: f64,
+    /// Input for the next frame only.
+    events: Vec<egui::Event>,
 }
 
 impl Renderer {
@@ -47,6 +49,7 @@ impl Renderer {
             size: Vec2::new(1280.0, 840.0),
             pixels_per_point: 2.0,
             time: 100.0,
+            events: Vec::new(),
         }
     }
 
@@ -55,6 +58,7 @@ impl Renderer {
         let mut input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
             time: Some(self.time),
+            events: std::mem::take(&mut self.events),
             ..Default::default()
         };
         input
@@ -161,6 +165,28 @@ fn sample(texture: &ColorImage, uv: Pos2) -> [f32; 4] {
     })
 }
 
+/// Twice the signed area of `a`, `b` and `c`.
+fn edge(a: Vec2, b: Vec2, c: Vec2) -> f32 {
+    (c.x - a.x) * (b.y - a.y) - (c.y - a.y) * (b.x - a.x)
+}
+
+/// Whether `center` lies inside the edge from `a` to `b` of a triangle with this signed area.
+/// The edge is always measured in the same direction, so two triangles that share it claim each
+/// pixel exactly once and translucent quads show no seam.
+fn inside(a: Vec2, b: Vec2, center: Vec2, area: f32) -> bool {
+    let swapped = (b.x, b.y) < (a.x, a.y);
+    let side = if swapped {
+        edge(b, a, center)
+    } else {
+        edge(a, b, center)
+    };
+    if (area > 0.0) == swapped {
+        side < 0.0
+    } else {
+        side >= 0.0
+    }
+}
+
 fn rasterize(
     pixels: &mut [[f32; 4]],
     width: usize,
@@ -171,7 +197,6 @@ fn rasterize(
     texture: Option<&ColorImage>,
 ) {
     let points = vertices.map(|vertex| vertex.pos.to_vec2() * scale);
-    let edge = |a: Vec2, b: Vec2, c: Vec2| (c.x - a.x) * (b.y - a.y) - (c.y - a.y) * (b.x - a.x);
     let area = edge(points[0], points[1], points[2]);
     if area.abs() < f32::EPSILON {
         return;
@@ -214,14 +239,17 @@ fn rasterize(
             {
                 continue;
             }
+            if !(inside(points[1], points[2], center, area)
+                && inside(points[2], points[0], center, area)
+                && inside(points[0], points[1], center, area))
+            {
+                continue;
+            }
             let weights = [
                 edge(points[1], points[2], center) / area,
                 edge(points[2], points[0], center) / area,
                 edge(points[0], points[1], center) / area,
             ];
-            if weights.iter().any(|weight| *weight < -1e-4) {
-                continue;
-            }
             let mut source: [f32; 4] = std::array::from_fn(|channel| {
                 (0..3)
                     .map(|index| colors[index][channel] * weights[index])
@@ -483,6 +511,7 @@ fn fixture_observations(desktop: &mut Desktop, network: &ManagedNetwork, xor: &s
         &page(StateQueryKind::AssetDefinitions, definitions),
     ));
     desktop.page = Some(page(StateQueryKind::Accounts, accounts));
+    desktop.state_read = Some(StateQueryKind::Accounts);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -550,6 +579,74 @@ fn fixture_observations(desktop: &mut Desktop, network: &ManagedNetwork, xor: &s
 }
 
 /// A validator's newest block for the Home cards; the hash is a fixture, like the blocks.
+/// A plausible supervisor log with every level and a continuation line.
+fn fixture_log() -> String {
+    let mut log = String::new();
+    for second in 0..36 {
+        let (level, text) = match second {
+            9 => (" WARN", "torii: request took 1.4 s\n    path: /v1/query"),
+            21 => (
+                "ERROR",
+                "kura: could not append block 7\n    caused by: disk full",
+            ),
+            second if second % 5 == 0 => ("DEBUG", "sumeragi: view is unchanged"),
+            _ => (" INFO", "irohad: validator 1 is ready"),
+        };
+        log.push_str(&format!(
+            "2026-12-30T04:00:{second:02}.000000Z {level} {text}\n"
+        ));
+    }
+    log
+}
+
+#[test]
+fn a_translucent_quad_paints_each_pixel_once() {
+    let corners = [
+        Pos2::new(1.0, 1.0),
+        Pos2::new(9.0, 1.0),
+        Pos2::new(9.0, 9.0),
+        Pos2::new(1.0, 9.0),
+    ]
+    .map(|pos| egui::epaint::Vertex {
+        pos,
+        uv: Pos2::ZERO,
+        color: Color32::from_black_alpha(100),
+    });
+    let mut pixels = vec![[1.0_f32; 4]; 100];
+    // The corner order differs between the two triangles, as it does in egui's own meshes.
+    for [a, b, c] in [[0, 1, 2], [3, 0, 2]] {
+        rasterize(
+            &mut pixels,
+            10,
+            10,
+            Rect::from_min_size(Pos2::ZERO, Vec2::splat(10.0)),
+            1.0,
+            [&corners[a], &corners[b], &corners[c]],
+            None,
+        );
+    }
+    let covered = pixels[5 * 10 + 5];
+    assert!(covered[0] < 1.0);
+    for y in 0..10 {
+        for x in 0..10 {
+            let expected = if (1..9).contains(&x) && (1..9).contains(&y) {
+                covered
+            } else {
+                [1.0; 4]
+            };
+            // Interpolated weights differ in the last bits; a second blend differs by a third.
+            let actual = pixels[y * 10 + x];
+            assert!(
+                actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(actual, expected)| (actual - expected).abs() < 1e-4),
+                "pixel {x},{y}: {actual:?} is not {expected:?}"
+            );
+        }
+    }
+}
+
 fn fixture_tip(height: u64) -> home::TipObservation {
     use iroha_data_model::prelude::{Hash, HashOf};
     Ok(Some(mochi_core::state::BlockTip {
@@ -587,6 +684,25 @@ fn offline_workspace_previews() {
     desktop.quick.kind = accounts::QuickKind::NewToken;
     desktop.quick.token.name = "Coffee".into();
     desktop.quick.token.label = "coffee".into();
+    // Frames here are never polled, so background reads are staged as already finished.
+    desktop.saved_deployments = Some(Ok(Vec::new()));
+    let project = desktop
+        .workspace
+        .as_ref()
+        .unwrap()
+        .project_path()
+        .to_owned();
+    desktop.project_contracts = Some(
+        ["coffee.ko", "contracts/shop.ko", "contracts/Musubi.toml"]
+            .map(|name| project.join(name))
+            .into(),
+    );
+    desktop.logs = fixture_log();
+    desktop.logs_view.read = Some((None, Instant::now()));
+    // The fixture observations all arrive at once; spread them like a running network's.
+    for (age, line) in (0_u64..).zip(desktop.activity.iter_mut().rev()) {
+        line.at_ms = line.at_ms.saturating_sub(age * 7_000);
+    }
     for (theme, name, size) in [
         (Theme::Light, "light", Vec2::new(1280.0, 840.0)),
         (Theme::Dark, "dark", Vec2::new(920.0, 620.0)),
@@ -595,7 +711,7 @@ fn offline_workspace_previews() {
         renderer.size = size;
         renderer.pixels_per_point = 1.0;
         desktop.brand = brand::Brand::load(&renderer.context);
-        for view in [View::Home, View::Accounts, View::Endpoints, View::Composer] {
+        for view in View::ALL {
             desktop.view = view;
             renderer.capture(
                 &mut desktop,
@@ -603,6 +719,61 @@ fn offline_workspace_previews() {
             );
         }
     }
+    desktop.view = View::Home;
+    desktop.brand = brand::Brand::load(&light.context);
+    desktop.jump = Some(jump::Jump::default());
+    light.capture(&mut desktop, &out.join("jump.ppm"));
+    // Typed into the open list, which already has the keyboard.
+    light.events = vec![egui::Event::Text("co".into())];
+    light.capture(&mut desktop, &out.join("jump-typed.ppm"));
+    desktop.jump = None;
+    desktop.error = Some(
+        "validator 2 stopped before it was ready\nexit status: 1\ncannot bind 127.0.0.1:8081: address already in use".into(),
+    );
+    light.capture(&mut desktop, &out.join("error.ppm"));
+    desktop.error = None;
+    // The same environment stopped, as a returning developer finds it.
+    let selected = desktop.selected.as_mut().unwrap();
+    selected.phase = ManagedPhase::Stopped;
+    selected.running = 0;
+    let running = std::mem::take(&mut selected.validators);
+    for view in [
+        View::Home,
+        View::Accounts,
+        View::Transactions,
+        View::Contracts,
+        View::State,
+    ] {
+        desktop.view = view;
+        desktop.brand = brand::Brand::load(&light.context);
+        light.capture(
+            &mut desktop,
+            &out.join(format!("stopped-{}.ppm", view.label())),
+        );
+    }
+    desktop.view = View::Home;
+    desktop.busy = true;
+    desktop.foreground = true;
+    desktop.working = "Starting";
+    desktop.starting = Some("original".into());
+    desktop.busy_since = Instant::now().checked_sub(Duration::from_secs(14)).unwrap();
+    light.capture(&mut desktop, &out.join("starting.ppm"));
+    desktop.busy = false;
+    desktop.starting = None;
+    // Nothing selected, but this workspace already has an environment.
+    let selected = desktop.selected.take();
+    let ledger = desktop.ledger.take();
+    let blocks = std::mem::take(&mut desktop.blocks_feed);
+    light.capture(&mut desktop, &out.join("returning.ppm"));
+    desktop.view = View::Blocks;
+    light.capture(&mut desktop, &out.join("unselected-Blocks.ppm"));
+    desktop.blocks_feed = blocks;
+    desktop.ledger = ledger;
+    desktop.selected = selected;
+    let selected = desktop.selected.as_mut().unwrap();
+    selected.phase = ManagedPhase::Ready;
+    selected.running = running.len();
+    selected.validators = running;
     // Keep the same observed environment across the source, proof and receipt steps.
     // Reading saved journals in a fixture frame would disable controls until a poll.
     desktop.saved_deployments = Some(Ok(Vec::new()));
@@ -1270,7 +1441,7 @@ fn live_walkthrough_with_a_real_generation() {
         settle(&mut desktop);
         desktop.query = kind;
         desktop.page = None;
-        desktop.fetch_state(false);
+        desktop.fetch_state(false, true);
         assert!(
             wait_until(&mut desktop, Duration::from_secs(30), |desktop| {
                 desktop.page.is_some() || desktop.error.is_some()

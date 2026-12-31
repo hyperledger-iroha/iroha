@@ -1663,7 +1663,10 @@ those APIs use the canonical `Executable::Instructions` wire tag.
 The `@iroha/iroha-js/nexus-app` browser export contains no native binding or
 `node:` imports. It retains bounded transport and hashing; transaction building,
 Connect account admission, and account-dependent finalization require the Node
-runtime with the native account owner. Supplying `toriiBaseUrl` gives
+runtime with the native account owner. If the native account codec cannot load
+or verify its binding, account validation propagates `ERR_IROHA_NATIVE_BINDING`
+with the original `nativeStatus`. Check the binding before asking the wallet
+to supply a different account or signing key. Supplying `toriiBaseUrl` gives
 the facade a bounded Fetch-based pipeline submit/status client; applications
 may instead inject `toriiClient` and `transactionCodec`. Torii response bodies
 are capped at 64 KiB, submission requests time out after 15 seconds, polling
@@ -4837,8 +4840,10 @@ lowercase hexadecimal digits.
 
 Each signed GET checks the Norito header, schema, checksum, alignment,
 height field, network and requested IDs before returning the original
-`Buffer` (32 KiB maximum). The private participation read also checks
-the account. An alias works only for the signing key's own account.
+`Buffer` (32 KiB maximum). The facility and private participation reads also
+check the account. Both responses are private. The facility response ends
+with the signing account's outstanding claimable amount as a u64 in minor
+units. Keep these bytes out of shared caches and logs. An alias works only for the signing key's own account.
 For a delegated signing key, set `canonicalAuth.accountId` to the
 account's exact I105 address. Keep the reply private.
 

@@ -18,7 +18,7 @@
 //!   from evictable reports. Per-tenant live-reference shards retain that
 //!   receipt only while at least one matching attachment remains stored.
 use crate::{
-    NoritoQuery, routing::MaybeTelemetry, utils::NORITO_MIME_TYPE,
+    NoritoQuery, blocking_lane::BlockingLane, routing::MaybeTelemetry, utils::NORITO_MIME_TYPE,
     zk1::parse_tags as parse_zk1_tags,
 };
 use axum::{extract::Path as AxumPath, http::StatusCode, response::IntoResponse};
@@ -847,6 +847,17 @@ fn attachment_store_write_lock() -> parking_lot::RwLockWriteGuard<'static, ()> {
     ATTACHMENT_STORE_GATE
         .get_or_init(|| RwLock::new(()))
         .write()
+}
+/// Every store operation runs here: the store lock is held over many file reads and syncs.
+pub(super) static STORE_LANE: BlockingLane = BlockingLane::new(8);
+/// Answer a request with one synchronous store operation.
+async fn answer_from_store(
+    operation: impl FnOnce() -> axum::response::Response + Send + 'static,
+) -> axum::response::Response {
+    STORE_LANE.run(operation).await.unwrap_or_else(|error| {
+        error!(%error, "attachment store operation did not finish");
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    })
 }
 fn ensure_prover_processing_dirs_durable(id: &str, include_live: bool) -> std::io::Result<()> {
     let base = base_dir();
@@ -3787,7 +3798,30 @@ async fn handle_post_attachment_inner(
         let h = iroha_crypto::Hash::new(&sanitized_body);
         hex::encode::<[u8; 32]>(h.into())
     };
-    let _guard = quota_lock().lock().await;
+    let guard = quota_lock().lock().await;
+    answer_from_store(move || {
+        let _guard = guard;
+        store_attachment(
+            &tenant,
+            id,
+            declared_type,
+            sanitized_summary,
+            &sanitized_body,
+            zk1_tags,
+        )
+    })
+    .await
+}
+/// Commit one sanitized attachment and evict what its quotas require.
+fn store_attachment(
+    tenant: &AttachmentTenant,
+    id: String,
+    declared_type: Option<String>,
+    sanitized_summary: SanitizerSummary,
+    sanitized_body: &[u8],
+    zk1_tags: Option<Vec<String>>,
+) -> axum::response::Response {
+    let stored_size = sanitized_body.len() as u64;
     let _store_guard = attachment_store_write_lock();
     if let Err(error) = prepare_attachment_mutation_locked() {
         warn!(
@@ -3801,7 +3835,7 @@ async fn handle_post_attachment_inner(
         )
             .into_response();
     }
-    let previous_meta = match try_load_meta(&tenant, &id) {
+    let previous_meta = match try_load_meta(tenant, &id) {
         Ok(previous_meta) => previous_meta,
         Err(error) => {
             warn!(
@@ -3817,7 +3851,7 @@ async fn handle_post_attachment_inner(
                 .into_response();
         }
     };
-    let eviction_ids = match plan_attachment_quota_admission(&tenant, &id, stored_size) {
+    let eviction_ids = match plan_attachment_quota_admission(tenant, &id, stored_size) {
         Ok(Some(eviction_ids)) => eviction_ids,
         Ok(None) => {
             warn!(
@@ -3845,7 +3879,7 @@ async fn handle_post_attachment_inner(
                 .into_response();
         }
     };
-    let sha256 = Sha256::digest(&sanitized_body);
+    let sha256 = Sha256::digest(sanitized_body);
     let hashes = AttachmentHashes {
         blake2b_256: id.clone(),
         sha256: hex::encode(sha256),
@@ -3870,24 +3904,25 @@ async fn handle_post_attachment_inner(
         zk1_tags,
     };
     if let Some(previous_meta) = &previous_meta {
-        let previous_body =
-            match read_bounded_attachment_regular_file(&bin_path(&tenant, &id), previous_meta.size)
-            {
-                Ok(body) => body,
-                Err(error) => {
-                    warn!(
-                        tenant = tenant.as_str(),
-                        attachment_id = %id,
-                        %error,
-                        "rejecting attachment: existing replacement body is not recoverable"
-                    );
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "existing attachment is not recoverable".to_string(),
-                    )
-                        .into_response();
-                }
-            };
+        let previous_body = match read_bounded_attachment_regular_file(
+            &bin_path(tenant, &id),
+            previous_meta.size,
+        ) {
+            Ok(body) => body,
+            Err(error) => {
+                warn!(
+                    tenant = tenant.as_str(),
+                    attachment_id = %id,
+                    %error,
+                    "rejecting attachment: existing replacement body is not recoverable"
+                );
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "existing attachment is not recoverable".to_string(),
+                )
+                    .into_response();
+            }
+        };
         if let Err(error) = validate_attachment_body_contract(previous_meta, &previous_body) {
             warn!(
                 tenant = tenant.as_str(),
@@ -3922,7 +3957,7 @@ async fn handle_post_attachment_inner(
         )
             .into_response();
     }
-    if let Err(e) = persist_body(&tenant, &id, &sanitized_body) {
+    if let Err(e) = persist_body(tenant, &id, sanitized_body) {
         if let Err(error) = recover_attachment_quota_transaction() {
             warn!(
                 tenant = tenant.as_str(),
@@ -3937,7 +3972,7 @@ async fn handle_post_attachment_inner(
         )
             .into_response();
     }
-    if let Err(e) = save_meta(&tenant, &meta) {
+    if let Err(e) = save_meta(tenant, &meta) {
         if let Err(error) = recover_attachment_quota_transaction() {
             warn!(
                 tenant = tenant.as_str(),
@@ -4036,14 +4071,16 @@ pub struct AttachmentListQuery {
     pub ids_only: Option<bool>,
 }
 /// GET /v1/zk/attachments with filters
-#[expect(
-    clippy::unused_async,
-    reason = "HTTP handlers retain a Future interface for route registration and shared async callers"
-)]
 pub async fn handle_list_attachments_filtered(
     tenant: AttachmentTenant,
     NoritoQuery(q): NoritoQuery<AttachmentListQuery>,
 ) -> impl IntoResponse {
+    answer_from_store(move || list_attachments(&tenant, &q)).await
+}
+fn list_attachments(
+    tenant: &AttachmentTenant,
+    q: &AttachmentListQuery,
+) -> axum::response::Response {
     let _store_guard = attachment_store_read_lock();
     let mut metas: Vec<AttachmentMeta> = Vec::new();
     let mut scanned = 0_u64;
@@ -4057,7 +4094,7 @@ pub async fn handle_list_attachments_filtered(
         };
         vec![clean]
     } else {
-        match try_list_all_ids(&tenant) {
+        match try_list_all_ids(tenant) {
             Ok(ids) => ids,
             Err(error) => {
                 warn!(
@@ -4084,7 +4121,7 @@ pub async fn handle_list_attachments_filtered(
             )
                 .into_response();
         }
-        let meta = match try_load_meta(&tenant, &id) {
+        let meta = match try_load_meta(tenant, &id) {
             Ok(Some(meta)) => meta,
             Ok(None) => continue,
             Err(error) => {
@@ -4152,14 +4189,16 @@ pub async fn handle_list_attachments_filtered(
         .unwrap()
 }
 /// GET /v1/zk/attachments/count — return number of attachments matching filters
-#[expect(
-    clippy::unused_async,
-    reason = "HTTP handlers retain a Future interface for route registration and shared async callers"
-)]
 pub async fn handle_count_attachments(
     tenant: AttachmentTenant,
     NoritoQuery(q): NoritoQuery<AttachmentListQuery>,
 ) -> impl IntoResponse {
+    answer_from_store(move || count_attachments(&tenant, &q)).await
+}
+fn count_attachments(
+    tenant: &AttachmentTenant,
+    q: &AttachmentListQuery,
+) -> axum::response::Response {
     let _store_guard = attachment_store_read_lock();
     let mut count = 0u64;
     let mut scanned = 0_u64;
@@ -4173,7 +4212,7 @@ pub async fn handle_count_attachments(
         };
         vec![clean]
     } else {
-        match try_list_all_ids(&tenant) {
+        match try_list_all_ids(tenant) {
             Ok(ids) => ids,
             Err(error) => {
                 warn!(
@@ -4200,7 +4239,7 @@ pub async fn handle_count_attachments(
             )
                 .into_response();
         }
-        let meta = match try_load_meta(&tenant, &id) {
+        let meta = match try_load_meta(tenant, &id) {
             Ok(Some(meta)) => meta,
             Ok(None) => continue,
             Err(error) => {
@@ -4283,43 +4322,18 @@ async fn handle_get_attachment_inner(
         )
             .into_response();
     };
-    let store_guard = attachment_store_read_lock();
-    let meta = match try_load_meta(&tenant, &clean) {
-        Ok(Some(meta)) => meta,
-        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+    let read = {
+        let (tenant, id) = (tenant.clone(), clean.clone());
+        STORE_LANE.run(move || read_attachment(&tenant, &id)).await
+    };
+    let (meta, bytes) = match read {
+        Ok(Ok(attachment)) => attachment,
+        Ok(Err(status)) => return status.into_response(),
         Err(error) => {
-            warn!(
-                tenant = tenant.as_str(),
-                attachment_id = %clean,
-                %error,
-                "failed to load attachment metadata"
-            );
+            error!(%error, "attachment store operation did not finish");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
-    let max_bytes = u64::try_from(max_bytes_cfg()).unwrap_or(u64::MAX);
-    let bytes = match read_bounded_attachment_regular_file(&bin_path(&tenant, &clean), max_bytes) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            warn!(
-                tenant = tenant.as_str(),
-                attachment_id = %clean,
-                %error,
-                "failed to load attachment body referenced by persisted metadata"
-            );
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    };
-    if let Err(error) = validate_attachment_body_contract(&meta, &bytes) {
-        warn!(
-            tenant = tenant.as_str(),
-            attachment_id = %clean,
-            %error,
-            "attachment body does not match persisted metadata"
-        );
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    }
-    drop(store_guard);
     if !needs_export_sanitization(&meta) {
         return axum::response::Response::builder()
             .header(axum::http::header::CONTENT_TYPE, meta.content_type)
@@ -4365,6 +4379,49 @@ async fn handle_get_attachment_inner(
         .body(axum::body::Body::from(sanitized.sanitized_body))
         .unwrap()
 }
+/// Read one stored attachment and check its body against its metadata.
+fn read_attachment(
+    tenant: &AttachmentTenant,
+    id: &str,
+) -> Result<(AttachmentMeta, Vec<u8>), StatusCode> {
+    let _store_guard = attachment_store_read_lock();
+    let meta = match try_load_meta(tenant, id) {
+        Ok(Some(meta)) => meta,
+        Ok(None) => return Err(StatusCode::NOT_FOUND),
+        Err(error) => {
+            warn!(
+                tenant = tenant.as_str(),
+                attachment_id = %id,
+                %error,
+                "failed to load attachment metadata"
+            );
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+    let max_bytes = u64::try_from(max_bytes_cfg()).unwrap_or(u64::MAX);
+    let bytes = match read_bounded_attachment_regular_file(&bin_path(tenant, id), max_bytes) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            warn!(
+                tenant = tenant.as_str(),
+                attachment_id = %id,
+                %error,
+                "failed to load attachment body referenced by persisted metadata"
+            );
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+    if let Err(error) = validate_attachment_body_contract(&meta, &bytes) {
+        warn!(
+            tenant = tenant.as_str(),
+            attachment_id = %id,
+            %error,
+            "attachment body does not match persisted metadata"
+        );
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    Ok((meta, bytes))
+}
 /// DELETE /v1/zk/attachments/{id} — delete an attachment and its metadata.
 pub async fn handle_delete_attachment(
     tenant: AttachmentTenant,
@@ -4377,12 +4434,19 @@ pub async fn handle_delete_attachment(
         )
             .into_response();
     };
-    let _guard = quota_lock().lock().await;
+    let guard = quota_lock().lock().await;
+    answer_from_store(move || {
+        let _guard = guard;
+        delete_attachment(&tenant, &clean)
+    })
+    .await
+}
+fn delete_attachment(tenant: &AttachmentTenant, id: &str) -> axum::response::Response {
     let _store_guard = attachment_store_write_lock();
     if let Err(error) = prepare_attachment_mutation_locked() {
         warn!(
             tenant = tenant.as_str(),
-            attachment_id = %clean,
+            attachment_id = %id,
             %error,
             "failed to recover attachment persistence before deletion"
         );
@@ -4392,15 +4456,14 @@ pub async fn handle_delete_attachment(
         )
             .into_response();
     }
-    let existed = match path_entry_exists(&meta_path(&tenant, &clean)).and_then(|metadata_exists| {
-        path_entry_exists(&bin_path(&tenant, &clean))
-            .map(|body_exists| metadata_exists || body_exists)
+    let existed = match path_entry_exists(&meta_path(tenant, id)).and_then(|metadata_exists| {
+        path_entry_exists(&bin_path(tenant, id)).map(|body_exists| metadata_exists || body_exists)
     }) {
         Ok(existed) => existed,
         Err(error) => {
             warn!(
                 tenant = tenant.as_str(),
-                attachment_id = %clean,
+                attachment_id = %id,
                 %error,
                 "failed to inspect attachment before deletion"
             );
@@ -4411,10 +4474,10 @@ pub async fn handle_delete_attachment(
                 .into_response();
         }
     };
-    if let Err(error) = delete_attachment_files(&tenant, &clean) {
+    if let Err(error) = delete_attachment_files(tenant, id) {
         warn!(
             tenant = tenant.as_str(),
-            attachment_id = %clean,
+            attachment_id = %id,
             %error,
             "failed to delete attachment safely"
         );
@@ -4472,10 +4535,19 @@ async fn collect_expired_attachments_once(
     shutdown: &ShutdownSignal,
     ttl: Duration,
 ) -> std::io::Result<()> {
-    let _guard = tokio::select! {
+    let guard = tokio::select! {
         () = shutdown.receive() => return Ok(()),
         guard = quota_lock().lock() => guard,
     };
+    let shutdown = shutdown.clone();
+    STORE_LANE
+        .run(move || {
+            let _guard = guard;
+            collect_expired_attachments(&shutdown, ttl)
+        })
+        .await?
+}
+fn collect_expired_attachments(shutdown: &ShutdownSignal, ttl: Duration) -> std::io::Result<()> {
     let _store_guard = attachment_store_write_lock();
     prepare_attachment_mutation_locked()?;
     let root = attachments_root_dir();

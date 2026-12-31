@@ -225,7 +225,7 @@ async fn mcp_jsonrpc_authenticated_cancellation_stops_exact_live_call() {
     );
     assert!(read_body_bytes(cancellation).await.is_empty());
 
-    let cancelled = tokio::time::timeout(Duration::from_secs(2), live_call)
+    let cancelled = tokio::time::timeout(iroha_torii::test_utils::HANG_LIMIT, live_call)
         .await
         .expect("single cancellation reaches the registered request")
         .expect("live request task joins");

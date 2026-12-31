@@ -15,7 +15,11 @@ import dataclasses
 import hashlib
 import importlib.util
 import json
+import os
+import signal
+import subprocess
 import sys
+import time
 from fractions import Fraction
 from pathlib import Path
 
@@ -660,6 +664,33 @@ def test_failed_operator_read_never_echoes_signing_inputs(tmp_path, monkeypatch)
     assert "marker" not in str(error.value)
 
 
+def test_load_accounts_pass_the_seed_in_an_owner_only_file_and_remove_it(tmp_path, monkeypatch):
+    net = gate.GateNetwork(tmp_path, {"kagami": Path("kagami")}, 4, 1, 17000, 18000)
+    network_id = tmp_path / "network_id"
+    network_id.write_text("fixture-network\n")
+    client = tmp_path / "client.toml"
+    client.write_text(
+        f'chain = "fixture-chain"\nnetwork_id_file = {json.dumps(str(network_id))}\n'
+        "\n[account]\nchain_discriminant = 753\n"
+    )
+    monkeypatch.setattr(gate.GateNetwork, "client_config", lambda self, index: client)
+    seed_hex = hashlib.sha256(b"scaling-accounts:pair-secret").hexdigest()
+    seen = {}
+
+    def run(command, **kwargs):
+        seed_file = Path(command[command.index("--seed-file") + 1])
+        seen.update(command=command, path=seed_file, mode=seed_file.stat().st_mode & 0o777, text=seed_file.read_text())
+        return gate.subprocess.CompletedProcess(command, 1, "", "")
+
+    monkeypatch.setattr(gate.subprocess, "run", run)
+    with pytest.raises(gate.GateError):
+        net.load_accounts(2, "pair-secret")
+    assert seen["path"].is_absolute() and seen["path"].parent == tmp_path
+    assert seen["mode"] == 0o600 and seen["text"] == seed_hex + "\n"
+    assert "--seed-hex" not in seen["command"] and seed_hex not in seen["command"]
+    assert not seen["path"].exists()
+
+
 def test_run_does_not_hide_startup_retries_or_publish_timed_out_arguments(tmp_path, monkeypatch):
     plan = options()
     ledger = gate.evidence_budget(plan, gate.worker_static_files())
@@ -719,6 +750,220 @@ def test_gate_separates_private_pair_material_from_workload_and_evidence(tmp_pat
     report = b"".join(path.read_bytes() for path in out.rglob("*") if path.is_file())
     assert b"credential-marker" not in report and b"retained-state" not in report
     assert all(seed.encode() not in report for seed in seeds)
+
+
+# A gate process whose first run has written private files and then waits, as a run waits for
+# its load. Arguments: the gate script, the report directory, the directory private files are
+# created in, and how long stopping the validators takes.
+TERMINATED_GATE = """
+import importlib.util
+import sys
+import time
+from pathlib import Path
+
+script, out, scratch, stop_seconds = sys.argv[1:5]
+spec = importlib.util.spec_from_file_location("sumeragi_scaling_gate_terminated", script)
+gate = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = gate
+spec.loader.exec_module(gate)
+gate.tempfile.tempdir = scratch
+gate.soak.port_free = lambda _: True
+gate.soak.resolve_bins = lambda _: {"iroha3d": Path(scratch).parent / "executable"}
+
+
+def generate(net):
+    gate.write_private(net.net_dir / "credential", "credential-marker")
+    gate.write_private(net.run_dir / "accounts.seed", "seed-marker")
+    print(f"ready {net.run_dir}", flush=True)
+    time.sleep(120)
+
+
+def stop_all(net):
+    print("stopping", flush=True)
+    time.sleep(float(stop_seconds))
+    print("stopped", flush=True)
+
+
+gate.GateNetwork.generate = generate
+gate.GateNetwork.stop_all = stop_all
+sys.exit(gate.main(["--out", out, "--pairs", "2", "--seed-namespace", "public"]))
+"""
+
+
+def line_after(child, prefix):
+    """The rest of the gate's next output line that starts with ``prefix``."""
+    for line in child.stdout:
+        if line.startswith(prefix):
+            return line[len(prefix) :].strip()
+    pytest.fail(f"the gate ended before printing {prefix!r}")
+
+
+def terminated_gate(tmp_path, stop_seconds, signals):
+    """Run ``TERMINATED_GATE`` and send it ``signals``: the first while its run waits, every
+    later one while its cleanup stops the validators. Returns the exit status, the runtime
+    directory of the interrupted run and the output that followed the first signal."""
+    scratch = tmp_path / "private"
+    scratch.mkdir()
+    (tmp_path / "executable").write_bytes(b"test file only")
+    command = [sys.executable, "-B", "-c", TERMINATED_GATE, str(SCRIPT), str(tmp_path / "evidence"), str(scratch)]
+    child = subprocess.Popen(command + [str(stop_seconds)], stdout=subprocess.PIPE, text=True)
+    try:
+        runtime = Path(line_after(child, "ready "))
+        assert (runtime / "accounts.seed").read_text() == "seed-marker"
+        child.send_signal(signals[0])
+        if signals[1:]:
+            line_after(child, "stopping")
+            for later in signals[1:]:
+                child.send_signal(later)
+        rest = child.stdout.read()
+        return child.wait(timeout=60), runtime, rest
+    finally:
+        child.kill()
+        child.wait()
+        child.stdout.close()
+
+
+@pytest.mark.parametrize("signum", gate.Termination.SIGNALS)
+def test_terminated_gate_removes_its_private_files_and_reports_the_signal(tmp_path, signum):
+    status, runtime, _ = terminated_gate(tmp_path, 0, [signum])
+    assert status == 128 + signum
+    assert not runtime.exists() and list((tmp_path / "private").iterdir()) == []
+    left = b"".join(path.read_bytes() for path in tmp_path.rglob("*") if path.is_file())
+    assert b"credential-marker" not in left and b"seed-marker" not in left
+    # The interrupted run is not recorded, no second run starts and no verdict is written.
+    assert not list((tmp_path / "evidence").rglob("run.json"))
+    assert not (tmp_path / "evidence" / "verdict.json").exists()
+    assert len(list((tmp_path / "evidence" / "runs").iterdir())) == 1
+
+
+@pytest.mark.parametrize("signum", gate.Termination.SIGNALS)
+def test_later_termination_signals_do_not_interrupt_the_cleanup(tmp_path, signum):
+    status, runtime, rest = terminated_gate(tmp_path, 1, [signum, *gate.Termination.SIGNALS])
+    assert status == 128 + signum
+    assert "stopped" in rest
+    assert not runtime.exists() and list((tmp_path / "private").iterdir()) == []
+
+
+@pytest.fixture
+def termination_signals():
+    """Handlers that fail the test, in place of the default action that would end pytest,
+    when a termination signal arrives outside the gate's own handler."""
+
+    def unexpected(signum, _frame):
+        raise AssertionError(f"signal {signum} was not handled by the gate")
+
+    previous = {signum: signal.signal(signum, unexpected) for signum in gate.Termination.SIGNALS}
+    yield unexpected
+    for signum, handler in previous.items():
+        signal.signal(signum, handler)
+
+
+def signal_this_process(signum):
+    """Deliver ``signum`` to this process and wait for a handler that raises."""
+    os.kill(os.getpid(), signum)
+    time.sleep(30)
+
+
+@pytest.mark.parametrize("signum", gate.Termination.SIGNALS)
+def test_first_termination_signal_exits_and_the_handlers_are_restored(termination_signals, signum):
+    cleaned = False
+    with pytest.raises(SystemExit) as exit_:
+        with gate.Termination() as termination:
+            assert all(signal.getsignal(each) != termination_signals for each in gate.Termination.SIGNALS)
+            try:
+                signal_this_process(signum)
+            finally:
+                # The cleanup of the run: no further termination signal may raise inside it.
+                for later in gate.Termination.SIGNALS:
+                    os.kill(os.getpid(), later)
+                time.sleep(0.05)
+                cleaned = True
+    assert exit_.value.code == 128 + signum and termination.signum == signum and cleaned
+    assert all(signal.getsignal(each) == termination_signals for each in gate.Termination.SIGNALS)
+
+
+def test_a_termination_signal_ignored_on_entry_stays_ignored(termination_signals):
+    ignored, handled = gate.Termination.SIGNALS[-1], gate.Termination.SIGNALS[0]
+    signal.signal(ignored, signal.SIG_IGN)
+    with gate.Termination() as termination:
+        assert signal.getsignal(ignored) == signal.SIG_IGN
+        os.kill(os.getpid(), ignored)
+        time.sleep(0.05)
+        assert termination.signum is None
+        if handled != ignored:
+            assert signal.getsignal(handled) not in (termination_signals, signal.SIG_IGN, signal.SIG_DFL)
+    assert signal.getsignal(ignored) == signal.SIG_IGN
+
+
+def test_protected_directory_is_removed_at_exit_only_after_a_termination_signal(tmp_path, termination_signals):
+    runtime, released, untouched = (tmp_path / name for name in ("runtime", "released", "untouched"))
+    for directory in (runtime, released, untouched):
+        gate.write_private(directory / "net" / "key", "credential-marker")
+    with gate.Termination() as termination:
+        termination.protect(untouched)
+    assert (untouched / "net" / "key").is_file()
+    with pytest.raises(SystemExit):
+        with gate.Termination() as termination:
+            termination.protect(runtime)
+            termination.protect(released)
+            termination.release(released)
+            signal_this_process(signal.SIGTERM)
+    assert not runtime.exists()
+    assert (released / "net" / "key").is_file() and (untouched / "net" / "key").is_file()
+
+
+def test_runtime_directory_is_removed_when_the_signal_interrupts_its_removal(tmp_path, monkeypatch, termination_signals):
+    out = tmp_path / "evidence"
+    scratch = tmp_path / "private"
+    scratch.mkdir()
+    monkeypatch.setattr(gate.tempfile, "tempdir", str(scratch))
+    monkeypatch.setattr(gate.soak, "port_free", lambda _: True)
+    stub = tmp_path / "executable"
+    stub.write_bytes(b"test file only")
+    monkeypatch.setattr(gate.soak, "resolve_bins", lambda _: {"iroha3d": stub})
+
+    def generate(net):
+        gate.write_private(net.net_dir / "credential", "credential-marker")
+        raise RuntimeError("the run fails and removes its runtime directory")
+
+    monkeypatch.setattr(gate.GateNetwork, "generate", generate)
+    remove = gate.shutil.rmtree
+    removals = []
+
+    def rmtree(path, *args, **kwargs):
+        removals.append(path)
+        if len(removals) == 1:
+            signal_this_process(signal.SIGTERM)
+        remove(path, *args, **kwargs)
+
+    monkeypatch.setattr(gate.shutil, "rmtree", rmtree)
+    with pytest.raises(SystemExit) as exit_:
+        gate.main(["--out", str(out), "--pairs", "2", "--seed-namespace", "public"])
+    assert exit_.value.code == 128 + signal.SIGTERM
+    assert len(removals) == 2 and removals[0] == removals[1] and removals[0].parent == scratch.resolve()
+    assert list(scratch.iterdir()) == []
+
+
+def test_no_run_starts_after_a_termination_signal_when_the_cleanup_fails(tmp_path, monkeypatch, termination_signals):
+    stub = tmp_path / "executable"
+    stub.write_bytes(b"test file only")
+    monkeypatch.setattr(gate.soak, "resolve_bins", lambda _: {"iroha3d": stub})
+    runs = []
+
+    def run_one(*args):
+        runs.append(args)
+        try:
+            signal_this_process(signal.SIGTERM)
+        finally:
+            raise gate.GateError("the cleanup failed")
+
+    monkeypatch.setattr(gate, "run_one", run_one)
+    with pytest.raises(SystemExit) as exit_:
+        gate.main(["--out", str(tmp_path / "evidence"), "--pairs", "2", "--seed-namespace", "public"])
+    assert exit_.value.code == 128 + signal.SIGTERM
+    assert len(runs) == 1
+    assert not (tmp_path / "evidence" / "verdict.json").exists()
+    assert signal.getsignal(signal.SIGTERM) == termination_signals
 
 
 def test_lane_readiness_rejects_malformed_record():

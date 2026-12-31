@@ -31,7 +31,7 @@ fn state_block_orders_block_hashes_before_world() {
         let _ = block_tx.send(());
     });
     start_rx
-        .recv_timeout(Duration::from_millis(200))
+        .recv_timeout(crate::unit_test_support::HANG_LIMIT)
         .expect("block thread did not start");
     thread::sleep(Duration::from_millis(10));
     let (world_tx, world_rx) = mpsc::channel();
@@ -40,9 +40,11 @@ fn state_block_orders_block_hashes_before_world() {
         let _view = state_for_world.world.view();
         let _ = world_tx.send(());
     });
-    let world_ready = world_rx.recv_timeout(Duration::from_millis(500)).is_ok();
+    let world_ready = world_rx
+        .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+        .is_ok();
     drop(block_hashes_view);
-    let _ = block_rx.recv_timeout(Duration::from_secs(1));
+    let _ = block_rx.recv_timeout(crate::unit_test_support::HANG_LIMIT);
     let _ = block_thread.join();
     let _ = world_thread.join();
     assert!(

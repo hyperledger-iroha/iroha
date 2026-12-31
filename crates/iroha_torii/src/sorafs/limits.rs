@@ -95,7 +95,9 @@ impl ActionLimiter {
         })
     }
     fn allow(&self, subject: &[u8; 32]) -> bool {
-        let now = Instant::now();
+        self.allow_at(subject, Instant::now())
+    }
+    fn allow_at(&self, subject: &[u8; 32], now: Instant) -> bool {
         if let Some(mut window) = self.buckets.get_mut(subject) {
             return self.consume(&mut window, now);
         }
@@ -313,7 +315,6 @@ fn limiter_from_window(window: SorafsQuotaWindow) -> Option<Arc<ActionLimiter>> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::thread;
     #[test]
     fn quota_allows_within_window() {
         let enforcer = SorafsQuotaEnforcer {
@@ -343,10 +344,11 @@ mod tests {
     fn quota_resets_after_window() {
         let limiter = ActionLimiter::new(Duration::from_millis(50), 1).unwrap();
         let provider = [2u8; 32];
-        assert!(limiter.allow(&provider));
-        assert!(!limiter.allow(&provider));
-        thread::sleep(Duration::from_millis(60));
-        assert!(limiter.allow(&provider));
+        let start = Instant::now();
+        let window = Duration::from_millis(50);
+        assert!(limiter.allow_at(&provider, start));
+        assert!(!limiter.allow_at(&provider, start + window));
+        assert!(limiter.allow_at(&provider, start + window + Duration::from_millis(1)));
     }
     #[test]
     fn unlimited_enforcer_never_blocks() {

@@ -1,4 +1,4 @@
-//! One batch of the projected affine BGV equations at a 50-bit prime.
+//! One projected affine BGV decryption equation at a 50-bit prime.
 //! The caller constrains the ternary indicators and signed bounds,
 //! and binds the canonical residue passed between batches.
 
@@ -6,9 +6,8 @@ use iroha_zkp_vole::{field::Gf256, quicksilver::ConstraintSystem};
 use zeroize::Zeroizing;
 
 use super::{
-    super::{
-        arithmetic::{nibble, reduction_bindings, remainder, sextet, window},
-        execution::machine::add,
+    super::arithmetic::{
+        ResidueSum, nibble, reduction_bindings, remainder, sextet, sum_bindings, window,
     },
     relation::Weights,
 };
@@ -16,23 +15,18 @@ use super::{
 const WIDTH: usize = 50;
 const ACCUMULATOR: usize = 61;
 const RECORDS: usize = 128;
-const ERROR_BITS: usize = 6;
 const PHASE_BITS: usize = 64;
-const RECORD_BITS: usize = 2 + ERROR_BITS + PHASE_BITS;
+const RECORD_BITS: usize = 2 + PHASE_BITS;
 
-/// A signed error uses one sextet. A phase uses ten unsigned sextets
-/// followed by a signed nibble. Each pair of digit bits uses one binding.
-pub(super) const fn bindings(phase: bool) -> usize {
-    let digits = if phase { 11 } else { 0 };
-    let pairs = if phase { PHASE_BITS / 2 } else { 0 };
-    ACCUMULATOR * (1 + RECORDS * (2 + digits))
-        + RECORDS * (ERROR_BITS / 2 + pairs)
-        + reduction_bindings(ACCUMULATOR)
-}
+/// Each record contributes a ternary secret and a signed phase in eleven
+/// digits. Each pair of phase bits binds one product for digit selection.
+pub(super) const BINDINGS: usize = sum_bindings(2 + RECORDS * 12, WIDTH)
+    + RECORDS * (PHASE_BITS / 2)
+    + reduction_bindings(ACCUMULATOR);
 
-/// Add the public constant and the weighted secret, error and optional phase
-/// to the incoming residue. Each record has two ternary indicators followed
-/// by 6-bit and 64-bit two's-complement values.
+/// Add the public constant and weighted secret and phase to the incoming
+/// residue. Each record starts with the +1 and −1 secret indicators followed
+/// by the 64 little-endian bits of the two's-complement phase.
 pub(super) fn accumulate<C: ConstraintSystem<Field = Gf256>>(
     cs: &mut C,
     bind: &mut impl FnMut(&mut C, C::Value) -> C::Value,
@@ -45,53 +39,39 @@ pub(super) fn accumulate<C: ConstraintSystem<Field = Gf256>>(
         || terms.len() != RECORDS * RECORD_BITS
         || !(1_u64 << (WIDTH - 1)..1_u64 << WIDTH).contains(&q)
         || weights.constant >= q
-        || weights
-            .secret
-            .iter()
-            .chain(&weights.error)
-            .chain(weights.phase.iter().flatten())
-            .any(|&w| w >= q)
+        || weights.secret.iter().chain(&weights.phase).any(|&w| w >= q)
     {
         cs.constrain(cs.bit(true));
         return Zeroizing::new(vec![cs.bit(false); WIDTH]);
     }
 
-    // With phase there are at most 2 + 128 * 13 residues below q. Their
-    // unreduced sum fits in 61 bits, so the final carries can be discarded.
-    let mut incoming = Zeroizing::new(vec![cs.bit(false); ACCUMULATOR]);
-    incoming[..WIDTH].copy_from_slice(previous);
-    let mut term = Zeroizing::new(vec![cs.bit(false); ACCUMULATOR]);
+    // Start with the prior residue and the public constant. Every leaf
+    // fits in WIDTH bits. Pairwise merging retains the top carry at each level.
+    let mut sum = ResidueSum::new();
+    sum.push(cs, bind, previous);
+    let mut term = Zeroizing::new(vec![cs.bit(false); WIDTH]);
     for (i, dst) in term[..WIDTH].iter_mut().enumerate() {
         *dst = cs.bit(weights.constant & (1 << i) != 0);
     }
-    let mut sum = add(cs, bind, &incoming, &term, false);
+    sum.push(cs, bind, &term);
     for (i, record) in terms.chunks_exact(RECORD_BITS).enumerate() {
         let secret = weights.secret[i];
         window(cs, &record[..2], secret, (q - secret) % q, q, &mut term);
-        sum = add(cs, bind, &sum[..ACCUMULATOR], &term, false);
-        let (error, rest) = record[2..].split_at(ERROR_BITS);
-        let phase = weights.phase.as_ref().map(|w| (w[i], rest));
-        for (mut low, bits) in std::iter::once((weights.error[i], error)).chain(phase) {
-            for (j, digit) in bits.chunks(6).enumerate() {
-                if digit.len() == 4 {
-                    nibble(cs, bind, digit, low, q, true, &mut term);
-                } else {
-                    sextet(
-                        cs,
-                        bind,
-                        digit,
-                        low,
-                        q,
-                        6 * (j + 1) == bits.len(),
-                        &mut term,
-                    );
-                }
-                sum = add(cs, bind, &sum[..ACCUMULATOR], &term, false);
-                low = 64 * low % q;
-            }
+        sum.push(cs, bind, &term);
+        let mut weight = weights.phase[i];
+        // The first 60 bits are unsigned base-64 digits. Only the high
+        // nibble contains the sign bit of the phase.
+        let mut digits = record[2..].chunks_exact(6);
+        for digit in &mut digits {
+            sextet(cs, bind, digit, weight, q, false, &mut term);
+            sum.push(cs, bind, &term);
+            weight = 64 * weight % q;
         }
+        nibble(cs, bind, digits.remainder(), weight, q, true, &mut term);
+        sum.push(cs, bind, &term);
     }
-    remainder(cs, bind, q, &sum[..ACCUMULATOR])
+    let total = sum.finish(cs, bind);
+    remainder(cs, bind, q, &total)
 }
 
 #[cfg(test)]
@@ -115,7 +95,7 @@ mod tests {
             &incoming,
             terms,
         );
-        assert_eq!(count, bindings(weights.phase.is_some()));
+        assert_eq!(count, BINDINGS);
         assert_eq!(trace.constraints, 0);
         assert!(!trace.invalid);
         assert_eq!(residue.len(), WIDTH);
@@ -128,27 +108,22 @@ mod tests {
     }
 
     #[test]
-    fn signed_limits_and_all_error_values_match_integer_dot_products() {
+    fn signed_phase_limits_and_ternary_secrets_match_integer_dot_products() {
         let profile = BgvCandidate::AffineF257.review_parameters().unwrap();
-        assert_eq!(bindings(false), 17_273);
-        assert_eq!(bindings(true), 107_257);
+        assert_eq!(BINDINGS, 83_692);
         for q in profile.main_primes {
             let modulus = i128::from(q);
-            let mut weights = Weights {
+            let weights = Weights {
                 prime: q,
                 constant: q - 1,
                 secret: std::array::from_fn(|i| q - 1 - i as u64 * 123_457),
-                error: std::array::from_fn(|i| (i as u64 + 1) * 65_537),
-                phase: None,
+                phase: std::array::from_fn(|i| q - 1 - i as u64 * 987_653),
             };
-            let phase = std::array::from_fn(|i| q - 1 - i as u64 * 987_653);
             let mut terms = vec![false; RECORDS * RECORD_BITS];
             let previous = q - 2;
-            let mut key_sum = i128::from(previous + weights.constant);
-            let mut phase_sum = 0;
+            let mut sum = i128::from(previous + weights.constant);
             for (i, record) in terms.chunks_exact_mut(RECORD_BITS).enumerate() {
                 let secret = [1_i128, -1, 0][i % 3];
-                let error = (i % 64) as i128 - 32;
                 let value = [
                     i128::from(i64::MIN),
                     i128::from(i64::MAX),
@@ -156,27 +131,20 @@ mod tests {
                     0,
                     1,
                     0x1234_5678_9abc_def0,
-                ][i % 6];
+                    -(1_i128 << 60),
+                    (1_i128 << 60) - 1,
+                ][i % 8];
                 record[0] = secret == 1;
                 record[1] = secret == -1;
-                for (j, bit) in record[2..8].iter_mut().enumerate() {
-                    *bit = error >> j & 1 != 0;
-                }
-                for (j, bit) in record[8..].iter_mut().enumerate() {
+                for (j, bit) in record[2..].iter_mut().enumerate() {
                     *bit = value >> j & 1 != 0;
                 }
-                key_sum +=
-                    secret * i128::from(weights.secret[i]) + error * i128::from(weights.error[i]);
-                phase_sum += value.rem_euclid(modulus) * i128::from(phase[i]);
+                sum += secret * i128::from(weights.secret[i])
+                    + value.rem_euclid(modulus) * i128::from(weights.phase[i]);
             }
             assert_eq!(
                 i128::from(evaluate(&weights, previous, &terms)),
-                key_sum.rem_euclid(modulus)
-            );
-            weights.phase = Some(phase);
-            assert_eq!(
-                i128::from(evaluate(&weights, previous, &terms)),
-                (key_sum + phase_sum).rem_euclid(modulus)
+                sum.rem_euclid(modulus)
             );
         }
     }
@@ -204,16 +172,19 @@ mod tests {
                         q - mask[n + index - j]
                     }
                 }),
-                error: [0; RECORDS],
-                phase: None,
+                phase: std::array::from_fn(|i| if offset + i == index { q - 1 } else { 0 }),
             };
             for (i, record) in terms.chunks_exact_mut(RECORD_BITS).enumerate() {
                 record[0] = native[offset + i] == 1;
                 record[1] = native[offset + i] == q - 1;
+                let phase = ((offset + i) as u64).wrapping_sub(n as u64);
+                for (j, bit) in record[2..].iter_mut().enumerate() {
+                    *bit = phase >> j & 1 != 0;
+                }
             }
             previous = evaluate(&weights, previous, &terms);
         }
-        assert_eq!(previous, (product[index] + q - 1) % q);
+        assert_eq!(previous, (product[index] + q - 1 + (n - index) as u64) % q);
     }
 
     #[test]
@@ -223,25 +194,23 @@ mod tests {
             .unwrap()
             .main_primes[0];
         let len = RECORDS * RECORD_BITS;
-        for (prime, constant, secret, error, phase, previous, terms) in [
-            (1 << 48, 0, 0, 0, 0, WIDTH, len),
-            (1 << 50, 0, 0, 0, 0, WIDTH, len),
-            (q, q, 0, 0, 0, WIDTH, len),
-            (q, 0, q, 0, 0, WIDTH, len),
-            (q, 0, 0, q, 0, WIDTH, len),
-            (q, 0, 0, 0, q, WIDTH, len),
-            (q, 0, 0, 0, 0, WIDTH - 1, len),
-            (q, 0, 0, 0, 0, WIDTH + 1, len),
-            (q, 0, 0, 0, 0, WIDTH, len - 1),
-            (q, 0, 0, 0, 0, WIDTH, len + 1),
+        for (prime, constant, secret, phase, previous, terms) in [
+            (1 << 48, 0, 0, 0, WIDTH, len),
+            (1 << 50, 0, 0, 0, WIDTH, len),
+            (q, q, 0, 0, WIDTH, len),
+            (q, 0, q, 0, WIDTH, len),
+            (q, 0, 0, q, WIDTH, len),
+            (q, 0, 0, 0, WIDTH - 1, len),
+            (q, 0, 0, 0, WIDTH + 1, len),
+            (q, 0, 0, 0, WIDTH, len - 1),
+            (q, 0, 0, 0, WIDTH, len + 1),
         ] {
             let mut trace = Trace::empty(0);
             let weights = Weights {
                 prime,
                 constant,
                 secret: [secret; RECORDS],
-                error: [error; RECORDS],
-                phase: Some([phase; RECORDS]),
+                phase: [phase; RECORDS],
             };
             let residue = accumulate(
                 &mut trace,

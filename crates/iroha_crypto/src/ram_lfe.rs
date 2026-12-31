@@ -62,6 +62,7 @@ pub use bgv_affine::{
     RamLfeBgvAffineFunctionErrorV1, RamLfeBgvAffineFunctionV1, RamLfeBgvAffineInputV1,
     RamLfeBgvAffineOpeningKeyV1, RamLfeBgvAffineOpeningWitnessV1, RamLfeBgvAffinePlanV1,
     RamLfeBgvAffineProgramV1, RamLfeBgvAffineProverV1, RamLfeBgvAffineResultV1,
+    RamLfeBgvAffineSanitizerV1,
 };
 pub use bgv_input::{RamLfeBgvInputErrorV1, RamLfeBgvPackedInputV1};
 pub use bgv_nonlinear::{
@@ -189,8 +190,14 @@ fn weak_resolver_secret(secret: &[u8]) -> bool {
 /// Clones share one allocation so passing configuration into a runtime does not leave additional
 /// secret copies in memory. The allocation is zeroized when its final owner is dropped, and debug
 /// formatting never exposes its contents.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct RamLfeSecret(Arc<Zeroizing<Vec<u8>>>);
+impl PartialEq for RamLfeSecret {
+    fn eq(&self, other: &Self) -> bool {
+        crate::constant_time_eq(self.0.as_slice(), other.0.as_slice())
+    }
+}
+impl Eq for RamLfeSecret {}
 impl RamLfeSecret {
     /// Generate a fresh 256-bit resolver secret using operating-system entropy.
     ///
