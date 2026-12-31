@@ -901,7 +901,7 @@ let transfer = TransferRequest(
     ttlMs: 60_000
 )
 let envelope = try sdk.buildSignedTransfer(transfer: transfer, signingKey: signingKey)
-try await sdk.submit(envelope: envelope)
+// Use submit(envelope:) only if you skip submitAndWait below.
 
 // Interleave canonical instruction frames and deployed-contract calls in one
 // atomic transaction. All items share the signed gas limit.
@@ -937,6 +937,38 @@ sdk.submitAndWait(envelope: envelope) { result in
 Executable batches must be non-empty. Contract-call entries require a positive
 signature-bound gas limit and an exact lowercase V1 Bech32m contract address;
 invalid payloads are rejected before signing.
+
+### Review a transfer fee before submission
+
+For an Ed25519 account, pass the existing wallet keypair and the network's
+signing context. The canonical credentials authenticate the quote request.
+Start with empty charge limits. Preparation contacts the quote endpoint only.
+
+```swift
+let sender = try keypair.accountId()
+let payments = IrohaSDK(
+    baseURL: toriiURL,
+    localSigningContext: ToriiLocalSigningContext(networkId: networkId),
+    canonicalRequestAuth: ToriiCanonicalRequestAuth(
+        accountId: sender, privateKey: keypair.privateKeyBytes
+    )
+)
+let draft = TransferRequest(
+    networkId: networkId, authority: sender, assetDefinitionId: asset,
+    quantity: "1.23", destination: recipient,
+    feePayment: .authority(chargeLimits: [], gasLimit: 1_000), ttlMs: 60_000
+)
+let prepared = try await payments.prepareTransfer(draft, keypair: keypair)
+```
+
+Show the payer from `prepared.quote.intent` and all `prepared.chargeLimits`.
+These limits are signed maxima. Check ledger balances for the actual debit.
+After confirmation, persist `prepared.hashHex` and submit the exact signed bytes
+with `try await payments.submitAndWait(envelope: prepared.envelope)`.
+If the outcome is uncertain, look up the original hash with
+`try await payments.collections.getTransactionStatus(hashHex: prepared.hashHex)`.
+A timeout or missing status alone does not justify another payment.
+Ask for confirmation again if a new quote is needed.
 
 ### Cancel an asset lock with an exact state precondition
 

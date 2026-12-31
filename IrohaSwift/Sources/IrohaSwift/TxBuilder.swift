@@ -222,6 +222,17 @@ public struct TransferRequest: Sendable {
     }
 }
 
+/// An Ed25519 transfer ready for review. Preparing it does not submit it to Torii.
+public struct PreparedTransfer: Sendable {
+    /// Submit exactly these bytes after confirmation, or retain them to reconcile a timeout.
+    public let envelope: SignedTransactionEnvelope
+    /// The validated fee decision, including the payer and the observed ledger state.
+    public let quote: FeeQuoteResponse
+    /// Signed maxima in the fee assets, not a receipt for the eventual debit.
+    public var chargeLimits: [FeeChargeLimit] { quote.intent.chargeLimits }
+    public var hashHex: String { envelope.hashHex }
+}
+
 public struct MintRequest {
     public let networkId: NetworkId
     public let authority: String
@@ -951,6 +962,39 @@ public final class IrohaSDK: @unchecked Sendable {
     /// or detached signing. Its instruction, memo, fee intent, TTL and nonce match signed transfer wire.
     public static func buildTransferPayload(transfer: TransferRequest, creationTimeMs: UInt64) throws -> Data {
         try SwiftTransactionEncoder.transferPayload(transfer: transfer, creationTimeMs: creationTimeMs)
+    }
+
+    /// Quote fees and sign a transfer without submitting it. The configured canonical
+    /// credentials authenticate the quote request. The keypair signs the transaction.
+    /// Use an empty charge limit list for the draft. After review, call
+    /// `submitAndWait(envelope:)` with the returned envelope. A new quote requires new review.
+    public func prepareTransfer(_ transfer: TransferRequest, keypair: Keypair) async throws -> PreparedTransfer {
+        let client = try collections
+        guard client.localSigningContext?.networkId == transfer.networkId else {
+            throw ToriiClientError.invalidPayload("Transfer requires a matching local signing network.")
+        }
+        guard let auth = client.canonicalRequestAuth else {
+            throw ToriiClientError.invalidPayload("Transfer fee quotation requires canonical request authentication.")
+        }
+        let prefix = try AccountAddress.inspectI105NetworkPrefix(transfer.authority).chainDiscriminant
+        let quantity = try KotodamaQuantity(transfer.quantity).canonicalString
+        guard quantity != "0" else {
+            throw ToriiClientError.invalidPayload("Transfer quantity must be positive.")
+        }
+        let creationTimeMs = makeCreationTimeMs()
+        let result = try await InstructionTransactionV1.quotedEnvelope(
+            draftFeePayment: transfer.feePayment, client: client, transactionKey: keypair,
+            canonicalAuth: auth, chainDiscriminant: prefix
+        ) { fee in
+            let request = TransferRequest(
+                networkId: transfer.networkId, authority: transfer.authority,
+                assetDefinitionId: transfer.assetDefinitionId, quantity: quantity,
+                destination: transfer.destination, description: transfer.description,
+                feePayment: fee, ttlMs: transfer.ttlMs, nonce: transfer.nonce
+            )
+            return try Self.buildTransferPayload(transfer: request, creationTimeMs: creationTimeMs)
+        }
+        return PreparedTransfer(envelope: result.envelope, quote: result.quote)
     }
 
     /// Build a signed transfer with its canonical native instruction and exact memo metadata.
