@@ -360,6 +360,48 @@ fn a_trusted_proxy_has_its_own_limit_and_leaves_direct_connections_a_reserve() {
     assert!(admission.try_acquire(proxy).is_some());
 }
 #[test]
+fn socket_admission_counts_one_ipv6_prefix_as_one_source_except_a_listed_proxy() {
+    let limit = |count| NonZeroUsize::new(count).expect("non-zero limit");
+    let address = |text: &str| text.parse::<IpAddr>().expect("address");
+    let admission = SocketAdmission::with_trusted_proxies(
+        limit(8),
+        limit(1),
+        limit(2),
+        Arc::new(crate::limits::parse_cidrs(&[
+            "2001:db8:1:2::5/128".to_owned()
+        ])),
+    );
+    let held = admission
+        .try_acquire(address("2001:db8:1:2::1"))
+        .expect("the first address of a prefix is admitted");
+    assert!(
+        admission
+            .try_acquire(address("2001:db8:1:2:ffff::9"))
+            .is_none(),
+        "every address of one /64 is the same source"
+    );
+    let other = admission
+        .try_acquire(address("2001:db8:1:3::1"))
+        .expect("another prefix is another source");
+    // A proxy inside that prefix is the one address its list names, with its own limit.
+    let proxy = address("2001:db8:1:2::5");
+    let proxied: Vec<_> = (0..2)
+        .map(|_| admission.try_acquire(proxy).expect("a proxy socket"))
+        .collect();
+    assert!(admission.try_acquire(proxy).is_none(), "the proxy's limit");
+    drop(held);
+    assert!(
+        admission
+            .try_acquire(address("2001:db8:1:2:ffff::9"))
+            .is_some(),
+        "a released socket serves another address of the prefix"
+    );
+    drop((other, proxied));
+    let state = admission.state.lock();
+    assert_eq!(state.active, 0);
+    assert!(state.active_by_ip.is_empty());
+}
+#[test]
 fn refused_sockets_are_reported_at_once_and_then_as_a_count() {
     let mut refused = RefusedSockets::default();
     let start = Instant::now();

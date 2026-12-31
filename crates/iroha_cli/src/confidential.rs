@@ -6,7 +6,7 @@ use eyre::{Context, Result};
 use hex::encode as hex_encode;
 use iroha_crypto::{ConfidentialKeyset, derive_keyset_from_slice};
 use rand::{rand_core::TryCryptoRng, rngs::SysRng};
-use std::{fs, path::PathBuf};
+use std::path::PathBuf;
 use zeroize::Zeroizing;
 /// Confidential CLI subcommands.
 #[derive(Subcommand, Debug)]
@@ -28,10 +28,11 @@ impl Run for Command {
 /// Arguments for the `create-keys` command.
 #[derive(clap::Args, Debug)]
 pub struct CreateKeysArgs {
-    /// 32-byte spend key in hex (if omitted, a random key is generated).
-    #[arg(long, value_name = "HEX32")]
-    seed_hex: Option<String>,
-    /// Write the derived keyset JSON to a file.
+    /// Absolute path to an owner-only file (mode 0600) holding the 32-byte spend key as 64 hex
+    /// digits (if omitted, a random key is generated).
+    #[arg(long, value_name = "PATH")]
+    seed_file: Option<PathBuf>,
+    /// Write the derived keyset JSON, spend key included, to a new owner-only file.
     #[arg(long, value_name = "PATH")]
     output: Option<PathBuf>,
     /// Do not print the generated JSON to stdout.
@@ -43,9 +44,10 @@ impl CreateKeysArgs {
         self.parse_seed_with_rng(&mut SysRng)
     }
     fn parse_seed_with_rng<R: TryCryptoRng>(&self, rng: &mut R) -> Result<([u8; 32], bool)> {
-        if let Some(seed_hex) = &self.seed_hex {
-            let bytes = parse_hex_32(seed_hex)?;
-            Ok((bytes, false))
+        if let Some(path) = &self.seed_file {
+            let seed = crate::operator_key::load_hex_secret_file::<32>(path)
+                .wrap_err("invalid --seed-file")?;
+            Ok((*seed, false))
         } else {
             let mut seed = [0_u8; 32];
             rng.try_fill_bytes(&mut seed).map_err(|error| {
@@ -65,7 +67,7 @@ impl Run for CreateKeysArgs {
         let json_string =
             norito::json::to_json_pretty(&json).map_err(|err| eyre::eyre!(err.to_string()))?;
         if let Some(path) = &self.output {
-            fs::write(path, json_string.as_bytes())
+            crate::crypto::write_new_secret_file(path, json_string.as_bytes())
                 .with_context(|| format!("failed to write keyset JSON to {}", path.display()))?;
             context.println(format!(
                 "Wrote confidential keyset JSON to {}",
@@ -140,16 +142,6 @@ fn render_keyset_json(keyset: &ConfidentialKeyset, random_generated: bool) -> no
     ])
     .expect("static entries")
 }
-fn parse_hex_32(hex_str: &str) -> Result<[u8; 32]> {
-    let trimmed = hex_str.trim();
-    let without_prefix = trimmed.strip_prefix("0x").unwrap_or(trimmed);
-    let bytes =
-        hex::decode(without_prefix).with_context(|| format!("invalid hex string: {hex_str}"))?;
-    let bytes: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| eyre::eyre!("expected 32 bytes, got {}", without_prefix.len() / 2))?;
-    Ok(bytes)
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,10 +179,11 @@ mod tests {
         }
     }
     impl TryCryptoRng for FailingConfidentialSeedRng {}
-    #[test]
-    fn parse_hex_32_rejects_invalid_length() {
-        let err = parse_hex_32("deadbeef").expect_err("should fail");
-        assert!(format!("{err}").contains("expected 32 bytes"));
+    /// Write `text` to a new owner-only file in `directory` and return its path.
+    fn secret_file(directory: &std::path::Path, name: &str, text: &str) -> PathBuf {
+        let path = directory.join(name);
+        crate::operator_key::write_private_test_file(&path, text.as_bytes());
+        path
     }
     #[test]
     fn render_keyset_json_contains_expected_fields() {
@@ -293,9 +286,10 @@ mod tests {
     }
     #[test]
     fn create_keys_with_seed_outputs_expected_hex() {
+        let (_guard, directory) = crate::operator_key::private_test_directory();
         let seed_hex = "11".repeat(32);
         let args = CreateKeysArgs {
-            seed_hex: Some(seed_hex.clone()),
+            seed_file: Some(secret_file(&directory, "spend.seed", &seed_hex)),
             output: None,
             quiet: false,
         };
@@ -321,22 +315,117 @@ mod tests {
         );
     }
     #[test]
-    fn create_keys_with_invalid_seed_returns_error_without_output() {
-        let args = CreateKeysArgs {
-            seed_hex: Some("deadbeef".to_string()),
-            output: None,
-            quiet: false,
+    fn create_keys_output_is_owner_only_and_never_overwritten() {
+        let (_guard, dir) = crate::operator_key::private_test_directory();
+        let path = dir.join("keyset.json");
+        let args = |seed: &str| CreateKeysArgs {
+            seed_file: Some(secret_file(
+                &dir,
+                &format!("spend-{seed}.seed"),
+                &seed.repeat(32),
+            )),
+            output: Some(path.clone()),
+            quiet: true,
         };
-        let mut ctx = TestContext::new();
-        let err = args.run(&mut ctx).expect_err("invalid seed should fail");
-        assert!(format!("{err}").contains("expected 32 bytes"));
-        assert!(ctx.printed.is_empty());
-        assert!(ctx.lines.is_empty());
+        args("11")
+            .run(&mut TestContext::new())
+            .expect("run command");
+        let written = std::fs::read_to_string(&path).expect("keyset file");
+        assert!(
+            written.contains(&"11".repeat(32)),
+            "the file holds the spend key"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path)
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "keyset file must be owner-only");
+        }
+        assert!(
+            args("22").run(&mut TestContext::new()).is_err(),
+            "an existing keyset file must not be overwritten"
+        );
+        assert_eq!(std::fs::read_to_string(&path).expect("kept"), written);
+    }
+    #[test]
+    fn create_keys_with_invalid_seed_returns_error_without_output() {
+        let (_guard, directory) = crate::operator_key::private_test_directory();
+        for (name, text) in [
+            ("short.seed", "deadbeef".to_owned()),
+            ("long.seed", "11".repeat(33)),
+            ("not-hex.seed", "zz".repeat(32)),
+            ("prefixed.seed", format!("0x{}", "11".repeat(32))),
+        ] {
+            let args = CreateKeysArgs {
+                seed_file: Some(secret_file(&directory, name, &text)),
+                output: None,
+                quiet: false,
+            };
+            let mut ctx = TestContext::new();
+            let err = args.run(&mut ctx).expect_err("invalid seed should fail");
+            let report = format!("{err:#}");
+            assert!(report.contains("--seed-file"), "{report}");
+            assert!(report.contains("exactly 64 hexadecimal digits"), "{report}");
+            assert!(ctx.printed.is_empty());
+            assert!(ctx.lines.is_empty());
+        }
+    }
+    #[test]
+    fn create_keys_seed_is_read_only_from_an_owner_only_file() {
+        use clap::Parser as _;
+
+        let literal = crate::Args::try_parse_from([
+            "iroha",
+            "app",
+            "confidential",
+            "create-keys",
+            "--seed-hex",
+            "11",
+        ])
+        .expect_err("the spend key is never accepted as an argument");
+        assert_eq!(literal.kind(), clap::error::ErrorKind::UnknownArgument);
+        crate::Args::try_parse_from([
+            "iroha",
+            "app",
+            "confidential",
+            "create-keys",
+            "--seed-file",
+            "/secrets/spend.seed",
+        ])
+        .expect("the spend key is named by a file path");
+
+        let (_guard, directory) = crate::operator_key::private_test_directory();
+        let seed = secret_file(&directory, "spend.seed", &"11".repeat(32));
+        let run = |seed_file: PathBuf| {
+            CreateKeysArgs {
+                seed_file: Some(seed_file),
+                output: None,
+                quiet: true,
+            }
+            .run(&mut TestContext::new())
+        };
+        run(seed.clone()).expect("exact owner-only seed file");
+        let error = run(PathBuf::from("spend.seed")).expect_err("a relative path is refused");
+        assert!(format!("{error:#}").contains("--seed-file"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let link = directory.join("link.seed");
+            std::os::unix::fs::symlink(&seed, &link).expect("link to the seed file");
+            assert!(run(link).is_err(), "a link to the seed file is refused");
+            std::fs::set_permissions(&seed, std::fs::Permissions::from_mode(0o644))
+                .expect("loosen seed file permissions");
+            let error = run(seed).expect_err("a seed file that others can read is refused");
+            assert!(format!("{error:#}").contains("mode 0400 or 0600"));
+        }
     }
     #[test]
     fn create_keys_random_reports_rng_failure() {
         let args = CreateKeysArgs {
-            seed_hex: None,
+            seed_file: None,
             output: None,
             quiet: false,
         };

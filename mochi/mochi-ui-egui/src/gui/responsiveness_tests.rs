@@ -30,7 +30,7 @@ fn pending_balance_refresh_leaves_controls_enabled_and_cannot_overwrite_a_new_ac
     });
     assert!(!desktop.busy);
     desktop.spawn_observation(ObservationKind::Ledger, || panic!("duplicate balance read"));
-    desktop.spawn(|| Message::Logs(Ok("current action".into())));
+    desktop.spawn("Working", || Message::Logs(Ok("current action".into())));
     assert!(desktop.busy && desktop.foreground);
     assert!(desktop.observation.is_none());
     assert!(desktop.ledger_stale);

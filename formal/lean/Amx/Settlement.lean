@@ -15,6 +15,10 @@ source and eventual capacity for the original graph and temporary tables. -/
 -- Rust: crates/iroha_core/src/kura/checkpoint_prefix/recheck.rs::pub(crate) fn recheck(
 -- Rust: crates/iroha_data_model/src/block/prepared_signatures/immutable.rs::pub fn decode_shared_wire(
 -- Rust: crates/iroha_data_model/src/block/prepared_signatures/immutable.rs::fn sequence<T>(
+-- Rust: crates/iroha_data_model/src/block/prepared_signatures/immutable.rs::fn output_tree(
+-- Rust: crates/iroha_crypto/src/merkle.rs::fn serialized_fields(
+-- Rust: crates/iroha_crypto/src/merkle/prepared.rs::pub fn decode_payload(
+-- Rust: crates/iroha_crypto/src/merkle/prepared.rs::pub unsafe fn into_allocation_parts(
 -- Rust: crates/iroha_data_model/src/block/prepared_signatures/immutable.rs::pub(super) fn install_entries(
 -- Rust: crates/iroha_data_model/src/block/prepared_signatures/immutable.rs::pub(super) fn install_results(
 -- Rust: crates/iroha_data_model/src/block/shared.rs::pub(super) fn initialize_with_tables(

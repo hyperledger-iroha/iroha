@@ -1,6 +1,6 @@
 //! Authenticate finalized AXT source transfers before atomic destination publication.
 
-mod ordinary;
+pub(super) mod ordinary;
 
 use std::num::NonZeroUsize;
 

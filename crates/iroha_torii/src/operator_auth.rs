@@ -1715,10 +1715,11 @@ fn decode_managed_credential_id(value: &str) -> Result<Vec<u8>, OperatorAuthErro
     }
     Ok(decoded)
 }
+/// The client whose attempts are counted: [`limits::policy_ip`] of the effective address.
 fn auth_key(headers: &HeaderMap, remote: Option<IpAddr>) -> String {
     limits::effective_remote_ip(headers, remote).map_or_else(
         || "anon".to_string(),
-        |ip| crate::shares::client_key(Some(ip)),
+        |ip| limits::policy_ip(ip).to_string(),
     )
 }
 fn mtls_present(

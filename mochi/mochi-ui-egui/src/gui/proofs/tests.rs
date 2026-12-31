@@ -695,10 +695,10 @@ fn sample_guides_without_dispatch_and_retains_its_report_by_path() {
         || texts(&frame(&mut desktop, vec![])).contains("Source changed")
     ));
     assert!(desktop.proofs.shelf[index].seal_blocker().is_some());
-    click_desktop(&mut desktop, &frame, "Open proof garden");
+    click_desktop(&mut desktop, frame, "Open proof garden");
     assert_eq!(desktop.view, View::Proofs);
     desktop.contract_path.clear();
-    click_desktop(&mut desktop, &frame, "Open in Contracts");
+    click_desktop(&mut desktop, frame, "Open in Contracts");
     assert_eq!(desktop.view, View::Contracts);
     assert_eq!(Path::new(&desktop.contract_path), path);
     assert!(desktop.proofs.take_source().is_none());
@@ -750,7 +750,7 @@ fn sample_presets_require_the_matching_instance_and_only_fill_the_form() {
         ("1. Load order for 3 cups", "hajimari", r#"{"cups":"3"}"#),
         ("2. Load quote", "quote", "{}"),
     ] {
-        click_desktop(&mut desktop, &frame, label);
+        click_desktop(&mut desktop, frame, label);
         assert_eq!(desktop.call.entrypoint, entrypoint);
         assert_eq!(desktop.call.arguments, arguments);
         assert!(!desktop.busy && !desktop.call.reviewing);

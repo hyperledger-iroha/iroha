@@ -5,8 +5,10 @@
 
 mod captures;
 
+use std::collections::BTreeMap;
+
 use iroha_data_model::runtime::definition::{
-    DefinitionDescriptorV1, EntrypointV1, ImplementationCodeV1, RootSelectionV1,
+    DefinitionDescriptorV1, DefinitionIds, EntrypointV1, ImplementationCodeV1, RootSelectionV1,
 };
 
 use super::catalog::{
@@ -37,6 +39,7 @@ pub(super) fn compile(catalog: &mut ReleaseCatalog) -> Result<(), CatalogError> 
     };
     let code = declared.code.clone();
     let mut compiled = Vec::new();
+    let mut openings = BTreeMap::<&DefinitionIds, _>::new();
     for (id, descriptor) in &catalog.definitions {
         let DefinitionDescriptorV1::Implementation(owner) = descriptor else {
             continue;
@@ -54,25 +57,32 @@ pub(super) fn compile(catalog: &mut ReleaseCatalog) -> Result<(), CatalogError> 
         let EntrypointV1::Instructions(interfaces) = &owner.entrypoint else {
             continue;
         };
-        let mut addition = base.clone();
-        addition.rebinds.clear();
-        for interface in interfaces {
-            if let Some(DefinitionDescriptorV1::Interface(value)) =
-                catalog.definitions.get(interface)
-                && let Some(&wire) = ADDITION.rebinds.iter().find(|w| **w == value.wire_id)
-            {
-                addition.rebinds.insert(wire, *interface);
+        // Equal inherited lists resolve to the same last interface per wire in this
+        // immutable scan. The successor still inherits its own predecessor's closure.
+        let Some((addition, entrypoint)) = openings.entry(interfaces).or_insert_with(|| {
+            let mut addition = base.clone();
+            addition.rebinds.clear();
+            for interface in interfaces {
+                if let Some(DefinitionDescriptorV1::Interface(value)) =
+                    catalog.definitions.get(interface)
+                    && let Some(&wire) = ADDITION.rebinds.iter().find(|w| **w == value.wire_id)
+                {
+                    addition.rebinds.insert(wire, *interface);
+                }
             }
-        }
-        if addition.rebinds.len() != ADDITION.rebinds.len() {
+            if addition.rebinds.len() != ADDITION.rebinds.len() {
+                return None;
+            }
+            let mut entrypoints: Vec<_> = addition.rebinds.values().copied().collect();
+            entrypoints.sort_unstable();
+            Some((addition, EntrypointV1::Instructions(entrypoints.into())))
+        }) else {
             continue;
-        }
-        let mut entrypoints: Vec<_> = addition.rebinds.values().copied().collect();
-        entrypoints.sort_unstable();
+        };
         let mut successor = owner.clone();
         successor.code = code.clone();
-        successor.entrypoint = EntrypointV1::Instructions(entrypoints.into());
-        compiled.push((*id, addition, successor));
+        successor.entrypoint = entrypoint.clone();
+        compiled.push((*id, addition.clone(), successor));
     }
     for (id, mut addition, successor) in compiled {
         addition.implementation =
@@ -161,6 +171,41 @@ pub(super) fn check_transition(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reliability_openings_preserve_owner_profiles_and_exact_interfaces() {
+        let catalog = super::super::release_catalog().unwrap();
+        let [baseline, lifecycle, ironwood] = [
+            &catalog.baseline,
+            &catalog.lifecycle,
+            &catalog.ironwood.as_ref().unwrap().selection,
+        ]
+        .map(|family| {
+            let addition = for_selection(catalog, family).unwrap();
+            let mut expected = Vec::new();
+            for &wire in ADDITION.rebinds {
+                let binding = family.bindings.iter().find(|b| b.wire_id == wire).unwrap();
+                assert_eq!(addition.rebinds[wire], binding.interface);
+                expected.push(binding.interface);
+            }
+            expected.sort_unstable();
+            let DefinitionDescriptorV1::Implementation(successor) =
+                &catalog.definitions[&addition.implementation]
+            else {
+                panic!("expected a compiled reliability successor");
+            };
+            assert_eq!(successor.services_profile, family.services_profile);
+            assert_eq!(
+                successor.entrypoint,
+                EntrypointV1::Instructions(expected.into())
+            );
+            addition
+        });
+        assert_eq!(baseline.rebinds, lifecycle.rebinds);
+        assert_ne!(baseline.implementation, lifecycle.implementation);
+        assert_ne!(baseline.rebinds, ironwood.rebinds);
+    }
+
     #[test]
     fn only_atomic_activation_selects_reliability() {
         let catalog = super::super::release_catalog().unwrap();

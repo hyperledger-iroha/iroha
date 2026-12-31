@@ -231,12 +231,60 @@ fn control_slots<E: Enc>(layout: &ncore::FixedFrameLayout<Header>) -> Result<usi
 }
 
 impl Ledger {
+    /// Offer the remaining three control slots as one reservation when
+    /// all three name real, equally sized requests. The first Low grant
+    /// already advanced the cursor past the only Low rank in the cycle.
+    /// With no other contenders three more Low grants leave it there.
+    fn fund_equal_low_grants(&mut self, slots: &mut [Header; 3]) -> Option<()> {
+        let low = Class::Low.index();
+        let start = self.granted[low];
+        let queue = &mut self.requests[low];
+        if queue.len() < start + slots.len() {
+            return None;
+        }
+        let length = queue[start].header.plaintext;
+        for n in 0..slots.len() {
+            let header = queue[start + n].header;
+            if header.plaintext != length || !groupable_request(&header) {
+                return None;
+            }
+        }
+        let size = usize::try_from(length).ok()?;
+        let total = size.checked_add(ENVELOPE_BYTES)?.checked_mul(slots.len())?;
+        let unspent = self.unspent_bytes[low].checked_add(total)?;
+        if unspent > self.source.pool.grant_limits[low] {
+            return None;
+        }
+        #[cfg(test)]
+        {
+            self.reservation_attempts[low] += 1;
+        }
+        let Some(funded) = self.source.reserve_low_triple(size) else {
+            // Partial charges have all been dropped. Wake concurrent waiters
+            // before trying the ordinary FIFO one request at a time.
+            drop(ReleaseNotify(Arc::clone(&self.source.pool)));
+            return None;
+        };
+        for (n, reservation) in funded.into_iter().enumerate() {
+            let request = &mut queue[start + n];
+            request.reservation = Some(reservation);
+            slots[n] = request.header.with_kind(Kind::Grant);
+        }
+        self.granted[low] += slots.len();
+        self.unspent_bytes[low] = unspent;
+        Some(())
+    }
     /// The scheduler has already funded the first grant. Only continue
     /// through ordinary Low requests when no other class is waiting.
     fn extend_low_grants(&mut self, slots: &mut [Header]) -> Result<usize, Error> {
         let low = Class::Low.index();
         if (0..Class::COUNT).any(|i| i != low && self.requests[i].len() != self.granted[i]) {
             return Ok(0);
+        }
+        if let Ok(triple) = <&mut [Header; 3]>::try_from(&mut *slots)
+            && self.fund_equal_low_grants(triple).is_some()
+        {
+            return Ok(3);
         }
         let mut count = 0;
         for slot in slots {
@@ -785,9 +833,21 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         self.next[i] = next;
         Ok(())
     }
+    #[cfg(test)]
     fn schedule(&mut self, check_grants: bool) -> Result<(), Error> {
+        self.schedule_with_wait(check_grants, || ()).map(drop)
+    }
+
+    /// A capacity release can affect the next poll only when grants are
+    /// the sole ready action and no grant can be funded. Any other ready
+    /// action installs a writer or fails the stream before it can park.
+    fn schedule_with_wait<W>(
+        &mut self,
+        check_grants: bool,
+        register: impl Fn() -> W,
+    ) -> Result<Option<W>, Error> {
         if self.writing.is_some() {
-            return Ok(());
+            return Ok(None);
         }
         // Grants form a FIFO prefix and unsent requests a suffix. Inspect
         // the ends once per class, then search only the winning request FIFO.
@@ -820,7 +880,7 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
                     self.advance_storage = None;
                     self.pending_tail = None;
                     self.writing = Some(controls(&[advance.with_kind(Kind::Return)])?);
-                    return Ok(());
+                    return Ok(None);
                 }
                 let writing = controls(std::slice::from_ref(header))?;
                 *sent = true;
@@ -887,10 +947,17 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
                         // All grant ranks share one ledger. A blocked pass
                         // removes every grant rank for this turn. Only an
                         // uncontested Low grant can fund more requests.
+                        let waiting = (ready == GRANT_RANKS).then(&register);
                         let Some(header) = self.ledger.next_grant()? else {
+                            if waiting.is_some() {
+                                return Ok(waiting);
+                            }
                             ready &= !GRANT_RANKS;
                             continue;
                         };
+                        // Capacity is now committed. No need to wake this
+                        // stream for other releases while grouping or sealing.
+                        drop(waiting);
                         let low = Class::Low.index();
                         if ready == GRANT_RANKS
                             && header.class()? == Class::Low
@@ -912,9 +979,9 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
             self.pending_tail = None;
             self.writing = Some(writing);
             self.cursor = (rank + 1) % RANKS;
-            return Ok(());
+            return Ok(None);
         }
-        Ok(())
+        Ok(None)
     }
     /// Give an isolated request its grant turn immediately. When there is
     /// already a Low backlog, accept a bounded prefix of buffered requests
@@ -1153,17 +1220,17 @@ impl<E: Enc, T: Pload + ClassifyTopic> CreditStream<E, T> {
         result
     }
     async fn step_inner(&mut self) -> Result<Option<PeerMessage<T>>, Error> {
-        // A busy writer cannot schedule a grant. Otherwise register before
-        // trying the reservation, preserving the fence with ReleaseNotify.
         let pool = (self.writing.is_none() && self.ledger.has_grant_candidate())
             .then(|| Arc::clone(&self.ledger.source.pool));
-        let registration = pool.as_deref().map(super::BlockedOnRelease::register);
-        // ReleaseNotify uses notify_waiters, which covers Notified futures
-        // from creation, even before their first poll. Only a blocked stream
-        // needs to join the waiter list and install a waker.
-        let changed = pool.as_ref().map(|pool| pool.changed.notified());
-        self.schedule(pool.is_some())?;
-        let waiting = registration.filter(|_| self.writing.is_none());
+        let (waiting, changed) = self
+            .schedule_with_wait(pool.is_some(), || {
+                // Register before the single reservation pass. notify_waiters
+                // covers Notified from creation, even before its first poll.
+                let pool = pool.as_deref().expect("grant rank requires a candidate");
+                let registration = super::BlockedOnRelease::register(pool);
+                (registration, pool.changed.notified())
+            })?
+            .unzip();
         enum Progress {
             Read(bool),
             Write(bool),

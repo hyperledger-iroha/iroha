@@ -562,7 +562,10 @@ pub fn decode_sm2_private_key_payload(payload: &[u8]) -> Result<Sm2PrivateKey, P
 impl PartialEq for Sm2PrivateKey {
     fn eq(&self, other: &Self) -> bool {
         self.custom_distid == other.custom_distid
-            && self.secret.expose_secret().as_ref() == other.secret.expose_secret().as_ref()
+            && crate::constant_time_eq(
+                self.secret.expose_secret().as_slice(),
+                other.secret.expose_secret().as_slice(),
+            )
     }
 }
 impl Eq for Sm2PrivateKey {}

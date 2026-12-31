@@ -92,6 +92,21 @@ Swift uses the Norito bridge and fails closed when the XCFramework is missing:
   attached shadow and its WebSocket observes the standard TTL close. A repeated
   claim with the same SID but a different deadline is a conflict, not a lease
   extension.
+- A shadow obeys only the peer whose claim installed it: role-consumption and
+  termination notices for it from any other peer are ignored. A node that holds
+  a role sends its notices to every peer, so such a notice is expected and is
+  not counted as an authentication failure. The node that created a session
+  applies the notices it receives and passes them on to its shadows; while that
+  node is unreachable, the other shadows keep the session and its pending role
+  tokens until the claim deadline. Those notices carry no proof of token
+  possession yet, so a peer can still end a session or burn a pending role
+  token through the creating node.
+- A claim whose deadline lies further ahead than the local
+  `torii.connect.session_ttl_ms` plus one minute is dropped. Peer claims hold
+  at most half of `torii.connect.ws_max_sessions`; that half is divided equally
+  between the online peers (never fewer than three parts, and at least 16
+  claims for one peer while the half has room), so sessions created on the node
+  keep the other half.
 - WebSocket is the only Connect V1 client transport; WebRTC is unsupported.
 - Fresh-session retry strategy: exponential back-off with full jitter (base 5 s, max 60 s); shared constants across Swift, Android, and JS so retries remain predictable.
   Attempt zero starts at the base. Each later attempt doubles the cap up to

@@ -1043,10 +1043,30 @@ fn i17_a_payer_at_its_receiving_limit_cannot_hold_the_other_refunds() {
     dispatch(&state, height, &signer, &expire).unwrap();
     let mut expected = opening();
     *expected.get_mut(&actor(1)).unwrap() -= 180;
+    // Even refunds obey the receiving limit. Keep the entire blocked
+    // balance in escrow while returning the unaffected producer's 200.
+    *expected.get_mut(&actor(7)).unwrap() -= 200;
+    *expected.get_mut(&actor(11)).unwrap() -= 1_000;
     let view = state.view();
     let result = receipt(view.world(), expire.operation).unwrap().unwrap();
     assert_eq!(result.stage, StageV1::Closed);
+    assert_eq!(result.totals.custody, 180 + 200 + 1_000);
     check_balances(view.world(), &m, &expected, result.totals);
+}
+
+#[test]
+fn blocked_provider_can_still_receive_repayment_and_fee_in_reserve() {
+    let (state, m) = fixture(sample_mandate(), Mintable::Not);
+    let mut pilot = Pilot::boats(m.clone());
+    pilot.release_all();
+    pilot.step(7, 60, ActionV1::Repay(300)).unwrap();
+    let (payer, height, partial) = replay_to_last(&state, &m, &pilot);
+    limit_holding(&state, height, &m, 11, Some(0));
+    dispatch(&state, height, &payer, &partial).unwrap();
+    let view = state.view();
+    let result = receipt(view.world(), partial.operation).unwrap().unwrap();
+    assert_eq!(result.totals.outstanding, 500);
+    assert_eq!(result.totals.custody, 180 + 200 + 300);
 }
 
 #[test]

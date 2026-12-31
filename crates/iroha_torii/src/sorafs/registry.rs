@@ -6,15 +6,15 @@ use iroha_core::state::{WorldReadOnly, WorldView};
 #[cfg(test)]
 use iroha_data_model::sorafs::capacity::CapacityDisputeEvidence;
 #[cfg(test)]
-use iroha_data_model::sorafs::pin_registry::{PinManifestRecord, PinPolicy, StorageClass};
+use iroha_data_model::sorafs::pin_registry::{PinPolicy, StorageClass};
 use iroha_data_model::sorafs::{
     capacity::{
         CapacityDeclarationRecord, CapacityDisputeId, CapacityDisputeRecord, CapacityDisputeStatus,
         CapacityFeeLedgerEntry, ProviderId,
     },
     pin_registry::{
-        ManifestAliasId, ManifestAliasRecord, ManifestDigest, PinStatus, ReplicationOrderId,
-        ReplicationOrderRecord, ReplicationOrderStatus,
+        ManifestAliasId, ManifestAliasRecord, ManifestDigest, PinManifestRecord, PinStatus,
+        ReplicationOrderId, ReplicationOrderRecord, ReplicationOrderStatus,
     },
     pricing::ProviderCreditRecord,
 };
@@ -37,8 +37,9 @@ use sorafs_manifest::{
     provider_advert::{CapabilityType, StakePointer},
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     str::FromStr,
+    sync::{Arc, Mutex},
 };
 use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -47,6 +48,31 @@ const METADATA_GOVERNANCE_REFS_KEY: &str = "sorafs_governance_refs";
 const REPLICATION_ORDER_MAX_CANONICAL_BYTES_V1: usize = 256 * 1024;
 const REPLICATION_ORDER_PAGE_MAX_ITEMS_V1: usize = 500;
 const ALIAS_PAGE_MAX_ITEMS_V1: usize = 500;
+/// Bytes that one retained listing index may account for: the canonical order bytes that a
+/// single page of the replication listing may carry. A table whose index would be larger
+/// keeps none and is walked for each request.
+const PIN_LISTING_INDEX_MAX_BYTES_V1: usize =
+    REPLICATION_ORDER_PAGE_MAX_ITEMS_V1 * REPLICATION_ORDER_MAX_CANONICAL_BYTES_V1;
+/// Bytes accounted for one order in its listing index. The position in the list of its
+/// status is counted three times: a growing vector holds its old and its doubled allocation
+/// while it moves.
+const REPLICATION_ORDER_INDEX_ROW_BYTES: usize =
+    std::mem::size_of::<(ReplicationOrderId, ReplicationStatusFilter)>()
+        + std::mem::size_of::<(ManifestDigest, ListingPosition)>()
+        + 3 * std::mem::size_of::<ListingPosition>();
+/// Bytes accounted for one alias in its listing index, besides its namespace and name.
+const ALIAS_INDEX_ROW_BYTES: usize = std::mem::size_of::<(ManifestAliasId, ManifestDigest)>()
+    + std::mem::size_of::<(ManifestDigest, ListingPosition)>();
+/// Bytes accounted for one manifest that has successors in the alias listing index. The
+/// entry is counted twice for the unfilled slots of the map that holds it.
+const ALIAS_INDEX_SUCCESSOR_BYTES: usize =
+    2 * std::mem::size_of::<(ManifestDigest, LineageSelection)>();
+#[cfg(test)]
+std::thread_local! {
+    /// Walks of a listing table made on this thread, for tests that bound repeated walks.
+    pub(crate) static PIN_LISTING_TABLE_WALKS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
 const REPLICATION_ORDER_DECODE_LIMITS_V1: DecodeLimits = DecodeLimits::new(
     sorafs_manifest::capacity::MAX_CAPACITY_METADATA_VALUE_BYTES,
     REPLICATION_ORDER_MAX_CANONICAL_BYTES_V1,
@@ -1170,6 +1196,9 @@ pub(crate) enum PinRegistryError {
         order_id_hex: String,
         reason: String,
     },
+    /// A listing index named a record that the World at its tip does not hold.
+    #[error("pin registry listing index does not describe the committed World")]
+    ListingIndexMismatch,
 }
 /// Collect the current pin registry snapshot (manifests, aliases, and replication orders).
 #[cfg(test)]
@@ -1243,6 +1272,30 @@ fn lineage_candidate_is_better(candidate: &LineageCandidate, current: &LineageCa
         }
     }
 }
+/// Describe `record` as a successor of the manifest it names as its predecessor.
+fn lineage_candidate(digest: &ManifestDigest, record: &PinManifestRecord) -> LineageCandidate {
+    LineageCandidate {
+        digest: *digest,
+        status: manifest_status_projection(record.status),
+        submitted_epoch: record.submitted_epoch,
+        approved_epoch: record.approved_epoch,
+        status_timestamp_unix: metadata_timestamp_hint(
+            &record.metadata,
+            METADATA_STATUS_TIMESTAMP_KEY,
+        ),
+    }
+}
+/// Count `candidate` as a successor and keep it when it is the better one.
+fn offer_lineage_candidate(selection: &mut LineageSelection, candidate: &LineageCandidate) {
+    selection.count = selection.count.saturating_add(1);
+    let replace = selection
+        .best
+        .as_ref()
+        .is_none_or(|current| lineage_candidate_is_better(candidate, current));
+    if replace {
+        selection.best = Some(candidate.clone());
+    }
+}
 fn lineage_successor_from_candidate(candidate: &LineageCandidate) -> LineageSuccessor {
     LineageSuccessor {
         digest_hex: candidate.digest.as_bytes().encode_hex::<String>(),
@@ -1255,8 +1308,13 @@ fn deduplicate_lineage_anomalies(anomalies: &mut Vec<String>) {
     let mut seen = HashSet::with_capacity(anomalies.len());
     anomalies.retain(|anomaly| seen.insert(anomaly.clone()));
 }
+/// Resolve the successor lineage of each digest.
+///
+/// `successors` is the selection of every manifest that has successors, as an alias listing
+/// index holds it for this World. Without it each hop scans the manifest table.
 fn collect_manifest_lineages(
     world: &WorldView<'_>,
+    successors: Option<&BTreeMap<ManifestDigest, LineageSelection>>,
     digests: &[ManifestDigest],
 ) -> Vec<ManifestLineageSummary> {
     let mut states = digests
@@ -1287,9 +1345,9 @@ fn collect_manifest_lineages(
             }
         })
         .collect::<Vec<_>>();
-    // Resolve every selected alias in one registry scan per lineage hop. This keeps both memory
-    // and scan count independent of `page_size * registry_size` while preserving the established
-    // deterministic fork selection.
+    // Resolve every selected alias in one step per lineage hop: a lookup in `successors`, or
+    // one registry scan without it. This keeps both memory and scan count independent of
+    // `page_size * registry_size` while preserving the established deterministic fork selection.
     for hop in 1..=MAX_LINEAGE_DEPTH.saturating_add(1) {
         let mut active = HashMap::<ManifestDigest, Vec<usize>>::new();
         for (index, state) in states.iter().enumerate() {
@@ -1301,32 +1359,26 @@ fn collect_manifest_lineages(
             break;
         }
         let mut selections = vec![LineageSelection::default(); states.len()];
-        for (digest, record) in world.pin_manifests().iter() {
-            let Some(predecessor) = record.successor_of.as_ref() else {
-                continue;
-            };
-            let Some(indices) = active.get(predecessor) else {
-                continue;
-            };
-            let candidate = LineageCandidate {
-                digest: *digest,
-                status: manifest_status_projection(record.status),
-                submitted_epoch: record.submitted_epoch,
-                approved_epoch: record.approved_epoch,
-                status_timestamp_unix: metadata_timestamp_hint(
-                    &record.metadata,
-                    METADATA_STATUS_TIMESTAMP_KEY,
-                ),
-            };
-            for index in indices {
-                let selection = &mut selections[*index];
-                selection.count = selection.count.saturating_add(1);
-                let replace = selection
-                    .best
-                    .as_ref()
-                    .is_none_or(|current| lineage_candidate_is_better(&candidate, current));
-                if replace {
-                    selection.best = Some(candidate.clone());
+        if let Some(successors) = successors {
+            for (index, state) in states.iter().enumerate() {
+                if state.finished {
+                    continue;
+                }
+                if let Some(selection) = successors.get(&state.current_digest) {
+                    selections[index] = selection.clone();
+                }
+            }
+        } else {
+            for (digest, record) in world.pin_manifests().iter() {
+                let Some(predecessor) = record.successor_of.as_ref() else {
+                    continue;
+                };
+                let Some(indices) = active.get(predecessor) else {
+                    continue;
+                };
+                let candidate = lineage_candidate(digest, record);
+                for index in indices {
+                    offer_lineage_candidate(&mut selections[*index], &candidate);
                 }
             }
         }
@@ -1379,14 +1431,28 @@ fn collect_manifest_lineages(
         })
         .collect()
 }
+/// Collect one alias page by a walk of the alias table, as a request does when the table has
+/// no listing index.
+#[cfg(test)]
+pub(crate) fn collect_alias_page(
+    world: &WorldView<'_>,
+    offset: usize,
+    limit: usize,
+    namespace_filter: Option<&str>,
+    digest_filter: Option<&str>,
+) -> Result<AliasPage, PinRegistryError> {
+    alias_page(world, None, offset, limit, namespace_filter, digest_filter)
+}
 /// Collect one alias page without decoding or retaining the complete pin registry.
 ///
 /// The canonical alias store is already ordered by `(namespace, name)`, which is the same order
-/// as the public `namespace/name` label. Filters and the exact count are evaluated on typed records;
-/// only the selected page's aliases and manifests are projected. Lineage traversal retains at most
-/// the protocol's fixed 64-hop path and scans successors without building a registry-wide index.
-pub(crate) fn collect_alias_page(
+/// as the public `namespace/name` label. Filters and the exact count are read from `index` when
+/// the caller holds the one of this World, and evaluated on typed records in a walk of the
+/// table otherwise; only the selected page's aliases and manifests are projected. Lineage
+/// traversal retains at most the protocol's fixed 64-hop path.
+fn alias_page(
     world: &WorldView<'_>,
+    index: Option<&AliasListingIndex>,
     offset: usize,
     limit: usize,
     namespace_filter: Option<&str>,
@@ -1412,39 +1478,47 @@ pub(crate) fn collect_alias_page(
         }
     };
     let limit = limit.min(ALIAS_PAGE_MAX_ITEMS_V1);
-    let mut total_count = 0_usize;
-    let mut selected = Vec::with_capacity(limit);
-    for (alias_id, alias_record) in world.manifest_aliases().iter() {
-        if namespace_filter.is_some_and(|namespace| alias_id.namespace != namespace)
-            || digest_filter.is_some_and(|digest| alias_record.manifest != digest)
-        {
-            continue;
+    let aliases = world.manifest_aliases();
+    let (total_count, selected) = if let Some(index) = index {
+        let (total_count, rows) = index.select(offset, limit, namespace_filter, digest_filter);
+        let mut selected = Vec::with_capacity(rows.len());
+        for row in rows {
+            let (alias_id, _) = &index.rows[row];
+            let alias_record = aliases
+                .get(alias_id)
+                .ok_or(PinRegistryError::ListingIndexMismatch)?;
+            selected.push(project_alias(world, alias_id, alias_record)?);
         }
-        let position = total_count;
-        total_count = total_count.saturating_add(1);
-        if position < offset || selected.len() >= limit {
-            continue;
+        (total_count, selected)
+    } else {
+        #[cfg(test)]
+        PIN_LISTING_TABLE_WALKS.set(PIN_LISTING_TABLE_WALKS.get() + 1);
+        let mut total_count = 0_usize;
+        let mut selected = Vec::with_capacity(limit);
+        for (alias_id, alias_record) in aliases.iter() {
+            if namespace_filter.is_some_and(|namespace| alias_id.namespace != namespace)
+                || digest_filter.is_some_and(|digest| alias_record.manifest != digest)
+            {
+                continue;
+            }
+            let position = total_count;
+            total_count = total_count.saturating_add(1);
+            if position < offset || selected.len() >= limit {
+                continue;
+            }
+            selected.push(project_alias(world, alias_id, alias_record)?);
         }
-        let alias = RegistryAlias::from_store(alias_id, alias_record);
-        let digest_hex = alias_record.manifest.as_bytes().encode_hex::<String>();
-        let manifest_record = world
-            .pin_manifests()
-            .get(&alias_record.manifest)
-            .ok_or_else(|| PinRegistryError::MissingAliasManifest {
-                alias_label: alias.alias_label().to_owned(),
-                digest_hex: digest_hex.clone(),
-            })?;
-        let governance = GovernanceSummary::from_references(governance_refs_from_metadata(
-            &manifest_record.metadata,
-            &digest_hex,
-        ));
-        selected.push((alias, governance, alias_record.manifest));
-    }
+        (total_count, selected)
+    };
     let selected_digests = selected
         .iter()
         .map(|(_, _, digest)| *digest)
         .collect::<Vec<_>>();
-    let lineages = collect_manifest_lineages(world, &selected_digests);
+    let lineages = collect_manifest_lineages(
+        world,
+        index.map(|index| &index.successors),
+        &selected_digests,
+    );
     let entries = selected
         .into_iter()
         .zip(lineages)
@@ -1459,7 +1533,29 @@ pub(crate) fn collect_alias_page(
         entries,
     })
 }
-/// Collect one replication-order page without decoding the full registry.
+/// Project one selected alias with the governance references of the manifest it is bound to.
+fn project_alias(
+    world: &WorldView<'_>,
+    alias_id: &ManifestAliasId,
+    alias_record: &ManifestAliasRecord,
+) -> Result<(RegistryAlias, GovernanceSummary, ManifestDigest), PinRegistryError> {
+    let alias = RegistryAlias::from_store(alias_id, alias_record);
+    let digest_hex = alias_record.manifest.as_bytes().encode_hex::<String>();
+    let manifest_record = world
+        .pin_manifests()
+        .get(&alias_record.manifest)
+        .ok_or_else(|| PinRegistryError::MissingAliasManifest {
+            alias_label: alias.alias_label().to_owned(),
+            digest_hex: digest_hex.clone(),
+        })?;
+    let governance = GovernanceSummary::from_references(governance_refs_from_metadata(
+        &manifest_record.metadata,
+        &digest_hex,
+    ));
+    Ok((alias, governance, alias_record.manifest))
+}
+/// Collect one replication-order page by a walk of the order table, as a request does when
+/// the table has no listing index.
 ///
 /// Status and digest filters are evaluated on the stored typed record. Only matching records inside
 /// the requested page are decoded and projected, so a small response cannot allocate work
@@ -1473,6 +1569,8 @@ pub(crate) fn collect_replication_order_page<F>(
 where
     F: FnMut(&ReplicationOrderRecord) -> bool,
 {
+    #[cfg(test)]
+    PIN_LISTING_TABLE_WALKS.set(PIN_LISTING_TABLE_WALKS.get() + 1);
     let limit = limit.min(REPLICATION_ORDER_PAGE_MAX_ITEMS_V1);
     let mut total_count = 0_usize;
     let mut orders = Vec::with_capacity(limit);
@@ -1491,6 +1589,410 @@ where
         total_count,
         orders,
     })
+}
+/// Height and hash of the latest committed block: the identity of one committed World.
+pub(crate) type PinListingTip = (u64, Option<[u8; 32]>);
+/// Position of a row in table order. The `offset` parameter of the listings is a `u32` too.
+type ListingPosition = u32;
+/// Lifecycle status that a replication listing request selects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReplicationStatusFilter {
+    /// Orders that await completion.
+    Pending,
+    /// Orders that completed.
+    Completed,
+    /// Orders cancelled because their pin was retired.
+    Cancelled,
+    /// Orders that expired after their deadline.
+    Expired,
+}
+impl ReplicationStatusFilter {
+    /// The filter value that an order in `status` passes.
+    fn of(status: ReplicationOrderStatus) -> Self {
+        match status {
+            ReplicationOrderStatus::Pending => Self::Pending,
+            ReplicationOrderStatus::Completed(_) => Self::Completed,
+            ReplicationOrderStatus::Cancelled(_) => Self::Cancelled,
+            ReplicationOrderStatus::Expired(_) => Self::Expired,
+        }
+    }
+    /// Whether an order in `status` passes this filter.
+    pub(crate) fn matches_record(self, status: ReplicationOrderStatus) -> bool {
+        Self::of(status) == self
+    }
+    /// Slot of this status in the per-status position lists of a listing index.
+    const fn slot(self) -> usize {
+        match self {
+            Self::Pending => 0,
+            Self::Completed => 1,
+            Self::Cancelled => 2,
+            Self::Expired => 3,
+        }
+    }
+}
+/// Filters of one replication listing request.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ReplicationOrderFilter {
+    /// Lifecycle status that the orders must have.
+    pub(crate) status: Option<ReplicationStatusFilter>,
+    /// Manifest that the orders must target.
+    pub(crate) manifest: Option<ManifestDigest>,
+}
+impl ReplicationOrderFilter {
+    /// Whether `record` passes every filter.
+    fn matches(self, record: &ReplicationOrderRecord) -> bool {
+        self.status
+            .is_none_or(|status| status.matches_record(record.status))
+            && self
+                .manifest
+                .is_none_or(|digest| record.manifest_digest == digest)
+    }
+}
+/// The rows of a `(manifest, position)` list that name `digest`, in ascending position.
+fn positions_of_manifest<'rows>(
+    by_manifest: &'rows [(ManifestDigest, ListingPosition)],
+    digest: &ManifestDigest,
+) -> &'rows [(ManifestDigest, ListingPosition)] {
+    let start = by_manifest.partition_point(|row| row.0 < *digest);
+    let rows = &by_manifest[start..];
+    &rows[..rows.partition_point(|row| row.0 == *digest)]
+}
+/// Keys of the replication order table of one committed World, with what the filters read.
+///
+/// A request finds its matches and their exact count here and reads only the orders of its
+/// page from the table.
+pub(crate) struct ReplicationOrderListingIndex {
+    /// Identifier and status of every order, in table order.
+    rows: Vec<(ReplicationOrderId, ReplicationStatusFilter)>,
+    /// Position in `rows` of every order, sorted by the manifest it targets.
+    by_manifest: Vec<(ManifestDigest, ListingPosition)>,
+    /// Ascending positions in `rows` of the orders of each status.
+    by_status: [Vec<ListingPosition>; 4],
+}
+impl ReplicationOrderListingIndex {
+    /// Walk the order table once. `None` when the index would account for more than
+    /// `max_bytes`.
+    fn build(world: &WorldView<'_>, max_bytes: usize) -> Option<Self> {
+        let orders = world.replication_orders();
+        let len = orders.len();
+        if len.saturating_mul(REPLICATION_ORDER_INDEX_ROW_BYTES) > max_bytes {
+            return None;
+        }
+        #[cfg(test)]
+        PIN_LISTING_TABLE_WALKS.set(PIN_LISTING_TABLE_WALKS.get() + 1);
+        let mut index = Self {
+            rows: Vec::with_capacity(len),
+            by_manifest: Vec::with_capacity(len),
+            by_status: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+        };
+        for (order_id, record) in orders.iter() {
+            let position = ListingPosition::try_from(index.rows.len()).ok()?;
+            let status = ReplicationStatusFilter::of(record.status);
+            index.rows.push((*order_id, status));
+            index.by_manifest.push((record.manifest_digest, position));
+            index.by_status[status.slot()].push(position);
+        }
+        index.by_manifest.sort_unstable();
+        Some(index)
+    }
+    /// One page of the orders that pass `filter`, with their exact count.
+    fn page(
+        &self,
+        world: &WorldView<'_>,
+        offset: usize,
+        limit: usize,
+        filter: ReplicationOrderFilter,
+    ) -> Result<ReplicationOrderPage, PinRegistryError> {
+        let limit = limit.min(REPLICATION_ORDER_PAGE_MAX_ITEMS_V1);
+        let (total_count, selected): (usize, Vec<usize>) = match (filter.status, filter.manifest) {
+            (None, None) => (
+                self.rows.len(),
+                (0..self.rows.len()).skip(offset).take(limit).collect(),
+            ),
+            (Some(status), None) => {
+                let positions = &self.by_status[status.slot()];
+                (
+                    positions.len(),
+                    positions
+                        .iter()
+                        .skip(offset)
+                        .take(limit)
+                        .map(|position| *position as usize)
+                        .collect(),
+                )
+            }
+            (None, Some(digest)) => {
+                let targeting = positions_of_manifest(&self.by_manifest, &digest);
+                (
+                    targeting.len(),
+                    targeting
+                        .iter()
+                        .skip(offset)
+                        .take(limit)
+                        .map(|(_, position)| *position as usize)
+                        .collect(),
+                )
+            }
+            (Some(status), Some(digest)) => {
+                let mut total_count = 0_usize;
+                let mut selected = Vec::new();
+                for (_, position) in positions_of_manifest(&self.by_manifest, &digest) {
+                    let row = *position as usize;
+                    if self.rows[row].1 != status {
+                        continue;
+                    }
+                    if total_count >= offset && selected.len() < limit {
+                        selected.push(row);
+                    }
+                    total_count = total_count.saturating_add(1);
+                }
+                (total_count, selected)
+            }
+        };
+        let table = world.replication_orders();
+        let mut orders = Vec::with_capacity(selected.len());
+        for row in selected {
+            let (order_id, _) = &self.rows[row];
+            let record = table
+                .get(order_id)
+                .ok_or(PinRegistryError::ListingIndexMismatch)?;
+            orders.push(RegistryReplicationOrder::from_store(order_id, record)?);
+        }
+        Ok(ReplicationOrderPage {
+            total_count,
+            orders,
+        })
+    }
+}
+/// Keys of the alias table of one committed World, with what the filters and the lineage of
+/// a page read.
+pub(crate) struct AliasListingIndex {
+    /// Every alias with the manifest it is bound to, in table order: by namespace, then name.
+    rows: Vec<(ManifestAliasId, ManifestDigest)>,
+    /// Position in `rows` of every alias, sorted by the manifest it is bound to.
+    by_manifest: Vec<(ManifestDigest, ListingPosition)>,
+    /// For every manifest that has successors, their number and the one the lineage follows.
+    successors: BTreeMap<ManifestDigest, LineageSelection>,
+}
+impl AliasListingIndex {
+    /// Walk the alias table and the manifest table once. `None` when the index would account
+    /// for more than `max_bytes`.
+    fn build(world: &WorldView<'_>, max_bytes: usize) -> Option<Self> {
+        let aliases = world.manifest_aliases();
+        let len = aliases.len();
+        if len.saturating_mul(ALIAS_INDEX_ROW_BYTES) > max_bytes {
+            return None;
+        }
+        #[cfg(test)]
+        PIN_LISTING_TABLE_WALKS.set(PIN_LISTING_TABLE_WALKS.get() + 1);
+        let mut bytes = 0_usize;
+        let mut index = Self {
+            rows: Vec::with_capacity(len),
+            by_manifest: Vec::with_capacity(len),
+            successors: BTreeMap::new(),
+        };
+        for (alias_id, record) in aliases.iter() {
+            let position = ListingPosition::try_from(index.rows.len()).ok()?;
+            bytes = bytes
+                .saturating_add(ALIAS_INDEX_ROW_BYTES)
+                .saturating_add(alias_id.namespace.len())
+                .saturating_add(alias_id.name.len());
+            if bytes > max_bytes {
+                return None;
+            }
+            index.rows.push((alias_id.clone(), record.manifest));
+            index.by_manifest.push((record.manifest, position));
+        }
+        index.by_manifest.sort_unstable();
+        for (digest, record) in world.pin_manifests().iter() {
+            let Some(predecessor) = record.successor_of else {
+                continue;
+            };
+            if !index.successors.contains_key(&predecessor) {
+                bytes = bytes.saturating_add(ALIAS_INDEX_SUCCESSOR_BYTES);
+                if bytes > max_bytes {
+                    return None;
+                }
+            }
+            offer_lineage_candidate(
+                index.successors.entry(predecessor).or_default(),
+                &lineage_candidate(digest, record),
+            );
+        }
+        Some(index)
+    }
+    /// Count the aliases that pass the filters and name the rows of the requested page.
+    fn select(
+        &self,
+        offset: usize,
+        limit: usize,
+        namespace_filter: Option<&str>,
+        digest_filter: Option<ManifestDigest>,
+    ) -> (usize, Vec<usize>) {
+        // The rows of one namespace are adjacent, because the table orders by namespace first.
+        let (first, end) = match namespace_filter {
+            None => (0, self.rows.len()),
+            Some(namespace) => {
+                let first = self
+                    .rows
+                    .partition_point(|(alias_id, _)| alias_id.namespace.as_str() < namespace);
+                let len = self.rows[first..]
+                    .partition_point(|(alias_id, _)| alias_id.namespace == namespace);
+                (first, first + len)
+            }
+        };
+        match digest_filter {
+            None => (end - first, (first..end).skip(offset).take(limit).collect()),
+            Some(digest) => {
+                let bound = positions_of_manifest(&self.by_manifest, &digest);
+                let from = bound.partition_point(|(_, position)| (*position as usize) < first);
+                let to = bound.partition_point(|(_, position)| (*position as usize) < end);
+                let matching = &bound[from..to];
+                (
+                    matching.len(),
+                    matching
+                        .iter()
+                        .skip(offset)
+                        .take(limit)
+                        .map(|(_, position)| *position as usize)
+                        .collect(),
+                )
+            }
+        }
+    }
+}
+/// One retained listing index and the committed tip whose World it describes.
+struct RetainedListingIndex<I> {
+    tip: PinListingTip,
+    /// `None` when the table was too large for an index at this tip.
+    index: Option<Arc<I>>,
+}
+/// Listing indexes of the pin registry: at most one for each table, built by the first
+/// request that reads a committed tip and shared by every later request at that tip.
+///
+/// A request is served from an index only when both name the same tip, so it never reads rows
+/// of an older or a newer World than the one its attestation names.
+pub(crate) struct PinListingCache {
+    aliases: Mutex<Option<RetainedListingIndex<AliasListingIndex>>>,
+    replication_orders: Mutex<Option<RetainedListingIndex<ReplicationOrderListingIndex>>>,
+    /// Bytes that one retained index may account for.
+    max_index_bytes: usize,
+}
+impl Default for PinListingCache {
+    fn default() -> Self {
+        Self::with_index_budget(PIN_LISTING_INDEX_MAX_BYTES_V1)
+    }
+}
+impl PinListingCache {
+    /// A cache whose indexes account for at most `max_index_bytes` each.
+    pub(crate) fn with_index_budget(max_index_bytes: usize) -> Self {
+        Self {
+            aliases: Mutex::new(None),
+            replication_orders: Mutex::new(None),
+            max_index_bytes,
+        }
+    }
+    /// One page of the alias listing of `world`, the committed World at `tip`.
+    pub(crate) fn alias_page(
+        &self,
+        tip: PinListingTip,
+        world: &WorldView<'_>,
+        offset: usize,
+        limit: usize,
+        namespace_filter: Option<&str>,
+        digest_filter: Option<&str>,
+    ) -> Result<AliasPage, PinRegistryError> {
+        let index = open_listing_index(&self.aliases, tip, || {
+            AliasListingIndex::build(world, self.max_index_bytes)
+        });
+        alias_page(
+            world,
+            index.as_deref(),
+            offset,
+            limit,
+            namespace_filter,
+            digest_filter,
+        )
+    }
+    /// One page of the replication order listing of `world`, the committed World at `tip`.
+    pub(crate) fn replication_order_page(
+        &self,
+        tip: PinListingTip,
+        world: &WorldView<'_>,
+        offset: usize,
+        limit: usize,
+        filter: ReplicationOrderFilter,
+    ) -> Result<ReplicationOrderPage, PinRegistryError> {
+        let index = open_listing_index(&self.replication_orders, tip, || {
+            ReplicationOrderListingIndex::build(world, self.max_index_bytes)
+        });
+        match index {
+            Some(index) => index.page(world, offset, limit, filter),
+            None => collect_replication_order_page(world, offset, limit, |record| {
+                filter.matches(record)
+            }),
+        }
+    }
+    /// Tip and index that the alias listing retains.
+    #[cfg(test)]
+    pub(crate) fn retained_alias_index(&self) -> Option<(PinListingTip, Arc<AliasListingIndex>)> {
+        retained_listing_index(&self.aliases)
+    }
+    /// Tip and index that the replication order listing retains.
+    #[cfg(test)]
+    pub(crate) fn retained_replication_order_index(
+        &self,
+    ) -> Option<(PinListingTip, Arc<ReplicationOrderListingIndex>)> {
+        retained_listing_index(&self.replication_orders)
+    }
+}
+/// Return the index of the World at `tip`, building it when the retained one names another
+/// tip.
+///
+/// The build runs under the lock of its table: requests that arrive meanwhile wait and then
+/// share its result, so one tip costs one walk and at most one index is being built for a
+/// table at any time. A request that read an earlier World than the retained index describes
+/// gets `None` and walks its own World, as it does for a table over the budget; the later
+/// index stays in place.
+fn open_listing_index<I>(
+    slot: &Mutex<Option<RetainedListingIndex<I>>>,
+    tip: PinListingTip,
+    build: impl FnOnce() -> Option<I>,
+) -> Option<Arc<I>> {
+    // An entry is replaced whole and only after its build returned, so a build that panicked
+    // leaves a complete entry behind. The listing must not stay down because of it.
+    let mut retained = slot.lock().unwrap_or_else(|poisoned| {
+        slot.clear_poison();
+        poisoned.into_inner()
+    });
+    let earlier = match retained.as_ref() {
+        Some(entry) if entry.tip == tip => return entry.index.clone(),
+        Some(entry) => tip.0 < entry.tip.0,
+        None => false,
+    };
+    if earlier {
+        // An index that only this request could use is not worth its walk and its memory:
+        // every admitted request that lost the race with a commit would hold one at once.
+        return None;
+    }
+    let index = build().map(Arc::new);
+    *retained = Some(RetainedListingIndex {
+        tip,
+        index: index.clone(),
+    });
+    index
+}
+/// Tip and index that `slot` retains, when it retains an index.
+#[cfg(test)]
+fn retained_listing_index<I>(
+    slot: &Mutex<Option<RetainedListingIndex<I>>>,
+) -> Option<(PinListingTip, Arc<I>)> {
+    let retained = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    retained
+        .as_ref()
+        .and_then(|entry| entry.index.clone().map(|index| (entry.tip, index)))
 }
 #[cfg(test)]
 impl RegistryManifest {
@@ -2153,6 +2655,31 @@ mod tests {
                 "SuccessorForkResolved".to_owned(),
                 "LineageCycleDetected".to_owned(),
             ]
+        );
+    }
+    #[test]
+    fn request_at_an_earlier_tip_builds_no_listing_index() {
+        let slot: Mutex<Option<RetainedListingIndex<u8>>> = Mutex::new(None);
+        let later_tip: PinListingTip = (2, Some([0x02; 32]));
+        let earlier_tip: PinListingTip = (1, Some([0x01; 32]));
+        assert_eq!(
+            open_listing_index(&slot, later_tip, || Some(7_u8)).as_deref(),
+            Some(&7)
+        );
+        let mut built = false;
+        let index = open_listing_index(&slot, earlier_tip, || {
+            built = true;
+            Some(9_u8)
+        });
+        assert!(
+            index.is_none(),
+            "a request that read an earlier World walks it"
+        );
+        assert!(!built, "an index for one request is not built");
+        assert_eq!(
+            retained_listing_index(&slot).map(|(tip, index)| (tip, *index)),
+            Some((later_tip, 7)),
+            "the index of the later tip stays"
         );
     }
     use base64::engine::general_purpose::STANDARD as BASE64_STD;

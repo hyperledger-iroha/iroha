@@ -57,6 +57,8 @@ pub struct Args {
     /// When omitted, `--config-dir` must be an authoritative prepared bundle containing
     /// `peerN.toml`, signed genesis, verifier-key, and exact-hash files. Production workflows
     /// should omit this option so Compose cannot generate identities that diverge from genesis.
+    /// Keys derived from a seed are deterministic and for local development only: anyone who
+    /// knows the seed can derive them.
     #[arg(long, short)]
     seed: Option<String>,
     /// Includes a healthcheck for every service in the configuration.
@@ -176,6 +178,11 @@ struct PreparedRuntimePeer {
     public_key: PublicKey,
 }
 const GENESIS_EXPECTED_HASH_RUNTIME_TARGET: &str = "/run/secrets/iroha_genesis_expected_hash";
+/// Private ranges a Compose network assigns to its services. Peer telemetry
+/// polls the service names over plain HTTP, which Torii permits only inside
+/// ranges listed in `torii.peer_telemetry_allow_cidrs`.
+const COMPOSE_PEER_TELEMETRY_ALLOW_CIDRS: [&str; 4] =
+    ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"];
 const MAX_PEER_OVERRIDE_BYTES_V1: u64 = 64 * 1024;
 #[cfg(unix)]
 const CONTAINER_PROJECTION_FILE_MODE: rustix::fs::RawMode = 0o444;
@@ -639,6 +646,15 @@ fn rewrite_container_network(
                 .map(|peer| {
                     toml::Value::String(format!("http://{}:{}/", peer.service_name, peer.api_port))
                 })
+                .collect(),
+        ),
+    );
+    ensure_toml_table(table, &["torii"])?.insert(
+        "peer_telemetry_allow_cidrs".to_owned(),
+        toml::Value::Array(
+            COMPOSE_PEER_TELEMETRY_ALLOW_CIDRS
+                .iter()
+                .map(|cidr| toml::Value::String((*cidr).to_owned()))
                 .collect(),
         ),
     );
@@ -4215,6 +4231,16 @@ mod tests {
                 "projected trusted roster lacks irohad{index}"
             );
         }
+        let telemetry_allow_cidrs = torii
+            .get("peer_telemetry_allow_cidrs")
+            .and_then(toml::Value::as_array)
+            .expect("projected peer telemetry allow-list");
+        assert!(
+            telemetry_allow_cidrs
+                .iter()
+                .any(|cidr| cidr.as_str() == Some("172.16.0.0/12")),
+            "peer telemetry must be allowed to reach the Compose bridge networks"
+        );
         assert_eq!(
             toml_str(&projected, &["streaming", "codec", "rans_tables_path"]),
             Some("/config/runtime/rans_seed0.toml")

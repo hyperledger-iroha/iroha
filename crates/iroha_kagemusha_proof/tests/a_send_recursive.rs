@@ -1820,11 +1820,24 @@ fn native_installed_send_differential(
     assert_eq!(installed.descriptors().len(), 3);
     let layouts = installed.checkpoint_layouts().unwrap();
     assert_eq!(layouts.len(), 3);
-    assert!(
-        native::Catalog::new(core::array::from_fn(|_| installed.clone())).is_err(),
-        "copies of mask0 do not constitute the complete source catalog"
-    );
     let budget = MemoryBudget::DEFAULT;
+    // An installed prover is the source of its own mask alone. Whichever of the three
+    // mask words names another mask, the mask0 prover refuses the originals before it
+    // verifies a proof, so installing mask0 again supplies no other mask.
+    for mask in 1..4_u64 {
+        for word in 0..3 {
+            let mut foreign = input.clone();
+            match word {
+                0 => foreign.state.before.core[21] = Fp::from(mask),
+                1 => foreign.state.after.core[21] = Fp::from(mask),
+                _ => foreign.state.statement[11] = Fp::from(mask),
+            }
+            assert!(
+                matches!(installed.prepare(foreign, budget), Err(NativeError::Input)),
+                "the mask0 source never stands in for mask{mask} (mask word {word})"
+            );
+        }
+    }
     let prepared = plan.prepare(input.clone(), budget).unwrap();
     let (actual_first, native_first_public) = prepared
         .first_circuit(common::public_fixture_tape(122), &FoldConfig::default())

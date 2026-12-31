@@ -525,13 +525,14 @@ same rule: a predecessor inventory is custody, never executable input.
 
 ## Snapshots and checkpoints
 
-Ordinary snapshot restoration can resume at height `H >= 2` below the Kura tip.
-It authenticates the native certified prefix and checks the claimed tip and undo.
+Ordinary snapshot restoration can resume a keyed State at height `H >= 2`
+below the Kura tip. It authenticates the native certified prefix, checks the
+claimed tip and undo, and keeps the State root that `H+1` certifies as a claim.
 The decoder refuses a nonempty snapshot without the keyed State commitment,
-because a World-only root does not authenticate the State-level fields. For a
-keyed snapshot, `node::prepare` compares a cold capture of the complete selected
-State with `H+1`'s certified `parent_world_state_root` before any block executes
-on it. It then replays every stored block after `H` against its certificate.
+because a World-only root does not authenticate the State-level fields.
+`node::prepare` compares a cold capture of the complete selected State with
+that claim before any block executes on it, then replays every stored block
+after `H` against its certificate. World-only snapshots at a positive height,
 H1-only snapshots and positive-height emergency Fast manifests require
 fresh-State signed-genesis and certified-history replay.
 
@@ -549,7 +550,8 @@ One offline program opens a State that has no certified successor yet:
 block hash and certified result, the digest of the converted State and the root
 of the State that a node builds from it. The program verifies every original
 proof from the signed genesis to A, compares that decision and its committee
-with the signed ones, and refuses a State with another root. It discards no
+with the signed ones, and accepts only a keyed State with the signed root, the
+signed reservations and the matching migration receipt. It discards no
 history and A is its tip, so there is no suffix to replay; A+1 names the signed
 root as its parent. The source is compiled only with the Cargo feature
 `taira-cut`. No node package enables that feature, and a node does not compile

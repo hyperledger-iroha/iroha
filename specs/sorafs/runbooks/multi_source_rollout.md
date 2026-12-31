@@ -34,16 +34,17 @@ It assumes the orchestration stack delivered under SF-6 is already deployed
      to every CLI fetch as
      `--orchestrator-config=/etc/iroha/sorafs/orchestrator.json`.
 3. **Exercise canonical fixtures.**
-   - Populate the manifest/token environment variables (for example by sourcing
-     the canonical fixture helpers) and run the deterministic fetch:
+   - Populate the manifest and key environment variables (for example by sourcing
+     the canonical fixture helpers), write each provider's stream token to its
+     own owner-only file, and run the deterministic fetch:
      ```bash
      sorafs_cli fetch \
        --plan fixtures/sorafs_manifest/ci_sample/payload.plan.json \
        --orchestrator-config=/etc/iroha/sorafs/orchestrator.json \
        --manifest-id "$CANARY_MANIFEST_ID" \
-       --provider name=alpha,provider-id="$PROVIDER_ALPHA_ID",gateway-key="$PROVIDER_ALPHA_GATEWAY_KEY",base-url=https://gw-alpha.example/,stream-token="$PROVIDER_ALPHA_TOKEN" \
-       --provider name=beta,provider-id="$PROVIDER_BETA_ID",gateway-key="$PROVIDER_BETA_GATEWAY_KEY",base-url=https://gw-beta.example/,stream-token="$PROVIDER_BETA_TOKEN" \
-       --provider name=gamma,provider-id="$PROVIDER_GAMMA_ID",gateway-key="$PROVIDER_GAMMA_GATEWAY_KEY",base-url=https://gw-gamma.example/,stream-token="$PROVIDER_GAMMA_TOKEN" \
+       --provider name=alpha,provider-id="$PROVIDER_ALPHA_ID",gateway-key="$PROVIDER_ALPHA_GATEWAY_KEY",base-url=https://gw-alpha.example/,stream-token-file="$PROVIDER_ALPHA_TOKEN_FILE" \
+       --provider name=beta,provider-id="$PROVIDER_BETA_ID",gateway-key="$PROVIDER_BETA_GATEWAY_KEY",base-url=https://gw-beta.example/,stream-token-file="$PROVIDER_BETA_TOKEN_FILE" \
+       --provider name=gamma,provider-id="$PROVIDER_GAMMA_ID",gateway-key="$PROVIDER_GAMMA_GATEWAY_KEY",base-url=https://gw-gamma.example/,stream-token-file="$PROVIDER_GAMMA_TOKEN_FILE" \
        --max-peers=3 \
        --retry-budget=4 \
        --scoreboard-out artifacts/canary.scoreboard.json \
@@ -51,7 +52,9 @@ It assumes the orchestration stack delivered under SF-6 is already deployed
      ```
      Environment variables should contain the manifest payload digest, the
      authenticated 32-byte Ed25519 gateway public keys (64 hex characters), and
-     base64-encoded stream tokens for each provider participating in the canary.
+     for each provider participating in the canary the absolute path of a file
+     that holds its base64-encoded stream token as one line. Only the owner may
+     access a token file (mode 0600); a token is never passed as an argument.
    - Diff `artifacts/canary.scoreboard.json` against the previous release. Any
      new ineligible provider or weight shift >10 % requires review.
 4. **Verify telemetry is wired.**

@@ -39,6 +39,11 @@ pub(super) fn replay(
         "unexpected fixture replay height"
     );
     let inputs = replay_inputs(config_path, store, genesis, chain, voters, expected_height)?;
+    replay_exact(inputs, expected_height)
+}
+
+/// Execute the Strict copy from signed genesis through the independently observed tip.
+pub(super) fn replay_exact(inputs: ReplayCheckInputs, expected_height: u64) -> Result<Arc<State>> {
     let state = Arc::clone(&inputs.state);
     let report = check_replay(inputs, &mut |height, tip| {
         assert!(
@@ -69,32 +74,37 @@ pub(super) fn replay_inputs(
         (1..=32).contains(&expected_height),
         "unexpected retained audit height"
     );
-    let config = read_replay_config(config_path, store, chain)?;
+    let config = read_replay_config(config_path, store, chain, false)?;
     prepare_replay(config, genesis, chain, voters, expected_height)
 }
 
 // Release the parser and its large temporary configuration values before
 // constructing World on libtest's ordinary worker stack.
 #[inline(never)]
-fn read_replay_config(
+pub(super) fn read_replay_config(
     config_path: &Path,
     store: &Path,
     chain: &ChainId,
+    sora: bool,
 ) -> Result<Box<actual::Root>> {
-    // This fixture uses ordinary permissioned startup, without --sora or
-    // environment policy overrides. Read the exact saved source graph, rather
-    // than reconstructing defaults or importing a later World snapshot.
+    // Preserve explicit Nexus geometry across extends. Only apply Sora defaults
+    // when the test network recorded --sora for this daemon invocation.
     // Run configuration contains local signing keys. Do not include its content
     // or any parser diagnostic containing source lines in test output.
     let reader = ConfigReader::new()
         .with_env(MockEnv::default())
         .read_toml_with_extends(config_path)
         .map_err(|_| eyre!("read peer run config"))?;
+    let profile =
+        sora.then(|| iroha_config::sora_profile::SoraProfileSelection::from_reader(&reader));
     let mut config = reader
         .read_and_complete::<user::Root>()
         .map_err(|_| eyre!("complete peer run config"))?
         .parse()
         .map_err(|_| eyre!("parse peer run config"))?;
+    if let Some(profile) = profile {
+        profile.apply(&mut config);
+    }
     config.apply_storage_budget();
     ensure!(config.common.chain == *chain, "peer chain label changed");
     ensure!(
@@ -125,7 +135,7 @@ fn read_replay_config(
 // signed genesis. Only the retained inputs cross the phase boundary.
 #[inline(never)]
 #[allow(clippy::too_many_lines)]
-fn prepare_replay(
+pub(super) fn prepare_replay(
     config: Box<actual::Root>,
     genesis: &GenesisBlock,
     chain: &ChainId,

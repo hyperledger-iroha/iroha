@@ -12,6 +12,7 @@ use iroha_core as corelib;
 use iroha_data_model::{NetworkId, account::AccountId};
 use iroha_futures::supervisor::ShutdownSignal;
 use iroha_logger::prelude::*;
+use iroha_model_base::peer::PeerId;
 use iroha_torii_shared::{connect as proto, connect_sdk};
 use std::{
     collections::{HashMap, VecDeque},
@@ -25,7 +26,7 @@ use std::{
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 // no direct HTTP responses here
 use crate::json_macros::JsonSerialize;
-use crate::shares::{Share, Shares, client_address, client_key};
+use crate::shares::{Share, Shares, client_key};
 #[cfg(test)]
 use iroha_crypto::Algorithm;
 #[cfg(test)]
@@ -75,6 +76,16 @@ pub(crate) const CLOSE_REASON_REJECTED: &str = "connect_rejected";
 pub(crate) const CLOSE_REASON_CLOSED: &str = "connect_closed";
 pub(crate) const CLOSE_REASON_DELIVERY_TIMEOUT: &str = "connect_delivery_timeout";
 pub(crate) const CLOSE_REASON_TRANSPORT_CLOSED: &str = "connect_transport_closed";
+/// Sessions installed from peer claims may hold at most the table size divided
+/// by this. The rest of the table stays free for sessions created on this node.
+const PEER_CLAIM_TABLE_SHARE_DIVISOR: usize = 2;
+/// Fewest peers the claim share is divided between. The smallest committee
+/// leaves a node with three other validators.
+const PEER_CLAIM_MIN_SHARERS: usize = 3;
+/// Fewest claims one peer may hold while the claim share has room for them.
+const PEER_CLAIM_QUOTA_FLOOR: usize = 16;
+/// How far the clock of a claiming peer may run ahead of this node's clock.
+const PEER_CLAIM_CLOCK_SKEW: Duration = Duration::from_secs(60);
 fn spawn_background_task<F>(task: F)
 where
     F: Future<Output = ()> + Send + 'static,
@@ -114,6 +125,72 @@ pub struct Bus {
     /// Stored sessions of each client. Creating one costs a client nothing, so it may fill only
     /// a part of the table.
     created: Shares,
+    peer_claims: Arc<std::sync::Mutex<PeerClaimLedger>>,
+}
+/// Sessions installed from peer claims: how many in all, and how many for each
+/// claiming peer.
+#[derive(Default)]
+struct PeerClaimLedger {
+    total: usize,
+    per_peer: HashMap<PeerId, usize>,
+}
+/// The place one peer's session claim holds in the session table.
+///
+/// It lives in the session the claim installed and is given back when that
+/// session is dropped, so a peer never holds more places than live sessions.
+struct PeerClaimSlot {
+    ledger: Arc<std::sync::Mutex<PeerClaimLedger>>,
+    peer: PeerId,
+}
+impl PeerClaimSlot {
+    /// Take a place for `peer`, unless the peer already holds `peer_quota`
+    /// places or all peers together hold `table_share`.
+    fn try_acquire(
+        ledger: &Arc<std::sync::Mutex<PeerClaimLedger>>,
+        peer: &PeerId,
+        peer_quota: usize,
+        table_share: usize,
+    ) -> Option<Self> {
+        let mut claims = ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let held = claims.per_peer.get(peer).copied().unwrap_or(0);
+        if claims.total >= table_share || held >= peer_quota {
+            return None;
+        }
+        claims.total = claims.total.saturating_add(1);
+        claims.per_peer.insert(peer.clone(), held.saturating_add(1));
+        drop(claims);
+        Some(Self {
+            ledger: Arc::clone(ledger),
+            peer: peer.clone(),
+        })
+    }
+}
+impl Drop for PeerClaimSlot {
+    fn drop(&mut self) {
+        let mut claims = self
+            .ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        claims.total = claims.total.saturating_sub(1);
+        let remaining = claims
+            .per_peer
+            .get(&self.peer)
+            .map_or(0, |held| held.saturating_sub(1));
+        if remaining == 0 {
+            claims.per_peer.remove(&self.peer);
+        } else {
+            claims.per_peer.insert(self.peer.clone(), remaining);
+        }
+    }
+}
+/// Most claims one peer may hold: an equal part of `table_share` for each
+/// online peer, raised to the floor while the share has room for it.
+fn peer_claim_quota_for(table_share: usize, online_peers: usize) -> usize {
+    (table_share / online_peers.max(PEER_CLAIM_MIN_SHARERS))
+        .max(PEER_CLAIM_QUOTA_FLOOR)
+        .min(table_share)
 }
 /// Reservation for a Connect WebSocket slot, released on failure/close.
 pub(crate) struct WsPermit {
@@ -407,6 +484,9 @@ struct Session {
     // sessions continue to use the configured idle TTL; a peer shadow must
     // never outlive the claim which authorized its installation.
     peer_claim_expires_at_ms: Option<u64>,
+    // The claiming peer and the table place its claim holds. `None` for a
+    // session created on this node.
+    claim: Option<PeerClaimSlot>,
     // Requested/accepted permissions for diagnostics
     req_perms: Mutex<Option<proto::PermissionsV1>>,
     acc_perms: Mutex<Option<proto::PermissionsV1>>,
@@ -489,6 +569,7 @@ impl Default for Session {
             _creator: None,
             origin: SessionOrigin::Local,
             peer_claim_expires_at_ms: None,
+            claim: None,
             req_perms: Mutex::new(None),
             acc_perms: Mutex::new(None),
             open_binding: Mutex::new(None),
@@ -514,6 +595,29 @@ impl Session {
     fn peer_claim_expired_at(&self, now_ms: u64) -> bool {
         self.peer_claim_expires_at_ms
             .is_some_and(|expires_at_ms| expires_at_ms <= now_ms)
+    }
+
+    /// Whether `peer` may consume a role token of this session or end it with
+    /// a P2P control message.
+    ///
+    /// A shadow obeys only the peer whose claim installed it. A session
+    /// created on this node is the one its shadows obey, so it takes the
+    /// report of whichever node a role attached to or the session was closed
+    /// on, and passes it on.
+    // TODO: a report about a session created on this node carries no proof
+    // that its sender saw the role token or the management token, and a relay
+    // envelope is authenticated only by the MAC key every claim shares with
+    // all peers. One peer can therefore still end a session, or burn a
+    // pending role token, through the creating node. Closing that needs a
+    // proof of token possession in `ConnectSessionRoleConsumedV1` and
+    // `ConnectSessionTerminatedV1`, and a sender-bound relay MAC: wire changes.
+    fn obeys(&self, peer: &PeerId) -> bool {
+        match self.origin {
+            SessionOrigin::Local => true,
+            SessionOrigin::PeerClaimed => {
+                self.claim.as_ref().is_some_and(|slot| slot.peer == *peer)
+            }
+        }
     }
 }
 #[derive(Clone, Copy, Debug)]
@@ -579,6 +683,7 @@ impl Bus {
             per_ip_counts: Arc::new(Mutex::new(HashMap::new())),
             handshake_buckets: Arc::new(Mutex::new(HashMap::new())),
             created: Shares::new(Policy::default().sessions_per_creator()),
+            peer_claims: Arc::new(std::sync::Mutex::new(PeerClaimLedger::default())),
         }
     }
     /// Local WebSocket frame and retained session byte limits.
@@ -628,6 +733,7 @@ impl Bus {
             shared: Arc::new(BusShared::default()),
             per_ip_counts: Arc::new(Mutex::new(HashMap::new())),
             handshake_buckets: Arc::new(Mutex::new(HashMap::new())),
+            peer_claims: Arc::new(std::sync::Mutex::new(PeerClaimLedger::default())),
             created: Shares::new(policy.sessions_per_creator()),
             policy,
         }
@@ -794,7 +900,6 @@ impl Bus {
                 "connect: global session cap".into(),
             ));
         }
-        let ip = client_address(ip);
         let mut counts = self.per_ip_counts.lock().await;
         if self.shared.sessions_total.load(Ordering::Acquire) >= self.policy.ws_max_sessions {
             return Err((
@@ -836,7 +941,6 @@ impl Bus {
             return Ok(());
         }
         // Handshake rate per minute token bucket
-        let ip = client_address(ip);
         let mut buckets = self.handshake_buckets.lock().await;
         let rate_per_sec = f64::from(self.policy.ws_rate_per_ip_per_min) / 60.0;
         let burst = f64::from(self.policy.ws_rate_per_ip_per_min.max(1));
@@ -853,7 +957,6 @@ impl Bus {
     }
     /// Record a closed WS session.
     pub async fn session_closed(&self, ip: IpAddr) {
-        let ip = client_address(ip);
         let mut counts = self.per_ip_counts.lock().await;
         if let Some(v) = counts.get_mut(&ip) {
             if *v > 0 {
@@ -1183,6 +1286,7 @@ impl Bus {
             .await;
         true
     }
+    #[cfg(test)]
     async fn terminate_session_inner(&self, sid: Sid, reason: &str, broadcast: bool) -> bool {
         let sess = {
             let mut map = self.inner.write().await;
@@ -1883,21 +1987,36 @@ impl Bus {
             priority: iroha_p2p::Priority::Low,
         });
     }
-    async fn handle_p2p_message(&self, message: proto::ConnectP2pMessageV1) {
+    /// Apply one Connect message that `sender` originated.
+    ///
+    /// `sender` is the origin the P2P layer authenticated: the peer on the
+    /// link, or the signer of a frame that a trusted relay forwarded.
+    async fn handle_p2p_message(&self, sender: &PeerId, message: proto::ConnectP2pMessageV1) {
         match message {
             proto::ConnectP2pMessageV1::RelayEnvelope(envelope) => {
                 self.relay_from_p2p(envelope).await;
             }
             proto::ConnectP2pMessageV1::SessionClaim(claim) => {
-                self.install_peer_session_claim(&claim).await;
+                self.install_peer_session_claim(sender, &claim).await;
             }
             proto::ConnectP2pMessageV1::RoleConsumed(event) => {
-                self.apply_role_consumed(event).await;
+                self.apply_role_consumed(sender, event).await;
             }
             proto::ConnectP2pMessageV1::SessionTerminated(event) => {
-                self.apply_session_terminated(event).await;
+                self.apply_session_terminated(sender, event).await;
             }
         }
+    }
+    /// Most sessions that peer claims may hold in the table at once.
+    fn peer_claim_table_share(&self) -> usize {
+        self.policy.ws_max_sessions / PEER_CLAIM_TABLE_SHARE_DIVISOR
+    }
+    /// Most claims one peer may hold at once.
+    async fn peer_claim_quota(&self) -> usize {
+        let online_peers = self.p2p.read().await.as_ref().map_or(0, |network| {
+            network.online_peers(std::collections::HashSet::len)
+        });
+        peer_claim_quota_for(self.peer_claim_table_share(), online_peers)
     }
     async fn claim_matches_session(
         session: &Session,
@@ -1931,7 +2050,11 @@ impl Bus {
         let wallet_hash = *session.wallet_token_hash.lock().await;
         wallet_hash.is_none_or(|stored| stored == claim.token_wallet_hash)
     }
-    async fn install_peer_session_claim(&self, claim: &proto::ConnectSessionClaimV1) {
+    async fn install_peer_session_claim(
+        &self,
+        sender: &PeerId,
+        claim: &proto::ConnectSessionClaimV1,
+    ) {
         self.shared
             .p2p_session_claims_in_total
             .fetch_add(1, Ordering::Relaxed);
@@ -1967,6 +2090,25 @@ impl Bus {
             );
             return;
         }
+        // A claim holds its table place until its deadline, so the deadline
+        // may lie no further ahead than a session created here would live.
+        if claim.expires_at_ms
+            > expires_at_ms(
+                self.policy
+                    .session_ttl
+                    .saturating_add(PEER_CLAIM_CLOCK_SKEW),
+            )
+        {
+            self.shared
+                .p2p_session_claim_conflicts_total
+                .fetch_add(1, Ordering::Relaxed);
+            warn!(
+                sid = ?hex::encode(claim.sid),
+                peer = %sender,
+                "connect: dropping P2P session claim that outlives the session lifetime"
+            );
+            return;
+        }
         if let Some(existing) = self.inner.read().await.get(&claim.sid.to_vec()).cloned() {
             if !Self::claim_matches_session(&existing, claim).await {
                 self.shared
@@ -1992,10 +2134,28 @@ impl Bus {
                 return;
             }
         }
-        let session = Arc::new(Session::new(
-            SessionOrigin::PeerClaimed,
-            Some(claim.expires_at_ms),
-        ));
+        let peer_quota = self.peer_claim_quota().await;
+        let Some(slot) = PeerClaimSlot::try_acquire(
+            &self.peer_claims,
+            sender,
+            peer_quota,
+            self.peer_claim_table_share(),
+        ) else {
+            self.shared
+                .p2p_session_claim_conflicts_total
+                .fetch_add(1, Ordering::Relaxed);
+            warn!(
+                sid = ?hex::encode(claim.sid),
+                peer = %sender,
+                peer_quota,
+                "connect: dropping P2P session claim above the peer quota or the claim share"
+            );
+            return;
+        };
+        let session = Arc::new(Session {
+            claim: Some(slot),
+            ..Session::new(SessionOrigin::PeerClaimed, Some(claim.expires_at_ms))
+        });
         *session.app_token_hash.lock().await = Some(claim.token_app_hash);
         *session.wallet_token_hash.lock().await = Some(claim.token_wallet_hash);
         *session.management_token_hash.lock().await = Some(claim.token_management_hash);
@@ -2032,25 +2192,63 @@ impl Bus {
                 .fetch_add(1, Ordering::Relaxed);
         }
     }
-    async fn apply_role_consumed(&self, event: proto::ConnectSessionRoleConsumedV1) {
+    async fn apply_role_consumed(
+        &self,
+        sender: &PeerId,
+        event: proto::ConnectSessionRoleConsumedV1,
+    ) {
         let Some(session) = self.inner.read().await.get(&event.sid.to_vec()).cloned() else {
             return;
         };
-        match event.role {
-            proto::Role::App => {
-                *session.app_token_hash.lock().await = None;
-            }
-            proto::Role::Wallet => {
-                *session.wallet_token_hash.lock().await = None;
-            }
+        if !session.obeys(sender) {
+            // A node that attaches a role reports it to every peer, so each
+            // shadow also sees the report of a node that did not create the
+            // session. It waits for the creating node to pass the report on.
+            debug!(
+                sid = ?hex::encode(event.sid),
+                peer = %sender,
+                "connect: ignoring role consumption from a peer that did not claim the session"
+            );
+            return;
         }
+        let was_pending = match event.role {
+            proto::Role::App => session.app_token_hash.lock().await.take().is_some(),
+            proto::Role::Wallet => session.wallet_token_hash.lock().await.take().is_some(),
+        };
         self.shared
             .p2p_role_consumed_total
             .fetch_add(1, Ordering::Relaxed);
+        // Shadows obey only the node that created the session, so that node
+        // passes on a consumption which another node reported to it.
+        if was_pending && session.origin == SessionOrigin::Local {
+            self.broadcast_p2p_message(proto::ConnectP2pMessageV1::RoleConsumed(event))
+                .await;
+        }
     }
-    async fn apply_session_terminated(&self, event: proto::ConnectSessionTerminatedV1) {
+    async fn apply_session_terminated(
+        &self,
+        sender: &PeerId,
+        event: proto::ConnectSessionTerminatedV1,
+    ) {
+        let Some(session) = self.inner.read().await.get(&event.sid.to_vec()).cloned() else {
+            return;
+        };
+        if !session.obeys(sender) {
+            // A node that closes a session reports it to every peer, so each
+            // shadow also sees the report of a node that did not create the
+            // session. It waits for the creating node to pass the report on.
+            debug!(
+                sid = ?hex::encode(event.sid),
+                peer = %sender,
+                "connect: ignoring session termination from a peer that did not claim the session"
+            );
+            return;
+        }
+        // Shadows obey only the node that created the session, so that node
+        // passes on a termination which another node reported to it.
+        let pass_on = session.origin == SessionOrigin::Local;
         if self
-            .terminate_session_inner(event.sid, &event.reason, false)
+            .terminate_session_if_current(event.sid, &session, &event.reason, pass_on)
             .await
         {
             self.shared
@@ -2596,6 +2794,7 @@ impl Bus {
                         crate::ToriiCriticalWorkerExit::UnexpectedExit
                     };
                 };
+                let sender = msg.peer.id().clone();
                 let payload = msg.payload;
                 if let corelib::NetworkMessage::Connect(message) = payload {
                     tokio::select! {
@@ -2603,7 +2802,7 @@ impl Bus {
                         () = shutdown_signal.receive() => {
                             return crate::ToriiCriticalWorkerExit::StoppedByShutdown;
                         }
-                        () = me.handle_p2p_message(*message) => {}
+                        () = me.handle_p2p_message(&sender, *message) => {}
                     }
                 }
             }

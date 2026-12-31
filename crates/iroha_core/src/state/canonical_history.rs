@@ -287,10 +287,12 @@ impl<'a> CanonicalHistorySource<'a> {
     }
 
     /// Resolve a committed header hash from the immutable WSV journal.
+    ///
+    /// Kura's reverse index only proposes a height. It is the answer when this journal holds
+    /// the same hash there; otherwise the journal is searched in order, so the result never
+    /// depends on that index being complete or right.
     #[must_use]
     pub fn block_height_by_hash(&self, hash: HashOf<BlockHeader>) -> Option<NonZeroUsize> {
-        // Kura's index is node-local and may be incomplete, so it only says where to look first.
-        // The answer always comes from the journal.
         if let Some(height) = self.kura.get_block_height_by_hash(hash)
             && self.block_hashes.get(height.get() - 1) == Some(&hash)
         {
@@ -1078,6 +1080,8 @@ impl std::iter::FusedIterator for CanonicalHistoryCursor<'_> {}
 mod admission_tests;
 #[cfg(test)]
 mod adopted_history_tests;
+#[cfg(test)]
+mod hash_lookup_tests;
 
 #[cfg(test)]
 mod transaction_page_tests {

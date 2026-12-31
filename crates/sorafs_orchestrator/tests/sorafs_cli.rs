@@ -169,9 +169,14 @@ fn large_por_status_page() -> PorStatusPageV1 {
         .collect();
     test_por_status_page(statuses, None)
 }
+/// A canonical temporary directory that only its owner can enter or write, whatever the
+/// process umask is: the CLI refuses a key, seed or token file below a directory that another
+/// account can write.
 fn tempdir() -> std::io::Result<CanonicalTempDir> {
     let inner = tempfile::tempdir()?;
     let path = inner.path().canonicalize()?;
+    #[cfg(unix)]
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     Ok(CanonicalTempDir {
         _inner: inner,
         path,
@@ -184,11 +189,14 @@ fn manifest_submit_keypair() -> KeyPair {
     )
     .expect("fixture SoraFS CLI manifest authority key")
 }
-fn deterministic_ed25519_authority_and_private_key() -> (String, String) {
+/// The manifest-submit authority and an owner-only file under `directory` holding its private
+/// key, the only form in which `manifest submit` accepts the key.
+fn manifest_submit_authority_and_key_file(directory: &Path) -> (String, PathBuf) {
     let keypair = manifest_submit_keypair();
     let authority = AccountId::new(keypair.public_key().clone()).to_string();
-    let private_key = ExposedPrivateKey(keypair.private_key().clone()).to_string();
-    (authority, private_key)
+    let key_file = directory.join("manifest-submit.private_key");
+    write_private_key_fixture(&key_file, &keypair);
+    (authority, key_file)
 }
 fn absent_then_refused_preparation(server: &MockServer) -> httpmock::Mock<'_> {
     let first = std::sync::atomic::AtomicBool::new(true);
@@ -343,6 +351,18 @@ profile = "taira"
     )
     .expect("write profile deploy client config");
     (path, private_key)
+}
+/// Write `token` as one line to a new file under `directory` that only its owner can access
+/// and return its path: the only form in which `--provider` names a stream token.
+fn write_stream_token_file(directory: &Path, token: &str) -> String {
+    use std::io::Write as _;
+
+    let path = directory.join("stream.token");
+    let mut file = iroha_fs::RetainedFile::create_new_private(&path).expect("stream token fixture");
+    writeln!(file.file_mut(), "{token}").expect("write stream token fixture");
+    file.file().sync_all().expect("flush stream token fixture");
+    file.revalidate().expect("retain stream token fixture");
+    path.display().to_string()
 }
 fn make_stream_token_b64(
     manifest_id_hex: &str,
@@ -1169,7 +1189,7 @@ fn retired_manifest_authentication_commands_fail_closed_without_io_or_network() 
 #[test]
 fn manifest_submit_posts_payload() {
     let tempdir = tempdir().expect("tempdir");
-    let (authority, private_key) = deterministic_ed25519_authority_and_private_key();
+    let (authority, key_file) = manifest_submit_authority_and_key_file(tempdir.path());
     let input_path = tempdir.path().join("payload.bin");
     let payload: Vec<u8> = (0..4096).map(|idx| (idx as u8).wrapping_mul(31)).collect();
     fs::write(&input_path, &payload).expect("write payload");
@@ -1287,7 +1307,7 @@ fn manifest_submit_posts_payload() {
         .arg(format!("--torii-url={}", server.base_url()))
         .arg(format!("--network-id={TEST_NETWORK_ID_LITERAL}"))
         .arg(format!("--authority={authority}"))
-        .arg(format!("--private-key={private_key}"))
+        .arg(format!("--private-key-file={}", key_file.display()))
         .arg(format!("--summary-out={}", submit_summary_path.display()))
         .arg(format!("--response-out={}", response_path.display()))
         .assert()
@@ -1967,7 +1987,7 @@ fn deploy_gateway_hash_mismatch_fails_even_when_length_matches() {
 #[test]
 fn manifest_submit_rejects_chunk_digest_mismatch() {
     let tempdir = tempdir().expect("tempdir");
-    let (authority, private_key) = deterministic_ed25519_authority_and_private_key();
+    let (authority, key_file) = manifest_submit_authority_and_key_file(tempdir.path());
     let (manifest_path, plan_path) = prepare_manifest_artifacts(tempdir.path());
     let server = MockServer::start();
     let mock = server.mock(|when, then| {
@@ -1984,7 +2004,7 @@ fn manifest_submit_rejects_chunk_digest_mismatch() {
         .arg(format!("--torii-url={}", server.base_url()))
         .arg(format!("--network-id={TEST_NETWORK_ID_LITERAL}"))
         .arg(format!("--authority={authority}"))
-        .arg(format!("--private-key={private_key}"))
+        .arg(format!("--private-key-file={}", key_file.display()))
         .output()
         .expect("command executes");
     assert!(
@@ -2036,7 +2056,7 @@ fn manifest_submit_rejects_retired_client_epoch_flags() {
 #[test]
 fn manifest_submit_does_not_fallback_or_replay_the_signed_body() {
     let tempdir = tempdir().expect("tempdir");
-    let (authority, private_key) = deterministic_ed25519_authority_and_private_key();
+    let (authority, key_file) = manifest_submit_authority_and_key_file(tempdir.path());
     let (manifest_path, plan_path) = prepare_manifest_artifacts(tempdir.path());
     let server = MockServer::start();
     let fee_quote = publication_fee_quote(&server);
@@ -2068,7 +2088,7 @@ fn manifest_submit_does_not_fallback_or_replay_the_signed_body() {
         .arg(format!("--torii-url={}", server.base_url()))
         .arg(format!("--network-id={TEST_NETWORK_ID_LITERAL}"))
         .arg(format!("--authority={authority}"))
-        .arg(format!("--private-key={private_key}"))
+        .arg(format!("--private-key-file={}", key_file.display()))
         .output()
         .expect("command executes");
     assert!(!output.status.success());
@@ -2086,7 +2106,7 @@ fn manifest_submit_does_not_fallback_or_replay_the_signed_body() {
 #[test]
 fn manifest_submit_does_not_follow_307_or_308_with_the_signed_body() {
     let tempdir = tempdir().expect("tempdir");
-    let (authority, private_key) = deterministic_ed25519_authority_and_private_key();
+    let (authority, key_file) = manifest_submit_authority_and_key_file(tempdir.path());
     let (manifest_path, plan_path) = prepare_manifest_artifacts(tempdir.path());
     for status in [307_u16, 308_u16] {
         let server = MockServer::start();
@@ -2109,7 +2129,7 @@ fn manifest_submit_does_not_follow_307_or_308_with_the_signed_body() {
             .arg(format!("--torii-url={}", server.base_url()))
             .arg(format!("--network-id={TEST_NETWORK_ID_LITERAL}"))
             .arg(format!("--authority={authority}"))
-            .arg(format!("--private-key={private_key}"))
+            .arg(format!("--private-key-file={}", key_file.display()))
             .output()
             .expect("command executes");
         assert!(!output.status.success(), "HTTP {status} must be terminal");
@@ -2203,8 +2223,9 @@ fn fetch_command_rejects_insecure_local_gateway_without_output() {
     let stream_token_b64 = BASE64_STANDARD.encode(stream_token_bytes);
     let gateway_public_key_hex = hex_encode(signing.verifying_key().to_bytes());
     let base_url = server.base_url();
+    let stream_token_file = write_stream_token_file(tempdir.path(), &stream_token_b64);
     let provider_arg = format!(
-        "name=alpha,provider-id={provider_id_hex},gateway-key={gateway_public_key_hex},base-url={},stream-token={stream_token_b64}",
+        "name=alpha,provider-id={provider_id_hex},gateway-key={gateway_public_key_hex},base-url={},stream-token-file={stream_token_file}",
         base_url
     );
     let output_path = tempdir.path().join("payload.out");
@@ -3176,6 +3197,23 @@ const GOVERNANCE_DAG_BUILDER_PEER_ID: &str = "12D3KooWGovernanceDagBuilder";
 fn governance_dag_build_key_hex() -> String {
     hex_encode(GOVERNANCE_DAG_BUILD_SEED)
 }
+/// Owner-only file under `directory` holding the build seed as hexadecimal text, the only form
+/// in which `governance dag build` and `rebuild-head` accept the publisher key. A directory
+/// keeps one such file, so a build and the rebuild that follows it share it.
+fn governance_dag_build_key_file(directory: &Path) -> PathBuf {
+    use std::io::Write as _;
+
+    let path = directory.join("governance-dag-build.seed");
+    if path.exists() {
+        return path;
+    }
+    let mut file = iroha_fs::RetainedFile::create_new_private(&path).expect("build seed fixture");
+    writeln!(file.file_mut(), "{}", governance_dag_build_key_hex())
+        .expect("write build seed fixture");
+    file.file().sync_all().expect("flush build seed fixture");
+    file.revalidate().expect("retain build seed fixture");
+    path
+}
 /// Sign `node` as the DAG builder: a built block embeds only its own publisher's nodes.
 fn sign_as_governance_dag_builder(node: &mut GovernanceLogNodeV1) {
     let signer = SigningKey::from_bytes(&GOVERNANCE_DAG_BUILD_SEED);
@@ -3322,7 +3360,11 @@ fn assert_governance_submission_summary(value: &Value, publisher_account_digest_
 }
 fn build_governance_dag_fixture_archive(build_dir: &Path, summary_path: Option<&Path>) -> Value {
     let root = write_governance_dag_build_source(&build_dir.with_file_name("source"));
-    let key_hex = governance_dag_build_key_hex();
+    let key_file = governance_dag_build_key_file(
+        build_dir
+            .parent()
+            .expect("the build directory lives in the test directory"),
+    );
     let mut command = sorafs_cli_cmd();
     command
         .arg("governance")
@@ -3331,7 +3373,7 @@ fn build_governance_dag_fixture_archive(build_dir: &Path, summary_path: Option<&
         .arg(format!("--root={}", root.display()))
         .arg(format!("--out={}", build_dir.display()))
         .arg("--publisher-peer-id=12D3KooWGovernanceDagBuilder")
-        .arg(format!("--key-hex={key_hex}"))
+        .arg(format!("--key={}", key_file.display()))
         .arg("--generated-at=1700000999");
     if let Some(path) = summary_path {
         command.arg(format!("--summary-out={}", path.display()));
@@ -3474,7 +3516,10 @@ fn governance_dag_cli_preserves_signed_submission_provenance() {
         .arg(format!("--root={}", source_root.display()))
         .arg(format!("--out={}", build_root.display()))
         .arg("--publisher-peer-id=12D3KooWGovernanceDagBuilder")
-        .arg(format!("--key-hex={}", governance_dag_build_key_hex()))
+        .arg(format!(
+            "--key={}",
+            governance_dag_build_key_file(tempdir.path()).display()
+        ))
         .arg("--generated-at=1700000999")
         .assert()
         .success();
@@ -3650,7 +3695,7 @@ fn governance_dag_build_fixture_archive_writes_car_segment() {
     let build_dir = tempdir.path().join("build");
     let car_path = tempdir.path().join("governance-dag.car");
     let car_plan_path = tempdir.path().join("governance-dag-plan.json");
-    let key_hex = governance_dag_build_key_hex();
+    let key_file = governance_dag_build_key_file(tempdir.path());
     let build_assert = sorafs_cli_cmd()
         .arg("governance")
         .arg("dag")
@@ -3658,7 +3703,7 @@ fn governance_dag_build_fixture_archive_writes_car_segment() {
         .arg(format!("--root={}", root.display()))
         .arg(format!("--out={}", build_dir.display()))
         .arg("--publisher-peer-id=12D3KooWGovernanceDagBuilder")
-        .arg(format!("--key-hex={key_hex}"))
+        .arg(format!("--key={}", key_file.display()))
         .arg("--generated-at=1700000999")
         .arg(format!("--car-out={}", car_path.display()))
         .arg(format!("--car-plan-out={}", car_plan_path.display()))
@@ -3835,7 +3880,7 @@ fn governance_dag_rebuild_head_recreates_signed_head_from_blocks() {
     let rebuilt_head_path = tempdir.path().join("rebuilt-head.to");
     let summary_path = tempdir.path().join("rebuild-head-summary.json");
     let build_json = build_governance_dag_fixture_archive(&build_dir, None);
-    let key_hex = governance_dag_build_key_hex();
+    let key_file = governance_dag_build_key_file(tempdir.path());
     let rebuild_assert = sorafs_cli_cmd()
         .arg("governance")
         .arg("dag")
@@ -3843,7 +3888,7 @@ fn governance_dag_rebuild_head_recreates_signed_head_from_blocks() {
         .arg(format!("--root={}", build_dir.display()))
         .arg(format!("--head-out={}", rebuilt_head_path.display()))
         .arg("--publisher-peer-id=12D3KooWGovernanceDagBuilder")
-        .arg(format!("--key-hex={key_hex}"))
+        .arg(format!("--key={}", key_file.display()))
         .arg("--generated-at=1700000999")
         .arg("--require-sidecars")
         .arg(format!("--summary-out={}", summary_path.display()))
@@ -3914,7 +3959,10 @@ fn governance_dag_rebuild_head_rejects_tampered_block_snapshot() {
         .arg(format!("--root={}", build_dir.display()))
         .arg(format!("--head-out={}", rebuilt_head_path.display()))
         .arg("--publisher-peer-id=12D3KooWGovernanceDagBuilder")
-        .arg(format!("--key-hex={}", governance_dag_build_key_hex()))
+        .arg(format!(
+            "--key={}",
+            governance_dag_build_key_file(tempdir.path()).display()
+        ))
         .arg("--generated-at=1700000999")
         .arg("--require-sidecars")
         .assert()
@@ -4085,7 +4133,7 @@ fn governance_dag_checkpoint_packages_verified_snapshot_artifacts() {
     let car_plan_path = tempdir.path().join("governance-dag-plan.json");
     let index_path = tempdir.path().join("mirror-index.json");
     let checkpoint_path = tempdir.path().join("checkpoint.json");
-    let key_hex = governance_dag_build_key_hex();
+    let key_file = governance_dag_build_key_file(tempdir.path());
     let build_assert = sorafs_cli_cmd()
         .arg("governance")
         .arg("dag")
@@ -4093,7 +4141,7 @@ fn governance_dag_checkpoint_packages_verified_snapshot_artifacts() {
         .arg(format!("--root={}", root.display()))
         .arg(format!("--out={}", build_dir.display()))
         .arg("--publisher-peer-id=12D3KooWGovernanceDagBuilder")
-        .arg(format!("--key-hex={key_hex}"))
+        .arg(format!("--key={}", key_file.display()))
         .arg("--generated-at=1700000999")
         .arg(format!("--car-out={}", car_path.display()))
         .arg(format!("--car-plan-out={}", car_plan_path.display()))
@@ -4219,7 +4267,7 @@ fn build_governance_dag_checkpoint_fixture(
     let car_plan_path = base.join("governance-dag-plan.json");
     let index_path = base.join("mirror-index.json");
     let checkpoint_path = base.join("checkpoint.json");
-    let key_hex = governance_dag_build_key_hex();
+    let key_file = governance_dag_build_key_file(base);
     let build_assert = sorafs_cli_cmd()
         .arg("governance")
         .arg("dag")
@@ -4227,7 +4275,7 @@ fn build_governance_dag_checkpoint_fixture(
         .arg(format!("--root={}", root.display()))
         .arg(format!("--out={}", build_dir.display()))
         .arg("--publisher-peer-id=12D3KooWGovernanceDagBuilder")
-        .arg(format!("--key-hex={key_hex}"))
+        .arg(format!("--key={}", key_file.display()))
         .arg("--generated-at=1700000999")
         .arg(format!("--car-out={}", car_path.display()))
         .arg(format!("--car-plan-out={}", car_plan_path.display()))
@@ -5086,6 +5134,7 @@ fn fetch_command_gateway_path_rejects_insecure_local_url() {
     let provider_id_hex = "ab".repeat(32);
     let (stream_token_b64, gateway_public_key_hex) =
         make_stream_token_b64(&manifest_id_hex, &provider_id_hex, "sorafs.sf1@1.0.0", 4);
+    let stream_token_file = write_stream_token_file(tempdir.path(), &stream_token_b64);
     let output_path = tempdir.path().join("assembled.bin");
     let summary_path = tempdir.path().join("fetch_summary.json");
     let base_url = server.url("/");
@@ -5094,7 +5143,7 @@ fn fetch_command_gateway_path_rejects_insecure_local_url() {
         .arg(format!("--plan={}", plan_path.display()))
         .arg(format!("--manifest-id={manifest_id_hex}"))
         .arg(format!(
-            "--provider=name=alpha,provider-id={provider_id_hex},gateway-key={gateway_public_key_hex},base-url={base_url},stream-token={stream_token_b64}"
+            "--provider=name=alpha,provider-id={provider_id_hex},gateway-key={gateway_public_key_hex},base-url={base_url},stream-token-file={stream_token_file}"
         ))
         .arg(format!("--output={}", output_path.display()))
         .arg(format!("--json-out={}", summary_path.display()))
@@ -5218,6 +5267,7 @@ fn fetch_command_direct_policy_does_not_bypass_gateway_url_security() {
     let provider_id_hex = "12".repeat(32);
     let (stream_token_b64, gateway_public_key_hex) =
         make_stream_token_b64(&manifest_id_hex, &provider_id_hex, "sorafs.sf1@1.0.0", 2);
+    let stream_token_file = write_stream_token_file(tempdir.path(), &stream_token_b64);
     let summary_path = tempdir.path().join("direct_fetch_summary.json");
     let output_path = tempdir.path().join("direct_payload.bin");
     let base_url = server.url("/");
@@ -5226,7 +5276,7 @@ fn fetch_command_direct_policy_does_not_bypass_gateway_url_security() {
         .arg(format!("--plan={}", plan_path.display()))
         .arg(format!("--manifest-id={manifest_id_hex}"))
         .arg(format!(
-            "--provider=name=gw-direct,provider-id={provider_id_hex},gateway-key={gateway_public_key_hex},base-url={base_url},stream-token={stream_token_b64}",
+            "--provider=name=gw-direct,provider-id={provider_id_hex},gateway-key={gateway_public_key_hex},base-url={base_url},stream-token-file={stream_token_file}",
         ))
         .arg("--transport-policy=direct-only")
         .arg("--max-peers=1")
@@ -5341,6 +5391,7 @@ fn fetch_command_policy_override_does_not_bypass_gateway_url_security() {
     let provider_id_hex = "ca".repeat(32);
     let (stream_token_b64, gateway_public_key_hex) =
         make_stream_token_b64(&manifest_id_hex, &provider_id_hex, "sorafs.sf1@1.0.0", 2);
+    let stream_token_file = write_stream_token_file(tempdir.path(), &stream_token_b64);
     let output_path = tempdir.path().join("override.bin");
     let summary_path = tempdir.path().join("override_summary.json");
     let base_url = server.url("/");
@@ -5349,7 +5400,7 @@ fn fetch_command_policy_override_does_not_bypass_gateway_url_security() {
         .arg(format!("--plan={}", plan_path.display()))
         .arg(format!("--manifest-id={manifest_id_hex}"))
         .arg(format!(
-            "--provider=name=alpha,provider-id={provider_id_hex},gateway-key={gateway_public_key_hex},base-url={base_url},stream-token={stream_token_b64}"
+            "--provider=name=alpha,provider-id={provider_id_hex},gateway-key={gateway_public_key_hex},base-url={base_url},stream-token-file={stream_token_file}"
         ))
         .arg(format!("--output={}", output_path.display()))
         .arg(format!("--json-out={}", summary_path.display()))

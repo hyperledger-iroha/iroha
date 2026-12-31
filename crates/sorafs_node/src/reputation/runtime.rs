@@ -63,7 +63,8 @@ use norito::{
 use sorafs_manifest::{
     GOVERNANCE_DAG_BLOCK_VERSION_V1, GOVERNANCE_LOG_VERSION_V1, GovernanceDagBlockV1,
     GovernanceDagHeadV1, GovernanceLogNodeV1, GovernanceLogPayloadV1, GovernanceLogSignatureV1,
-    ReputationSnapshotEventV1, ReputationSnapshotV1,
+    ReputationMerkleTreeV1, ReputationSnapshotEventV1, ReputationSnapshotV1,
+    ReputationValidationError,
     reputation::signed::{ReputationSnapshotTrustPolicyV1, SignedReputationSnapshotV1},
     validate_governance_dag_chain_v1,
 };
@@ -72,9 +73,10 @@ use std::sync::atomic::AtomicU64;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
+    ops::Deref,
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -5477,19 +5479,68 @@ impl ReputationCommittedReadProjectionV1 {
         Ok(())
     }
 }
+/// One durable committed projection, shared by its readers until the projection changes.
+///
+/// The view dereferences to the exact projection. It also keeps the Merkle levels of the
+/// latest snapshot: the first provider proof hashes them and every later proof read from this
+/// view reuses them.
+#[derive(Debug)]
+pub struct ReputationCommittedReadViewV1 {
+    projection: ReputationCommittedReadProjectionV1,
+    latest_merkle_tree: OnceLock<Result<ReputationMerkleTreeV1, ReputationValidationError>>,
+}
+impl ReputationCommittedReadViewV1 {
+    /// Share `projection` between readers.
+    #[must_use]
+    pub fn new(projection: ReputationCommittedReadProjectionV1) -> Self {
+        Self {
+            projection,
+            latest_merkle_tree: OnceLock::new(),
+        }
+    }
+    /// Return the Merkle levels of the latest committed snapshot.
+    ///
+    /// The result is `None` until a snapshot is committed, and the validation error of a
+    /// latest snapshot that does not commit to its provider records.
+    pub fn latest_merkle_tree(
+        &self,
+    ) -> Option<Result<&ReputationMerkleTreeV1, &ReputationValidationError>> {
+        let latest = self.projection.latest.as_ref()?;
+        Some(
+            self.latest_merkle_tree
+                .get_or_init(|| ReputationMerkleTreeV1::build(&latest.signed_result.snapshot))
+                .as_ref(),
+        )
+    }
+}
+impl Deref for ReputationCommittedReadViewV1 {
+    type Target = ReputationCommittedReadProjectionV1;
+    fn deref(&self) -> &Self::Target {
+        &self.projection
+    }
+}
+/// Views are equal when their projections are; the Merkle levels are derived from them.
+impl PartialEq for ReputationCommittedReadViewV1 {
+    fn eq(&self, other: &Self) -> bool {
+        self.projection == other.projection
+    }
+}
+impl Eq for ReputationCommittedReadViewV1 {}
 /// Object-safe read boundary for the authoritative reputation projection.
 ///
 /// Implementations must return only durable snapshots that completed authenticated Governance DAG
 /// readback. The boundary intentionally exposes no mutation or signing operation.
 pub trait ReputationCommittedReadApiV1: Send + Sync + fmt::Debug {
-    /// Return an exact clone of the durable committed projection.
+    /// Return the durable committed projection.
+    ///
+    /// Successive calls return the same shared view while the projection is unchanged.
     ///
     /// # Errors
     ///
     /// Returns a durable-state or runtime-lock error.
     fn committed_read_projection(
         &self,
-    ) -> Result<ReputationCommittedReadProjectionV1, ReputationRuntimeError>;
+    ) -> Result<Arc<ReputationCommittedReadViewV1>, ReputationRuntimeError>;
     /// Return the exact retained authoritative snapshot identified by `snapshot_id`.
     ///
     /// Unknown and evicted identifiers return `None`; implementations must not
@@ -5506,6 +5557,21 @@ pub trait ReputationCommittedReadApiV1: Send + Sync + fmt::Debug {
         &self,
         sequence: u64,
     ) -> Result<Vec<ReputationSnapshotEventV1>, ReputationRuntimeError>;
+    /// Subscribe to changes of the committed projection.
+    ///
+    /// The receiver observes a change after every commit that installs another committed
+    /// projection, and when the runtime latches a durability failure. A reader that
+    /// subscribes before it reads therefore cannot miss a commit between its read and its
+    /// wait. The watched number only counts changes; the events are read with
+    /// [`Self::committed_events_after`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a durable-state or runtime-lock error; a boundary that refuses reads refuses
+    /// subscriptions too.
+    fn committed_read_changes(
+        &self,
+    ) -> Result<tokio::sync::watch::Receiver<u64>, ReputationRuntimeError>;
 }
 /// Activation state of the durable PoR terminal admission runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5644,6 +5710,10 @@ impl ReputationPublicationCheckpointV1 {
 struct PublicationRuntimeState {
     checkpoint: ReputationPublicationCheckpointV1,
     fingerprint: Option<[u8; 32]>,
+    /// Shared copy of `checkpoint.committed_read`, made by the first reader after the
+    /// projection changed. `commit_publication_candidate`, the only writer of `checkpoint`,
+    /// clears it when it installs another projection.
+    committed_view: Option<Arc<ReputationCommittedReadViewV1>>,
 }
 /// Result of one external signer/Governance DAG reconciliation tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5690,6 +5760,9 @@ pub struct ReputationPublicationReconcilerV1 {
     state: Mutex<PublicationRuntimeState>,
     reconcile_lock: Mutex<()>,
     durability_poisoned: AtomicBool,
+    /// Counts the changes of what the committed read methods answer: every commit that
+    /// installs another committed projection, and the latch of a durability failure.
+    committed_read_change_signal: tokio::sync::watch::Sender<u64>,
 }
 impl ReputationPublicationReconcilerV1 {
     /// Open the publication checkpoint and bind every external identity.
@@ -5750,9 +5823,11 @@ impl ReputationPublicationReconcilerV1 {
             state: Mutex::new(PublicationRuntimeState {
                 checkpoint,
                 fingerprint,
+                committed_view: None,
             }),
             reconcile_lock: Mutex::new(()),
             durability_poisoned: AtomicBool::new(false),
+            committed_read_change_signal: tokio::sync::watch::Sender::new(0),
         })
     }
     /// Reconcile one material item through signing, signed DAG readback, and
@@ -5871,23 +5946,31 @@ impl ReputationPublicationReconcilerV1 {
                 .or_else(|| completed.map(|entry| entry.signed_result_digest)),
         })
     }
-    /// Return an exact clone of the durable authoritative read projection.
+    /// Return the durable authoritative read projection.
     ///
     /// The projection becomes visible only after authenticated Governance DAG
-    /// readback and projector acknowledgement have both completed.
+    /// readback and projector acknowledgement have both completed. It is copied once after
+    /// each change; every reader until the next change shares that copy.
     ///
     /// # Errors
     ///
     /// Returns a durable-state or runtime-lock error.
     pub fn committed_read_projection(
         &self,
-    ) -> Result<ReputationCommittedReadProjectionV1, ReputationRuntimeError> {
+    ) -> Result<Arc<ReputationCommittedReadViewV1>, ReputationRuntimeError> {
         self.ensure_publication_durable()?;
-        let state = self
+        let mut state = self
             .state
             .lock()
             .map_err(|_| ReputationRuntimeError::RuntimePoisoned)?;
-        Ok(state.checkpoint.committed_read.clone())
+        if let Some(view) = state.committed_view.as_ref() {
+            return Ok(Arc::clone(view));
+        }
+        let view = Arc::new(ReputationCommittedReadViewV1::new(
+            state.checkpoint.committed_read.clone(),
+        ));
+        state.committed_view = Some(Arc::clone(&view));
+        Ok(view)
     }
     /// Return one exact retained authoritative snapshot by its identifier.
     ///
@@ -5929,6 +6012,29 @@ impl ReputationPublicationReconcilerV1 {
             .filter(|event| event.sequence > sequence)
             .cloned()
             .collect())
+    }
+    /// Subscribe to changes of the committed projection.
+    ///
+    /// The receiver observes a change after every commit that installs another committed
+    /// projection, and when a durability failure is latched. Subscribe before reading: a
+    /// commit between the read and the wait is then observed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a durable-state error.
+    pub fn committed_read_changes(
+        &self,
+    ) -> Result<tokio::sync::watch::Receiver<u64>, ReputationRuntimeError> {
+        self.ensure_publication_durable()?;
+        Ok(self.committed_read_change_signal.subscribe())
+    }
+    /// Wake the subscribers of [`Self::committed_read_changes`].
+    ///
+    /// Called while the caller holds the runtime state lock, so a subscriber that reads after
+    /// the wake-up reads the state that the wake-up announces.
+    fn signal_committed_read_change(&self) {
+        self.committed_read_change_signal
+            .send_modify(|changes| *changes = changes.wrapping_add(1));
     }
     fn validate_delivery_policy(
         &self,
@@ -6254,12 +6360,22 @@ impl ReputationPublicationReconcilerV1 {
         )?;
         match self.store.commit_bytes(&encoded, state.fingerprint) {
             Ok(fingerprint) => {
+                let projection_changed =
+                    candidate.committed_read != state.checkpoint.committed_read;
+                if projection_changed {
+                    state.committed_view = None;
+                }
                 state.checkpoint = candidate;
                 state.fingerprint = Some(fingerprint);
+                if projection_changed {
+                    self.signal_committed_read_change();
+                }
                 Ok(())
             }
             Err(CheckpointStoreError::DurabilityUncertain) => {
                 self.durability_poisoned.store(true, Ordering::Release);
+                // Every committed read fails from here on; subscribers must read to learn it.
+                self.signal_committed_read_change();
                 Err(ReputationRuntimeError::CheckpointDurabilityUncertain)
             }
             Err(error) => Err(error.into()),
@@ -6813,14 +6929,14 @@ impl ReputationRuntimeSupervisorV1 {
             .map(ReputationJournalDeliveryWorkerV1::metrics)
             .transpose()
     }
-    /// Return an exact clone of the durable authoritative read projection.
+    /// Return the durable authoritative read projection, shared until it changes.
     ///
     /// # Errors
     ///
     /// Returns a durable-state or runtime-lock error.
     pub fn committed_read_projection(
         &self,
-    ) -> Result<ReputationCommittedReadProjectionV1, ReputationRuntimeError> {
+    ) -> Result<Arc<ReputationCommittedReadViewV1>, ReputationRuntimeError> {
         self.publication.committed_read_projection()
     }
     /// Return one exact retained authoritative snapshot by its identifier.
@@ -6837,11 +6953,21 @@ impl ReputationRuntimeSupervisorV1 {
     ) -> Result<Vec<ReputationSnapshotEventV1>, ReputationRuntimeError> {
         self.publication.committed_events_after(sequence)
     }
+    /// Subscribe to changes of the committed projection.
+    ///
+    /// # Errors
+    ///
+    /// Returns a durable-state error.
+    pub fn committed_read_changes(
+        &self,
+    ) -> Result<tokio::sync::watch::Receiver<u64>, ReputationRuntimeError> {
+        self.publication.committed_read_changes()
+    }
 }
 impl ReputationCommittedReadApiV1 for ReputationRuntimeSupervisorV1 {
     fn committed_read_projection(
         &self,
-    ) -> Result<ReputationCommittedReadProjectionV1, ReputationRuntimeError> {
+    ) -> Result<Arc<ReputationCommittedReadViewV1>, ReputationRuntimeError> {
         self.publication.committed_read_projection()
     }
     fn committed_snapshot_by_id(
@@ -6855,6 +6981,11 @@ impl ReputationCommittedReadApiV1 for ReputationRuntimeSupervisorV1 {
         sequence: u64,
     ) -> Result<Vec<ReputationSnapshotEventV1>, ReputationRuntimeError> {
         self.publication.committed_events_after(sequence)
+    }
+    fn committed_read_changes(
+        &self,
+    ) -> Result<tokio::sync::watch::Receiver<u64>, ReputationRuntimeError> {
+        self.publication.committed_read_changes()
     }
 }
 /// Fail-closed runtime, producer, or reconciliation error.

@@ -230,6 +230,44 @@ impl EntrypointHeights {
     }
 }
 
+/// What a candidate plan took from one locator-index entry while the index was locked.
+#[derive(Debug, PartialEq, Eq)]
+enum IndexedCandidates {
+    /// The candidates that the entry also holds. The entry was asked for membership only.
+    Narrowed(BTreeSet<NonZeroUsize>),
+    /// A copy of the entry, for the caller to intersect after it releases the index lock.
+    Copied(BTreeSet<NonZeroUsize>),
+}
+
+impl IndexedCandidates {
+    /// An entry is asked for membership only when it holds at least this many heights for
+    /// each candidate. One lookup costs less than copying that many heights, so the index
+    /// lock is held for less work than the copy it replaces.
+    const PROBE_COST: usize = 256;
+
+    /// Take from `entry` what intersecting it with `candidates` needs. `None` candidates
+    /// stand for every height, and a missing entry holds no heights.
+    fn read(
+        candidates: Option<&BTreeSet<NonZeroUsize>>,
+        entry: Option<&BTreeSet<NonZeroUsize>>,
+    ) -> Self {
+        match (candidates, entry) {
+            (Some(candidates), Some(entry))
+                if candidates.len().saturating_mul(Self::PROBE_COST) <= entry.len() =>
+            {
+                Self::Narrowed(
+                    candidates
+                        .iter()
+                        .copied()
+                        .filter(|height| entry.contains(height))
+                        .collect(),
+                )
+            }
+            (_, entry) => Self::Copied(entry.cloned().unwrap_or_default()),
+        }
+    }
+}
+
 type TransactionAuthorityHeights = BTreeMap<AccountId, BTreeSet<NonZeroUsize>>;
 type TransactionTimestampHeights = BTreeMap<u64, BTreeSet<NonZeroUsize>>;
 type TransactionResultStatusHeights = BTreeMap<bool, BTreeSet<NonZeroUsize>>;
@@ -408,6 +446,11 @@ pub(crate) struct KaigiSignalCandidateLocatorPage {
     pub(crate) has_more: bool,
 }
 
+// TODO: the locators of every stored block are resident, and a Strict start rebuilds them
+// by decoding the whole chain. A bound needs the locators in a Kura sidecar written under
+// the commit-marker discipline of the journals, with only a recent window resident. It
+// needs a protocol decision first: the candidate heights decide the work an on-chain
+// `FindTransactions` is charged, so validators must not differ in what they can answer.
 #[derive(Debug)]
 struct TransactionEntrypointIndex {
     /// All nested memberships; outer height-marker maps are counted separately.

@@ -10,7 +10,7 @@ is the stand's crest.
 | --- | --- |
 | `mochi-mark.svg` | Primary mark on light or dark backgrounds. |
 | `mochi-logo.svg` | Horizontal lockup with the rounded `mochi` wordmark; the i-dot is SORA red. |
-| `mochi-icon.svg` | Application icon: the mark under a SORA sky with *kasumi* cloud bands. |
+| `mochi-icon.svg` | Application icon: the rice cakes, without a face, in front of a round bronze mirror on Prussian blue. |
 | `mochi-mascot.svg` | Face-less rice cake, leaves and sakura: the animated mascot layer. |
 | `mochi-stand.svg` | Paper, stand and SORA crest: the static mascot layer. |
 | `mochi-icon-512.png` | Window and dock icon embedded by `mochi-ui`. |
@@ -21,11 +21,18 @@ Both source marks keep their original geometry and colors: the Iroha sakura
 mark (`#E3242D`). Mochi's own colors are rice white `#FFFFFF` to `#E3E8F1`, ink
 `#2E2230`, hinoki `#EDCB8E`, leaf `#5BA85A`, sakura pink `#CF356D` and sky `#5B8DEF`.
 
+The application icon is a separate, more formal drawing with its own palette. The disc is
+the *kagami* (鏡), the bronze mirror that gives *kagami-mochi* its name; it also keeps the
+dark red sakura clear of the blue ground at small sizes. The ground runs from `#33598F` to
+`#132444`, close to the Prussian blue of the Izanami mark, and the mirror from `#F8ECCF` to
+`#D49E45`. The rice cakes are shaded without outlines, highlights or a face, and the stand
+runs off the bottom edge of the tile.
+
 The PNG files are renders of the SVG sources. After changing an SVG, render the PNGs
 at 512 × 512 with any SVG renderer, for example:
 
 ```sh
-rsvg-convert -w 512 -h 512 mochi/assets/mochi-icon.svg -o mochi/assets/mochi-icon-512.png
+sips -s format png -z 512 512 mochi/assets/mochi-icon.svg --out mochi/assets/mochi-icon-512.png
 rsvg-convert -w 512 -h 512 mochi/assets/mochi-mascot.svg -o mochi/assets/mochi-mascot-512.png
 rsvg-convert -w 512 -h 512 mochi/assets/mochi-stand.svg -o mochi/assets/mochi-stand-512.png
 ```

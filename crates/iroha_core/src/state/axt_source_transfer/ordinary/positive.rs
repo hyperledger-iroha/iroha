@@ -11,39 +11,48 @@ use fastpq_prover::{
 use iroha_crypto::{Hash, KeyPair};
 use iroha_data_model::{
     fastpq::{
-        FastpqAxtCompactArtifactV1, FastpqOrdinarySourceStatementOpeningV1, FastpqPublicInputs,
+        FastpqAxtCompactArtifactV1, FastpqExecutionEffectKindV1, FastpqPublicInputs,
         FastpqPublicTransferDeltaV1, FastpqTransitionBatch, TRANSFER_TRANSCRIPTS_METADATA_KEY,
         TransferTranscript,
     },
     nexus::{
-        AxtAnchoredSpendV1, AxtEffectBinding, AxtFastpqBinding, AxtHandleReplayKey,
-        AxtRemoteSpendClaimV1, AxtSourceTransferOccurrenceV1, AxtSpendNonceV1,
-        axt_source_transfer_digest_v1, compute_remote_spend_claim_commitment_v1,
+        AssetHandleDraft, AxtAnchoredSpendDraftV1, AxtAnchoredSpendV1, AxtDescriptor,
+        AxtEffectBinding, AxtFastpqBinding, AxtFinalizedSpendAnchorV1, AxtHandleIssuerContextV1,
+        AxtHandleReplayKey, AxtRemoteSpendClaimV1, AxtSourceEvidenceV1, AxtSourceSuccessReceiptV1,
+        AxtSourceTransferOccurrenceV1, AxtSpendNonceV1, GroupBinding, HandleBudget, HandleSubject,
+        RemoteSpendIntent, SpendOp, axt_source_transfer_digest_v1,
+        compute_remote_spend_claim_commitment_v1,
     },
 };
 use iroha_primitives::numeric::Quantity;
 
-/// The supplied signed template names the last leg and carries both
-/// authenticated openings. Only the issuer's test key re-signs the new uses.
-#[allow(clippy::too_many_lines)]
-pub(super) fn prove_spends(
-    spend: &AxtAnchoredSpendV1,
+/// Prove and sign a fixture's first one or two transfers with a shared FASTPQ artifact.
+///
+/// The caller obtains the anchor, receipt and evidence from the issuer's authenticated
+/// archive, the transcripts from the same certified call, and the active authority
+/// and deployed program from the destination. The first handle counter must be one.
+///
+/// # Panics
+/// Panics if the transfers differ in asset or participants, the amount is not two
+/// units per leg, or construction, proving or issuer authentication fails.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn prove_axt_transfers_for_testing(
     issuer: &KeyPair,
+    anchor: AxtFinalizedSpendAnchorV1,
+    receipt: AxtSourceSuccessReceiptV1,
+    evidence: &AxtSourceEvidenceV1,
     transcripts: &[TransferTranscript],
-    opening: &FastpqOrdinarySourceStatementOpeningV1,
     source_dataspace: &str,
+    context: AxtHandleIssuerContextV1,
+    era: u64,
+    expiry: u64,
 ) -> Vec<AxtAnchoredSpendV1> {
-    let anchor = spend.authorization.anchor;
-    let receipt = &spend.draft.source_receipt;
-    let leaf = &opening.leaf;
-    assert!(!spend.source_evidence.is_empty());
+    let leaf = &evidence.opening.leaf;
     let pairs = transcripts.iter().map(|t| t.deltas.len()).sum::<usize>();
     assert!((1..=2).contains(&pairs));
     let updates = 2 * pairs;
-    assert_eq!(
-        spend.draft.source_occurrence.pair_ordinal,
-        u32::try_from(pairs - 1).unwrap()
-    );
+    assert_eq!(context.network_id, anchor.network_id);
+    assert_eq!(context.asset_dsid, anchor.dataspace_id);
     assert_eq!(receipt.finalized_anchor_digest, anchor.digest_v1());
     assert_eq!(
         receipt.source_tx_commitment,
@@ -59,27 +68,82 @@ pub(super) fn prove_spends(
     // verifier reconstructs. The balance roots are distinct from the complete
     // World roots in the certified source header.
     let limits = TransferSmtBuildLimits::for_update_limit(updates).unwrap();
-    let (expected, witnesses) =
-        crate::fastpq::quantity_statement_from_finalized_transcripts_for_testing(
-            FastpqPublicInputs {
-                dsid: crate::fastpq::dataspace_id_bytes(leaf.dataspace_id),
-                slot: leaf.slot,
-                perm_root: leaf.perm_root,
-                tx_set_hash: leaf.tx_set_hash,
-                old_root: [0; 32],
-                new_root: [0; 32],
-            },
-            transcripts,
-            PublicTransferLimits::default(),
-            limits,
-        )
-        .expect("derive the original source statement and private transfer paths")
-        .into_parts();
+    let bytes = limits.allocation_bytes(updates, updates).unwrap();
+    let budget = iroha_allocation::AllocationBudget::new(bytes);
+    let mut reservation = budget.try_reserve_bytes(bytes).unwrap();
+    let (expected, witnesses) = crate::fastpq::quantity_statement_from_finalized_transcripts(
+        FastpqPublicInputs {
+            dsid: crate::fastpq::dataspace_id_bytes(leaf.dataspace_id),
+            slot: leaf.slot,
+            perm_root: leaf.perm_root,
+            tx_set_hash: leaf.tx_set_hash,
+            old_root: [0; 32],
+            new_root: [0; 32],
+        },
+        transcripts,
+        PublicTransferLimits::default(),
+        limits,
+        &budget,
+        &mut reservation,
+    )
+    .expect("derive the original source statement and private transfer paths")
+    .into_parts();
     assert_eq!(witnesses.pairs().len(), pairs);
     let mut private = transcripts.to_vec();
     let mut drafts = Vec::new();
     let mut bound = Vec::new();
-    let context = spend.draft.handle.issuer_context;
+    let mut effects = evidence
+        .effects
+        .effects
+        .iter()
+        .filter_map(|effect| match &effect.kind {
+            FastpqExecutionEffectKindV1::Transfer(leg) => Some(leg),
+            _ => None,
+        });
+    let first = effects.clone().next().expect("source transfer");
+    let asset = &first.source.asset.definition;
+    assert_eq!(
+        first.source.asset.incarnation,
+        context.asset_definition_incarnation
+    );
+    let manifest = context.issuer_manifest_root;
+    let descriptor = AxtDescriptor {
+        dsids: vec![anchor.dataspace_id],
+        touches: Vec::new(),
+    };
+    let intent = RemoteSpendIntent {
+        asset_dsid: anchor.dataspace_id,
+        op: SpendOp {
+            asset_definition_id: asset.clone(),
+            kind: "transfer".into(),
+            from: first.source.account.to_string(),
+            to: first.destination.account.to_string(),
+            amount: Some(Quantity::from(2_u64)),
+        },
+    };
+    let handle = AssetHandleDraft {
+        asset_definition_id: asset.clone(),
+        scope: vec![intent.op.kind.clone()],
+        subject: HandleSubject {
+            account: intent.op.from.clone(),
+            origin_dsid: Some(anchor.dataspace_id),
+        },
+        budget: HandleBudget {
+            remaining: Quantity::from(10_u64),
+            per_use: Some(Quantity::from(5_u64)),
+        },
+        handle_era: era,
+        sub_nonce: 1,
+        group_binding: GroupBinding {
+            composability_group_id: b"settlement".to_vec(),
+            epoch_id: 1,
+        },
+        target_lane: anchor.lane_id,
+        axt_binding: descriptor.binding().unwrap(),
+        manifest_view_root: manifest,
+        expiry_slot: expiry,
+        max_clock_skew_ms: None,
+    };
     for (ti, transcript) in private.iter_mut().enumerate() {
         assert_eq!(transcript.batch_hash, leaf.entry_hash);
         for (di, delta) in transcript.deltas.iter_mut().enumerate() {
@@ -87,31 +151,29 @@ pub(super) fn prove_spends(
             let [from, to] = &witnesses.pairs()[ordinal];
             delta.from_smt_witness.clone_from(from);
             delta.to_smt_witness.clone_from(to);
+            let leg = effects.next().expect("transfer effect for every delta");
+            assert_eq!(leg.source, first.source);
+            assert_eq!(leg.destination, first.destination);
+            assert_eq!(leg.amount, delta.amount);
             assert_eq!(delta.amount, Quantity::from(2_u64));
-            assert_eq!(
-                delta.asset_definition,
-                spend.draft.intent.op.asset_definition_id
-            );
-            assert_eq!(delta.from_account.to_string(), spend.draft.intent.op.from);
-            assert_eq!(delta.to_account.to_string(), spend.draft.intent.op.to);
-            let mut draft = spend.draft.clone();
-            let mut handle = draft.handle.draft();
-            handle.sub_nonce = u64::try_from(ordinal).unwrap() + 1;
-            assert_eq!(handle.budget.remaining, Quantity::from(10_u64));
-            draft.handle = handle
-                .sign_by_issuer_v1(context, issuer.private_key())
-                .unwrap();
-            draft.intent.op.amount = Some(delta.amount.clone());
-            draft.amount.clone_from(&draft.intent.op.amount);
+            assert_eq!(&delta.asset_definition, asset);
+            assert_eq!(delta.from_account, leg.source.account);
+            assert_eq!(delta.to_account, leg.destination.account);
+            let signed = AssetHandleDraft {
+                sub_nonce: u64::try_from(ordinal).unwrap() + 1,
+                ..handle.clone()
+            }
+            .sign_by_issuer_v1(context, issuer.private_key())
+            .unwrap();
             let claim = AxtRemoteSpendClaimV1::new(
-                AxtHandleReplayKey::from_handle(leaf.dataspace_id, &draft.handle),
+                AxtHandleReplayKey::from_handle(leaf.dataspace_id, &signed),
                 delta.asset_definition.clone(),
                 "transfer",
                 delta.from_account.to_string(),
                 delta.to_account.to_string(),
                 delta.amount.clone(),
             );
-            draft.source_occurrence = AxtSourceTransferOccurrenceV1 {
+            let source_occurrence = AxtSourceTransferOccurrenceV1 {
                 source_tx_commitment: receipt.source_tx_commitment,
                 source_success_receipt_digest: receipt.digest_v1(),
                 source_tx_index: receipt.source_tx_index,
@@ -123,22 +185,26 @@ pub(super) fn prove_spends(
                 )),
                 remote_spend_claim_commitment: compute_remote_spend_claim_commitment_v1(&claim),
             };
-            if ordinal == pairs - 1 {
-                assert_eq!(
-                    draft.source_occurrence.transfer_digest,
-                    spend.draft.source_occurrence.transfer_digest
-                );
-            }
-            bound.push((claim, draft.source_occurrence));
-            drafts.push(draft);
+            bound.push((claim, source_occurrence));
+            drafts.push(AxtAnchoredSpendDraftV1 {
+                handle: signed,
+                intent: intent.clone(),
+                proof: None,
+                amount: Some(delta.amount.clone()),
+                amount_commitment: None,
+                source_receipt: receipt,
+                source_occurrence,
+            });
         }
     }
+    assert!(effects.next().is_none());
     drop(witnesses);
+    drop(reservation);
+    assert_eq!(budget.reserved_bytes(), 0);
     // Claim metadata and the corresponding occurrence vector share the
     // canonical commitment order. The transaction retains VM call order.
     bound.sort_unstable_by_key(|(_, occurrence)| occurrence.remote_spend_claim_commitment);
     let (claims, occurrences): (Vec<_>, Vec<_>) = bound.into_iter().unzip();
-    let manifest = spend.draft.handle.manifest_view_root;
     let binding = AxtFastpqBinding {
         parameter: AXT_DEFAULT_PARAMETER.to_owned(),
         source_dsid: leaf.dataspace_id.as_u64(),
@@ -161,7 +227,7 @@ pub(super) fn prove_spends(
             destination_account_id: None,
             vault_account_id: None,
             issuance_account_id: None,
-            source_asset_definition_id: Some(spend.draft.handle.asset_definition_id.to_string()),
+            source_asset_definition_id: Some(asset.to_string()),
             destination_asset_definition_id: None,
             source_amount_i64: None,
             destination_amount_i64: None,
@@ -187,13 +253,22 @@ pub(super) fn prove_spends(
     set_axt_remote_spend_claims(&mut batch, &binding, &claims).unwrap();
     set_axt_source_transfer_occurrences(&mut batch, &binding, &occurrences).unwrap();
     let da = Some(anchor.da_manifest_digest.into());
-    let expiry = spend.authorization.expiry_slot;
     bind_axt_batch_with_proof_metadata(&mut batch, &binding, manifest, da, Some(2), Some(expiry))
         .expect("seal all transfer occurrences under the original public metadata");
     assert_eq!(batch.transitions.len(), updates);
-    let bytes = limits.allocation_bytes(updates, updates).unwrap();
+    // Unit suites share a process-wide proof permit. The external network
+    // harness runs this scenario alone and submits the proof request once.
+    #[cfg(test)]
     let proof =
         crate::unit_test_support::prove_axt_bound_batch_with_tree_bytes(&batch, &binding, bytes);
+    #[cfg(not(test))]
+    let proof = fastpq_prover::prove_axt_bound_batch(
+        &batch,
+        &binding,
+        &budget,
+        &mut budget.try_reserve_bytes(bytes).unwrap(),
+    )
+    .expect("prove and self-verify the complete transfer batch");
     let artifact = FastpqAxtCompactArtifactV1::decode_canonical_with_limits(
         &proof,
         quantity_profile_id(),
@@ -212,10 +287,11 @@ pub(super) fn prove_spends(
                 Hash::new(norito::encode_canonical(&draft.source_occurrence).unwrap()).into(),
             )
             .unwrap();
-            let mut signed = draft
+            let signed = draft
                 .sign_by_issuer_v1(anchor, expiry, nonce, issuer.private_key())
+                .unwrap()
+                .with_source_evidence(evidence)
                 .unwrap();
-            signed.source_evidence.clone_from(&spend.source_evidence);
             signed
                 .verify_issuer_signatures_v1(context, anchor, issuer.public_key())
                 .unwrap();

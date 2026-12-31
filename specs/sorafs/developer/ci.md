@@ -108,6 +108,11 @@ Key points:
 
 Configure `IROHA_PRIVATE_KEY_FILE` as a protected file variable. Supply the
 publishing account in `IROHA_AUTHORITY` and the network identity in `IROHA_NETWORK_ID`.
+`sorafs_cli` reads the key only from an absolute path to a file that the job
+user alone can access (mode `0600` or `0400`, one hard link, no symbolic link)
+and that holds the canonical key text with at most one trailing newline. If the
+runner materializes the file variable with wider permissions, copy it into a
+`umask 077` temporary file first, as the GitHub job above does.
 
 ```yaml
 stages:

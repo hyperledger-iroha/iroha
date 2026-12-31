@@ -3021,8 +3021,8 @@ fn validate_fee_sponsor_rules(
                         if &p.wire_id == wire_id && &p.asset_definition_id == id)
                     })
                 {
-                    // A mixed body cannot sidestep a bounded deny by changing
-                    // the payment shape or splitting the principal.
+                    // A mixed body cannot sidestep a recipient deny or a bounded
+                    // allow by changing the payment shape or splitting the principal.
                     return Err(deny().into());
                 }
                 if transfer.source.account() != beneficiary
@@ -3052,9 +3052,12 @@ fn validate_fee_sponsor_rules(
                             matches!(operation, FeeSponsorOperation::NativeInstruction { wire_id, asset_definition_id: Some(id) }
                                 if wire_id == &selector.wire_id && id == &selector.asset_definition_id)
                                 && payment.is_some_and(|(recipient, amount)| {
+                                    // The principal bounds only what an allow grants. A payer
+                                    // must not leave a deny by paying its recipient more.
                                     *recipient == selector.recipient
-                                        && !amount.is_zero()
-                                        && amount <= &selector.max_amount
+                                        && (effect == FeeSponsorRuleEffect::Deny
+                                            || (!amount.is_zero()
+                                                && amount <= &selector.max_amount))
                                 })
                         }
                         FeeSponsorRuleSelector::EnrolledMultisigContractCall(selector) => {
@@ -10303,16 +10306,13 @@ impl Executor {
         authority: &AccountId,
         query: &QueryRequest,
     ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
-        let latest_block = state_ro
-            .latest_block()
-            .map_err(|error| {
-                error.map_rejection(|error| {
-                    ValidationFail::QueryFailed(
-                        iroha_data_model::query::error::QueryExecutionFail::CanonicalHistory(error),
-                    )
-                })
-            })?
-            .map(|block| block.header());
+        let latest_block = latest_block_header(state_ro).map_err(|error| {
+            error.map_rejection(|error| {
+                ValidationFail::QueryFailed(
+                    iroha_data_model::query::error::QueryExecutionFail::CanonicalHistory(error),
+                )
+            })
+        })?;
         self.validate_query_with_world_parts(
             state_ro.world(),
             latest_block.as_ref(),
@@ -10350,16 +10350,12 @@ impl Executor {
                 u64::try_from(header.creation_time().as_millis()).unwrap_or(u64::MAX)
             }),
         )?;
-        let query_box = match query {
-            QueryRequest::Singular(singular) => AnyQueryBox::Singular(singular.clone()),
-            QueryRequest::Start(iterable) => AnyQueryBox::Iterable(iterable.clone()),
-            QueryRequest::Continue(_) => {
-                // The iterable query was validated when it started. Execution still
-                // binds the cursor to this request's authority in LiveQueryStore
-                // before advancing any stored state.
-                return Ok(());
-            }
-        };
+        if matches!(query, QueryRequest::Continue(_)) {
+            // The iterable query was validated when it started. Execution still
+            // binds the cursor to this request's authority in LiveQueryStore
+            // before advancing any stored state.
+            return Ok(());
+        }
         // Alias reads carry privacy and routing authority independent of the pluggable executor.
         // Enforce the exact built-in dataspace/domain grants first so neither the permissive
         // initial executor nor an incomplete user executor visitor can bypass them.
@@ -10375,15 +10371,17 @@ impl Executor {
                     authority: authority.clone(),
                     curr_block,
                 };
-                let payload = ValidatePayload {
-                    context,
-                    target: query_box,
-                };
-                let query_label = match query {
-                    QueryRequest::Singular(_) => "query::singular",
-                    QueryRequest::Start(_) => "query::start",
+                // Only a loaded executor reads an owned copy of the request.
+                let (target, query_label) = match query {
+                    QueryRequest::Singular(singular) => {
+                        (AnyQueryBox::Singular(singular.clone()), "query::singular")
+                    }
+                    QueryRequest::Start(iterable) => {
+                        (AnyQueryBox::Iterable(iterable.clone()), "query::start")
+                    }
                     QueryRequest::Continue(_) => unreachable!("continue queries return early"),
                 };
+                let payload = ValidatePayload { context, target };
                 let executor_parameters = world_ro.parameters().executor();
                 let gas_limit = executor_parameters.fuel().get();
                 let heap_limit = executor_parameters.memory().get();
@@ -10729,6 +10727,33 @@ fn map_migration_fail_to_vm_error(fail: ValidationFail) -> VMError {
         }
     }
 }
+/// Header of the latest block committed in `state_ro`, read without that block's body
+/// whenever Kura holds the header under the snapshot's own tip hash.
+///
+/// The hash binds the header to this snapshot, so a header of a newer or different tip is
+/// never used. When no such header is resident, the body is read and authenticated, and an
+/// unavailable or corrupt tip is reported with the error of that read.
+///
+/// # Errors
+/// Returns the canonical history error or the local resource refusal of the body read.
+pub(crate) fn latest_block_header(
+    state_ro: &impl StateReadOnly,
+) -> Result<
+    Option<BlockHeader>,
+    crate::execution_attempt::ExecutionAttemptError<
+        iroha_data_model::query::error::CanonicalHistoryError,
+    >,
+> {
+    let Some(height) = std::num::NonZeroUsize::new(state_ro.height()) else {
+        return Ok(None);
+    };
+    if let Some(hash) = state_ro.latest_block_hash()
+        && let Some(header) = state_ro.kura().resident_block_header(height, hash)
+    {
+        return Ok(Some(header));
+    }
+    Ok(state_ro.latest_block()?.map(|block| block.header()))
+}
 fn dispatch_instruction_with_ivm(
     executor: &LoadedExecutor,
     state_transaction: &mut StateTransaction<'_, '_>,
@@ -10736,22 +10761,18 @@ fn dispatch_instruction_with_ivm(
     instruction: &InstructionBox,
     attachment_invocation: Option<attachment_direct::AttachmentExecution<'_, '_, '_>>,
 ) -> Result<(), ValidationFail> {
-    let latest_block = state_transaction
-        .latest_block()
-        .map_err(|error| match error {
-            crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
-                state_transaction.defer_execution(reason)
-            }
-            crate::execution_attempt::ExecutionAttemptError::Rejected(error) => {
-                ValidationFail::QueryFailed(
-                    iroha_data_model::query::error::QueryExecutionFail::CanonicalHistory(error),
-                )
-            }
-        })?;
-    let curr_block = latest_block.map_or_else(
-        || BlockHeader::new(iroha_primitives::nonzero!(1_u64), None, None, 0, 0),
-        |b| b.header(),
-    );
+    let latest_block = latest_block_header(&*state_transaction).map_err(|error| match error {
+        crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
+            state_transaction.defer_execution(reason)
+        }
+        crate::execution_attempt::ExecutionAttemptError::Rejected(error) => {
+            ValidationFail::QueryFailed(
+                iroha_data_model::query::error::QueryExecutionFail::CanonicalHistory(error),
+            )
+        }
+    })?;
+    let curr_block = latest_block
+        .unwrap_or_else(|| BlockHeader::new(iroha_primitives::nonzero!(1_u64), None, None, 0, 0));
     let context = ExecutorContext {
         authority: authority.clone(),
         curr_block,

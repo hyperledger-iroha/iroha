@@ -99,15 +99,6 @@ fn runner(
     })
 }
 
-// A setup assertion or test unwind must release the real executor before any
-// RunningDriver/LaneRunner owner tries to join it. Declare this after those owners.
-struct OpenExecutorOnDrop(FakeExecutor);
-impl Drop for OpenExecutorOnDrop {
-    fn drop(&mut self) {
-        self.0.set_open(true);
-    }
-}
-
 fn observed_within(limit: Duration, mut ready: impl FnMut() -> bool) -> bool {
     let start = Instant::now();
     while !ready() {

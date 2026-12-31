@@ -78,10 +78,13 @@ fn resolve_providers_using(
     let addresses = look_up(wanted, limit, lookup);
     let mut inputs = Vec::with_capacity(named.len());
     let mut skipped = Vec::new();
-    for (host, input) in named {
+    for (host, mut input) in named {
         if host.is_none_or(|(host, _)| addresses.contains_key(&host)) {
             inputs.push(input);
         } else {
+            // A provider that is left out never reaches the provider runtime, which wipes the
+            // token text of the others: its bearer token is wiped here.
+            iroha_crypto::zeroize_value_for_confidential_discard(&mut input.stream_token_b64);
             skipped.push(SkippedGatewayProvider {
                 name: input.name,
                 reason: GatewayBuildError::GatewayDnsResolution,

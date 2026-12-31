@@ -26,7 +26,7 @@ Implemented command families:
 - `scripts/sorafs_gateway_self_cert.sh` and `cargo xtask sorafs-gateway-attest` generate and verify gateway conformance attestations.
 
 Important flag patterns:
-- `--private-key`, `--private-key-file`, `--authority`, and `--network-prefix` for signed live manifest submission.
+- `--private-key-file` (owner-only key file; the key is never an argument value), `--authority`, and `--network-prefix` for signed live manifest submission.
 - `--format table|json|yaml`, `--summary-out`, `--json-out`, and `--telemetry-out` for deterministic machine-readable evidence.
 
 ## SDK Targets

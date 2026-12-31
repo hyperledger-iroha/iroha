@@ -681,11 +681,22 @@ import sys
 print(hashlib.sha256(sys.argv[1].encode("utf-8")).hexdigest())
 PY
 )"
-  "$KAGAMI_BIN" advanced client-configs \
-    --base-config "$base_config" \
-    --out-dir "$out_dir" \
-    --seed-hex "$seed_hex" \
-    --names "$names_csv"
+  # Kagami reads the master seed only from an owner-only file. mktemp creates the directory
+  # 0700 and the umask of 077 creates the file 0600. The directory is removed when the
+  # generator returns, and by the EXIT trap when the script stops before that.
+  local status=0
+  client_seed_dir="$(mktemp -d)" || return 1
+  printf '%s\n' "$seed_hex" > "$client_seed_dir/clients.seed" || status=$?
+  if [[ "$status" -eq 0 ]]; then
+    "$KAGAMI_BIN" advanced client-configs \
+      --base-config "$base_config" \
+      --out-dir "$out_dir" \
+      --seed-file "$client_seed_dir/clients.seed" \
+      --names "$names_csv" || status=$?
+  fi
+  rm -rf -- "$client_seed_dir"
+  client_seed_dir=""
+  return "$status"
 }
 
 require_kagami_bin() {
@@ -871,7 +882,8 @@ verify_peers_started() {
 }
 
 cleanup_run_dir=""
-trap 'if [[ -n "${cleanup_run_dir:-}" ]]; then stop_localnet "$cleanup_run_dir" || true; fi' EXIT
+client_seed_dir=""
+trap 'if [[ -n "${client_seed_dir:-}" ]]; then rm -rf -- "$client_seed_dir" || true; fi; if [[ -n "${cleanup_run_dir:-}" ]]; then stop_localnet "$cleanup_run_dir" || true; fi' EXIT
 
 successes=0
 failures=0

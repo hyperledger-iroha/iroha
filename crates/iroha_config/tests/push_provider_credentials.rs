@@ -49,6 +49,7 @@ fn canonical_push_json(extra_field: &str) -> String {
             "connect_timeout_ms": 5000,
             "request_timeout_ms": 10000,
             "max_topics_per_device": 32,
+            "max_devices_per_account": 8,
             "fcm_project_id": "taira-mobile",
             "fcm_service_account_path": "/run/secrets/fcm.json",
             "apns_environment": "production",
@@ -64,7 +65,12 @@ fn canonical_push_json(extra_field: &str) -> String {
 
 #[test]
 fn zero_valued_push_limits_are_rejected_by_the_schema() {
-    for field in ["rate_per_minute", "burst", "max_topics_per_device"] {
+    for field in [
+        "rate_per_minute",
+        "burst",
+        "max_topics_per_device",
+        "max_devices_per_account",
+    ] {
         let table = format!("[torii.push]\n{field} = 0\n")
             .parse()
             .expect("push TOML should be syntactically valid");

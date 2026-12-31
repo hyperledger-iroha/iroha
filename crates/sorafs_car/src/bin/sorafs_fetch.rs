@@ -384,7 +384,9 @@ fn run() -> Result<(), String> {
             })?;
             anonymity_policy_override = Some(parsed);
         } else if arg.starts_with("--") {
-            return Err(format!("unknown option: {arg}"));
+            // Only the option's name is shown: its value may be a credential.
+            let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+            return Err(format!("unknown option: {name}"));
         }
     }
     if !gateway_specs.is_empty()
@@ -398,7 +400,7 @@ fn run() -> Result<(), String> {
     }
     if provider_specs.is_empty() && gateway_specs.is_empty() {
         return Err(
-            "specify at least one --provider=name=/path/to/payload[#concurrency] or --gateway-provider=name=...,provider-id=...,gateway-key=...,base-url=...,stream-token=..."
+            "specify at least one --provider=name=/path/to/payload[#concurrency] or --gateway-provider=name=...,provider-id=...,gateway-key=...,base-url=...,stream-token-file=..."
                 .into(),
         );
     }
@@ -1076,7 +1078,7 @@ const USAGE: &str = concat!(
      --plan=chunk_fetch_plan.v1.json|- \
      --provider=name=/path/to/payload[#concurrency] \
      [--provider=name=/path/to/payload[#concurrency][@weight] ...] \
-     [--gateway-provider=name=alias,provider-id=hex,gateway-key=hex,base-url=https://...,stream-token=base64 ...] \
+     [--gateway-provider=name=alias,provider-id=hex,gateway-key=hex,base-url=https://...,stream-token-file=/absolute/owner-only/path ...] \
      [--gateway-manifest-id=hex] [--gateway-manifest-envelope=base64] \
      [--gateway-client-id=string] [--gateway-chunker-handle=profile] \
      [--gateway-manifest-cid=hex] \

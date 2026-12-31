@@ -114,8 +114,9 @@ def run(command: list[str], *, input_bytes: int, capture_output: bool = True,
 
     ``stdout_fd`` is solely a regression control for a full or broken sink. Its
     ownership remains with the caller. The child alone receives the shared fd.
-    A timeout terminates this diagnostic child, retains the control bytes after
-    death, and returns operational failure rather than an inferred proof result.
+    Missing the deadline commits an operational failure. The supervisor sends
+    no signal and waits for natural exit before reading the shared page, so
+    this call may outlast the deadline. Late results survive only as evidence.
     """
     if not capture_output or not text or type(input_bytes) is not int or input_bytes < 0:
         raise ValueError('explicit text capture and actual input length are required')
@@ -137,8 +138,8 @@ def run(command: list[str], *, input_bytes: int, capture_output: bool = True,
                 output, error = child.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
                 timed_out = True
-                # This is exclusively the diagnostic child created immediately above.
-                child.kill()
+                # Drain both pipes while the sole writer finishes. Its final
+                # status and debit cannot reverse the timeout decision.
                 output, error = child.communicate()
             raw = bytes(shared[:])  # Read once the only writer has exited.
             observed = subprocess.CompletedProcess(argv, child.returncode, output or '', error or '')

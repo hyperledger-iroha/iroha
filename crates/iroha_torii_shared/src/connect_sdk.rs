@@ -133,31 +133,6 @@ pub fn mlkem_decapsulate_keys(
     let shared = soranet_pq::decapsulate_mlkem(KEM, local_sk, wallet_ct)?;
     Ok(derive_direction_keys(&shared, sid))
 }
-fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-    const BLOCK_LEN: usize = 64;
-    let mut key_block = [0u8; BLOCK_LEN];
-    if key.len() > BLOCK_LEN {
-        key_block[..32].copy_from_slice(&Sha256::digest(key));
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = [0x36u8; BLOCK_LEN];
-    let mut opad = [0x5cu8; BLOCK_LEN];
-    for idx in 0..BLOCK_LEN {
-        ipad[idx] ^= key_block[idx];
-        opad[idx] ^= key_block[idx];
-    }
-    let mut inner = Sha256::new();
-    Digest::update(&mut inner, ipad);
-    for part in parts {
-        Digest::update(&mut inner, part);
-    }
-    let inner_digest = inner.finalize();
-    let mut outer = Sha256::new();
-    Digest::update(&mut outer, opad);
-    Digest::update(&mut outer, inner_digest);
-    outer.finalize().into()
-}
 /// Derive the Connect P2P relay MAC key from a session id and relay token.
 #[must_use]
 pub fn derive_relay_mac_key(sid: &[u8; 32], relay_token: &str) -> [u8; 32] {
@@ -202,7 +177,7 @@ pub fn compute_relay_mac(
 ) -> Result<[u8; 32], norito::core::Error> {
     let frame_bytes = crate::connect::encode_connect_frame_bare(frame)?;
     let ttl_bytes = [ttl];
-    Ok(hmac_sha256(
+    Ok(iroha_crypto::hmac_sha256(
         relay_key,
         &[
             b"iroha-connect|relay-frame|v1",
@@ -240,14 +215,7 @@ pub fn verify_relay_envelope(
 /// Compare two byte slices without data-dependent early exit.
 #[must_use]
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (left, right) in a.iter().zip(b) {
-        diff |= left ^ right;
-    }
-    diff == 0
+    iroha_crypto::constant_time_eq(a, b)
 }
 /// Build v1 AAD: "connect:v1" || sid || dir || seq || kind=1
 pub fn aad_current(sid: &[u8; 32], dir: Dir, seq: u64) -> Vec<u8> {

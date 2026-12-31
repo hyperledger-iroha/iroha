@@ -644,6 +644,7 @@ Root {
             connect_timeout: 5s,
             request_timeout: 10s,
             max_topics_per_device: 32,
+            max_devices_per_account: 8,
             fcm_project_id: None,
             fcm_service_account_path: [REDACTED; 0 configured],
             apns_environment: "sandbox",

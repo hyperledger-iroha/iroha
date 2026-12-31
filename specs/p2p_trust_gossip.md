@@ -9,10 +9,32 @@ and permissioned deployments.
 
 We keep the unknown-peer penalty enforced (rather than removing the surface) so permissioned
 deployments can reject off-topology trust spam without affecting peer-address gossip. Public (NPoS)
-overlays remain penalty-free for unknown peers so trust exchange stays open. Operators should watch
+overlays remain penalty-free for unknown peers: they ignore a record about one. Operators should watch
 `p2p_trust_penalties_total{reason="unknown_peer"}` and the `trust_min_score` floor for unexpected
 drops; scores decay toward zero per `trust_decay_half_life_ms`, allowing recovery without manual
 intervention.
+
+## Bounds on what a peer can make a node keep
+
+A trust record is signed by the peer that sends it, and any connected peer can send one. What a
+message can change is therefore tied to the roster, not to the sender:
+
+- A node signs one record per peer it trusts. A message with more records than the larger of 98
+  (the default connection capacity plus the node itself) and the receiver's own trusted set is
+  refused whole, without a penalty: an operator who raised the connection capacity can configure
+  more peers than that.
+- On a public (NPoS) overlay a record counts only when it is about a validator or a configured
+  peer. Records about any other identity are ignored, unpenalized and unverified, so the trusted
+  set never leaves the roster and the configured peers.
+- On a permissioned overlay a trusted sender can still introduce an identity outside them, until
+  the trusted set holds 98 peers. Validators and configured peers always fit; a roster that grows
+  past the bound displaces introduced identities.
+- A signature is checked only for a record that would change the trusted set or the sender's
+  score. A replayed message, and a message padded with records about peers that are already
+  trusted, costs no signature check.
+- Scores are kept for validators, configured peers and trusted senders. A sender that is none of
+  these is never scored; its message ends at its first bad signature. Reading the score of an
+  identity never creates an entry for it.
 
 ## Capability model
 
@@ -59,8 +81,9 @@ intervention.
 - Skip counter: `p2p_trust_gossip_skipped_total{direction,reason}` increments on both send/receive
   drops (`local_capability_off` and `peer_capability_off`). Use it to alarm on unexpected trust
   suppression in public mode and to verify capability gates in permissioned mode.
-- Trust scoring metrics remain unchanged: `p2p_trust_score{peer_id}`,
-  `p2p_trust_penalties_total{reason}`, and `p2p_trust_decay_ticks_total{peer_id}`.
+- Trust scoring metrics: `p2p_trust_penalties_total{reason}`, and one `p2p_trust_score{peer_id}`
+  and one `p2p_trust_decay_ticks_total{peer_id}` series for each validator and configured peer.
+  Other identities get no per-peer series.
 - Logs: debug-level entries accompany capability drops; peer gossip continues, so drops should not
   correlate with address-gossip stalls.
 
@@ -77,6 +100,10 @@ intervention.
 ## Test surface
 
 - Unit: `trust_gossip_allowed` rejects trust frames when the capability is off.
+- Unit (`crates/iroha_core/src/peers_gossiper.rs`): `npos_public_sender_cannot_grow_trust_state`,
+  `replayed_trust_message_costs_no_signature_check`, `introductions_stop_at_the_trusted_set_bound`,
+  `trust_message_above_the_record_bound_is_refused_whole`, `roster_growth_displaces_introduced_peers`
+  and `trust_book_reads_do_not_create_entries` cover the bounds above.
 - Integration: `crates/iroha_p2p/tests/integration/p2p_trust_gossip.rs` covers:
   - Trust disabled → trust frames dropped both directions while peer gossip still flows.
   - Trust enabled → trust frames delivered end-to-end under existing caps/fanout.

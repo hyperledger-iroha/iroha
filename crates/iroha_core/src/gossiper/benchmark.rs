@@ -118,6 +118,7 @@ impl HotPathFixture {
             dataspace_cfg: DataspaceGossip::default(),
             public_seed: GossipTargetSeed::new(1, Duration::from_secs(1), now),
             restricted_seed: GossipTargetSeed::new(2, Duration::from_secs(1), now),
+            inbound_nexus: InboundNexusCache::default(),
         };
         let mut hashes = Vec::with_capacity(resident);
         let frames = (0..resident)

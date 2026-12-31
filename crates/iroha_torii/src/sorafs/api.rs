@@ -187,6 +187,7 @@ use sorafs_node::moderation_orchestrator::{
 };
 use sorafs_node::reputation::runtime::{
     ReputationCommittedReadApiV1, ReputationCommittedReadProjectionV1,
+    ReputationCommittedReadViewV1,
 };
 use sorafs_node::{
     GovernanceDagServiceError, MODERATION_READ_VIEW_MAX_RECORDS_V1,
@@ -233,7 +234,10 @@ fn canonical_fixture_manifest_root_cid() -> ManifestRootCid {
 }
 use crate::sorafs::pending_evidence_blocks_absence_retry;
 #[cfg(test)]
-use crate::sorafs::registry::{PinRegistryMetricsSummary, collect_pin_registry};
+use crate::sorafs::registry::{
+    PinRegistryMetricsSummary, collect_alias_page, collect_pin_registry,
+    collect_replication_order_page,
+};
 use crate::{
     JsonBody, SharedAppState, json_entry, json_object,
     routing::MaybeTelemetry,
@@ -253,9 +257,9 @@ use crate::{
             RequestContext, SORA_TLS_STATE_HEADER,
         },
         registry::{
-            CapacitySnapshot, GovernanceSummary, ManifestLineageSummary, PinRegistryError,
-            RegistryAlias, collect_alias_page, collect_replication_order_page, collect_snapshot,
-            lineage_to_json,
+            CapacitySnapshot, GovernanceSummary, ManifestLineageSummary, PinListingTip,
+            PinRegistryError, RegistryAlias, ReplicationOrderFilter, ReplicationStatusFilter,
+            collect_snapshot, lineage_to_json,
         },
         site::{
             content_type_for_path, decode_content_cid, encode_content_cid, find_site_binding,
@@ -1617,6 +1621,26 @@ mod cache_tests {
         );
     }
     #[test]
+    fn gateway_fingerprint_joins_the_addresses_of_one_ipv6_prefix() {
+        let fingerprint = |address: &str| {
+            let remote = SocketAddr::new(address.parse().expect("address"), 8080);
+            gateway_client_fingerprint(remote, &HeaderMap::new(), &[])
+        };
+        assert_eq!(
+            fingerprint("2001:db8:1:2::1"),
+            fingerprint("2001:db8:1:2:ffff::9")
+        );
+        assert_ne!(
+            fingerprint("2001:db8:1:2::1"),
+            fingerprint("2001:db8:1:3::1")
+        );
+        assert_eq!(
+            fingerprint("::ffff:198.51.100.7"),
+            fingerprint("198.51.100.7")
+        );
+        assert_ne!(fingerprint("198.51.100.7"), fingerprint("198.51.100.8"));
+    }
+    #[test]
     fn warning_header_exposes_refresh_states() {
         let mut decision = decision_with("ApprovedSuccessorGrace", CacheDecisionOutcome::Hold);
         let header = decision_warning_header(&decision).expect("successor warning");
@@ -2207,7 +2231,13 @@ const REPUTATION_LAST_EVENT_ID_ERROR: &str =
 const REPUTATION_LIVE_READER_ERROR: &str = "committed reputation reader failed";
 const REPUTATION_WEBSOCKET_FAILURE_CLOSE_REASON: &str = "reputation committed stream failed";
 const SORAFS_PUBLIC_CACHE_CONTROL: &str = "public, max-age=30, must-revalidate";
-const REPUTATION_COMMITTED_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Longest wait of a live reputation stream before it reads its committed reader again
+/// although no commit was announced.
+///
+/// A commit wakes the stream at once. The interval bounds how long a stream outlives a reader
+/// that stopped answering without a commit, such as a reputation daemon that is no longer
+/// ready.
+const REPUTATION_COMMITTED_READER_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
 #[derive(Debug, Default)]
 struct PinListQuery {
     limit: Option<u32>,
@@ -3752,13 +3782,6 @@ fn parse_canonical_nonzero_u64_query(raw: &str, name: &str) -> ApiResult<u64> {
         ))
     })
 }
-#[derive(Copy, Clone)]
-enum ReplicationStatusFilter {
-    Pending,
-    Completed,
-    Cancelled,
-    Expired,
-}
 pub(crate) async fn handle_get_sorafs_providers(
     State(state): State<SharedAppState>,
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
@@ -3771,24 +3794,54 @@ pub(crate) async fn handle_get_sorafs_providers(
         Err(err) => return err.into_response(),
     };
     let limit = normalize_limit(query.limit);
-    let mut cache_guard = cache.write().await;
-    let now = SystemTime::now()
+    provider_list_response(&state, &cache, limit, provider_list_unix_now).await
+}
+fn provider_list_unix_now() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs());
-    let Ok(pruned) = cache_guard.prune_stale(now) else {
-        return json_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "provider admission unavailable",
-        );
-    };
-    if pruned > 0 {
-        warn!(removed = pruned, "pruned stale SoraFS provider adverts");
+        .map_or(0, |duration| duration.as_secs())
+}
+/// List the cached provider adverts that are current at `unix_now()`.
+///
+/// While the cache's last prune still covers the committed tip and the current
+/// second, a request shares the cache with other readers and repeats no admission
+/// read. Any other request prunes first, under the exclusive lock, so a provider
+/// revoked in a committed block is gone from the first listing after that block.
+async fn provider_list_response(
+    state: &SharedAppState,
+    cache: &RwLock<ProviderAdvertCache>,
+    limit: usize,
+    unix_now: impl Fn() -> u64 + Send,
+) -> Response {
+    {
+        let shared = cache.read().await;
+        if shared.prune_is_current(unix_now()) {
+            return provider_list_json(&shared, limit);
+        }
     }
-    record_range_capability_metrics(&cache_guard, &state.telemetry);
-    let total_count = cache_guard.len();
+    let mut exclusive = cache.write().await;
+    // Read the clock again: this request may have waited here behind the prune of
+    // another one, which then already covers it.
+    let now = unix_now();
+    if !exclusive.prune_is_current(now) {
+        let Ok(pruned) = exclusive.prune_stale(now) else {
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "provider admission unavailable",
+            );
+        };
+        if pruned > 0 {
+            warn!(removed = pruned, "pruned stale SoraFS provider adverts");
+        }
+        record_range_capability_metrics(&exclusive, &state.telemetry);
+    }
+    provider_list_json(&exclusive, limit)
+}
+fn provider_list_json(cache: &ProviderAdvertCache, limit: usize) -> Response {
+    let total_count = cache.len();
     let truncated = total_count > limit;
     let mut providers = Vec::with_capacity(total_count.min(limit));
-    for record in cache_guard.records().take(limit) {
+    for record in cache.records().take(limit) {
         match advert_to_json(
             record.fingerprint(),
             record.advert(),
@@ -10577,7 +10630,7 @@ fn ready_reputation_committed_projection(
 ) -> Result<
     (
         Arc<dyn ReputationCommittedReadApiV1>,
-        ReputationCommittedReadProjectionV1,
+        Arc<ReputationCommittedReadViewV1>,
     ),
     Response,
 > {
@@ -11199,17 +11252,31 @@ pub(crate) async fn handle_get_sorafs_reputation_provider(
             Ok(snapshot) => snapshot,
             Err(response) => return response,
         };
-        let Some(provider) = snapshot
+        // A committed snapshot holds its providers in ascending identifier order.
+        let Ok(provider_index) = snapshot
             .providers
-            .iter()
-            .find(|entry| entry.provider_id == provider_id)
+            .binary_search_by(|entry| entry.provider_id.as_str().cmp(provider_id.as_str()))
         else {
             return json_error(
                 StatusCode::NOT_FOUND,
                 format!("provider `{provider_id}` was not found in the reputation snapshot"),
             );
         };
-        let proof = match snapshot.merkle_proof(&provider_id) {
+        let provider = &snapshot.providers[provider_index];
+        let Some(levels) = projection.latest_merkle_tree() else {
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "committed reputation projection is not ready",
+            );
+        };
+        // The levels belong to the shared view, so the requests for one snapshot hash its
+        // provider records once.
+        let proof = levels.map_err(|err| err.to_string()).and_then(|levels| {
+            levels
+                .proof(snapshot, &provider_id)
+                .map_err(|err| err.to_string())
+        });
+        let proof = match proof {
             Ok(proof) => proof,
             Err(err) => {
                 return json_error(
@@ -23598,13 +23665,19 @@ fn reputation_committed_event_stream(
     struct ReputationCommittedStreamState {
         pending: VecDeque<ReputationSnapshotEventV1>,
         reader: Arc<dyn ReputationCommittedReadApiV1>,
+        /// Commit announcements of `reader`; `None` when it refused the subscription.
+        changes: Option<tokio::sync::watch::Receiver<u64>>,
         cursor: u64,
         failed: bool,
     }
+    // The subscription precedes every live read, so a commit between a read that found
+    // nothing and the wait that follows it ends that wait.
+    let changes = reader.committed_read_changes().ok();
     stream::unfold(
         ReputationCommittedStreamState {
             pending: VecDeque::new(),
             reader,
+            changes,
             cursor,
             failed: false,
         },
@@ -23617,7 +23690,10 @@ fn reputation_committed_event_stream(
                     state.cursor = event.sequence;
                     return Some((ReputationCommittedStreamItem::Event(event), state));
                 }
-                tokio::time::sleep(REPUTATION_COMMITTED_POLL_INTERVAL).await;
+                let Some(changes) = state.changes.as_mut() else {
+                    state.failed = true;
+                    return Some((ReputationCommittedStreamItem::ReaderFailed, state));
+                };
                 let retained_events =
                     if let Ok(events) = state.reader.committed_events_after(state.cursor) {
                         events
@@ -23629,6 +23705,21 @@ fn reputation_committed_event_stream(
                     .into_iter()
                     .filter(|event| event.sequence > state.cursor);
                 let Some(first) = events.next() else {
+                    drop(events);
+                    // Nothing is new. A commit ends this wait at once. The interval ends it
+                    // too, so that the next read notices a reader that stopped answering
+                    // although nothing was committed.
+                    let waited = tokio::time::timeout(
+                        REPUTATION_COMMITTED_READER_RECHECK_INTERVAL,
+                        changes.changed(),
+                    )
+                    .await;
+                    if matches!(waited, Ok(Err(_))) {
+                        // The runtime that announces commits is gone, so no later commit can
+                        // reach this stream.
+                        state.failed = true;
+                        return Some((ReputationCommittedStreamItem::ReaderFailed, state));
+                    }
                     continue;
                 };
                 let skipped = first
@@ -24111,10 +24202,34 @@ fn finalized_capacity_identity(
         block_hash: block_hash_bytes,
     })
 }
+/// Whether the installed capacity projection already covers the finalized block `finalized`.
+///
+/// A worker reconciles once after it starts, whatever its durable projection says, and once
+/// for each finalized block after that. The ledger tables that a pass reads change only with
+/// a block and only a pass writes the projection, so a pass for the block that both this
+/// worker (`reconciled`) and the node (`installed`) hold would rebuild what is installed.
+fn capacity_projection_is_current(
+    mode: sorafs_node::capacity::CapacityReconcileModeV1,
+    reconciled: Option<sorafs_node::capacity::CapacityFinalizedCursorV1>,
+    installed: Option<sorafs_node::capacity::CapacityFinalizedCursorV1>,
+    finalized: sorafs_node::capacity::CapacityFinalizedCursorV1,
+) -> bool {
+    matches!(
+        mode,
+        sorafs_node::capacity::CapacityReconcileModeV1::Advance
+    ) && reconciled == Some(finalized)
+        && installed == Some(finalized)
+}
+/// Reconcile the capacity projection of the node with the latest finalized block.
+///
+/// `reconciled` is the block of the last pass that this worker completed. The result is
+/// `None`, and nothing is read from the ledger, when the projection of that block is still
+/// the one installed.
 fn reconcile_sorafs_capacity_projection(
     state: &SharedAppState,
     mode: sorafs_node::capacity::CapacityReconcileModeV1,
-) -> Result<sorafs_node::capacity::CapacityReconciliationOutcomeV1, String> {
+    reconciled: Option<sorafs_node::capacity::CapacityFinalizedCursorV1>,
+) -> Result<Option<sorafs_node::capacity::CapacityReconciliationOutcomeV1>, String> {
     const SNAPSHOT_ATTEMPTS: usize = 3;
     let provider_id = state.sorafs_node.capacity_provider_id().ok_or_else(|| {
         "enabled SoraFS storage has no configured finalized capacity provider identity".to_owned()
@@ -24123,6 +24238,13 @@ fn reconcile_sorafs_capacity_projection(
         let before = finalized_capacity_identity(state).ok_or_else(|| {
             "no finalized block is available for capacity reconciliation".to_owned()
         })?;
+        let installed = state
+            .sorafs_node
+            .capacity_finalized_cursor()
+            .map_err(|error| error.to_string())?;
+        if capacity_projection_is_current(mode, reconciled, installed, before) {
+            return Ok(None);
+        }
         let world = state.state.world_view();
         let declaration = world.capacity_declarations().get(&provider_id).cloned();
         let replication_orders = world
@@ -24147,6 +24269,7 @@ fn reconcile_sorafs_capacity_projection(
                 declaration.as_ref(),
                 &replication_orders,
             )
+            .map(Some)
             .map_err(|error| error.to_string());
     }
     Err("finalized capacity snapshot changed during every bounded collection attempt".to_owned())
@@ -24181,6 +24304,8 @@ pub(crate) fn spawn_sorafs_capacity_reconciler_worker(
     Ok(Some(tokio::spawn(async move {
         const RECONCILIATION_INTERVAL_SECS: u64 = 1;
         let mut mode = initial_mode;
+        // The finalized block of the last pass that this worker completed.
+        let mut reconciled = None;
         let mut ticker = tokio::time::interval(Duration::from_secs(RECONCILIATION_INTERVAL_SECS));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -24196,13 +24321,16 @@ pub(crate) fn spawn_sorafs_capacity_reconciler_worker(
                     let worker_state = state.clone();
                     let reconciliation = crate::panic_recovery::join_recoverable(
                         crate::panic_recovery::spawn_blocking_recoverable(move || {
-                            reconcile_sorafs_capacity_projection(&worker_state, mode)
+                            reconcile_sorafs_capacity_projection(&worker_state, mode, reconciled)
                         }),
                     )
                     .await;
                     match reconciliation {
-                        Ok(Ok(outcome)) => {
+                        // The projection installed for the finalized block is still current.
+                        Ok(Ok(None)) => {}
+                        Ok(Ok(Some(outcome))) => {
                             mode = sorafs_node::capacity::CapacityReconcileModeV1::Advance;
+                            reconciled = Some(outcome.finalized_cursor);
                             if outcome.changed {
                                 iroha_logger::info!(
                                     provider_id = %hex::encode(outcome.provider_id.as_bytes()),
@@ -24686,19 +24814,28 @@ pub(crate) async fn handle_get_sorafs_aliases(
     };
     let limit = normalize_limit(query.limit);
     let requested_offset = query.offset.unwrap_or(0) as usize;
-    let namespace_filter = query.namespace.as_deref();
-    let digest_filter = query.manifest_digest.as_deref();
-    let (attestation, page) = match pin_projection_with_attestation(&state, |world| {
-        collect_alias_page(
-            world,
-            requested_offset,
-            limit,
-            namespace_filter,
-            digest_filter,
-        )
-    }) {
+    let namespace_filter = query.namespace;
+    let digest_filter = query.manifest_digest;
+    let worker_state = state.clone();
+    // The first request at a committed tip walks the alias table for the listing index, so
+    // the projection holds a query admission permit and runs on the blocking pool.
+    let projected = sorafs_heavy_blocking_task(&state, "SoraFS alias list", move || {
+        pin_projection_with_attestation(&worker_state, |tip, world| {
+            worker_state.sorafs_pin_listings.alias_page(
+                tip,
+                world,
+                requested_offset,
+                limit,
+                namespace_filter.as_deref(),
+                digest_filter.as_deref(),
+            )
+        })
+        .map_err(ResponseError::into_response)
+    })
+    .await;
+    let (attestation, page) = match projected {
         Ok(page) => page,
-        Err(err) => return err.into_response(),
+        Err(response) => return response,
     };
     let total = page.total_count;
     let offset = normalize_offset(query.offset, total);
@@ -24762,29 +24899,44 @@ pub(crate) async fn handle_get_sorafs_replication_orders(
         },
         None => None,
     };
-    let digest_filter = query.manifest_digest.as_deref().map(|raw| {
-        let mut bytes = [0_u8; 32];
-        hex::decode_to_slice(raw, &mut bytes)
-            .ok()
-            .map(|()| ManifestDigest::new(bytes))
-    });
+    let manifest_filter = match query
+        .manifest_digest
+        .as_deref()
+        .map(parse_manifest_digest_hex)
+        .transpose()
+    {
+        Ok(digest) => digest.map(ManifestDigest::new),
+        Err(err) => return err.into_response(),
+    };
+    let filter = ReplicationOrderFilter {
+        status: status_filter,
+        manifest: manifest_filter,
+    };
     let limit = normalize_limit(query.limit);
     let requested_offset = query
         .offset
         .and_then(|value| usize::try_from(value).ok())
         .unwrap_or(0);
-    let (attestation, page) = match pin_projection_with_attestation(&state, |world| {
-        collect_replication_order_page(world, requested_offset, limit, |record| {
-            status_filter.is_none_or(|filter| filter.matches_record(record.status))
-                && match digest_filter {
-                    None => true,
-                    Some(Some(digest)) => record.manifest_digest == digest,
-                    Some(None) => false,
-                }
+    let worker_state = state.clone();
+    // The first request at a committed tip walks the order table for the listing index, so
+    // the projection holds a query admission permit and runs on the blocking pool.
+    let projected =
+        sorafs_heavy_blocking_task(&state, "SoraFS replication order list", move || {
+            pin_projection_with_attestation(&worker_state, |tip, world| {
+                worker_state.sorafs_pin_listings.replication_order_page(
+                    tip,
+                    world,
+                    requested_offset,
+                    limit,
+                    filter,
+                )
+            })
+            .map_err(ResponseError::into_response)
         })
-    }) {
+        .await;
+    let (attestation, page) = match projected {
         Ok(page) => page,
-        Err(err) => return err.into_response(),
+        Err(response) => return response,
     };
     let total = page.total_count;
     let offset = requested_offset.min(total);
@@ -26195,7 +26347,8 @@ fn gateway_client_fingerprint(
 ) -> ClientFingerprint {
     let effective_ip = crate::limits::effective_remote_ip(headers, Some(remote.ip()))
         .unwrap_or_else(|| remote.ip());
-    ClientFingerprint::from_identifier(&effective_ip.to_string())
+    // The gateway's rate bucket belongs to the client, not to one address of its IPv6 /64.
+    ClientFingerprint::from_identifier(&crate::limits::policy_ip(effective_ip).to_string())
 }
 #[allow(clippy::result_large_err)]
 fn enforce_authoritative_public_discovery_pre_read(
@@ -30325,7 +30478,10 @@ fn snapshot_to_json(snapshot: CapacitySnapshot, limit: usize) -> Result<Value, j
 }
 fn pin_projection_with_attestation<T>(
     state: &SharedAppState,
-    project: impl FnOnce(&iroha_core::state::WorldView<'_>) -> Result<T, PinRegistryError>,
+    project: impl FnOnce(
+        PinListingTip,
+        &iroha_core::state::WorldView<'_>,
+    ) -> Result<T, PinRegistryError>,
 ) -> ApiResult<(Value, T)> {
     // The full state view retries across concurrent commits, keeping the world
     // projection, height, block hash, and chain id on one committed generation.
@@ -30343,7 +30499,9 @@ fn pin_projection_with_attestation<T>(
             .into());
         }
     };
-    match project(view.world()) {
+    // The projection may only use a listing index that names this tip, the one attested above.
+    let tip: PinListingTip = (height, block_hash.map(|hash| *hash.as_ref()));
+    match project(tip, view.world()) {
         Ok(projection) => Ok((attestation, projection)),
         Err(err) => {
             error!(?err, "failed to collect pin registry projection");
@@ -30403,17 +30561,6 @@ fn limit_governance_readback_values(mut entries: Vec<Value>, limit: usize) -> (V
 }
 fn normalize_offset(offset: Option<u32>, total: usize) -> usize {
     (offset.unwrap_or(0) as usize).min(total)
-}
-impl ReplicationStatusFilter {
-    fn matches_record(self, status: ReplicationOrderStatus) -> bool {
-        matches!(
-            (self, status),
-            (Self::Pending, ReplicationOrderStatus::Pending)
-                | (Self::Completed, ReplicationOrderStatus::Completed(_))
-                | (Self::Cancelled, ReplicationOrderStatus::Cancelled(_))
-                | (Self::Expired, ReplicationOrderStatus::Expired(_))
-        )
-    }
 }
 fn parse_replication_status_filter(value: &str) -> Option<ReplicationStatusFilter> {
     match value {
@@ -31794,6 +31941,166 @@ mod advert_tests {
         assert!(worker.contains("CapacityReconcileModeV1::Advance"));
         assert!(worker.contains("Ok(None)"));
         assert!(worker.contains("CapacityReconcileModeV1::FullRebuild"));
+        let repeated_pass = projection
+            .find("capacity_projection_is_current(")
+            .expect("repeated-pass check");
+        let ledger_read = projection.find("world_view()").expect("ledger read");
+        assert!(
+            repeated_pass < ledger_read,
+            "a repeated pass must end before it reads the ledger"
+        );
+        assert!(worker.contains("reconciled = Some(outcome.finalized_cursor)"));
+    }
+    #[test]
+    fn capacity_pass_is_repeated_work_only_for_the_block_this_worker_reconciled() {
+        use sorafs_node::capacity::{CapacityFinalizedCursorV1, CapacityReconcileModeV1};
+        let block = CapacityFinalizedCursorV1 {
+            height: 7,
+            block_hash: [0x07; 32],
+        };
+        let next = CapacityFinalizedCursorV1 {
+            height: 8,
+            block_hash: [0x08; 32],
+        };
+        let fork = CapacityFinalizedCursorV1 {
+            height: 7,
+            block_hash: [0x70; 32],
+        };
+        let advance = CapacityReconcileModeV1::Advance;
+        assert!(capacity_projection_is_current(
+            advance,
+            Some(block),
+            Some(block),
+            block
+        ));
+        // The first pass of a worker runs whatever the durable projection says.
+        assert!(!capacity_projection_is_current(
+            advance,
+            None,
+            Some(block),
+            block
+        ));
+        // A new finalized block is reconciled, also one of the same height.
+        for finalized in [next, fork] {
+            assert!(!capacity_projection_is_current(
+                advance,
+                Some(block),
+                Some(block),
+                finalized
+            ));
+        }
+        // A node that no longer holds the reconciled block is reconciled again.
+        for installed in [None, Some(next), Some(fork)] {
+            assert!(!capacity_projection_is_current(
+                advance,
+                Some(block),
+                installed,
+                block
+            ));
+        }
+        // An explicit rebuild always reads the ledger.
+        assert!(!capacity_projection_is_current(
+            CapacityReconcileModeV1::FullRebuild,
+            Some(block),
+            Some(block),
+            block
+        ));
+    }
+    #[tokio::test]
+    async fn capacity_reconciler_reads_the_ledger_once_for_a_finalized_block() {
+        use sorafs_node::capacity::CapacityReconcileModeV1;
+        let provider_id = ProviderId::new([0x61; 32]);
+        let mut app = mk_app_state_for_tests_with_pre_genesis_world(World::new());
+        let header = BlockHeader::new(
+            NonZeroU64::new(1).expect("non-zero fixture block height"),
+            None,
+            None,
+            0,
+            0,
+        );
+        let mut block = app.state.block(header);
+        let mut tx = block.transaction();
+        let order_id = ReplicationOrderId::new([0x22; 32]);
+        let manifest_digest = ManifestDigest::new([0x73; 32]);
+        let manifest_root_cid = canonical_fixture_manifest_root_cid();
+        // The ledger holds no capacity declaration of the provider that this pending order
+        // targets, so every pass that reads the ledger is refused.
+        let canonical_order = encode_replication_order_bytes_with_providers(
+            &order_id,
+            &manifest_digest,
+            manifest_root_cid.as_bytes(),
+            vec![*provider_id.as_bytes()],
+            1,
+            10,
+        );
+        tx.world_mut_for_testing()
+            .replication_orders_mut_for_testing()
+            .insert(
+                order_id,
+                ReplicationOrderRecord {
+                    order_id,
+                    manifest_digest,
+                    manifest_root_cid,
+                    musubi_archive: None,
+                    issued_by: test_account(),
+                    issued_epoch: 1,
+                    deadline_epoch: 10,
+                    canonical_order,
+                    assignment_revision: 1,
+                    provider_completions: Vec::new(),
+                    status: ReplicationOrderStatus::Pending,
+                },
+            );
+        tx.apply();
+        block
+            .commit_world_overlay_for_testing()
+            .expect("seed a pending order without a declaration before genesis");
+        publish_seeded_read_genesis(&mut app, 1);
+        let (node, _storage) = sorafs_node_with_temp_storage_policy(false, Some(provider_id));
+        Arc::get_mut(&mut app)
+            .expect("unique capacity fixture app")
+            .sorafs_node = node;
+        let finalized = finalized_capacity_identity(&app).expect("the genesis block is finalized");
+        // The node holds a projection of this block, as it does after a completed pass.
+        app.sorafs_node
+            .reconcile_finalized_capacity(
+                finalized,
+                CapacityReconcileModeV1::FullRebuild,
+                provider_id,
+                None,
+                &[],
+            )
+            .expect("install an empty projection of the finalized block");
+        assert_eq!(
+            reconcile_sorafs_capacity_projection(
+                &app,
+                CapacityReconcileModeV1::Advance,
+                Some(finalized)
+            ),
+            Ok(None),
+            "a pass for the block that this worker reconciled must not read the ledger"
+        );
+        assert!(
+            reconcile_sorafs_capacity_projection(&app, CapacityReconcileModeV1::Advance, None)
+                .is_err(),
+            "the first pass of a worker reads the ledger whatever the node holds"
+        );
+        assert!(
+            reconcile_sorafs_capacity_projection(
+                &app,
+                CapacityReconcileModeV1::FullRebuild,
+                Some(finalized)
+            )
+            .is_err(),
+            "an explicit rebuild reads the ledger"
+        );
+        assert_eq!(
+            app.sorafs_node
+                .capacity_finalized_cursor()
+                .expect("readable capacity cursor"),
+            Some(finalized),
+            "a refused pass leaves the installed projection in place"
+        );
     }
     struct FixedProofTokenRng {
         byte: u8,
@@ -36498,6 +36805,83 @@ mod advert_tests {
         assert_reputation_terminal_response(&response, StatusCode::BAD_REQUEST);
     }
     #[tokio::test]
+    async fn reputation_provider_proofs_share_the_levels_of_one_committed_view() {
+        let _auth_guard = reputation_auth_test_guard();
+        let (mut app, _dir) = sorafs_app_state_with_reputation_storage();
+        let envelope = reputation_snapshot_fixture();
+        let snapshot = envelope.snapshot.clone();
+        attach_reputation_committed_projection(
+            &mut app,
+            committed_reputation_projection_fixture(envelope),
+        );
+        let reader = app
+            .sorafs_reputation_committed_reader
+            .clone()
+            .expect("committed reader");
+        let view = reader.committed_read_projection().expect("committed view");
+        for provider_id in ["provider-a", "provider-b"] {
+            let expected = snapshot
+                .merkle_proof(provider_id)
+                .expect("provider proof fixture");
+            let uri: Uri = format!("/v1/sorafs/reputation/providers/{provider_id}")
+                .parse()
+                .expect("provider URI");
+            let response = api_test_route!(get_reputation_provider; State(app.clone()); reputation_signed_get_headers(&uri, &[]); Method::GET; uri; Path(provider_id.to_owned()); axum::extract::RawQuery(None); Bytes::new());
+            let value = api_test_response_json_with_status(response, StatusCode::OK).await;
+            let proof = value.json_object(&["proof"]).expect("proof object");
+            assert_json_fields!(proof; json_str ["provider_id"] => Some(provider_id), json_u64 ["leaf_index"] => Some(u64::from(expected.leaf_index)), json_u64 ["leaf_count"] => Some(u64::from(expected.leaf_count)));
+            let siblings = proof
+                .json_array(&["siblings_hex"])
+                .expect("siblings array")
+                .iter()
+                .map(|value| {
+                    parse_canonical_hex_fixed::<32>(
+                        value.as_str().expect("proof sibling hex"),
+                        "siblings_hex",
+                    )
+                    .expect("canonical proof sibling")
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                siblings, expected.siblings,
+                "the levels of the view give the proof that the snapshot constructs"
+            );
+        }
+        let Ok((_, served)) = ready_reputation_committed_projection(&app) else {
+            panic!("the committed projection is ready");
+        };
+        assert!(
+            Arc::ptr_eq(&view, &served),
+            "requests share one view while the projection is unchanged"
+        );
+        let levels = view
+            .latest_merkle_tree()
+            .expect("committed snapshot")
+            .expect("valid Merkle levels");
+        let served_levels = served
+            .latest_merkle_tree()
+            .expect("committed snapshot")
+            .expect("valid Merkle levels");
+        assert!(
+            std::ptr::eq(levels, served_levels),
+            "one view hashes its Merkle levels once"
+        );
+        let source = include_str!("api.rs");
+        let handler_start = source
+            .find("\npub(crate) async fn handle_get_sorafs_reputation_provider")
+            .expect("reputation provider handler");
+        let handler_end = source[handler_start..]
+            .find("\nfn orderbook_api_response")
+            .map(|offset| handler_start + offset)
+            .expect("end of reputation provider handler");
+        let handler = &source[handler_start..handler_end];
+        assert!(handler.contains("latest_merkle_tree()"));
+        assert!(
+            !handler.contains(".merkle_proof("),
+            "the route must not hash the whole provider set for each request"
+        );
+    }
+    #[tokio::test]
     async fn reputation_streams_reject_invalid_initial_backlogs_before_establishment() {
         let _auth_guard = reputation_auth_test_guard();
         let (mut app, _dir) = sorafs_app_state_with_reputation_storage();
@@ -36805,11 +37189,9 @@ mod advert_tests {
         );
         let mut live_projection = committed_reputation_projection_fixture(envelope);
         live_projection.events = vec![invalid_event];
-        let reader: Arc<dyn ReputationCommittedReadApiV1> =
-            Arc::new(StaticReputationCommittedReaderV1 {
-                projection: live_projection,
-                retained_snapshots: Vec::new(),
-            });
+        let reader: Arc<dyn ReputationCommittedReadApiV1> = Arc::new(
+            StaticReputationCommittedReaderV1::new(live_projection, Vec::new()),
+        );
         let stream = reputation_event_sse_stream(Vec::new(), reader, 8);
         tokio::pin!(stream);
         let event = tokio::time::timeout(crate::test_utils::HANG_LIMIT, stream.next())
@@ -36893,6 +37275,127 @@ mod advert_tests {
             close.reason.as_str(),
             REPUTATION_WEBSOCKET_FAILURE_CLOSE_REASON
         );
+    }
+    #[tokio::test(start_paused = true)]
+    async fn reputation_live_stream_waits_for_a_commit_and_reads_once_for_it() {
+        let envelope = reputation_snapshot_fixture();
+        let second = ReputationSnapshotEventV1::from_snapshot(2, &envelope.snapshot)
+            .expect("second reputation event");
+        let fifth = ReputationSnapshotEventV1::from_snapshot(5, &envelope.snapshot)
+            .expect("fifth reputation event");
+        let live = Arc::new(LiveReputationCommittedReaderV1::new(
+            committed_reputation_projection_fixture(envelope),
+        ));
+        let reader: Arc<dyn ReputationCommittedReadApiV1> = live.clone();
+        // The fixture retains the event of sequence 1, which the cursor names as delivered.
+        let stream = reputation_committed_event_stream(reader, 1);
+        tokio::pin!(stream);
+        let started = tokio::time::Instant::now();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), stream.next())
+                .await
+                .is_err(),
+            "nothing is retained after the cursor"
+        );
+        assert_eq!(
+            live.event_reads(),
+            1,
+            "a second without a commit costs the one read that found nothing"
+        );
+        live.publish(second.clone());
+        let Some(ReputationCommittedStreamItem::Event(event)) = stream.next().await else {
+            panic!("the commit must surface as an event");
+        };
+        assert_eq!(event, second);
+        assert!(
+            started.elapsed() < REPUTATION_COMMITTED_READER_RECHECK_INTERVAL,
+            "the commit ends the wait, not the recheck interval"
+        );
+        assert_eq!(live.event_reads(), 2, "one read for one commit");
+        // A commit that skips sequences is reported as a gap before its event.
+        live.publish(fifth.clone());
+        let Some(ReputationCommittedStreamItem::Lagged(skipped)) = stream.next().await else {
+            panic!("the skipped sequences must surface as a gap");
+        };
+        assert_eq!(skipped, 2);
+        let Some(ReputationCommittedStreamItem::Event(event)) = stream.next().await else {
+            panic!("the event must follow its gap");
+        };
+        assert_eq!(event, fifth);
+        assert!(started.elapsed() < REPUTATION_COMMITTED_READER_RECHECK_INTERVAL);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn reputation_live_stream_ends_when_its_reader_stops_answering_without_a_commit() {
+        {
+            let live = Arc::new(LiveReputationCommittedReaderV1::new(
+                committed_reputation_projection_fixture(reputation_snapshot_fixture()),
+            ));
+            let reader: Arc<dyn ReputationCommittedReadApiV1> = live.clone();
+            let stream = reputation_committed_event_stream(reader, 1);
+            tokio::pin!(stream);
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), stream.next())
+                    .await
+                    .is_err()
+            );
+            let stopped = tokio::time::Instant::now();
+            live.stop_answering();
+            assert!(
+                matches!(
+                    stream.next().await,
+                    Some(ReputationCommittedStreamItem::ReaderFailed)
+                ),
+                "the next read of the reader must end the stream"
+            );
+            assert!(
+                stopped.elapsed() <= REPUTATION_COMMITTED_READER_RECHECK_INTERVAL,
+                "a silent reader failure is noticed within the recheck interval"
+            );
+            assert_eq!(live.event_reads(), 2);
+            assert!(stream.next().await.is_none());
+        }
+        {
+            let live = Arc::new(LiveReputationCommittedReaderV1::new(
+                committed_reputation_projection_fixture(reputation_snapshot_fixture()),
+            ));
+            let reader: Arc<dyn ReputationCommittedReadApiV1> = live.clone();
+            let stream = reputation_committed_event_stream(reader, 1);
+            tokio::pin!(stream);
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), stream.next())
+                    .await
+                    .is_err()
+            );
+            let dropped = tokio::time::Instant::now();
+            live.drop_runtime();
+            assert!(
+                matches!(
+                    stream.next().await,
+                    Some(ReputationCommittedStreamItem::ReaderFailed)
+                ),
+                "a stream whose commit announcements ended cannot stay live"
+            );
+            assert!(dropped.elapsed() < REPUTATION_COMMITTED_READER_RECHECK_INTERVAL);
+            assert!(stream.next().await.is_none());
+        }
+        {
+            let live = Arc::new(LiveReputationCommittedReaderV1::new(
+                committed_reputation_projection_fixture(reputation_snapshot_fixture()),
+            ));
+            live.drop_runtime();
+            let reader: Arc<dyn ReputationCommittedReadApiV1> = live.clone();
+            let stream = reputation_committed_event_stream(reader, 0);
+            tokio::pin!(stream);
+            assert!(
+                matches!(
+                    stream.next().await,
+                    Some(ReputationCommittedStreamItem::ReaderFailed)
+                ),
+                "a reader that refuses the subscription serves no live event"
+            );
+            assert_eq!(live.event_reads(), 0);
+            assert!(stream.next().await.is_none());
+        }
     }
     #[test]
     fn reputation_stream_reports_initial_retention_gap_before_first_event() {
@@ -38036,6 +38539,552 @@ mod advert_tests {
             "the poisoned order must fail only when its page is selected"
         );
     }
+    /// A replication order of `manifest_digest` in `status` that the registry projects.
+    fn listing_order_record(
+        id_byte: u8,
+        manifest_digest: ManifestDigest,
+        status: ReplicationOrderStatus,
+    ) -> (ReplicationOrderId, ReplicationOrderRecord) {
+        let issuer = test_account();
+        let order_id = ReplicationOrderId::new([id_byte; 32]);
+        let manifest_root_cid = canonical_fixture_manifest_root_cid();
+        let provider_completions = if let ReplicationOrderStatus::Completed(epoch) = status {
+            vec![
+                provider_ingest_completion([id_byte; 32], issuer.clone(), epoch),
+                provider_ingest_completion([id_byte.wrapping_add(1); 32], issuer.clone(), epoch),
+            ]
+        } else {
+            Vec::new()
+        };
+        (
+            order_id,
+            ReplicationOrderRecord {
+                order_id,
+                manifest_digest,
+                manifest_root_cid,
+                musubi_archive: None,
+                issued_by: issuer,
+                issued_epoch: 1,
+                deadline_epoch: 10,
+                canonical_order: encode_replication_order_bytes(
+                    &order_id,
+                    &manifest_digest,
+                    &manifest_root_cid,
+                    1,
+                    10,
+                ),
+                assignment_revision: 1,
+                provider_completions,
+                status,
+            },
+        )
+    }
+    fn seed_listing_orders(
+        state: &CoreState,
+        orders: impl IntoIterator<Item = (ReplicationOrderId, ReplicationOrderRecord)>,
+    ) {
+        let mut block = state.block(default_block_header());
+        let mut tx = block.transaction();
+        for (order_id, record) in orders {
+            tx.world_mut_for_testing()
+                .replication_orders_mut_for_testing()
+                .insert(order_id, record);
+        }
+        tx.apply();
+        block
+            .commit_world_overlay_for_testing()
+            .expect("commit replication listing fixture");
+    }
+    /// Count and rows of a page, or its error, as one comparable text.
+    fn describe_replication_page(
+        page: Result<crate::sorafs::registry::ReplicationOrderPage, PinRegistryError>,
+    ) -> String {
+        match page {
+            Ok(page) => format!("{} {:?}", page.total_count, page.orders),
+            Err(error) => format!("error: {error}"),
+        }
+    }
+    /// Count and rows of a page, or its error, as one comparable text.
+    fn describe_alias_page(
+        page: Result<crate::sorafs::registry::AliasPage, PinRegistryError>,
+    ) -> String {
+        match page {
+            Ok(page) => format!("{} {:?}", page.total_count, page.entries),
+            Err(error) => format!("error: {error}"),
+        }
+    }
+    #[test]
+    fn replication_listing_index_gives_the_rows_of_the_walk() {
+        use crate::sorafs::registry::{PIN_LISTING_TABLE_WALKS, PinListingCache};
+        let state = make_state();
+        let first_manifest = ManifestDigest::new([0x71; 32]);
+        let second_manifest = ManifestDigest::new([0x72; 32]);
+        let (poisoned_id, mut poisoned) =
+            listing_order_record(0x80, first_manifest, ReplicationOrderStatus::Pending);
+        poisoned.canonical_order = vec![0xFF];
+        seed_listing_orders(
+            &state,
+            [
+                listing_order_record(0x10, first_manifest, ReplicationOrderStatus::Pending),
+                listing_order_record(0x20, second_manifest, ReplicationOrderStatus::Completed(5)),
+                listing_order_record(0x30, first_manifest, ReplicationOrderStatus::Cancelled(5)),
+                listing_order_record(0x40, second_manifest, ReplicationOrderStatus::Pending),
+                listing_order_record(0x50, first_manifest, ReplicationOrderStatus::Expired(11)),
+                listing_order_record(0x60, first_manifest, ReplicationOrderStatus::Pending),
+                listing_order_record(0x70, second_manifest, ReplicationOrderStatus::Expired(12)),
+                (poisoned_id, poisoned),
+            ],
+        );
+        let view = state.view();
+        let world = view.world();
+        let cache = PinListingCache::default();
+        let tip: PinListingTip = (7, Some([0x07; 32]));
+        let walks = PIN_LISTING_TABLE_WALKS.get();
+        let mut walked_pages = 0_usize;
+        let mut selected_rows = 0_usize;
+        for status in [
+            None,
+            Some(ReplicationStatusFilter::Pending),
+            Some(ReplicationStatusFilter::Completed),
+            Some(ReplicationStatusFilter::Cancelled),
+            Some(ReplicationStatusFilter::Expired),
+        ] {
+            for manifest in [
+                None,
+                Some(first_manifest),
+                Some(second_manifest),
+                Some(ManifestDigest::new([0x7F; 32])),
+            ] {
+                for offset in 0..=9 {
+                    for limit in [1, 3, 9] {
+                        let walked =
+                            collect_replication_order_page(world, offset, limit, |record| {
+                                status.is_none_or(|status| status.matches_record(record.status))
+                                    && manifest
+                                        .is_none_or(|digest| record.manifest_digest == digest)
+                            });
+                        walked_pages += 1;
+                        selected_rows += walked.as_ref().map_or(0, |page| page.orders.len());
+                        let indexed = cache.replication_order_page(
+                            tip,
+                            world,
+                            offset,
+                            limit,
+                            ReplicationOrderFilter { status, manifest },
+                        );
+                        assert_eq!(
+                            describe_replication_page(indexed),
+                            describe_replication_page(walked),
+                            "status {status:?}, manifest {manifest:?}, offset {offset}, limit {limit}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(selected_rows > 0, "the fixture must select rows");
+        assert_eq!(
+            PIN_LISTING_TABLE_WALKS.get(),
+            walks + walked_pages + 1,
+            "every indexed page is served by the one walk that built the index"
+        );
+    }
+    #[test]
+    fn alias_listing_index_gives_the_rows_of_the_walk() {
+        use crate::sorafs::registry::{PIN_LISTING_TABLE_WALKS, PinListingCache};
+        let state = make_state();
+        let issuer = test_account();
+        let plain = ManifestDigest::new([0x31; 32]);
+        let succeeded = ManifestDigest::new([0x32; 32]);
+        let approved_successor = ManifestDigest::new([0x36; 32]);
+        let pending_successor = ManifestDigest::new([0x37; 32]);
+        let later_successor = ManifestDigest::new([0x38; 32]);
+        let missing = ManifestDigest::new([0x3F; 32]);
+        let manifest = |digest: ManifestDigest, submitted_epoch, successor_of| {
+            PinManifestRecord::new(
+                digest,
+                canonical_fixture_manifest_root_cid(),
+                default_chunker_handle(),
+                [0x33; 32],
+                [0x34; 32],
+                1,
+                RegistryPinPolicy::default(),
+                issuer.clone(),
+                submitted_epoch,
+                None,
+                successor_of,
+                Metadata::default(),
+            )
+        };
+        let mut block = state.block(default_block_header());
+        let mut tx = block.transaction();
+        let mut approved = manifest(approved_successor, 2, Some(succeeded));
+        approved.approve(3, None);
+        // Two manifests succeed `succeeded`, so its lineage resolves a fork, and the chosen
+        // one has a successor of its own.
+        for (digest, record) in [
+            (plain, manifest(plain, 1, None)),
+            (succeeded, manifest(succeeded, 1, None)),
+            (approved_successor, approved),
+            (
+                pending_successor,
+                manifest(pending_successor, 5, Some(succeeded)),
+            ),
+            (
+                later_successor,
+                manifest(later_successor, 6, Some(approved_successor)),
+            ),
+        ] {
+            tx.world_mut_for_testing()
+                .pin_manifests_mut_for_testing()
+                .insert(digest, record);
+        }
+        for (namespace, name, digest) in [
+            ("docs", "a", plain),
+            ("docs", "b", succeeded),
+            ("sora", "a", succeeded),
+            ("sora", "b", approved_successor),
+            ("sora", "c", plain),
+            ("zeta", "a", missing),
+        ] {
+            let binding = ManifestAliasBinding {
+                namespace: namespace.to_owned(),
+                name: name.to_owned(),
+                proof: vec![0x35],
+            };
+            let record = ManifestAliasRecord::new(binding, digest, issuer.clone(), 1, 100);
+            tx.world_mut_for_testing()
+                .manifest_aliases_mut_for_testing()
+                .insert(record.alias_id(), record);
+        }
+        tx.apply();
+        block
+            .commit_world_overlay_for_testing()
+            .expect("commit alias listing fixture");
+        let view = state.view();
+        let world = view.world();
+        let cache = PinListingCache::default();
+        let tip: PinListingTip = (7, Some([0x07; 32]));
+        let digests = [plain, succeeded, missing].map(|digest| hex::encode(digest.as_bytes()));
+        let walks = PIN_LISTING_TABLE_WALKS.get();
+        let mut walked_pages = 0_usize;
+        let mut resolved_forks = 0_usize;
+        for namespace in [None, Some("docs"), Some("sora"), Some("zeta"), Some("SORA")] {
+            for digest in [
+                None,
+                Some(digests[0].as_str()),
+                Some(digests[1].as_str()),
+                Some(digests[2].as_str()),
+                Some("not-a-digest"),
+            ] {
+                for offset in 0..=7 {
+                    for limit in [1, 2, 7] {
+                        let walked = collect_alias_page(world, offset, limit, namespace, digest);
+                        walked_pages += 1;
+                        resolved_forks += walked.as_ref().map_or(0, |page| {
+                            page.entries
+                                .iter()
+                                .filter(|entry| {
+                                    entry
+                                        .lineage
+                                        .anomalies
+                                        .iter()
+                                        .any(|anomaly| anomaly == "SuccessorForkResolved")
+                                        && entry.lineage.depth_to_head == 2
+                                })
+                                .count()
+                        });
+                        let indexed =
+                            cache.alias_page(tip, world, offset, limit, namespace, digest);
+                        assert_eq!(
+                            describe_alias_page(indexed),
+                            describe_alias_page(walked),
+                            "namespace {namespace:?}, digest {digest:?}, offset {offset}, limit {limit}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            resolved_forks > 0,
+            "the fixture must project a lineage of two hops through a fork"
+        );
+        // A digest filter that cannot name a manifest is answered before the table is read,
+        // so those walks are not counted.
+        let counted_walks = walked_pages - walked_pages / 5;
+        assert_eq!(
+            PIN_LISTING_TABLE_WALKS.get(),
+            walks + counted_walks + 1,
+            "every indexed page is served by the one walk that built the index"
+        );
+    }
+    #[test]
+    fn listing_index_is_built_once_for_a_tip_and_again_for_the_next() {
+        use crate::sorafs::registry::{PIN_LISTING_TABLE_WALKS, PinListingCache};
+        /// Number of orders that a request at `tip` is told `world` holds.
+        fn total_at(
+            cache: &PinListingCache,
+            tip: PinListingTip,
+            world: &iroha_core::state::WorldView<'_>,
+            offset: usize,
+        ) -> usize {
+            cache
+                .replication_order_page(tip, world, offset, 1, ReplicationOrderFilter::default())
+                .expect("a page of valid orders")
+                .total_count
+        }
+        let manifest = ManifestDigest::new([0x71; 32]);
+        let earlier_state = make_state();
+        seed_listing_orders(
+            &earlier_state,
+            [listing_order_record(
+                0x10,
+                manifest,
+                ReplicationOrderStatus::Pending,
+            )],
+        );
+        let later_state = make_state();
+        seed_listing_orders(
+            &later_state,
+            [
+                listing_order_record(0x10, manifest, ReplicationOrderStatus::Pending),
+                listing_order_record(0x20, manifest, ReplicationOrderStatus::Pending),
+            ],
+        );
+        let earlier_view = earlier_state.view();
+        let later_view = later_state.view();
+        let earlier_tip: PinListingTip = (1, Some([0x01; 32]));
+        let later_tip: PinListingTip = (2, Some([0x03; 32]));
+        let cache = PinListingCache::default();
+        let walks = PIN_LISTING_TABLE_WALKS.get();
+        for offset in [0, 1, 0] {
+            assert_eq!(
+                total_at(&cache, earlier_tip, earlier_view.world(), offset),
+                1
+            );
+        }
+        assert_eq!(
+            PIN_LISTING_TABLE_WALKS.get(),
+            walks + 1,
+            "three requests at one tip walk the table once"
+        );
+        let (retained_tip, earlier_index) = cache
+            .retained_replication_order_index()
+            .expect("the index of the earlier tip is retained");
+        assert_eq!(retained_tip, earlier_tip);
+        // The first request that reads the next block walks its World and sees the new order.
+        for offset in [0, 1] {
+            assert_eq!(total_at(&cache, later_tip, later_view.world(), offset), 2);
+        }
+        assert_eq!(PIN_LISTING_TABLE_WALKS.get(), walks + 2);
+        let (retained_tip, later_index) = cache
+            .retained_replication_order_index()
+            .expect("the index of the later tip is retained");
+        assert_eq!(retained_tip, later_tip);
+        assert!(!Arc::ptr_eq(&earlier_index, &later_index));
+        // A request that read the earlier World is answered from that World, not from the
+        // retained index of the later one, and leaves that index in place.
+        assert_eq!(total_at(&cache, earlier_tip, earlier_view.world(), 0), 1);
+        assert_eq!(PIN_LISTING_TABLE_WALKS.get(), walks + 3);
+        let (retained_tip, retained_index) = cache
+            .retained_replication_order_index()
+            .expect("the index of the later tip stays");
+        assert_eq!(retained_tip, later_tip);
+        assert!(Arc::ptr_eq(&later_index, &retained_index));
+        assert_eq!(total_at(&cache, later_tip, later_view.world(), 0), 2);
+        assert_eq!(PIN_LISTING_TABLE_WALKS.get(), walks + 3);
+        // The same height with another block hash is another World.
+        assert_eq!(
+            total_at(&cache, (2, Some([0x05; 32])), earlier_view.world(), 0),
+            1
+        );
+        assert_eq!(PIN_LISTING_TABLE_WALKS.get(), walks + 4);
+    }
+    #[test]
+    fn listing_table_over_the_index_budget_is_walked_for_each_request() {
+        use crate::sorafs::registry::{PIN_LISTING_TABLE_WALKS, PinListingCache};
+        let state = make_state();
+        let manifest = ManifestDigest::new([0x71; 32]);
+        seed_listing_orders(
+            &state,
+            [
+                listing_order_record(0x10, manifest, ReplicationOrderStatus::Pending),
+                listing_order_record(0x20, manifest, ReplicationOrderStatus::Expired(11)),
+            ],
+        );
+        let view = state.view();
+        let world = view.world();
+        let cache = PinListingCache::with_index_budget(0);
+        let tip: PinListingTip = (1, Some([0x01; 32]));
+        let filter = ReplicationOrderFilter {
+            status: Some(ReplicationStatusFilter::Expired),
+            manifest: Some(manifest),
+        };
+        let walks = PIN_LISTING_TABLE_WALKS.get();
+        for _ in 0..2 {
+            let page = cache
+                .replication_order_page(tip, world, 0, 1, filter)
+                .expect("a page of valid orders");
+            assert_eq!(page.total_count, 1);
+            assert_eq!(page.orders.len(), 1);
+        }
+        assert_eq!(PIN_LISTING_TABLE_WALKS.get(), walks + 2);
+        assert!(
+            cache.retained_replication_order_index().is_none(),
+            "no index is kept for a table over the budget"
+        );
+        assert!(cache.retained_alias_index().is_none());
+    }
+    #[cfg(feature = "app_api")]
+    #[tokio::test]
+    async fn replication_list_route_keeps_one_listing_index_for_a_committed_tip() {
+        let mut app = mk_app_state_for_tests_with_pre_genesis_world(World::new());
+        let (node, _storage) = sorafs_node_with_temp_storage();
+        Arc::get_mut(&mut app)
+            .expect("unique listing fixture app")
+            .sorafs_node = node;
+        let manifest = ManifestDigest::new([0x74; 32]);
+        let header = BlockHeader::new(
+            NonZeroU64::new(1).expect("non-zero fixture block height"),
+            None,
+            None,
+            0,
+            0,
+        );
+        let mut block = app.state.block(header);
+        let mut tx = block.transaction();
+        for id_byte in [0x15, 0x26] {
+            let (order_id, record) =
+                listing_order_record(id_byte, manifest, ReplicationOrderStatus::Pending);
+            tx.world_mut_for_testing()
+                .replication_orders_mut_for_testing()
+                .insert(order_id, record);
+        }
+        tx.apply();
+        block
+            .commit_world_overlay_for_testing()
+            .expect("seed two pending orders before genesis");
+        let committed_tip = |app: &SharedAppState| -> PinListingTip {
+            let view = app.state.view();
+            (
+                u64::try_from(view.height()).expect("fixture height fits u64"),
+                view.latest_block_hash().map(|hash| *hash.as_ref()),
+            )
+        };
+        let orders = |app: &SharedAppState| {
+            handle_get_sorafs_replication_orders(
+                State(Arc::clone(app)),
+                axum::extract::RawQuery(Some("limit=1".to_owned())),
+                None,
+            )
+        };
+        let value = api_test_response_json_with_status(orders(&app).await, StatusCode::OK).await;
+        assert_json_fields!(value; json_u64 ["total_count"] => Some(2), json_u64 ["returned_count"] => Some(1));
+        let earlier_tip = committed_tip(&app);
+        let (retained_tip, earlier_index) = app
+            .sorafs_pin_listings
+            .retained_replication_order_index()
+            .expect("the first request keeps the index of its tip");
+        assert_eq!(retained_tip, earlier_tip);
+        let response = orders(&app).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        drop(response);
+        let (_, shared_index) = app
+            .sorafs_pin_listings
+            .retained_replication_order_index()
+            .expect("the index stays for the second request");
+        assert!(
+            Arc::ptr_eq(&earlier_index, &shared_index),
+            "a second request at the same tip shares the index of the first"
+        );
+        publish_seeded_read_genesis(&mut app, 1);
+        let later_tip = committed_tip(&app);
+        assert_ne!(later_tip, earlier_tip, "the genesis block moves the tip");
+        let value = api_test_response_json_with_status(orders(&app).await, StatusCode::OK).await;
+        let (retained_tip, later_index) = app
+            .sorafs_pin_listings
+            .retained_replication_order_index()
+            .expect("the first request after the block keeps the index of the new tip");
+        assert_eq!(retained_tip, later_tip);
+        assert!(!Arc::ptr_eq(&earlier_index, &later_index));
+        let walked = {
+            let view = app.state.view();
+            collect_replication_order_page(view.world(), 0, 1, |_| true)
+                .expect("walk the World of the genesis block")
+                .total_count
+        };
+        assert_json_fields!(value; json_u64 ["total_count"] => Some(walked as u64));
+    }
+    #[cfg(feature = "app_api")]
+    #[tokio::test]
+    async fn alias_and_replication_lists_hold_a_query_admission_permit() {
+        let mut app = Arc::try_unwrap(mk_app_state_for_tests())
+            .unwrap_or_else(|_| panic!("unique app state"));
+        let (node, _storage) = sorafs_node_with_temp_storage();
+        app.sorafs_node = node;
+        app.query_inflight = Arc::new(tokio::sync::Semaphore::new(1));
+        app.query_heavy_inflight = Arc::new(tokio::sync::Semaphore::new(1));
+        app.query_queue_timeout = std::time::Duration::ZERO;
+        let app = Arc::new(app);
+        let issuer = test_account();
+        let manifest_digest = ManifestDigest::new([0x72; 32]);
+        let manifest_root_cid = canonical_fixture_manifest_root_cid();
+        let mut block = app.state.block(default_block_header());
+        let mut tx = block.transaction();
+        for order_id in [[0x13; 32], [0x24; 32]].map(ReplicationOrderId::new) {
+            tx.world_mut_for_testing()
+                .replication_orders_mut_for_testing()
+                .insert(
+                    order_id,
+                    ReplicationOrderRecord {
+                        order_id,
+                        manifest_digest,
+                        manifest_root_cid,
+                        musubi_archive: None,
+                        issued_by: issuer.clone(),
+                        issued_epoch: 1,
+                        deadline_epoch: 10,
+                        canonical_order: encode_replication_order_bytes(
+                            &order_id,
+                            &manifest_digest,
+                            &manifest_root_cid,
+                            1,
+                            10,
+                        ),
+                        assignment_revision: 1,
+                        provider_completions: Vec::new(),
+                        status: ReplicationOrderStatus::Pending,
+                    },
+                );
+        }
+        tx.apply();
+        block
+            .commit_world_overlay_for_testing()
+            .expect("commit replication list fixture");
+        let aliases = || {
+            handle_get_sorafs_aliases(State(Arc::clone(&app)), axum::extract::RawQuery(None), None)
+        };
+        let orders = || {
+            handle_get_sorafs_replication_orders(
+                State(Arc::clone(&app)),
+                axum::extract::RawQuery(Some("status=pending&limit=1".to_owned())),
+                None,
+            )
+        };
+        for occupied in [&app.query_inflight, &app.query_heavy_inflight] {
+            let permit = Arc::clone(occupied)
+                .try_acquire_owned()
+                .expect("the only permit");
+            assert_eq!(aliases().await.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(orders().await.status(), StatusCode::TOO_MANY_REQUESTS);
+            drop(permit);
+        }
+        let value = api_test_response_json_with_status(aliases().await, StatusCode::OK).await;
+        assert_json_fields!(value; json_u64 ["total_count"] => Some(0), json_u64 ["returned_count"] => Some(0), json_len ["aliases"] => Some(0));
+        let value = api_test_response_json_with_status(orders().await, StatusCode::OK).await;
+        assert_json_fields!(value; json_u64 ["total_count"] => Some(2), json_u64 ["returned_count"] => Some(1), json_u64 ["limit"] => Some(1), json_len ["replication_orders"] => Some(1));
+        assert_eq!(app.query_inflight.available_permits(), 1);
+        assert_eq!(app.query_heavy_inflight.available_permits(), 1);
+    }
     fn encode_replication_order_bytes_with_providers(
         order_id: &ReplicationOrderId,
         manifest_digest: &ManifestDigest,
@@ -38515,7 +39564,7 @@ mod advert_tests {
         })
     }
     fn sorafs_node_with_temp_storage() -> (sorafs_node::NodeHandle, TempDir) {
-        sorafs_node_with_temp_storage_policy(false)
+        sorafs_node_with_temp_storage_policy(false, None)
     }
     fn sorafs_node_without_storage_with_repair() -> (sorafs_node::NodeHandle, TempDir) {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
@@ -38539,6 +39588,7 @@ mod advert_tests {
     }
     fn sorafs_node_with_temp_storage_policy(
         repair_enabled: bool,
+        provider_id: Option<ProviderId>,
     ) -> (sorafs_node::NodeHandle, TempDir) {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         let temp_root = fs::canonicalize(temp_dir.path()).expect("canonicalize temp root");
@@ -38563,6 +39613,7 @@ mod advert_tests {
         }
         let cfg = StorageConfig::builder()
             .enabled(true)
+            .provider_id(provider_id)
             .data_dir(temp_root.join("storage"))
             .moderation_screening_enabled(true)
             .moderation_screening_authority_bundle_path(Some(authority_bundle_path))
@@ -39121,6 +40172,76 @@ mod advert_tests {
         .await;
         let value = api_test_response_json_with_status(response, StatusCode::OK).await;
         assert_json_fields!(value; json_u64 ["count"] => Some(2), json_u64 ["returned_count"] => Some(1), json_u64 ["limit"] => Some(1), json_bool ["truncated"] => Some(true), json_len ["providers"] => Some(1));
+    }
+    #[tokio::test]
+    async fn provider_list_reuses_the_prune_of_its_tip_and_second() {
+        use crate::sorafs::admission::ADMISSION_LOOKUPS;
+        let fixture_a =
+            make_signed_advert_with_host_and_provider("a.storage.example.test", [0x11; 32]);
+        let fixture_b =
+            make_signed_advert_with_host_and_provider("b.storage.example.test", [0x22; 32]);
+        let now = fixture_a.issued_at() + 1;
+        let (app, _storage) = app_state_with_seeded_cache_for_fixtures(&[fixture_a, fixture_b]);
+        let cache = app.sorafs_cache.clone().expect("cache enabled");
+        let before = ADMISSION_LOOKUPS.get();
+        let first = provider_list_response(&app, &cache, 1, || now).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let pruned = ADMISSION_LOOKUPS.get();
+        assert!(
+            pruned > before,
+            "the first listing authenticates the cached providers"
+        );
+        // Another reader holds the cache: a listing at the same tip and second must
+        // neither wait for the exclusive lock nor read any admission again.
+        let reader = cache.read().await;
+        let second = tokio::time::timeout(
+            Duration::from_secs(5),
+            provider_list_response(&app, &cache, 1, || now),
+        )
+        .await
+        .expect("a repeated listing needs only the shared cache lock");
+        drop(reader);
+        assert_eq!(ADMISSION_LOOKUPS.get(), pruned);
+        let value = api_test_response_json_with_status(second, StatusCode::OK).await;
+        assert_json_fields!(value; json_u64 ["count"] => Some(2), json_u64 ["returned_count"] => Some(1), json_len ["providers"] => Some(1));
+        // A later second can expire an advert or an admission, so it prunes again.
+        let later = provider_list_response(&app, &cache, 1, || now + 1).await;
+        assert_eq!(later.status(), StatusCode::OK);
+        assert!(ADMISSION_LOOKUPS.get() > pruned);
+    }
+    #[test]
+    fn advert_committed_on_an_older_clock_reading_ends_the_remembered_prune() {
+        let fixture_a =
+            make_signed_advert_with_host_and_provider("a.storage.example.test", [0x11; 32]);
+        let fixture_b =
+            make_signed_advert_with_host_and_provider("b.storage.example.test", [0x22; 32]);
+        let now = fixture_b.issued_at() + 1;
+        let admission = fixture_admission_registry([&fixture_a.envelope, &fixture_b.envelope]);
+        let mut cache = ProviderAdvertCache::new(
+            vec![
+                CapabilityType::ToriiGateway,
+                CapabilityType::ChunkRangeFetch,
+                CapabilityType::PotrMlDsa,
+            ],
+            Arc::new(admission),
+        );
+        cache.prune_stale(now).expect("prune the empty cache");
+        ingest_provider_advert_for_test(&mut cache, fixture_a.advert.clone(), now)
+            .expect("ingest in the pruned second");
+        assert!(
+            cache.prune_is_current(now),
+            "an advert checked in the pruned second is covered by that prune"
+        );
+        cache
+            .prune_stale(now + 1)
+            .expect("prune in the next second");
+        ingest_provider_advert_for_test(&mut cache, fixture_b.advert.clone(), now)
+            .expect("ingest on the clock reading of the previous second");
+        assert!(
+            !cache.prune_is_current(now + 1),
+            "an advert checked at an earlier second is pruned again before it is listed"
+        );
+        assert_eq!(cache.len(), 2);
     }
     #[cfg(feature = "app_api")]
     #[tokio::test]

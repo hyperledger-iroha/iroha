@@ -414,7 +414,7 @@ fn assert_original_admission_after_pressure(
 async fn restricted_gossip_preserves_original_on_authority_refusal_and_rechecks_membership() {
     use crate::gossiper::{
         GossipTransaction,
-        tests::{build_transaction, payload_for, restricted_gossip_fixture},
+        tests::{build_transaction, payload_for, publish_state_fixture, restricted_gossip_fixture},
     };
     use crate::queue::{RoutingDecision, RoutingPlan};
 
@@ -443,17 +443,22 @@ async fn restricted_gossip_preserves_original_on_authority_refusal_and_rechecks_
         assert!(Arc::ptr_eq(message.payload(), &source.upgrade().unwrap()));
         assert_eq!(gossiper.queue.queued_len(), 0);
         if replace {
-            let world = &gossiper.state.world;
-            let replacements = crate::gossiper::restricted::tests::install_members(world, 41, true);
-            let mut block = world.block();
-            let record = block
-                .sumeragi_lanes
-                .get_mut()
-                .lane_mut(route.lane_id)
-                .unwrap();
-            record.incarnation = [42; 32];
-            record.committee = replacements;
-            block.commit();
+            // The committee changes between the two attempts, published as a block commit
+            // publishes it.
+            publish_state_fixture(&gossiper.state, || {
+                let world = &gossiper.state.world;
+                let replacements =
+                    crate::gossiper::restricted::tests::install_members(world, 41, true);
+                let mut block = world.block();
+                let record = block
+                    .sumeragi_lanes
+                    .get_mut()
+                    .lane_mut(route.lane_id)
+                    .unwrap();
+                record.incarnation = [42; 32];
+                record.committee = replacements;
+                block.commit();
+            });
         }
         drop(original);
         assert!(attempt(message, &mut gossiper).is_none());

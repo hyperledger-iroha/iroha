@@ -7,26 +7,50 @@ table shipped on Taira. The latter must contain exactly `default_allow = false`,
 Other egress policies require operator review. The node continues to reject
 the retired settings.
 
-On a retained Taira validator the same operation expands the original
-non-provider disk profile. Blocks and FASTPQ records share the Kura limit.
-Once their combined size reaches the limit, a validator can keep retrying a
-block append even when the host still has free space.
+The updater accepts two exact retained non-provider profiles for expansion.
+The Kura limit covers blocks and FASTPQ records together. Exhausting it can
+stall an append even on a host with free space.
 
-| Setting | Original | Expanded |
-| --- | ---: | ---: |
-| Nexus local budget in bytes | 4294967296 | 5368709120 |
-| Kura basis points | 2500 | 4000 |
-| WSV snapshot basis points | 1250 | 1000 |
-| SoraFS basis points | 6250 | 5000 |
+| Setting | Original | First expansion | Current target |
+| --- | ---: | ---: | ---: |
+| Nexus local budget in bytes | 4294967296 | 5368709120 | 8589934592 |
+| Kura basis points | 2500 | 4000 | 6250 |
+| WSV snapshot basis points | 1250 | 1000 | 625 |
+| SoraFS basis points | 6250 | 5000 | 3125 |
 
-The projection requires the canonical Taira chain ID and discriminant 369,
-the exact original budget and weights, 256 MiB WSV memory, an explicitly
-disabled SoraFS provider and a 2.5 GiB SoraFS cap. It raises the Kura share
-from 1 to 2 GiB. The snapshot allocation stays at 512 MiB and SoraFS stays at
-2.5 GiB. An explicit lower Kura cap still applies. Provider profiles, custom
-splits and already expanded profiles keep their storage settings. The launcher
-checks the complete selected profile, including both configured and effective
-limits. A mixed profile fails admission.
+Migration requires the Taira chain ID and discriminant 369, one complete
+input column, 256 MiB WSV memory, an explicitly disabled provider and
+a 2.5 GiB SoraFS cap. The target allocates 5 GiB for Kura, 512 MiB for
+snapshots and 2.5 GiB for SoraFS. Custom and provider profiles keep their
+settings. An explicit lower Kura cap is preserved and prevents target
+admission. The launcher requires Strict startup and the exact FASTPQ
+policy. Emergency Fast startup skips the physical census and disables
+the effective Kura limit, so this profile refuses it. During preparation,
+the CLI applies the source-selected Sora defaults and the storage budget
+to every projected config. It requires the same effective profile as the
+daemon. A preserved provider or custom split cannot pass that check.
+The prepared and installed receipts bind each projection by digest.
+The retained 3.5 GiB aggregate limit leaves 1.5 GiB of the Kura budget outside
+FASTPQ. Canonical history, pending publications and other owners draw
+from that space. Measure their actual growth before admitting work.
+
+For a migration the guest charges the maximum 4 GiB increase per seat on the filesystem
+holding its canonical journal. On one shared device, these charges and
+the 2 GiB filesystem headroom alone require 18 GiB free. Stage, replay,
+evidence, configuration and rollback allocations are additional. Every
+check measures free space again. A successful check allocates no space
+and guarantees no retention horizon. Keep authenticated originals until
+recovery and continuity are independently verified. DA availability
+alone gives no authority to remove a Kura or FASTPQ record.
+
+On 2536 the completed `ffabf65e9a` release already installed the target on
+all four seats. For that exact predecessor, admission verifies five pinned
+records, matches the prepared and installed rows in order, and checks each
+current file identity against both the installation and post-start records.
+The updater repeats these checks before each transfer and during replay.
+The proven incremental Kura charge is zero. Per-device headroom, existing
+disk use, staging, evidence and isolated replay copies still count. A
+mismatched receipt or configuration on that predecessor stops the update.
 
 Every other TOML value survives unchanged. The updater refuses `extends` and
 `profile` and validates the result against the current environment-free schema.
@@ -35,8 +59,9 @@ bytes, inode and metadata. Use the CLI from the installed release to verify its
 private projection before switching versions. The update chain checks previous
 public receipts and revalidates private files only for the terminal release.
 
-The inherited root-private request has schema
-`taira.validator-config-retirement.request.v1` and exactly
+The v2 request prevents an older updater with a smaller capacity charge
+from initiating this migration. The inherited root-private request has schema
+`taira.validator-config-retirement.request.v2` and exactly
 `schema`, `operation_directory`, and `owner`. The owner is the existing routine
 updater identity: PID, process start time, exact Python argv and exclusive lock
 device/inode. Each action checks the live direct parent, the exclusive flock,

@@ -429,10 +429,10 @@ fn print_usage() {
         "    Sanitize an upstream Wycheproof SM2 JSON suite and write the trimmed fixture to crates/iroha_crypto/tests/fixtures/wycheproof_sm2.json."
     );
     eprintln!(
-        "  cargo xtask sm-operator-snippet [--distid <id>] [--seed-hex <hex>] [--json-out <path|->] [--snippet-out <path|->]"
+        "  cargo xtask sm-operator-snippet [--distid <id>] [--seed-file <path>] [--json-out <path|->] [--snippet-out <path|->]"
     );
     eprintln!(
-        "    Generate SM2 operator artifacts (`sm2-key.json`, `client-sm2.toml`) without relying on jq (use `-` to stream to stdout)."
+        "    Generate SM2 operator artifacts (`sm2-key.json`, `client-sm2.toml`) without relying on jq (use `-` to stream to stdout). `--seed-file` is the absolute path of an owner-only file (mode 0600) holding the key seed as one line of hexadecimal text."
     );
     eprintln!(
         "  cargo xtask codec rans-tables [--seed <u64>] [--bundle-width <2-4>] [--output <path>] [--format json|toml|csv] [--signing-key <path>] [--verify [path]]"

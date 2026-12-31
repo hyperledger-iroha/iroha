@@ -105,11 +105,18 @@ support a client claim of council approval.
 
 `--council-signing-key-file=<path>` accepts exactly one raw 32-byte Ed25519 seed
 and is mutually exclusive with every detached council-signature/public-key
-input. The CLI rejects symlinked files or parents, non-regular files, hard links,
-non-exact lengths and any Unix mode that grants group or other access. It verifies
-the completed embedded signature before writing artifacts and zeroizes the
-retained seed after approval output. Keep real council keys outside the repository
-and pass them only through a mode-`0600` runtime file. The Android codegen replay
+input. On Unix the path must be absolute and name a regular file that only its
+owner, the calling user, can access (mode `0600` or `0400`, not a symbolic link,
+exactly one hard link, and no directory on the path writable by another account
+except a root-owned sticky directory such as `/tmp`). On Windows the path must
+be local (no UNC or device namespace) and name a regular file under private
+current-owner custody: no inherited or foreign ACL grant, exactly one hard link,
+no junction on the path, no parent that another account can write, and no
+change while it is read; the CLI never repairs permissions. On both platforms
+the CLI rejects a file of any other length. It verifies the completed embedded
+signature before writing artifacts and zeroizes the retained seed after approval
+output. Keep real council keys outside the repository and pass them only through
+such a runtime file. The Android codegen replay
 uses a documented public TEST-ONLY seed created inside its private temporary
 directory and deletes it with that directory; it is never included in generated
 reports or fixtures.
@@ -214,14 +221,17 @@ The implicit metadata option is for local replay. Use authenticated provider
 adverts for deployment checks.
 
 For a live gateway, supply the provider ID in hex, the trusted Ed25519
-gateway public key in hex, the issued base64 stream token and the final
-manifest digest (`MANIFEST_ID`) in lowercase hex.
+gateway public key in hex, the absolute path of the file holding the issued
+base64 stream token (`STREAM_TOKEN_FILE`) and the final manifest digest
+(`MANIFEST_ID`) in lowercase hex. The token file holds the token as one line and
+only its owner may access it (mode 0600); a token is never passed as an
+argument.
 
 ```
 sorafs_fetch \
   --plan=chunk_fetch_plan.json \
   --manifest=docs.manifest \
-  --gateway-provider="name=gw-a,provider-id=$PROVIDER_ID,gateway-key=$GATEWAY_KEY_HEX,base-url=https://gw-a.example/,stream-token=$STREAM_TOKEN" \
+  --gateway-provider="name=gw-a,provider-id=$PROVIDER_ID,gateway-key=$GATEWAY_KEY_HEX,base-url=https://gw-a.example/,stream-token-file=$STREAM_TOKEN_FILE" \
   --gateway-manifest-id="$MANIFEST_ID" \
   --gateway-chunker-handle=sorafs.sf1@1.0.0 \
   --gateway-client-id=ci-orchestrator \

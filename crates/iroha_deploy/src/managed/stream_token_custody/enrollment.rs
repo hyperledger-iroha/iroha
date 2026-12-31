@@ -1,7 +1,7 @@
 //! Sole original enrollment signer and historical enrollment extraction.
 
 use super::*;
-use crate::managed::service_authority::CheckpointImports;
+use crate::managed::service_authority::{CheckpointImports, RuntimeOriginalRead};
 use iroha_data_model::{
     sorafs::stream_token_custody::proof::StreamTokenCustodyProofV1,
     sumeragi_finality::EpochValidationScope,
@@ -776,6 +776,25 @@ impl ManagedStreamTokenCustody {
             .map(|(_, interval)| interval))
     }
 
+    /// A joined renderer can lend its exact original image for the inspector's two
+    /// comparisons. Both still check the child lock, provider scope and current decode
+    /// admission. The body parser keeps its independent full profile entry and exit.
+    /// The renderer closes the full image even on refusal. A change restored within
+    /// that scope may go unseen. Only the interval can leave this read.
+    pub(in crate::managed) fn inspect_local_initial_interval_in_runtime(
+        &self,
+        policy: &SignerCustodyPolicyV1,
+        read: &RuntimeOriginalRead<'_>,
+    ) -> Result<Option<ManagedCustodyEnrollmentInterval>> {
+        Ok(self
+            .inspect_initial_selection_in_scope(
+                policy,
+                &mut CheckpointImports::new(&self.authority, None),
+                Some(read),
+            )?
+            .map(|(_, interval)| interval))
+    }
+
     fn inspect_initial_selection(
         &self,
         policy: &SignerCustodyPolicyV1,
@@ -791,7 +810,16 @@ impl ManagedStreamTokenCustody {
         policy: &SignerCustodyPolicyV1,
         imports: &mut CheckpointImports<'_, '_>,
     ) -> Result<Option<(Selected<Original>, ManagedCustodyEnrollmentInterval)>> {
-        self.authority.validate_profile()?;
+        self.inspect_initial_selection_in_scope(policy, imports, None)
+    }
+
+    fn inspect_initial_selection_in_scope(
+        &self,
+        policy: &SignerCustodyPolicyV1,
+        imports: &mut CheckpointImports<'_, '_>,
+        read: Option<&RuntimeOriginalRead<'_>>,
+    ) -> Result<Option<(Selected<Original>, ManagedCustodyEnrollmentInterval)>> {
+        self.authority.validate_profile_with_runtime(read)?;
         self.validate_policy(policy)?;
         let Some(history) = body_history::BodyHistory::open_with_imports(
             self,
@@ -810,7 +838,7 @@ impl ManagedStreamTokenCustody {
             Err(error) => return Err(error),
         };
         let selected = original.interval()?;
-        self.authority.validate_profile()?;
+        self.authority.validate_profile_with_runtime(read)?;
         Ok(Some((original, selected)))
     }
 

@@ -435,6 +435,107 @@ impl ReputationMerkleProofV1 {
         Ok(())
     }
 }
+/// Merkle levels of one validated reputation snapshot.
+///
+/// Building the levels validates the snapshot and hashes every provider record once. A
+/// proof read from them hashes one record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReputationMerkleTreeV1 {
+    /// Root committed by the snapshot that the levels were hashed from.
+    merkle_root: [u8; 32],
+    /// Node hashes from the leaves (first level) to the single raw root (last level).
+    levels: Vec<Vec<[u8; 32]>>,
+}
+impl ReputationMerkleTreeV1 {
+    /// Validate `snapshot` and hash its Merkle levels.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that [`ReputationSnapshotV1::validate`] returns for `snapshot`.
+    pub fn build(snapshot: &ReputationSnapshotV1) -> Result<Self, ReputationValidationError> {
+        snapshot.validate_fields()?;
+        let levels = merkle_levels(reputation_leaf_hashes(&snapshot.providers)?)?;
+        let raw_root = levels
+            .last()
+            .and_then(|level| level.first())
+            .copied()
+            .ok_or(ReputationValidationError::EmptyProviderSet)?;
+        let merkle_root = merkle_root_commitment(raw_root, snapshot.providers.len())?;
+        if snapshot.merkle_root != merkle_root {
+            return Err(ReputationValidationError::MerkleRootMismatch);
+        }
+        Ok(Self {
+            merkle_root,
+            levels,
+        })
+    }
+    /// Construct the Merkle proof of `provider_id` in `snapshot`, the snapshot that these
+    /// levels were built from.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReputationValidationError::ProviderNotFound`] for a provider that the
+    /// snapshot does not hold, and [`ReputationValidationError::MerkleRootMismatch`] when
+    /// `snapshot` commits to another root or its record of the provider is not the hashed
+    /// leaf.
+    pub fn proof(
+        &self,
+        snapshot: &ReputationSnapshotV1,
+        provider_id: &str,
+    ) -> Result<ReputationMerkleProofV1, ReputationValidationError> {
+        let leaf_index = snapshot
+            .providers
+            .binary_search_by(|entry| entry.provider_id.as_str().cmp(provider_id))
+            .map_err(|_| ReputationValidationError::ProviderNotFound {
+                provider_id: provider_id.to_string(),
+            })?;
+        let leaf = reputation_leaf_hash(&snapshot.providers[leaf_index])?;
+        let leaves = self
+            .levels
+            .first()
+            .ok_or(ReputationValidationError::MerkleRootMismatch)?;
+        if snapshot.merkle_root != self.merkle_root
+            || leaves.len() != snapshot.providers.len()
+            || leaves.get(leaf_index) != Some(&leaf)
+        {
+            return Err(ReputationValidationError::MerkleRootMismatch);
+        }
+        let mut siblings = Vec::new();
+        siblings
+            .try_reserve_exact(self.levels.len().saturating_sub(1))
+            .map_err(|_| ReputationValidationError::AllocationFailed {
+                context: "reputation proof siblings",
+            })?;
+        let mut index = leaf_index;
+        for level in &self.levels {
+            if level.len() <= 1 {
+                break;
+            }
+            let sibling_index = if index.is_multiple_of(2) {
+                (index + 1).min(level.len() - 1)
+            } else {
+                index - 1
+            };
+            siblings.push(level[sibling_index]);
+            index /= 2;
+        }
+        let leaf_count = u32::try_from(snapshot.providers.len()).map_err(|_| {
+            ReputationValidationError::ProviderCountOverflow {
+                count: snapshot.providers.len(),
+            }
+        })?;
+        Ok(ReputationMerkleProofV1 {
+            provider_id: provider_id.to_string(),
+            leaf_index: u32::try_from(leaf_index).map_err(|_| {
+                ReputationValidationError::ProviderCountOverflow {
+                    count: snapshot.providers.len(),
+                }
+            })?,
+            leaf_count,
+            siblings,
+        })
+    }
+}
 /// Published reputation snapshot.
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "sorafs_manifest::reputation::ReputationSnapshotV1")]
@@ -489,6 +590,15 @@ impl ReputationSnapshotV1 {
     }
     /// Validate the snapshot and all provider records.
     pub fn validate(&self) -> Result<(), ReputationValidationError> {
+        self.validate_fields()?;
+        let root = compute_reputation_merkle_root(&self.providers)?;
+        if self.merkle_root != root {
+            return Err(ReputationValidationError::MerkleRootMismatch);
+        }
+        Ok(())
+    }
+    /// Check every rule of [`Self::validate`] except the Merkle root.
+    fn validate_fields(&self) -> Result<(), ReputationValidationError> {
         if self.version != REPUTATION_SNAPSHOT_VERSION_V1 {
             return Err(ReputationValidationError::UnsupportedSnapshotVersion {
                 found: self.version,
@@ -526,42 +636,17 @@ impl ReputationSnapshotV1 {
             return Err(ReputationValidationError::EmptyProviderSet);
         }
         validate_provider_count(self.providers.len())?;
-        validate_sorted_providers(&self.providers)?;
-        let root = compute_reputation_merkle_root(&self.providers)?;
-        if self.merkle_root != root {
-            return Err(ReputationValidationError::MerkleRootMismatch);
-        }
-        Ok(())
+        validate_sorted_providers(&self.providers)
     }
     /// Construct a Merkle proof for a provider in this snapshot.
+    ///
+    /// Every call hashes all provider records. A caller that proves more than one provider
+    /// of a snapshot builds a [`ReputationMerkleTreeV1`] once and reads its proofs from it.
     pub fn merkle_proof(
         &self,
         provider_id: &str,
     ) -> Result<ReputationMerkleProofV1, ReputationValidationError> {
-        self.validate()?;
-        let leaf_index = self
-            .providers
-            .binary_search_by(|entry| entry.provider_id.as_str().cmp(provider_id))
-            .map_err(|_| ReputationValidationError::ProviderNotFound {
-                provider_id: provider_id.to_string(),
-            })?;
-        let leaves = reputation_leaf_hashes(&self.providers)?;
-        let siblings = merkle_siblings(&leaves, leaf_index)?;
-        let leaf_count = u32::try_from(self.providers.len()).map_err(|_| {
-            ReputationValidationError::ProviderCountOverflow {
-                count: self.providers.len(),
-            }
-        })?;
-        Ok(ReputationMerkleProofV1 {
-            provider_id: provider_id.to_string(),
-            leaf_index: u32::try_from(leaf_index).map_err(|_| {
-                ReputationValidationError::ProviderCountOverflow {
-                    count: self.providers.len(),
-                }
-            })?,
-            leaf_count,
-            siblings,
-        })
+        ReputationMerkleTreeV1::build(self)?.proof(self, provider_id)
     }
 }
 /// Event emitted when a reputation snapshot is accepted for publication.
@@ -786,9 +871,16 @@ pub fn compute_reputation_merkle_root(
     }
     merkle_root_commitment(leaves[0], providers.len())
 }
+#[cfg(test)]
+thread_local! {
+    /// Passes over a whole provider set that hashed its Merkle leaves on this thread.
+    static LEAF_HASH_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 fn reputation_leaf_hashes(
     providers: &[ProviderReputationV1],
 ) -> Result<Vec<[u8; 32]>, ReputationValidationError> {
+    #[cfg(test)]
+    LEAF_HASH_PASSES.with(|passes| passes.set(passes.get() + 1));
     validate_provider_count(providers.len())?;
     let mut leaves = Vec::new();
     leaves.try_reserve_exact(providers.len()).map_err(|_| {
@@ -834,49 +926,33 @@ fn merkle_root_commitment(
     hasher.update(&raw_root);
     Ok(hash_to_array(hasher.finalize()))
 }
-fn merkle_siblings(
-    leaves: &[[u8; 32]],
-    leaf_index: usize,
-) -> Result<Vec<[u8; 32]>, ReputationValidationError> {
-    if leaves.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut index = leaf_index;
-    let mut level = Vec::new();
-    level.try_reserve_exact(leaves.len()).map_err(|_| {
-        ReputationValidationError::AllocationFailed {
-            context: "reputation proof leaf level",
-        }
-    })?;
-    level.extend_from_slice(leaves);
-    let mut siblings = Vec::new();
-    siblings
-        .try_reserve_exact(merkle_depth(leaves.len()))
+/// Hash every level above `leaves`. The last level holds the single raw root.
+fn merkle_levels(leaves: Vec<[u8; 32]>) -> Result<Vec<Vec<[u8; 32]>>, ReputationValidationError> {
+    let mut levels = Vec::new();
+    levels
+        .try_reserve_exact(merkle_depth(leaves.len()).saturating_add(1))
         .map_err(|_| ReputationValidationError::AllocationFailed {
-            context: "reputation proof siblings",
+            context: "reputation Merkle levels",
         })?;
-    while level.len() > 1 {
-        let sibling_index = if index.is_multiple_of(2) {
-            (index + 1).min(level.len() - 1)
-        } else {
-            index - 1
-        };
-        siblings.push(level[sibling_index]);
+    let mut width = leaves.len();
+    levels.push(leaves);
+    while width > 1 {
+        let level = &levels[levels.len() - 1];
         let mut parents = Vec::new();
-        parents
-            .try_reserve_exact(level.len().div_ceil(2))
-            .map_err(|_| ReputationValidationError::AllocationFailed {
-                context: "reputation proof parent level",
-            })?;
+        parents.try_reserve_exact(width.div_ceil(2)).map_err(|_| {
+            ReputationValidationError::AllocationFailed {
+                context: "reputation Merkle level",
+            }
+        })?;
         for pair in level.chunks(2) {
             let left = pair[0];
             let right = pair.get(1).copied().unwrap_or(left);
             parents.push(merkle_parent(left, right));
         }
-        level = parents;
-        index /= 2;
+        width = parents.len();
+        levels.push(parents);
     }
-    Ok(siblings)
+    Ok(levels)
 }
 fn verify_merkle_path(
     leaf: [u8; 32],
@@ -2152,6 +2228,93 @@ mod tests {
         assert_eq!(
             bad_duplication.verify(provider, snapshot.merkle_root),
             Err(ReputationValidationError::NonCanonicalOddLeafSibling)
+        );
+    }
+    #[test]
+    fn merkle_tree_serves_every_proof_from_one_pass_over_the_leaves() {
+        let snapshot = build_reputation_snapshot(
+            [0xD1; 16],
+            1_800_000_000,
+            ReputationWeightsV1::default(),
+            &[
+                input("provider-a"),
+                input("provider-b"),
+                input("provider-c"),
+                input("provider-d"),
+                input("provider-e"),
+            ],
+            None,
+        )
+        .expect("snapshot");
+        let passes_before = LEAF_HASH_PASSES.with(|passes| passes.get());
+        let tree = ReputationMerkleTreeV1::build(&snapshot).expect("tree");
+        let mut proofs = Vec::new();
+        for provider in &snapshot.providers {
+            let proof = tree
+                .proof(&snapshot, &provider.provider_id)
+                .expect("proof read from the tree");
+            proof
+                .verify(provider, snapshot.merkle_root)
+                .expect("the proof verifies under the snapshot root");
+            proofs.push(proof);
+        }
+        assert_eq!(
+            LEAF_HASH_PASSES.with(|passes| passes.get()) - passes_before,
+            1,
+            "the tree hashes the provider set once, whatever the number of proofs"
+        );
+        for (provider, proof) in snapshot.providers.iter().zip(proofs) {
+            assert_eq!(
+                snapshot.merkle_proof(&provider.provider_id),
+                Ok(proof),
+                "the tree and the snapshot construct the same proof"
+            );
+        }
+        assert_eq!(
+            tree.proof(&snapshot, "provider-x"),
+            Err(ReputationValidationError::ProviderNotFound {
+                provider_id: "provider-x".to_owned(),
+            })
+        );
+    }
+    #[test]
+    fn merkle_tree_proves_only_the_snapshot_that_it_was_built_from() {
+        let snapshot = build_reputation_snapshot(
+            [0xD2; 16],
+            1_800_000_000,
+            ReputationWeightsV1::default(),
+            &[
+                input("provider-a"),
+                input("provider-b"),
+                input("provider-c"),
+            ],
+            None,
+        )
+        .expect("snapshot");
+        let other = build_reputation_snapshot(
+            [0xD3; 16],
+            1_800_000_000,
+            ReputationWeightsV1::default(),
+            &[input("provider-a"), input("provider-b")],
+            None,
+        )
+        .expect("other snapshot");
+        let tree = ReputationMerkleTreeV1::build(&snapshot).expect("tree");
+        assert_eq!(
+            tree.proof(&other, "provider-a"),
+            Err(ReputationValidationError::MerkleRootMismatch)
+        );
+        let mut changed = snapshot.clone();
+        changed.providers[1].score_bps = changed.providers[1].score_bps.saturating_sub(1);
+        assert_eq!(
+            tree.proof(&changed, "provider-b"),
+            Err(ReputationValidationError::MerkleRootMismatch),
+            "a record that is not the hashed leaf is not proven"
+        );
+        assert_eq!(
+            ReputationMerkleTreeV1::build(&changed),
+            Err(ReputationValidationError::MerkleRootMismatch),
+            "building the levels validates the snapshot"
         );
     }
     #[test]

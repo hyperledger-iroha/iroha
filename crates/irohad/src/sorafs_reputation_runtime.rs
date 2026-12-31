@@ -29,7 +29,7 @@ use sorafs_node::reputation::{
     runtime::{
         PorTerminalReputationAdmissionV1, REPUTATION_RUNTIME_PROVIDER_QUALIFICATION_REVISION_V1,
         ReputationCommittedProjectorRuntimeV1, ReputationCommittedReadApiV1,
-        ReputationCommittedReadProjectionV1, ReputationFinalizedQueryPolicyV1,
+        ReputationCommittedReadViewV1, ReputationFinalizedQueryPolicyV1,
         ReputationFinalizedQueryV1, ReputationGovernanceDagClientV1,
         ReputationJournalCheckpointRuntimeV1, ReputationJournalCheckpointSealingPolicyV1,
         ReputationJournalDeliveryFinalizedViewV1, ReputationJournalDeliveryMetricsV1,
@@ -366,7 +366,7 @@ impl ReputationRuntimeHandleV1 {
             journal_delivery: active.runtime.journal_delivery_metrics().ok().flatten(),
         }
     }
-    /// Return the exact durable committed reputation read projection.
+    /// Return the exact durable committed reputation read projection, shared until it changes.
     ///
     /// Threshold-signer output and submitter-side Governance DAG success are
     /// never exposed before authenticated readback and projector
@@ -377,7 +377,7 @@ impl ReputationRuntimeHandleV1 {
     /// Returns a durable-state or runtime-lock error.
     pub fn committed_read_projection(
         &self,
-    ) -> Result<ReputationCommittedReadProjectionV1, ReputationRuntimeError> {
+    ) -> Result<Arc<ReputationCommittedReadViewV1>, ReputationRuntimeError> {
         self.active()?.runtime.committed_read_projection()
     }
     /// Return one exact retained authoritative snapshot by its identifier.
@@ -401,6 +401,17 @@ impl ReputationRuntimeHandleV1 {
         sequence: u64,
     ) -> Result<Vec<sorafs_manifest::ReputationSnapshotEventV1>, ReputationRuntimeError> {
         self.active()?.runtime.committed_events_after(sequence)
+    }
+    /// Subscribe to changes of the committed projection of the active runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns a runtime-binding error before the runtime is active, or a durable-state
+    /// error.
+    pub fn committed_read_changes(
+        &self,
+    ) -> Result<tokio::sync::watch::Receiver<u64>, ReputationRuntimeError> {
+        self.active()?.runtime.committed_read_changes()
     }
     /// Durably enqueue one actual native `PoR` terminal callback.
     ///
@@ -436,7 +447,7 @@ impl ReputationRuntimeHandleV1 {
 impl ReputationCommittedReadApiV1 for ReputationRuntimeHandleV1 {
     fn committed_read_projection(
         &self,
-    ) -> Result<ReputationCommittedReadProjectionV1, ReputationRuntimeError> {
+    ) -> Result<Arc<ReputationCommittedReadViewV1>, ReputationRuntimeError> {
         ReputationRuntimeHandleV1::committed_read_projection(self)
     }
     fn committed_snapshot_by_id(
@@ -450,6 +461,11 @@ impl ReputationCommittedReadApiV1 for ReputationRuntimeHandleV1 {
         sequence: u64,
     ) -> Result<Vec<sorafs_manifest::ReputationSnapshotEventV1>, ReputationRuntimeError> {
         ReputationRuntimeHandleV1::committed_events_after(self, sequence)
+    }
+    fn committed_read_changes(
+        &self,
+    ) -> Result<tokio::sync::watch::Receiver<u64>, ReputationRuntimeError> {
+        ReputationRuntimeHandleV1::committed_read_changes(self)
     }
 }
 impl PorTerminalReputationAdmissionV1 for ReputationRuntimeHandleV1 {
@@ -2180,6 +2196,20 @@ mod tests {
         shutdown.send();
     }
     #[test]
+    fn deferred_runtime_refuses_committed_reads_and_subscriptions() {
+        let handle = ReputationRuntimeHandleV1::deferred();
+        let reader: &dyn ReputationCommittedReadApiV1 = &handle;
+        assert_eq!(
+            reader.committed_events_after(0),
+            Err(ReputationRuntimeError::RuntimeBindingMismatch)
+        );
+        assert_eq!(
+            reader.committed_read_changes().map(|_| ()),
+            Err(ReputationRuntimeError::RuntimeBindingMismatch),
+            "there is no runtime to subscribe to before activation"
+        );
+    }
+    #[test]
     fn daemon_owned_query_qualification_matches_worker_policy() {
         let temp = TempDir::new().expect("tempdir");
         let network_id = network_id("reputation-runtime-test");
@@ -3015,6 +3045,14 @@ mod tests {
                 .expect("object-safe committed read")
                 .latest
                 .is_none()
+        );
+        assert!(
+            !committed_reader
+                .committed_read_changes()
+                .expect("object-safe subscription to the active runtime")
+                .has_changed()
+                .expect("the active runtime holds the sender"),
+            "a subscriber starts from the committed state"
         );
         assert!(
             runtime_dependencies

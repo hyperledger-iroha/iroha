@@ -22,7 +22,8 @@ enum OwnerMode {
 struct CliOptions {
     mode: Option<OwnerMode>,
     staging_root: Option<PathBuf>,
-    signing_key_hex: Option<String>,
+    // The key that `--signing-key-file` names. Its text is wiped once the file has been read.
+    signing_key: Option<PrivateKey>,
     signing_key_file: Option<PathBuf>,
     signer_hex: Option<String>,
     // Internal override used by focused signature tests and the staged owner.
@@ -40,8 +41,8 @@ Options:
     --check                     Generate and compare without publishing
     --write                     Generate, validate, and atomically publish changed files
     --staging-root <path>       Existing absolute empty private directory outside the repository
-    --signing-key <hex>         Ed25519 private key (32- or 64-byte hex) for signing the manifest
-    --signing-key-file <path>   Regular private file containing the Ed25519 signing key
+    --signing-key-file <path>   Absolute owner-only file holding the Ed25519 private key that signs the
+                                manifest, as 32- or 64-byte lowercase hex on one line
     --signer <hex>              Expected public key (32-byte hex). Defaults to the key derived from signing authority
     -h, --help                  Show this help message
 ";
@@ -64,7 +65,6 @@ const MANIFEST_PROFILE_FILES: [&str; 4] = [
 // The largest SF1 owner output is the fixed 1 MiB fuzz input. Keep reads
 // bounded so a replaced path cannot force an unbounded allocation.
 const MAX_GENERATED_FILE_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_SIGNING_KEY_FILE_BYTES: u64 = 130;
 const CANONICAL_PROFILE_HANDLE: &str = "sorafs.sf1@1.0.0";
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = match parse_cli() {
@@ -101,7 +101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut staged_cli = cli;
     staged_cli.signature_out = Some(output_dir.join("manifest_signatures.json"));
     if manifest_changed {
-        if staged_cli.signing_key_hex.is_none() {
+        if staged_cli.signing_key.is_none() {
             return Err(
                 "manifest digest changed; explicit signing-key authority is required".into(),
             );
@@ -160,17 +160,6 @@ where
                     "--staging-root",
                 )?;
             }
-            value if value.starts_with("--signing-key=") => {
-                let cleaned = clean_hex(&value["--signing-key=".len()..], "--signing-key")?;
-                validate_signing_key_hex(&cleaned)?;
-                set_option(&mut options.signing_key_hex, cleaned, "--signing-key")?;
-            }
-            "--signing-key" => {
-                let raw = take_value(&mut args, "--signing-key")?;
-                let cleaned = clean_hex(&raw, "--signing-key")?;
-                validate_signing_key_hex(&cleaned)?;
-                set_option(&mut options.signing_key_hex, cleaned, "--signing-key")?;
-            }
             value if value.starts_with("--signing-key-file=") => {
                 return Err(CliError::Message(
                     "--signing-key-file requires a separate path argument".to_owned(),
@@ -195,7 +184,12 @@ where
                 validate_signer_len(&cleaned)?;
                 set_option(&mut options.signer_hex, cleaned, "--signer")?;
             }
-            other => return Err(CliError::Message(format!("unknown argument {other}"))),
+            other => {
+                // The signing key is accepted only as a file, so an unknown `--flag=value` may
+                // carry a key: the error names the flag and never repeats the value.
+                let flag = other.split_once('=').map_or(other, |(flag, _)| flag);
+                return Err(CliError::Message(format!("unknown argument {flag}")));
+            }
         }
     }
     if options.mode.is_none() {
@@ -206,15 +200,10 @@ where
     if options.staging_root.is_none() {
         return Err(CliError::Message("--staging-root is required".to_owned()));
     }
-    if options.signing_key_hex.is_some() && options.signing_key_file.is_some() {
-        return Err(CliError::Message(
-            "--signing-key and --signing-key-file are mutually exclusive".to_owned(),
-        ));
-    }
     if let Some(path) = options.signing_key_file.take() {
-        options.signing_key_hex = Some(read_signing_key_file(&path)?);
+        options.signing_key = Some(read_signing_key_file(&path)?);
     }
-    if options.signer_hex.is_some() && options.signing_key_hex.is_none() {
+    if options.signer_hex.is_some() && options.signing_key.is_none() {
         return Err(CliError::Message(
             "--signer requires explicit signing-key authority".to_owned(),
         ));
@@ -244,6 +233,11 @@ fn set_option<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<(), CliEr
     Ok(())
 }
 fn clean_hex(value: &str, flag: &str) -> Result<String, CliError> {
+    check_hex(value, flag)?;
+    Ok(value.to_owned())
+}
+/// Accept `value` only as non-empty raw lowercase hex of whole bytes. No error repeats it.
+fn check_hex(value: &str, flag: &str) -> Result<(), CliError> {
     if value.is_empty() {
         return Err(CliError::Message(format!(
             "{flag} requires a non-empty hex value"
@@ -272,18 +266,18 @@ fn clean_hex(value: &str, flag: &str) -> Result<String, CliError> {
             "{flag} value must be lowercase hex-encoded"
         )));
     }
-    Ok(value.to_owned())
+    Ok(())
 }
 fn validate_signing_key_hex(cleaned: &str) -> Result<(), CliError> {
     if cleaned.len() != 64 && cleaned.len() != 128 {
         return Err(CliError::Message(
-            "--signing-key must be a 32- or 64-byte hex string (64 or 128 hex characters)"
+            "--signing-key-file must hold a 32- or 64-byte hex string (64 or 128 hex characters)"
                 .to_owned(),
         ));
     }
     if cleaned.as_bytes().iter().all(|byte| *byte == b'0') {
         return Err(CliError::Message(
-            "--signing-key material must not be all zero".to_owned(),
+            "--signing-key-file material must not be all zero".to_owned(),
         ));
     }
     Ok(())
@@ -305,127 +299,20 @@ fn same_file_identity(left: &fs::Metadata, right: &fs::Metadata) -> bool {
 fn same_file_identity(left: &fs::Metadata, right: &fs::Metadata) -> bool {
     left.len() == right.len() && left.modified().ok() == right.modified().ok()
 }
-fn read_signing_key_file(path: &Path) -> Result<String, CliError> {
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
-    {
-        return Err(CliError::Message(
-            "--signing-key-file must be an absolute normalized path".to_owned(),
-        ));
-    }
-    for ancestor in path.ancestors().skip(1) {
-        let metadata = fs::symlink_metadata(ancestor).map_err(|error| {
-            CliError::Message(format!(
-                "failed to inspect --signing-key-file ancestry: {error}"
-            ))
-        })?;
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return Err(CliError::Message(
-                "--signing-key-file ancestry must contain only real directories".to_owned(),
-            ));
-        }
-    }
-    let before = fs::symlink_metadata(path).map_err(|error| {
-        CliError::Message(format!("failed to inspect --signing-key-file: {error}"))
-    })?;
-    if before.file_type().is_symlink() || !before.is_file() {
-        return Err(CliError::Message(
-            "--signing-key-file must be a regular non-symbolic file".to_owned(),
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if before.nlink() != 1 {
-            return Err(CliError::Message(
-                "--signing-key-file must have exactly one hard link".to_owned(),
-            ));
-        }
-        if before.permissions().mode() & 0o077 != 0 {
-            return Err(CliError::Message(
-                "--signing-key-file must not grant group or other permissions".to_owned(),
-            ));
-        }
-    }
-    if before.len() > MAX_SIGNING_KEY_FILE_BYTES {
-        return Err(CliError::Message(
-            "--signing-key-file exceeds the bounded key length".to_owned(),
-        ));
-    }
-    let mut file = File::open(path).map_err(|error| {
-        CliError::Message(format!("failed to open --signing-key-file: {error}"))
-    })?;
-    let opened = file.metadata().map_err(|error| {
-        CliError::Message(format!(
-            "failed to inspect open --signing-key-file: {error}"
-        ))
-    })?;
-    if !opened.is_file() || !same_file_identity(&before, &opened) {
-        return Err(CliError::Message(
-            "--signing-key-file changed before it was opened".to_owned(),
-        ));
-    }
-    let mut raw = Vec::with_capacity(before.len() as usize);
-    (&mut file)
-        .take(MAX_SIGNING_KEY_FILE_BYTES + 1)
-        .read_to_end(&mut raw)
-        .map_err(|error| {
-            CliError::Message(format!("failed to read --signing-key-file: {error}"))
-        })?;
-    if raw.len() as u64 > MAX_SIGNING_KEY_FILE_BYTES {
-        return Err(CliError::Message(
-            "--signing-key-file exceeds the bounded key length".to_owned(),
-        ));
-    }
-    let opened_after = file.metadata().map_err(|error| {
-        CliError::Message(format!(
-            "failed to re-inspect open --signing-key-file: {error}"
-        ))
-    })?;
-    let after = fs::symlink_metadata(path).map_err(|error| {
-        CliError::Message(format!("failed to re-inspect --signing-key-file: {error}"))
-    })?;
-    if !same_file_identity(&before, &opened_after)
-        || !same_file_identity(&before, &after)
-        || before.len() != raw.len() as u64
-        || before.len() != after.len()
-        || before.modified().ok() != after.modified().ok()
-        || after.file_type().is_symlink()
-        || !after.is_file()
-    {
-        return Err(CliError::Message(
-            "--signing-key-file changed while it was read".to_owned(),
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if opened_after.nlink() != 1
-            || after.nlink() != 1
-            || opened_after.permissions().mode() & 0o077 != 0
-            || after.permissions().mode() & 0o077 != 0
-        {
-            return Err(CliError::Message(
-                "--signing-key-file authority changed while it was read".to_owned(),
-            ));
-        }
-    }
-    let raw = String::from_utf8(raw)
-        .map_err(|_| CliError::Message("--signing-key-file must contain UTF-8 hex".to_owned()))?;
-    let cleaned = raw
-        .strip_suffix("\r\n")
-        .or_else(|| raw.strip_suffix('\n'))
-        .unwrap_or(&raw);
-    if cleaned.ends_with('\r') || cleaned.ends_with('\n') {
-        return Err(CliError::Message(
-            "--signing-key-file must contain one key line".to_owned(),
-        ));
-    }
-    let cleaned = clean_hex(cleaned, "--signing-key-file")?;
-    validate_signing_key_hex(&cleaned)?;
-    Ok(cleaned)
+/// Read the Ed25519 key that signs the manifest from the file `--signing-key-file` names.
+///
+/// The file is read by `iroha_crypto::secret_file`: an absolute path, no link, and a regular
+/// file that only its owner can access. It holds the key as one line of raw lowercase hex. The
+/// text is wiped when this function returns, and no error repeats any of it.
+fn read_signing_key_file(path: &Path) -> Result<PrivateKey, CliError> {
+    let key_hex = iroha_crypto::secret_file::read_line(path)
+        .map_err(|error| CliError::Message(format!("invalid --signing-key-file: {error}")))?;
+    check_hex(&key_hex, "--signing-key-file")?;
+    validate_signing_key_hex(&key_hex)?;
+    // The decoder's own error may describe a digit of the key, so it is not shown.
+    PrivateKey::from_hex(Algorithm::Ed25519, key_hex.as_str()).map_err(|_| {
+        CliError::Message("--signing-key-file must hold a valid Ed25519 private key".to_owned())
+    })
 }
 fn repo_root() -> Result<PathBuf, std::io::Error> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -1159,7 +1046,7 @@ fn write_manifest_signatures(
         .clone()
         .unwrap_or_else(|| dir.join("manifest_signatures.json"));
     let existing_root = load_existing_manifest_signatures(&out_path, vectors, &manifest_digest)?;
-    if cli.signing_key_hex.is_none() {
+    if cli.signing_key.is_none() {
         match existing_root.as_ref() {
             Some(root) => {
                 ensure_signed(root, &manifest_digest)?;
@@ -1173,14 +1060,9 @@ fn write_manifest_signatures(
             }
         }
     }
-    let signing_key_hex = cli
-        .signing_key_hex
-        .as_ref()
-        .expect("signing key checked above");
-    let private_key = PrivateKey::from_hex(Algorithm::Ed25519, signing_key_hex)
-        .map_err(|err| format!("failed to parse --signing-key: {err}"))?;
+    let private_key = cli.signing_key.clone().expect("signing key checked above");
     let key_pair = KeyPair::from_private_key(private_key)
-        .map_err(|err| format!("failed to derive public key from --signing-key: {err}"))?;
+        .map_err(|err| format!("failed to derive public key from --signing-key-file: {err}"))?;
     let public_key = key_pair.public_key();
     let (algorithm, public_bytes) = public_key
         .try_to_bytes()
@@ -1195,7 +1077,7 @@ fn write_manifest_signatures(
         .is_some_and(|expected| expected != &derived_signer_hex)
     {
         return Err(format!(
-            "--signer does not match the public key derived from --signing-key (expected {derived_signer_hex})"
+            "--signer does not match the public key derived from --signing-key-file (expected {derived_signer_hex})"
         )
         .into());
     }
@@ -1743,6 +1625,9 @@ mod tests {
         assert_eq!(algorithm, Algorithm::Ed25519);
         to_hex(public_bytes)
     }
+    fn signing_key(secret_hex: &str) -> PrivateKey {
+        PrivateKey::from_hex(Algorithm::Ed25519, secret_hex).expect("valid private key")
+    }
     fn expect_cli_message(result: Result<CliOptions, CliError>) -> String {
         match result {
             Err(CliError::Message(message)) => message,
@@ -1768,10 +1653,46 @@ mod tests {
             })
             .collect()
     }
+    /// Write `contents` to a signing-key file that only its owner can access.
+    ///
+    /// The tests that read a signing-key file run on Unix only: on Windows the shared reader
+    /// admits a file only with a protected current-user ACL, and this crate has no writer for
+    /// one.
+    #[cfg(unix)]
+    fn write_private_signing_key(path: &Path, contents: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(path, contents).expect("write signing key");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .expect("make signing key private");
+    }
     #[test]
-    fn parse_cli_rejects_noncanonical_signing_material() {
+    fn literal_signing_key_flag_is_rejected_by_the_parser() {
+        for arguments in [
+            vec![format!("--signing-key={SIGNING_KEY_1}")],
+            vec!["--signing-key".to_owned(), SIGNING_KEY_1.to_owned()],
+        ] {
+            let err = expect_cli_message(parse_cli_from(arguments));
+            assert_eq!(err, "unknown argument --signing-key");
+            assert!(!err.contains(SIGNING_KEY_1));
+        }
+        assert!(USAGE.contains("--signing-key-file <path>"));
+        assert!(!USAGE.contains("--signing-key <hex>"));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn signing_key_file_rejects_noncanonical_signing_material() {
+        let stage = temp_dir().canonicalize().expect("canonical temp stage");
+        let key_path = stage.join("signing-key");
         for (value, expected) in [
-            ("", "non-empty"),
+            ("", "must not be empty"),
+            (
+                "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\r\n",
+                "one line",
+            ),
+            (
+                "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n\n",
+                "one line",
+            ),
             (
                 " 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
                 "whitespace",
@@ -1794,25 +1715,46 @@ mod tests {
                 "all zero",
             ),
         ] {
-            let err = expect_cli_message(parse_cli_from([format!("--signing-key={value}")]));
+            write_private_signing_key(&key_path, value);
+            let Err(CliError::Message(err)) = read_signing_key_file(&key_path) else {
+                panic!("signing key file content {value:?} must be refused");
+            };
             assert!(
                 err.contains(expected),
                 "unexpected error for {value:?}: {err}"
             );
+            assert!(
+                err.contains("--signing-key-file"),
+                "the error must name the file flag: {err}"
+            );
+            assert!(
+                value.len() < 64 || !err.contains(value.trim()),
+                "the error must not repeat the key text: {err}"
+            );
         }
+        fs::remove_dir_all(&stage).expect("cleanup temp dir");
     }
+    #[cfg(unix)]
     #[test]
-    fn parse_cli_accepts_canonical_signing_material_and_signer() {
+    fn parse_cli_accepts_canonical_signing_key_file_and_signer() {
+        let stage = temp_dir().canonicalize().expect("canonical temp stage");
+        let key_path = stage.join("signing-key");
+        write_private_signing_key(&key_path, &format!("{SIGNING_KEY_1}\n"));
         let signer = derive_public_hex(SIGNING_KEY_1);
         let options = parse_cli_from([
             "--write".to_owned(),
             "--staging-root".to_owned(),
             "/private/tmp/sf1-owner-test".to_owned(),
-            format!("--signing-key={SIGNING_KEY_1}"),
+            "--signing-key-file".to_owned(),
+            key_path
+                .to_str()
+                .expect("UTF-8 signing key path")
+                .to_owned(),
             format!("--signer={signer}"),
         ])
         .unwrap_or_else(|_| panic!("canonical CLI inputs must parse"));
-        assert_eq!(options.signing_key_hex.as_deref(), Some(SIGNING_KEY_1));
+        assert_eq!(options.signing_key, Some(signing_key(SIGNING_KEY_1)));
+        assert!(options.signing_key_file.is_none());
         assert_eq!(options.signer_hex.as_deref(), Some(signer.as_str()));
         assert_eq!(options.mode, Some(OwnerMode::Write));
         assert_eq!(
@@ -1820,6 +1762,46 @@ mod tests {
             Some(Path::new("/private/tmp/sf1-owner-test"))
         );
         assert!(options.signature_out.is_none());
+        fs::remove_dir_all(&stage).expect("cleanup temp dir");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn signing_key_file_refuses_shared_linked_and_relative_paths() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let stage = temp_dir().canonicalize().expect("canonical temp stage");
+        let key_path = stage.join("signing-key");
+        write_private_signing_key(&key_path, SIGNING_KEY_1);
+        let link = stage.join("signing-key-link");
+        symlink(&key_path, &link).expect("create signing key symlink");
+        for (path, expected) in [
+            (link.as_path(), "invalid --signing-key-file: "),
+            (
+                Path::new("signing-key"),
+                "invalid --signing-key-file: secret file path must be absolute",
+            ),
+        ] {
+            let Err(CliError::Message(err)) = read_signing_key_file(path) else {
+                panic!("{} must be refused", path.display());
+            };
+            assert!(err.starts_with(expected), "{err}");
+        }
+        fs::remove_file(&link).expect("remove signing key symlink");
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644))
+            .expect("make signing key world-readable");
+        let Err(CliError::Message(err)) = read_signing_key_file(&key_path) else {
+            panic!("a signing key file that other accounts can read must be refused");
+        };
+        assert!(
+            err.starts_with("invalid --signing-key-file: ") && err.contains("mode 0400 or 0600"),
+            "{err}"
+        );
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))
+            .expect("restore owner-only mode");
+        assert_eq!(
+            read_signing_key_file(&key_path).expect("read private signing key"),
+            signing_key(SIGNING_KEY_1)
+        );
+        fs::remove_dir_all(&stage).expect("cleanup temp dir");
     }
     #[test]
     fn owner_helpers_bind_stage_and_read_private_signing_key() {
@@ -1827,18 +1809,15 @@ mod tests {
         let repository = repo_root().expect("repository root");
         let bound = bind_staging_root(&stage, &repository).expect("bind private external stage");
         assert_eq!(bound, stage.canonicalize().expect("canonical stage"));
-        let key_path = stage.join("signing-key");
-        fs::write(&key_path, format!("{SIGNING_KEY_1}\n")).expect("write signing key");
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))
-                .expect("make signing key private");
+            let key_path = stage.join("signing-key");
+            write_private_signing_key(&key_path, &format!("{SIGNING_KEY_1}\n"));
+            assert_eq!(
+                read_signing_key_file(&key_path).expect("read private signing key"),
+                signing_key(SIGNING_KEY_1)
+            );
         }
-        assert_eq!(
-            read_signing_key_file(&key_path).expect("read private signing key"),
-            SIGNING_KEY_1
-        );
         fs::remove_dir_all(&stage).expect("cleanup temp dir");
     }
     #[test]
@@ -1936,10 +1915,7 @@ mod tests {
             ),
             ("03a107", "32-byte"),
         ] {
-            let err = expect_cli_message(parse_cli_from([
-                format!("--signing-key={SIGNING_KEY_1}"),
-                format!("--signer={value}"),
-            ]));
+            let err = expect_cli_message(parse_cli_from([format!("--signer={value}")]));
             assert!(
                 err.contains(expected),
                 "unexpected signer error for {value:?}: {err}"
@@ -1953,25 +1929,25 @@ mod tests {
         prepare_fixture_files(&dir, &vectors);
         let manifest_digest = write_manifest(&dir, &vectors).expect("write manifest");
         let cli = CliOptions {
-            signing_key_hex: Some(SIGNING_KEY_1.to_owned()),
+            signing_key: Some(signing_key(SIGNING_KEY_1)),
             signature_out: Some(dir.join("signatures.json")),
             ..CliOptions::default()
         };
         write_manifest_signatures(&dir, &vectors, manifest_digest, &cli)
             .expect("initial signature write");
         let out_path = cli.signature_out.as_ref().expect("signature output path");
-        let first_signer = derive_public_hex(cli.signing_key_hex.as_deref().unwrap());
+        let first_signer = derive_public_hex(SIGNING_KEY_1);
         assert_eq!(read_signers(out_path), vec![first_signer.clone()]);
         // Re-sign with the same key; should not create duplicates.
         write_manifest_signatures(&dir, &vectors, manifest_digest, &cli)
             .expect("idempotent signature write");
         assert_eq!(read_signers(out_path), vec![first_signer.clone()]);
         let cli_second = CliOptions {
-            signing_key_hex: Some(SIGNING_KEY_2.to_owned()),
+            signing_key: Some(signing_key(SIGNING_KEY_2)),
             signature_out: Some(out_path.clone()),
             ..CliOptions::default()
         };
-        let second_signer = derive_public_hex(cli_second.signing_key_hex.as_deref().unwrap());
+        let second_signer = derive_public_hex(SIGNING_KEY_2);
         write_manifest_signatures(&dir, &vectors, manifest_digest, &cli_second)
             .expect("append second signature");
         let mut expected = vec![first_signer, second_signer];
@@ -2043,7 +2019,7 @@ mod tests {
         let signature_path = dir.join("manifest_signatures.json");
         let signer_cli = CliOptions {
             signature_out: Some(signature_path.clone()),
-            signing_key_hex: Some(SIGNING_KEY_1.to_owned()),
+            signing_key: Some(signing_key(SIGNING_KEY_1)),
             ..CliOptions::default()
         };
         write_manifest_signatures(&dir, &vectors, manifest_digest, &signer_cli)
@@ -2058,7 +2034,7 @@ mod tests {
         // Ensure additional signer can still be added afterwards.
         let second_cli = CliOptions {
             signature_out: Some(signature_path.clone()),
-            signing_key_hex: Some(SIGNING_KEY_2.to_owned()),
+            signing_key: Some(signing_key(SIGNING_KEY_2)),
             ..CliOptions::default()
         };
         write_manifest_signatures(&dir, &vectors, manifest_digest, &second_cli)
@@ -2074,7 +2050,7 @@ mod tests {
         let signature_path = dir.join("manifest_signatures.json");
         let signer_cli = CliOptions {
             signature_out: Some(signature_path.clone()),
-            signing_key_hex: Some(SIGNING_KEY_1.to_owned()),
+            signing_key: Some(signing_key(SIGNING_KEY_1)),
             ..CliOptions::default()
         };
         write_manifest_signatures(&dir, &vectors, manifest_digest, &signer_cli)
@@ -2129,7 +2105,7 @@ mod tests {
         let signature_path = dir.join("manifest_signatures.json");
         let signer_cli = CliOptions {
             signature_out: Some(signature_path.clone()),
-            signing_key_hex: Some(SIGNING_KEY_1.to_owned()),
+            signing_key: Some(signing_key(SIGNING_KEY_1)),
             ..CliOptions::default()
         };
         write_manifest_signatures(&dir, &vectors, manifest_digest, &signer_cli)
@@ -2178,7 +2154,7 @@ mod tests {
         let signature_path = dir.join("manifest_signatures.json");
         let signer_cli = CliOptions {
             signature_out: Some(signature_path.clone()),
-            signing_key_hex: Some(SIGNING_KEY_1.to_owned()),
+            signing_key: Some(signing_key(SIGNING_KEY_1)),
             ..CliOptions::default()
         };
         write_manifest_signatures(&dir, &vectors, manifest_digest, &signer_cli)

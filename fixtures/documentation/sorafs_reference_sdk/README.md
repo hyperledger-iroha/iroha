@@ -47,4 +47,7 @@ fixtures/documentation/sorafs_reference_sdk/run_reference_sdk_cookbook.sh
 
 The demo signing seeds are fixture-only values used to exercise the signing
 surface. Production runs must pass runtime-managed keys instead of copying these
-example values.
+example values. `sign` reads its seed only from the file that `--key` names: an
+absolute path to a file that only its owner can read or write (mode 0600) and
+that holds exactly 64 lowercase hex digits. The script writes the demo seeds to
+such files in a temporary directory and removes it on exit.

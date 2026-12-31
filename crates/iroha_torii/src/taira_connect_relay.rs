@@ -59,10 +59,14 @@ fn policy() -> Connect {
     }
 }
 
+/// The client that the session caps and the handshake rate count for the edge's address.
 fn client_ip(headers: &HeaderMap) -> Option<IpAddr> {
     let mut values = headers.get_all("x-real-ip").iter();
-    let value = values.next()?.to_str().ok()?.parse().ok()?;
-    values.next().is_none().then_some(value)
+    let value: IpAddr = values.next()?.to_str().ok()?.parse().ok()?;
+    values
+        .next()
+        .is_none()
+        .then(|| crate::limits::policy_ip(value))
 }
 
 fn decode<const N: usize>(s: &str) -> Option<[u8; N]> {

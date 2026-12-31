@@ -59,6 +59,18 @@ demo_advert_key_hex="a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a
 demo_order_key_hex="a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7"
 demo_governance_key_hex="a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9"
 
+# `sign` takes its seed only from an owner-only file named by an absolute path: the argument
+# vector of a running command is readable by every local account. The file holds exactly the
+# 64 lowercase hex digits, without a final newline.
+demo_key_dir="$(cd "$(mktemp -d)" && pwd -P)"
+trap 'rm -rf "$demo_key_dir"' EXIT
+write_demo_key() {
+  (umask 077 && printf '%s' "$2" >"$demo_key_dir/$1")
+}
+write_demo_key advert.seed "$demo_advert_key_hex"
+write_demo_key order.seed "$demo_order_key_hex"
+write_demo_key governance.seed "$demo_governance_key_hex"
+
 assert_ok() {
   local path="$1"
   python3 - "$path" <<'PY'
@@ -122,7 +134,7 @@ run_json "sign-order" \
   --kind order \
   --input fixtures/sorafs_manifest/replication_order/order_v1.to \
   --out "$out_dir/signed-order.to" \
-  --key-hex "$demo_order_key_hex" \
+  --key "$demo_key_dir/order.seed" \
   --generated-at "$generated_at" \
   --format json
 
@@ -170,7 +182,7 @@ run_json "sign-advert" \
   --kind advert \
   --input fixtures/sorafs_manifest/provider_admission/advert_v1.to \
   --out "$out_dir/signed-advert.to" \
-  --key-hex "$demo_advert_key_hex" \
+  --key "$demo_key_dir/advert.seed" \
   --now "$advert_now" \
   --generated-at "$generated_at" \
   --format json
@@ -187,7 +199,7 @@ run_json "sign-governance" \
   --kind governance \
   --input fixtures/sorafs_manifest/governance/node_v1.to \
   --out "$out_dir/signed-governance-node.to" \
-  --key-hex "$demo_governance_key_hex" \
+  --key "$demo_key_dir/governance.seed" \
   --generated-at "$generated_at" \
   --format json
 

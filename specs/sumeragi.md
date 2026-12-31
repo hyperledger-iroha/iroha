@@ -2107,6 +2107,21 @@ bounded by the envelope and certificate limits. Nothing else is persisted by the
 bodies it relies on are written by the driver on `StoreBody`.
 Votes, pools, pacemaker level and routing stage are re-derived or re-fetched.
 
+**A changed layout.** A release that changes the record layout must change the signature-suite
+identity with it, and must name an exact offline conversion or none. The release that added
+`proposal.exclusion` and `alternate_tc` has identity `v3`. Its predecessor wrote every other
+field under `v2` and never signed over an exclusion. An absent exclusion adds no byte to the
+attachment digest (§3.3), so with both fields absent every reservation, signature and
+certificate of a `v2` record keeps its exact meaning. `iroha3d_taira signing-records layout`
+converts all records of one stopped seat, or none, while it holds the lock of the records
+directory and the Kura store lock that every node of both releases takes. It checks every
+record as a start does, writes a receipt with the hashes of each file before the first change,
+and replaces each file atomically. One record exists per `(instance, key)` throughout, and no
+field is dropped, raised or signed (SR33). `undo` restores the bytes that the receipt names,
+before any start. `return` carries everything signed since back to `v2`, and refuses a record
+that holds an exclusion witness. A start never converts. The Taira updater runs `check` with
+the candidate before it stops a validator, because no replay reads these records.
+
 `proposal_signature` is a mandatory current-layout field. `Some(signature)` requires the
 matching proposal reservation and verifies under the retained key over its exact instance,
 epoch, height, view, block hash and attachment digest. Restore authenticates the signature,
@@ -5814,12 +5829,13 @@ candidate results are recorded by `scripts/sumeragi_mutation_gate.py`.
 | HC1015 | Extend the voting upgrade allowance to a different beacon session | `state::threshold_key_lifecycle_certificate_tests::oversized_upgrade_requires_the_exact_frozen_session` |
 | HC1110 | Admit any candidate key suite outside the committed list | `smartcontracts::isi::staking::tests::a_key_outside_the_committed_list_follows_staking_admission` |
 | HC816 | Kura accepts a visible marker after publication error without confirming durability | `kura::tests::visible_marker_requires_successful_directory_sync_before_acknowledgement` | A matching marker requires successful file and directory sync and a matching reread before acknowledgement. A repeated sync failure leaves publication indeterminate. |
+| HC1114 | Kura releases the block store before the appender owns the resident chain | `kura::tests::durable_store_reader_never_runs_ahead_of_the_resident_chain` | The appender takes the resident chain while it still holds the block store. A reader that finds a block in the durable store therefore finds it in the resident chain. |
 | HC889 | Redraw unavailable seats immediately after a cancelled preparation | `sumeragi::epoch_election::tests::cancelled_preparation_defers_only_its_unavailable_seats` | With credentials, a missing seat proof requires fresh consent bound to the certified cancellation. Without credentials, defer nonincumbent targets for one draw. The incumbent quorum and all-seat activation checks are unchanged. |
 | HC842 | Publish a challenge without a subsequent response block | `state::validator_committee::tests::refusal::credentials_must_leave_a_full_seat_response_block` | The same certified DKG and target owner can publish at B−2. At B−1 a first publication is rejected and leaves progress untouched. |
 | HC845 | Restore an obsolete readiness suspension after a later draw | `state::validator_committee::tests::certified_missing_proof_requires_renewal_and_restore_checks_the_exact_seat` | A later frozen seat proves the earlier suspension no longer applies. Restoring the old cancellation would reuse its renewal challenge. |
 | HC890 | Shared ingress always polls control first | `sumeragi::net::tests::saturated_instance_cannot_starve_disjoint_manifests_and_rows` | A refusing instance's continuous controls leave bounded service for a disjoint instance's waiting manifests and rows. Each FIFO preserves original bytes, order and destination through drain. |
 | HC1113 | Skip the per-instance proposal turn under continuous control traffic | `sumeragi::driver::ingress::tests::control_flood_preserves_proposal_and_bulk_turns` | An instance with a continuous control backlog must serve waiting proposals while preserving the guaranteed bulk turn. |
-| HC1114 | Resume a Global parent read from a kept identity without reaching its tip from the present one | `sumeragi::runtime_availability::parent_ladder::tests::a_later_tip_uses_a_ladder_only_if_its_ancestry_reaches_the_owner` | The identities that long walks leave behind belong to the tip that authenticated them. A later tip uses them only after a walk from that tip read back to the same identity; otherwise it drops them and walks the whole way. Every frame from the resumed identity down is read and checked again. |
+| HC1116 | Resume a Global parent read from a kept identity without reaching its tip from the present one | `sumeragi::runtime_availability::parent_ladder::tests::a_later_tip_uses_a_ladder_only_if_its_ancestry_reaches_the_owner` | The identities that long walks leave behind belong to the tip that authenticated them. A later tip uses them only after a walk from that tip read back to the same identity; otherwise it drops them and walks the whole way. Every frame from the resumed identity down is read and checked again. |
 | HC1115 | Restart every ascending Global parent read at the captured native tip | `sumeragi::runtime_availability::tests::ascending_global_authority_does_not_restart_at_the_tip` | A peer that catches up asks for old blocks in ascending order. Serving them reads a number of original frames linear in the blocks served, before and after the tip advances. |
 | HC841 | Lend a completed Global proposal after its Queue admission retires | `cached_proposal_admission_rechecks_original_queue_input_before_publication`, `mixed_proposal_admission_rechecks_original_queue_input_after_encoding` | Removal and same-hash readmission between encoding and handoff revoke the original output. A fresh admission owns its own encoding. Certified lane work remains available. |
 | HC869 | Fresh proposal signing accepts equal bytes from a retired Queue admission | `sumeragi::proposal_admission::tests::fresh_payment_receipt_cannot_sign_an_earlier_identical_payload` | The new receipt refuses the previous allocation even in the same pool. Recovery verifies the authenticated body independently of the address it held before restart. |

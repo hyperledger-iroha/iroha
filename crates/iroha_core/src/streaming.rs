@@ -20,8 +20,8 @@ use iroha_crypto::{
     PrivateKey, SessionKey,
     encryption::{ChaCha20Poly1305, Error as EncryptionError, SymmetricEncryptor},
     streaming::{
-        FeedbackStateSnapshot, HandshakeError, KeyMaterialError, StreamingKeyMaterial,
-        StreamingSession, StreamingSessionSnapshot,
+        FeedbackStateSnapshot, HandshakeError, KeyMaterialError, SessionCadence,
+        StreamingKeyMaterial, StreamingSession, StreamingSessionSnapshot,
     },
 };
 #[cfg(test)]
@@ -63,14 +63,44 @@ use std::{
     fmt, fs, io,
     io::{Read as _, Write as _},
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock, RwLock},
+    sync::{
+        Arc, Mutex, OnceLock, RwLock, RwLockWriteGuard,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use thiserror::Error;
 use tokio::sync::broadcast;
+/// A session and when it last accepted a frame or a local request.
+#[derive(Debug)]
+struct HeldSession {
+    session: StreamingSession,
+    /// `None` for a session restored from the snapshot that has accepted nothing since: the
+    /// snapshot does not record when a session was last active.
+    last_active: Option<Instant>,
+}
+/// The sessions of one role, by peer.
+type SessionMap = BTreeMap<PeerId, HeldSession>;
+/// Write locks on the viewer map and the publisher map, in that order.
+type SessionMapsWrite<'state> = (
+    RwLockWriteGuard<'state, SessionMap>,
+    RwLockWriteGuard<'state, SessionMap>,
+);
+/// Reports the peers that hold an authenticated connection to this node at the time of the
+/// call.
+type ConnectedPeers = Arc<dyn Fn() -> BTreeSet<PeerId> + Send + Sync>;
 #[derive(Debug)]
 struct StreamingState {
-    viewer_sessions: RwLock<BTreeMap<PeerId, StreamingSession>>,
-    publisher_sessions: RwLock<BTreeMap<PeerId, StreamingSession>>,
+    /// Both maps together hold at most `SNAPSHOT_MAX_ENTRIES_V1` sessions. A thread that
+    /// holds both locks took this one first (`StreamingHandle::lock_session_maps`).
+    viewer_sessions: RwLock<SessionMap>,
+    publisher_sessions: RwLock<SessionMap>,
+    /// Session state changed after the snapshot writer last read it.
+    snapshot_dirty: AtomicBool,
+    /// A blocking task owns the snapshot file until it clears this flag.
+    snapshot_writer_running: AtomicBool,
+    /// When the snapshot writer last started a write.
+    snapshot_last_write: Mutex<Option<Instant>>,
     stream_tickets: RwLock<BTreeMap<Hash, StreamTicketState>>,
     route_index: RwLock<BTreeMap<Hash, Hash>>,
     ticket_nullifiers: RwLock<BTreeMap<Hash, Hash>>,
@@ -80,11 +110,62 @@ impl StreamingState {
         Self {
             viewer_sessions: RwLock::new(BTreeMap::new()),
             publisher_sessions: RwLock::new(BTreeMap::new()),
+            snapshot_dirty: AtomicBool::new(false),
+            snapshot_writer_running: AtomicBool::new(false),
+            snapshot_last_write: Mutex::new(None),
             stream_tickets: RwLock::new(BTreeMap::new()),
             route_index: RwLock::new(BTreeMap::new()),
             ticket_nullifiers: RwLock::new(BTreeMap::new()),
         }
     }
+}
+/// The map that holds the sessions of `role`.
+fn sessions_of_role<'maps>(
+    role: CapabilityRole,
+    viewers: &'maps mut SessionMap,
+    publishers: &'maps mut SessionMap,
+) -> &'maps mut SessionMap {
+    match role {
+        CapabilityRole::Publisher => publishers,
+        CapabilityRole::Viewer => viewers,
+    }
+}
+/// The session to retire so that a new one fits into a full table: the one that has gone
+/// longest without accepting a frame or a local request, a restored session that has accepted
+/// nothing since the restart before any other. `None` when every held session is protected.
+///
+/// A session is protected while it was active within `SESSION_RETIREMENT_PROTECTION` of `now`
+/// and its peer is in `connected`. A session that has been idle for the whole protection is
+/// retired before any that has not, so the connection decides only when every held session
+/// was active within it: then the idlest session of a peer that is not connected makes room
+/// instead of the new peer being refused. A peer that is not connected reaches this node, if
+/// at all, through a relay hub the node trusts. Its session is not protected, because this
+/// node does not bound how many identities a hub forwards. The sessions that are protected
+/// at one time are therefore those of the peers the connection ceiling admits at one time,
+/// two for each, however many identities opened a session before. `connected` is `None`
+/// when the node cannot tell which peers are connected: then activity alone protects.
+fn retirable_session(
+    viewers: &SessionMap,
+    publishers: &SessionMap,
+    now: Instant,
+    connected: Option<&BTreeSet<PeerId>>,
+) -> Option<(CapabilityRole, PeerId)> {
+    viewers
+        .iter()
+        .map(|(peer, held)| (CapabilityRole::Viewer, peer, held.last_active))
+        .chain(
+            publishers
+                .iter()
+                .map(|(peer, held)| (CapabilityRole::Publisher, peer, held.last_active)),
+        )
+        .filter(|(_, peer, last_active)| {
+            connected.is_some_and(|connected| !connected.contains(*peer))
+                || last_active.is_none_or(|at| {
+                    now.saturating_duration_since(at) >= SESSION_RETIREMENT_PROTECTION
+                })
+        })
+        .min_by_key(|(_, _, last_active)| *last_active)
+        .map(|(role, peer, _)| (role, peer.clone()))
 }
 #[inline]
 fn stream_hash_from_crypto(hash: &iroha_crypto::Hash) -> Hash {
@@ -222,8 +303,27 @@ fn handle_provisioned_state_update(
 }
 const SNAPSHOT_VERSION: u8 = 1;
 const SNAPSHOT_AAD: &[u8] = b"iroha.streaming.snapshot.v1";
-/// First-release ceiling across viewer and publisher entries in one snapshot.
+/// First-release ceiling across viewer and publisher entries in one snapshot. The two session
+/// maps together hold no more sessions than this, so every session fits in the snapshot.
 const SNAPSHOT_MAX_ENTRIES_V1: usize = 4_096;
+/// How long the session of a connected peer is kept out of retirement after it last accepted
+/// a frame or a local request: the wall-clock budget of one transport key. A session in use
+/// accepts a key update at least that often, so one that has accepted nothing for a whole
+/// budget is not in use, and the key update its peer owes by then is what opens a new session
+/// for a retired peer.
+const SESSION_RETIREMENT_PROTECTION: Duration =
+    Duration::from_millis(SessionCadence::DURATION_BUDGET_MS);
+/// Shortest time between two snapshot writes started on the runtime's blocking pool. Peers
+/// choose how often they send key updates; this keeps them from choosing how often the node
+/// rewrites and syncs the snapshot file. A crash can lose the session changes of the last
+/// interval; the node then starts from the snapshot before them, as it does after a write
+/// that failed.
+const SNAPSHOT_WRITE_INTERVAL: Duration = Duration::from_secs(1);
+#[cfg(test)]
+thread_local! {
+    /// Snapshot files written by this thread, so a test can tell which thread did the write.
+    static SNAPSHOT_FILE_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 /// First-release ceiling for one canonical decrypted snapshot.
 const SNAPSHOT_MAX_PLAINTEXT_BYTES_V1: usize = 16 * 1024 * 1024;
 /// ChaCha20-Poly1305 easy envelopes prefix a 12-byte nonce and append a 16-byte tag.
@@ -243,25 +343,6 @@ const SNAPSHOT_DECODE_LIMITS_V1: norito_core::DecodeLimits = norito_core::Decode
     SNAPSHOT_MAX_PLAINTEXT_BYTES_V1 * 4,
     32,
 );
-/// Sessions kept for each role, so that both roles together always fit into one snapshot.
-const SESSIONS_PER_ROLE: usize = SNAPSHOT_MAX_ENTRIES_V1 / 2;
-/// Make room for one more session. Every connected peer can start a session, so a session that
-/// exchanged no key yet gives way first; established sessions are never dropped for a new one.
-fn make_session_room(
-    sessions: &mut BTreeMap<PeerId, StreamingSession>,
-    limit: usize,
-) -> Result<(), StreamingProcessError> {
-    if sessions.len() < limit {
-        return Ok(());
-    }
-    let unkeyed = sessions
-        .iter()
-        .find(|(_, session)| session.transport_keys().is_none())
-        .map(|(peer, _)| peer.clone())
-        .ok_or(StreamingProcessError::SessionLimitExceeded { limit })?;
-    sessions.remove(&unkeyed);
-    Ok(())
-}
 #[cfg(feature = "quic")]
 const FEATURE_PRIVACY_REQUIRED: u32 = 1 << 10;
 const BUNDLE_ACCEL_CPU_SIMD_BIT: u32 = 1 << 13;
@@ -406,12 +487,6 @@ pub enum StreamingProcessError {
         expected: CapabilityRole,
         /// Endpoint role received from the peer.
         found: CapabilityRole,
-    },
-    /// Every session slot of the role belongs to a peer that already exchanged keys.
-    #[error("streaming session limit of {limit} reached")]
-    SessionLimitExceeded {
-        /// Sessions kept for each role.
-        limit: usize,
     },
     /// Viewer requires privacy overlay while the publisher cannot provide it.
     #[error(
@@ -593,6 +668,20 @@ pub enum StreamingProcessError {
         /// Maximum entries accepted by snapshot version 1.
         limit: usize,
     },
+    /// A feedback frame arrived from a peer that holds no session with this node.
+    #[error("no streaming session with peer {peer}")]
+    UnknownSession {
+        /// Peer that sent the frame.
+        peer: PeerId,
+    },
+    /// The session maps are full and every held session is protected from retirement: it
+    /// was active too recently and, where the node can tell, its peer is connected. A peer
+    /// without a session cannot open one.
+    #[error("streaming session limit reached (limit {limit})")]
+    SessionLimitReached {
+        /// Most sessions the viewer and publisher maps hold together.
+        limit: usize,
+    },
 }
 /// Classification of audio/video sync violations.
 #[derive(Clone, Copy, Debug)]
@@ -725,6 +814,9 @@ pub struct StreamingHandle {
     bundle_accel: actual::BundleAcceleration,
     bundle_tables: Arc<BundleAnsTables>,
     bundle_tables_hash: Hash,
+    /// How to learn which peers are connected to this node, on a node that has a peer
+    /// network to ask.
+    connected_peers: Option<ConnectedPeers>,
     #[cfg(feature = "telemetry")]
     telemetry: Option<StreamingTelemetry>,
 }
@@ -838,6 +930,10 @@ impl fmt::Debug for StreamingHandle {
             &hex::encode(self.bundle_tables_hash),
         );
         debug.field("sync_policy", &self.sync_policy);
+        debug.field(
+            "connected_peers",
+            &self.connected_peers.as_ref().map(|_| "configured"),
+        );
         #[cfg(feature = "telemetry")]
         debug.field("telemetry", &self.telemetry.as_ref().map(|_| "configured"));
         debug.finish_non_exhaustive()
@@ -862,6 +958,7 @@ impl StreamingHandle {
             bundle_accel: actual::BundleAcceleration::None,
             bundle_tables: tables,
             bundle_tables_hash: tables_hash,
+            connected_peers: None,
             #[cfg(feature = "telemetry")]
             telemetry: None,
         }
@@ -884,6 +981,7 @@ impl StreamingHandle {
             bundle_accel: actual::BundleAcceleration::None,
             bundle_tables: tables,
             bundle_tables_hash: tables_hash,
+            connected_peers: None,
             #[cfg(feature = "telemetry")]
             telemetry: None,
         }
@@ -1133,11 +1231,27 @@ impl StreamingHandle {
     pub fn snapshot_path(&self) -> Option<&Path> {
         self.snapshot_path.as_deref()
     }
+    /// Tell the handle how to learn which peers hold an authenticated connection to this
+    /// node.
+    ///
+    /// With it, a full session table protects from retirement only the sessions of connected
+    /// peers, so identities that opened a session and left cannot keep a new peer out. A peer
+    /// that reaches the node only through a relay is not connected to it. Without it, every
+    /// session that was active within the retirement protection is protected.
+    pub fn set_connected_peers(
+        &mut self,
+        connected_peers: impl Fn() -> BTreeSet<PeerId> + Send + Sync + 'static,
+    ) {
+        self.connected_peers = Some(Arc::new(connected_peers));
+    }
     /// Process an incoming control frame from the given peer.
     ///
     /// # Errors
     ///
-    /// Returns [`StreamingProcessError`] if session state is poisoned or frame verification fails.
+    /// Returns [`StreamingProcessError`] if session state is poisoned or frame verification fails,
+    /// [`StreamingProcessError::UnknownSession`] for feedback from a peer without a session, and
+    /// [`StreamingProcessError::SessionLimitReached`] when a peer without a session sends a key
+    /// frame while the session maps are full and no held session can be retired.
     pub fn process_control_frame(
         &self,
         peer: &Peer,
@@ -1153,9 +1267,15 @@ impl StreamingHandle {
                 self.handle_content_key_update(peer, update)?;
                 persist = true;
             }
-            // Feedback is not part of a session snapshot, so it must not cost a durable write.
-            ControlFrame::FeedbackHint(hint) => self.handle_feedback_hint(peer, hint)?,
-            ControlFrame::ReceiverReport(report) => self.handle_receiver_report(peer, report)?,
+            // Feedback changes only the in-memory feedback counters, which the snapshot does
+            // not carry, so it must not rewrite and sync the snapshot file: a peer chooses how
+            // often it sends these frames.
+            ControlFrame::FeedbackHint(hint) => {
+                self.handle_feedback_hint(peer, hint)?;
+            }
+            ControlFrame::ReceiverReport(report) => {
+                self.handle_receiver_report(peer, report)?;
+            }
             ControlFrame::ManifestAnnounce(frame) => {
                 self.validate_manifest_transport_capabilities(peer.id(), &frame.manifest)?;
                 self.validate_manifest_ticket_and_routes(&frame.manifest)?;
@@ -1174,8 +1294,10 @@ impl StreamingHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`StreamingProcessError::StatePoisoned`] if the session map lock is poisoned or
-    /// propagates lower-level handshake errors surfaced while constructing the frame.
+    /// Returns [`StreamingProcessError::StatePoisoned`] if the session map lock is poisoned,
+    /// [`StreamingProcessError::SessionLimitReached`] if the peer has no session, the session
+    /// maps are full and no held session can be retired, or propagates lower-level handshake
+    /// errors surfaced while constructing the frame.
     pub fn build_key_update(
         &self,
         peer: &Peer,
@@ -1247,7 +1369,9 @@ impl StreamingHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`StreamingProcessError::StatePoisoned`] if the session map lock is poisoned.
+    /// Returns [`StreamingProcessError::StatePoisoned`] if the session map lock is poisoned and
+    /// [`StreamingProcessError::SessionLimitReached`] if the peer has no session, the session
+    /// maps are full and no held session can be retired.
     pub fn record_transport_capabilities(
         &self,
         peer: &Peer,
@@ -1264,7 +1388,9 @@ impl StreamingHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`StreamingProcessError::StatePoisoned`] if the session map lock is poisoned.
+    /// Returns [`StreamingProcessError::StatePoisoned`] if the session map lock is poisoned and
+    /// [`StreamingProcessError::SessionLimitReached`] if the peer has no session, the session
+    /// maps are full and no held session can be retired.
     pub fn record_negotiated_capabilities(
         &self,
         peer: &Peer,
@@ -1887,8 +2013,10 @@ impl StreamingHandle {
             dplpmtud: report.dplpmtud,
         })
     }
-    /// Change the session of `peer`, or start one. A new session is kept only when `mutate`
-    /// accepts it, so a refused frame leaves nothing behind.
+    /// Run `mutate` on the session `peer` holds in the `role` map, opening one when it has none.
+    ///
+    /// A session that already exists is never refused. A new one is opened by
+    /// [`Self::open_session`].
     fn with_session<F, R>(
         &self,
         peer: &Peer,
@@ -1898,13 +2026,61 @@ impl StreamingHandle {
     where
         F: FnOnce(&mut StreamingSession) -> Result<R, HandshakeError>,
     {
-        let map = self.map_for_role(role);
-        let mut guard = map
-            .write()
-            .map_err(|_| StreamingProcessError::StatePoisoned)?;
-        if let Some(session) = guard.get_mut(peer.id()) {
-            return mutate(session).map_err(StreamingProcessError::from);
+        {
+            let mut sessions = self
+                .map_for_role(role)
+                .write()
+                .map_err(|_| StreamingProcessError::StatePoisoned)?;
+            if let Some(held) = sessions.get_mut(peer.id()) {
+                let result = mutate(&mut held.session).map_err(StreamingProcessError::from)?;
+                held.last_active = Some(Instant::now());
+                return Ok(result);
+            }
         }
+        self.open_session(peer, role, Instant::now(), mutate)
+    }
+    /// Open a session for `peer` in the `role` map at the instant `now` and run `mutate` on it.
+    ///
+    /// Both maps together hold at most `SNAPSHOT_MAX_ENTRIES_V1` sessions. When they are full,
+    /// the session that has gone longest without activity is retired for the new one, unless
+    /// every held session is protected (see [`retirable_session`]): then the new peer is
+    /// refused. The two change places only after `mutate` accepted the new session, so a
+    /// frame that fails verification leaves nothing behind and retires nothing.
+    fn open_session<F, R>(
+        &self,
+        peer: &Peer,
+        role: CapabilityRole,
+        now: Instant,
+        mutate: F,
+    ) -> Result<R, StreamingProcessError>
+    where
+        F: FnOnce(&mut StreamingSession) -> Result<R, HandshakeError>,
+    {
+        let (mut viewers, mut publishers) = self.lock_session_maps()?;
+        // Another thread may have opened the session since the caller looked.
+        if let Some(held) = sessions_of_role(role, &mut viewers, &mut publishers).get_mut(peer.id())
+        {
+            let result = mutate(&mut held.session).map_err(StreamingProcessError::from)?;
+            held.last_active = Some(now);
+            return Ok(result);
+        }
+        // Choose the session to retire before the key pair is copied and the frame is
+        // verified: a table of protected sessions must not cost more per frame than this scan.
+        let retiring = if viewers.len() + publishers.len() >= SNAPSHOT_MAX_ENTRIES_V1 {
+            let connected = self
+                .connected_peers
+                .as_deref()
+                .map(|connected_peers| connected_peers());
+            Some(
+                retirable_session(&viewers, &publishers, now, connected.as_ref()).ok_or(
+                    StreamingProcessError::SessionLimitReached {
+                        limit: SNAPSHOT_MAX_ENTRIES_V1,
+                    },
+                )?,
+            )
+        } else {
+            None
+        };
         let mut session = StreamingSession::new(role);
         if let Some(material) = &self.key_material {
             material
@@ -1912,27 +2088,85 @@ impl StreamingHandle {
                 .map_err(StreamingProcessError::from)?;
         }
         let result = mutate(&mut session).map_err(StreamingProcessError::from)?;
-        make_session_room(&mut guard, SESSIONS_PER_ROLE)?;
-        guard.insert(peer.id().clone(), session);
+        if let Some((retired_role, retired_peer)) = retiring {
+            sessions_of_role(retired_role, &mut viewers, &mut publishers).remove(&retired_peer);
+            iroha_logger::debug!(
+                peer = %retired_peer,
+                "retired the idlest streaming session to admit a new peer"
+            );
+        }
+        sessions_of_role(role, &mut viewers, &mut publishers).insert(
+            peer.id().clone(),
+            HeldSession {
+                session,
+                last_active: Some(now),
+            },
+        );
         Ok(result)
     }
-    fn map_for_role(&self, role: CapabilityRole) -> &RwLock<BTreeMap<PeerId, StreamingSession>> {
+    /// Write-lock both session maps, the viewer map first.
+    ///
+    /// The ceiling and the retirement rule span both maps. Every thread that holds both took
+    /// the viewer map first, and a thread that holds the publisher map alone waits for
+    /// neither, so the two locks cannot deadlock.
+    fn lock_session_maps(&self) -> Result<SessionMapsWrite<'_>, StreamingProcessError> {
+        let viewers = self
+            .inner
+            .viewer_sessions
+            .write()
+            .map_err(|_| StreamingProcessError::StatePoisoned)?;
+        let publishers = self
+            .inner
+            .publisher_sessions
+            .write()
+            .map_err(|_| StreamingProcessError::StatePoisoned)?;
+        Ok((viewers, publishers))
+    }
+    /// Run `mutate` on the session `peer` already holds: its publisher session when it has
+    /// one, else its viewer session.
+    ///
+    /// Feedback reports on a session that was negotiated before. It never opens one, so a
+    /// peer that only sends feedback costs the node no session.
+    fn with_feedback_session<F, R>(
+        &self,
+        peer: &Peer,
+        mutate: F,
+    ) -> Result<R, StreamingProcessError>
+    where
+        F: FnOnce(&mut StreamingSession) -> Result<R, HandshakeError>,
+    {
+        let role = if self.has_publisher_session(peer.id()) {
+            CapabilityRole::Publisher
+        } else {
+            CapabilityRole::Viewer
+        };
+        let mut guard = self
+            .map_for_role(role)
+            .write()
+            .map_err(|_| StreamingProcessError::StatePoisoned)?;
+        let held =
+            guard
+                .get_mut(peer.id())
+                .ok_or_else(|| StreamingProcessError::UnknownSession {
+                    peer: peer.id().clone(),
+                })?;
+        let result = mutate(&mut held.session).map_err(StreamingProcessError::from)?;
+        held.last_active = Some(Instant::now());
+        Ok(result)
+    }
+    fn map_for_role(&self, role: CapabilityRole) -> &RwLock<SessionMap> {
         match role {
             CapabilityRole::Publisher => &self.inner.publisher_sessions,
             CapabilityRole::Viewer => &self.inner.viewer_sessions,
         }
     }
     fn snapshot_role(
-        &self,
         role: CapabilityRole,
+        sessions: &SessionMap,
         entries: &mut Vec<StreamingSnapshotEntry>,
     ) -> Result<(), StreamingProcessError> {
-        let guard = self
-            .map_for_role(role)
-            .read()
-            .map_err(|_| StreamingProcessError::StatePoisoned)?;
-        for (peer, session) in guard.iter() {
-            if let Some(snapshot) = session.snapshot_state() {
+        for (peer, held) in sessions {
+            if let Some(snapshot) = held.session.snapshot_state() {
                 let attempted = entries.len().saturating_add(1);
                 if attempted > SNAPSHOT_MAX_ENTRIES_V1 {
                     return Err(StreamingProcessError::SnapshotEntryLimitExceeded {
@@ -1950,22 +2184,102 @@ impl StreamingHandle {
         Ok(())
     }
     fn collect_snapshots(&self) -> Result<Vec<StreamingSnapshotEntry>, StreamingProcessError> {
+        // Both maps are read under one pair of locks, the viewer map first as in
+        // `lock_session_maps`: a snapshot never holds a retired session next to the one that
+        // took its place, so it never exceeds the entry ceiling.
+        let viewers = self
+            .inner
+            .viewer_sessions
+            .read()
+            .map_err(|_| StreamingProcessError::StatePoisoned)?;
+        let publishers = self
+            .inner
+            .publisher_sessions
+            .read()
+            .map_err(|_| StreamingProcessError::StatePoisoned)?;
         let mut entries = Vec::new();
-        self.snapshot_role(CapabilityRole::Viewer, &mut entries)?;
-        self.snapshot_role(CapabilityRole::Publisher, &mut entries)?;
+        Self::snapshot_role(CapabilityRole::Viewer, &viewers, &mut entries)?;
+        Self::snapshot_role(CapabilityRole::Publisher, &publishers, &mut entries)?;
         Ok(entries)
     }
     /// Persist current session snapshots to the configured path, if any.
+    ///
+    /// On a Tokio runtime the write runs on the blocking pool: the caller is then a task
+    /// that must not wait for a file sync, and it has its verdict already, because a failed
+    /// write is only logged. One writer runs at a time and reads the sessions when it
+    /// starts a write, so changes made while it works share the next write. Off a runtime
+    /// the caller is an ordinary thread and the write happens in place.
     fn try_persist_snapshots(&self) {
+        if self.snapshot_path.is_none() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            self.persist_snapshots_logged();
+            return;
+        };
+        self.inner.snapshot_dirty.store(true, Ordering::SeqCst);
+        if self
+            .inner
+            .snapshot_writer_running
+            .swap(true, Ordering::SeqCst)
+        {
+            // The running writer tests the flag again before it stops.
+            return;
+        }
+        let writer = self.clone();
+        runtime.spawn_blocking(move || writer.write_dirty_snapshots());
+    }
+    fn persist_snapshots_logged(&self) {
         if let Err(err) = self.persist_snapshots() {
             iroha_logger::warn!(?err, "failed to persist streaming session snapshots");
         }
+    }
+    /// Body of the snapshot writer task: write while changes are pending, then hand the
+    /// file back.
+    fn write_dirty_snapshots(&self) {
+        loop {
+            while self.inner.snapshot_dirty.load(Ordering::SeqCst) {
+                self.wait_for_snapshot_write_interval();
+                // Cleared before the sessions are read: a change that lands during the
+                // write sets the flag again and gets its own write.
+                self.inner.snapshot_dirty.store(false, Ordering::SeqCst);
+                self.persist_snapshots_logged();
+            }
+            self.inner
+                .snapshot_writer_running
+                .store(false, Ordering::SeqCst);
+            // A change that arrived between the test above and the release saw a running
+            // writer and started none. Take the file back for it, unless a new writer has.
+            if !self.inner.snapshot_dirty.load(Ordering::SeqCst)
+                || self
+                    .inner
+                    .snapshot_writer_running
+                    .swap(true, Ordering::SeqCst)
+            {
+                return;
+            }
+        }
+    }
+    /// Sleep until `SNAPSHOT_WRITE_INTERVAL` has passed since the writer last started a
+    /// write, then record this start. Only the one running writer calls this.
+    fn wait_for_snapshot_write_interval(&self) {
+        let mut last_write = self
+            .inner
+            .snapshot_last_write
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(wait) =
+            last_write.and_then(|at| SNAPSHOT_WRITE_INTERVAL.checked_sub(at.elapsed()))
+        {
+            std::thread::sleep(wait);
+        }
+        *last_write = Some(Instant::now());
     }
     fn latest_gck_for_role(&self, role: CapabilityRole, peer_id: &PeerId) -> Option<Vec<u8>> {
         self.map_for_role(role).read().ok().and_then(|sessions| {
             sessions
                 .get(peer_id)
-                .and_then(|s| s.latest_gck().map(Vec::from))
+                .and_then(|held| held.session.latest_gck().map(Vec::from))
         })
     }
     fn transport_keys_for_role(
@@ -1976,7 +2290,7 @@ impl StreamingHandle {
         self.map_for_role(role).read().ok().and_then(|sessions| {
             sessions
                 .get(peer_id)
-                .and_then(|s| s.transport_keys().copied())
+                .and_then(|held| held.session.transport_keys().copied())
         })
     }
     fn transport_capabilities_for_role(
@@ -1987,7 +2301,7 @@ impl StreamingHandle {
         self.map_for_role(role).read().ok().and_then(|sessions| {
             sessions
                 .get(peer_id)
-                .and_then(|s| s.transport_capabilities().copied())
+                .and_then(|held| held.session.transport_capabilities().copied())
         })
     }
     fn capabilities_for_role(
@@ -1998,14 +2312,14 @@ impl StreamingHandle {
         self.map_for_role(role).read().ok().and_then(|sessions| {
             sessions
                 .get(peer_id)
-                .and_then(StreamingSession::capabilities)
+                .and_then(|held| held.session.capabilities())
         })
     }
     fn feedback_parity_for_role(&self, role: CapabilityRole, peer_id: &PeerId) -> Option<u8> {
         self.map_for_role(role).read().ok().and_then(|sessions| {
             sessions
                 .get(peer_id)
-                .and_then(StreamingSession::latest_feedback_parity)
+                .and_then(|held| held.session.latest_feedback_parity())
         })
     }
     fn feedback_snapshot_for_role(
@@ -2016,7 +2330,7 @@ impl StreamingHandle {
         self.map_for_role(role).read().ok().and_then(|sessions| {
             sessions
                 .get(peer_id)
-                .and_then(StreamingSession::feedback_snapshot)
+                .and_then(|held| held.session.feedback_snapshot())
         })
     }
     /// Encode the current session snapshots and persist them to the provided path.
@@ -2029,6 +2343,8 @@ impl StreamingHandle {
         &self,
         path: P,
     ) -> Result<(), StreamingSnapshotError> {
+        #[cfg(test)]
+        SNAPSHOT_FILE_WRITES.set(SNAPSHOT_FILE_WRITES.get() + 1);
         let snapshots = self.collect_snapshots()?;
         let file = StreamingSnapshotFile {
             version: SNAPSHOT_VERSION,
@@ -2162,7 +2478,8 @@ impl StreamingHandle {
     /// # Errors
     ///
     /// Returns [`StreamingProcessError`] if the session map is poisoned, installing key material
-    /// fails, or restoring an individual session encounters an error.
+    /// fails, restoring an individual session encounters an error, or the entries would bring
+    /// the session maps above their ceiling.
     pub fn restore_snapshots<I>(&self, entries: I) -> Result<(), StreamingProcessError>
     where
         I: IntoIterator<Item = StreamingSnapshotEntry>,
@@ -2175,20 +2492,30 @@ impl StreamingHandle {
                     limit: SNAPSHOT_MAX_ENTRIES_V1,
                 });
             }
-            let map = self.map_for_role(entry.role);
-            let mut guard = map
-                .write()
-                .map_err(|_| StreamingProcessError::StatePoisoned)?;
-            let needs_install = !guard.contains_key(&entry.peer);
-            let session = guard
+            let (mut viewers, mut publishers) = self.lock_session_maps()?;
+            let held_sessions = viewers.len() + publishers.len();
+            let sessions = sessions_of_role(entry.role, &mut viewers, &mut publishers);
+            let needs_install = !sessions.contains_key(&entry.peer);
+            // A restore retires nothing: the sessions it adds are themselves the idlest.
+            if needs_install && held_sessions >= SNAPSHOT_MAX_ENTRIES_V1 {
+                return Err(StreamingProcessError::SessionLimitReached {
+                    limit: SNAPSHOT_MAX_ENTRIES_V1,
+                });
+            }
+            // The snapshot does not say when a session was last active, so a restored
+            // session counts as idle until it accepts a frame or a local request.
+            let held = sessions
                 .entry(entry.peer.clone())
-                .or_insert_with(|| StreamingSession::new(entry.role));
+                .or_insert_with(|| HeldSession {
+                    session: StreamingSession::new(entry.role),
+                    last_active: None,
+                });
             if needs_install && let Some(material) = &self.key_material {
                 material
-                    .install_into_session(session)
+                    .install_into_session(&mut held.session)
                     .map_err(StreamingProcessError::from)?;
             }
-            session
+            held.session
                 .restore_from_snapshot(entry.snapshot)
                 .map_err(StreamingProcessError::from)?;
         }
@@ -2250,21 +2577,15 @@ impl StreamingHandle {
         peer: &Peer,
         hint: &FeedbackHintFrame,
     ) -> Result<(), StreamingProcessError> {
-        let role = if self.has_publisher_session(peer.id()) {
-            CapabilityRole::Publisher
-        } else {
-            CapabilityRole::Viewer
-        };
-        self.with_session(peer, role, |session| session.process_feedback_hint(hint))
+        self.with_feedback_session(peer, |session| session.process_feedback_hint(hint))
     }
     fn handle_receiver_report(
         &self,
         peer: &Peer,
         report: &ReceiverReport,
     ) -> Result<(), StreamingProcessError> {
-        let parity = self.with_session(peer, CapabilityRole::Publisher, |session| {
-            session.process_receiver_report(report)
-        })?;
+        let parity =
+            self.with_feedback_session(peer, |session| session.process_receiver_report(report))?;
         #[cfg(feature = "telemetry")]
         if let Some(telemetry) = &self.telemetry {
             telemetry.record_fec_parity(peer.id(), parity);
@@ -2889,8 +3210,8 @@ mod tests {
     use iroha_model_base::peer::PeerId;
     use iroha_primitives::addr::SocketAddr;
     use norito::streaming::{
-        CapabilityFlags, ChunkDescriptor, ContentKeyUpdate, EncryptionSuite, EntropyMode,
-        FecScheme, FeedbackHintFrame, HpkeSuite, ManifestAnnounceFrame, ManifestV1, Multiaddr,
+        CapabilityFlags, ChunkDescriptor, EncryptionSuite, EntropyMode, FecScheme,
+        FeedbackHintFrame, HpkeSuite, ManifestAnnounceFrame, ManifestV1, Multiaddr,
         PrivacyBucketGranularity, PrivacyCapabilities, PrivacyRelay, PrivacyRoute,
         PrivacyRouteUpdate, ProfileId, ReceiverReport, Resolution, SoranetAccessKind,
         SoranetChannelId, SoranetRoute, SoranetStreamTag, StreamMetadata,
@@ -3602,6 +3923,706 @@ mod tests {
         assert!(matches!(duplicate_err, StreamingProcessError::Handshake(_)));
     }
     #[test]
+    fn only_key_frames_write_the_session_snapshot() {
+        let publisher_keys = checked_random_ed25519_keypair();
+        let viewer_keys = checked_random_ed25519_keypair();
+        let stranger_keys = checked_random_ed25519_keypair();
+        let publisher_peer = make_peer(&publisher_keys, 12011);
+        let viewer_peer = make_peer(&viewer_keys, 12012);
+        let stranger_peer = make_peer(&stranger_keys, 12013);
+        let temp = tempdir().expect("temporary root");
+        let path = temp.path().join("sessions.norito");
+        let handle_viewer = StreamingHandle::new()
+            .with_snapshot_encryption_key(&SessionKey::new(vec![0x5A; 32]))
+            .expect("snapshot encryption key")
+            .with_snapshot_path(path.clone());
+        let hint = || FeedbackHintFrame {
+            stream_id: hash_with(0x99),
+            loss_ewma_q16: 5_243,
+            latency_gradient_q16: 0,
+            observed_rtt_ms: 42,
+            report_interval_ms: 0,
+            parity_chunks: 0,
+        };
+        let report = || ReceiverReport {
+            stream_id: hash_with(0x99),
+            latest_segment: 8,
+            layer_mask: 0,
+            measured_throughput_kbps: 1_400,
+            rtt_ms: 45,
+            loss_percent_x100: 700,
+            decoder_buffer_ms: 100,
+            active_resolution: Resolution::R720p,
+            hdr_active: false,
+            ecn_ce_count: 0,
+            jitter_ms: 5,
+            delivered_sequence: 256,
+            parity_applied: 1,
+            fec_budget: 1,
+            sync_diagnostics: None,
+        };
+        let send_feedback = |peer: &Peer| {
+            handle_viewer
+                .process_control_frame(peer, &ControlFrame::FeedbackHint(hint()))
+                .expect("feedback hint accepted");
+            handle_viewer
+                .process_control_frame(peer, &ControlFrame::ReceiverReport(report()))
+                .expect("receiver report accepted");
+        };
+
+        // A peer without a session is refused: it opens no session and causes no write.
+        for frame in [
+            ControlFrame::FeedbackHint(hint()),
+            ControlFrame::ReceiverReport(report()),
+        ] {
+            let refused = handle_viewer
+                .process_control_frame(&stranger_peer, &frame)
+                .expect_err("feedback from a peer without a session");
+            assert!(matches!(
+                &refused,
+                StreamingProcessError::UnknownSession { peer } if peer == stranger_peer.id()
+            ));
+        }
+        assert_eq!(session_counts(&handle_viewer), (0, 0));
+        assert!(
+            !path.exists(),
+            "refused feedback must not write the snapshot"
+        );
+
+        let key_update = StreamingHandle::new()
+            .build_key_update(
+                &viewer_peer,
+                CapabilityRole::Publisher,
+                &KeyUpdateSpec {
+                    session_id: hash_with(0x11),
+                    suite: &EncryptionSuite::X25519ChaCha20Poly1305(hash_with(0x22)),
+                    protocol_version: 1,
+                    key_counter: 1,
+                },
+                publisher_keys.private_key(),
+            )
+            .expect("publisher key update");
+        handle_viewer
+            .process_control_frame(&publisher_peer, &ControlFrame::KeyUpdate(key_update))
+            .expect("viewer processes publisher KeyUpdate");
+        assert!(path.exists(), "a key update persists the snapshot");
+
+        // Feedback on the established session is accepted and leaves the file alone.
+        fs::remove_file(&path).expect("remove the snapshot to detect a rewrite");
+        send_feedback(&publisher_peer);
+        assert_eq!(handle_viewer.feedback_parity(publisher_peer.id()), Some(2));
+        assert_eq!(
+            session_counts(&handle_viewer),
+            (1, 0),
+            "feedback is recorded in the session the peer holds and opens no other"
+        );
+        assert!(!path.exists(), "feedback must not rewrite the snapshot");
+    }
+    /// Sessions the handle holds, as (viewer, publisher).
+    fn session_counts(handle: &StreamingHandle) -> (usize, usize) {
+        let viewer = handle
+            .inner
+            .viewer_sessions
+            .read()
+            .expect("viewer sessions")
+            .len();
+        let publisher = handle
+            .inner
+            .publisher_sessions
+            .read()
+            .expect("publisher sessions")
+            .len();
+        (viewer, publisher)
+    }
+    /// The first key update of a publisher `signer` for `viewer`, built by a fresh handle.
+    fn publisher_key_update(signer: &KeyPair, viewer: &Peer) -> KeyUpdate {
+        StreamingHandle::new()
+            .build_key_update(
+                viewer,
+                CapabilityRole::Publisher,
+                &KeyUpdateSpec {
+                    session_id: hash_with(0x11),
+                    suite: &EncryptionSuite::X25519ChaCha20Poly1305(hash_with(0x22)),
+                    protocol_version: 1,
+                    key_counter: 1,
+                },
+                signer.private_key(),
+            )
+            .expect("publisher key update")
+    }
+    #[test]
+    fn refused_first_frame_leaves_no_session() {
+        let publisher_keys = checked_random_ed25519_keypair();
+        let viewer_keys = checked_random_ed25519_keypair();
+        let publisher_peer = make_peer(&publisher_keys, 12021);
+        let viewer_peer = make_peer(&viewer_keys, 12022);
+        let handle_viewer = StreamingHandle::new();
+        let key_update = publisher_key_update(&publisher_keys, &viewer_peer);
+
+        // A key update with a bad signature from a peer the node holds no session with.
+        let mut forged = key_update.clone();
+        forged.signature[0] ^= 0x01;
+        let refused = handle_viewer
+            .process_control_frame(&publisher_peer, &ControlFrame::KeyUpdate(forged))
+            .expect_err("a forged key update is refused");
+        assert!(matches!(refused, StreamingProcessError::Handshake(_)));
+        assert_eq!(session_counts(&handle_viewer), (0, 0));
+
+        // A local request that the new session refuses leaves none either.
+        let refused = handle_viewer
+            .build_content_key_update(&publisher_peer, &[0x44; 32], 1, 1)
+            .expect_err("no suite is negotiated with this peer");
+        assert!(matches!(refused, StreamingProcessError::Handshake(_)));
+        assert_eq!(session_counts(&handle_viewer), (0, 0));
+
+        // The genuine update opens the session.
+        handle_viewer
+            .process_control_frame(&publisher_peer, &ControlFrame::KeyUpdate(key_update))
+            .expect("the genuine key update is accepted");
+        assert_eq!(session_counts(&handle_viewer), (1, 0));
+    }
+    /// Peer `index` of the tests that fill the session table.
+    fn table_peer(index: usize) -> Peer {
+        let mut seed = vec![0x5E];
+        seed.extend_from_slice(&index.to_be_bytes());
+        let keys = KeyPair::try_from_seed(seed, Algorithm::Ed25519)
+            .expect("derive streaming fixture keypair");
+        make_peer(&keys, 14000)
+    }
+    /// Role of the session `table_peer(index)` holds: viewers and publishers alternate.
+    fn table_role(index: usize) -> CapabilityRole {
+        if index.is_multiple_of(2) {
+            CapabilityRole::Viewer
+        } else {
+            CapabilityRole::Publisher
+        }
+    }
+    /// Capabilities the table tests record to open or touch a session.
+    fn table_flags() -> CapabilityFlags {
+        CapabilityFlags::from_bits(CapabilityFlags::FEATURE_ENTROPY_BUNDLED)
+    }
+    /// Open or touch the sessions of the table peers `indexes` on `handle`.
+    fn touch_table_sessions(handle: &StreamingHandle, indexes: impl Iterator<Item = usize>) {
+        for index in indexes {
+            handle
+                .record_negotiated_capabilities(
+                    &table_peer(index),
+                    table_role(index),
+                    table_flags(),
+                )
+                .expect("a session below the ceiling, or one the peer already holds");
+        }
+    }
+    /// Whether `peer` holds a session in the `role` map of `handle`.
+    fn holds_session(handle: &StreamingHandle, role: CapabilityRole, peer: &Peer) -> bool {
+        handle
+            .map_for_role(role)
+            .read()
+            .expect("session map")
+            .contains_key(peer.id())
+    }
+    /// When the session `peer` holds in the `role` map of `handle` was last active.
+    fn session_last_active(
+        handle: &StreamingHandle,
+        role: CapabilityRole,
+        peer: &Peer,
+    ) -> Option<Instant> {
+        handle
+            .map_for_role(role)
+            .read()
+            .expect("session map")
+            .get(peer.id())
+            .expect("the peer holds a session")
+            .last_active
+    }
+    #[test]
+    fn retirement_takes_the_idlest_session_outside_the_protection_window() {
+        let held = |role: CapabilityRole, last_active: Option<Instant>| HeldSession {
+            session: StreamingSession::new(role),
+            last_active,
+        };
+        let peer_id = |index: usize| table_peer(index).id().clone();
+        let base = Instant::now();
+        let mut viewers = SessionMap::new();
+        let mut publishers = SessionMap::new();
+        viewers.insert(
+            peer_id(0),
+            held(CapabilityRole::Viewer, Some(base + Duration::from_secs(2))),
+        );
+        publishers.insert(
+            peer_id(1),
+            held(
+                CapabilityRole::Publisher,
+                Some(base + Duration::from_secs(1)),
+            ),
+        );
+        viewers.insert(
+            peer_id(2),
+            held(CapabilityRole::Viewer, Some(base + Duration::from_secs(3))),
+        );
+        let idlest = Some((CapabilityRole::Publisher, peer_id(1)));
+
+        // Protection lasts exactly the window after the last activity.
+        let idlest_unprotected = base + Duration::from_secs(1) + SESSION_RETIREMENT_PROTECTION;
+        assert_eq!(
+            retirable_session(
+                &viewers,
+                &publishers,
+                base + Duration::from_millis(999) + SESSION_RETIREMENT_PROTECTION,
+                None
+            ),
+            None,
+            "every session was active within the window"
+        );
+        assert_eq!(
+            retirable_session(&viewers, &publishers, idlest_unprotected, None),
+            idlest
+        );
+        // With every session outside the window, the oldest activity goes first, whichever
+        // map holds it.
+        assert_eq!(
+            retirable_session(
+                &viewers,
+                &publishers,
+                idlest_unprotected + Duration::from_secs(60),
+                None
+            ),
+            idlest
+        );
+        // A restored session that has accepted nothing goes before any that has, at any time.
+        viewers.insert(peer_id(3), held(CapabilityRole::Viewer, None));
+        assert_eq!(
+            retirable_session(&viewers, &publishers, base, None),
+            Some((CapabilityRole::Viewer, peer_id(3)))
+        );
+        assert_eq!(
+            retirable_session(
+                &viewers,
+                &publishers,
+                idlest_unprotected + Duration::from_secs(60),
+                None
+            ),
+            Some((CapabilityRole::Viewer, peer_id(3)))
+        );
+    }
+    #[test]
+    fn retirement_protects_only_the_sessions_of_connected_peers() {
+        let held = |role: CapabilityRole, last_active: Option<Instant>| HeldSession {
+            session: StreamingSession::new(role),
+            last_active,
+        };
+        let peer_id = |index: usize| table_peer(index).id().clone();
+        let connected = |indexes: &[usize]| -> BTreeSet<PeerId> {
+            indexes.iter().map(|index| peer_id(*index)).collect()
+        };
+        let base = Instant::now();
+        let mut viewers = SessionMap::new();
+        let mut publishers = SessionMap::new();
+        viewers.insert(
+            peer_id(0),
+            held(CapabilityRole::Viewer, Some(base + Duration::from_secs(1))),
+        );
+        publishers.insert(
+            peer_id(1),
+            held(
+                CapabilityRole::Publisher,
+                Some(base + Duration::from_secs(2)),
+            ),
+        );
+        viewers.insert(
+            peer_id(2),
+            held(CapabilityRole::Viewer, Some(base + Duration::from_secs(3))),
+        );
+        // Every session was active within the window at this instant.
+        let now = base + Duration::from_secs(4);
+
+        // A node that cannot tell which peers are connected protects by activity alone, and
+        // so does one whose every session belongs to a connected peer.
+        assert_eq!(retirable_session(&viewers, &publishers, now, None), None);
+        assert_eq!(
+            retirable_session(&viewers, &publishers, now, Some(&connected(&[0, 1, 2]))),
+            None
+        );
+        // The session of a peer that is not connected is retired however recently it was
+        // active, the idlest such session first. The session of a connected peer stays, also
+        // when it is the idlest of all.
+        assert_eq!(
+            retirable_session(&viewers, &publishers, now, Some(&connected(&[0]))),
+            Some((CapabilityRole::Publisher, peer_id(1)))
+        );
+        assert_eq!(
+            retirable_session(&viewers, &publishers, now, Some(&connected(&[0, 1]))),
+            Some((CapabilityRole::Viewer, peer_id(2)))
+        );
+        assert_eq!(
+            retirable_session(&viewers, &publishers, now, Some(&connected(&[]))),
+            Some((CapabilityRole::Viewer, peer_id(0)))
+        );
+        // A connection does not protect a session that has been idle for the whole window.
+        let idle = base + Duration::from_secs(1) + SESSION_RETIREMENT_PROTECTION;
+        assert_eq!(
+            retirable_session(&viewers, &publishers, idle, Some(&connected(&[0, 1, 2]))),
+            Some((CapabilityRole::Viewer, peer_id(0)))
+        );
+        // Such a session is retired before the more recently active sessions of peers that
+        // are not connected, so those make room only when no session has been idle that long.
+        assert_eq!(
+            retirable_session(&viewers, &publishers, idle, Some(&connected(&[0]))),
+            Some((CapabilityRole::Viewer, peer_id(0)))
+        );
+    }
+    #[test]
+    fn full_table_of_active_sessions_refuses_new_peers() {
+        let handle = StreamingHandle::new();
+        touch_table_sessions(&handle, 0..SNAPSHOT_MAX_ENTRIES_V1);
+        let half = SNAPSHOT_MAX_ENTRIES_V1 / 2;
+        assert_eq!(session_counts(&handle), (half, half));
+
+        // Every session was active a moment ago, so none is retired. The ceiling is on both
+        // maps together: neither role admits one more peer.
+        let newcomer = table_peer(SNAPSHOT_MAX_ENTRIES_V1);
+        for new_role in [CapabilityRole::Viewer, CapabilityRole::Publisher] {
+            let refused = handle
+                .record_negotiated_capabilities(&newcomer, new_role, table_flags())
+                .expect_err("a table of active sessions refuses a new peer");
+            assert!(matches!(
+                refused,
+                StreamingProcessError::SessionLimitReached { limit }
+                    if limit == SNAPSHOT_MAX_ENTRIES_V1
+            ));
+        }
+        let refused = handle
+            .restore_snapshots([sample_snapshot_entry(14001)])
+            .expect_err("a restore cannot exceed the ceiling");
+        assert!(matches!(
+            refused,
+            StreamingProcessError::SessionLimitReached { .. }
+        ));
+
+        // A peer that holds a session is still served.
+        touch_table_sessions(&handle, 0..1);
+        assert_eq!(session_counts(&handle), (half, half));
+    }
+    #[test]
+    fn full_table_of_idle_sessions_retires_the_idlest_for_a_new_peer() {
+        let handle = StreamingHandle::new();
+        touch_table_sessions(&handle, 0..SNAPSHOT_MAX_ENTRIES_V1);
+        // Every session but one accepts another request after a pause: that one is the idlest.
+        let idlest = 1_001;
+        std::thread::sleep(Duration::from_millis(5));
+        touch_table_sessions(
+            &handle,
+            (0..SNAPSHOT_MAX_ENTRIES_V1).filter(|index| *index != idlest),
+        );
+
+        // A key budget later no session is protected, and a new peer arrives.
+        let later = Instant::now() + SESSION_RETIREMENT_PROTECTION + Duration::from_secs(1);
+        let newcomer = table_peer(SNAPSHOT_MAX_ENTRIES_V1);
+        handle
+            .open_session(&newcomer, CapabilityRole::Viewer, later, |session| {
+                session.record_capabilities(table_flags());
+                Ok(())
+            })
+            .expect("an idle session makes room for a new peer");
+        let half = SNAPSHOT_MAX_ENTRIES_V1 / 2;
+        assert_eq!(
+            session_counts(&handle),
+            (half + 1, half - 1),
+            "the table stays full: a publisher session left and a viewer session entered"
+        );
+        assert!(
+            !holds_session(&handle, table_role(idlest), &table_peer(idlest)),
+            "the idlest session is the one that was retired"
+        );
+        assert_eq!(
+            session_last_active(&handle, CapabilityRole::Viewer, &newcomer),
+            Some(later)
+        );
+        assert!(handle.negotiated_capabilities(newcomer.id()).is_some());
+    }
+    #[test]
+    fn full_table_of_active_sessions_admits_a_new_peer_for_one_that_is_not_connected() {
+        let connected: Arc<Mutex<BTreeSet<PeerId>>> = Arc::new(Mutex::new(BTreeSet::new()));
+        let reported = Arc::clone(&connected);
+        let mut handle = StreamingHandle::new();
+        handle.set_connected_peers(move || reported.lock().expect("connected peers").clone());
+        // No peer is connected while the table fills: below the ceiling nothing is retired.
+        touch_table_sessions(&handle, 0..SNAPSHOT_MAX_ENTRIES_V1);
+        let half = SNAPSHOT_MAX_ENTRIES_V1 / 2;
+        assert_eq!(session_counts(&handle), (half, half));
+        // Every session but one accepts another request after a pause: that one is the idlest.
+        let idlest = 1_001;
+        std::thread::sleep(Duration::from_millis(5));
+        touch_table_sessions(
+            &handle,
+            (0..SNAPSHOT_MAX_ENTRIES_V1).filter(|index| *index != idlest),
+        );
+
+        // Every peer that holds a session is connected and was active a moment ago: a new
+        // peer is refused.
+        *connected.lock().expect("connected peers") = (0..SNAPSHOT_MAX_ENTRIES_V1)
+            .map(|index| table_peer(index).id().clone())
+            .collect();
+        let newcomer = table_peer(SNAPSHOT_MAX_ENTRIES_V1);
+        let refused = handle
+            .record_negotiated_capabilities(&newcomer, CapabilityRole::Viewer, table_flags())
+            .expect_err("every held session belongs to a connected peer and is active");
+        assert!(matches!(
+            refused,
+            StreamingProcessError::SessionLimitReached { .. }
+        ));
+
+        // Two peers disconnect. Their sessions were active a moment ago and still make room
+        // for new peers, the idler one first.
+        let other = 2_002;
+        for index in [idlest, other] {
+            assert!(
+                connected
+                    .lock()
+                    .expect("connected peers")
+                    .remove(table_peer(index).id())
+            );
+        }
+        handle
+            .record_negotiated_capabilities(&newcomer, CapabilityRole::Viewer, table_flags())
+            .expect("the session of a peer that is not connected makes room");
+        assert_eq!(
+            session_counts(&handle),
+            (half + 1, half - 1),
+            "the table stays full: a publisher session left and a viewer session entered"
+        );
+        assert!(
+            !holds_session(&handle, table_role(idlest), &table_peer(idlest)),
+            "the idler of the two sessions is the one that was retired"
+        );
+        assert!(holds_session(
+            &handle,
+            table_role(other),
+            &table_peer(other)
+        ));
+        assert!(holds_session(&handle, CapabilityRole::Viewer, &newcomer));
+
+        // The new peer is connected, so the next one takes the place of the other session.
+        assert!(
+            connected
+                .lock()
+                .expect("connected peers")
+                .insert(newcomer.id().clone())
+        );
+        let second = table_peer(SNAPSHOT_MAX_ENTRIES_V1 + 1);
+        handle
+            .record_negotiated_capabilities(&second, CapabilityRole::Viewer, table_flags())
+            .expect("the other session of a peer that is not connected makes room");
+        assert!(!holds_session(
+            &handle,
+            table_role(other),
+            &table_peer(other)
+        ));
+        assert!(
+            holds_session(&handle, CapabilityRole::Viewer, &newcomer),
+            "the session of a connected peer stays"
+        );
+
+        // Every held session belongs to a connected peer again: the next peer is refused.
+        assert!(
+            connected
+                .lock()
+                .expect("connected peers")
+                .insert(second.id().clone())
+        );
+        let third = table_peer(SNAPSHOT_MAX_ENTRIES_V1 + 2);
+        let refused = handle
+            .record_negotiated_capabilities(&third, CapabilityRole::Viewer, table_flags())
+            .expect_err("no session of a peer that is not connected is left");
+        assert!(matches!(
+            refused,
+            StreamingProcessError::SessionLimitReached { .. }
+        ));
+        let (viewers, publishers) = session_counts(&handle);
+        assert_eq!(viewers + publishers, SNAPSHOT_MAX_ENTRIES_V1);
+    }
+    #[test]
+    fn retired_peer_opens_a_new_session() {
+        let publisher_keys = checked_random_ed25519_keypair();
+        let viewer_keys = checked_random_ed25519_keypair();
+        let publisher_peer = make_peer(&publisher_keys, 12061);
+        let viewer_peer = make_peer(&viewer_keys, 12062);
+        let handle = StreamingHandle::new();
+        // The publisher's session is the oldest of a full table.
+        handle
+            .process_control_frame(
+                &publisher_peer,
+                &ControlFrame::KeyUpdate(publisher_key_update(&publisher_keys, &viewer_peer)),
+            )
+            .expect("viewer processes publisher KeyUpdate");
+        std::thread::sleep(Duration::from_millis(5));
+        touch_table_sessions(&handle, 0..SNAPSHOT_MAX_ENTRIES_V1 - 1);
+        assert!(handle.transport_keys(publisher_peer.id()).is_some());
+
+        // A key budget later a new peer takes its place.
+        let later = Instant::now() + SESSION_RETIREMENT_PROTECTION + Duration::from_secs(1);
+        let newcomer = table_peer(SNAPSHOT_MAX_ENTRIES_V1);
+        handle
+            .open_session(&newcomer, CapabilityRole::Viewer, later, |session| {
+                session.record_capabilities(table_flags());
+                Ok(())
+            })
+            .expect("the idle publisher session makes room");
+        assert!(handle.transport_keys(publisher_peer.id()).is_none());
+
+        // The retired peer's next key update opens a session again, in place of another
+        // idle one.
+        let key_update = publisher_key_update(&publisher_keys, &viewer_peer);
+        handle
+            .open_session(
+                &publisher_peer,
+                CapabilityRole::Viewer,
+                later + Duration::from_secs(1),
+                |session| {
+                    session
+                        .process_remote_key_update(&key_update, publisher_peer.id().public_key())?;
+                    Ok(())
+                },
+            )
+            .expect("a retired peer is admitted again");
+        assert!(handle.transport_keys(publisher_peer.id()).is_some());
+        let (viewers, publishers) = session_counts(&handle);
+        assert_eq!(viewers + publishers, SNAPSHOT_MAX_ENTRIES_V1);
+        assert!(
+            holds_session(&handle, CapabilityRole::Viewer, &newcomer),
+            "the peer admitted a moment before stays"
+        );
+    }
+    #[test]
+    fn restored_session_is_retired_first_until_it_accepts_a_request() {
+        let publisher_keys = checked_random_ed25519_keypair();
+        let viewer_keys = checked_random_ed25519_keypair();
+        let publisher_peer = make_peer(&publisher_keys, 12051);
+        let viewer_peer = make_peer(&viewer_keys, 12052);
+        let source = StreamingHandle::new();
+        source
+            .process_control_frame(
+                &publisher_peer,
+                &ControlFrame::KeyUpdate(publisher_key_update(&publisher_keys, &viewer_peer)),
+            )
+            .expect("viewer processes publisher KeyUpdate");
+        let entries = source.collect_snapshots().expect("session snapshots");
+        assert_eq!(entries.len(), 1);
+        let newcomer = table_peer(SNAPSHOT_MAX_ENTRIES_V1);
+
+        // The snapshot does not say when a session was last active: a restored session is
+        // idle, however often it is restored, and takes one place in the table.
+        let restarted = StreamingHandle::new();
+        for _ in 0..2 {
+            restarted
+                .restore_snapshots(entries.clone())
+                .expect("restore the session");
+        }
+        assert_eq!(session_counts(&restarted), (1, 0));
+        assert_eq!(
+            session_last_active(&restarted, CapabilityRole::Viewer, &publisher_peer),
+            None
+        );
+        // In a table that is otherwise full of active sessions it is the one a new peer
+        // replaces, with no wait.
+        touch_table_sessions(&restarted, 0..SNAPSHOT_MAX_ENTRIES_V1 - 1);
+        restarted
+            .record_negotiated_capabilities(&newcomer, CapabilityRole::Viewer, table_flags())
+            .expect("the restored idle session makes room");
+        assert!(restarted.transport_keys(publisher_peer.id()).is_none());
+        let (viewers, publishers) = session_counts(&restarted);
+        assert_eq!(viewers + publishers, SNAPSHOT_MAX_ENTRIES_V1);
+
+        // A restored session that has accepted a request since is protected like any other.
+        let resumed = StreamingHandle::new();
+        resumed
+            .restore_snapshots(entries)
+            .expect("restore the session");
+        resumed
+            .record_negotiated_capabilities(&publisher_peer, CapabilityRole::Viewer, table_flags())
+            .expect("the restored session accepts a request");
+        assert!(session_last_active(&resumed, CapabilityRole::Viewer, &publisher_peer).is_some());
+        touch_table_sessions(&resumed, 0..SNAPSHOT_MAX_ENTRIES_V1 - 1);
+        let refused = resumed
+            .record_negotiated_capabilities(&newcomer, CapabilityRole::Viewer, table_flags())
+            .expect_err("every held session is protected");
+        assert!(matches!(
+            refused,
+            StreamingProcessError::SessionLimitReached { .. }
+        ));
+        assert!(resumed.transport_keys(publisher_peer.id()).is_some());
+    }
+    #[tokio::test]
+    async fn snapshot_write_runs_off_the_runtime_thread() {
+        let publisher_keys = checked_random_ed25519_keypair();
+        let viewer_keys = checked_random_ed25519_keypair();
+        let publisher_peer = make_peer(&publisher_keys, 12031);
+        let viewer_peer = make_peer(&viewer_keys, 12032);
+        let temp = tempdir().expect("temporary root");
+        let path = temp.path().join("sessions.norito");
+        let key = SessionKey::new(vec![0x5A; 32]);
+        let handle_viewer = StreamingHandle::new()
+            .with_snapshot_encryption_key(&key)
+            .expect("snapshot encryption key")
+            .with_snapshot_path(path.clone());
+        let key_update = publisher_key_update(&publisher_keys, &viewer_peer);
+
+        SNAPSHOT_FILE_WRITES.set(0);
+        handle_viewer
+            .process_control_frame(&publisher_peer, &ControlFrame::KeyUpdate(key_update))
+            .expect("viewer processes publisher KeyUpdate");
+        // Wait for the file and for the writer to hand it back, so that the writer is not
+        // still syncing the directory when the test removes it.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !path.exists()
+            || handle_viewer
+                .inner
+                .snapshot_writer_running
+                .load(Ordering::SeqCst)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the snapshot writer never published the file"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            SNAPSHOT_FILE_WRITES.get(),
+            0,
+            "the thread that processed the frame must not write the snapshot"
+        );
+        let encryptor = SymmetricEncryptor::<ChaCha20Poly1305>::new_from_session_key(&key)
+            .expect("snapshot decryptor");
+        let published = decode_snapshot_bytes(fs::read(&path).expect("published file"), &encryptor)
+            .expect("the published snapshot is complete");
+        assert_eq!(published.entries.len(), 1);
+        assert_eq!(&published.entries[0].peer, publisher_peer.id());
+    }
+    #[test]
+    fn snapshot_write_stays_in_place_without_a_runtime() {
+        let publisher_keys = checked_random_ed25519_keypair();
+        let viewer_keys = checked_random_ed25519_keypair();
+        let publisher_peer = make_peer(&publisher_keys, 12041);
+        let viewer_peer = make_peer(&viewer_keys, 12042);
+        let temp = tempdir().expect("temporary root");
+        let path = temp.path().join("sessions.norito");
+        let handle_viewer = StreamingHandle::new()
+            .with_snapshot_encryption_key(&SessionKey::new(vec![0x5A; 32]))
+            .expect("snapshot encryption key")
+            .with_snapshot_path(path.clone());
+        let key_update = publisher_key_update(&publisher_keys, &viewer_peer);
+
+        SNAPSHOT_FILE_WRITES.set(0);
+        handle_viewer
+            .process_control_frame(&publisher_peer, &ControlFrame::KeyUpdate(key_update))
+            .expect("viewer processes publisher KeyUpdate");
+        assert_eq!(SNAPSHOT_FILE_WRITES.get(), 1);
+        assert!(
+            path.exists(),
+            "the write finished before the frame returned"
+        );
+    }
+    #[test]
     fn content_key_update_requires_negotiation() {
         let handle = StreamingHandle::new();
         let publisher_keys = checked_random_keypair();
@@ -3851,72 +4872,6 @@ mod tests {
         handle
             .process_control_frame(&viewer_peer, &frame)
             .expect("valid manifest must be accepted");
-    }
-    #[test]
-    fn feedback_writes_no_snapshot_and_a_refused_frame_leaves_no_session() {
-        let directory = tempfile::tempdir().expect("snapshot directory");
-        let path = directory.path().join("sessions.norito");
-        let handle = StreamingHandle::new()
-            .with_snapshot_path(path.clone())
-            .with_snapshot_encryption_key(&SessionKey::new(vec![0x31; 32]))
-            .expect("snapshot key");
-        let peer = make_peer(&checked_random_keypair(), 13_851);
-        let hint = FeedbackHintFrame {
-            stream_id: hash_with(0x99),
-            loss_ewma_q16: 5_243,
-            latency_gradient_q16: 0,
-            observed_rtt_ms: 42,
-            report_interval_ms: 0,
-            parity_chunks: 0,
-        };
-        handle
-            .process_control_frame(&peer, &ControlFrame::FeedbackHint(hint))
-            .expect("feedback hint accepted");
-        assert!(
-            !path.exists(),
-            "a peer must not cause a durable write with each feedback frame"
-        );
-        let stranger = make_peer(&checked_random_keypair(), 13_852);
-        let update = ContentKeyUpdate {
-            content_key_id: 1,
-            gck_wrapped: vec![0; 64],
-            valid_from_segment: 0,
-        };
-        handle
-            .process_control_frame(&stranger, &ControlFrame::ContentKeyUpdate(update))
-            .expect_err("no transport keys were negotiated");
-        let sessions = handle.inner.viewer_sessions.read().expect("sessions");
-        assert!(sessions.contains_key(peer.id()) && !sessions.contains_key(stranger.id()));
-    }
-    #[test]
-    fn a_full_session_table_gives_up_only_sessions_without_keys() {
-        let keyed = || {
-            let publisher = checked_random_ed25519_keypair();
-            let suite = EncryptionSuite::X25519ChaCha20Poly1305([0x42; 32]);
-            let update = StreamingSession::new(CapabilityRole::Publisher)
-                .build_key_update([0xC7; 32], &suite, 1, 1, publisher.private_key())
-                .expect("key update");
-            let mut session = StreamingSession::new(CapabilityRole::Viewer);
-            session
-                .process_remote_key_update(&update, publisher.public_key())
-                .expect("remote key update");
-            (PeerId::new(publisher.public_key().clone()), session)
-        };
-        let unkeyed = PeerId::new(checked_random_keypair().public_key().clone());
-        let mut sessions = BTreeMap::from([keyed(), keyed()]);
-        sessions.insert(
-            unkeyed.clone(),
-            StreamingSession::new(CapabilityRole::Viewer),
-        );
-        make_session_room(&mut sessions, 4).expect("room is left");
-        assert_eq!(sessions.len(), 3);
-        make_session_room(&mut sessions, 3).expect("the unkeyed session gives way");
-        assert!(sessions.len() == 2 && !sessions.contains_key(&unkeyed));
-        assert!(matches!(
-            make_session_room(&mut sessions, 2),
-            Err(StreamingProcessError::SessionLimitExceeded { limit: 2 })
-        ));
-        assert_eq!(sessions.len(), 2);
     }
     #[test]
     fn feedback_frames_update_handle_parity() {

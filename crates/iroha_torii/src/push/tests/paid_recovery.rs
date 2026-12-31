@@ -1952,7 +1952,7 @@ async fn lost_ack_retries_one_durable_push_without_charging_again() {
     let open = || {
         PushBridge::with_dispatcher_and_limits_in(
             config.clone(),
-            Arc::new(RealPushDispatcher),
+            Arc::new(RealPushDispatcher::default()),
             test_storage_limits(1, 1),
             temp.path(),
         )
@@ -2260,7 +2260,7 @@ async fn joined_paid_expiry_restarts_under_cursor_pressure_and_delivers_once() {
     let open = || {
         PushBridge::with_dispatcher_and_limits_in(
             config.clone(),
-            Arc::new(RealPushDispatcher),
+            Arc::new(RealPushDispatcher::default()),
             test_storage_limits(1, 1),
             temp.path(),
         )

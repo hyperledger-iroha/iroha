@@ -17,7 +17,7 @@ impl<T> MerkleTree<T> {
             .map_err(|_| MerkleError::AllocationUnavailable)
     }
 
-    fn application_node_count(leaf_count: usize) -> Result<usize, MerkleError> {
+    pub(super) fn application_node_count(leaf_count: usize) -> Result<usize, MerkleError> {
         if leaf_count == 0 {
             return Ok(0);
         }

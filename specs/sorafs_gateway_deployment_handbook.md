@@ -111,14 +111,16 @@ range of at most 8 MiB and receive `206` plus `Content-Range`.
      --client-id stage-orchestrator \
      | jq .
    ```
-2. Set `STREAM_TOKEN` to the issued base64 token and `GATEWAY_KEY_HEX` to
+2. Write the issued base64 token as one line to a file that only its owner can
+   access (mode 0600) and set `STREAM_TOKEN_FILE` to its absolute path; the
+   token is never passed as an argument. Set `GATEWAY_KEY_HEX` to
    the independently verified Ed25519 public key in hex. Set `MANIFEST_ID`
    to the final manifest digest in lowercase hex. Fetch the staged payload.
    ```bash
    mkdir -p artifacts/gateway
    sorafs_fetch \
      --plan=plan.json --manifest=manifest.to \
-     --gateway-provider="name=stage-gw,provider-id=$PROVIDER_ID,gateway-key=$GATEWAY_KEY_HEX,base-url=https://stage-gw.example/,stream-token=$STREAM_TOKEN" \
+     --gateway-provider="name=stage-gw,provider-id=$PROVIDER_ID,gateway-key=$GATEWAY_KEY_HEX,base-url=https://stage-gw.example/,stream-token-file=$STREAM_TOKEN_FILE" \
      --gateway-manifest-id="$MANIFEST_ID" \
      --gateway-chunker-handle=sorafs.sf1@1.0.0 \
      --gateway-client-id=stage-orchestrator \
@@ -147,12 +149,12 @@ range of at most 8 MiB and receive `206` plus `Content-Range`.
 
 Reuse `scripts/sorafs_direct_mode_smoke.sh` for the direct-mode gate. Supply provider adverts via
 CLI or point the script to `fixtures/documentation/sorafs_direct_mode_smoke.conf` (update the manifest hash
-and stream-token entries before running):
+and `stream-token-file` entries before running):
 
 ```bash
 ./scripts/sorafs_direct_mode_smoke.sh \
   --config fixtures/documentation/sorafs_direct_mode_smoke.conf \
-  --provider name=green-1,provider-id=<hex>,gateway-key=<ed25519-public-key-hex>,base-url=https://gw-green.example/,stream-token=<base64>
+  --provider name=green-1,provider-id=<hex>,gateway-key=<ed25519-public-key-hex>,base-url=https://gw-green.example/,stream-token-file=<absolute-path-of-owner-only-token-file>
 ```
 
 The wrapper persists the scoreboard declared in
@@ -231,15 +233,16 @@ Gateway rollouts must include the shared WAF/rate pack emitted under `configs/so
 
 ### 7.1 `sorafs_fetch` gateway usage
 
-Use each provider's own hex ID, trusted gateway public key and base64 stream
-token in the `A_` and `B_` variables. Both tokens must cover the same manifest
-digest, chunker and client ID.
+Use each provider's own hex ID, trusted gateway public key and the absolute
+path of the owner-only file (mode 0600) holding its base64 stream token in the
+`A_` and `B_` variables. Both tokens must cover the same manifest digest,
+chunker and client ID.
 
 ```bash
 sorafs_fetch \
   --plan=chunk_fetch_plan.json --manifest=manifest.to \
-  --gateway-provider="name=gw-a,provider-id=$A_PROVIDER_ID,gateway-key=$A_GATEWAY_KEY_HEX,base-url=https://gw-a.example/,stream-token=$A_STREAM_TOKEN" \
-  --gateway-provider="name=gw-b,provider-id=$B_PROVIDER_ID,gateway-key=$B_GATEWAY_KEY_HEX,base-url=https://gw-b.example/,stream-token=$B_STREAM_TOKEN" \
+  --gateway-provider="name=gw-a,provider-id=$A_PROVIDER_ID,gateway-key=$A_GATEWAY_KEY_HEX,base-url=https://gw-a.example/,stream-token-file=$A_STREAM_TOKEN_FILE" \
+  --gateway-provider="name=gw-b,provider-id=$B_PROVIDER_ID,gateway-key=$B_GATEWAY_KEY_HEX,base-url=https://gw-b.example/,stream-token-file=$B_STREAM_TOKEN_FILE" \
   --gateway-manifest-id="$MANIFEST_ID" \
   --gateway-chunker-handle=sorafs.sf1@1.0.0 \
   --gateway-client-id=stage-orchestrator \

@@ -167,6 +167,30 @@ fn active_gossip_lane_ids(nexus: &Nexus, is_active: impl Fn(LaneId) -> bool) -> 
         .filter_map(|lane| is_active(lane.id).then_some(lane.id))
         .collect()
 }
+/// The Nexus projection and the active lane set that inbound gossip checks routes against.
+struct InboundNexusView {
+    /// State view generation read before the projection. A cached view's generation is
+    /// even and was read again, unchanged, after the active lane set.
+    generation: u64,
+    nexus: Nexus,
+    active_lane_ids: BTreeSet<LaneId>,
+}
+/// The latest [`InboundNexusView`] one gossiper has read from its State.
+///
+/// On a running node every writer of the view's inputs (the canonical runtime, the
+/// committed parameters, the committed header and the World) changes them inside a State
+/// publication, which holds the view generation odd and leaves it two higher. The
+/// configured baseline changes only through `&mut State`, which cannot exist while a
+/// gossiper shares the State. An unchanged even generation therefore names unchanged
+/// inputs, and the cached view is the one a new read would return.
+///
+/// A test fixture that changes those inputs after the gossiper's first admission does it
+/// inside a State publication, as a block commit does (`tests::publish_state_fixture`); one
+/// that writes them bare, or replaces the gossiper's State, runs before that admission.
+#[derive(Default)]
+struct InboundNexusCache {
+    view: parking_lot::Mutex<Option<Arc<InboundNexusView>>>,
+}
 /// Every key, including a stale one, occupies one ring position charged to ingress.
 /// Only the first position of each contiguous group owns the peer and expiry.
 #[derive(Debug, Clone)]
@@ -443,6 +467,8 @@ pub struct TransactionGossiper {
     dataspace_cfg: DataspaceGossip,
     public_seed: GossipTargetSeed,
     restricted_seed: GossipTargetSeed,
+    /// Route-check view of the latest State publication that inbound admission has read.
+    inbound_nexus: InboundNexusCache,
 }
 impl TransactionGossiper {
     /// Start the sole gossip worker, retaining each physical operation until return.
@@ -534,6 +560,7 @@ impl TransactionGossiper {
             dataspace_cfg,
             public_seed,
             restricted_seed,
+            inbound_nexus: InboundNexusCache::default(),
         }
     }
     fn deferred_index(&self) -> usize {
@@ -1689,6 +1716,33 @@ impl TransactionGossiper {
         );
         true
     }
+    /// The Nexus projection and active lane set for one inbound batch's route checks.
+    ///
+    /// One view serves every batch admitted between two State publications. A view read
+    /// while a publication was in progress serves that batch only.
+    fn inbound_nexus_view(&self) -> Arc<InboundNexusView> {
+        let state = self.state.as_ref();
+        let generation = state.state_view_generation();
+        let mut cached = self.inbound_nexus.view.lock();
+        if let Some(view) = cached.as_ref()
+            && view.generation == generation
+        {
+            return Arc::clone(view);
+        }
+        let nexus = state.nexus_snapshot();
+        let active_lane_ids =
+            active_gossip_lane_ids(&nexus, |lane| state.is_lane_active_for_authority(lane));
+        let view = Arc::new(InboundNexusView {
+            generation,
+            nexus,
+            active_lane_ids,
+        });
+        if crate::state::is_stable_state_view_generation(generation, state.state_view_generation())
+        {
+            *cached = Some(Arc::clone(&view));
+        }
+        view
+    }
     /// Admit one inbound gossip batch, then republish the queue's TEU backlog gauges once.
     ///
     /// Each admission defers that republish to this batch boundary; nothing admission
@@ -1816,10 +1870,11 @@ impl TransactionGossiper {
                 "transaction gossip plan/tx length mismatch; dropping entries with missing metadata"
             );
         }
-        let nexus = self.state.nexus_snapshot();
-        let lane_catalog = nexus.lane_catalog.clone();
-        let dataspace_catalog = nexus.dataspace_catalog.clone();
-        let lane_config = nexus.lane_config.clone();
+        let nexus_view = self.inbound_nexus_view();
+        let lane_catalog = &nexus_view.nexus.lane_catalog;
+        let dataspace_catalog = &nexus_view.nexus.dataspace_catalog;
+        let lane_config = &nexus_view.nexus.lane_config;
+        let active_lane_ids = &nexus_view.active_lane_ids;
         let parameters = self.state.transaction_admission_parameters();
         let crypto_policy = parameters.require_crypto_policy().map_err(|_| {
             ExecutionDeferred::from(ivm::error::ExecutionDeferral::CryptoAdmissionPolicyUnavailable)
@@ -1837,8 +1892,6 @@ impl TransactionGossiper {
         let committed_transactions = state.transactions.view();
         let ed25519_batch_cap = self.state.installed_pipeline().signature_batch_max_ed25519;
         let stateless_cache_cap = self.state.installed_pipeline().stateless_cache_cap;
-        let active_lane_ids =
-            active_gossip_lane_ids(&nexus, |lane| state.is_lane_active_for_authority(lane));
         let mut materialized = Vec::with_capacity(batch_txs);
         for (idx, tx) in txs.iter().enumerate() {
             let Some(route) = routes.get(idx).copied() else {
@@ -1892,7 +1945,7 @@ impl TransactionGossiper {
                 continue;
             }
             if let Err(reason) =
-                validate_route(&lane_catalog, &dataspace_catalog, &active_lane_ids, route)
+                validate_route(lane_catalog, dataspace_catalog, active_lane_ids, route)
             {
                 iroha_logger::warn!(
                     lane_id = %route.lane_id,
@@ -1913,9 +1966,9 @@ impl TransactionGossiper {
                 continue;
             }
             if let Err(reason) = validate_advertised_routing_plan(
-                &lane_catalog,
-                &dataspace_catalog,
-                &active_lane_ids,
+                lane_catalog,
+                dataspace_catalog,
+                active_lane_ids,
                 plan,
             ) {
                 iroha_logger::warn!(
@@ -1936,7 +1989,7 @@ impl TransactionGossiper {
                 );
                 continue;
             }
-            let expected_plane = dataspace_plane(&lane_config, route.dataspace_id).or({
+            let expected_plane = dataspace_plane(lane_config, route.dataspace_id).or({
                 if self.dataspace_cfg.drop_unknown_dataspace {
                     None
                 } else {
@@ -3303,6 +3356,26 @@ mod tests {
         parameters.commit();
         world
     }
+    /// Run a fixture's writes to committed State the way a block commit publishes them:
+    /// under the State writer, inside one State publication.
+    ///
+    /// A fixture that changes committed State after a gossiper's first admission goes
+    /// through here, so that the gossiper reads a new Nexus view as it does on a node. The
+    /// writes must not read a State view: views wait for the publication to end.
+    pub(super) fn publish_state_fixture<R>(state: &State, write: impl FnOnce() -> R) -> R {
+        let before = state.state_view_generation();
+        let written = state.with_held_view_publication_for_reader_test(|_| write());
+        assert_eq!(
+            state.state_view_generation(),
+            before + 2,
+            "a State publication ends every view read before it"
+        );
+        written
+    }
+    /// The Nexus view the gossiper keeps for its inbound route checks, if it has read one.
+    fn cached_inbound_view(gossiper: &TransactionGossiper) -> Option<Arc<InboundNexusView>> {
+        gossiper.inbound_nexus.view.lock().clone()
+    }
     fn install_active_single_lane_nexus(state: &State) {
         let lane_catalog = LaneCatalog::new(
             NonZeroU32::new(1).expect("non-zero lane count"),
@@ -3734,6 +3807,7 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             dataspace_cfg: DataspaceGossip::default(),
             public_seed: GossipTargetSeed::new(0xBEEF_0001, Duration::from_secs(1), now),
             restricted_seed: GossipTargetSeed::new(0xBEEF_0002, Duration::from_secs(1), now),
+            inbound_nexus: InboundNexusCache::default(),
         }
     }
     #[test]
@@ -4358,6 +4432,7 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             dataspace_cfg: DataspaceGossip::default(),
             public_seed: GossipTargetSeed::new(0xBEEF_0001, Duration::from_secs(1), now),
             restricted_seed: GossipTargetSeed::new(0xBEEF_0002, Duration::from_secs(1), now),
+            inbound_nexus: InboundNexusCache::default(),
         };
         gossiper.release_deferred_gossip();
         gossiper.defer_gossip([incarnation]);
@@ -4573,6 +4648,7 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             dataspace_cfg: DataspaceGossip::default(),
             public_seed: GossipTargetSeed::new(0xBEEF_0001, Duration::from_secs(1), now),
             restricted_seed: GossipTargetSeed::new(0xBEEF_0002, Duration::from_secs(1), now),
+            inbound_nexus: InboundNexusCache::default(),
         };
         assert!(gossiper.gossip_backpressure_active(now, u64::MAX));
         let cooldown = gossiper.backpressure_cooldown();
@@ -5151,6 +5227,7 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             dataspace_cfg: DataspaceGossip::default(),
             public_seed: GossipTargetSeed::new(0xBEEF_0001, Duration::from_secs(1), now),
             restricted_seed: GossipTargetSeed::new(0xBEEF_0002, Duration::from_secs(1), now),
+            inbound_nexus: InboundNexusCache::default(),
         };
         let (invalid_signed, _) = build_transaction("invalid");
         let (valid_signed, _) = build_transaction("valid");
@@ -5593,6 +5670,142 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
         assert_eq!(gossiper.queue.queued_len(), 0);
     }
     #[test]
+    fn inbound_batches_between_publications_share_one_nexus_view() {
+        let gossiper = closed_test_gossiper(NonZeroU32::new(1).expect("nonzero resend ticks"));
+        assert!(cached_inbound_view(&gossiper).is_none());
+        let route = GossipRoute {
+            lane_id: LaneId::SINGLE,
+            dataspace_id: DataSpaceId::UNIVERSAL,
+        };
+        let admit = |message: &str| {
+            let (signed, _) = build_transaction(message);
+            gossiper.handle_transaction_gossip(Arc::new(TransactionGossip {
+                txs: vec![signed.into()],
+                routes: vec![route],
+                plans: vec![default_plan()],
+                plane: GossipPlane::Public,
+            }));
+        };
+        admit("one view a");
+        let first = cached_inbound_view(&gossiper).expect("an admission keeps the view it read");
+        assert_eq!(first.generation, gossiper.state.state_view_generation());
+        assert!(first.active_lane_ids.contains(&LaneId::SINGLE));
+        admit("one view b");
+        admit("one view c");
+        assert_eq!(gossiper.queue.queued_len(), 3);
+        let third = cached_inbound_view(&gossiper).expect("the view is kept");
+        assert!(
+            Arc::ptr_eq(&first, &third),
+            "batches admitted at one State publication read one projection"
+        );
+
+        // Any State publication ends the view's use, here one that changes nothing.
+        publish_state_fixture(&gossiper.state, || {});
+        assert_ne!(first.generation, gossiper.state.state_view_generation());
+        // The next batch reads the projection again; its unknown route stops it there.
+        let unknown = GossipRoute {
+            lane_id: LaneId::new(9),
+            dataspace_id: DataSpaceId::new(9),
+        };
+        let (signed, _) = build_transaction("unknown route after a publication");
+        gossiper.handle_transaction_gossip(Arc::new(TransactionGossip {
+            txs: vec![signed.into()],
+            routes: vec![unknown],
+            plans: vec![plan_for_route(unknown)],
+            plane: GossipPlane::Public,
+        }));
+        assert_eq!(gossiper.queue.queued_len(), 3);
+        let after = cached_inbound_view(&gossiper).expect("the new view is kept");
+        assert!(!Arc::ptr_eq(&first, &after));
+        assert_eq!(after.generation, gossiper.state.state_view_generation());
+        assert!(Arc::ptr_eq(&after, &gossiper.inbound_nexus_view()));
+    }
+    #[test]
+    fn committed_blocks_refresh_inbound_lane_activity() {
+        let gossiper = closed_test_gossiper(NonZeroU32::new(1).expect("nonzero resend ticks"));
+        // An autoscale lane created at height 7: inactive until the committed
+        // lane-authority height reaches 7.
+        let lane = LaneId::new(1);
+        let mut autoscale_lane = iroha_data_model::nexus::LaneConfig {
+            id: lane,
+            alias: "elastic-lane-1".to_string(),
+            dataspace_id: DataSpaceId::UNIVERSAL,
+            visibility: iroha_data_model::nexus::LaneVisibility::Public,
+            ..iroha_data_model::nexus::LaneConfig::default()
+        };
+        autoscale_lane.metadata.insert(
+            iroha_data_model::nexus::AUTOSCALE_META_MANAGED.to_string(),
+            "true".to_string(),
+        );
+        autoscale_lane.metadata.insert(
+            iroha_data_model::nexus::AUTOSCALE_META_CREATED_HEIGHT.to_string(),
+            "7".to_string(),
+        );
+        crate::state::attach_synthetic_autoscale_committee_for_test(&mut autoscale_lane);
+        let lane_catalog = LaneCatalog::new(
+            core::num::NonZeroU32::new(2).expect("nonzero lanes"),
+            vec![
+                iroha_data_model::nexus::LaneConfig::default(),
+                autoscale_lane,
+            ],
+        )
+        .expect("future-created autoscale lane catalog");
+        let mut nexus = iroha_config::parameters::actual::Nexus {
+            lane_config: LaneGeometry::from_catalog(&lane_catalog),
+            lane_catalog,
+            ..iroha_config::parameters::actual::Nexus::default()
+        };
+        nexus.autoscale.enabled = true;
+        nexus.autoscale.min_lane_id = NonZeroU32::new(1).expect("nonzero min lanes");
+        nexus.autoscale.max_lane_id_exclusive = NonZeroU32::new(2).expect("nonzero max lanes");
+        gossiper
+            .state
+            .install_synthetic_routing_snapshot_for_testing(nexus);
+        let route = GossipRoute {
+            lane_id: lane,
+            dataspace_id: DataSpaceId::UNIVERSAL,
+        };
+        for message in [
+            "before the creation height a",
+            "before the creation height b",
+        ] {
+            let (signed, _) = build_transaction(message);
+            gossiper.handle_transaction_gossip(Arc::new(TransactionGossip {
+                txs: vec![signed.into()],
+                routes: vec![route],
+                plans: vec![plan_for_route(route)],
+                plane: GossipPlane::Public,
+            }));
+        }
+        assert_eq!(gossiper.queue.queued_len(), 0);
+        let before = cached_inbound_view(&gossiper).expect("an admission keeps the view it read");
+        assert!(!before.active_lane_ids.contains(&lane));
+        assert!(
+            Arc::ptr_eq(&before, &gossiper.inbound_nexus_view()),
+            "both batches read one projection"
+        );
+
+        // Every appended header is one State publication.
+        for height in 1..=7 {
+            gossiper.state.append_committed_block_header_for_tests(
+                iroha_data_model::block::BlockHeader::new(
+                    std::num::NonZeroU64::new(height).expect("fixture height"),
+                    None,
+                    None,
+                    0,
+                    0,
+                ),
+            );
+        }
+        let view = gossiper.inbound_nexus_view();
+        assert!(!Arc::ptr_eq(&before, &view));
+        assert!(
+            view.active_lane_ids.contains(&lane),
+            "the view read after the committed blocks holds the lane active at height 7"
+        );
+        assert_eq!(view.generation, gossiper.state.state_view_generation());
+    }
+    #[test]
     fn known_duplicate_gossip_drop_does_not_materialize_entrypoint() {
         let gossiper = closed_test_gossiper(NonZeroU32::new(1).expect("nonzero resend ticks"));
         let (signed, accepted) = build_transaction("lazy-known-duplicate");
@@ -5667,12 +5880,16 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
         assert_eq!(gossiper.queue.queued_len(), 0);
         assert_eq!(message.payload().txs[0].hash(), Some(hash));
         assert!(Arc::ptr_eq(&payload, &message.payload().txs[0].payload()));
-        let mut parameters = crate::state::parameter_cell_block_for_testing(&gossiper.state.world)
-            .expect("admitted parameter-only fixture block");
-        // Restore the same complete owner, including its committed fee policy.
-        // Restoring only crypto/metadata would leave ordinary admission uninitialized.
-        *parameters.get_mut() = original_parameters.clone();
-        parameters.commit();
+        // The policy arrives between two admissions, published as a block commit publishes it.
+        publish_state_fixture(&gossiper.state, || {
+            let mut parameters =
+                crate::state::parameter_cell_block_for_testing(&gossiper.state.world)
+                    .expect("admitted parameter-only fixture block");
+            // Restore the same complete owner, including its committed fee policy.
+            // Restoring only crypto/metadata would leave ordinary admission uninitialized.
+            *parameters.get_mut() = original_parameters.clone();
+            parameters.commit();
+        });
         assert_eq!(
             gossiper.state.world.parameters.view().get(),
             &original_parameters
@@ -6250,6 +6467,7 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             dataspace_cfg: DataspaceGossip::default(),
             public_seed: GossipTargetSeed::new(0xBEEF_0001, Duration::from_secs(1), now),
             restricted_seed: GossipTargetSeed::new(0xBEEF_0002, Duration::from_secs(1), now),
+            inbound_nexus: InboundNexusCache::default(),
         };
         gossiper.handle_transaction_gossip(Arc::new(TransactionGossip {
             txs: vec![known_signed.into()],
@@ -6354,6 +6572,7 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             dataspace_cfg: DataspaceGossip::default(),
             public_seed: GossipTargetSeed::new(0xBEEF_0001, Duration::from_secs(1), now),
             restricted_seed: GossipTargetSeed::new(0xBEEF_0002, Duration::from_secs(1), now),
+            inbound_nexus: InboundNexusCache::default(),
         };
         let (signed, accepted) = build_transaction("route-mismatch");
         // Establish successful admission and local routing before exercising

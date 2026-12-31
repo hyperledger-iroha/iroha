@@ -204,7 +204,7 @@ impl NativeGlobalAvailability {
     ) -> Result<bool, Attempt<ChainReadError>> {
         let start = AuthenticatedExecutionIdentity::tip(tip);
         let (reached, trace) = walk(view, start, owner.height(), rung_distance(tip.height()))?;
-        let inherited = cfg!(all(test, sumeragi_core_mutation = "HC1114"))
+        let inherited = cfg!(all(test, sumeragi_core_mutation = "HC1116"))
             || (owner.root_scope() == tip.root_scope()
                 && AuthenticatedExecutionIdentity::of(&reached)
                     == AuthenticatedExecutionIdentity::tip(owner));

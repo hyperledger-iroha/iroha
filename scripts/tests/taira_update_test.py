@@ -1396,7 +1396,8 @@ class CoordinatorTests(unittest.TestCase):
         props = {'ActiveState': 'active', 'SubState': 'running', 'ControlPID': '0',
                  'MainPID': '42', 'InvocationID': 'a' * 32, 'NRestarts': '0'}
         recorded = [dict(role=role, public=dict(height=201), systemd=dict(props),
-                         unit_stamp=[1], config_stamp=[2], executable=str(guest.PREVIOUS_DAEMON),
+                         unit_stamp=[1, 2, 0o100600, 0, 0, 1, 3, 4, 5], config_stamp=[2],
+                         executable=str(guest.PREVIOUS_DAEMON),
                          state_root_identity=[3, 4], current_target='installed') for role in guest.ROLES]
         fresh = copy.deepcopy(recorded[0])
         fresh['public']['height'] = 220
@@ -1416,7 +1417,14 @@ class CoordinatorTests(unittest.TestCase):
             observe.assert_called_once_with(plan['units'][0], expected_commit=guest.OLD, minimum_height=201)
             prefix.assert_called_once_with(guest.ROLES[0], checkpoints[0]['kura_tip'])
             barrier.assert_called_once_with(fresh, prior=checkpoints[0])
-            for wrong in (dict(config_stamp=[3]), dict(unit_stamp=[2]), dict(executable='/other'),
+            # A rollback writes the same unit again, as a new file.
+            restored = dict(fresh, unit_stamp=[1, 9, 0o100600, 0, 0, 1, 3, 8, 8])
+            observe.return_value = restored
+            self.assertEqual(guest.bind_completed_cohort(*args), [restored, *recorded[1:]])
+            for wrong in (dict(config_stamp=[3]), dict(executable='/other'),
+                          dict(unit_stamp=[1, 2, 0o100644, 0, 0, 1, 3, 4, 5]),
+                          dict(unit_stamp=[1, 2, 0o100600, 7, 0, 1, 3, 4, 5]),
+                          dict(unit_stamp=[1, 2, 0o100600, 0, 0, 1, 6, 4, 5]),
                           dict(systemd=dict(props, InvocationID='c' * 32))):
                 observe.return_value = dict(fresh, **wrong)
                 with self.subTest(wrong=wrong), self.assertRaises(RuntimeError):
@@ -1679,6 +1687,21 @@ class CoordinatorTests(unittest.TestCase):
                 records['config-retirement-' + stage + '.json'] = report
                 return report
             stack.enter_context(patch.object(guest, 'retire_validator_configs', side_effect=retire_configs))
+            def convert_records(action, paths):
+                events.append('safety-records-' + action)
+                self.assertEqual(len(paths), 4)
+                self.assertNotIn('start-intent.json', records)
+                if action == 'check':
+                    self.assertNotIn('stop-all', events)
+                    self.assertEqual([str(path) for path in paths], [
+                        row['staged_path'] for row in records['config-retirement-prepared.json']['rows']])
+                else:
+                    self.assertIn('stopped-owner-maintenance', events)
+                    self.assertEqual(paths, [guest.retained_config(role) for role in guest.ROLES])
+                if failure == 'safety-records-' + action:
+                    raise RuntimeError('native safety record conversion refused')
+                return [{'role': role, 'records': 8, 'replaced': 8} for role in guest.ROLES]
+            stack.enter_context(patch.object(guest, 'convert_safety_records', side_effect=convert_records))
             stack.enter_context(patch.object(guest, 'observe', side_effect=observe))
             def observing_owner():
                 self.assertIn('start', events)
@@ -1883,8 +1906,67 @@ class CoordinatorTests(unittest.TestCase):
                 for row in plan['units']:
                     self.assertEqual(units[row['role']], base64.b64decode(row['before']))
 
+    def test_unreadable_safety_records_are_found_while_the_old_validators_run(self):
+        events, records, units, plan = self.simulate('safety-records-check')
+        for event in ('stop-all', 'safety-records-convert', 'safety-records-undo', 'start'):
+            self.assertNotIn(event, events)
+        self.assertNotIn('stop-intent.json', records)
+        for row in plan['units']:
+            self.assertEqual(units[row['role']], base64.b64decode(row['before']))
+
+    def test_safety_records_convert_last_before_the_start_and_return_on_failure(self):
+        events, records, _, _ = self.simulate()
+        converted = events.index('safety-records-convert')
+        self.assertLess(events.index('safety-records-check'), events.index('stop-all'))
+        self.assertLess(events.index('daemon-reload'), converted)
+        self.assertLess(converted, events.index('start'))
+        self.assertNotIn('safety-records-undo', events)
+
+        events, records, units, plan = self.simulate('safety-records-convert')
+        self.assertNotIn('start', events)
+        self.assertNotIn('start-intent.json', records)
+        self.assertLess(events.index('safety-records-convert'), events.index('safety-records-undo'))
+        self.assertLess(events.index('safety-records-undo'), events.index('config-retirement-restore'))
+        self.assertEqual(len(records['rollback.json']['safety_records_restored']), 4)
+        for row in plan['units']:
+            self.assertEqual(units[row['role']], base64.b64decode(row['before']))
+        # A failure before the conversion has nothing to undo.
+        self.assertNotIn('safety-records-undo', self.simulate('partial-install')[0])
+
+    def test_safety_record_calls_name_the_seat_and_undo_only_what_has_a_receipt(self):
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            attempt, calls, records = Path(directory), [], {}
+            configs = [Path('/config') / role for role in guest.ROLES]
+            report = {'value': b'{"records":8,"replaced":8}\n'}
+            def native(argv, **kwargs):
+                calls.append((list(map(str, argv)), kwargs['name']))
+                return report['value']
+            stack.enter_context(patch.object(guest, 'ATTEMPT', attempt))
+            stack.enter_context(patch.object(guest, 'command', side_effect=native))
+            stack.enter_context(patch.object(guest, 'record', side_effect=records.__setitem__))
+            guest.convert_safety_records('check', configs)
+            self.assertNotIn('--receipt', calls[0][0])
+            calls.clear()
+            guest.convert_safety_records('convert', configs)
+            for (argv, name), role, config in zip(calls, guest.ROLES, configs, strict=True):
+                self.assertEqual(argv, [
+                    str(guest.DAEMON), 'signing-records', 'layout', 'convert', '--config', str(config),
+                    '--receipt', str(attempt / f'safety-records-{role}.receipt')])
+                self.assertEqual(name, 'safety-records-convert-' + role)
+            calls.clear()
+            (attempt / f'safety-records-{guest.ROLES[0]}.receipt').touch()
+            rows = guest.convert_safety_records('undo', configs)
+            self.assertEqual([row['role'] for row in rows], [guest.ROLES[0]])
+            self.assertEqual(len(calls), 1)
+            for bad in (b'', b'[]', b'{"records":0,"replaced":0}', b'{"records":1,"replaced":2}',
+                        b'{"records":true,"replaced":0}', b'{"records":1}'):
+                report['value'] = bad
+                with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                    guest.convert_safety_records('check', configs)
+
     def test_failed_start_retains_candidate_configs_and_never_restores_old_configuration(self):
         events, records, _, _ = self.simulate('start')
+        self.assertNotIn('safety-records-undo', events)
         self.assertIn('start-intent.json', records)
         self.assertIn('failed-start-stop', events)
         self.assertNotIn('config-retirement-restore', events)
@@ -2756,7 +2838,7 @@ class ConfigRetirementReceiptTests(unittest.TestCase):
                                            '--request-fd', str(fd)])
                     self.assertEqual(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE, os.O_RDONLY)
                     request = json.loads(os.read(fd, 16384))
-                    self.assertEqual(request, {'schema': 'taira.validator-config-retirement.request.v1',
+                    self.assertEqual(request, {'schema': 'taira.validator-config-retirement.request.v2',
                                               'operation_directory': directory, 'owner': owner})
                     return b'private-malformed-body' if malformed else json.dumps(self.prepared).encode()
                 with patch.object(guest, 'command', side_effect=command) as native:
@@ -3664,6 +3746,140 @@ class ArtifactPreparationPhaseTests(unittest.TestCase):
                 self.assertFalse(kagami.exists())
 
 
+class RetainedKuraEvidenceTests(unittest.TestCase):
+    """Only the public 2536 predecessor pins are real. Receipts and stamps stay in memory."""
+    def setUp(self):
+        self.plan = plan_for(value=current_deployment())
+        self.d = d = self.plan['deployment']
+        d['network_id'] = self.plan['network_id'] = 'hash:2536F59628AD89451C8B54A43AD37D59C7A002381D38041A682624624FFAEE5B#21F5'
+        commit = 'ffabf65e9a909f73d8d4c4fc6b230695ca48f27d'
+        op = 'update-ae5e0ac86c9a4013859513cd82bc457f'
+        d['current'].update(commit=commit, attempt_name=op,
+            local_plan_sha256='a145e2c5fc40fa7e13a48b6fe148f0c0d57d006a3aa6084bbbf3b9e69ad46699',
+            daemon=f"{d['runtime_root']}/release-{commit}-{op}/bin/iroha3d_taira")
+        self.guest = fresh_guest()
+        self.pins = self.guest.retained_kura_pins(d)
+        identity = dict(commit=commit, network_id=d['network_id'])
+        self.stamps, self.records = {}, {
+            'intent.json': dict(identity, operation=op, schema=d['current']['plan_schema'],
+                                deployment=copy.deepcopy(d), units=[dict(role=r) for r in d['roles']]),
+            'result.json': dict(identity, schema=d['current']['result_schema'], runtime_update_complete=True,
+                                state_preserved=True, retained_native_state_verified=True),
+            'after.json': [],
+        }
+        for stage in ('prepared', 'installed'):
+            self.records['config-retirement-' + stage + '.json'] = dict(
+                schema=f'taira.validator-config-retirement.{stage}.v1', operation=op,
+                source_commit=commit, network_id=d['network_id'], rows=[])
+        for i, role in enumerate(d['roles']):
+            path = Path(d['config_root']) / role / 'releases' / d['config_release'] / 'config' / d['config_filename']
+            old = [1, i+1, stat.S_IFREG | 0o600, 0, 0, 1, 120, 5, 6]
+            staged = [1, i+9, *old[2:]]
+            final = old if i == 0 else [*staged[:-1], 8]
+            self.stamps[path] = final.copy()
+            self.records['after.json'].append(dict(role=role, public=identity, config_stamp=final.copy()))
+            common = dict(role=role, source_path=str(path),
+                          staged_path=str(path.with_name(f'.{path.name}.{op}.retirement-next')),
+                          original_path=str(path.with_name(f'.{path.name}.{op}.retirement-original')),
+                          before_stamp=old, staged_stamp=staged, changed=i != 0,
+                          source_sha256='1'*64, output_sha256=('1' if i == 0 else '2')*64)
+            self.records['config-retirement-prepared.json']['rows'].append(copy.deepcopy(common))
+            self.records['config-retirement-installed.json']['rows'].append(dict(common, installed_stamp=final))
+        self.free = 16 * 1024**3
+        capacity = self.guest.load_capacity(self.plan, CAPACITY_SOURCE)
+        capacity['inspect_filesystem'] = lambda p: dict(
+            device=1, anchor=str(p), fragment_bytes=4096, available_bytes=self.free,
+            available_inodes=100000)
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(self.guest, 'load_capacity', return_value=capacity))
+        stack.enter_context(patch.object(self.guest, 'stamp', side_effect=self.stamp))
+        self.reader = stack.enter_context(patch.object(
+            self.guest, 'retained_public_record', side_effect=self.record))
+
+    def stamp(self, path, directory=False):
+        return [] if directory else self.stamps[path]
+
+    def record(self, directory, name, digest):
+        self.assertEqual(digest, self.pins[name])
+        self.assertEqual(directory, Path(self.d['runtime_root']) / self.d['current']['attempt_name'])
+        return self.records[name]
+
+    def test_zero_growth_keeps_all_paths_headroom_and_replay(self):
+        for phase in ('prepare', 'apply'):
+            plan = dict(self.plan)
+            if phase == 'prepare':
+                plan['schema'] = 'taira.update-artifact-preparation.v1'
+            admission = self.guest.storage_capacity(plan, CAPACITY_SOURCE, phase)
+            self.assertEqual(admission['retained_kura_sha256'], self.pins)
+            growth = runner.validate_kura_growth(plan, admission)
+            self.assertEqual(len(growth), 4)
+            self.assertTrue(all(r['bytes'] == 0 for r in growth))
+            self.assertEqual(len(set(r['path'] for r in growth)), 4)
+            self.assertTrue(any(row['bytes'] >= 2*1024**3 and row['label'] == 'guest filesystem headroom'
+                                for row in admission['guest_plan']['allocations']))
+            del admission['retained_kura_sha256']
+            with self.assertRaisesRegex(RuntimeError, 'proof differs'):
+                runner.validate_kura_growth(plan, admission)
+        self.assertEqual(self.reader.call_count, 10)
+        replay = {Path('storage/ledger'): [1, 1, stat.S_IFREG, 0, 0, 1, 8*1024**3]}
+        with self.assertRaisesRegex(RuntimeError, 'insufficient guest capacity'):
+            self.guest.storage_capacity(self.plan, CAPACITY_SOURCE, 'apply', replay=replay)
+        self.free = 2*1024**3
+        with self.assertRaisesRegex(RuntimeError, 'insufficient guest capacity'):
+            self.guest.storage_capacity(self.plan, CAPACITY_SOURCE, 'prepare')
+
+    def test_different_predecessors_keep_full_growth(self):
+        for entry, key in [(self.d, 'network_id'), (self.d['current'], 'commit'),
+                           (self.d['current'], 'kind'), (self.d['current'], 'attempt_name')]:
+            with patch.dict(entry, {key: 'different'}):
+                self.assertIsNone(self.guest.verify_retained_kura(self.d))
+                with self.assertRaisesRegex(RuntimeError, 'insufficient guest capacity'):
+                    self.guest.storage_capacity(self.plan, CAPACITY_SOURCE, 'prepare')
+                with self.assertRaisesRegex(RuntimeError, 'unexpected retained Kura evidence'):
+                    self.guest.kura_growth_allocations(self.plan, verified=self.pins)
+        self.reader.assert_not_called()
+
+    def test_exact_predecessor_refuses_inconsistent_proofs_or_metadata(self):
+        installed = self.records['config-retirement-installed.json']
+        prepared = self.records['config-retirement-prepared.json']
+        after = self.records['after.json']
+        for target, field, bad in [
+                (self.d['current'], 'local_plan_sha256', '0'*64),
+                (self.d, 'state_root', '/wrong'),
+                (self.records['result.json'], 'state_preserved', False),
+                (installed, 'source_commit', '0'*40), (prepared, 'operation', 'wrong'),
+                (installed, 'rows', installed['rows'][::-1]),
+                (installed['rows'][0], 'installed_stamp', after[1]['config_stamp']),
+                (prepared['rows'][1], 'source_path', '/wrong'),
+                (after[2], 'role', after[1]['role']), (after[3], 'public', dict(commit='wrong')),
+                (self.stamps, next(iter(self.stamps)), [1]*9)]:
+            with self.subTest(field=field), patch.dict(target, {field: bad}), self.assertRaises(RuntimeError):
+                self.guest.verify_retained_kura(self.d)
+        real = fresh_guest()
+        with patch.object(real, 'stamp', return_value=[1, 1, 1, 1, 1, 1, 2]), \
+             patch.object(Path, 'read_bytes', return_value=b'{}'), self.assertRaisesRegex(RuntimeError, 'digest'):
+            real.verify_retained_kura(self.d)
+
+    def test_generated_transfer_rechecks_receipts_and_current_stamps_under_lock(self):
+        admission = self.guest.storage_capacity(self.plan, CAPACITY_SOURCE, 'prepare')
+        source = runner.transfer_code('iroha3d_taira', True, self.plan, admission)
+        guard = runner.transfer_kura_check(self.plan)
+        self.assertLess(source.index('fcntl.flock('), source.index(guard))
+        self.assertLess(source.index(guard), source.index('capacity_source='))
+        self.assertLess(len(runner.retry.ovh_validator_command(source).encode()), 128*1024)
+        # Run just the generated verifier. Keep all filesystem and receipt inputs synthetic.
+        tree = ast.parse(guard)
+        namespace = {'Path': Path, 'stat': stat}
+        exec(compile(ast.Module(body=tree.body[:-1], type_ignores=[]), '<helpers>', 'exec'), namespace)
+        namespace.update(stamp=self.stamp, retained_public_record=self.record)
+        verify = compile(ast.Module(body=tree.body[-1:], type_ignores=[]), '<recheck>', 'exec')
+        exec(verify, namespace)
+        self.stamps[next(iter(self.stamps))][-1] += 1
+        with self.assertRaisesRegex(RuntimeError, 'installed configuration differs'):
+            exec(verify, namespace)
+
+
 class StorageAdmissionTests(unittest.TestCase):
     def setUp(self):
         self.plan = plan_for(value=current_deployment())
@@ -3783,7 +3999,7 @@ class StorageAdmissionTests(unittest.TestCase):
         for layout in ('storage/kura', 'storage'):
             deployment = dict(self.plan['deployment'], kura_hash_journal=layout + '/blocks/canonical/blocks.hashes')
             expected = [dict(path=f'/var/lib/taira/{role}/{layout}/blocks/canonical',
-                             label='Kura growth ' + role, bytes=1024**3, inodes=0)
+                             label='Kura growth ' + role, bytes=4 * 1024**3, inodes=0)
                         for role in deployment['roles']]
             for phase, schema in (('prepare', 'taira.update-artifact-preparation.v1'),
                                   ('prepare', self.plan['schema']), ('apply', self.plan['schema'])):
@@ -3799,7 +4015,7 @@ class StorageAdmissionTests(unittest.TestCase):
         devices = {row['path']: index for index, row in
                    enumerate(runner.kura_growth_allocations(self.plan), start=2)}
         for phase in ('prepare', 'apply'):
-            for shared, threshold in ((True, 6 * 1024**3), (False, 3 * 1024**3)):
+            for shared, threshold in ((True, 18 * 1024**3), (False, 6 * 1024**3)):
                 def inspect(path):
                     if str(path) in devices:
                         return self.filesystem(path, device=2 if shared else devices[str(path)], free=free)

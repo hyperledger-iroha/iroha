@@ -73,7 +73,8 @@ pub(super) fn run(args: Vec<String>) -> Result<(), String> {
     let mut manifest_hash = None;
     let mut output = None;
     for arg in &args {
-        let (key, value) = arg.split_once('=').ok_or("expected --option=value")?;
+        // A word that is not an option is never shown, also when it contains `=`.
+        let (key, value) = super::option_key_value(arg).ok_or("expected --option=value")?;
         match key {
             "--gateway" if bases.len() < 16 => {
                 let url = Url::parse(value).map_err(|e| e.to_string())?;

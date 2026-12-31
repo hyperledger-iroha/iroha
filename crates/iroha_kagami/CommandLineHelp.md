@@ -294,7 +294,7 @@ Generate a developer network bundle without starting validators
 
 * `-s`, `--seed <SEED>` — Optional UTF-8 seed for deterministic development keys.
 
-   Omit this option to generate independent keys from operating-system entropy.
+   Keys derived from a seed are deterministic and for local development only: anyone who knows the seed can derive them. Omit this option to generate independent keys from operating-system entropy.
 * `--chain-id <CHAIN_ID>` — Canonical developer chain identifier written into genesis, peer configs, and the client config. Public chain identities are rejected
 
   Default value: `00000000-0000-0000-0000-000000000000`
@@ -746,7 +746,7 @@ Generate validator-only Docker Compose from a prepared bundle or explicit dev se
    Must be an exact Sumeragi `3f + 1` committee in the range 4..=31.
 * `-s`, `--seed <SEED>` — Enable deterministic development mode with this UTF-8 validator seed.
 
-   When omitted, `--config-dir` must be an authoritative prepared bundle containing `peerN.toml`, signed genesis, verifier-key, and exact-hash files. Production workflows should omit this option so Compose cannot generate identities that diverge from genesis.
+   When omitted, `--config-dir` must be an authoritative prepared bundle containing `peerN.toml`, signed genesis, verifier-key, and exact-hash files. Production workflows should omit this option so Compose cannot generate identities that diverge from genesis. Keys derived from a seed are deterministic and for local development only: anyone who knows the seed can derive them.
 * `-H`, `--healthcheck` — Includes a healthcheck for every service in the configuration.
 
    Healthchecks use predefined settings.
@@ -824,9 +824,9 @@ Generate a Sora network bundle without starting validators
 
   Default value: `4`
 * `--taira-max-validators <COUNT>` — Sign a future global election ceiling for fresh Taira genesis (4, 7, …, 31). Taira still starts with four validators. Defaults to four
-* `-s`, `--seed <SEED>` — Optional UTF-8 seed for deterministic keys.
+* `--seed-file <PATH>` — Absolute path of an owner-only file holding the UTF-8 seed for deterministic keys.
 
-   Omit this option to generate independent keys from operating-system entropy.
+   The file holds one line of text and only its owner may access it (mode 0600 or 0400). The seed is never accepted as an argument value. Omit this option to generate independent keys from operating-system entropy.
 * `--chain-id <CHAIN_ID>` — Canonical chain identifier written into genesis, peer configs, and the client config
 
   Default value: `00000000-0000-0000-0000-000000000000`
@@ -889,9 +889,9 @@ Generate cryptographic key pairs and optional validator Proofs-of-Possession
 
   Possible values: `ed25519`, `secp256k1`, `ml-dsa`, `ml-dsa-87`, `aigis-sig2-sm3`, `gost3410-2012-256-paramset-a`, `gost3410-2012-256-paramset-b`, `gost3410-2012-256-paramset-c`, `gost3410-2012-512-paramset-a`, `gost3410-2012-512-paramset-b`, `bls_normal`, `bls_small`
 
-* `--seed-hex <HEX>` — A 32-byte secret key-generation seed encoded as 64 hexadecimal characters.
+* `--seed-file <PATH>` — Owner-only file holding the 32-byte secret key-generation seed as 64 hexadecimal characters on one line.
 
-   This is for reproducible fixtures. Omit it for OS-random production keys.
+   This is for reproducible fixtures. Omit it for OS-random production keys. The path must be absolute and only the owner may access the file (mode 0600 or 0400); a seed is never accepted as an argument value.
 * `--out-dir <DIR>` — Write the key pair into a new owner-only custody directory.
 
    The directory must be fresh. The complete key pair publishes atomically. Files are written as `public.key` and `private.key`; `--pop` also writes `pop.hex`. The private key never passes through standard output.
@@ -1205,9 +1205,9 @@ Generate per-client CLI configs from a base client.toml
 
 * `--base-config <PATH>` — Base client config to copy the chain, exact network identity, account network context, Torii URL, and credentials from
 * `--out-dir <DIR>` — Output directory for generated client configs (default: `<base-config-dir>/clients`)
-* `--seed-hex <HEX>` — A 32-byte secret master seed encoded as 64 hexadecimal characters.
+* `--seed-file <PATH>` — Owner-only file holding the 32-byte secret master seed as 64 hexadecimal characters on one line.
 
-   Per-client keys are derived with an explicit domain and client name. Omit this option for independent operating-system-random keys.
+   Per-client keys are derived with an explicit domain and client name. Omit this option for independent operating-system-random keys. The path must be absolute and only the owner may access the file (mode 0600 or 0400); a seed is never accepted as an argument value.
 * `--names <NAME>` — Comma-separated list of client names
 
 

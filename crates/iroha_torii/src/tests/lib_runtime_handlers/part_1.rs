@@ -2638,6 +2638,7 @@ fn mk_app_state_for_tests_with_native_scope(
     #[cfg(all(feature = "app_api", feature = "telemetry"))]
     let peer_telemetry = telemetry::peers::PeerTelemetryService::new(
         Vec::new(),
+        Vec::new(),
         telemetry::peers::GeoLookupConfig::disabled(),
         *state.network_id_ref(),
         None,
@@ -2978,6 +2979,8 @@ fn mk_app_state_for_tests_with_native_scope(
         sorafs_routing_authority_cache: Arc::new(
             sorafs::delegated_routing::RoutingAuthorityCache::default(),
         ),
+        #[cfg(feature = "app_api")]
+        sorafs_pin_listings: sorafs::registry::PinListingCache::default(),
         sorafs_node,
         #[cfg(feature = "app_api")]
         sorafs_proof_outcome_signer: None,
