@@ -108,6 +108,12 @@ impl Progress {
         }
     }
 
+    /// Each stored operator may contribute at most one pin. Lookup relies on this order.
+    pub(super) fn valid_pin_indices(&self, operators: u32) -> bool {
+        self.pins.is_sorted_by(|a, b| a.0 < b.0)
+            && self.pins.last().is_none_or(|(index, _)| *index < operators)
+    }
+
     fn pin(&self, index: u32) -> Option<&Pin> {
         let position = self
             .pins
@@ -148,6 +154,15 @@ impl Progress {
             self.set_pin(index, Pin::Captured(pin));
         }
         self
+    }
+
+    /// Model a malformed saved sequence without sorting or deduplicating it on insertion.
+    #[cfg(test)]
+    pub(super) fn overwrite_stored_indices(&mut self, indices: &[u32]) {
+        assert_eq!(self.pins.len(), indices.len());
+        for ((operator, _), index) in self.pins.iter_mut().zip(indices) {
+            *operator = *index;
+        }
     }
 
     /// Operators whose verified evidence is on disk.

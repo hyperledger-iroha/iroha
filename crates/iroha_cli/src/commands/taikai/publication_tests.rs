@@ -2224,6 +2224,15 @@ fn a_cursor_with_a_long_backlog_can_be_read_again() -> Result<()> {
     let config = crate::fallback_config();
     let mut args = signed_args(tmp.path(), "main");
     args.da_journal_dir = Some(tmp.path().join("journal"));
+    args.publish_da = true;
+    args.operator_public_key = Some(config.key_pair.public_key().clone());
+    for index in 0..MAX_MIRRORS {
+        let mirror = InterruptedPublication::new(u8::try_from(21 + index)?, &config);
+        args.mirror.push(format!(
+            "{}=https://backup-{index}.example.org",
+            mirror.operator.public_key()
+        ));
+    }
     let options = PublicationOptions::new(&args)?;
     let layout = IngestOutputLayout::new(Some(tmp.path().join("out")))?;
     let journal = PublisherJournal::open(&options, &config, &layout)?;
@@ -2248,6 +2257,52 @@ fn a_cursor_with_a_long_backlog_can_be_read_again() -> Result<()> {
             entries.filter(all).count()
         })?;
         assert_eq!(u64::try_from(complete)?, waiting);
+    }
+    Ok(())
+}
+
+#[test]
+fn stored_pins_require_distinct_ordered_operators_in_the_journal_scope() -> Result<()> {
+    let tmp = tempdir();
+    let config = crate::fallback_config();
+    let primary = InterruptedPublication::new(21, &config);
+    let mirror = InterruptedPublication::new(22, &config);
+    let args = mirrored_args(tmp.path(), "main", &primary, &mirror);
+    let options = PublicationOptions::new(&args)?;
+    let layout = IngestOutputLayout::new(Some(tmp.path().join("out")))?;
+    let journal = PublisherJournal::open(&options, &config, &layout)?;
+    let (lock, mut cursor) = journal.locked()?;
+    cursor
+        .backlog
+        .insert(7, Progress::new("main", 0, 1).held_by(0..2));
+    cursor.next_da_sequence = 8;
+    journal.save(&lock, &cursor)?;
+    drop(lock);
+    assert_eq!(journal.read(|saved| saved.backlog[&7].held().count())?, 2);
+
+    // Recovery must reject the cursor before reconciling any unreferenced outbox entries.
+    let orphan = PublisherJournal::outbox_name(8);
+    journal
+        .outbox
+        .write_atomic(&orphan, b"pending", PublishMode::CreateNew)?;
+    for indices in [[0, 0], [1, 0], [0, 2]] {
+        cursor.progress(7)?.overwrite_stored_indices(&indices);
+        let bytes = norito::to_bytes(&cursor)?;
+        journal
+            .dir
+            .write_atomic(CURSOR, &bytes, PublishMode::Replace)?;
+        let Err(error) = PublisherJournal::open(&options, &config, &layout) else {
+            panic!("invalid operator indices {indices:?} must prevent recovery");
+        };
+        assert!(
+            error.to_string().contains("operator indices"),
+            "{indices:?}: {error}"
+        );
+        assert_eq!(
+            journal.dir.read(CURSOR, MAX_CURSOR_BYTES)?.as_slice(),
+            bytes
+        );
+        assert_eq!(journal.outbox.read(&orphan, 7)?.as_slice(), b"pending");
     }
     Ok(())
 }

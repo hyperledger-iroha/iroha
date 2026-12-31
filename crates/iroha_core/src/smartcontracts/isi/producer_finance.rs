@@ -583,7 +583,7 @@ struct Prepared {
 fn prepare(state: &StateTransaction<'_, '_>, a: &AccountId, op: &OperationV1) -> Result<Prepared> {
     use ActionV1::*;
     let world = &*state.world;
-    let h = state._curr_block.height().get();
+    let height = state._curr_block.height().get();
     if op.operation == [0; 32] || op.business == [0; 32] {
         return Err(R::InvalidTerms);
     }
@@ -638,15 +638,15 @@ fn prepare(state: &StateTransaction<'_, '_>, a: &AccountId, op: &OperationV1) ->
             return Err(R::Evidence);
         }
         let action = request_frame(world, bytes, MAX_CIVIC_COMMAND_BYTES)?;
-        hearing_funding = had_service && row.funds_pending_hearings(&action, Some(h));
-        if (!admission || !b.administration_ready() || !b.admits(h))
+        hearing_funding = had_service && row.funds_pending_hearings(&action, Some(height));
+        if (!admission || !b.administration_ready() || !b.admits(height))
             && !completion(&op.action)
             && !hearing_funding
         {
             return Err(R::Closed);
         }
         observation = Some(row.sync_pulse(state)?);
-        let outcome = row.apply(a, h, action)?;
+        let outcome = row.apply(a, height, action)?;
         service = after.civic(&row)?;
         if service != had_service {
             if service {
@@ -689,7 +689,7 @@ fn prepare(state: &StateTransaction<'_, '_>, a: &AccountId, op: &OperationV1) ->
         a,
         op,
         previous,
-        h,
+        height,
         journal::CivicStep {
             had_service,
             hearing_funding,

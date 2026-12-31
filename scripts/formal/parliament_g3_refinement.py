@@ -1676,7 +1676,8 @@ rule("economic_guidance", """pub(super) fn guidance_period(&self, height: u64) -
             self.prior_reserves.as_ref(),
             self.vintage.as_ref(),
         )?;
-        if q.budget != self.budget || q.state != self.brakes || Some(q.reserves) != self.reserves {
+        let budget_changed = q.budget != self.budget;
+        if budget_changed || q.state != self.brakes || Some(q.reserves) != self.reserves {
             return Err(R::Stale);
         }
         if q.budget == 0 {

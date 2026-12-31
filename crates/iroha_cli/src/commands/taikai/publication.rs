@@ -729,6 +729,14 @@ impl PublisherJournal {
             cursor.scope == self.scope,
             "Taikai journal belongs to a different publisher, stream, publication mode or Torii target list"
         );
+        let operators = u32::try_from(self.targets.len())?;
+        eyre::ensure!(
+            cursor
+                .backlog
+                .values()
+                .all(|progress| progress.valid_pin_indices(operators)),
+            "invalid operator indices in Taikai publication cursor"
+        );
         Ok((lock, cursor))
     }
 

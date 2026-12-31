@@ -660,6 +660,7 @@ impl Case {
     fn validate_clocks(&self, state: &CivicStateV1) -> Result<()> {
         let s = &self.status;
         let p = &state.policy;
+        let height = state.height;
         let mut deadline = s
             .received
             .checked_add(p.decision_blocks)
@@ -667,7 +668,7 @@ impl Case {
         let mut earliest = s.received;
         for &(at, reason) in &s.deferrals {
             evidence(reason)?;
-            if at < earliest || at > deadline || at > state.height {
+            if at < earliest || at > deadline || at > height {
                 return Err(Error::Evidence);
             }
             earliest = at;
@@ -679,7 +680,7 @@ impl Case {
             evidence(reason)?;
             s.refusal.is_some()
                 && s.appeal_from >= earliest
-                && s.appeal_from <= deadline.min(state.height)
+                && s.appeal_from <= deadline.min(height)
         } else {
             deadline.checked_add(1) == Some(s.appeal_from)
         };
@@ -693,14 +694,14 @@ impl Case {
                     || s.support < s.threshold
                     || by.checked_sub(p.completion_blocks).is_none_or(|at| {
                         at < earliest
-                            || at > state.height.min(s.review_by)
+                            || at > height.min(s.review_by)
                             || (s.appeal.is_some() && at < s.appeal_from)
                     })
             })
             || (s.phase == Phase::Refused && (s.refusal.is_none() || s.reason.is_none()))
             || (s.phase == Phase::Appealed && s.appeal.is_none())
             || s.appeal
-                .is_some_and(|appeal| appeal == [0; 32] || state.height < s.appeal_from)
+                .is_some_and(|appeal| appeal == [0; 32] || height < s.appeal_from)
         {
             return Err(Error::Evidence);
         }
@@ -710,7 +711,7 @@ impl Case {
             || (endorsed
                 && (s.order != Some(s.hearing_order()?)
                     || s.support < s.threshold
-                    || state.height < s.appeal_from))
+                    || height < s.appeal_from))
         {
             return Err(Error::Evidence);
         }

@@ -6112,9 +6112,18 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         self.instruction_queue_encoded_bytes
     }
     fn try_reserve_output(&mut self, items: usize, bytes: usize) -> bool {
+        let Some((count, size)) = self.checked_output_totals(items, bytes) else {
+            return false;
+        };
+        self.instruction_queue_count = count;
+        self.instruction_queue_encoded_bytes = size;
+        true
+    }
+    /// Check capacity and latch the first real refusal without publishing a charge.
+    fn checked_output_totals(&mut self, items: usize, bytes: usize) -> Option<(u64, u64)> {
         let limits = self.instruction_queue_limits;
         if self.instruction_queue_violation.is_some() || self.output_measurement_failure.is_some() {
-            return false;
+            return None;
         }
         let items = u64::try_from(items).unwrap_or(u64::MAX);
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
@@ -6124,7 +6133,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
                 attempted: attempted_items,
                 limit: limits.max_items,
             });
-            return false;
+            return None;
         }
         let attempted_bytes = self.instruction_queue_encoded_bytes.saturating_add(bytes);
         if attempted_bytes > limits.max_bytes {
@@ -6132,11 +6141,9 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
                 attempted: attempted_bytes,
                 limit: limits.max_bytes,
             });
-            return false;
+            return None;
         }
-        self.instruction_queue_count = attempted_items;
-        self.instruction_queue_encoded_bytes = attempted_bytes;
-        true
+        Some((attempted_items, attempted_bytes))
     }
     fn try_reserve_serialized_output<T: NoritoSerialize>(
         &mut self,
@@ -10306,13 +10313,9 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
         }
         let first = state_view.spends().is_empty();
-        self.reserve_anchored_spends(first, 1, tlv.payload.len().saturating_add(128))?;
-        Arc::make_mut(self.axt_state.as_mut().expect("active envelope checked"))
-            .record_spend(spend)?;
-        if first {
-            self.axt_spend_authorization =
-                self.current_entrypoint_authorization.clone().map(Arc::new);
-        }
+        self.stage_anchored_spends(first, 1, tlv.payload.len().saturating_add(128), |state| {
+            state.record_spend(spend)
+        })?;
         Ok(gas)
     }
 
@@ -10365,21 +10368,18 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
                 output_bytes = output_bytes.saturating_add(size).saturating_add(128);
             }
         }
-        self.reserve_anchored_spends(first, spends.len(), output_bytes)?;
-        Arc::make_mut(self.axt_state.as_mut().expect("active envelope checked"))
-            .record_spend_pair(spends)?;
-        if first {
-            self.axt_spend_authorization =
-                self.current_entrypoint_authorization.clone().map(Arc::new);
-        }
+        self.stage_anchored_spends(first, spends.len(), output_bytes, |state| {
+            state.record_spend_pair(spends)
+        })?;
         Ok(gas)
     }
 
-    fn reserve_anchored_spends(
+    fn stage_anchored_spends(
         &mut self,
         first: bool,
         count: usize,
         mut output_bytes: usize,
+        record: impl FnOnce(&mut axt::HostAxtState) -> Result<(), ivm::VMError>,
     ) -> Result<(), ivm::VMError> {
         // A nested call may leave an open envelope in its caller. Bind all
         // spends to the first staging invocation, including its parent chain.
@@ -10404,8 +10404,19 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             )?;
             crate::executor::add_clone_bytes(&mut output_bytes, leaf.queued_clone_bytes()?)?;
         }
-        if !self.try_reserve_output(count, output_bytes) {
-            return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
+        // Both record operations are atomic. Publish the charge and the first
+        // caller only after the entire suffix passes descriptor checks.
+        let (items, bytes) = self
+            .checked_output_totals(count, output_bytes)
+            .ok_or(ivm::VMError::Trap(VmTrap::PermissionDenied))?;
+        record(Arc::make_mut(
+            self.axt_state.as_mut().expect("active envelope checked"),
+        ))?;
+        self.instruction_queue_count = items;
+        self.instruction_queue_encoded_bytes = bytes;
+        if first {
+            self.axt_spend_authorization =
+                self.current_entrypoint_authorization.clone().map(Arc::new);
         }
         Ok(())
     }

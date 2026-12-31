@@ -1099,8 +1099,10 @@ impl CompilerSession {
         ) {
             let mut options = self.options.clone();
             options.host_policy = crate::SyscallPolicy::AbiV1;
-            return Compiler::new_with_options(options)
-                .compile_named_contract_test_harness(program, source_name);
+            return self.build_verified(program, Some(source_name), |program| {
+                Compiler::new_with_options(options)
+                    .compile_named_contract_test_harness(program, source_name)
+            });
         }
         self.build_typed_program(program, Some(source_name))
     }
@@ -1115,6 +1117,19 @@ impl CompilerSession {
         program: TypedProgram,
         source_name: Option<&str>,
     ) -> Result<CompileOutput, DiagnosticBundle> {
+        self.build_verified(program, source_name, |program| {
+            self.build_typed_program_inner(program, source_name)
+        })
+    }
+
+    /// Check the full typed source before either emitter can discard private helpers.
+    /// A test-only seiyaku has no separate runtime image to verify later.
+    fn build_verified(
+        &self,
+        program: TypedProgram,
+        source_name: Option<&str>,
+        emit: impl FnOnce(TypedProgram) -> Result<CompileOutput, DiagnosticBundle> + Send,
+    ) -> Result<CompileOutput, DiagnosticBundle> {
         run_with_compiler_stack(move || {
             let proof = &self.verification;
             if !crate::verify::is_specified(&program)
@@ -1122,17 +1137,17 @@ impl CompilerSession {
                 && !proof.bytecode
                 && !proof.require_coverage
             {
-                return self.build_typed_program_inner(program, source_name);
+                return emit(program);
             }
             let mut report = crate::verify::verify(&program, proof);
             if let Some(diagnostics) = crate::verify::diagnostics(&program, &report) {
                 return Err(diagnostics);
             }
             if !proof.bytecode {
-                return self.build_typed_program_inner(program, source_name);
+                return emit(program);
             }
             // Compare the very bytes that will be returned to the publisher.
-            let output = self.build_typed_program_inner(program.clone(), source_name)?;
+            let output = emit(program.clone())?;
             crate::verify::validate_bytecode(&program, &output.artifact, proof, &mut report);
             if let Some(diagnostics) = crate::verify::diagnostics(&program, &report) {
                 return Err(diagnostics);
