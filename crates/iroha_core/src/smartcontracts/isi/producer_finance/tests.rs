@@ -1856,6 +1856,13 @@ fn dock_order() -> Pilot {
     let mut substituted = c.clone();
     substituted.schedule[0].settlement.as_mut().unwrap().common = digest(&actor(29)).unwrap();
     assert_eq!(substituted.validate(&m), Err(R::Evidence));
+    let first = c.schedule[0];
+    for (claim, deadline) in [([99; 32], first.deadline), (first.id, first.deadline - 1)] {
+        let mut substituted = c.clone();
+        let terms = substituted.schedule[0].settlement.as_mut().unwrap();
+        (terms.claim, terms.deadline) = (claim, deadline);
+        assert_eq!(substituted.validate(&m), Err(R::Evidence));
+    }
     p.loan = Loan::open(c, &m, &actor(6), 10).unwrap();
     p.select();
     p.step(1, 20, ActionV1::Reserve).unwrap();

@@ -100,6 +100,42 @@ MUTATIONS = (
         "minimum (dynamicFloor c) then v - 5 else v - 5",
     ),
     (
+        "SkipSubscriptionFloor",
+        "subscription_boundaries",
+        ".subscription a => 5 + max 4096 (cost a)",
+        ".subscription a => 5 + cost a",
+    ),
+    (
+        "KeepSubscriptionReserve",
+        "subscription_boundaries",
+        ".subscription a => 5 + cost a",
+        ".subscription a => 5 + max 4096 (cost a)",
+    ),
+    (
+        "WaiveSubscriptionPreflight",
+        "subscription_boundaries",
+        "budget < actual then Reply.trap (some budget)",
+        "budget < actual then Reply.trap (some 0)",
+    ),
+    (
+        "RejectExactSubscription",
+        "subscription_boundaries",
+        "budget < actual then Reply.trap",
+        "budget ≤ actual then Reply.trap",
+    ),
+    (
+        "SettleLocalSubscription",
+        "subscription_boundaries",
+        "if isLocal then Reply.deferHost owner",
+        "if isLocal then Reply.trap (some (owner * 0))",
+    ),
+    (
+        "BillStickySuffix",
+        "subscription_sticky",
+        "SubscriptionBudget.deferred why then none else DirectBudget.rejected rate limit recordGas tail",
+        "SubscriptionBudget.deferred why then none else DirectBudget.rejected rate (limit + later.length) recordGas tail",
+    ),
+    (
         "ChargeMixedSuffix",
         "rejection",
         "limit - unspent (limit - debit before) a",

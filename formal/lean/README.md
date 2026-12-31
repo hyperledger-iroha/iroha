@@ -46,6 +46,8 @@ lake env leanchecker Kotodama.CoreReturn
 lake env leanchecker Kotodama.ReturnBudget
 lake env leanchecker Kotodama.Dispatch
 lake env leanchecker Kotodama.TraceBudget
+lake env leanchecker Kotodama.PaymentWindow
+lake env leanchecker Kotodama.PaymentWindowCases
 lake env leanchecker Kotodama.NativeQueue
 lake env leanchecker Kotodama.OracleTrace
 lake env leanchecker Kotodama.StateRead.Budget
@@ -65,6 +67,7 @@ lake env python3 -B ../../scripts/formal/kotodama_state_mutations.py
 lake env python3 -B ../../scripts/formal/kotodama_dispatch_mutations.py
 lake env python3 -B ../../scripts/formal/kotodama_trace_mutations.py
 lake env python3 -B ../../scripts/formal/kotodama_oracle_trace_mutations.py
+lake env python3 -B ../../scripts/formal/kotodama_payment_window_mutations.py
 ```
 
 The [two-guard model](Kotodama/GuardedFlow.lean) checks every edge and price
@@ -103,6 +106,30 @@ prefix reaches an unmetered body trap after reserving the remaining gas, the
 whole effective budget can be consumed. The model assumes the supplied events
 and callback inputs faithfully describe the execution. Its publication bit
 does not prove rollback of storage in the ledger.
+
+For [one pending payment](Kotodama/PaymentWindow.lean), `funds_iff` reconciles
+the next signed fee limit with prior rejection burns. A successful VM can
+still produce artifacts that fail validation or application. In that case
+`artifact_rejection` keeps the VM result, rules out business publication
+and prices the measured work once if rejection settlement is funded and
+the attempt survives. `reserveWrites` checks controller writes in order.
+Only the authority's first-use record sits outside the signed work limit.
+`reservation_refund` subtracts admitted instruction records from the
+remaining VM allowance. `denied_prefix` keeps those charges after a
+later write fails. `accepted_receipt` includes all the requested writes
+on a published success. [DirectBudget](Kotodama/DirectBudget.lean) separates
+this case from a VM trap and from overflow after successful application.
+`payment_window` uses a finite sum of fee limits and preserves nonnegative
+sender and receiver balances through the deadline. It assumes a checked
+driver, ledger and event correspondence, and [conditional service](../../specs/kotodama_liveness.md#finite-retry-funding)
+including successful application if reached at the selected opportunity.
+A VM trap can also satisfy this application condition. The dispatch path
+must separately establish VM success.
+The [two-attempt examples](Kotodama/PaymentWindowCases.lean) exercise both
+payers after a trap and after a rejected application. The
+[mutation check](../../scripts/formal/kotodama_payment_window_mutations.py)
+covers both record limits, reservation order, unspent gas, principal, fee
+payer, SCALL entry, refund, final limit, application verdict and publication.
 
 The Rust kernel's certificate test copies the pinned Lake project files and
 Kotodama sources into a private temporary directory for each invocation.
@@ -148,7 +175,14 @@ results assume decoded requests, the exact custody payload length, no
 open transfer batch and successful non-gas checks except for emptiness.
 
 `Mixed.success_iff` combines those native queues with formula-18 calls
-and ordinary debits in any order on a prescribed finite path. The peak
+and ordinary debits in any order on a prescribed finite path. This
+includes staged Oracle subscriptions. `subscription_step` derives the
+SCALL outcome from the measured instruction list. `subscription_stage`
+matches it to the retained queue after successful preparation.
+`subscription_error` and `subscription_sticky` connect queue restoration
+to the direct rejection rule after any successful prefix. They assume the
+reported document or output error and exclude callback unwind. Local
+refusals produce no row. The peak
 includes each preparation floor, each quote and the net cost of work
 already completed. `Mixed.first_failure` and `Mixed.rejection` give the
 paid prefix, the first refusal and the projected rejection charge.

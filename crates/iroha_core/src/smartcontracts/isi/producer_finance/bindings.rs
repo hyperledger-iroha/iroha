@@ -240,16 +240,19 @@ mod tests {
             Err(R::Limit)
         );
         assert!(tx.world.economic_records.is_empty());
+        assert!(writes.is_empty() && removes.is_empty());
         let name = account_key(&ALICE_ID).unwrap();
         assert_eq!(transaction_key(&tx.world, &ALICE_ID).unwrap(), name);
         for (old, new) in [(0, 2), (1, 0), (1, 0)] {
+            let mut writes = Vec::new();
+            let mut removes = Vec::new();
             owner(old)
                 .stage(&tx.world, owner(new), &mut writes, &mut removes)
                 .unwrap();
-            for (k, v) in std::mem::take(&mut writes) {
+            for (k, v) in writes {
                 tx.world.economic_records.insert(k, v);
             }
-            for k in std::mem::take(&mut removes) {
+            for k in removes {
                 tx.world.economic_records.remove(k);
             }
             assert!(!retained_account(&tx.world, &BOB_ID));

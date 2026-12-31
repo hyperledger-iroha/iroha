@@ -420,6 +420,42 @@ test("NexusAppClient default browser codec reproduces the shared Nexus fixture",
   assert.equal(draft.signable.payloadHashHex, fixture.expected.payload_hash_hex);
 });
 
+test("NexusAppClient preserves native account failures when drafting", (t) => {
+  const failure = Object.assign(new Error("native account codec unavailable"), {
+    code: "ERR_IROHA_NATIVE_BINDING",
+    nativeStatus: "missing_file",
+  });
+  t.mock.method(AccountAddress, "fromI105", () => {
+    throw failure;
+  });
+  const client = new NexusAppClient({ chainDiscriminant: fixtureChainDiscriminant });
+  assert.throws(
+    () => client.buildTransferDraft({ authority: fixtureAuthority }),
+    (error) => error === failure,
+  );
+  assert.throws(
+    () => client.buildTransferDraft({ authority: " " }),
+    (error) => error instanceof NexusAppError && error.code === "invalid_account_id",
+  );
+});
+
+test("NexusAppClient preserves native account failures when finalizing", async (t) => {
+  const failure = Object.assign(new Error("native account codec failed to load"), {
+    code: "ERR_IROHA_NATIVE_BINDING",
+    nativeStatus: "load_error",
+  });
+  t.mock.method(AccountAddress, "fromI105", () => {
+    throw failure;
+  });
+  const client = new NexusAppClient({ chainDiscriminant: fixtureChainDiscriminant });
+  const signable = { authority: fixtureAuthority, signingPublicKey: fixturePublicKey };
+  await assert.rejects(client.finalizeAndSubmit(signable, {}), (error) => error === failure);
+  await assert.rejects(
+    client.finalizeAndSubmit({ authority: fixtureAuthority }, {}),
+    (error) => error instanceof NexusAppError && error.code === "missing_signing_public_key",
+  );
+});
+
 test("NexusAppClient requires one exact account chain context", () => {
   const input = {
     sourceAssetHoldingId: fixture.transfer_input.source_asset_id,
@@ -730,6 +766,35 @@ test("NexusAppClient runs connect approval, wallet signature, finalize, submit, 
   assert.deepEqual(requested, [payloadBytes]);
   assert.deepEqual(submitted, [signedTransaction]);
   assert.deepEqual(waited, [hashHex]);
+});
+
+test("NexusAppClient preserves native account failures during browser approval", async (t) => {
+  const failure = Object.assign(new Error("native account codec unavailable"), {
+    code: "ERR_IROHA_NATIVE_BINDING",
+    nativeStatus: "load_error",
+  });
+  const parse = t.mock.method(AccountAddress, "fromI105", () => {
+    throw failure;
+  });
+  const client = new NexusAppClient({
+    chainDiscriminant: fixtureChainDiscriminant,
+    networkId: fixtureNetworkId,
+  });
+  const approval = {
+    accountId: fixtureAuthority,
+    networkId: fixtureNetworkId,
+    signingPublicKey: Uint8Array.from(fixturePublicKey),
+    walletCiphertext: new Uint8Array(1088),
+    signature: new Uint8Array(64),
+  };
+  const session = {
+    sid: "sid-browser-native-unavailable",
+    appSession: { waitForApproval: () => approval },
+  };
+  await assert.rejects(client.awaitApproval(session), (error) => error === failure);
+  approval.networkId = foreignNetworkId;
+  await assert.rejects(client.awaitApproval(session), { code: "invalid_wallet_approval" });
+  assert.equal(parse.mock.callCount(), 1);
 });
 
 test("NexusAppClient accepts the complete default browser Connect approval proof", async () => {

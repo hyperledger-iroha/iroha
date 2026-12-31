@@ -587,6 +587,14 @@ Diagnostics carry stable codes: `E_VERIFY_REFUTED` (with the counterexample),
 
 ## 7. Report format
 
+The typed Rust API `kotodama_lang::verify::verify` checks source obligations.
+A bytecode request through this API produces an unsupported obligation and
+`proved: false`. A typed program alone supplies neither the compiler policy
+nor an emitted image. For bytecode comparison or strict coverage, use
+`CompilerSession::verify` or `CompilerSession::verify_source_bundle`.
+These paths compare the image emitted by that session and retain it in
+`VerificationReport::compared_artifact` outside the JSON report.
+
 Mochi reads `iroha.proof_report.v1` for contract verification and the instruction catalog.
 The following excerpt shows one obligation from the [Savings report](../mochi/fixtures/proofs/savings.proof.json).
 Its totals cover the entire file. The example contract tracks internal balances only.
@@ -674,21 +682,24 @@ own report to cover its implementation and further dependencies.
 
 Both `koto verify` and `koto build` accept one of two mutually exclusive gas limits.
 Either implies `--bytecode`. The checker operates on the exact admitted root image and
-checks every public entry under the non-ZK C10 ABI V1 or C10 runtime lifecycle profile.
+checks every public entry under the non-ZK `C10_ABI_V1`, `C10_RUNTIME_LIFECYCLE`
+or `C10_AXT_PAIR` profile.
 
 | Option | Report checker and scope | Guarantee for a prepared root call |
 | --- | --- | --- |
 | `--max-ivm-gas N` | `ivm-gas`, `prepared_root_execution` | At most N gas for all outcomes, including traps. |
 | `--max-ivm-return-gas N` | `ivm-return-gas`, `prepared_root_return` | At most N gas consumed after refunds if the root returns normally, including a returned `Err`. Traps and peak reservations are excluded. |
 
-The checker records `scope`, `outcomes`, `limit`, the active
-`ivm::gas::schedule_hash()`, the named [prepared-call inputs](../crates/ivm/src/gas/prepared.rs)
-and `pricing_hash`. The 51 named inputs include native transfer, registration,
+The checker records `scope`, `outcomes`, `limit`, the admitted policy's
+`schedule_hash` from `ivm::gas::schedule_hash_for_policy`, the named
+[prepared-call inputs](../crates/ivm/src/gas/prepared.rs) and `pricing_hash`.
+The paired AXT policy has a distinct schedule. All three profiles use
+the same base C10 schedule for the prepared pricing digest. The 51 named inputs include native transfer, registration,
 trigger, unregistration and metadata charges, the canonical JSON byte limit,
 memory dimensions, argument decoding, table and record limits, state scan and codec bounds,
 numeric frame widths, utility costs and the epoch seed quote. Compute Iroha
 Hash over the ASCII domain `kotodama-prepared-pricing-v1`, one zero byte and
-the raw 32-byte schedule hash, followed by one record per input in the exact
+the raw 32 bytes of `ivm::gas::schedule_hash()`, followed by one record per input in the exact
 order returned by `ivm::gas::prepared::inputs()`. Each record contains the
 ASCII field name, one zero byte and a little-endian u64 value. Append
 the ASCII label `numeric_pow10_bit_lengths`, one zero byte and the 57
@@ -987,6 +998,26 @@ After entry, a failed dynamic preflight or empty batch consumes the reserve.
 `Mixed.receipt` adds the controller charge once on success. These statements
 inherit the dispatch, decoding, branch, metering and direct fee assumptions
 above. They describe one supplied path and its fee projection.
+
+**Oracle subscriptions in a trace.** The same mixed-path results include
+the staged billing and usage actions above. For a measured queue price
+`a`, `subscription_step` gives a threshold of `5 + max(4096, a)` and a
+successful debit of `5 + a`. After preparation, `subscription_stage` proves
+the VM and staging models agree on the verdict and balance. Only a funded
+queue selected for publication contributes new instructions. For a 3,840-byte
+usage write followed by a single transfer batch, the path needs 4,101 gas
+and spends 4,094. Reversing the order raises the threshold to 4,286.
+
+After a successful prefix leaves at least 4,101 gas, `subscription_error`
+covers a checked document error after any staged prefix, even a payment.
+`subscription_sticky` covers the first failed output reservation regardless
+of whether the full queue would have been affordable. Both restore the
+pre-call instruction list. A sticky failure also prevents export. A completed
+error exhausts the balance and passes the effective VM limit to the direct
+rejection rule. A local refusal yields no row. Later events affect neither
+result. This projection assumes faithful host decisions, lengths, measurement,
+error classification and counter restoration. It excludes panic unwind,
+selected-profile behavior and actual ledger settlement.
 
 A mint for the current owner, two one-gas moves and a single transfer
 batch need 392 gas and spend 392. Starting with the batch raises the peak
@@ -1317,6 +1348,19 @@ checks the signed input, deployed image, sealed result, physical balances,
 supply and fee funding against independently specified expectations. Its inputs
 must come from authenticated execution or replay. A successful audit of a
 charged rejection confirms rollback and the fee, not transfer of the principal.
+
+For a single pending payment, the [finite retry theorem](kotodama_liveness.md#finite-retry-funding)
+combines checked progress and measured dispatch with an opening fee budget.
+A VM trap skips application. After a successful return, the host can still
+reject a queued instruction and roll back the payment while retaining a fee
+for completed work. The fee also includes controller writes reserved before
+the failure. Those writes consume the unused part of the signed gas limit.
+The authority's first-use record is priced separately. The model distinguishes
+both paths from output overflow. It assumes faithful record costs and order,
+an accurate application verdict, ordered ledger correspondence and
+certified service. Its full signed-limit funding rule is conservative. Core
+checks the computed fee bound against spendable funds at admission.
+The source checker supplies neither a retry deadline nor an inclusion proof.
 
 ## 9. Trust boundary
 
@@ -1876,6 +1920,11 @@ For each selected program and test, the Cargo artifact must identify the
 expected workspace source and target kind. Its executable must be a regular
 file under the requested target directory, listed exactly once among that
 artifact’s outputs. The gate rejects duplicate JSON keys and path aliases.
+For the governed [AXT pair profile](runtime/ivm_host_profiles.md#paired-axt-spending)
+the runner requires named tests for ABI isolation, compilation, root input
+validation, pricing, profile activation and atomic redemption after restart.
+It records the compiler used by the CLI smoke test as `test-bin/koto`,
+separately from the `koto` unit tests and the `bin/koto` deploy build.
 It recomputes the single-file graph and source hashes, toolchain fingerprint
 and image hash from the exact `drain.ko`, `koto` and reported bytes. It checks
 the ABI header, compiler policy, C10 profile and pricing inputs against reviewed
@@ -1937,14 +1986,21 @@ deposit, closure and charged retry against adjacent World views and the original
 signed genesis. The four stores must agree on all three blocks and settlements.
 The runner requires eight ordered paid calls for progress and release and four
 for cancellation, with distinct marked transaction hashes, canonical amounts
-and three replay rows per network. The retained replay limit is height 32.
+and three replay rows per network. Driver initialization follows at least
+three finalized blocks for upload, registration and deployment. Opening
+escrow requires those three steps plus ledger setup, separate grants from
+Alice and Bob, and the constructor. All seven must finalize after the last
+driver call on the release network or after genesis on the refund network.
+Additional upload blocks are allowed. The retained replay limit is height 32.
 The direct calls use an existing controller and a gas limit of 10,000,000.
 The signed fee ceiling must equal 501 and independently match the burn plus
 unused capacity. This remainder establishes neither reserved funds nor a
 credit to the payer.
 
 The counter test requires two signed calls in each of two distinct certified
-blocks. The first pair shares key 7 and the second writes keys 8 and 9.
+blocks. After genesis, Bob's witness, one or more upload transactions,
+registration and deployment finalize separately. The first pair shares
+key 7 at height 6 or later. The second writes keys 8 and 9 at a later height.
 Each voter must apply both calls and report the exact counter values,
 including the preserved sum at key 7. The runner checks both ordered
 `KOTODAMA_COUNTER` records against the test name, heights, transaction
@@ -1960,7 +2016,10 @@ acquire signed rows, apply that block and agree on the ledger after release.
 A separate Unix case holds the observer while four voters apply a paid
 `tick` to the verified driver. The earliest initialization is at height 5,
 after genesis, upload, registration and deployment. The next block must
-contain the tick. The measured second starts after validator
+contain the tick. Initialization and the first tick must each use exactly
+the same gas and fee as their counterparts on the ordinary paid network.
+Both start with the same fresh image and call sequence. Later ticks run
+against a different rank. The measured second starts after validator
 settlement. The original observer must then catch up within the same
 60-second deadline. Replay from all five stopped stores must agree on the
 two adjacent calls, block identity, receipts, balances and the transition

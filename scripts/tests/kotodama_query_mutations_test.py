@@ -40,12 +40,28 @@ def checker(monkeypatch, request):
         "subscription_entry": (9, "ReplaceFault"),
         "subscription_return": (10, "UnmeteredRefund"),
         "trace": (16, "Controller"),
-        "oracle_trace": (33, "IgnorePeak"),
+        "oracle_trace": (39, "IgnorePeak"),
         "native_queue": (7, "WrongRegister"),
         "core_return": (16, "FreeProof"),
         "return_budget": (11, "CutReserve"),
     }[request.param]
     return result
+
+
+def test_oracle_subscription_mutations_target_the_expected_proofs(monkeypatch):
+    scripts = Path(__file__).resolve().parents[1] / "formal"
+    monkeypatch.syspath_prepend(str(scripts))
+    checker = runpy.run_path(str(scripts / "kotodama_oracle_trace_mutations.py"))
+    targets = {name: theorem for name, theorem, _, _ in checker["MUTATIONS"]}
+    for name in (
+        "SkipSubscriptionFloor",
+        "KeepSubscriptionReserve",
+        "WaiveSubscriptionPreflight",
+        "RejectExactSubscription",
+        "SettleLocalSubscription",
+    ):
+        assert targets[name] == "subscription_boundaries"
+    assert targets["BillStickySuffix"] == "subscription_sticky"
 
 
 def test_mutations_match_unique_fragments_and_proofs(checker):
@@ -114,6 +130,8 @@ def test_formal_ci_checks_measured_core_paths():
         ("subscription_entry", "SubscriptionEntry"),
         ("dispatch", "Dispatch"),
         ("trace", "TraceBudget"),
+        ("payment_window", "PaymentWindow"),
+        ("payment_window", "PaymentWindowCases"),
         ("oracle_trace", "OracleTrace"),
         ("oracle_trace", "NativeQueue"),
         ("counted", "CountedBudget"),

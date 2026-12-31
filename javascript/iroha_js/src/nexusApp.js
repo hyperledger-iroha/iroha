@@ -573,15 +573,26 @@ function projectBrowserConnectApproval(value, preview, config) {
     if (!approval.networkId.equals(expectedNetwork)) {
       throw new TypeError("browser Connect approval belongs to another network");
     }
+  } catch (error) {
+    throw new NexusAppError(
+      "invalid_wallet_approval",
+      "browser Connect approval must be an exact data-only proof envelope for this session",
+      error,
+    );
+  }
+  try {
     accountBytes = browserApprovalAccountBytes(approval, config);
     if (!isSingleKeyAccountId(accountBytes)) throw new Error("expected a single-key account");
     curve = singleKeyAccountCurve(accountBytes);
     algorithm = getCurveEntryById(curve)?.algorithm;
     if (!algorithm) throw new Error("expected a single-key account of a known curve");
   } catch (error) {
+    if (!Object.hasOwn(approval, "nativeIdentity") && error?.code === "ERR_IROHA_NATIVE_BINDING") {
+      throw error;
+    }
     throw new NexusAppError(
       "invalid_wallet_approval",
-      "browser Connect approval must be an exact data-only proof envelope for this session",
+      "browser Connect approval must identify a single-key account of a known curve",
       error,
     );
   }
@@ -704,6 +715,8 @@ function canonicalAccountAddress(accountId, chainDiscriminant, context) {
     }
     return address;
   } catch (error) {
+    // An unavailable native codec cannot determine whether the account is valid.
+    if (error?.code === "ERR_IROHA_NATIVE_BINDING") throw error;
     throw new NexusAppError(
       "invalid_account_id",
       `${context} must be an exact canonical I105 account for chain discriminant ${chainDiscriminant}`,
@@ -724,6 +737,7 @@ function singleKeyAccount(accountId, chainDiscriminant) {
       "approved account",
     );
   } catch (error) {
+    if (!(error instanceof NexusAppError) || error.code !== "invalid_account_id") throw error;
     throw new NexusAppError(
       "missing_signing_public_key",
       `approved account must be a canonical single-key I105 account for chain discriminant ${chainDiscriminant}`,

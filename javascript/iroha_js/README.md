@@ -1663,7 +1663,10 @@ those APIs use the canonical `Executable::Instructions` wire tag.
 The `@iroha/iroha-js/nexus-app` browser export contains no native binding or
 `node:` imports. It retains bounded transport and hashing; transaction building,
 Connect account admission, and account-dependent finalization require the Node
-runtime with the native account owner. Supplying `toriiBaseUrl` gives
+runtime with the native account owner. If the native account codec cannot load
+or verify its binding, account validation propagates `ERR_IROHA_NATIVE_BINDING`
+with the original `nativeStatus`. Check the binding before asking the wallet
+to supply a different account or signing key. Supplying `toriiBaseUrl` gives
 the facade a bounded Fetch-based pipeline submit/status client; applications
 may instead inject `toriiClient` and `transactionCodec`. Torii response bodies
 are capped at 64 KiB, submission requests time out after 15 seconds, polling

@@ -2,14 +2,14 @@
 
 use std::thread;
 
-/// Join every started worker before selecting a result in original provider order. Serial
-/// recovery and active thread-local Norito limits retain the original short-circuit recipe.
+/// Join every started worker, then propagate the first panic in provider order. Ordinary
+/// failures retain provider order. Serial recovery and active Norito limits short-circuit.
 /// The caller owns entry/exit deadlines, cancellation and all native custody/proof checks.
 pub(super) fn run<T: Send, R: Send, E: Send>(
     inputs: [T; 3],
     parallel: bool,
     action: impl Fn(T) -> Result<R, E> + Sync,
-    worker_failed: impl Fn() -> E + Sync,
+    spawn_failed: impl Fn() -> E + Sync,
 ) -> Result<[R; 3], E> {
     if !parallel || norito::core::decode_limits_active() {
         let [first, second, third] = inputs;
@@ -19,15 +19,13 @@ pub(super) fn run<T: Send, R: Send, E: Send>(
         let action = &action;
         let handles =
             inputs.map(|input| thread::Builder::new().spawn_scoped(scope, move || action(input)));
-        // Do not use `?` until every handle is consumed, even when an earlier worker failed
-        // to start, panicked, or returned an ordinary refusal. No task can outlive its inputs.
-        let results = handles.map(|handle| {
-            handle.map_or_else(
-                |_| Err(worker_failed()),
-                |handle| handle.join().unwrap_or_else(|_| Err(worker_failed())),
-            )
+        // Finish all borrows before unwinding. An earlier refusal must not mask a panic.
+        let joined = handles.map(|handle| handle.map(thread::ScopedJoinHandle::join));
+        let [first, second, third] = joined.map(|outcome| match outcome {
+            Ok(Ok(result)) => result,
+            Ok(Err(payload)) => std::panic::resume_unwind(payload),
+            Err(_) => Err(spawn_failed()),
         });
-        let [first, second, third] = results;
         Ok([first?, second?, third?])
     })
 }
