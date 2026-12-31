@@ -31342,6 +31342,20 @@
         }
       },
       {
+        "path": "crates/iroha_data_model/src/governance/economics/roll.rs",
+        "symbols": [
+          "ROBUST_JURY_SEATS_V1",
+          "SMALLEST_ROLL_V1",
+          "REQUEST_WINDOW_MS_V1"
+        ],
+        "reason": "Constitutional voting rules: the smallest jury that one absent person cannot stop, the smallest voter roll, and the seven days an attempt waits for a draw request. They decide who may vote and until when. The seats of one ballot stay bounded by MAX_SEALED_SEATS_V1.",
+        "exprs": {
+          "ROBUST_JURY_SEATS_V1": "4",
+          "SMALLEST_ROLL_V1": "3 * 2 * ROBUST_JURY_SEATS_V1",
+          "REQUEST_WINDOW_MS_V1": "7 * 24 * 60 * 60 * 1_000"
+        }
+      },
+      {
         "path": "crates/iroha_data_model/src/governance/economics/civic.rs",
         "symbols": [
           "MAX_CIVIC_COMMAND_BYTES",
@@ -31418,29 +31432,6 @@
         "exprs": {
           "ROW_LIMIT": "4 * 1024 * 1024"
         }
-      },
-      {
-        "reason": "The certified Taira lane cut identifies the stored frames with original encoding. A fixed-width entry tag bounds the count that can fit in those bytes. The certificate read ceiling covers its metadata, signer bitmap and fixed aggregate. Both checks apply only to archived lane frames.",
-        "files": [
-          {
-            "path": "crates/iroha_core/src/sumeragi/lanes/original.rs",
-            "symbols": [
-              "ENTRY_TAG_BYTES"
-            ],
-            "exprs": {
-              "ENTRY_TAG_BYTES": "size_of::<u32>()"
-            }
-          },
-          {
-            "path": "crates/iroha_core/src/sumeragi/lanes/record/original.rs",
-            "symbols": [
-              "MAX_ORIGINAL_QC_BYTES"
-            ],
-            "exprs": {
-              "MAX_ORIGINAL_QC_BYTES": "1024 + MAX_BITMAP_BYTES + SIGNATURE_LEN"
-            }
-          }
-        ]
       },
       {
         "reason": "How Torii divides its node-local tables among their users, so that one user cannot fill a table and thereby refuse everybody else: one owner holds at most an eighth of the nonces in a replay cache, but always at least 256 while the cache has room, and one client address holds a part of the pending operator challenges. The whole capacity of each table is listed or excluded separately. A refused caller can try again later or on another node, and no transaction, proof or block is judged by a share.",
@@ -31536,6 +31527,26 @@
             }
           }
         ]
+      },
+      {
+        "path": "crates/iroha_core/src/runtime/catalog/build_memo.rs",
+        "reason": "The number of identities that choose the hash bucket of a long access list while one catalog is built. Full equality decides every hit, so the sample count changes the cost of a lookup and no definition, identity or verdict.",
+        "symbols": [
+          "SAMPLES"
+        ],
+        "exprs": {
+          "SAMPLES": "16"
+        }
+      },
+      {
+        "path": "crates/iroha_config/src/parameters/defaults.rs",
+        "reason": "Largest record in the durable authorization store of the Bootle-Lantern issuer, a node-local service. The configuration parser multiplies it by the record count to check the byte budget of that store. It never meets a transaction, proof or block.",
+        "symbols": [
+          "MAX_RECORD_BYTES"
+        ],
+        "exprs": {
+          "MAX_RECORD_BYTES": "3_310"
+        }
       }
     ],
     "literals": {
@@ -36883,7 +36894,19 @@
           ]
         },
         {
-          "reason": "Civic participation rules require a publishable group of at least two people in each invitation arm. A report with fewer than two substitutions must omit the alternate payment total. These thresholds govern disclosure of aggregates and allocate no proof or transaction resources.",
+          "reason": "An assembly gives a third of its people to the Confirmation Jury, and the citizens present must be at least two thirds of those who can vote now. These shares are voting rules. They only lower seat counts that the frozen ballot policy already bounds.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/roll.rs",
+              "sites": {
+                ".min(ROBUST_JURY_SEATS_V1.max(most / 3))": 1,
+                "present.saturating_mul(3) < eligible.saturating_mul(2)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Civic participation rules require a publishable group of at least two people in each invitation arm. The report omits the group of alternates unless it also has at least two people. These thresholds govern disclosure of aggregates and allocate no proof or transaction resources.",
           "files": [
             {
               "path": "crates/iroha_data_model/src/governance/economics/civic/service.rs",
@@ -36895,9 +36918,22 @@
             {
               "path": "crates/iroha_data_model/src/governance/economics/reads.rs",
               "sites": {
-                "r.prepaid.invited >= 2": 1,
-                "r.ordinary.invited >= 2": 1,
-                "u32::from(r.before_seal) + u32::from(r.after_seal) >= 2": 1
+                "r.prepaid.invited < 2": 1,
+                "r.ordinary.invited < 2": 1,
+                "group.invited < 2": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "An order has at most 16 milestones, and each can have one outside bill. The public order status refuses a row whose settlements, open bills or contested claims exceed that count, because such a row contradicts its schedule. The check judges a stored row when it is read and admits no transaction, proof or block.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/reads.rs",
+              "sites": {
+                "s.external .iter() .flatten() .filter(|bill| bill.finality.is_none()) .count() as u128 > 16": 1,
+                "s.contested_claims > 16": 1,
+                "s.unresolved_external_claims > 16": 1
               }
             }
           ]
@@ -37049,6 +37085,17 @@
               "path": "crates/iroha_core/src/sumeragi/driver/ingress.rs",
               "sites": {
                 "self.since_proposal.saturating_add(1) >= 9": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The operator warning about Kura capacity starts at 70 percent of the configured disk budget. It writes a log line. The exact comparison with the budget decides whether a block write is refused.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/kura.rs",
+              "sites": {
+                "after >= 70": 1
               }
             }
           ]

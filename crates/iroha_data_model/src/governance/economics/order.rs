@@ -433,6 +433,17 @@ pub enum ActionV1 {
     /// After sunset only the selected provider may surrender the exact unpaid
     /// fee on a fully repaid order. No money moves and no fee is earned.
     WaiveFee(u64),
+    /// Collect this positive amount of the signer's reserved income. Core
+    /// pays only the signer, subject to the ordinary receiving limits.
+    ClaimReserved(u64),
+    /// Accept the offices one exact motion names the signer for. `operation` is the digest
+    /// of the motion and `prior` is zero. The motion cannot be opened before everyone it
+    /// newly names has signed, and an acceptance cannot be withdrawn.
+    #[codec(index = 30)]
+    AcceptOffice {
+        /// Canonical `EconomicMotionV1`.
+        motion: Vec<u8>,
+    },
 }
 
 /// One signed operation. Retransmission keeps the operation identifier.
@@ -518,6 +529,9 @@ pub struct TotalsV1 {
     pub junior_lost: u64,
     /// Later receipts returned to subordinated capital after senior collection.
     pub junior_recovered: u64,
+    /// Earned payments reserved inside custody and unavailable to back credit.
+    /// Public totals exclude civic reserves. Origination ledgers exclude both.
+    pub reserved_payouts: u64,
 }
 
 /// Auditable outcome, independent of personal evidence and ballots.

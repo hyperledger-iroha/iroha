@@ -1018,7 +1018,7 @@ impl Loan {
                     return Err(R::Pending);
                 }
                 book.discharge(
-                    self.c.cluster,
+                    &self.c,
                     self.senior_exposure()?,
                     *n,
                     junior,
@@ -1086,7 +1086,7 @@ impl Loan {
                 }
                 let senior = self.senior_exposure()?;
                 book.discharge(
-                    self.c.cluster,
+                    &self.c,
                     senior,
                     self.outstanding,
                     self.junior_open,
@@ -1257,7 +1257,7 @@ impl Loan {
             return Err(R::Pending);
         }
         book.discharge(
-            self.c.cluster,
+            &self.c,
             self.senior_exposure()?,
             unused,
             junior,

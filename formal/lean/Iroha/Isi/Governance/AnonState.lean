@@ -232,13 +232,27 @@ def Attempt.exhausted (a : Attempt) : Bool :=
     (match g.status with | .evidence _ => true | _ => false) &&
     a.exhaustionSequence.any (fun limit => g.elections.any (fun e => decide (limit ≤ e.sequence)))
 
-/-- `register_generation`; `electionId` is the pure derivation. -/
-def registerGeneration (electionId : Nat → Body → Nat → Nat) (a : Attempt) (bodies : List (Body × Nat))
+/-- Both live registration and restart classify the entire generation.
+A public-only draw never produces evidence for an undersized jury. -/
+def capacityEvidence (least : Nat) (es : List Election) (cs : List AccountId) : Bool :=
+  es.any (fun e => binding e.body) && decide (cs.length < least)
+
+def restoredCapacity (least : Nat) (g : Generation) : Bool :=
+  let evidence := capacityEvidence least g.elections g.candidates
+  match g.status with
+  | .evidence _ => evidence
+  | _ => !evidence && !g.candidates.isEmpty
+
+/-- `register_generation`. The handler derives the minimum from the stage
+of the stored proposal. The transaction supplies neither it nor the pool. -/
+def registerGeneration (least : Nat) (electionId : Nat → Body → Nat → Nat)
+    (a : Attempt) (bodies : List (Body × Nat))
     (h now : Nat) (snapshot : Bool) (cs : List AccountId) : Step :=
-  let evidence := bodies.any (fun b => binding b.1) && decide (cs.length < Parliament.floor)
+  let elections : List Election := bodies.map (fun b =>
+    ⟨b.1, b.2, electionId a.id b.1 b.2, [], [], [], [], none⟩)
+  let evidence := capacityEvidence least elections cs
   let locks := !a.riskLocked && bodies.any (·.1 == .policy)
-  let g : Generation := ⟨h, a.nextSlot h, cs, bodies.map (fun b =>
-    ⟨b.1, b.2, electionId a.id b.1 b.2, [], [], [], [], none⟩),
+  let g : Generation := ⟨h, a.nextSlot h, cs, elections,
     if evidence then .evidence now else .awaiting⟩
   let next := { a with
     riskLocked := a.riskLocked || bodies.any (·.1 == .policy)
@@ -248,5 +262,21 @@ def registerGeneration (electionId : Nat → Body → Nat → Nat) (a : Attempt)
     (bodies.all (fun b => decide (b.2 ≤ a.policy.maxRetries) && a.policy.required.contains b.1 &&
       (evidence || decide (1 ≤ a.policy.target b.1 ∧ h < a.nextSlot h))), .policy),
     (!locks || a.policy.ballots a.risk, .policy), (next.exhaustionSequence.isSome, .policy)], next)
+
+theorem registered_capacity_replays {least f a bs h n s cs}
+    (ok : ∀ check ∈ (registerGeneration least f a bs h n s cs).1, check.1 = true) :
+    ∃ g, (registerGeneration least f a bs h n s cs).2.generations = g :: a.generations ∧
+      restoredCapacity least g := by
+  let elections : List Election := bs.map (fun b =>
+    ⟨b.1, b.2, f a.id b.1 b.2, [], [], [], [], none⟩)
+  have enough := ok (!cs.isEmpty || capacityEvidence least elections cs, .policy)
+    (by simp [registerGeneration, elections])
+  refine ⟨_, rfl, ?_⟩
+  cases short : capacityEvidence least elections cs
+  · simp [short] at enough
+    unfold elections at short
+    simp [restoredCapacity, short, enough]
+  · unfold elections at short
+    simp [restoredCapacity, short]
 
 end Iroha.Isi.Governance.Anonymous

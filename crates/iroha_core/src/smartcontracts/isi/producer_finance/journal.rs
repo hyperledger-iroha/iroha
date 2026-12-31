@@ -44,6 +44,7 @@ pub(super) struct CivicStep {
 
 // Work on an unpublished book. On restore the same ordered requests must
 // reproduce every beneficiary, denomination, reserve, charge and terminal stage.
+#[cfg(test)]
 pub(super) fn apply_entry(
     b: &mut Book,
     m: &MandateV1,
@@ -52,6 +53,27 @@ pub(super) fn apply_entry(
     previous: Option<Loan>,
     height: u64,
     step: CivicStep,
+) -> Result<Applied> {
+    apply_with_payouts(b, m, signer, op, previous, (height, step), |book, legs| {
+        payout::Changes::default().settle(
+            book,
+            op,
+            signer,
+            legs,
+            |_| Ok(payout::Payout::default()),
+            |_, _, _| Ok(false),
+        )
+    })
+}
+
+pub(super) fn apply_with_payouts(
+    b: &mut Book,
+    m: &MandateV1,
+    signer: &AccountId,
+    op: &OperationV1,
+    previous: Option<Loan>,
+    (height, step): (u64, CivicStep),
+    settle: impl FnOnce(&mut Book, &mut [Cash]) -> Result<()>,
 ) -> Result<Applied> {
     use ActionV1::*;
     if op.facility != b.terms.facility
@@ -84,6 +106,7 @@ pub(super) fn apply_entry(
             return Err(R::Closed);
         }
         match &op.action {
+            ClaimReserved(amount) => cash.push(Cash::Pay(signer.clone(), *amount)),
             FundAdministration => cash = b.fund_administration(signer)?,
             CloseAdministration => {
                 cash.push(b.close_administration(signer, height, step.had_service)?)
@@ -118,7 +141,14 @@ pub(super) fn apply_entry(
                             | CivicActionV1::Service(ServiceActionV1::Refund) => {
                                 Cash::Refund(t.to.clone(), t.amount)
                             }
-                            _ => Cash::Pay(t.to.clone(), t.amount),
+                            CivicActionV1::Service(ServiceActionV1::ReceiveAdvance) => {
+                                Cash::Advance(t.to.clone(), t.amount)
+                            }
+                            CivicActionV1::Petition(_)
+                            | CivicActionV1::Service(ServiceActionV1::Reimburse) => {
+                                Cash::Pay(t.to.clone(), t.amount)
+                            }
+                            _ => return Err(R::Evidence),
                         };
                         cash.push(movement);
                     } else {
@@ -162,6 +192,7 @@ pub(super) fn apply_entry(
         stage = loan.stage;
         order = Some(loan);
     }
+    settle(b, &mut cash)?;
     account_cash(b, &cash)?;
     b.validate()?;
     let receipt = FacilityReceiptV1 {
@@ -196,6 +227,7 @@ pub(super) fn apply_entry(
 pub(super) struct Replay {
     pub(super) book: Book,
     pub(super) loans: BTreeMap<Id, Loan>,
+    pub(super) payouts: BTreeMap<AccountId, payout::Payout>,
     pub(super) origins: BTreeMap<Id, reads::MandateSummaryV1>,
     pub(super) civic: Option<CivicStateV1>,
     // A terminal title lookup would see subscriptions made *after* a
@@ -212,6 +244,7 @@ impl Replay {
         Ok(Self {
             book: Book::new(first)?,
             loans: BTreeMap::new(),
+            payouts: BTreeMap::new(),
             origins: BTreeMap::from([(first.id()?, reads::MandateSummaryV1::new(first)?)]),
             civic: first
                 .civic_policy
@@ -290,17 +323,39 @@ impl Replay {
             (_, None) => None,
         };
         let mut next = self.book.clone();
-        let applied = apply_entry(
+        let mut payouts = payout::Changes::default();
+        let applied = apply_with_payouts(
             &mut next,
             m,
             &entry.signer,
             op,
             self.loans.get(&op.business).cloned(),
-            receipt.height,
-            CivicStep {
-                had_service,
-                hearing_funding,
-                outcome,
+            (
+                receipt.height,
+                CivicStep {
+                    had_service,
+                    hearing_funding,
+                    outcome,
+                },
+            ),
+            |book, legs| {
+                payouts.settle(
+                    book,
+                    op,
+                    &entry.signer,
+                    legs,
+                    |owner| Ok(self.payouts.get(owner).copied().unwrap_or_default()),
+                    // The cut authenticates which original legs were withheld.
+                    // Never compare a historical decision to today's controls.
+                    // Recreate payee, amount and eligibility before comparing
+                    // the resulting ordered legs and receipt in full below.
+                    |prior, _, _| {
+                        Ok(matches!(
+                            entry.cash.get(prior.len()),
+                            Some(Cash::Reserved(..))
+                        ))
+                    },
+                )
             },
         )?;
         if applied.receipt != *receipt || applied.cash != entry.cash {
@@ -350,6 +405,7 @@ impl Replay {
             self.origins.insert(op.mandate, row);
             self.loans.insert(op.business, order);
         }
+        payouts.commit(&mut self.payouts);
         self.book = next;
         self.height = receipt.height;
         Ok(())

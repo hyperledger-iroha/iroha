@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 from pathlib import Path
 
@@ -10,7 +11,8 @@ import pytest
 import requests
 
 import iroha_python.client as client_module
-from iroha_python import NetworkId, ToriiClient, authority_fee_payment
+from iroha_python import AccountAddress, NetworkId, ToriiClient, authority_fee_payment
+from iroha_python import crypto
 
 
 class NoDispatchSession(requests.Session):
@@ -23,8 +25,8 @@ class NoDispatchSession(requests.Session):
         raise AssertionError("faucet validation must not dispatch HTTP")
 
 
-@pytest.fixture
-def faucet_case():
+@pytest.fixture(params=["shared-ed25519-vector", "ml-dsa", "ed25519"])
+def faucet_case(request):
     path = (
         Path(__file__).resolve().parents[3]
         / "fixtures/prepared_transactions/prepared_transaction_signature_v1.json"
@@ -41,11 +43,54 @@ def faucet_case():
         "expected_authority": vector["signer_account_id"],
         "network_id": NetworkId.parse(vector["network_id"]),
     }
+    if request.param != "shared-ed25519-vector":
+        # Synthetic current-protocol fixtures use the real native constructors and
+        # signer. Keep the shared Rust vector unchanged as an independent oracle.
+        # The omitted algorithm exercises the SDK/network default, ML-DSA.
+        signer = (
+            crypto.CryptoKeyPair.from_seed(bytes([0x71]) * 32)
+            if request.param == "ml-dsa"
+            else crypto.CryptoKeyPair.from_seed(bytes([0x71]) * 32, "ed25519")
+        )
+        assert signer.algorithm == request.param
+        authority = AccountAddress.from_account(
+            public_key=signer.public_key, algorithm=signer.algorithm
+        ).to_i105(753)
+        builder = crypto.TransactionBuilder(
+            pins["network_id"], authority, json.dumps(prepared["fee_payment"]),
+            chain_discriminant=753,
+        )
+        builder.set_creation_time_ms(4_000_000_000_000)
+        builder.set_ttl_ms(3_600_000)
+        builder.set_nonce(2)
+        builder.set_metadata({
+            "prepared_operation_binding": prepared["binding"],
+            "prepared_operation": "faucet",
+            "prepared_semantic_hash": prepared["semantic_hash_hex"],
+            "taira_faucet_claim_marker_version": 1,
+        })
+        builder.add_instruction(crypto.Instruction.register_account(prepared["account_id"], None))
+        builder.add_instruction(crypto.Instruction.transfer_asset_quantity(
+            f"{prepared['asset_definition_id']}#{authority}",
+            prepared["amount"], prepared["account_id"],
+        ))
+        envelope = builder.build_with_signature(
+            signer.sign(bytes(builder.payload_hash())), signer.public_key,
+        )
+        wire = bytes(envelope.signed_transaction_versioned)
+        prepared["signed_transaction_wire_hex"] = wire.hex()
+        prepared["signed_transaction_wire_sha256"] = hashlib.sha256(wire).hexdigest()
+        prepared["transaction_hash_hex"] = envelope.hash_hex()
+        digest = crypto.hash_blake2b_32(client_module._prepared_signature_transcript(
+            prepared, "synthetic native faucet fixture",
+        ))
+        prepared["server_signature"] = signer.sign(digest).hex().upper()
+        pins["expected_authority"] = authority
     session = NoDispatchSession()
     return ToriiClient("https://torii.example", session=session, chain_discriminant=753), session, prepared, pins
 
 
-def test_faucet_validation_authenticates_golden_without_dispatch(
+def test_faucet_validation_authenticates_without_dispatch(
     faucet_case, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client, session, prepared, pins = faucet_case
@@ -64,6 +109,41 @@ def test_faucet_validation_authenticates_golden_without_dispatch(
     )
     authenticated["binding"]["request_id"] = "00" * 32
     assert prepared == original
+    assert session.calls == 0
+
+
+@pytest.mark.parametrize("signature_algorithm", ["ml-dsa", "ed25519"])
+def test_faucet_rejects_another_signer_even_with_a_valid_outer_signature(
+    faucet_case, signature_algorithm: str,
+) -> None:
+    client, session, prepared, pins = faucet_case
+    other_signer = crypto.CryptoKeyPair.from_seed(bytes([0x72]) * 32, signature_algorithm)
+    digest = crypto.hash_blake2b_32(client_module._prepared_signature_transcript(
+        prepared, "mismatched faucet signer",
+    ))
+    signature = other_signer.sign(digest)
+    assert other_signer.verify(digest, signature)
+    prepared["server_signature"] = signature.hex().upper()
+
+    # The inner transaction and its pinned authority remain unchanged. This
+    # exercises both a different key and a different declared authority algorithm.
+    with pytest.raises(ValueError):
+        client.validate_prepared_account_faucet(
+            prepared, **pins, allow_expired_for_recovery=True,
+        )
+    assert session.calls == 0
+
+
+@pytest.mark.parametrize("signature", [
+    None, "", "A", "ab", "00" * 64, "GG", "01" * 4628,
+])
+def test_prepared_signature_encoding_is_bounded_before_verification(faucet_case, signature) -> None:
+    client, session, prepared, pins = faucet_case
+    prepared["server_signature"] = signature
+    with pytest.raises(ValueError, match="server_signature must be nonzero uppercase hex"):
+        client.validate_prepared_account_faucet(
+            prepared, **pins, allow_expired_for_recovery=True,
+        )
     assert session.calls == 0
 
 

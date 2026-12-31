@@ -19,11 +19,12 @@ use iroha_data_model::{
             ParliamentDecisionRuleV1, ParliamentLifecycleParametersV1, ProofProfileIdV1,
             digests::proposal_digest_v1,
         },
+        economics::authority::EconomicStageV1,
         types::{
             AbiVersion, BeaconPulseId, BeaconSessionId, ContractAbiHash, ContractCodeHash,
-            DeliberationPhaseV1, DeployContractProposal, GovernanceExpectedHeadAbsentV1,
-            GovernanceExpectedHeadV1, GovernanceStageV1, ParliamentBody, ProposalContentId,
-            ProposalKind, RiskTierV1,
+            DeliberationPhaseV1, DeployContractProposal, GovernanceAttemptStatusV1,
+            GovernanceExpectedHeadAbsentV1, GovernanceExpectedHeadV1, GovernanceStageV1,
+            ParliamentBody, ProposalContentId, ProposalKind, RiskTierV1,
         },
     },
     smart_contract::ContractAddress,
@@ -498,16 +499,30 @@ impl Driver {
 
     /// Register the initial generation from every citizen in the current block.
     pub(super) fn register_initial(&mut self) -> super::AnonymousRegistrationV1 {
-        let id = self.id();
-        self.state
-            .register_initial_sortition(
+        if self
+            .state
+            .economic_proposal()
+            .is_some_and(|proposal| matches!(proposal.stage, EconomicStageV1::CitizenAssent(_)))
+        {
+            // In this driver every eligible citizen is on the frozen roll.
+            self.state.register_assent_sortition(
+                &network(),
+                self.height,
+                self.now_ms,
+                self.citizens.clone(),
+                self.citizens.len(),
+            )
+        } else {
+            let id = self.id();
+            self.state.register_initial_sortition(
                 id,
                 &network(),
                 self.height,
                 self.now_ms,
                 self.citizens.clone(),
             )
-            .expect("register the initial generation")
+        }
+        .expect("register the initial generation")
     }
 
     /// Register the retry generation from every citizen in the current block.
@@ -758,4 +773,72 @@ pub(super) fn assert_restores(state: &AnonymousParliamentAttemptStateV1) {
         norito::decode_canonical::<AnonymousParliamentAttemptStateV1>(&bytes).expect("decode");
     assert_eq!(&restored, state);
     assert_eq!(restored.validate(&network()), Ok(()));
+}
+
+impl AnonymousParliamentAttemptStateV1 {
+    /// Record the outcome of an economic effect that a test applied itself. A candidate
+    /// ballot never reaches the effect, and no release has a qualified one yet.
+    pub(super) fn settle_for_test(
+        &mut self,
+        status: GovernanceAttemptStatusV1,
+        at: GovernanceAnchorV1,
+        outcome: super::AnonymousExecutionOutcomeV1,
+    ) {
+        assert_eq!(self.attempt.status, GovernanceAttemptStatusV1::Certified);
+        self.finish_execution(status, at, outcome);
+    }
+
+    /// The same attempt just before [`Self::settle_for_test`], which the reducer's own
+    /// restore accepts under a candidate purpose.
+    pub(super) fn unsettled_for_test(&self) -> Self {
+        let mut state = self.clone();
+        if state.execution.take().is_some() {
+            state.attempt.status = GovernanceAttemptStatusV1::Certified;
+        }
+        state
+    }
+
+    /// Add `account` to the candidates of the last draw, which no transaction can do.
+    pub(super) fn invite_for_test(&mut self, account: AccountId) {
+        let draw = self.generations.last_mut().expect("a requested draw");
+        draw.candidates.push(account);
+        draw.candidates.sort_unstable();
+    }
+
+    /// Replace the count of eligible citizens that the first draw request recorded.
+    pub(super) fn count_for_test(&mut self, count: Option<u32>) {
+        self.generations
+            .first_mut()
+            .expect("a requested draw")
+            .status = match count {
+            Some(eligible) => super::AnonymousGenerationStatusV1::AssentAwaitingPulse { eligible },
+            None => super::AnonymousGenerationStatusV1::AwaitingPulse,
+        };
+    }
+
+    /// Close the first election one block after the second draw was requested.
+    pub(super) fn close_late_for_test(&mut self) {
+        let requested = self.generations[1].request_height;
+        let election = self.generations[0]
+            .elections
+            .first_mut()
+            .expect("an election");
+        election
+            .closed
+            .as_mut()
+            .expect("a closed election")
+            .at
+            .height = requested + 1;
+    }
+
+    /// Change the record of the draw request that nobody made.
+    pub(super) fn lapse_for_test(
+        &mut self,
+        change: impl FnOnce(&mut super::economic::AnonymousRequestLapseV1),
+    ) {
+        match &mut self.rejection {
+            Some(super::AnonymousAttemptRejectionV1::RequestLapsed(lapse)) => change(lapse),
+            other => panic!("not a lapsed request: {other:?}"),
+        }
+    }
 }

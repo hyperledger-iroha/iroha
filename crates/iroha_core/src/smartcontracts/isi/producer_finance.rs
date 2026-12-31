@@ -9,10 +9,7 @@ use iroha_data_model::{
     account::{AccountClass, AccountId},
     asset::{AssetBalancePolicy, AssetId, Mintable},
     governance::{
-        anonymous_ballot::{
-            framing::{decode_enc_bounded, enc_bounded},
-            parliament_ballot_qualified_v1,
-        },
+        anonymous_ballot::framing::{decode_enc_bounded, enc_bounded},
         economics::{
             authority::{EconomicActionV1, EconomicProposalV1},
             civic::*,
@@ -30,20 +27,27 @@ use norito::codec::{Decode, Encode};
 
 use super::Execute;
 use crate::{
-    governance::economic_participation::CivicStateV1,
+    governance::{economic_authority::ballots_bind, economic_participation::CivicStateV1},
     runtime::catalog::additions::PARLIAMENT_ECONOMICS,
     state::{StateReadOnly, StateTransaction, WorldReadOnly, WorldTransaction},
 };
 
 mod bindings;
 use bindings::References;
-pub(super) use bindings::retained_account;
+pub(super) use bindings::kept_account;
+#[cfg(test)]
+use bindings::retained_account;
 mod book;
 mod journal;
 mod loan;
+pub(crate) mod office;
 mod origin;
-use journal::{Applied, Entry, apply_entry, entry_key};
+mod payout;
+#[cfg(test)]
+use journal::apply_entry;
+use journal::{Applied, Entry, entry_key};
 pub use origin::mandate_summary;
+pub use payout::claimable;
 mod restore;
 pub(crate) use restore::validate_restore;
 #[cfg(test)]
@@ -75,9 +79,12 @@ enum Cash {
     Pay(AccountId, u64),
     Issue(AccountId, u64),
     Retire(u64),
-    /// Unused money returned to the exact account that locked it. That account's
-    /// receiving controls cannot hold up the other legs of the same operation.
+    /// Unused money owed to the exact account that locked it.
     Refund(AccountId, u64),
+    /// Recorded in the private journal. This leg stays in custody.
+    Reserved(AccountId, u64),
+    /// Must reach the invited citizen before the availability response.
+    Advance(AccountId, u64),
 }
 
 fn quantity(n: u64, scale: u32) -> Result<Quantity> {
@@ -90,8 +97,8 @@ fn key(family: &str, id: Id) -> String {
     format!("{family}/{}", hex::encode(id))
 }
 
-// Book limits bound the number of clusters and open schedule slots. The civic
-// procedure separately caps cohorts, hearings and the documents in each case.
+// Book limits bound live producers, clusters and open schedule slots. The
+// civic procedure caps cohorts, hearings and the documents in each case.
 const ROW_LIMIT: usize = 4 * 1024 * 1024;
 
 fn encode<T: norito::NoritoSerialize>(row: &T) -> Result<Vec<u8>> {
@@ -279,10 +286,16 @@ pub fn order_status(
 // Otherwise two order receipts or heads could reveal one civic payment.
 fn financial_totals(book: &Book) -> Result<TotalsV1> {
     let mut totals = book.totals;
+    totals.reserved_payouts = sub(totals.reserved_payouts, book.civic_reserved)?;
     totals.custody = totals
         .custody
         .checked_sub(book.civic_balance)
-        .filter(|remaining| *remaining >= totals.administration)
+        .and_then(|remaining| remaining.checked_sub(book.civic_reserved))
+        .filter(|remaining| {
+            remaining
+                .checked_sub(totals.administration)
+                .is_some_and(|net| net >= totals.reserved_payouts)
+        })
         .ok_or(R::Evidence)?;
     Ok(totals)
 }
@@ -329,10 +342,7 @@ pub(crate) fn enact(
     auth: &AuthorizationV1,
     m: &MandateV1,
 ) -> Result<()> {
-    if !installed(world.runtime_selection())
-        || !parliament_ballot_qualified_v1()
-        || !has_completion(world)
-    {
+    if !installed(world.runtime_selection()) || !ballots_bind() || !has_completion(world) {
         return Err(R::Unauthorized);
     }
     auth.validate(m)?;
@@ -455,6 +465,7 @@ fn completion(action: &ActionV1) -> bool {
         | Repay(_)
         | PayFee
         | WaiveFee(_)
+        | ClaimReserved(_)
         | Workout(_)
         | WriteOff(_)
         | Recover { .. }
@@ -536,14 +547,19 @@ fn account_cash(b: &mut Book, cash: &[Cash]) -> Result<()> {
     for movement in cash {
         custody = match movement {
             Cash::Lock(n) => custody.checked_add(u128::from(*n)).ok_or(R::Overflow)?,
-            Cash::Pay(_, n) | Cash::Refund(_, n) | Cash::Retire(n) => {
+            Cash::Pay(_, n) | Cash::Advance(_, n) | Cash::Refund(_, n) | Cash::Retire(n) => {
                 custody.checked_sub(u128::from(*n)).ok_or(R::Limit)?
             }
-            Cash::Issue(..) => custody,
+            Cash::Issue(..) | Cash::Reserved(..) => custody,
         };
     }
     let custody = u64::try_from(custody).map_err(|_| R::Overflow)?;
-    if custody < add(b.totals.administration, b.civic_balance)? {
+    if custody
+        < add(
+            add(b.totals.administration, b.civic_balance)?,
+            b.totals.reserved_payouts,
+        )?
+    {
         return Err(R::Limit);
     }
     // Principal is either outstanding, collected once, or still lost. Junior
@@ -697,22 +713,43 @@ fn prepare(
     }
     let prior_totals = b.totals;
     let expected_civic = civic.as_ref().map(|(_, balance)| *balance);
+    let mut payouts = payout::Changes::default();
     let Applied {
         receipt,
         cash,
         order,
-    } = apply_entry(
+    } = journal::apply_with_payouts(
         &mut b,
         &m,
         signer,
         op,
         previous,
-        height,
-        journal::CivicStep {
-            had_service,
-            hearing_funding,
-            outcome: civic.map(|(outcome, _)| outcome),
+        (
+            height,
+            journal::CivicStep {
+                had_service,
+                hearing_funding,
+                outcome: civic.map(|(outcome, _)| outcome),
+            },
+        ),
+        |book, legs| {
+            payouts.settle(
+                book,
+                op,
+                signer,
+                legs,
+                |owner| payout::balance(world, op.facility, owner),
+                |prior, owner, amount| payout::blocked(state, &m, signer, prior, owner, amount),
+            )
         },
+    )?;
+    payouts.stage(
+        world,
+        op.facility,
+        &mut before,
+        &mut after,
+        &mut writes,
+        &mut removes,
     )?;
     if expected_civic.is_some_and(|balance| balance != b.civic_balance) {
         return Err(R::Evidence);
@@ -919,6 +956,9 @@ impl Execute for ExecuteEconomicOperationV1 {
                 state,
             );
         }
+        if let ActionV1::AcceptOffice { motion } = &op.action {
+            return office::accept(state, a, &op, motion);
+        }
         let p = prepare(state, a, &op).map_err(refusal)?;
         let asset = &p.terms.currency.asset;
         let definition = state.world.asset_definition(asset)?;
@@ -958,6 +998,9 @@ impl Execute for ExecuteEconomicOperationV1 {
             super::helpers::ensure_custody_account(&p.terms.custody(), state)?;
         }
         for leg in p.cash {
+            if matches!(leg, Cash::Reserved(..)) {
+                continue;
+            }
             let spending = VerifiedMovement {
                 action: leg,
                 terms: &p.terms,
@@ -987,13 +1030,11 @@ pub(super) struct VerifiedMovement<'a> {
     receipt: &'a FacilityReceiptV1,
 }
 
-/// Why facility cash moves. Only a refund leaves custody without applying the
-/// payee's own receiving controls.
+/// All payments from custody, including refunds and claims, enforce receiver controls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CashPurpose {
     Funding,
     Payment,
-    Refund,
 }
 
 pub(super) enum Movement {
@@ -1028,12 +1069,10 @@ impl VerifiedMovement<'_> {
                 amount(n)?,
                 CashPurpose::Funding,
             ),
-            Cash::Pay(to, n) => {
+            Cash::Pay(to, n) | Cash::Advance(to, n) | Cash::Refund(to, n) => {
                 Movement::Transfer(vault, asset(to), amount(n)?, CashPurpose::Payment)
             }
-            Cash::Refund(to, n) => {
-                Movement::Transfer(vault, asset(to), amount(n)?, CashPurpose::Refund)
-            }
+            Cash::Reserved(..) => return Err(refusal(R::Evidence)),
             Cash::Issue(to, n) => Movement::Supply(asset(to), amount(n)?, true),
             Cash::Retire(n) => Movement::Supply(vault, amount(n)?, false),
         };

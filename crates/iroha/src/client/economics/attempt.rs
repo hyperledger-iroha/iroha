@@ -3,7 +3,11 @@
 use super::*;
 use iroha_data_model::governance::{
     anonymous_ballot::checked_anonymous_governance_attempt_id_v1,
-    economics::{ActionV1, FundingV1, OperationV1, authority::EconomicProposalV1, frame},
+    economics::{
+        ActionV1, FundingV1, OperationV1,
+        authority::{EconomicProposalV1, EconomicStageV1},
+        frame,
+    },
     types::{ProposalContentId, ProposalKind},
 };
 
@@ -14,9 +18,11 @@ impl AccountClient {
     /// Supply the exact incumbent mandate from the observed facility for a successor,
     /// or `None` and an absent head for an initial grant.
     ///
-    /// This offline draft has no authority. Core checks the live head, eligible
-    /// electorate, prior vote receipts, retry budget, selected rules and currency
-    /// registry. Preparing the instruction neither signs nor submits a transaction.
+    /// This offline draft has no authority. Core checks the live head, the size of the
+    /// voter roll, everyone's signed acceptance of their office, prior vote receipts,
+    /// retry budget, selected rules and currency registry. See
+    /// [`Self::prepare_office_acceptance`]. Preparing the instruction neither signs nor
+    /// submits a transaction.
     ///
     /// # Errors
     /// Refuses foreign networks or proposers, changed content, invalid terms or
@@ -29,16 +35,128 @@ impl AccountClient {
         reviewed: ProposalContentId,
         attempt_sequence: u32,
     ) -> Result<ExecuteEconomicOperationV1> {
+        eyre::ensure!(
+            &proposal.motion.proposer == self.authority(),
+            "economic attempt requires its proposer"
+        );
+        let (terms, prior) = self.review_motion(view, predecessor, proposal)?;
+        let bytes = frame(proposal).map_err(|e| eyre!("invalid economic proposal frame: {e:?}"))?;
+        let kind = ProposalKind::EconomicMandate(Box::new(proposal.clone()));
+        let content = ProposalContentId::derive_checked_v1(&kind)
+            .map_err(|_| eyre!("cannot derive economic content ID"))?;
+        eyre::ensure!(
+            content == reviewed,
+            "reviewed economic proposal has changed"
+        );
+        let attempt = checked_anonymous_governance_attempt_id_v1(content, attempt_sequence)
+            .map_err(|_| eyre!("cannot derive economic attempt ID"))?;
+        ExecuteEconomicOperationV1::new(&OperationV1 {
+            facility: view.facility,
+            mandate: terms
+                .id()
+                .map_err(|e| eyre!("invalid economic mandate: {e:?}"))?,
+            business: view.facility,
+            operation: attempt.into_bytes(),
+            prior,
+            action: ActionV1::CreateEconomicAttempt {
+                proposal: bytes,
+                attempt_sequence,
+            },
+        })
+        .map_err(|e| eyre!("invalid economic operation: {e:?}"))
+    }
+
+    /// Prepare an unsigned acceptance of the office that a motion gives this account.
+    /// Everyone a motion names for a new office signs one before the motion can open,
+    /// because the office takes them off the voter roll. `reviewed` pins
+    /// [`EconomicMotionV1::digest`](iroha_data_model::governance::economics::authority::EconomicMotionV1::digest).
+    /// The acceptance covers all three votes on that exact text in that round, and nothing
+    /// else. It cannot be withdrawn. Supply the exact incumbent mandate for a successor.
+    /// After the motion opens, its signed nominee cannot delete or replace that
+    /// account ID until 90 days after the last opening or the vote ends, whichever is later.
+    ///
+    /// # Errors
+    /// Refuses a motion that gives this account no new office, a changed text, and
+    /// everything [`Self::prepare_economic_attempt`] refuses about the motion itself.
+    pub fn prepare_office_acceptance(
+        &self,
+        view: &FacilityReadV1,
+        predecessor: Option<&MandateV1>,
+        proposal: &EconomicProposalV1,
+        reviewed: Id,
+    ) -> Result<ExecuteEconomicOperationV1> {
+        eyre::ensure!(
+            matches!(
+                proposal.stage,
+                EconomicStageV1::Ordinary | EconomicStageV1::FirstAssembly
+            ),
+            "an office is accepted before the first vote on the motion"
+        );
+        let named = self.economic_office_acceptances(view, predecessor, proposal)?;
+        let (terms, _) = self.review_motion(view, predecessor, proposal)?;
+        let motion = &proposal.motion;
+        eyre::ensure!(
+            named.binary_search(self.authority()).is_ok(),
+            "this motion gives this account no office that it must accept"
+        );
+        let id = motion
+            .digest()
+            .map_err(|_| eyre!("cannot derive economic motion ID"))?;
+        eyre::ensure!(id == reviewed, "reviewed economic motion has changed");
+        ExecuteEconomicOperationV1::new(&OperationV1 {
+            facility: view.facility,
+            mandate: terms
+                .id()
+                .map_err(|e| eyre!("invalid economic mandate: {e:?}"))?,
+            business: view.facility,
+            operation: id,
+            prior: 0,
+            action: ActionV1::AcceptOffice {
+                motion: frame(motion).map_err(|e| eyre!("invalid economic motion frame: {e:?}"))?,
+            },
+        })
+        .map_err(|e| eyre!("invalid economic operation: {e:?}"))
+    }
+
+    /// Everyone who must sign an acceptance before the motion can open. An officer who
+    /// keeps the same office under a mandate in force does not, and neither does the proposer.
+    ///
+    /// # Errors
+    /// Refuses everything [`Self::prepare_economic_attempt`] refuses about the motion itself.
+    pub fn economic_office_acceptances(
+        &self,
+        view: &FacilityReadV1,
+        predecessor: Option<&MandateV1>,
+        proposal: &EconomicProposalV1,
+    ) -> Result<Vec<AccountId>> {
+        let (terms, _) = self.review_motion(view, predecessor, proposal)?;
+        let ended = view
+            .head
+            .as_ref()
+            .is_some_and(|head| head.action == EconomicActionV1::Terminate);
+        EconomicProposalV1::required_acceptances(
+            &proposal.motion.proposer,
+            &terms,
+            predecessor.filter(|_| !ended),
+        )
+        .map_err(|e| eyre!("invalid economic offices: {e:?}"))
+    }
+
+    /// Check a motion against the observed facility and its incumbent mandate. Returns its
+    /// terms and the mandate sequence they follow.
+    fn review_motion(
+        &self,
+        view: &FacilityReadV1,
+        predecessor: Option<&MandateV1>,
+        proposal: &EconomicProposalV1,
+    ) -> Result<(MandateV1, u64)> {
         let motion = &proposal.motion;
         eyre::ensure!(
             view.network == *self.network_id()
+                && &view.account == self.authority()
                 && &motion.root == self.network_id().as_bytes()
                 && motion.facility == view.facility,
-            "foreign economic proposal"
-        );
-        eyre::ensure!(
-            &motion.proposer == self.authority(),
-            "economic attempt requires its proposer"
+            "foreign economic proposal or viewer"
         );
         let terms = proposal
             .checked_mandate()
@@ -70,12 +188,13 @@ impl AccountClient {
                 .map_err(|e| eyre!("invalid economic predecessor or recusals: {e:?}"))?;
         eyre::ensure!(exclusions == motion.recusals, "incorrect economic recusals");
         let prior = match (view.head.as_ref(), predecessor) {
-            (None, None) => 0,
+            (None, None) if view.claimable == 0 => 0,
             (Some(head), Some(old)) => {
                 let projected = FacilityReadV1::project(
                     view.network,
                     view.height,
                     view.facility,
+                    view.account.clone(),
                     Some((
                         old.clone(),
                         head.action,
@@ -86,7 +205,7 @@ impl AccountClient {
                 )
                 .map_err(|e| eyre!("invalid economic head: {e:?}"))?;
                 eyre::ensure!(
-                    &projected == view && old.root == terms.root,
+                    projected.head == view.head && old.root == terms.root,
                     "stale or inconsistent economic head"
                 );
                 check_successor(old, head.action, &terms, motion.action)?;
@@ -99,31 +218,7 @@ impl AccountClient {
             prior.checked_add(1) == Some(terms.sequence),
             "wrong economic mandate sequence"
         );
-
-        let bytes = frame(proposal).map_err(|e| eyre!("invalid economic proposal frame: {e:?}"))?;
-        let kind = ProposalKind::EconomicMandate(Box::new(proposal.clone()));
-        let content = ProposalContentId::derive_checked_v1(&kind)
-            .map_err(|_| eyre!("cannot derive economic content ID"))?;
-        eyre::ensure!(
-            content == reviewed,
-            "reviewed economic proposal has changed"
-        );
-        let attempt = checked_anonymous_governance_attempt_id_v1(content, attempt_sequence)
-            .map_err(|_| eyre!("cannot derive economic attempt ID"))?;
-        ExecuteEconomicOperationV1::new(&OperationV1 {
-            facility: view.facility,
-            mandate: terms
-                .id()
-                .map_err(|e| eyre!("invalid economic mandate: {e:?}"))?,
-            business: view.facility,
-            operation: attempt.into_bytes(),
-            prior,
-            action: ActionV1::CreateEconomicAttempt {
-                proposal: bytes,
-                attempt_sequence,
-            },
-        })
-        .map_err(|e| eyre!("invalid economic operation: {e:?}"))
+        Ok((terms, prior))
     }
 }
 
@@ -167,12 +262,13 @@ fn check_successor(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::tests::civic_facility, *};
     use crate::client::evidence_http_tests::{base_url, client_with_base_url};
     use iroha_data_model::governance::{
         anonymous_ballot::anonymous_governance_attempt_id_v1,
-        economics::authority::{
-            ConstitutionalTermsV1, EconomicFindingsV1, EconomicMotionV1, EconomicStageV1,
+        economics::{
+            authority::{ConstitutionalTermsV1, EconomicFindingsV1, EconomicMotionV1},
+            civic::CivicPolicyV1,
         },
     };
 
@@ -183,7 +279,14 @@ mod tests {
         ))
         .unwrap();
         m.root = *account.network_id().as_bytes();
-        let view = FacilityReadV1::project(*account.network_id(), 12, m.facility, None).unwrap();
+        let view = FacilityReadV1::project(
+            *account.network_id(),
+            12,
+            m.facility,
+            account.authority().clone(),
+            None,
+        )
+        .unwrap();
         (account, m, view)
     }
 
@@ -222,7 +325,7 @@ mod tests {
                     funded_alternative: [10; 32],
                     challenges: [11; 32],
                     electorate_review: [12; 32],
-                    electorate: [13; 32],
+                    round: 0,
                     interval_ms: 100,
                     notice_ms: 20,
                 }),
@@ -259,6 +362,7 @@ mod tests {
                 view.network,
                 prior.review,
                 prior.facility,
+                account.authority().clone(),
                 Some((
                     prior.clone(),
                     previous,
@@ -310,6 +414,197 @@ mod tests {
         assert_ne!(initial, retry);
     }
 
+    /// The first vote on `action`, proposed by the publisher of `m`.
+    fn nomination(
+        account: &AccountClient,
+        m: &MandateV1,
+        prior: Option<&MandateV1>,
+        action: EconomicActionV1,
+    ) -> EconomicProposalV1 {
+        let mut p = proposal(account, m, None);
+        p.motion.action = action;
+        p.motion.proposer = m.publisher.clone();
+        p.motion.recusals = EconomicProposalV1::required_recusals(&m.publisher, m, prior).unwrap();
+        p
+    }
+
+    #[test]
+    fn office_acceptance_binds_the_exact_motion_round_view_and_recusals() {
+        let (account, ..) = funded();
+        let mut m = civic_facility(account.network_id());
+        let view = FacilityReadV1::project(
+            *account.network_id(),
+            12,
+            m.facility,
+            account.authority().clone(),
+            None,
+        )
+        .unwrap();
+        let grant = |m: &MandateV1| nomination(&account, m, None, EconomicActionV1::Grant);
+        let accept = |view: &FacilityReadV1, p: &EconomicProposalV1, pin| {
+            account.prepare_office_acceptance(view, None, p, pin)
+        };
+        let own = |view: &FacilityReadV1, p: &EconomicProposalV1| {
+            accept(view, p, p.motion.digest().unwrap())
+        };
+        // Whoever holds no office in the motion has nothing to accept.
+        let refused = own(&view, &grant(&m)).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("no office that it must accept")
+        );
+        let mut policy: CivicPolicyV1 = read_frame(m.civic_policy.as_ref().unwrap()).unwrap();
+        policy.reviewers[0].account = account.authority().clone();
+        policy
+            .reviewers
+            .sort_unstable_by(|a, b| a.account.cmp(&b.account));
+        m.civic_policy = Some(frame(&policy).unwrap());
+        let p = grant(&m);
+        let pin = p.motion.digest().unwrap();
+        assert_eq!(
+            own(&view, &p).unwrap().operation(),
+            Ok(OperationV1 {
+                facility: m.facility,
+                business: m.facility,
+                mandate: m.id().unwrap(),
+                operation: pin,
+                prior: 0,
+                action: ActionV1::AcceptOffice {
+                    motion: frame(&p.motion).unwrap(),
+                },
+            })
+        );
+        let named = account
+            .economic_office_acceptances(&view, None, &p)
+            .unwrap();
+        assert!(named.binary_search(account.authority()).is_ok());
+        assert!(named.binary_search(&p.motion.proposer).is_err());
+
+        let mut round = p.clone();
+        round.motion.constitution.as_mut().unwrap().round += 1;
+        assert!(accept(&view, &round, pin).is_err());
+        assert_ne!(
+            own(&view, &round).unwrap().operation().unwrap().operation,
+            pin
+        );
+        let changes: [&dyn Fn(&mut EconomicProposalV1); 5] = [
+            &|p| p.motion.findings.review = [66; 32],
+            &|p| p.motion.proposer = account.authority().clone(),
+            &|p| p.motion.recusals.retain(|a| a != &policy.agenda.account),
+            &|p| {
+                p.motion
+                    .recusals
+                    .push(client_with_base_url(base_url()).account);
+                p.motion.recusals.sort_unstable();
+            },
+            // The acceptance comes before the first vote and covers all three.
+            &|p| {
+                p.stage = EconomicStageV1::SecondAssembly(anonymous_governance_attempt_id_v1(
+                    content(p),
+                    0,
+                ));
+            },
+        ];
+        for (i, change) in changes.into_iter().enumerate() {
+            let mut changed = p.clone();
+            change(&mut changed);
+            assert!(accept(&view, &changed, pin).is_err(), "{i}");
+            assert_eq!(own(&view, &changed).is_err(), i != 0, "{i}");
+        }
+        let views: [&dyn Fn(&mut FacilityReadV1); 5] = [
+            &|view| view.account = m.auditor.clone(),
+            &|view| {
+                view.network = iroha_data_model::NetworkId::from_genesis_hash(
+                    iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(
+                        b"another network",
+                    )),
+                );
+            },
+            &|view| view.facility = [42; 32],
+            &|view| view.height = m.review,
+            // A facility that does not exist owes nobody anything.
+            &|view| view.claimable = 1,
+        ];
+        for (i, change) in views.into_iter().enumerate() {
+            let mut changed = view.clone();
+            change(&mut changed);
+            assert!(accept(&changed, &p, pin).is_err(), "{i}");
+        }
+    }
+
+    #[test]
+    fn office_acceptance_distinguishes_continuity_reassignment_and_a_terminated_mandate() {
+        use EconomicActionV1::{Amend, Grant, Terminate, Transfer};
+        let (account, ..) = funded();
+        let mut old = civic_facility(account.network_id());
+        old.auditor = account.authority().clone();
+        let head = |prior: &MandateV1, action| {
+            FacilityReadV1::project(
+                *account.network_id(),
+                12,
+                prior.facility,
+                account.authority().clone(),
+                Some((
+                    prior.clone(),
+                    action,
+                    Default::default(),
+                    17,
+                    Default::default(),
+                )),
+            )
+            .unwrap()
+        };
+        let accept = |view: &FacilityReadV1, prior: Option<&MandateV1>, p: &EconomicProposalV1| {
+            account.prepare_office_acceptance(view, prior, p, p.motion.digest().unwrap())
+        };
+        let view = head(&old, Grant);
+        let mut next = old.clone();
+        next.sequence += 1;
+        next.predecessor = Some(old.id().unwrap());
+        // An officer who keeps the office signs nothing, and cannot stop a change that way.
+        let kept = nomination(&account, &next, Some(&old), Amend);
+        let refused = accept(&view, Some(&old), &kept).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("no office that it must accept")
+        );
+        assert!(
+            account
+                .economic_office_acceptances(&view, Some(&old), &kept)
+                .unwrap()
+                .is_empty()
+        );
+        // An officer who gets another office signs for it.
+        std::mem::swap(&mut next.auditor, &mut next.appeal);
+        let reassigned = nomination(&account, &next, Some(&old), Amend);
+        assert!(accept(&view, Some(&old), &reassigned).is_ok());
+        assert!(accept(&view, None, &reassigned).is_err());
+        let mut stale = view;
+        stale.head.as_mut().unwrap().mandate = [99; 32];
+        assert!(accept(&stale, Some(&old), &reassigned).is_err());
+
+        // A termination ends every office, so a transfer needs everyone's signature again.
+        let mut ended = old.clone();
+        ended.sequence += 1;
+        ended.predecessor = Some(old.id().unwrap());
+        let terminated = head(&ended, Terminate);
+        let mut successor = ended.clone();
+        successor.manager = client_with_base_url(base_url()).account;
+        successor.predecessor = Some(ended.id().unwrap());
+        successor.sequence += 1;
+        let mut transfer = nomination(&account, &successor, Some(&ended), Transfer);
+        let op = accept(&terminated, Some(&ended), &transfer)
+            .unwrap()
+            .operation()
+            .unwrap();
+        assert_eq!((op.prior, op.mandate), (0, successor.id().unwrap()));
+        // The former manager stays excluded.
+        transfer.motion.recusals.retain(|a| a != &ended.manager);
+        assert!(accept(&terminated, Some(&ended), &transfer).is_err());
+    }
+
     #[test]
     fn economic_attempt_refuses_changed_evidence_stage_signer_and_domain() {
         let (account, terms, view) = funded();
@@ -319,6 +614,10 @@ mod tests {
             account.prepare_economic_attempt(view, None, p, pin, 0)
         };
         assert!(draft(&funded().0, &view, &p).is_err());
+        let mut wrong_reader = view.clone();
+        wrong_reader.account = terms.manager.clone();
+        assert_ne!(&wrong_reader.account, account.authority());
+        assert!(draft(&account, &wrong_reader, &p).is_err());
         let mut foreign = view.clone();
         foreign.network = iroha_data_model::NetworkId::from_genesis_hash(
             iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(
@@ -365,6 +664,7 @@ mod tests {
             empty.network,
             empty.height,
             empty.facility,
+            account.authority().clone(),
             Some((
                 prior.clone(),
                 EconomicActionV1::Grant,

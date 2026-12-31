@@ -29,6 +29,9 @@ use iroha_data_model::{
 use iroha_model_base::domain::DomainId;
 use iroha_primitives::numeric::NumericSpec;
 
+mod office;
+mod reserved;
+
 fn opening() -> BTreeMap<AccountId, u64> {
     // The provider funds 200 of protection in both trials. Only the
     // subscribed loan draws its remaining 800. All amounts are minor units.
@@ -144,7 +147,7 @@ pub(super) fn fixture(mut terms: MandateV1, mintable: Mintable) -> (State, Manda
     let mut tx = block.transaction();
     assert!(installed(tx.world.runtime_selection()));
     assert!(has_completion(&*tx.world));
-    assert!(!parliament_ballot_qualified_v1());
+    assert!(!iroha_data_model::governance::anonymous_ballot::parliament_ballot_qualified_v1());
     // Legal authority is deliberately absent. These four rows are solely the
     // initial data needed by the servicing handler in this isolated transaction.
     let id = terms.id().unwrap();
@@ -179,7 +182,12 @@ pub(super) fn fixture(mut terms: MandateV1, mintable: Mintable) -> (State, Manda
     );
     assert!(authorization(&*tx.world, id).unwrap().is_none());
     assert_eq!(
-        validate_restore(&*tx.world, tx.network_id()),
+        validate_restore(
+            &*tx.world,
+            tx.network_id(),
+            tx.block_height(),
+            Some(tx.block_unix_timestamp_ms())
+        ),
         Err("economic State reconciliation failed (Unauthorized)".to_owned())
     );
     tx.apply();
@@ -895,10 +903,14 @@ fn lifecycle(trial: Trial) {
         for leg in legs {
             match leg {
                 Cash::Lock(n) => *expected.get_mut(&signer).unwrap() -= n,
-                Cash::Pay(to, n) | Cash::Refund(to, n) | Cash::Issue(to, n) => {
+                Cash::Pay(to, n)
+                | Cash::Advance(to, n)
+                | Cash::Refund(to, n)
+                | Cash::Issue(to, n) => {
                     *expected.entry(to).or_default() += n;
                 }
                 Cash::Retire(_) => (),
+                Cash::Reserved(..) => panic!("unrestricted order cannot withhold a payout"),
             }
         }
         check_balances(world, &m, &expected, result.totals);
@@ -954,7 +966,7 @@ fn lifecycle(trial: Trial) {
     for name in encumbrances(c) {
         assert_eq!(decode::<Id>(rows.get(&name).unwrap()).unwrap(), c.order);
     }
-    assert!(validate_restore(world, state.network_id_ref()).is_err());
+    assert!(validate_restore(world, state.network_id_ref(), end, Some(end * 1_000)).is_err());
 }
 
 /// Set or lift one account's receiving limit under the asset owner's authority.
@@ -1047,10 +1059,34 @@ fn i17_a_payer_at_its_receiving_limit_cannot_hold_the_other_refunds() {
     // balance in escrow while returning the unaffected producer's 200.
     *expected.get_mut(&actor(7)).unwrap() -= 200;
     *expected.get_mut(&actor(11)).unwrap() -= 1_000;
+    {
+        let view = state.view();
+        let result = receipt(view.world(), expire.operation).unwrap().unwrap();
+        assert_eq!(result.stage, StageV1::Closed);
+        assert_eq!(result.totals.custody, 180 + 200 + 1_000);
+        assert_eq!(result.totals.reserved_payouts, 1_200);
+        check_balances(view.world(), &m, &expected, result.totals);
+        for (i, n) in [(6, 0), (7, 200), (11, 1_000)] {
+            assert_eq!(claimable(view.world(), m.facility, &actor(i)), Ok(n));
+        }
+    }
+    reserved::check_replay(&state, &m);
+    // A second payee's balance cannot make the buyer's overclaim valid.
+    limit_holding(&state, height + 1, &m, 7, None);
+    let claim = |n| facility_op(&m, 202, 1, ActionV1::ClaimReserved(n));
+    assert_eq!(
+        dispatch(&state, height + 1, &actor(7), &claim(201)),
+        Err(refusal(R::Limit))
+    );
+    dispatch(&state, height + 1, &actor(7), &claim(200)).unwrap();
+    *expected.get_mut(&actor(7)).unwrap() += 200;
     let view = state.view();
-    let result = receipt(view.world(), expire.operation).unwrap().unwrap();
-    assert_eq!(result.stage, StageV1::Closed);
-    assert_eq!(result.totals.custody, 180 + 200 + 1_000);
+    let result = receipt(view.world(), claim(200).operation)
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.totals.reserved_payouts, 1_000);
+    assert_eq!(claimable(view.world(), m.facility, &actor(7)), Ok(0));
+    assert_eq!(claimable(view.world(), m.facility, &actor(11)), Ok(1_000));
     check_balances(view.world(), &m, &expected, result.totals);
 }
 
@@ -1063,10 +1099,45 @@ fn blocked_provider_can_still_receive_repayment_and_fee_in_reserve() {
     let (payer, height, partial) = replay_to_last(&state, &m, &pilot);
     limit_holding(&state, height, &m, 11, Some(0));
     dispatch(&state, height, &payer, &partial).unwrap();
-    let view = state.view();
-    let result = receipt(view.world(), partial.operation).unwrap().unwrap();
-    assert_eq!(result.totals.outstanding, 500);
-    assert_eq!(result.totals.custody, 180 + 200 + 300);
+    {
+        let view = state.view();
+        let result = receipt(view.world(), partial.operation).unwrap().unwrap();
+        assert_eq!(result.totals.outstanding, 500);
+        assert_eq!(result.totals.custody, 180 + 200 + 300);
+        assert_eq!(result.totals.reserved_payouts, 300);
+        assert_eq!(claimable(view.world(), m.facility, &actor(11)), Ok(300));
+        check_balances(
+            view.world(),
+            &m,
+            &BTreeMap::from([(actor(7), 540), (actor(8), 1_200)]),
+            result.totals,
+        );
+    }
+    let finish = OperationV1 {
+        operation: [202; 32],
+        prior: partial.prior + 1,
+        action: ActionV1::Repay(500),
+        ..partial
+    };
+    dispatch(&state, 61, &payer, &finish).unwrap();
+    let fee = OperationV1 {
+        operation: [203; 32],
+        prior: finish.prior + 1,
+        action: ActionV1::PayFee,
+        ..finish
+    };
+    dispatch(&state, 62, &payer, &fee).unwrap();
+    {
+        let view = state.view();
+        let result = receipt(view.world(), fee.operation).unwrap().unwrap();
+        assert_eq!(result.stage, StageV1::Closed);
+        let t = result.totals;
+        assert_eq!((t.outstanding, t.returned, t.fees), (0, 800, 40));
+        assert_eq!((t.custody, t.reserved_payouts), (1_220, 1_040));
+        assert_eq!(claimable(view.world(), m.facility, &actor(11)), Ok(1_040));
+        check_balances(view.world(), &m, &BTreeMap::from([(actor(8), 1_200)]), t);
+    }
+    reserved::claim_after_sunset(&state, &m);
 }
 
 #[test]
@@ -1082,7 +1153,13 @@ fn a_supplier_payment_still_obeys_the_receiving_limit() {
     let (signer, height, release) = replay_to_last(&state, &m, &pilot);
     // The supplier already holds the 400 paid when work started.
     limit_holding(&state, height, &m, 8, Some(400));
+    let before = summary(state.view().world(), m.facility).unwrap().unwrap();
     assert!(dispatch(&state, height, &signer, &release).is_err());
+    assert_eq!(
+        claimable(state.view().world(), m.facility, &actor(8)),
+        Ok(0)
+    );
+    assert_eq!(summary(state.view().world(), m.facility), Ok(Some(before)));
     assert!(
         receipt(state.view().world(), release.operation)
             .unwrap()

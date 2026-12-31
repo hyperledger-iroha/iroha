@@ -160,12 +160,13 @@ impl Ledger {
                     *balance = balance.checked_sub(n).expect("unfunded debit");
                     self.held += n;
                 }
-                Cash::Pay(to, n) | Cash::Refund(to, n) => {
+                Cash::Pay(to, n) | Cash::Advance(to, n) | Cash::Refund(to, n) => {
                     self.held = self.held.checked_sub(n).unwrap();
                     *self.balances.entry(to).or_default() += n;
                 }
                 Cash::Issue(to, n) => *self.balances.entry(to).or_default() += n,
                 Cash::Retire(n) => self.held = self.held.checked_sub(n).unwrap(),
+                Cash::Reserved(..) => panic!("no receiving restriction in these vectors"),
             }
         }
         self.check();

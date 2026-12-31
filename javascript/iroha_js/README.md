@@ -4837,8 +4837,10 @@ lowercase hexadecimal digits.
 
 Each signed GET checks the Norito header, schema, checksum, alignment,
 height field, network and requested IDs before returning the original
-`Buffer` (32 KiB maximum). The private participation read also checks
-the account. An alias works only for the signing key's own account.
+`Buffer` (32 KiB maximum). The facility and private participation reads also
+check the account. Both responses are private. The facility response ends
+with the signing account's outstanding claimable amount as a u64 in minor
+units. Keep these bytes out of shared caches and logs. An alias works only for the signing key's own account.
 For a delegated signing key, set `canonicalAuth.accountId` to the
 account's exact I105 address. Keep the reply private.
 

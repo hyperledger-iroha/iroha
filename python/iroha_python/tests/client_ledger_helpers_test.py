@@ -988,6 +988,7 @@ def test_prepared_authentication_verifies_server_signature_under_the_bound_envel
 
     class Envelope:
         def __init__(self, public_key: bytes) -> None:
+            self.authority = str(vector["signer_account_id"])
             self.public_key = public_key
 
         def hash_hex(self) -> str:

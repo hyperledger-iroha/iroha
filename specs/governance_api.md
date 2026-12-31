@@ -679,6 +679,28 @@ ID from `ProposalKind::EconomicMandate`. Use the bytes returned by
 for `OperationV1.operation`. A retry preserves the content ID and gets a
 distinct attempt ID. Opening an attempt creates no payment receipt.
 
+Before admission, each newly named officer or reviewer accepts the exact
+`EconomicMotionV1`. Use the initial proposal and the signed facility
+view with `AccountClient::economic_office_acceptances` to list the
+people who must accept. Use `AccountClient::prepare_office_acceptance`
+to pin the reviewed motion digest. Run
+`iroha app gov economics accept-office --proposal FILE` to preview the
+nominee's offices and `motion_id`. Add `--predecessor FILE` for a successor.
+Adding `--reviewed HEX` emits the unsigned operation.
+The unsigned request is `ActionV1::AcceptOffice { motion }` with canonical
+motion bytes. Set `facility` and `business` to the facility, `mandate` to the
+new terms digest, `operation` to the motion digest and `prior` to zero.
+An acceptance is indexed by motion and signer. It is irrevocable and
+has no financial effect. The same signature covers subsequent stages of
+that text and round. A changed motion or round needs fresh acceptance.
+Once an attempt opens, each signed nominee must keep that account ID
+until 90 days after the latest opening. An open vote also prevents any
+excluded person from deleting or replacing their ID.
+An incumbent retaining the same office under a mandate still in force,
+and the proposer signing the motion, need no separate acceptance.
+The [voting rules](sora_parliament_economics.md#economic-voting-rules)
+define the exclusions and the limits on retries.
+
 Use `AccountClient::prepare_economic_attempt` with a signed facility view,
 the incumbent mandate for a successor, the full proposal, its reviewed
 content ID and the zero-based attempt sequence. The CLI fetches that view
@@ -700,7 +722,7 @@ payment or substitute for a finality proof.
 
 | Signed GET route | Record in `governance::economics::reads` |
 | --- | --- |
-| `/v1/gov/economics/facilities/{id}` | `FacilityReadV1` carries the current mandate digest, action, review and admission heights, denomination, limits, revision and accumulated amounts. |
+| `/v1/gov/economics/facilities/{id}` | `FacilityReadV1` carries the current mandate digest, action, review and admission heights, denomination, limits, revision and accumulated amounts. It also binds the authenticated account and its private `claimable` amount. |
 | `/v1/gov/economics/mandates/{id}` | `MandateReadV1` carries financing totals and application counts under one original mandate digest, including servicing after succession. |
 | `/v1/gov/economics/orders/{id}` | `OrderReadV1` carries the original mandate digest, facility, last committed stage, due height, arrears, balances, losses, recovery and fees. Arrears equal outstanding principal strictly after the due height. |
 | `/v1/gov/economics/receipts/{id}` | `ReceiptReadV1` carries one operation outcome. A petition receipt includes its dated status. Civic receipts omit transfer details, request digests and per-operation balances. |
@@ -725,7 +747,9 @@ can be `Ordinary`, `Advance` with the assigned amount, or `Alternate`. It
 remains visible after a response and establishes neither attendance nor
 an unpaid balance. Backing reports principal, personal or pooled funding,
 and the earliest withdrawal height subject to other holds. Neither a
-backing allocation nor an invitation grants a vote.
+backing allocation nor an invitation grants a vote. A cohort’s `paid` counts
+advances actually received and reimbursements paid or reserved for the
+person who earned them. A later collection never counts twice.
 
 Use `Client::get_economic_mandate` or `iroha app gov economics mandate --id <mandate-digest>`
 to read a single origination ledger. Starting from the head's mandate, follow
@@ -737,9 +761,28 @@ performs this check and emits the head only on success. A change in committed
 height during traversal fails the check. The observations provide a consistency
 check without certifying the remote State.
 Across versions, sum loan balances in the same asset and
-scale. Add the single facility administration reserve to summed order custody
-to reproduce the head's financial custody. Each mandate's `totals.administration`
-is zero. All versions share facility limits, including any lifetime usage.
+scale. Add the administration reserve and `reserved_payouts` once to summed
+order custody to reproduce the head's financial custody. Individual mandate
+rows set both to zero. All versions share facility limits, including any
+lifetime usage.
+
+A facility response is private to its signer, even for an absent facility.
+The fields are `network`, `height`, `facility`, `account`, `head` and `claimable`.
+Clients must verify the account and avoid shared caches. An absent head
+has zero claimable cash. A present head includes financial reserves inside
+`totals.custody`. Those reserves cannot secure new obligations. The signer's
+`claimable` includes both financial and restricted civic credit and can exceed
+the public financial subtotal. No other payee's credit is exposed.
+
+`AccountClient::prepare_economic_claim` checks a signed read, a reviewed
+current mandate digest, a new operation ID and a positive amount in minor
+units. `ActionV1::ClaimReserved(amount)` has no destination field. Set
+`business` to the facility and `prior` to its observed revision. Only the
+original beneficiary can collect, in whole or part, including after closure.
+Execution rechecks the remaining credit, mandatory enrollment, incoming availability and holding
+limits. A refused claim cannot turn into another credit. A successful claim
+reduces financial credit first and then restricted civic credit. Neither
+principal nor fee income is counted twice.
 
 Each accepted application counts once in `filed`. Subtract `live` to obtain
 the total of `refused`, `declined`, `withdrawn`, `lapsed`, `upfront_only`,

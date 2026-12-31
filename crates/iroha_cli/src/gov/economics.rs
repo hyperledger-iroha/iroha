@@ -25,8 +25,25 @@ pub enum Command {
     Application(Box<application::Application>),
     /// Review an economic motion or prepare an unsigned, sequence-bound ballot attempt.
     Attempt(Box<attempt::Attempt>),
-    /// Read a facility's authority, calendar and cumulative balances.
+    /// Review the office that a motion gives this account or prepare its unsigned acceptance.
+    AcceptOffice(Box<attempt::AcceptOffice>),
+    /// Read public facility balances and the signing account's private claimable amount.
     Facility(Identifier),
+    /// Prepare an unsigned claim on the signing account's reserved income.
+    PrepareClaim {
+        /// Facility holding the reserved income.
+        #[command(flatten)]
+        facility: Identifier,
+        /// Exact reviewed current mandate digest as 64 lowercase hexadecimal characters.
+        #[arg(long, value_parser = parse_governance_proposal_id_v1)]
+        mandate: String,
+        /// Fresh operation ID as 64 lowercase hexadecimal characters.
+        #[arg(long, value_parser = parse_governance_proposal_id_v1)]
+        operation: String,
+        /// Positive amount in minor units, up to the viewer's reserved balance.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        amount: u64,
+    },
     /// Reconcile orders and outcomes by original mandate, including later recoveries.
     Mandate(Identifier),
     /// Verify every origination ledger against one same-height facility observation.
@@ -82,6 +99,7 @@ fn totals(t: &TotalsV1) -> Value {
         "returned":(t.returned.to_string()),
         "fees":(t.fees.to_string()),
         "custody":(t.custody.to_string()),
+        "reserved_payouts":(t.reserved_payouts.to_string()),
         "administration":(t.administration.to_string()),
         "junior_undrawn":(t.junior_undrawn.to_string()),
         "junior_released":(t.junior_released.to_string()),
@@ -160,8 +178,35 @@ fn facility(view: FacilityReadV1) -> Value {
         "network":(view.network),
         "height":(view.height.to_string()),
         "facility":(hex::encode(view.facility)),
+        "claimable":(view.claimable.to_string()),
         "head":(head)
     })
+}
+
+fn prepare_claim(
+    account: &iroha::client::AccountClient,
+    view: &FacilityReadV1,
+    mandate: [u8; 32],
+    operation: [u8; 32],
+    amount: u64,
+) -> Result<Value> {
+    let instruction = account.prepare_economic_claim(view, mandate, operation, amount)?;
+    let head = view
+        .head
+        .as_ref()
+        .ok_or_else(|| eyre::eyre!("missing economic facility"))?;
+    Ok(json!({
+        "network":(view.network),
+        "height":(view.height.to_string()),
+        "facility":(hex::encode(view.facility)),
+        "mandate":(hex::encode(head.mandate)),
+        "asset":(head.currency.asset.to_string()),
+        "scale":(head.currency.scale),
+        "amount":(amount.to_string()),
+        "prior":(head.revision.to_string()),
+        "operation":(hex::encode(operation)),
+        "operation_hex":(hex::encode(instruction.payload))
+    }))
 }
 
 fn mandate(view: MandateReadV1) -> Value {
@@ -412,6 +457,9 @@ impl Run for Command {
             Self::Attempt(args) => args.review(&client.account_client()?, |facility| {
                 client.get_economic_facility(facility)
             })?,
+            Self::AcceptOffice(args) => args.review(&client.account_client()?, |facility| {
+                client.get_economic_facility(facility)
+            })?,
             Self::Petition { facility, case } => petition(
                 client.get_economic_petition(decode_hex32(&facility.id)?, decode_hex32(&case)?)?,
             )?,
@@ -424,6 +472,21 @@ impl Run for Command {
             }
             Self::Facility(args) => {
                 facility(client.get_economic_facility(decode_hex32(&args.id)?)?)
+            }
+            Self::PrepareClaim {
+                facility,
+                mandate,
+                operation,
+                amount,
+            } => {
+                let view = client.get_economic_facility(decode_hex32(&facility.id)?)?;
+                prepare_claim(
+                    &client.account_client()?,
+                    &view,
+                    decode_hex32(&mandate)?,
+                    decode_hex32(&operation)?,
+                    amount,
+                )?
             }
             Self::Reconcile {
                 facility: args,
@@ -452,6 +515,95 @@ mod tests {
     struct Fixture {
         #[command(subcommand)]
         command: Command,
+    }
+
+    #[test]
+    fn economic_cli_claim_has_no_payee_and_pins_reviewed_terms() -> Result<()> {
+        use iroha_data_model::governance::economics::{
+            ActionV1, MandateV1, OperationV1, authority::EconomicActionV1, read_frame,
+        };
+        let account = Client::builder(crate::fallback_config())
+            .build()?
+            .account_client()?;
+        let mut m: MandateV1 = read_frame(include_bytes!(
+            "../../../../fixtures/governance/parliament_funded_v1.nrt"
+        ))
+        .unwrap();
+        m.root = *account.network_id().as_bytes();
+        let reviewed = m.id().unwrap();
+        let id = m.facility;
+        let op = [13; 32];
+        let row = (
+            m,
+            EconomicActionV1::Suspend,
+            TotalsV1 {
+                custody: 5,
+                reserved_payouts: 5,
+                ..Default::default()
+            },
+            81,
+            Default::default(),
+        );
+        let mut view = FacilityReadV1::project(
+            *account.network_id(),
+            73,
+            id,
+            account.authority().clone(),
+            Some(row),
+        )
+        .unwrap();
+        view.claimable = 11;
+        let shown = facility(view.clone());
+        assert_eq!(shown["claimable"].as_str(), Some("11"));
+        let public = &shown["head"]["totals"];
+        assert_eq!(public["reserved_payouts"].as_str(), Some("5"));
+        assert!(public.get("claimable").is_none());
+        let args = [
+            "economics",
+            "prepare-claim",
+            "--id",
+            &hex::encode(id),
+            "--mandate",
+            &hex::encode(reviewed),
+            "--operation",
+            &hex::encode(op),
+            "--amount",
+        ];
+        let parse = |tail: &[&str]| Fixture::try_parse_from(args.iter().chain(tail).copied());
+        assert!(parse(&["0"]).is_err());
+        assert!(parse(&["8", "--recipient", "other"]).is_err());
+        let Command::PrepareClaim {
+            facility,
+            mandate,
+            operation,
+            amount,
+        } = parse(&["8"])?.command
+        else {
+            panic!("expected a claim")
+        };
+        assert_eq!(decode_hex32(&facility.id)?, id);
+        let output = prepare_claim(
+            &account,
+            &view,
+            decode_hex32(&mandate)?,
+            decode_hex32(&operation)?,
+            amount,
+        )?;
+        assert_eq!(output["amount"].as_str(), Some("8"));
+        assert_eq!(output["prior"].as_str(), Some("81"));
+        assert!(output.get("claimable").is_none());
+        assert!(output.get("recipient").is_none());
+        let bytes = hex::decode(output["operation_hex"].as_str().unwrap())?;
+        let actual: OperationV1 = read_frame(&bytes).unwrap();
+        assert_eq!(actual.action, ActionV1::ClaimReserved(8));
+        assert_eq!(actual.facility, id);
+        assert_eq!(actual.business, id);
+        assert_eq!(actual.mandate, reviewed);
+        assert_eq!(actual.operation, op);
+        assert_eq!(actual.prior, 81);
+        assert!(prepare_claim(&account, &view, [19; 32], op, 1).is_err());
+        assert!(prepare_claim(&account, &view, reviewed, op, 12).is_err());
+        Ok(())
     }
 
     #[test]
@@ -698,6 +850,7 @@ mod tests {
             network,
             120,
             id,
+            mandate.manager.clone(),
             Some((
                 mandate,
                 EconomicActionV1::Grant,
@@ -872,7 +1025,15 @@ mod tests {
                 network,
                 height: 1,
                 facility: [9; 32],
-                head: None
+                account: Client::builder(crate::fallback_config())
+                    .build()
+                    .unwrap()
+                    .account_client()
+                    .unwrap()
+                    .authority()
+                    .clone(),
+                head: None,
+                claimable: 0,
             })["head"]
                 .is_null()
         );

@@ -25,7 +25,12 @@ pub(super) struct Book {
     // cannot reuse its reserve to secure additional work without new assent.
     renewal_required: bool,
     pub(super) civic_balance: u64,
+    // Restricted share of totals.reserved_payouts after docket closure.
+    pub(super) civic_reserved: u64,
     pub(super) clusters: BTreeMap<Id, u64>,
+    // A party cannot reset its concentration limit by changing the disclosed
+    // group while any of its funded or undrawn principal is still live.
+    pub(super) producers: BTreeMap<AccountId, (Id, u64)>,
     // Dated authority stays consumed on an actual release, even after repayment.
     scheduled: BTreeMap<u64, u64>,
     // Rebuilt from the certified batch by journal replay. The new mandate
@@ -113,6 +118,15 @@ impl Book {
         height: u64,
         locked: Option<u64>,
     ) -> Result<()> {
+        // Apply, Subscribe and Reserve all pass here. A provider must not lock
+        // cash against an order that already contradicts the live assignment.
+        if self
+            .producers
+            .get(&c.producer)
+            .is_some_and(|(group, _)| *group != c.cluster)
+        {
+            return Err(R::Limit);
+        }
         if self.terms.rules.priority == confirmed_order_priority() {
             return Ok(());
         }
@@ -168,7 +182,9 @@ impl Book {
             administrator: None,
             renewal_required: false,
             civic_balance: 0,
+            civic_reserved: 0,
             clusters: BTreeMap::new(),
+            producers: BTreeMap::new(),
             scheduled: BTreeMap::new(),
             clearing: None,
             drawn: BTreeMap::new(),
@@ -246,12 +262,31 @@ impl Book {
         reserve_room(l.lifetime, t.released, t.undrawn, 0)?;
         reserve_room(add(l.loss, l.replenishment)?, t.realized, t.at_risk, 0)?;
         let exposure = add(t.outstanding, t.undrawn)?;
+        if self.producers.len() > 1024 {
+            return Err(R::Capacity);
+        }
+        let mut by_cluster = BTreeMap::<Id, u64>::new();
+        for &(group, amount) in self.producers.values() {
+            if amount == 0 {
+                return Err(R::Evidence);
+            }
+            let total = by_cluster.entry(group).or_default();
+            *total = add(*total, amount)?;
+        }
+        if by_cluster != self.clusters {
+            return Err(R::Evidence);
+        }
         let productive = self.terms.funding == FundingV1::Productive;
         if t.retired > t.issued
             || t.outstanding > t.released
             || t.at_risk > exposure
             || t.recovered > t.realized
-            || t.custody < t.administration
+            || t.custody
+                < add(
+                    add(t.administration, self.civic_balance)?,
+                    t.reserved_payouts,
+                )?
+            || self.civic_reserved > t.reserved_payouts
             || t.junior_recovered > t.junior_lost
             || t.junior_lost > t.junior_released
             || add(t.reserved_issue, t.junior_undrawn)? != if productive { t.undrawn } else { 0 }
@@ -530,6 +565,11 @@ impl Book {
         let t = &mut next.totals;
         t.undrawn = add(t.undrawn, c.principal)?;
         t.at_risk = add(t.at_risk, uncovered(senior, protection))?;
+        let (_, principal) = next
+            .producers
+            .entry(c.producer.clone())
+            .or_insert((c.cluster, 0));
+        *principal = add(*principal, c.principal)?;
         let current = next.clusters.entry(c.cluster).or_default();
         *current = add(*current, c.principal)?;
         if next.clusters.len() > 1024 {
@@ -578,7 +618,7 @@ impl Book {
 
     pub(super) fn discharge(
         &mut self,
-        group: Id,
+        c: &CommitmentV1,
         before: u64,
         amount: u64,
         junior: u64,
@@ -589,10 +629,18 @@ impl Book {
         let after = sub(before, sub(amount, junior)?)?;
         let released = sub(uncovered(before, protection), uncovered(after, protection))?;
         self.totals.at_risk = sub(self.totals.at_risk, released)?;
-        let exposure = self.clusters.get_mut(&group).ok_or(R::Evidence)?;
+        let (group, principal) = self.producers.get_mut(&c.producer).ok_or(R::Evidence)?;
+        if *group != c.cluster {
+            return Err(R::Evidence);
+        }
+        *principal = sub(*principal, amount)?;
+        if *principal == 0 {
+            self.producers.remove(&c.producer);
+        }
+        let exposure = self.clusters.get_mut(&c.cluster).ok_or(R::Evidence)?;
         *exposure = sub(*exposure, amount)?;
         if *exposure == 0 {
-            self.clusters.remove(&group);
+            self.clusters.remove(&c.cluster);
         }
         Ok(())
     }

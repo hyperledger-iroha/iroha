@@ -39,7 +39,7 @@ assume the native clock snapshot and current Parliament references are authentic
 -- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::pub(crate) fn obligation_step(
 -- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::fn prepare(
 -- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) struct CivicInputs
--- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_entry(
+-- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn apply_with_payouts(
 -- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/journal.rs::pub(super) fn verify(
 
 namespace ParliamentUpgrade.EconomicParticipation

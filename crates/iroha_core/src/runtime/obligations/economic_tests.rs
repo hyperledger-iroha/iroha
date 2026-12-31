@@ -215,7 +215,15 @@ fn economic_liabilities_pin_the_original_wire_until_the_last_live_index_entry() 
         let reason = stranded(&selection, successor, &published, &live).unwrap();
         assert!(reason.contains("live economic obligations"), "{reason}");
     }
-    assert!(producer_finance::validate_restore(&*tx.world, tx.network_id()).is_err());
+    assert!(
+        producer_finance::validate_restore(
+            &*tx.world,
+            tx.network_id(),
+            tx.block_height(),
+            Some(tx.block_unix_timestamp_ms())
+        )
+        .is_err()
+    );
     tx.world.economic_records.remove(key);
     let empty = LiveObligations::for_activation(&tx.world);
     assert!(!empty.economics);
@@ -228,5 +236,11 @@ fn economic_liabilities_pin_the_original_wire_until_the_last_live_index_entry() 
         ),
         None
     );
-    producer_finance::validate_restore(&*tx.world, tx.network_id()).unwrap();
+    producer_finance::validate_restore(
+        &*tx.world,
+        tx.network_id(),
+        tx.block_height(),
+        Some(tx.block_unix_timestamp_ms()),
+    )
+    .unwrap();
 }

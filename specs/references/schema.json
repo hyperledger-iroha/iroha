@@ -13744,6 +13744,11 @@
         "discriminant": 8,
         "tag": "open_ballot",
         "type": "GovernanceLifecycleItemV1::OpenBallot"
+      },
+      {
+        "discriminant": 9,
+        "tag": "lapse_request",
+        "type": "GovernanceLifecycleItemV1::LapseRequest"
       }
     ]
   },
@@ -13796,6 +13801,14 @@
       {
         "name": "slot",
         "type": "u64"
+      }
+    ]
+  },
+  "GovernanceLifecycleItemV1::LapseRequest": {
+    "Struct": [
+      {
+        "name": "body",
+        "type": "ParliamentBody"
       }
     ]
   },

@@ -114,7 +114,9 @@ fn responses(request: Request) -> io::Result<[(&'static str, &'static str, Strin
                 network,
                 height,
                 facility: id,
+                account: account.clone(),
                 head: None,
+                claimable: 0,
             })?,
         ),
         (
@@ -246,7 +248,7 @@ fn fixture() -> io::Result<String> {
     let mut foreign = Vec::new();
     for (identity, change) in changes {
         for (row, right) in responses(change)?.iter().zip(&expected) {
-            // Only the petition names a case and only the own view an account.
+            // Only the petition names a case. The facility and own views bind the signer.
             if row.3 != right.3 {
                 foreign.push(json!({
                     "name": (row.0),

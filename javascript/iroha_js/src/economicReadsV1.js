@@ -42,7 +42,7 @@ export function checkEconomicReadV1(frame, record, networkId, ids, account) {
         rejectType("economic read describes another record");
       }
     }
-    if (record === "OwnParticipationReadV1") {
+    if (record === "OwnParticipationReadV1" || record === "FacilityReadV1") {
       const expected = typeof account === "string"
         ? encodeAccountIdValue(account, context)
         : encodeSingleKeyAccountIdValue(CurveId.ED25519, account, context);
@@ -50,10 +50,13 @@ export function checkEconomicReadV1(frame, record, networkId, ids, account) {
         rejectType("economic read belongs to another account");
       }
     }
-    // Only the aggregate read has separate report and refusal fields.
+    // The aggregate participation read has separate report and refusal fields.
     const fields = record === "ParticipationReadV1" ? ["report", "refusal"] : ["result"];
     for (const field of fields) {
       if (readNoritoField(reader, field).length === 0) rejectType(`economic read has an empty ${field}`);
+    }
+    if (record === "FacilityReadV1" && readNoritoField(reader, "claimable").length !== 8) {
+      rejectType("economic read requires a u64 claimable balance");
     }
     reader.assertEof();
     return frame;

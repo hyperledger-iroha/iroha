@@ -1745,12 +1745,38 @@ pub mod isi {
             )
         })
     }
+    // A beneficiary may have to collect later only when the policy was
+    // read successfully and actually denies that beneficiary. In particular,
+    // SNS and metadata lookup failures must keep their original disposition.
+    enum SubjectUsageError {
+        Denied(Error),
+        Execution(Error),
+    }
+
+    impl From<Error> for SubjectUsageError {
+        fn from(error: Error) -> Self {
+            Self::Execution(error)
+        }
+    }
+
+    impl SubjectUsageError {
+        fn denied(reason: String) -> Self {
+            Self::Denied(InstructionExecutionError::InvariantViolation(reason.into()))
+        }
+
+        fn into_error(self) -> Error {
+            match self {
+                Self::Denied(error) | Self::Execution(error) => error,
+            }
+        }
+    }
+
     fn ensure_domain_binding_allows_asset(
         state_transaction: &StateTransaction<'_, '_>,
         definition_id: &AssetDefinitionId,
         subject: &AccountId,
         binding: &AssetSubjectBindingV1,
-    ) -> Result<(), Error> {
+    ) -> Result<(), SubjectUsageError> {
         if binding.allowed_domains.is_empty() {
             return Ok(());
         }
@@ -1808,12 +1834,9 @@ pub mod isi {
             }
         }
         if matched.as_slice().is_empty() {
-            return Err(InstructionExecutionError::InvariantViolation(
-                format!(
-                    "asset subject binding requires account {subject} to hold an alias in at least one allowed domain for asset definition {definition_id}"
-                )
-                .into(),
-            ));
+            return Err(SubjectUsageError::denied(format!(
+                "asset subject binding requires account {subject} to hold an alias in at least one allowed domain for asset definition {definition_id}"
+            )));
         }
         // Reproduce the issuer's sorted, unique domain order, including the
         // first policy error. Only construct a diagnostic if every match denies.
@@ -1843,7 +1866,7 @@ pub mod isi {
         }
         write!(reason, "] denies usage of asset definition {definition_id}")
             .expect("writing to a string");
-        Err(InstructionExecutionError::InvariantViolation(reason.into()))
+        Err(SubjectUsageError::denied(reason))
     }
     fn ensure_dataspace_binding_allows_asset(
         state_transaction: &StateTransaction<'_, '_>,
@@ -1852,7 +1875,7 @@ pub mod isi {
         amount: Option<&Quantity>,
         dataspace: Option<DataSpaceId>,
         binding: &AssetSubjectBindingV1,
-    ) -> Result<(), Error> {
+    ) -> Result<(), SubjectUsageError> {
         if binding.allowed_dataspaces.is_empty() {
             return Ok(());
         }
@@ -1868,25 +1891,19 @@ pub mod isi {
                 )
             })?;
         if !binding.allows_dataspace(current_dataspace) {
-            return Err(InstructionExecutionError::InvariantViolation(
-                format!(
-                    "asset subject binding for {subject} does not allow dataspace {}",
-                    current_dataspace.as_u64()
-                )
-                .into(),
-            ));
+            return Err(SubjectUsageError::denied(format!(
+                "asset subject binding for {subject} does not allow dataspace {}",
+                current_dataspace.as_u64()
+            )));
         }
         let account = state_transaction
             .world
             .account(subject)
             .map_err(Error::from)?;
         let uaid = account.value().uaid().copied().ok_or_else(|| {
-            InstructionExecutionError::InvariantViolation(
-                format!(
-                    "asset subject binding for {subject} requires a UAID for dataspace policy checks"
-                )
-                .into(),
-            )
+            SubjectUsageError::denied(format!(
+                "asset subject binding for {subject} requires a UAID for dataspace policy checks"
+            ))
         })?;
         let manifest_record = state_transaction
             .world
@@ -1894,22 +1911,16 @@ pub mod isi {
             .get(&uaid)
             .and_then(|set| set.get(&current_dataspace))
             .ok_or_else(|| {
-                InstructionExecutionError::InvariantViolation(
-                    format!(
-                        "missing Space Directory manifest for UAID {uaid} in dataspace {}",
-                        current_dataspace.as_u64()
-                    )
-                    .into(),
-                )
+                SubjectUsageError::denied(format!(
+                    "missing Space Directory manifest for UAID {uaid} in dataspace {}",
+                    current_dataspace.as_u64()
+                ))
             })?;
         if !manifest_record.is_active() {
-            return Err(InstructionExecutionError::InvariantViolation(
-                format!(
-                    "inactive Space Directory manifest for UAID {uaid} in dataspace {}",
-                    current_dataspace.as_u64()
-                )
-                .into(),
-            ));
+            return Err(SubjectUsageError::denied(format!(
+                "inactive Space Directory manifest for UAID {uaid} in dataspace {}",
+                current_dataspace.as_u64()
+            )));
         }
         let request = CapabilityRequest::new(
             current_dataspace,
@@ -1922,14 +1933,11 @@ pub mod isi {
         );
         match manifest_record.manifest.evaluate(&request) {
             ManifestVerdict::Allowed(_) => Ok(()),
-            ManifestVerdict::Denied(reason) => Err(InstructionExecutionError::InvariantViolation(
-                format!(
-                    "dataspace policy denied asset definition {definition_id} for account {subject} in dataspace {}: {reason:?}",
-                    current_dataspace.as_u64(),
-                    reason = crate::stable_debug::Ascii(&reason),
-                )
-                .into(),
-            )),
+            ManifestVerdict::Denied(reason) => Err(SubjectUsageError::denied(format!(
+                "dataspace policy denied asset definition {definition_id} for account {subject} in dataspace {}: {reason:?}",
+                current_dataspace.as_u64(),
+                reason = crate::stable_debug::Ascii(&reason),
+            ))),
         }
     }
     fn ensure_subject_usage_policy(
@@ -1939,15 +1947,12 @@ pub mod isi {
         subject: &AccountId,
         amount: Option<&Quantity>,
         dataspace: Option<DataSpaceId>,
-    ) -> Result<(), Error> {
+    ) -> Result<(), SubjectUsageError> {
         let binding = policy.binding_for(subject);
         if policy.require_subject_binding && binding.is_none() {
-            return Err(InstructionExecutionError::InvariantViolation(
-                format!(
-                    "asset definition {definition_id} requires explicit subject binding for account {subject}"
-                )
-                .into(),
-            ));
+            return Err(SubjectUsageError::denied(format!(
+                "asset definition {definition_id} requires explicit subject binding for account {subject}"
+            )));
         }
         let Some(binding) = binding else {
             return Ok(());
@@ -1982,10 +1987,43 @@ pub mod isi {
                 subject,
                 amount,
                 dataspace,
-            )?;
+            )
+            .map_err(SubjectUsageError::into_error)?;
         }
         Ok(())
     }
+
+    /// Inspect issuer permission for a payment already owed from an economic
+    /// facility. Only a refusal specific to the beneficiary can keep that leg
+    /// in custody. Every actual transfer repeats both checks at execution.
+    pub(in crate::smartcontracts::isi) fn economic_payment_denied(
+        state: &StateTransaction<'_, '_>,
+        vault: &AssetId,
+        beneficiary: &AssetId,
+        amount: &Quantity,
+    ) -> Result<bool, Error> {
+        let id = vault.definition();
+        let definition =
+            crate::state::stored_asset_definition(&state.world, id).map_err(Error::from)?;
+        let policy = load_issuer_usage_policy(&state.world, definition)?;
+        let check = |asset: &AssetId| {
+            ensure_subject_usage_policy(
+                state,
+                id,
+                &policy,
+                asset.account(),
+                Some(amount),
+                asset_id_dataspace_hint(state, asset),
+            )
+        };
+        check(vault).map_err(SubjectUsageError::into_error)?;
+        match check(beneficiary) {
+            Ok(()) => Ok(false),
+            Err(SubjectUsageError::Denied(_)) => Ok(true),
+            Err(SubjectUsageError::Execution(error)) => Err(error),
+        }
+    }
+
     fn asset_id_dataspace_hint(
         state_transaction: &StateTransaction<'_, '_>,
         asset_id: &AssetId,
@@ -2145,6 +2183,9 @@ pub mod isi {
         GameSessionFunding,
         FxEscrowDeposit,
         NativeEscrowCustody,
+        /// Facility custody is registered by its mandate. Mandatory enrollment
+        /// classifies both accounts directly, without a marketplace escrow row.
+        EconomicCustody,
         /// Owner-approved AMX debit carrying the original payer's checked DAY usage.
         NativeAmxFunding,
         /// Consume a certified original participant Yes, with a fixed sink for each outcome.
@@ -2185,6 +2226,7 @@ pub mod isi {
         const fn uid_activity(self) -> asset_uid::MovementActivity {
             match self {
                 Self::NativeEscrowCustody
+                | Self::EconomicCustody
                 | Self::NativeAmxSettlement
                 | Self::NativeEscrowPartition
                 | Self::NativeEscrowReturn => asset_uid::MovementActivity::RetainedCustody,
@@ -3041,7 +3083,7 @@ pub mod isi {
                 RetainedNumericAssetMovementPurpose::ProducerFinance(binding) => (
                     "producer-finance-retained",
                     binding,
-                    NumericAssetTransferSourcePolicy::NativeEscrowCustody,
+                    NumericAssetTransferSourcePolicy::EconomicCustody,
                     NumericAssetTransferControlPolicy::Enforce,
                 ),
                 RetainedNumericAssetMovementPurpose::SorafsReserve(binding) => (
@@ -3275,6 +3317,9 @@ pub mod isi {
                 NumericAssetTransferSourcePolicy::NativeEscrowCustody => {
                     ("NativeEscrowCustody", SourceDetail::Empty)
                 }
+                NumericAssetTransferSourcePolicy::EconomicCustody => {
+                    ("EconomicCustody", SourceDetail::Empty)
+                }
                 NumericAssetTransferSourcePolicy::NativeAmxFunding => {
                     ("NativeAmxFunding", SourceDetail::Empty)
                 }
@@ -3455,6 +3500,9 @@ pub mod isi {
                 }
                 NumericAssetTransferSourcePolicy::NativeEscrowCustody => {
                     ("NativeEscrowCustody", Vec::new())
+                }
+                NumericAssetTransferSourcePolicy::EconomicCustody => {
+                    ("EconomicCustody", Vec::new())
                 }
                 NumericAssetTransferSourcePolicy::NativeAmxFunding => {
                     ("NativeAmxFunding", Vec::new())
@@ -6272,6 +6320,7 @@ pub mod isi {
             };
             let check = |tx: &StateTransaction<'_, '_>| {
                 ensure_domain_binding_allows_asset(tx, &definition, &holder, &binding)
+                    .map_err(SubjectUsageError::into_error)
             };
             {
                 let mut tx = block.transaction();
@@ -6579,6 +6628,7 @@ pub mod isi {
                     let read = |tx: &StateTransaction<'_, '_>| {
                         if domain_gate {
                             ensure_domain_binding_allows_asset(tx, &definition, &holder, &binding)
+                                .map_err(SubjectUsageError::into_error)
                         } else {
                             unique_account_dataspace_hint(tx, &holder).map(drop)
                         }
@@ -7927,20 +7977,12 @@ pub mod isi {
                         EmbeddedNumericAssetMovementPurpose::ProducerFinance(binding),
                     )
                 } else {
-                    let mut retained = NumericAssetMovementAuthorization::retained(
+                    // Refunds and claimed credits use the same receiver
+                    // controls as every other payment from this facility.
+                    NumericAssetMovementAuthorization::retained(
                         &actor,
                         RetainedNumericAssetMovementPurpose::ProducerFinance(binding),
-                    );
-                    // The ledger returns unused money only to the account that
-                    // locked it. One payee at its own receiving limit must not
-                    // keep every other party's refund in custody.
-                    if purpose == CashPurpose::Refund {
-                        retained.source_policy =
-                            NumericAssetTransferSourcePolicy::NativeEscrowReturn;
-                        retained.control_policy =
-                            NumericAssetTransferControlPolicy::RetainedPayerReturn;
-                    }
-                    retained
+                    )
                 };
                 let applied = PreparedNumericAssetMovementBatch::prepare_with_authorization(
                     state,
@@ -8324,6 +8366,7 @@ pub mod isi {
                 matches!(
                     source_policy,
                     NumericAssetTransferSourcePolicy::NativeEscrowCustody
+                        | NumericAssetTransferSourcePolicy::EconomicCustody
                         | NumericAssetTransferSourcePolicy::NativeAmxSettlement
                         | NumericAssetTransferSourcePolicy::NativeEscrowPartition
                         | NumericAssetTransferSourcePolicy::NativeEscrowReturn
@@ -10164,6 +10207,16 @@ pub mod isi {
                 )? {
                     return Err(InstructionExecutionError::InvariantViolation(
                         "bond vault payment source overlaps native escrow custody".into(),
+                    ));
+                }
+            }
+            NumericAssetTransferSourcePolicy::EconomicCustody => {
+                if !crate::smartcontracts::isi::producer_finance::in_custody(
+                    state_transaction,
+                    source_id.account(),
+                ) {
+                    return Err(InstructionExecutionError::InvariantViolation(
+                        "economic settlement requires registered facility custody".into(),
                     ));
                 }
             }

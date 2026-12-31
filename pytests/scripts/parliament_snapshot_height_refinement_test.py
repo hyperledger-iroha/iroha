@@ -37,7 +37,11 @@ def test_exact_cut_is_admissible(gate, items, expr):
 
 @pytest.mark.parametrize(("item", "before", "after"), [
     ("height", "binding.result_height > height", "false"),
-    ("height", "matches!(generation.status, AnonymousGenerationStatusV1::Drawn(_))", "true"),
+    ("height", "generation.draw().is_some()", "true"),
+    ("height", "future(draw.at)", "false"),
+    ("height", "future(lapse.at)", "false"),
+    ("generation_draw", "| AnonymousGenerationStatusV1::AssentDrawn { draw, .. }", ""),
+    ("generation_draw", "Some(draw.as_ref())", "None"),
     ("height", "certificate.body_bindings.iter().any(future_binding)", "false"),
     ("height", "self.results.values().any(future_binding)", "false"),
     ("height", "future_closure(&ballot.closure)", "false"),
@@ -64,6 +68,9 @@ def test_removed_ceiling_or_bypassed_world_call_is_rejected(gate, items, item, b
     ("cut", "validate_runtime_enactments(cut, height)?;", ""),
     ("cut", "if attempt.purpose().is_production()", "if false"),
     ("cut", "pending_production |= !attempt.is_terminal()", "pending_production = false"),
+    ("cut", "!attempt.is_terminal() && !proposers.insert(&proposal.motion.proposer)", "false"),
+    ("cut", "proposers.insert(&proposal.motion.proposer)", "proposers.insert(id)"),
+    ("cut", "if !attempt.is_terminal() && !proposers.insert", "if !proposers.insert"),
     ("cut", "if pending_production {", "if !pending_production {"),
     ("cut", "require_production_support(\n            cut.runtime_selection(),", "require_production_support(another_selection,"),
     ("cut", "validate_sccp_proposals(cut, network_id)?;", ""),

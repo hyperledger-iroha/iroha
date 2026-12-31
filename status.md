@@ -865,8 +865,9 @@ passes.
 - **SORA Parliament economics:** the [P12 candidate](specs/sora_parliament_economics.md#candidate-implementation)
   includes governed loan mandates, civic and funded-order state, capped issuance
   accounting, servicing and replay. Each order retains its original mandate
-  through succession. Signed reads support same-height reconciliation of
-  those balances. The economic module is outside the baseline selection.
+  through succession. Blocked payouts stay in custody for the original payee
+  to claim. Signed reads report that account’s claimable balance at the same
+  height as the facility. The economic module is outside the baseline selection.
   Binding ballot qualification, positive selected-root validation,
   independent economic calibration and field authorization remain open. No
   spending, issuance, Phoenix payout or change to the electorate is enabled.

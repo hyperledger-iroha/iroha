@@ -16,6 +16,7 @@ pub mod civic;
 pub mod guidance;
 mod order;
 pub mod reads;
+pub mod roll;
 pub use authority::AuthorizationV1;
 pub use order::*;
 #[cfg(test)]

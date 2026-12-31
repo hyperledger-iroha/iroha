@@ -23,11 +23,32 @@ structure Credential where
   source : Source
   deriving DecidableEq
 
+/-- Projection of the positioned pass once qualification ends. The review
+block height is separate from the millisecond anchors. The current stage's
+entry is no earlier than the end of review. The caller projects the latest
+NoRoster invitation close from committed elections, zero when none closed.
+Infeasible draws and capacity evidence are read directly from generations. -/
+structure RequestProgress where
+  reviewHeight : Nat
+  currentSince : Nat
+  failedAt : Nat := 0
+
 structure State where
   height : Nat
   now : Nat
   /-- Citizens with their bond, in account order. -/
   citizens : Table AccountId Nat
+  /-- Current registration heights of the same citizens. A re-registration
+  replaces its old height. The register has at most one row per account. -/
+  registeredAt : AccountId → Option Nat := fun _ => none
+  progress : Nat → Option RequestProgress := fun _ => none
+  /-- Projection of the unique first generation's AssentAwaitingPulse or
+  AssentDrawn count per attempt. The remaining status projects to awaiting
+  or drawn. Later requests never replace that historical observation. -/
+  citizenCounts : Nat → Option Nat := fun _ => none
+  /-- Seat and alternate ceilings returned by fit_bodies for the first
+  assembly. A missing pair denotes a failed fit or policy validation. -/
+  publicFit : Policy → Nat → Option (Nat × Nat) := fun _ _ => none
   /-- V1 bounds of a candidate snapshot. -/
   snapshotOk : List AccountId → Bool
   attempts : Nat → Option Attempt
@@ -53,16 +74,28 @@ structure State where
   /-- Runtime proposer of the authenticated, activated network bootstrap plan. -/
   bootstrapProposer : Option AccountId := none
 
-/-- Economic records derived from the proposal and its sealed predecessors. The roll
-check includes the constitutional electorate commitment before disjoint selection.
-A missing predecessor fails the roll check. -/
+inductive EconomicStage where
+  | ordinary | first | second | citizens
+  deriving DecidableEq
+
+/-- The selected creator authenticates stage, motion, round, the proposer's
+bond, recusals and the exact chain of enacted predecessors. For later stages
+firstId is the result of first_assembly, following both links for assent.
+It identifies the assembly that passed. Its content identifies every
+first-assembly attempt of that exact motion round, including rejected ones.
+The creator checks history and fits the frozen policy at opening if a roll
+already exists. Only the earliest first draw may establish a new roll.
+This transaction model assumes that projection and the committed stage
+anchors. No request supplies voter identities, eligible counts or clocks. -/
 structure EconomicReview where
   recusals : List AccountId
-  acceptsRoll : List AccountId → Bool
-  firstAssembly : List AccountId
+  stage : EconomicStage
+  firstId : Option Nat
   requiredFinding : (instanceId : Nat) → Option Nat
 
 structure Env where
+  /-- Canonical derivation on admitted content and bounded sequences.
+  The register contains only attempts under their own exact keys. -/
   attemptId : (content sequence : Nat) → Nat
   electionId : Nat → Body → Nat → Nat
   /-- A registration proof verifies for this seat and commitment. -/
@@ -101,6 +134,63 @@ def store (s : State) (id : Nat) (a : Attempt) : State :=
 
 def previous (env : Env) (s : State) (content seq : Nat) : Option Attempt :=
   if seq = 0 then none else s.attempts (env.attemptId content (seq - 1))
+
+/-- A missing attempt is evidence failure. An existing attempt without a
+draw request simply did not establish a voter roll. -/
+inductive RollLookup where
+  | missing | untaken | saved (members : List AccountId)
+  deriving DecidableEq
+
+/-- Generations here are newest first. An earlier roll or lookup failure
+is final, independent of later generations and of the result of a vote. -/
+def RollLookup.visit : RollLookup → Option Attempt → RollLookup
+  | .untaken, none => .missing
+  | .untaken, some a =>
+    match a.generations.getLast? with
+    | some g => .saved g.candidates
+    | none => .untaken
+  | prior, _ => prior
+
+/-- The prefix examined by roll::taken at opening, in increasing sequence
+order. The first request wins even if its attempt subsequently failed. -/
+def taken (env : Env) (s : State) (content : Nat) : Nat → RollLookup
+  | 0 => .untaken
+  | n + 1 => (taken env s content n).visit (s.attempts (env.attemptId content n))
+
+/-- Use the supplied current attempt, even if the register still has its
+earlier state. It can supply a roll only when every predecessor lacked one. -/
+def rollOf (env : Env) (s : State) (a : Attempt) : RollLookup :=
+  (taken env s a.content a.sequence).visit (some a)
+
+theorem prefix_final {env s content i j result}
+    (found : taken env s content i = result) (finalized : result ≠ .untaken) (later : i ≤ j) :
+    taken env s content j = result := by
+  induction later with
+  | refl => exact found
+  | step _ ih => rw [taken, ih]; cases result <;> first | rfl | contradiction
+
+theorem retry_keeps_earliest {env s content n prior g} (a : Attempt)
+    (earlier : taken env s content n = .untaken)
+    (stored : s.attempts (env.attemptId content n) = some prior)
+    (requested : prior.generations.getLast? = some g)
+    (same : a.content = content) (later : n < a.sequence) :
+    rollOf env s a = .saved g.candidates := by
+  have first : taken env s content (n + 1) = .saved g.candidates := by
+    simp [taken, earlier, stored, RollLookup.visit, requested]
+  unfold rollOf
+  rw [same, prefix_final first (by simp) later]
+  rfl
+
+theorem missing_roll_history {env s content n} (a : Attempt)
+    (earlier : taken env s content n = .untaken)
+    (absent : s.attempts (env.attemptId content n) = none)
+    (same : a.content = content) (later : n < a.sequence) :
+    rollOf env s a = .missing := by
+  have missing : taken env s content (n + 1) = .missing := by
+    simp [taken, earlier, absent, RollLookup.visit]
+  unfold rollOf
+  rw [same, prefix_final missing (by decide) later]
+  rfl
 
 /-- The current freeze supplies every policy field. A retry cannot reopen
 proposal-wide redraws that the previous freeze withheld. -/

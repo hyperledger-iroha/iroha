@@ -174,10 +174,7 @@ pub(super) fn ensure_account_rekey_preserves_bindings(
             .into(),
         ));
     }
-    if crate::smartcontracts::isi::producer_finance::retained_account(
-        &state_transaction.world,
-        old_account,
-    ) {
+    if crate::smartcontracts::isi::producer_finance::kept_account(state_transaction, old_account) {
         return Err(InstructionExecutionError::InvariantViolation(
             format!("cannot rekey account {old_account}: it is retained by a Parliament economic obligation").into(),
         ));
@@ -263,5 +260,15 @@ mod economic_tests {
         ensure_account_rekey_preserves_bindings(&tx, &m.manager).unwrap();
         tx.world.economic_records.remove(key);
         ensure_account_rekey_preserves_bindings(&tx, &m.custodian).unwrap();
+
+        // Someone who signed for an office keeps their ID until the motion is over.
+        let key = format!("nominee/{}", hex::encode(digest(&m.custodian).unwrap()));
+        for (until, kept) in [(1_001_u64, true), (1_000, false)] {
+            tx.world
+                .economic_records
+                .insert(key.clone(), frame(&until).unwrap());
+            let result = ensure_account_rekey_preserves_bindings(&tx, &m.custodian);
+            assert_eq!(result.is_err(), kept, "{result:?}");
+        }
     }
 }

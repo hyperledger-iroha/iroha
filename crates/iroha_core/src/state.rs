@@ -30449,10 +30449,7 @@ impl State {
             }
         }
         self.validate_kaigi_custody()?;
-        crate::smartcontracts::isi::producer_finance::validate_restore(
-            &self.world.view(),
-            &self.network_id,
-        )?;
+        self.validate_economic_custody()?;
         self.validate_private_swap_network_binding()?;
         self.validate_musubi_pin_outbox_high_waters()?;
         let leases = self.world.vpn_leases.view();
@@ -30486,10 +30483,7 @@ impl State {
         let kaigi_retained_timestamp_ceiling = self.latest_block_creation_time_ms_fast();
         self.rebuild_kaigi_dependency_layers(kaigi_retained_timestamp_ceiling)?;
         self.validate_kaigi_custody()?;
-        crate::smartcontracts::isi::producer_finance::validate_restore(
-            &self.world.view(),
-            &self.network_id,
-        )?;
+        self.validate_economic_custody()?;
         self.validate_private_swap_network_binding()?;
         if emergency_fast {
             iroha_logger::warn!(
@@ -30530,6 +30524,18 @@ impl State {
         crate::smartcontracts::isi::kaigi::settlement::validate_restored_kaigi_custody(
             &self.world.view(),
             &self.network_id,
+        )
+    }
+
+    /// Reconcile economic obligations at the authenticated block-hash journal tip.
+    fn validate_economic_custody(&self) -> core::result::Result<(), String> {
+        let height = u64::try_from(self.committed_height())
+            .map_err(|_| "economic restore height exceeds u64".to_owned())?;
+        crate::smartcontracts::isi::producer_finance::validate_restore(
+            &self.world.view(),
+            &self.network_id,
+            height,
+            self.latest_block_creation_time_ms_fast(),
         )
     }
 

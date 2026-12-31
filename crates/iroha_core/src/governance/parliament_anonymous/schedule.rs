@@ -63,6 +63,11 @@ pub enum AnonymousLifecycleItemV1 {
         /// The slot of the exhausting evidence.
         slot: u64,
     },
+    /// Rank 1: end an economic attempt that waited too long for the draw request of `body`.
+    LapseRequest {
+        /// The body whose draw nobody requested.
+        body: ParliamentBody,
+    },
     /// Rank 1: seal `body`'s drawn `election`, or end it without a roster.
     CloseInvitations {
         /// The body.
@@ -85,7 +90,9 @@ impl AnonymousLifecycleItemV1 {
     pub const fn rank(self) -> u8 {
         match self {
             Self::StartQualification | Self::EndQualification | Self::AdvancePhase { .. } => 0,
-            Self::RejectExhausted { .. } | Self::CloseInvitations { .. } => 1,
+            Self::RejectExhausted { .. }
+            | Self::LapseRequest { .. }
+            | Self::CloseInvitations { .. } => 1,
             Self::ConcludeFinding { .. } => 2,
         }
     }
@@ -98,7 +105,7 @@ impl AnonymousLifecycleItemV1 {
             | Self::RejectExhausted { .. }
             | Self::ConcludeFinding { .. } => 0,
             Self::EndQualification | Self::CloseInvitations { .. } => 1,
-            Self::AdvancePhase { .. } => 2,
+            Self::AdvancePhase { .. } | Self::LapseRequest { .. } => 2,
         }
     }
 
@@ -107,6 +114,7 @@ impl AnonymousLifecycleItemV1 {
     pub const fn body(self) -> Option<ParliamentBody> {
         match self {
             Self::AdvancePhase { body, .. }
+            | Self::LapseRequest { body }
             | Self::CloseInvitations { body, .. }
             | Self::ConcludeFinding { body, .. } => Some(body),
             Self::StartQualification | Self::EndQualification | Self::RejectExhausted { .. } => {
@@ -123,6 +131,7 @@ impl AnonymousLifecycleItemV1 {
             Self::EndQualification => "EndQualification",
             Self::AdvancePhase { .. } => "AdvancePhase",
             Self::RejectExhausted { .. } => "RejectExhausted",
+            Self::LapseRequest { .. } => "LapseRequest",
             Self::CloseInvitations { .. } => "CloseInvitations",
             Self::ConcludeFinding { .. } => "ConcludeFinding",
         }
@@ -221,6 +230,10 @@ impl AnonymousParliamentAttemptStateV1 {
             );
         }
 
+        if let Some((body, due_ms)) = self.request_deadline()? {
+            push(due_ms, AnonymousLifecycleItemV1::LapseRequest { body });
+        }
+
         for required in &self.policy.required_bodies {
             let body = required.body;
             if let Some((generation, election)) = self.active_election(body) {
@@ -293,6 +306,9 @@ impl AnonymousParliamentAttemptStateV1 {
                 .generations
                 .last()
                 .is_some_and(|generation| generation.slot == slot),
+            AnonymousLifecycleItemV1::LapseRequest { body } => self
+                .request_deadline()?
+                .is_some_and(|(waiting, _)| waiting == body),
             AnonymousLifecycleItemV1::CloseInvitations { body, election } => self
                 .active_election(body)
                 .is_some_and(|(generation, index)| {
@@ -338,6 +354,7 @@ impl AnonymousParliamentAttemptStateV1 {
             AnonymousLifecycleItemV1::RejectExhausted { .. } => {
                 self.reject_exhausted(at).map(|()| None)
             }
+            AnonymousLifecycleItemV1::LapseRequest { .. } => self.lapse_request(at).map(|()| None),
             AnonymousLifecycleItemV1::CloseInvitations { body, .. } => {
                 let seating = self.seating(body, at.timestamp_ms)?;
                 let binding = if seating.no_roster.is_none()

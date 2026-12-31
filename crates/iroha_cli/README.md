@@ -1186,8 +1186,18 @@ iroha app gov economics participation --id "$FACILITY_ID"
 - Order `external` entries use one-based milestone numbers. A missing
   foreign role appears as null. A named party awaiting consent shows false.
   Participation suppresses the `alternates` cohort below the approved minimum.
+- As a newly nominated officer or reviewer, run
+  `iroha app gov economics accept-office --proposal proposal.nrt`
+  on the initial `EconomicProposalV1`. Include `--predecessor incumbent.nrt`
+  for a successor, including a transfer after termination. Check the office,
+  account, text and round. Add `--reviewed HEX` with the verified
+  `motion_id` to obtain the unsigned operation. An on-chain acceptance
+  cannot be withdrawn. It excludes the nominee from voting on that motion
+  and grants no authority to spend. A new round needs a new acceptance.
+  If the motion opens, you cannot delete or replace your account ID until
+  90 days after its last opening. A vote still open keeps the ID longer.
 - Preview a proposed ballot with
-  `iroha app gov economics attempt --proposal motion.nrt --sequence 0`.
+  `iroha app gov economics attempt --proposal proposal.nrt --sequence 0`.
   Supply `--predecessor incumbent.nrt` for every successor. Check the complete
   proposal, its content ID and the attempt number. Add `--reviewed HEX` to
   obtain unsigned operation bytes. A new attempt on the same proposal uses
@@ -1197,7 +1207,15 @@ iroha app gov economics participation --id "$FACILITY_ID"
   application outcomes and balances attributed to the original mandate.
   Follow the predecessor digest through earlier mandates. Compare the same
   committed height and denomination. Administration is counted once at the
-  facility level. Each order distinguishes waived fees from fees paid.
+  facility level, as are unpaid credits reserved for their original recipients.
+  Each order distinguishes waived fees from fees paid.
+- Keep the signed facility read private. Its `claimable` amount belongs to
+  the signing account and may include a restricted civic payment. Review
+  the current mandate digest and supply a fresh operation ID. Run
+  `iroha app gov economics prepare-claim --id "$FACILITY_ID" --mandate "$MANDATE_DIGEST" --operation "$OPERATION_ID" --amount 20`
+  to prepare an unsigned claim for 20 minor units. Only that same account
+  can collect. If its incoming transfers are disabled or it has insufficient
+  holding capacity, the debt remains available for later collection.
 - Run `iroha app gov economics reconcile --id "$FACILITY_ID" --max-mandates 64`
   for a checked facility read. It prints the head only after all original
   mandate balances and live orders reconcile at the same committed height.

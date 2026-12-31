@@ -408,9 +408,11 @@ impl TotalsV1 {
         let exposure = senior + n(t.undrawn - t.junior_undrawn);
         // Any reduction of senior risk must be backed by separate first-loss
         // cash. Unused protection and deposits can leave more cash in custody.
+        // Reserved income remains in custody but cannot back new principal.
         if senior + n(collected) + n(t.realized - t.recovered) != n(t.released - t.junior_released)
             || n(t.at_risk) > exposure
-            || n(t.administration) + n(prefunded) + exposure > n(t.custody) + n(t.at_risk)
+            || n(t.administration) + n(t.reserved_payouts) + n(prefunded) + exposure
+                > n(t.custody) + n(t.at_risk)
         {
             return Err(RefusalV1::Evidence);
         }
@@ -535,11 +537,51 @@ pub struct FacilityReadV1 {
     pub height: u64,
     /// Queried facility.
     pub facility: Id,
+    /// Account authenticated by the signed request, even on an absent head.
+    pub account: AccountId,
     /// Absent for an uninstalled facility.
     pub head: Option<FacilityHeadV1>,
+    /// Income reserved for the authenticated viewer alone. This includes any
+    /// private civic payments and can exceed the public financial reserve.
+    /// An observation confers no entitlement to payment.
+    pub claimable: u64,
 }
 
 impl FacilityReadV1 {
+    /// Prepare a partial or full claim against the exact reviewed mandate.
+    /// An expired or suspended power can still discharge existing obligations.
+    /// Only Core can resolve the signed claimant's balance and receiving limits.
+    ///
+    /// # Errors
+    /// Refuses an absent or changed head, an inconsistent balance, inert
+    /// identifiers, zero or more than the viewer's observed claimable amount.
+    pub fn claim_operation(
+        &self,
+        reviewed: Id,
+        operation: Id,
+        amount: u64,
+    ) -> Result<super::OperationV1, RefusalV1> {
+        let head = self.head.as_ref().ok_or(RefusalV1::Closed)?;
+        head.validate_exposure()?;
+        if [self.facility, head.mandate, operation].contains(&[0; 32]) || amount == 0 {
+            return Err(RefusalV1::InvalidTerms);
+        }
+        if head.mandate != reviewed {
+            return Err(RefusalV1::Stale);
+        }
+        if amount > self.claimable {
+            return Err(RefusalV1::Limit);
+        }
+        Ok(super::OperationV1 {
+            facility: self.facility,
+            mandate: head.mandate,
+            business: self.facility,
+            operation,
+            prior: head.revision,
+            action: super::ActionV1::ClaimReserved(amount),
+        })
+    }
+
     /// Bind a reviewed civic request to the latest observed terms and revision.
     /// The caller provides a fresh operation identifier. Transaction signature,
     /// applicable deadline, conflict and role checks remain mandatory in Core.
@@ -578,6 +620,7 @@ impl FacilityReadV1 {
         network: NetworkId,
         height: u64,
         facility: Id,
+        account: AccountId,
         row: Option<FacilitySummaryV1>,
     ) -> Result<Self, RefusalV1> {
         let head = if let Some((m, action, totals, revision, exposure)) = row {
@@ -609,7 +652,9 @@ impl FacilityReadV1 {
             network,
             height,
             facility,
+            account,
             head,
+            claimable: 0,
         })
     }
 }
@@ -1016,7 +1061,9 @@ mod tests {
             7,
             ExposureV1::default(),
         );
-        let mut view = FacilityReadV1::project(network, 45, facility, Some(row)).unwrap();
+        let mut view =
+            FacilityReadV1::project(network, 45, facility, row.0.manager.clone(), Some(row))
+                .unwrap();
         let action = CivicActionV1::ReturnSubscription(sample_mandate().manager);
         let request = view.civic_operation([12; 32], &action).unwrap();
         assert_eq!(request.business, facility);
@@ -1033,6 +1080,113 @@ mod tests {
             view.civic_operation([12; 32], &action),
             Err(RefusalV1::Closed)
         );
+    }
+
+    #[test]
+    fn claim_binds_only_the_signers_amount_and_observed_revision() {
+        use crate::governance::economics::{ActionV1, OperationV1};
+        let network = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
+            Hash::prehashed([19; 32]),
+        ));
+        let m = sample_mandate();
+        let id = m.id().unwrap();
+        let facility = m.facility;
+        let totals = TotalsV1 {
+            custody: 3,
+            reserved_payouts: 3,
+            ..Default::default()
+        };
+        let row = (
+            m,
+            EconomicActionV1::Terminate,
+            totals,
+            14,
+            ExposureV1::default(),
+        );
+        let mut view =
+            FacilityReadV1::project(network, 700, facility, row.0.manager.clone(), Some(row))
+                .unwrap();
+        let operation = [12; 32];
+        assert_eq!(view.claimable, 0);
+        assert_eq!(
+            view.claim_operation(id, operation, 1),
+            Err(RefusalV1::Limit)
+        );
+        // A viewer may also be owed private civic income.
+        view.claimable = 8;
+        assert_eq!(
+            read_frame::<FacilityReadV1>(&frame(&view).unwrap()),
+            Ok(view.clone())
+        );
+        for amount in [1, 8] {
+            let request = view.claim_operation(id, operation, amount).unwrap();
+            assert_eq!(
+                request,
+                OperationV1 {
+                    facility,
+                    business: facility,
+                    mandate: id,
+                    operation,
+                    prior: 14,
+                    action: ActionV1::ClaimReserved(amount),
+                }
+            );
+            assert_eq!(
+                read_frame::<OperationV1>(&frame(&request).unwrap()),
+                Ok(request)
+            );
+        }
+        assert_eq!(
+            view.claim_operation(id, operation, 0),
+            Err(RefusalV1::InvalidTerms)
+        );
+        assert_eq!(
+            view.claim_operation(id, [0; 32], 1),
+            Err(RefusalV1::InvalidTerms)
+        );
+        assert_eq!(
+            view.claim_operation([17; 32], operation, 1),
+            Err(RefusalV1::Stale)
+        );
+        assert_eq!(
+            view.claim_operation(id, operation, 9),
+            Err(RefusalV1::Limit)
+        );
+        view.head.as_mut().unwrap().totals.custody -= 1;
+        assert_eq!(
+            view.claim_operation(id, operation, 1),
+            Err(RefusalV1::Evidence)
+        );
+        view.head = None;
+        assert_eq!(
+            view.claim_operation(id, operation, 1),
+            Err(RefusalV1::Closed)
+        );
+    }
+
+    #[test]
+    fn reserved_income_cannot_back_undrawn_principal_or_first_loss() {
+        for funding in [FundingV1::Subscribed, FundingV1::Productive] {
+            let mut t = TotalsV1 {
+                administration: 4,
+                reserved_payouts: 7,
+                undrawn: 10,
+                at_risk: 8,
+                custody: 4 + 7 + 2,
+                ..Default::default()
+            };
+            if funding == FundingV1::Subscribed {
+                t.custody += t.undrawn;
+            } else {
+                t.reserved_issue = t.undrawn;
+            }
+            assert_eq!(t.validate_principal(funding), Ok(()));
+            t.reserved_payouts += 1;
+            assert_eq!(t.validate_principal(funding), Err(RefusalV1::Evidence));
+            t.reserved_payouts = u64::MAX;
+            t.custody = u64::MAX;
+            assert_eq!(t.validate_principal(funding), Err(RefusalV1::Evidence));
+        }
     }
 
     #[test]
@@ -1181,10 +1335,11 @@ mod tests {
             1,
             ExposureV1::default(),
         );
-        let mut h = FacilityReadV1::project(network, 100, facility, Some(row))
-            .unwrap()
-            .head
-            .unwrap();
+        let mut h =
+            FacilityReadV1::project(network, 100, facility, row.0.manager.clone(), Some(row))
+                .unwrap()
+                .head
+                .unwrap();
         h.funding = FundingV1::Productive;
         h.limits.gross_issue = 500;
         assert!(h.exposure.guidance.is_none());
@@ -1717,13 +1872,21 @@ mod tests {
             2,
             ExposureV1::default(),
         );
-        let view = FacilityReadV1::project(network, 100, facility, Some(row.clone())).unwrap();
+        let absent =
+            FacilityReadV1::project(network, 100, facility, m.auditor.clone(), None).unwrap();
+        assert_eq!(absent.account, m.auditor);
+        assert!(absent.head.is_none());
+        assert_eq!(absent.claimable, 0);
+        let view =
+            FacilityReadV1::project(network, 100, facility, m.manager.clone(), Some(row.clone()))
+                .unwrap();
+        assert_eq!(view.account, m.manager);
         assert_eq!(
             read_frame::<FacilityReadV1>(&frame(&view).unwrap()),
             Ok(view)
         );
         assert_eq!(
-            FacilityReadV1::project(network, 100, [0; 32], Some(row)),
+            FacilityReadV1::project(network, 100, [0; 32], m.manager.clone(), Some(row)),
             Err(RefusalV1::Evidence)
         );
         let movement = CivicTransferV1 {

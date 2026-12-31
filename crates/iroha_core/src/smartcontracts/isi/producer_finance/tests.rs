@@ -1154,6 +1154,98 @@ fn g01_a_correction_that_cannot_be_assessed_closes_the_earlier_approval() {
 }
 
 #[test]
+fn i16_a_producer_cannot_split_live_exposure_by_relabelling_its_group() {
+    let m = sample_mandate();
+    let mut book = Book::new(&m).unwrap();
+    let first = order(&m);
+    let mut next = order(&m);
+    next.order = filed(&m, 102);
+    next.title = [112; 32];
+    next.schedule[0].id = [12; 32];
+    next.schedule[1].id = [13; 32];
+    // Both reservations fit the outstanding and loss ceilings together.
+    // The 1,000 group cap is the only limit that rules out 800 + 800.
+    book.reserve(&m, &first, 500, 20).unwrap();
+    let before = book.clone();
+    assert_eq!(book.reserve(&m, &next, 500, 20), Err(R::Limit));
+    assert_eq!(book, before);
+    next.cluster = [113; 32];
+    next.groups[0] = next.cluster;
+    next.validate(&m).unwrap();
+    assert_eq!(book.reserve(&m, &next, 500, 20), Err(R::Limit));
+    assert_eq!(book, before);
+    // A second producer in an independent group can use the remaining room.
+    next.producer = actor(21);
+    next.order = order_id(m.facility, digest(&next.producer).unwrap(), [102; 16]);
+    let mut affiliate = next.clone();
+    affiliate.cluster = first.cluster;
+    affiliate.groups[0] = first.cluster;
+    assert_eq!(book.reserve(&m, &affiliate, 500, 20), Err(R::Limit));
+    assert_eq!(book, before);
+    book.reserve(&m, &next, 500, 20).unwrap();
+    assert_eq!(book.totals.undrawn, 1_600);
+    assert_eq!(book.totals.at_risk, 600);
+}
+
+#[test]
+fn i16_group_binding_survives_partial_discharge_and_ends_at_zero() {
+    let mut m = sample_mandate();
+    m.limits.cluster = 1_600;
+    let mut book = Book::new(&m).unwrap();
+    let first = order(&m);
+    let mut next = first.clone();
+    next.order = filed(&m, 102);
+    next.title = [112; 32];
+    next.schedule[0].id = [12; 32];
+    next.schedule[1].id = [13; 32];
+    book.reserve(&m, &first, 500, 20).unwrap();
+    book.reserve(&m, &next, 500, 20).unwrap();
+    assert_eq!(book.producers[&first.producer], (first.cluster, 1_600));
+    let mut relabelled = first.clone();
+    relabelled.cluster = [113; 32];
+    relabelled.groups[0] = relabelled.cluster;
+    for (order, prior, amount) in [(&first, 800, 800), (&next, 800, 799), (&next, 1, 1)] {
+        // The same gate precedes application and provider subscription.
+        for stake in [None, Some(500)] {
+            assert_eq!(book.check_award(&relabelled, 20, stake), Err(R::Limit));
+        }
+        book.discharge(order, prior, amount, 0, 500).unwrap();
+        book.totals.undrawn -= amount;
+        book.validate().unwrap();
+    }
+    assert!(book.producers.is_empty() && book.clusters.is_empty());
+    book.check_award(&relabelled, 20, None).unwrap();
+    book.reserve(&m, &relabelled, 500, 20).unwrap();
+    let before = book.clone();
+    book.producers.get_mut(&first.producer).unwrap().1 -= 1;
+    assert_eq!(book.validate(), Err(R::Evidence));
+    let mut invalid = before.clone();
+    invalid.producers.insert(actor(42), (first.cluster, 0));
+    assert_eq!(invalid.validate(), Err(R::Evidence));
+    let mut invalid = before;
+    assert_eq!(invalid.discharge(&first, 800, 1, 0, 500), Err(R::Evidence));
+}
+
+#[test]
+fn i16_restore_rebuilds_producers_even_when_control_group_totals_match() {
+    let mut p = Pilot::new(sample_mandate());
+    p.select();
+    p.step(1, 20, ActionV1::Reserve).unwrap();
+    p.b.live = 1;
+    let mut rebuilt = restore::Reconciliation::default();
+    rebuilt.include(&p.loan, &p.original).unwrap();
+    rebuilt.check(&p.b).unwrap();
+    let exposure = p.b.producers.remove(&p.loan.c.producer).unwrap();
+    p.b.producers.insert(actor(42), exposure);
+    p.b.validate().unwrap();
+    assert_eq!(rebuilt.check(&p.b), Err(R::Evidence));
+    let mut other = p.loan.clone();
+    other.c.cluster = [113; 32];
+    other.c.groups[0] = other.c.cluster;
+    assert_eq!(rebuilt.include(&other, &p.original), Err(R::Evidence));
+}
+
+#[test]
 fn i16_only_one_last_loss_reservation_in_either_order() {
     for ids in [[21, 22], [22, 21]] {
         let mut m = sample_mandate();
@@ -1170,7 +1262,8 @@ fn i16_only_one_last_loss_reservation_in_either_order() {
         b.clone().reserve(&m, &c, 600, 20).unwrap();
         b.reserve(&m, &c, 650, 20).unwrap();
         let first = b.clone();
-        c.order = filed(&m, ids[1]);
+        c.producer = actor(21);
+        c.order = order_id(m.facility, digest(&c.producer).unwrap(), [ids[1]; 16]);
         c.cluster = [ids[1]; 32];
         c.groups[0] = c.cluster;
         assert_eq!(b.reserve(&m, &c, 650, 20), Err(R::Limit));

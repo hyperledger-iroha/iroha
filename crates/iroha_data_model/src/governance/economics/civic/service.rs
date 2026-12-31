@@ -203,7 +203,9 @@ pub struct CohortV1 {
     pub completed: u16,
     /// Recorded outstanding questions on departure.
     pub unanswered: u16,
-    /// Actual payments, in minor units.
+    /// Advances received plus earned reimbursements paid or irrevocably
+    /// reserved for their beneficiaries, in minor units. Collection of a
+    /// reserve does not increase this total a second time.
     pub paid: u64,
 }
 

@@ -64,11 +64,50 @@ class DecisionExamples(unittest.TestCase):
         self.check(case["links"], 9, lambda row: link(case, row))
 
         def roll(row):
-            if not 3 <= len(row["seated"]) <= 1000:
-                return "Capacity"
-            return "Ok" if sorted(row["seated"]) == sorted(case["electorate"]) else "Stale"
+            citizens = row["citizens"]
+            # A decision needs three ballots and two thirds of the seats. Find the smallest
+            # jury that still has enough without one person, then room for two of them in a
+            # third of the citizens.
+            jury = next(
+                seats
+                for seats in range(3, 1001)
+                if seats - 1 >= 3 and Fraction(seats - 1, seats) >= Fraction(2, 3)
+            )
+            people = citizens // 3
+            if people < 2 * jury:
+                return {"roll": "TooFew"}
+            if citizens > 1000:
+                return {"roll": "TooMany"}
+            confirmation = max(jury, people // 3)
+            quorum = next(b for b in range(citizens + 1) if Fraction(b, citizens) >= Fraction(2, 3))
+            return {
+                "roll": "Ok",
+                "people": people,
+                "policy": people - confirmation,
+                "confirmation": confirmation,
+                "vote_quorum": quorum,
+            }
 
-        self.check(case["assent_rolls"], 4, roll)
+        self.check(case["rolls"], 9, roll)
+
+        def present(row):
+            if Fraction(row["present"], row["citizens"]) < Fraction(2, 3):
+                return "TooFewLeft"
+            if Fraction(row["present"], row["eligible"]) < Fraction(2, 3):
+                return "Unrepresentative"
+            return "Ok"
+
+        self.check(case["present"], 6, present)
+
+        def opening(row):
+            window = 90 * 24 * 60 * 60 * 1000
+            elapsed = row["after_ms"]
+            if row["kind"] == "next_round":
+                return "Ok" if elapsed >= window else "Pending"
+            inside = elapsed < window if row["kind"] == "retry_first" else elapsed <= window
+            return "Ok" if inside else "Expired"
+
+        self.check(case["openings"], 6, opening)
 
     def test_C6_authority(self):
         case = VECTORS["C6"]

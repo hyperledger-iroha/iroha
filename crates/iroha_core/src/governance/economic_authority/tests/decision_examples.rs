@@ -37,25 +37,6 @@ fn stage(name: &str) -> EconomicStageV1 {
     }
 }
 
-// The portable numbers are labels for distinct citizens, separate from the officers.
-fn citizens(labels: &Value) -> Vec<AccountId> {
-    let mut accounts = labels
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|n| {
-            let seed = u8::try_from(n.as_u64().unwrap()).unwrap() + 90;
-            AccountId::new(
-                iroha_crypto::KeyPair::from_seed(vec![seed; 32], iroha_crypto::Algorithm::Ed25519)
-                    .public_key()
-                    .clone(),
-            )
-        })
-        .collect::<Vec<_>>();
-    accounts.sort_unstable();
-    accounts
-}
-
 #[test]
 fn c5_shared_decision_examples() {
     let case = &cases()["C5"];
@@ -70,19 +51,18 @@ fn c5_shared_decision_examples() {
     let terms = motion.constitution.as_mut().unwrap();
     terms.interval_ms = case["interval_ms"].as_u64().unwrap();
     terms.notice_ms = case["notice_ms"].as_u64().unwrap();
-    terms.electorate =
-        ConstitutionalTermsV1::electorate_digest(&citizens(&case["electorate"])).unwrap();
-    let rolls = case["assent_rolls"].as_array().unwrap();
-    assert_eq!(rolls.len(), 4);
-    for row in rolls {
-        let seats = citizens(&row["seated"]);
-        let result = check_electorate(terms, &seats);
-        match row["expect"].as_str().unwrap() {
-            "Ok" => assert_eq!(usize::from(result.unwrap()), seats.len()),
-            reason => assert!(
-                matches!(result, Err(ExecutionAttemptError::Rejected(e)) if e == invalid(reason))
-            ),
-        }
+    // The data model checks the sizes of the rolls. Core owns the clocks of a motion.
+    let openings = case["openings"].as_array().unwrap();
+    assert_eq!(openings.len(), 6);
+    for row in openings {
+        let created = 1_000 + row["after_ms"].as_u64().unwrap();
+        let result = match row["kind"].as_str().unwrap() {
+            "retry_first" => lineage::retry_in_time(1_000, created),
+            "later_stage" => lineage::later_stage_in_time(1_000, created),
+            "next_round" => lineage::round_in_time(1_000, created),
+            other => panic!("unexpected opening {other}"),
+        };
+        assert_eq!(status(result), row["expect"].as_str().unwrap(), "{row:?}");
     }
     let links = case["links"].as_array().unwrap();
     assert_eq!(links.len(), 9);
