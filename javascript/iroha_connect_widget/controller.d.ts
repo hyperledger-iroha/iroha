@@ -52,10 +52,12 @@ export type IrohaConnectState =
   | { readonly status: "preparing" }
   | {
       readonly status: "awaiting";
-      /** Canonical `iroha://connect?...&role=wallet` URI shown as the QR code. */
+      /** Canonical `iroha://connect?...&role=wallet` URI, for copying. */
       readonly walletUri: string;
       /** Same-device deep link using the launch protocol. */
       readonly launchUri: string;
+      /** The same session as a version 2 link without `app_pk`, short enough for a QR code that scans well. */
+      readonly qrUri: string;
       readonly sid: string;
       readonly toriiUrl: string;
     }
@@ -88,6 +90,7 @@ export interface IrohaConnectSdk {
   deleteConnectSession: typeof ConnectBrowser.deleteConnectSession;
   resolveConnectLaunchUri: typeof ConnectBrowser.resolveConnectLaunchUri;
   resolveConnectLaunchUriForProtocol: typeof ConnectBrowser.resolveConnectLaunchUriForProtocol;
+  resolveConnectQrUri: typeof ConnectBrowser.resolveConnectQrUri;
   createConnectCanonicalRequestAuth?: typeof ConnectBrowser.createConnectCanonicalRequestAuth;
   /** Native account inspection used to verify wallet approval in browsers. */
   createAccountInspector(options: {

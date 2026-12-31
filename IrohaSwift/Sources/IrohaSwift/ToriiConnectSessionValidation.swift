@@ -50,7 +50,8 @@ private func validateConnectLaunchURI(_ literal: String,
     }
 }
 
-// Shared URI grammar for response validation and the wallet request owner.
+// Shared URI grammar for response validation and the wallet request owner. A version 2 link, for QR codes, has every
+// field but the application key.
 func parseConnectLaunchQuery(_ literal: String) throws -> [String: String] {
     guard let components = URLComponents(string: literal),
           components.scheme == "iroha",
@@ -70,7 +71,7 @@ func parseConnectLaunchQuery(_ literal: String) throws -> [String: String] {
         }
         query[item.name] = value
     }
-    guard Set(query.keys) == allowed else {
+    guard Set(query.keys) == (query["v"] == "2" ? allowed.subtracting(["app_pk"]) : allowed) else {
         throw ToriiClientError.invalidPayload("Connect launch URI must contain every canonical parameter")
     }
     return query

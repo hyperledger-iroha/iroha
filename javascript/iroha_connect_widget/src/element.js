@@ -769,7 +769,7 @@ export class IrohaConnectElement extends HTMLElementBase {
     refs.status.dataset.tone = status === "error" || status === "config" ? "error" : connected ? "success" : "info";
     refs.statusText.textContent = this.#statusLine(status, state, text);
     refs.qr.setAttribute("aria-label", text.qrLabel);
-    this.#renderQr(status === "awaiting" ? state.walletUri ?? "" : connected ? undefined : "");
+    this.#renderQr(status === "awaiting" ? state.qrUri ?? "" : connected ? undefined : "");
 
     refs.open.textContent = text.openWallet;
     if (status === "awaiting" && state.launchUri) {

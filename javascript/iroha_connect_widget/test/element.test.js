@@ -121,7 +121,7 @@ test("pairing shows the QR code and same-device link, then approval shows the ac
   assert.equal(parts.statusText.textContent, "Waiting for wallet approval");
   assert.equal(parts.qr.getAttribute("role"), "img");
   assert.equal(parts.qr.getAttribute("aria-label"), "IrohaConnect pairing code");
-  assert.equal(parts.qr.querySelector("path").getAttribute("d"), qrSvgPath(encodeQr(walletUri, { level: "M" })));
+  assert.equal(parts.qr.querySelector("path").getAttribute("d"), qrSvgPath(encodeQr(`${walletUri}&v=2`, { level: "M" })));
   assert.equal(parts.open.getAttribute("href"), walletUri.replace("iroha:", "irohaconnect:"));
   assert.equal(parts.network.textContent, "taira.sora.org");
   assert.equal(parts.network.title, "Network: taira.sora.org", "a truncated host stays readable on hover");
