@@ -680,10 +680,6 @@ def default_gate_metadata(
         )
         add_hex_list("valid_replica_set_digests", "replica_set_digest_hex")
         add_hex_list(
-            "valid_kubo_ingress_binding_digests",
-            "kubo_ingress_binding_digest_hex",
-        )
-        add_hex_list(
             "valid_signed_head_ingress_binding_digests",
             "signed_head_ingress_binding_digest_hex",
         )
@@ -6311,7 +6307,6 @@ def test_anchor_hex_list_metadata_must_match_owner_kind_fingerprints(
     governance_dag_publisher_cases = [
         ("governance_dag", field, ("publisher_service",), binding)
         for field, binding in (
-            ("valid_kubo_ingress_binding_digests", "kubo_ingress_binding_digest_hex"),
             ("valid_policy_digests", "policy_digest_hex"),
             ("valid_public_head_cids", "public_head_cid_hex"),
             ("valid_receiver_policy_digests", "receiver_policy_digest_hex"),
@@ -10029,10 +10024,6 @@ def test_governance_dag_policy_bound_artifacts_must_match_policy_digest(
         ("valid_receiver_policy_digests", "receiver_policy_digest_hex"),
         ("valid_replay_namespace_digests", "replay_namespace_digest_hex"),
         ("valid_replica_set_digests", "replica_set_digest_hex"),
-        (
-            "valid_kubo_ingress_binding_digests",
-            "kubo_ingress_binding_digest_hex",
-        ),
         (
             "valid_signed_head_ingress_binding_digests",
             "signed_head_ingress_binding_digest_hex",

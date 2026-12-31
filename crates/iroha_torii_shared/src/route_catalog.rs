@@ -2434,6 +2434,20 @@ pub mod data_availability {
         "/v1/da/manifests/{ticket}",
     )
     .with_feature_gate(FeatureGate::Feature("app_api"));
+    /// List the published fragments of one paid Taikai stream.
+    pub const TAIKAI_FRAGMENTS: RouteDescriptor = public_get(
+        "data_availability.taikai.fragment.list",
+        "/v1/taikai/streams/{transaction}/fragments",
+    )
+    .with_feature_gate(FeatureGate::Feature("app_api"))
+    .with_projections(RouteProjections::OPENAPI);
+    /// Read one retained shard of a published Taikai fragment.
+    pub const TAIKAI_SHARD: RouteDescriptor = public_get(
+        "data_availability.taikai.shard.read",
+        "/v1/taikai/streams/{transaction}/fragments/{sequence}/shards/{index}",
+    )
+    .with_feature_gate(FeatureGate::Feature("app_api"))
+    .with_projections(RouteProjections::OPENAPI);
     /// List supported data-availability proof policies.
     pub const PROOF_POLICIES: RouteDescriptor = public_get(
         "data_availability.proof_policy.list",
@@ -2482,6 +2496,8 @@ pub mod data_availability {
         INGEST,
         INGEST_PARTS,
         MANIFEST,
+        TAIKAI_FRAGMENTS,
+        TAIKAI_SHARD,
         PROOF_POLICIES,
         COMMITMENTS,
         COMMITMENTS_PROVE,

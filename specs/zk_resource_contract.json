@@ -24179,7 +24179,7 @@
         ]
       },
       {
-        "reason": "Torii's data-availability ingest: cursor journal and snapshot records, receipt, manifest and pin artifacts, the RS16 chunk, shard, stripe and workspace geometry of the blob ingest and the Taikai anchor batches and frames; the resumable upload transport (1 MiB parts, the transmitted total, the JSON body of one part or of the final signed metadata, the sessions one node stores and the parts of one session); and the custody of retained source files (the rows and bytes of its reservation journal and the 4 KiB filesystem block its charges are rounded to). The source geometry (payload length, chunk width and chunk count) and the encoded-manifest ceiling are defined once in sorafs_manifest::da and DaManifestV1, and the SDK client checks the same geometry before an upload. The 64 MiB limit is checked directly before committing or decompressing a source and also caps the transmitted upload total. They bound the DA blob service, which stores application data outside the block payload; the payload geometry of a block is the listed rs16.* bounds. The rent quote of a blob rounds its size up to whole GiB and its retention up to whole 30-day months. The two units are found by use, because each quotient is raised to at least 1, and bound nothing.",
+        "reason": "Torii's data-availability ingest: cursor journal and snapshot records, receipt, manifest and pin artifacts, the RS16 chunk, shard, stripe and workspace geometry of the blob ingest and the Taikai anchor batches and frames; the resumable upload transport (1 MiB parts, the transmitted total, the JSON body of one part or of the final signed metadata, the sessions one node stores for all accounts and for one account, and the parts of one session); the time an accepted request waits for its turn and how far a publisher's clock may run ahead; the custody of retained source files (the rows a damaged ledger may list, the rows retired or forgotten together, the span of deadlines that shares a directory, the free space that paid media leaves to the node, and the 4 KiB filesystem block its charges are rounded to); and paid Taikai streams (the shards and the initialization segment of one fragment, the record of a stream's start and how many a damaged directory may list, the evidence of one fragment, the entries, bytes and probed files of one listing page, the parts in which an answer is sent, the rows and bytes of the one read that authenticates an opening, and how many checked openings a node remembers). The source geometry (payload length, chunk width and chunk count) and the encoded-manifest ceiling are defined once in sorafs_manifest::da and DaManifestV1, and the SDK client checks the same geometry before an upload. The 64 MiB limit is checked directly before committing or decompressing a source and also caps the transmitted upload total. They bound the DA blob service, which stores application data outside the block payload; the payload geometry of a block is the listed rs16.* bounds. The rent quote of a blob rounds its size up to whole GiB and its retention up to whole 30-day months. The two units are found by use, because each quotient is raised to at least 1, and bound nothing.",
         "files": [
           {
             "path": "crates/iroha_torii/src/da/persistence.rs",
@@ -24230,10 +24230,12 @@
           {
             "path": "crates/sorafs_car/src/taikai_publication.rs",
             "symbols": [
-              "TAIKAI_ANCHOR_ENVELOPE_MAX_BYTES"
+              "TAIKAI_ANCHOR_ENVELOPE_MAX_BYTES",
+              "MAX_INIT_SEGMENT_BYTES"
             ],
             "exprs": {
-              "TAIKAI_ANCHOR_ENVELOPE_MAX_BYTES": "256 * 1024"
+              "TAIKAI_ANCHOR_ENVELOPE_MAX_BYTES": "256 * 1024",
+              "MAX_INIT_SEGMENT_BYTES": "64 * 1024"
             }
           },
           {
@@ -24267,11 +24269,15 @@
             "path": "crates/iroha_torii/src/da/ingest.rs",
             "symbols": [
               "BYTES_PER_GIB",
-              "SECS_PER_MONTH"
+              "SECS_PER_MONTH",
+              "MAX_FRAGMENT_SHARDS",
+              "ISSUANCE_CLOCK_SKEW_SECS"
             ],
             "exprs": {
               "BYTES_PER_GIB": "1024 * 1024 * 1024",
-              "SECS_PER_MONTH": "30 * 24 * 60 * 60"
+              "SECS_PER_MONTH": "30 * 24 * 60 * 60",
+              "MAX_FRAGMENT_SHARDS": "1024",
+              "ISSUANCE_CLOCK_SKEW_SECS": "300"
             }
           },
           {
@@ -24318,24 +24324,30 @@
             "path": "crates/iroha_torii/src/da/upload.rs",
             "symbols": [
               "MAX_SESSIONS",
-              "MAX_PARTS"
+              "MAX_PARTS",
+              "MAX_OWNER_SESSIONS"
             ],
             "exprs": {
               "MAX_SESSIONS": "16",
-              "MAX_PARTS": "DA_UPLOAD_MAX_BYTES / DA_UPLOAD_PART_BYTES"
+              "MAX_PARTS": "DA_UPLOAD_MAX_BYTES / DA_UPLOAD_PART_BYTES",
+              "MAX_OWNER_SESSIONS": "4"
             }
           },
           {
             "path": "crates/iroha_torii/src/da/source_quota.rs",
             "symbols": [
-              "MAX_TICKETS",
-              "INDEX_BYTES",
-              "BLOCK"
+              "BLOCK",
+              "MAX_ENTRIES",
+              "FORGET_BATCH",
+              "SPAN_SECS",
+              "FREE_SPACE"
             ],
             "exprs": {
-              "MAX_TICKETS": "4096",
-              "INDEX_BYTES": "2 << 20",
-              "BLOCK": "4096"
+              "BLOCK": "4096",
+              "MAX_ENTRIES": "1 << 20",
+              "FORGET_BATCH": "64",
+              "SPAN_SECS": "256",
+              "FREE_SPACE": "2 << 30"
             }
           },
           {
@@ -24347,6 +24359,79 @@
             "exprs": {
               "MAX_RENDITIONS": "32",
               "MAX_SLOT_BYTES": "1024"
+            }
+          },
+          {
+            "path": "crates/iroha_torii/src/da/custody.rs",
+            "symbols": [
+              "RETIRE_BATCH"
+            ],
+            "exprs": {
+              "RETIRE_BATCH": "64"
+            }
+          },
+          {
+            "path": "crates/iroha_torii/src/da/floors.rs",
+            "symbols": [
+              "MAX_BYTES",
+              "MAX_STREAMS"
+            ],
+            "exprs": {
+              "MAX_BYTES": "512",
+              "MAX_STREAMS": "1 << 16"
+            }
+          },
+          {
+            "path": "crates/iroha_torii/src/da/taikai/published.rs",
+            "symbols": [
+              "MAX_BYTES",
+              "MAX_PROBES"
+            ],
+            "exprs": {
+              "MAX_BYTES": "iroha_data_model::da::manifest::DaManifestV1::MAX_ENCODED_BYTES + super::TAIKAI_ANCHOR_ENVELOPE_MAX_BYTES + super::TAIKAI_ANCHOR_SSM_MAX_BYTES + 4096",
+              "MAX_PROBES": "256"
+            }
+          },
+          {
+            "path": "crates/iroha_torii/src/da/taikai/readback.rs",
+            "symbols": [
+              "PART_BYTES"
+            ],
+            "exprs": {
+              "PART_BYTES": "64 << 10"
+            }
+          },
+          {
+            "path": "crates/iroha_torii/src/da/taikai/stream.rs",
+            "symbols": [
+              "MAX_WORK",
+              "MAX_BYTES",
+              "MIN_REMEMBERED"
+            ],
+            "exprs": {
+              "MAX_WORK": "1 << 17",
+              "MAX_BYTES": "2 * MAX_EXECUTED_BLOCK_WIRE_BYTES",
+              "MIN_REMEMBERED": "1024"
+            }
+          },
+          {
+            "path": "crates/iroha_torii/src/da/work.rs",
+            "symbols": [
+              "MAX_WAIT"
+            ],
+            "exprs": {
+              "MAX_WAIT": "Duration::from_secs(30)"
+            }
+          },
+          {
+            "path": "crates/iroha_torii_shared/src/da/taikai.rs",
+            "symbols": [
+              "TAIKAI_FRAGMENT_PAGE_MAX",
+              "TAIKAI_FRAGMENT_PAGE_MAX_BYTES"
+            ],
+            "exprs": {
+              "TAIKAI_FRAGMENT_PAGE_MAX": "64",
+              "TAIKAI_FRAGMENT_PAGE_MAX_BYTES": "4 * 1024 * 1024"
             }
           }
         ]
@@ -24362,7 +24447,7 @@
         }
       },
       {
-        "reason": "Torii's HTTP, app, operator and MCP services other than transaction submission: request, query-string, header, body and response ceilings of single routes, pagination limits, scan and cache budgets, rate-limiter and pre-authentication tables, webhook, push, ISO 20022 bridge, VPN, Soracloud, explorer, native account-literal inspection, account-history multisig evidence (the ceiling of one stored original it reads), telemetry, private-settlement control and contract-source endpoints, and benchmark profiles. They are local serving limits below the listed request-body ceiling transport.torii_max_content_len: a refused request can be sent again or to another node, and none decides the validity of a transaction or block. The app API's transaction payload field is the listed transaction.torii_app_api_payload_max_bytes. Three values are found by use and are no ceilings: the buckets per shard from which the rate limiter derives its shard count, and two defaults a request may omit, the block depth a trigger-completion listing scans (under its named ceiling) and the candle width of the trader read API (at least one minute). The ledger State-rows request body and the operator's push signing-key PEM file are local serving inputs of the same kind. The largest piece of a buffered tenant response handed to the HTTP writer at once splits a body and refuses nothing. A VPN quote is valid a short time before its signature, and its id is chosen anew a few times until an address slot is free; the client can ask again, and the ledger judges the lease by its own rules. The push bridge keeps a provider access token no longer than the hour its signed assertion asks for, whatever lifetime the token endpoint states: it bounds how long one node reuses a credential and refuses nothing. The peer monitor reads at most a fixed number of addresses for the host name of one monitored node.",
+        "reason": "Torii's HTTP, app, operator and MCP services other than transaction submission: request, query-string, header, body and response ceilings of single routes, pagination limits, scan and cache budgets, rate-limiter and pre-authentication tables, webhook, push, ISO 20022 bridge, VPN, Soracloud, explorer, native account-literal inspection, account-history multisig evidence (the ceiling of one stored original it reads), telemetry, private-settlement control and contract-source endpoints, and benchmark profiles. They are local serving limits below the listed request-body ceiling transport.torii_max_content_len: a refused request can be sent again or to another node, and none decides the validity of a transaction or block. The app API's transaction payload field is the listed transaction.torii_app_api_payload_max_bytes. Three values are found by use and are no ceilings: the buckets per shard from which the rate limiter derives its shard count, and two defaults a request may omit, the block depth a trigger-completion listing scans (under its named ceiling) and the candle width of the trader read API (at least one minute). The ledger State-rows request body and the operator's push signing-key PEM file are local serving inputs of the same kind. The number of earlier heights whose certified State rows a node keeps for its readers is a local cache budget: a reader refused outside it asks for a newer height. The largest piece of a buffered tenant response handed to the HTTP writer at once splits a body and refuses nothing. A VPN quote is valid a short time before its signature, and its id is chosen anew a few times until an address slot is free; the client can ask again, and the ledger judges the lease by its own rules. The push bridge keeps a provider access token no longer than the hour its signed assertion asks for, whatever lifetime the token endpoint states: it bounds how long one node reuses a credential and refuses nothing. The peer monitor reads at most a fixed number of addresses for the host name of one monitored node.",
         "files": [
           {
             "path": "crates/iroha_torii/src/app_api.rs",
@@ -25122,6 +25207,15 @@
             }
           },
           {
+            "path": "crates/iroha_torii/src/recent_state_rows.rs",
+            "symbols": [
+              "EARLIER_HEIGHTS"
+            ],
+            "exprs": {
+              "EARLIER_HEIGHTS": "32"
+            }
+          },
+          {
             "path": "crates/iroha_torii/src/push/jwt.rs",
             "symbols": [
               "MAX_PRIVATE_KEY_PEM_BYTES"
@@ -25865,6 +25959,15 @@
             ],
             "exprs": {
               "NEXUS_HEADROOM_WARN_PCT": "15"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs",
+            "symbols": [
+              "SCCP_ASSET_SCALE"
+            ],
+            "exprs": {
+              "SCCP_ASSET_SCALE": "9"
             }
           },
           {
@@ -30772,6 +30875,16 @@
         }
       },
       {
+        "path": "crates/iroha_core/src/private_settlement/process_cut.rs",
+        "reason": "Ceiling of the one harness command file that a private-settlement process-cut trial reads from the peer's owner-only control directory. The process_cut module is compiled only under cfg(test) or the non-shipping test-network-private-settlement-evidence feature. A larger file stops no process and is logged. It is not consulted by admission, execution, persistence or consensus.",
+        "symbols": [
+          "MAX_COMMAND_BYTES"
+        ],
+        "exprs": {
+          "MAX_COMMAND_BYTES": "1024"
+        }
+      },
+      {
         "reason": "Authenticated genesis can schedule the two keyed State changes and three optional Stock race changes. The JSON ceiling applies only to that founding recipe. Later transactions and snapshots cannot supply it.",
         "path": "crates/iroha_core/src/runtime/keyed_state/genesis.rs",
         "symbols": [
@@ -35124,7 +35237,7 @@
           ]
         },
         {
-          "reason": "Fractions and multiples of an amount one node computed or was configured with: a drand quorum must be more than half of the configured endpoints; half of the open-file budget, a quarter of the dispatch slots and half of a scan's time budget are set aside; an expiry index is compacted at twice its capacity, and the write memo and the phase-object cache of a KAGEMUSHA wallet archive compact their key queues at twice their entry count (with 64 keys of slack for the cache); a scan budget is eight times the page limit, under its named ceiling; a decode allowance is at most half of the fanout's; half of the history-checkpoint slots, up to a named capacity, are recent ones; a name suggestion tolerates an edit distance of a quarter of the name, at least 2; and a query scans the assets directly when its selection covers an eighth of them. Each splits or scales a local amount that is bounded where it is configured or computed and decides no validity: none is a transaction, block, frame or proof ceiling. An in-place heap sort of a buffer the node built (the retained semantic leaves of the authority registry, the directory tokens of a MUSUBI revision check) finds the children of a node only below half the heap length. Likewise the age budget of the queue-pressure heuristic is three block times and a resolver bloom filter takes 16 bits for each expected item, each clamped between two named values, and a staging buffer of the authority registry doubles its capacity up to its maximum. The signed-query decode phase reserves at least two bytes so the retained request and one local clone each receive a nonzero half; this is local working-set geometry, not a protocol validity limit. A Parliament ranking keeps a working buffer of twice the demanded prefix before it discards the less preferred half (the ranked prefix is exact either way), and a proposer's learned input limit probes upward to at most twice its current value. Execution taking at least twice the local hint causes immediate backoff. A quantity archive sizes its short run by the cube root of its row count. With no spare backing it can switch from rotations to an in-place sort above 32 tail entries. Both preserve the exact frozen key order. A proposer scales its scan to usable slots with a 4,096-entry lookahead floor and a fixed local ceiling. Peers validate the proposal independently. After a refused batch the fee-evidence exporter doubles its finality batch back up to the named maximum.",
+          "reason": "Fractions and multiples of an amount one node computed or was configured with: a drand quorum must be more than half of the configured endpoints; half of the open-file budget, a quarter of the dispatch slots and half of a scan's time budget are set aside; Torii keeps no earlier State rows while more than half of the execution pool is reserved; an expiry index is compacted at twice its capacity, and the write memo and the phase-object cache of a KAGEMUSHA wallet archive compact their key queues at twice their entry count (with 64 keys of slack for the cache); a scan budget is eight times the page limit, under its named ceiling; a decode allowance is at most half of the fanout's; half of the history-checkpoint slots, up to a named capacity, are recent ones; a name suggestion tolerates an edit distance of a quarter of the name, at least 2; and a query scans the assets directly when its selection covers an eighth of them. Each splits or scales a local amount that is bounded where it is configured or computed and decides no validity: none is a transaction, block, frame or proof ceiling. An in-place heap sort of a buffer the node built (the retained semantic leaves of the authority registry, the directory tokens of a MUSUBI revision check) finds the children of a node only below half the heap length. Likewise the age budget of the queue-pressure heuristic is three block times and a resolver bloom filter takes 16 bits for each expected item, each clamped between two named values, and a staging buffer of the authority registry doubles its capacity up to its maximum. The signed-query decode phase reserves at least two bytes so the retained request and one local clone each receive a nonzero half; this is local working-set geometry, not a protocol validity limit. A Parliament ranking keeps a working buffer of twice the demanded prefix before it discards the less preferred half (the ranked prefix is exact either way), and a proposer's learned input limit probes upward to at most twice its current value. Execution taking at least twice the local hint causes immediate backoff. A quantity archive sizes its short run by the cube root of its row count. With no spare backing it can switch from rotations to an in-place sort above 32 tail entries. Both preserve the exact frozen key order. A proposer scales its scan to usable slots with a 4,096-entry lookahead floor and a fixed local ceiling. Peers validate the proposal independently. After a refused batch the fee-evidence exporter doubles its finality batch back up to the named maximum.",
           "files": [
             {
               "path": "crates/iroha_torii/src/collections/engine.rs",
@@ -35149,6 +35262,12 @@
               "sites": {
                 "capacity.saturating_mul(2).max(1)": 1,
                 "(budget / 2).max(1)": 1
+              }
+            },
+            {
+              "path": "crates/iroha_torii/src/recent_state_rows.rs",
+              "sites": {
+                "pool.reserved_bytes() > pool.limit_bytes() / 2": 1
               }
             },
             {
@@ -36224,13 +36343,12 @@
           ]
         },
         {
-          "reason": "Disk accounting of Torii's retained DA source custody: a reservation charges at least two filesystem blocks (its directory and completion marker), so a journal row below `2 * BLOCK` is corrupt; and one submission reclaims at most four expired tickets before it reports a full quota, so no submission removes an unbounded number of shard files. They account for the node's own disk use by application DA sources outside the block payload; no transaction, block or proof is judged.",
+          "reason": "Disk accounting of Torii's retained DA source custody: a reservation charges at least three filesystem blocks (its directory, its completion marker and its ledger row), so a ledger row below `3 * BLOCK` is corrupt. It accounts for the node's own disk use by application DA sources outside the block payload; no transaction, block or proof is judged.",
           "files": [
             {
               "path": "crates/iroha_torii/src/da/source_quota.rs",
               "sites": {
-                "row.charge < 2 * BLOCK": 1,
-                "attempted.len() < 4": 1
+                "self.charge < 3 * BLOCK": 1
               }
             }
           ]
@@ -36742,6 +36860,29 @@
               "path": "crates/iroha_core/src/sumeragi/amx/native/retained/global/snapshot/space.rs",
               "sites": {
                 "(4..=MAX_VALIDATORS).contains(&count)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Paid Taikai streams of one account in Torii's DA custody: an account holds at most a quarter of the paid replay windows and at least four, so that it cannot close the node to new streams. It bounds the node's own service; no transaction, block or proof is judged.",
+          "files": [
+            {
+              "path": "crates/iroha_torii/src/da/custody.rs",
+              "sites": {
+                "paid / 4 > 4": 1,
+                "paid > 4": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Memory of unsent answers in Torii's Taikai readback: one caller uses at most an eighth of the total, so that it cannot stop the other viewers. It bounds the node's own service of retained media; no transaction, block or proof is judged.",
+          "files": [
+            {
+              "path": "crates/iroha_torii/src/da/taikai/readback.rs",
+              "sites": {
+                "bytes > (self.limit / 8).saturating_sub(own)": 1
               }
             }
           ]

@@ -22,7 +22,6 @@ fn governance_mirror_fixture() -> (
     let signed_head: GovernanceDagHeadV1 =
         decode_canonical_governance_dag_value(head_bytes, "governance DAG head")
             .unwrap_or_else(|_| panic!("decode canonical governance DAG head"));
-    let head_raw_ipfs_cid = governance_dag_raw_ipfs_cid(head_bytes);
     let head_blake3_hex = encode(blake3_hash(head_bytes).as_bytes());
     let runtime_blocks = runtime_index
         .json_array(&["blocks"])
@@ -84,10 +83,7 @@ fn governance_mirror_fixture() -> (
                 .expect("runtime published timestamp"),
         );
         block.insert("blake3".into(), Value::from(encoded_blake3.clone()));
-        block.insert(
-            "ipfs_cid".into(),
-            Value::from(governance_dag_raw_ipfs_cid(&block_bytes)),
-        );
+        assert_eq!(encode(blake3_hash(&block_bytes).as_bytes()), encoded_blake3);
         blocks.push(Value::Object(block));
         by_block_cid_hex.insert(block_cid.to_owned(), Value::from(position_u64));
         by_node_cid_hex.insert(node_cid.to_owned(), Value::from(position_u64));
@@ -106,7 +102,6 @@ fn governance_mirror_fixture() -> (
     );
     head.insert("block_count".into(), Value::from(signed_head.block_count));
     head.insert("generated_at".into(), Value::from(signed_head.generated_at));
-    head.insert("ipfs_cid".into(), Value::from(head_raw_ipfs_cid.clone()));
     head.insert("blake3".into(), Value::from(head_blake3_hex.clone()));
 
     let mut index = Map::new();
@@ -123,7 +118,6 @@ fn governance_mirror_fixture() -> (
             json_entry("generation", &(Value::from(0_u64))),
             json_entry("archived_block_count", &(Value::from(0_u64))),
             json_entry("blake3", &(Value::Null)),
-            json_entry("ipfs_cid", &(Value::Null)),
         ]),
     );
     index.insert("block_count".into(), Value::from(signed_head.block_count));
@@ -211,17 +205,6 @@ fn governance_dag_source_payload_bytes_uses_external_inner_payload() {
         governance_dag_source_payload_bytes(&payload)
             .expect("derive external governance source bytes"),
         encoded_payload
-    );
-}
-#[test]
-fn governance_dag_raw_ipfs_cid_commits_exact_bytes() {
-    assert_eq!(
-        governance_dag_raw_ipfs_cid(b"payload"),
-        "bafkreibdt5m62vphg7dxcr6pkwwqygydbnwx5z2iu5bgsuxzxbjnlkjv4u"
-    );
-    assert_ne!(
-        governance_dag_raw_ipfs_cid(b"payload-tampered"),
-        governance_dag_raw_ipfs_cid(b"payload")
     );
 }
 #[test]
@@ -787,13 +770,13 @@ fn api_test_governance_request_public_key(seed: u8) -> [u8; 32] {
     assert_eq!(algorithm, Algorithm::Ed25519);
     bytes.try_into().expect("Ed25519 public key width")
 }
-fn api_test_governance_ingress_qualification(
-    scope: sorafs_node::GovernanceDagAuthenticationScope,
+fn api_test_governance_head_ingress_qualification(
     endpoint: &str,
     seed: u8,
     provider: GovernanceDagRuntimeProviderQualificationV1,
     max_body_bytes: u64,
 ) -> GovernanceDagRequestIngressQualificationV1 {
+    let scope = sorafs_node::GovernanceDagAuthenticationScope::SignedHead;
     let binding = sorafs_node::GovernanceDagRequestIngressBindingV1::try_new(
         scope,
         sorafs_node::governance_dag_request_ingress_endpoint_binding_v1(scope, endpoint)
@@ -804,24 +787,14 @@ fn api_test_governance_ingress_qualification(
         5,
     )
     .expect("construct canonical test request-ingress binding");
-    let scope_tag = match scope {
-        sorafs_node::GovernanceDagAuthenticationScope::Ipfs => 0x91,
-        sorafs_node::GovernanceDagAuthenticationScope::SignedHead => 0x92,
-    };
     GovernanceDagRequestIngressQualificationV1::try_new(
-        provider,
-        binding,
-        [scope_tag; 32],
-        [scope_tag.wrapping_add(1); 32],
-        [scope_tag.wrapping_add(2); 32],
+        provider, binding, [0x92; 32], [0x93; 32], [0x94; 32],
     )
     .expect("construct live test request-ingress qualification")
 }
 #[tokio::test]
 async fn running_governance_dag_service_installs_authenticated_mirror_for_torii() {
-    const IPFS_AUTH_HANDLE: &str = "provider:governance-dag:torii-api-ipfs-ingress";
     const HEAD_AUTH_HANDLE: &str = "provider:governance-dag:torii-api-head-ingress";
-    const IPFS_AUTH_SEED: u8 = 0x61;
     const HEAD_AUTH_SEED: u8 = 0x62;
     let temp_dir = tempfile::tempdir().expect("create Governance DAG service temp dir");
     let temp_root = temp_dir
@@ -873,12 +846,7 @@ async fn running_governance_dag_service_installs_authenticated_mirror_for_torii(
     let service = SorafsGovernanceDagService {
         enabled: true,
         state_dir: Some(state_dir),
-        ipfs_api_url: Some(publication_base.clone()),
         signed_head_url: Some(signed_head_url.clone()),
-        ipfs_authenticator_handle: Some(IPFS_AUTH_HANDLE.to_owned()),
-        ipfs_authenticator_revision: Some(1),
-        ipfs_authenticator_policy_digest: Some([0xA1; 32]),
-        ipfs_request_auth_public_key: Some(api_test_governance_request_public_key(IPFS_AUTH_SEED)),
         head_authenticator_handle: Some(HEAD_AUTH_HANDLE.to_owned()),
         head_authenticator_revision: Some(1),
         head_authenticator_policy_digest: Some([0xA2; 32]),
@@ -896,35 +864,17 @@ async fn running_governance_dag_service_installs_authenticated_mirror_for_torii(
         poll_interval: Duration::from_secs(4),
         max_future_skew_secs: 100_000_000,
         allow_insecure_http: true,
-        allow_private_ipfs_endpoint: true,
         allow_private_head_endpoint: true,
         allow_head_bootstrap: true,
         listen_addr: "127.0.0.1:0".to_owned(),
         ..Default::default()
     };
-    let ipfs_provider_qualification =
-        GovernanceDagRuntimeProviderQualificationV1::new(1, [0xA1; 32]);
     let head_provider_qualification =
         GovernanceDagRuntimeProviderQualificationV1::new(1, [0xA2; 32]);
-    let ipfs_authenticator = ApiTestGovernanceRequestAuthenticator::new(
-        IPFS_AUTH_HANDLE,
-        IPFS_AUTH_SEED,
-        api_test_governance_ingress_qualification(
-            sorafs_node::GovernanceDagAuthenticationScope::Ipfs,
-            &publication_base,
-            IPFS_AUTH_SEED,
-            ipfs_provider_qualification,
-            sorafs_node::governance_service::authenticated_ipfs_wire_body_max_bytes(
-                service.max_request_bytes.0,
-            )
-            .expect("derive authenticated IPFS wire-body ceiling"),
-        ),
-    );
     let head_authenticator = ApiTestGovernanceRequestAuthenticator::new(
         HEAD_AUTH_HANDLE,
         HEAD_AUTH_SEED,
-        api_test_governance_ingress_qualification(
-            sorafs_node::GovernanceDagAuthenticationScope::SignedHead,
+        api_test_governance_head_ingress_qualification(
             &signed_head_url,
             HEAD_AUTH_SEED,
             head_provider_qualification,
@@ -950,7 +900,6 @@ async fn running_governance_dag_service_installs_authenticated_mirror_for_torii(
     let runner = prepare_governance_dag_service_from_view(
         view,
         GovernanceDagServiceRuntimeProviders::default()
-            .with_ipfs_authenticator(ipfs_authenticator)
             .with_head_authenticator(head_authenticator)
             .with_checkpoint_store(checkpoint_store),
     )
@@ -990,15 +939,6 @@ async fn running_governance_dag_service_installs_authenticated_mirror_for_torii(
         mirror.json_str(&["head", "head_block_cid_hex"]),
         Some(expected_head_cid_hex.as_str())
     );
-    let head_ipfs_cid = mirror
-        .json_str(&["head", "ipfs_cid"])
-        .expect("authenticated mirror head IPFS CID")
-        .to_owned();
-    let block_ipfs_cid = mirror
-        .json_first_at(&["blocks"], &["ipfs_cid"])
-        .and_then(Value::as_str)
-        .expect("authenticated mirror block IPFS CID")
-        .to_owned();
     assert!(
         publication_state
             .0
@@ -1062,40 +1002,6 @@ async fn running_governance_dag_service_installs_authenticated_mirror_for_torii(
         response.json_str(&["source_checkpoint_revision"]),
         Some(encode(checkpoint_identity.revision()).as_str())
     );
-    {
-        let mut state = publication_state
-            .0
-            .lock()
-            .expect("lock Governance DAG publication state for pin loss");
-        assert!(state.objects.remove(&head_ipfs_cid).is_some());
-        assert!(state.objects.remove(&block_ipfs_cid).is_some());
-        assert!(
-            state.head.is_some(),
-            "the public head remains committed while derived IPFS state is repaired"
-        );
-    }
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let repaired = {
-                let state = publication_state
-                    .0
-                    .lock()
-                    .expect("lock Governance DAG publication repair state");
-                state.objects.contains_key(&head_ipfs_cid)
-                    && state.objects.contains_key(&block_ipfs_cid)
-            };
-            if repaired {
-                break;
-            }
-            assert!(
-                !service_task.is_finished(),
-                "Governance DAG service exited before repairing lost IPFS objects"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("steady reconciliation repairs post-commit IPFS loss");
     service_shutdown
         .send(())
         .expect("request Governance DAG service shutdown");

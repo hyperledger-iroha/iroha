@@ -466,6 +466,145 @@ fn bounded_outcome_resolves_a_sealed_reveal_by_outer_identity_and_signed_alias()
     }
 }
 
+fn external(
+    state: &State,
+    height: NonZeroUsize,
+    transaction: &SignedTransaction,
+    budget: &CanonicalHistoryReadBudget,
+) -> Result<Option<CommittedExternalExecution>, ReadError> {
+    state.read_committed_external_execution(height, transaction.hash(), WORK, BYTES, budget)
+}
+
+#[test]
+fn external_execution_reads_one_small_transaction_beside_blocks_larger_than_its_pool() {
+    let large = 3 << 20;
+    let config = TestChainConfig::new(World::new(), 0);
+    let signer = config.genesis_key.clone();
+    let mut chain = CertifiedTestChain::start(config).unwrap();
+    let log = |chain: &CertifiedTestChain, bytes: usize, at: u64| {
+        let text = "x".repeat(bytes);
+        chain.sign(
+            &signer,
+            [InstructionBox::from(Log::new(Level::INFO, text))],
+            at,
+        )
+    };
+    let block = vec![
+        log(&chain, large, 1001),
+        log(&chain, 16, 1002),
+        chain.sign(
+            &signer,
+            [InstructionBox::from(Unregister::domain(
+                iroha_model_base::domain::DomainId::try_new("missing_execution", "universal")
+                    .unwrap(),
+            ))],
+            1003,
+        ),
+    ];
+    assert_eq!(chain.commit(block.clone()), [true, true, false]);
+    let after = log(&chain, large, 2001);
+    chain.commit(vec![after.clone()]);
+    // A restart keeps no recent checkpoint, so the walk crosses the large successor.
+    chain.kura().clear_history_checkpoints_for_testing();
+    let state = chain.state();
+    let height = NonZeroUsize::new(2).unwrap();
+    let pool = 256 << 10;
+    let budget = read_budget(pool, 4 << 20);
+    for index in [1, 2] {
+        let found = external(state, height, &block[index], &budget)
+            .unwrap()
+            .expect("one external transaction");
+        let committed = chain.committed(2);
+        assert_eq!(found.header(), &committed.block().header());
+        assert_eq!(found.transaction(), &block[index]);
+        let output = &committed.block().execution_outputs()[index];
+        assert_eq!(&found.output, output);
+        assert_eq!(found.result().is_err(), index == 2);
+    }
+    // The input list is authenticated, so absence is an answer and not a refusal.
+    assert!(external(state, height, &after, &budget).unwrap().is_none());
+    assert_eq!(budget.frames().reserved_bytes(), 0);
+    // Only a transaction that is itself too large for the pool is refused.
+    let refused = external(state, height, &block[0], &read_budget(pool, 4 << 20));
+    let Err(ReadError::Execution(ExecutionAttemptError::Deferred(deferred))) = refused else {
+        panic!("a transaction above the whole pool must be refused");
+    };
+    assert!(
+        matches!(
+            deferred.allocation_refusal(),
+            Some(AllocationRefusal::ExceedsLimit { requested_bytes, limit_bytes })
+                if *requested_bytes > large && *limit_bytes == pool
+        ),
+        "{deferred:?}"
+    );
+}
+
+#[test]
+fn external_execution_does_not_accept_a_sealed_reveal() {
+    let (chain, signed, reveal) = sealed_reveal_chain();
+    let height = NonZeroUsize::new(3).unwrap();
+    assert!(
+        bounded(
+            chain.state(),
+            height,
+            &signed.hash_as_entrypoint(),
+            &generous()
+        )
+        .is_ok()
+    );
+    assert!(
+        external(chain.state(), height, &signed, &generous())
+            .unwrap()
+            .is_none()
+    );
+    // The outer identity of the reveal is an input of this block, but of another kind.
+    let found = chain
+        .state()
+        .read_committed_target(height, WORK, BYTES, &generous(), |target| {
+            target.external_execution(&reveal)
+        })
+        .unwrap();
+    assert!(found.1.is_none());
+}
+
+#[test]
+fn external_execution_refuses_a_substituted_transaction() {
+    let (chain, transactions) = outcome_chain(16);
+    let height = NonZeroUsize::new(2).unwrap();
+    let wire = chain
+        .kura()
+        .canonical_block_wire_bytes_for_testing(height)
+        .unwrap();
+    // Another creation time is well formed and no inner checksum covers it, so nothing but the
+    // committed input hash can tell.
+    let payload = norito::codec::encode_adaptive(transactions[0].payload());
+    let start = wire
+        .windows(payload.len())
+        .position(|window| window == payload.as_slice())
+        .expect("the applied payload appears verbatim in the frame");
+    let created = 1001_u64.to_le_bytes();
+    let positions: Vec<_> = payload
+        .windows(created.len())
+        .enumerate()
+        .filter_map(|(index, bytes)| (bytes == created).then_some(index))
+        .collect();
+    let [position] = positions.as_slice() else {
+        panic!("the creation time must occur exactly once: {positions:?}");
+    };
+    chain.kura().overwrite_native_frame_bytes_for_test(
+        height,
+        u64::try_from(start + position).unwrap(),
+        &1003_u64.to_le_bytes(),
+    );
+    let read = |index: usize| external(chain.state(), height, &transactions[index], &generous());
+    assert_eq!(
+        conversion(read(0).unwrap_err()),
+        "Network input differs from its committed input hash"
+    );
+    // The outcome of the other transaction does not depend on the damaged body.
+    assert!(read(1).unwrap().is_some());
+}
+
 #[test]
 fn bounded_outcome_refuses_a_substituted_sealed_reveal_instead_of_resolving_its_alias() {
     let (chain, signed, reveal_hash) = sealed_reveal_chain();

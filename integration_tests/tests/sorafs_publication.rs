@@ -1152,7 +1152,7 @@ fn verify_retained_publication(
 
 async fn run_deploy_cli(
     published: &PublishedNetwork,
-    input: &str,
+    input: &[String],
     config_path: &std::path::Path,
     checkpoint: &std::path::Path,
     out_dir: &std::path::Path,
@@ -1168,7 +1168,7 @@ async fn run_deploy_cli(
     let mut command = tokio::process::Command::new(&published.cli_binary);
     command
         .arg("deploy")
-        .arg(input)
+        .args(input)
         .arg(format!("--client-config={}", config_path.display()))
         .arg(format!("--finality-checkpoint={}", checkpoint.display()))
         .arg(format!("--out-dir={}", out_dir.display()))
@@ -1219,6 +1219,78 @@ async fn run_deploy_cli(
     Ok(receipt)
 }
 
+/// A stored presentation as `taikai_viewer --recording` lays it out, all in one directory. The
+/// real names contain digests. The media bytes are placeholders, because the gateway does not
+/// look inside.
+const RECORDING: [(&str, &str); 4] = [
+    (
+        "recording/master.m3u8",
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\ntrack-720p.m3u8\n",
+    ),
+    (
+        "recording/track-720p.m3u8",
+        "#EXTM3U\n#EXT-X-MAP:URI=\"init-720p.mp4\"\n#EXTINF:1.6,\nmedia-720p-0.m4s\n#EXT-X-ENDLIST\n",
+    ),
+    ("recording/init-720p.mp4", "initialization segment"),
+    ("recording/media-720p-0.m4s", "first fragment"),
+];
+
+/// Follow the playlists of a stored recording like an HLS player that knows one provider.
+async fn play_recording(
+    published: &PublishedNetwork,
+    peer: usize,
+    manifest: &ManifestV1,
+) -> Result<()> {
+    let root = format!(
+        "{}/sorafs/cid/{}/",
+        published.network.peers()[peer]
+            .torii_url()
+            .trim_end_matches('/'),
+        cid(&manifest.root_cid)
+    );
+    let mut open = vec!["recording/master.m3u8".to_owned()];
+    let mut played = std::collections::BTreeSet::new();
+    while let Some(path) = open.pop() {
+        let response = published
+            .http
+            .get(format!("{root}{path}"))
+            .header("Accept-Encoding", "identity")
+            .send()
+            .await?
+            .error_for_status()?;
+        let playlist = path.ends_with(".m3u8");
+        let expected = if playlist {
+            "application/vnd.apple.mpegurl"
+        } else {
+            "video/mp4"
+        };
+        ensure!(
+            response.headers()[reqwest::header::CONTENT_TYPE] == expected,
+            "{path} has an unexpected media type"
+        );
+        let content = response.text().await?;
+        ensure!(
+            RECORDING.contains(&(path.as_str(), content.as_str())),
+            "{path} changed"
+        );
+        let directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
+        for line in content.lines().filter(|_| playlist) {
+            let map = line
+                .strip_prefix("#EXT-X-MAP:URI=\"")
+                .and_then(|uri| uri.strip_suffix('"'));
+            if let Some(uri) = map.or_else(|| (!line.starts_with('#')).then_some(line)) {
+                open.push(format!("{directory}/{uri}"));
+            }
+        }
+        played.insert(path);
+    }
+    ensure!(
+        played.len() == RECORDING.len(),
+        "the playlists do not name every file"
+    );
+    Ok(())
+}
+
 async fn qualify_cli_deploy(
     published: &PublishedNetwork,
     da: Option<(
@@ -1236,6 +1308,11 @@ async fn qualify_cli_deploy(
             payload.join("hello.txt"),
             b"actual same-source SoraFS CLI publication\n",
         )?;
+        for (file, content) in RECORDING {
+            let path = payload.join(file);
+            fs::create_dir_all(path.parent().ok_or_else(|| eyre!("no directory"))?)?;
+            fs::write(path, content)?;
+        }
     }
     let publisher = cli_publisher();
     let publisher_id = cli_publisher_id();
@@ -1309,11 +1386,20 @@ async fn qualify_cli_deploy(
     let checkpoint = root.join("trusted-finality.to");
     let floor = da.map_or(&published.floor, |(_, floor, _)| floor);
     fs::write(&checkpoint, floor.encode_canonical()?)?;
+    // Longer than the two days that a deployment asks for by itself.
+    const RETENTION: u64 = 3 * 24 * 60 * 60;
     let input = da.map_or_else(
-        || format!("--payload={}", payload.display()),
-        |(source, _, _)| format!("--da-source={}", source.display()),
+        || {
+            vec![
+                format!("--payload={}", payload.display()),
+                "--replicas=3".to_owned(),
+                format!("--retention-secs={RETENTION}"),
+            ]
+        },
+        |(source, _, _)| vec![format!("--da-source={}", source.display())],
     );
     let out_dir = root.join("output");
+    let started = now()?;
     let receipt = run_deploy_cli(published, &input, &config_path, &checkpoint, &out_dir).await?;
     ensure!(
         receipt["provider_ingest"]["finalized_height"]
@@ -1340,6 +1426,19 @@ async fn qualify_cli_deploy(
         floor,
         &manifest,
     )?;
+    if da.is_none() {
+        ensure!(manifest.pin_policy.min_replicas == 3 && order.assignments.len() == 3);
+        let kept = started + RETENTION..=now()? + RETENTION;
+        ensure!(
+            kept.contains(&manifest.pin_policy.retention_epoch),
+            "the pin does not carry the requested retention"
+        );
+        for peer in 0..3 {
+            play_recording(published, peer, &manifest)
+                .await
+                .wrap_err_with(|| format!("play the recording from provider {peer}"))?;
+        }
+    }
     if let Some((source, inclusion, ingest)) = da {
         let providers: std::collections::BTreeSet<_> = published
             .providers

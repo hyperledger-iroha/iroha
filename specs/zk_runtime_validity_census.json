@@ -6355,7 +6355,7 @@
     ["crates/iroha_core/src/sumeragi/evidence_history/funded_attribution/restore.rs", "unavailable", "unsupported", 1],
     ["crates/iroha_data_model/src/sccp/events.rs", "unavailable", "unavailable", 5],
     ["crates/iroha_data_model/src/sccp/inbound.rs", "unavailable", "unavailable", 1],
-    ["crates/iroha_torii/src/sccp/native.rs", "unavailable", "unavailable", 6],
+    ["crates/iroha_torii/src/sccp/native.rs", "unavailable", "unavailable", 5],
     ["crates/iroha_torii/src/sccp/native.rs", "unavailable", "unsupported", 1],
     ["crates/irohad/src/sccp_keeper.rs", "unavailable", "unavailable", 4],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs", "unavailable", "unavailable", 4],

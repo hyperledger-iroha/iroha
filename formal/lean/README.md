@@ -2861,9 +2861,134 @@ error 5 for an out-of-range scalar without requiring a library return.
 The proof uses the original verifier frame for the saved signature
 and point, and a separate image for the group calculation.
 
+[DeployWire.layout](tools/FastpqDeployWireBytes.lean) locates the
+64 individually framed signature bytes, the compact payload and
+the final key in a versioned single-signature envelope.
+[DeployWire.submitted](tools/FastpqDeployWireCall.lean) identifies
+the original bytes at the modeled verifier entry and the payload
+digest in the buffer addressed by X2.
+[DeployWire.ledger](tools/FastpqDeployWirePorts.lean) identifies
+the executor entry and the archived decimal from this payload.
+The archive's `RegisteredPower.wire` supplies both results for
+the same statement and witness columns under the replay conditions.
+The proof concerns byte values. Live buffer ownership, dispatch
+and production witness generation remain open.
 [DeployCaller.verified](tools/FastpqDeployCallerSigned.lean) connects
 the submitted key, signature and payload digest to the modeled adapter.
-Verifier words 7–10 save the inputs and words 54–69 initialize the
+[DeployRelink.linked](tools/FastpqDeployRelink.lean) rebuilds all
+5,822 words from the retained object and its 19 arm64 relocations
+at the supplied daemon addresses. [DeployRelink.slid](tools/FastpqDeployRelinkSlide.lean)
+preserves the link over the entire allowed slide range.
+[DeployArchiveObject.selected](tools/FastpqDeployArchiveObject.lean)
+identifies the first matching symbol and its archive member.
+[DeployObject.raw](tools/FastpqDeployObjectRead.lean) reads the verifier
+words and selects its 19 patches from 89 text relocation records.
+[DeployRelink.recovered](tools/FastpqDeployRelinkResolve.lean) derives
+the referenced addresses from the instruction stream.
+[DeployObject.connected](tools/FastpqDeployObjectEntry.lean) relinks
+every archive with the checked regions and first match. The fetched
+words determine the nine resolved target addresses for those records and PC.
+[DeployRelink.pairTarget](tools/FastpqDeployRelinkTarget.lean)
+checks the page and scaled offset of a linked address.
+[DeployRelink.decoded](tools/FastpqDeployRelinkRows.lean) recovers
+every resolved branch and literal destination from the finished link.
+[DeployRelink.protectedText](tools/FastpqDeployRelinkText.lean)
+relates each executable byte in the process to its file offset. The
+modeled platform copy and clear paths preserve that correspondence.
+[DeployRelink.entered_iff](tools/FastpqDeployRelinkFetch.lean) relates
+the branch at word 567 and the executable process reads at its target
+to the verdict of the same adapter run. Object production and symbol
+placement remain open.
+[DeployMir.atCall](tools/FastpqDeployMirVerify.lean) relates the
+signature in X1 to a checked split and the modeled verdict.
+[DeployMir.halves](tools/FastpqDeployMirSlice.lean) keeps the two
+borrows in the same 64-byte range.
+[DeployMir.storage](tools/FastpqDeployMirControl.lean) checks local
+accesses on the three normal paths of the optimized verifier MIR
+using [the generated program](tools/FastpqDeployMirProgram.lean).
+[DeployMir.Machine.refines](tools/FastpqDeployMirRun.lean) executes
+[the 22 MIR blocks](tools/FastpqDeployMirBlocks.lean) starting from
+the arguments. It derives the branch values and proves agreement
+with the verifier model for arbitrary service results and failures.
+[The block proofs](tools/FastpqDeployMirSteps.lean) check the residual
+assumption and identify the assembly destination through X0.
+[DeployMir.Machine.erased](tools/FastpqDeployMirEval.lean) recovers
+the storage program from the operand model. Both translations from
+compiler output run outside the kernel.
+[DeployMir.supplied](tools/FastpqDeployMirVerify.lean) reconstructs
+the MIR arguments from X0 through X3 and the memory of the same
+adapter call. The evaluator receives no independent key, message
+or point.
+[DeployScalar.scalar_eq](tools/FastpqDeployScalarCall.lean) proves
+the scalar conversion for all 32-byte inputs. It uses
+[the chunk iterator](tools/FastpqDeployScalarChunks.lean) and the
+[generated comparison](tools/FastpqDeployScalarCode.lean).
+[DeployScalar.Memory.run_eq](tools/FastpqDeployScalarMemory.lean)
+relates each mapped limb read to the comparison operands.
+[DeployScalar.atEntry](tools/FastpqDeployScalarService.lean)
+checks the stack copy, order constant and outgoing branch in the
+same process as the reached call. For a decoded key,
+[DeployNegate.call_eq](tools/FastpqDeployNegateCall.lean) uses
+[the five generated blocks](tools/FastpqDeployNegateCode.lean)
+to reconstruct the negated point.
+[DeployNegate.reached](tools/FastpqDeployNegateMachine.lean)
+connects the mapped padding return to the same two coordinates
+at group entry. [DeployNegate.atEntry](tools/FastpqDeployNegateService.lean)
+derives that path from the adapter for every canonical scalar.
+[DeployDigest.result](tools/FastpqDeployDigestCall.lean) follows
+the three updates and the single-block finish for $R$, $A$ and $m$.
+[DeployReduce.result](tools/FastpqDeployReduceMachine.lean) reduces
+the 64 digest bytes using the assembled 76-word template.
+[DeployChallenge.reached](tools/FastpqDeployChallengeFrame.lean)
+identifies both results in the same mapped call, from SP + 512
+through SP + 304 to the group frame.
+[DeployChallenge.evaluated](tools/FastpqDeployChallengeService.lean)
+uses the first four projected services together.
+[DeployDouble.archived](tools/FastpqDeployDoubleLink.lean) identifies
+the group code and relocations. [DeployEncode.result](tools/FastpqDeployEncodeResult.lean)
+proves the four-copy compression formula for arbitrary coordinates.
+[DeployPoint.implemented](tools/FastpqDeployPointFrame.lean)
+uses all six projected services in the 22-block interpreter.
+[DeployPoint.atEntry](tools/FastpqDeployPointService.lean)
+follows the same group arguments and result in the mapped caller.
+[DeployPoint.written](tools/FastpqDeployPointOutput.lean) identifies
+the bytes at SP + 512 and the comparison using the restored X19.
+The proof relates compressed bytes across point representations.
+MIR extraction and statement classification run outside Lean.
+The signature view assumes initialized bytes and leaves host
+ownership open.
+
+For ledger recovery, `RegisteredPower.addressable` in the archive's
+`RegisteredPower.lean` derives the selected leaf and pool address
+bounds from [the mounted plan](tools/FastpqDeployArchiveMount.lean)
+and [the granted allocations](tools/FastpqDeployTapeAllocate.lean).
+`RegisteredPower.owner_bound` bounds the eight-byte owner value for
+every budget. `RegisteredPower.ready_iff` proves that requiring
+these facts separately gives the same event on every submission.
+An in-range owner value alone cannot establish a live allocation.
+
+[DeploySignedDeltas.bound](tools/FastpqDeploySignedDeltas.lean)
+reads the signed amount and both submitted balance changes at the
+chosen effect ordinal. Under the publication and authorization
+premises, the rows give the two fixed statement updates and the
+checked debit and credit of the same execution. For a self-transfer
+the credit starts from the reduced balance and restores the opening
+balance. The two rows have different positions even for equal keys.
+[DeploySignedPorts.bound](tools/FastpqDeploySignedPorts.lean) identifies
+the old and new leaf digests in the same 301-column witness at physical
+rows 0 and 32,768. Columns 269–276 commit to the old balances and
+277–284 to the new ones. All indices start at zero.
+
+[DeployReturn.start](tools/FastpqDeployReturnFetch.lean) reads the
+seven prologue words from the resident process. Words 7–10 save the
+inputs. [DeploySig.mapped](tools/FastpqDeploySigMap.lean)
+derives read access to the signature tail and key coordinates from
+the adapter layout. Words 11–12 copy the tail to SP+96.
+[DeploySig.gate_eq](tools/FastpqDeploySigGate.lean) checks the branch
+using words 13–51 and the order constant in the mapped image.
+[DeploySig.route_eq](tools/FastpqDeploySigRoute.lean) takes the error
+path for a noncanonical scalar. On fall-through, words 52–53 save the
+scalar at SP before words 54–69 initialize the
 208-byte context. [DeployUpdate.through](tools/FastpqDeployUpdateChain.lean)
 chains the three calls from words 70–81. Each call fetches 93 words,
 reads its source and cursor, issues the observed copies and returns
@@ -2888,16 +3013,114 @@ chaining state at SP+304 and the relocated round table.
 compressor stores at SP+304 and verifier words 120–208. The 13 setup
 words serialize the digest at SP+512. After 138 reduction steps the
 verifier reads the scalar at SP+304 and the affine code at word 209.
-[DeployWide.through](tools/FastpqDeployWideThrough.lean) connects
-this result to the affine arguments. The code checks words 52–53
-and 209–244. The signature and decoded coordinates still come from
-the entry frame. The compressor link comes from the request.
+[DeployWide.through](tools/FastpqDeployWideThrough.lean) connects the resulting process to verifier words 209–244.
+[DeploySig.affine_ready](tools/FastpqDeploySigAffine.lean) proves the
+64-byte output area is clear and the inputs at the group entry are
+the reduced challenge, the negated key point and the saved scalar.
+[DeployGroup.through](tools/FastpqDeployGroupThrough.lean) uses that
+process to fetch 5,546 words from verifier word 245. The two relocated
+address pairs at 441–442 and 870–871 select the same 96-limb generator
+table. [DeployGroup.run_eq](tools/FastpqDeployGroupMapped.lean) proves
+agreement with the linked group calculation. The top digit selects a point
+from the first table read. The 63 lower digits select points from
+the second read. [Counter.preserved](tools/FastpqDeployGroupCounterCode.lean)
+checks the register destinations from the initialization of X19 through
+the loop and its four callees. [Counter.digitRead_code](tools/FastpqDeployGroupCounterDigit.lean)
+recovers both scalar nibbles from the bit index in X19.
+[Counter.turns_eq](tools/FastpqDeployGroupCounterLoop.lean) derives
+the 62 taken branches from 252 and the decrement by four.
+[Helper.point_x19](tools/FastpqDeployGroupCounterReg.lean) shows
+that the final mapped addition returns X19 unchanged. The test at
+group word 1097 uses that returned value and exits at zero.
+
+[DeployGroup.productWords_eq](tools/FastpqDeployGroupProducts.lean)
+identifies verifier words 2371–2576. Each product runs 98 instructions
+before its two stores. The second block starts with the arithmetic
+state left by the first. [DeployGroup.canonical_bounds](tools/FastpqDeployGroupBounds.lean)
+bounds the four source words and their combined value for both blocks.
+[DeployGroup.products_valid](tools/FastpqDeployGroupRun.lean) carries
+these bounds to every successful result.
+
+[DeployPadReturn.frameLayout](tools/FastpqDeployGroupSpace.lean)
+places the group frame 1,504 bytes below verifier SP.
+[DeployPadReturn.helperLayout](tools/FastpqDeployGroupSpace.lean)
+places the final addition's six scratch fields another 192 bytes below
+that frame. Both bounds derive this space from the adapter layout.
+[DeployGroup.last_accumulate](tools/FastpqDeployGroupLastWindow.lean)
+isolates the addition at digit zero. After the four nested saves,
+the model projects the two input points to the mapped process.
+[Helper.linked](tools/FastpqDeployGroupHelperCode.lean)
+identifies the call, loop branch and 1,009 helper words.
+[Helper.point_eq](tools/FastpqDeployGroupHelperPoint.lean) follows
+the loads and stores of all 19 blocks, including the alias between
+the first input and the output. X, Y, Z and W remain in memory at
+group offsets 160, 192, 224 and 256.
+[Inversion.setup_eq](tools/FastpqDeployGroupInvSetup.lean)
+reloads Z and initializes 16 words at group offsets 0–127.
+[Inversion.steps_eq](tools/FastpqDeployGroupInvStep.lean)
+follows each matrix column's loads and stores in order.
+[Inversion.advanced](tools/FastpqDeployGroupInvBank.lean) recovers
+the two signed operands and the two unsigned cofactors after a spill.
+[Inversion.rounds_eq](tools/FastpqDeployGroupInvLoop.lean) relates
+the byte map after each back edge to the next packed batch.
+[Inversion.run_eq](tools/FastpqDeployGroupInvRun.lean) retains the
+three terminal spills and stores the reciprocal at group SP+288.
+[Helper.handoff_eq](tools/FastpqDeployGroupHelperStage.lean)
+connects the resulting process to the reference calculation.
+[DeployGroup.execBlock_loadInputs](tools/FastpqDeployGroupBlock.lean)
+interleaves the four paired loads with arithmetic in each product.
+[DeployGroup.readback_eq](tools/FastpqDeployGroupOrder.lean) shows
+that the second product reads the same Y and reciprocal after the two
+X stores. [DeployGroup.delivered](tools/FastpqDeployGroupDelivery.lean)
+proves the point readback and register restoration.
+[DeployGroup.completed_eq](tools/FastpqDeployGroupHelperTrace.lean)
+composes the mapped addition, inversion, products and
+register reloads. [Helper.transport](tools/FastpqDeployGroupHelperKeep.lean)
+preserves the signature bytes and the resident image across the writes.
+
+The return model reads the six-word frame sequences at words 245
+and 2577 on the group path. Both exits use the 31 words identified
+by [DeployGroup.returned](tools/FastpqDeployGroupFetch.lean).
+[DeployReturn.signatureRead](tools/FastpqDeployReturnInput.lean)
+separates R from the scratch area. [DeployReturn.signatureHead](tools/FastpqDeployReturnHead.lean)
+identifies R after the seven library calls. The [preservation lemmas](tools/FastpqDeployReturnKeep.lean)
+carry it through reduction and affine setup. The group continuation
+returns the updated process with both X12–X15 tuples and the
+reloaded register pairs.
+[DeployReturn.handoffRegs_eq](tools/FastpqDeployReturnRegister.lean)
+connects the tuples to the stores at X25 and X25+32. The proof
+identifies the coordinate values without a second inversion.
+[DeployReturn.handoff_eq](tools/FastpqDeployReturnHandoff.lean)
+links four [mapped register saves and reloads](tools/FastpqDeployReturnNested.lean)
+to the [four coordinate stores](tools/FastpqDeployReturnPairs.lean).
+The stores at SP+512 through SP+575 preserve the saved pairs below SP.
+[DeployReturn.storedXY](tools/FastpqDeployReturnOutput.lean) gives
+the coordinate readback.
+[DeployReturn.comparedXY](tools/FastpqDeployReturnCompare.lean)
+proves the three stores replace X with the compressed point.
+[DeployReturn.judge_eq](tools/FastpqDeployReturnJudge.lean) uses
+the restored X19 to read R from this process. The comparison passes
+W0 onward. The adapter uses a separate model for final stack bytes.
 [DeployCaller.executeAdapter_eq](tools/FastpqDeployCallerRoute.lean)
-proves agreement for all inputs of the specified widths under the
-image and memory conditions. The model preloads argument instructions,
-assumes register preservation across the gap to initialization and
-groups the four stack stores before each update's copy calls. It
-uses a separate image for the group calculation.
+carries agreement to the verdict for all inputs of the specified
+widths under the existing image and memory conditions.
+
+The model groups the four stack stores before each update's copies.
+It preloads the argument instructions and uses the values established
+for X20 and Q4 without a continuous register trace through all calls.
+The scalar refusal uses the process just after word 12. Success
+and comparison failure use the process after the group writes. The
+model saves X19 from the signature argument. It still needs a
+continuous trace from the initial register assignment to that save.
+The model lets the body write arbitrary bytes within the frame's
+working area. The native write footprint still needs a proof.
+The earlier windows supply two projected points. The counter proof
+tracks register effects on normal steps. The proof still lacks the
+earlier scratch accesses, full register and control flow across the
+calls and the complete register and flag semantics of the packed
+divsteps and reductions. The access model returns no process on a
+denied operation. Native fault handling remains open. The compressor
+link comes from its request.
 
 [DeployPhysicalLinked.session](tools/FastpqDeployPhysicalLinked.lean)
 checks all 68 words of the validator caller across its branches.

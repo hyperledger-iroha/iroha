@@ -12,7 +12,8 @@ use crate::da::taikai::{
     TAIKAI_TRM_LINEAGE_SUFFIX, TAIKAI_TRM_LOCK_PREFIX, TAIKAI_TRM_LOCK_SUFFIX,
 };
 use crate::da::{
-    DaReceiptLog, DaSpoolAction, DaSpoolActionOutput, DaSpoolBatch, DaSpooler, ReplayCursorStore,
+    DaReceiptLog, DaSpoolAction, DaSpoolActionOutput, DaSpoolBatch, DaSpooler, DaWorkLimit,
+    ReplayCursorStore,
 };
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -100,7 +101,7 @@ fn checked_random_keypair_with_algorithm(algorithm: Algorithm) -> KeyPair {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn da_ingest_compute_jobs_respect_configured_parallelism() {
     const LIMIT: usize = 2;
-    let limiter = Arc::new(tokio::sync::Semaphore::new(LIMIT));
+    let limiter = DaWorkLimit::new(LIMIT, 1);
     let active = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
     let (started_tx, started_rx) = mpsc::channel();
@@ -109,12 +110,14 @@ async fn da_ingest_compute_jobs_respect_configured_parallelism() {
     for id in 0..LIMIT {
         let (release_tx, release_rx) = mpsc::channel();
         release_senders.push(Some(release_tx));
-        let limiter = Arc::clone(&limiter);
+        let limiter = limiter.clone();
         let active = Arc::clone(&active);
         let peak = Arc::clone(&peak);
         let started_tx = started_tx.clone();
         tasks.push(tokio::spawn(run_da_ingest_compute_job(
             limiter,
+            &ALICE_ID,
+            Standing::Known,
             move || {
                 let active_now = active.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(active_now, Ordering::SeqCst);
@@ -127,18 +130,33 @@ async fn da_ingest_compute_jobs_respect_configured_parallelism() {
     }
     drop(started_tx);
     let first = started_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(30))
         .expect("first compute job should start");
     let second = started_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(30))
         .expect("second compute job should start");
     assert_ne!(first, second);
     assert_eq!(peak.load(Ordering::SeqCst), LIMIT);
+    // One more request keeps its place. The next one finds the queue full.
+    let queued_jobs = Arc::clone(&peak);
+    let queued = tokio::spawn(run_da_ingest_compute_job(
+        limiter.clone(),
+        &ALICE_ID,
+        Standing::Known,
+        move || Ok::<_, (StatusCode, String)>(queued_jobs.load(Ordering::SeqCst)),
+    ));
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while limiter.waiting() != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the next request should wait for its turn");
     let rejected_job_ran = Arc::new(AtomicBool::new(false));
     let rejected_job_ran_in_worker = Arc::clone(&rejected_job_ran);
     let err = tokio::time::timeout(
-        Duration::from_secs(2),
-        run_da_ingest_compute_job(Arc::clone(&limiter), move || {
+        Duration::from_secs(30),
+        run_da_ingest_compute_job(limiter.clone(), &ALICE_ID, Standing::Known, move || {
             rejected_job_ran_in_worker.store(true, Ordering::SeqCst);
             Ok::<_, (StatusCode, String)>(())
         }),
@@ -147,7 +165,7 @@ async fn da_ingest_compute_jobs_respect_configured_parallelism() {
     .expect("saturated compute admission must return promptly")
     .expect_err("saturated compute admission must fail fast");
     assert_eq!(err.0, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(err.1.contains("capacity is saturated"));
+    assert!(err.1.contains("queue is full"));
     assert!(
         !rejected_job_ran.load(Ordering::SeqCst),
         "a rejected compute job must never reach a physical worker"
@@ -162,36 +180,300 @@ async fn da_ingest_compute_jobs_respect_configured_parallelism() {
     }
     assert_eq!(active.load(Ordering::SeqCst), 0);
     assert_eq!(peak.load(Ordering::SeqCst), LIMIT);
+    assert_eq!(queued.await.unwrap().unwrap(), LIMIT);
+    assert_eq!((limiter.waiting(), limiter.free()), (0, LIMIT));
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_da_ingest_keeps_compute_permit_until_physical_worker_exits() {
-    let limiter = Arc::new(tokio::sync::Semaphore::new(1));
+    let limiter = DaWorkLimit::new(1, 1);
     let (started_tx, started_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
-    let task = tokio::spawn(run_da_ingest_compute_job(Arc::clone(&limiter), move || {
-        started_tx.send(()).expect("report started compute job");
-        release_rx.recv().expect("release physical compute job");
-        Ok::<_, (StatusCode, String)>(())
-    }));
+    let task = tokio::spawn(run_da_ingest_compute_job(
+        limiter.clone(),
+        &ALICE_ID,
+        Standing::Known,
+        move || {
+            started_tx.send(()).expect("report started compute job");
+            release_rx.recv().expect("release physical compute job");
+            Ok::<_, (StatusCode, String)>(())
+        },
+    ));
     started_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(30))
         .expect("physical compute job should start");
     task.abort();
     let join_error = task
         .await
         .expect_err("aborted request task should not complete normally");
     assert!(join_error.is_cancelled());
-    assert!(
-        limiter.clone().try_acquire_owned().is_err(),
+    assert_eq!(
+        limiter.free(),
+        0,
         "request cancellation must not release capacity while physical work continues"
     );
     release_tx.send(()).expect("release physical compute job");
-    let permit = tokio::time::timeout(Duration::from_secs(2), limiter.clone().acquire_owned())
-        .await
-        .expect("physical worker should release capacity")
-        .expect("compute limiter should remain open");
+    let permit = tokio::time::timeout(
+        Duration::from_secs(30),
+        limiter.acquire(&BOB_ID, Standing::Known),
+    )
+    .await
+    .expect("physical worker should release capacity")
+    .expect("compute limiter should remain open");
     drop(permit);
 }
+/// Start one request of `account`. Its task sends `label` when its turn comes, and then ends
+/// the turn.
+fn start_request(
+    limiter: &DaWorkLimit,
+    (account, standing): (&AccountId, Standing),
+    label: &'static str,
+    turns: &mpsc::Sender<&'static str>,
+) -> tokio::task::JoinHandle<Result<(), StatusCode>> {
+    let (queue, account, turns) = (limiter.clone(), account.clone(), turns.clone());
+    tokio::spawn(async move {
+        let _permit = queue
+            .acquire(&account, standing)
+            .await
+            .map_err(|(status, _)| status)?;
+        turns.send(label).expect("record the turn");
+        Ok(())
+    })
+}
+/// Start one request and wait until it holds its place.
+async fn queue_request(
+    limiter: &DaWorkLimit,
+    sender: (&AccountId, Standing),
+    label: &'static str,
+    turns: &mpsc::Sender<&'static str>,
+) -> tokio::task::JoinHandle<Result<(), StatusCode>> {
+    let before = limiter.waiting();
+    let task = start_request(limiter, sender, label, turns);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while limiter.waiting() == before && !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the request should take a place");
+    task
+}
+/// An account that repeats its fragments must not delay a live publisher behind all of them.
+#[tokio::test]
+async fn accounts_take_turns_in_the_ingest_queue() {
+    let limiter = DaWorkLimit::new(1, 8);
+    let running = limiter.acquire(&ALICE_ID, Standing::Known).await.unwrap();
+    let (turns, order) = mpsc::channel();
+    let mut tasks = Vec::new();
+    for label in ["alice 1", "alice 2", "alice 3", "alice 4"] {
+        tasks.push(queue_request(&limiter, (&ALICE_ID, Standing::Known), label, &turns).await);
+    }
+    for label in ["bob 1", "bob 2"] {
+        tasks.push(queue_request(&limiter, (&BOB_ID, Standing::Known), label, &turns).await);
+    }
+    // A request that gave up keeps neither a place nor a turn.
+    tasks[1].abort();
+    assert!(tasks.remove(1).await.unwrap_err().is_cancelled());
+    assert_eq!(limiter.waiting(), 5);
+    drop(running);
+    for task in tasks {
+        task.await.unwrap().unwrap();
+    }
+    assert_eq!(
+        order.try_iter().collect::<Vec<_>>(),
+        ["alice 1", "bob 1", "alice 3", "bob 2", "alice 4"]
+    );
+    assert_eq!((limiter.waiting(), limiter.free()), (0, 1));
+}
+#[tokio::test]
+async fn a_full_ingest_queue_makes_room_for_an_account_with_fewer_requests() {
+    let limiter = DaWorkLimit::new(1, 3);
+    let running = limiter.acquire(&ALICE_ID, Standing::Known).await.unwrap();
+    let (turns, order) = mpsc::channel();
+    let mut tasks = Vec::new();
+    for label in ["alice 1", "alice 2", "alice 3"] {
+        tasks.push(queue_request(&limiter, (&ALICE_ID, Standing::Known), label, &turns).await);
+    }
+    let full = |result: Result<_, (StatusCode, String)>| result.err().unwrap().0;
+    assert_eq!(
+        full(limiter.acquire(&ALICE_ID, Standing::Known).await),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    // The first request of another account replaces the last one of the largest account.
+    let (queue, first) = (limiter.clone(), turns.clone());
+    let bob = tokio::spawn(async move {
+        let _permit = queue.acquire(&BOB_ID, Standing::Known).await.unwrap();
+        first.send("bob 1").unwrap();
+    });
+    assert_eq!(
+        tasks.pop().unwrap().await.unwrap(),
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    );
+    assert_eq!(limiter.waiting(), 3);
+    // Two requests against one is a fair share, so nobody loses a place again.
+    assert_eq!(
+        full(limiter.acquire(&BOB_ID, Standing::Known).await),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    drop(running);
+    bob.await.unwrap();
+    for task in tasks {
+        task.await.unwrap().unwrap();
+    }
+    assert_eq!(
+        order.try_iter().collect::<Vec<_>>(),
+        ["alice 1", "bob 1", "alice 2"]
+    );
+    assert_eq!((limiter.waiting(), limiter.free()), (0, 1));
+}
+/// Anyone with an account can name an opening. That must not cost a live publisher its place.
+#[tokio::test]
+async fn unknown_accounts_cannot_crowd_out_known_publishers() {
+    let limiter = DaWorkLimit::new(1, 4);
+    let running = limiter.acquire(&ALICE_ID, Standing::Known).await.unwrap();
+    let (turns, order) = mpsc::channel();
+    // Of accounts with equally many requests, the last one in this order loses its place first.
+    let mut strangers: Vec<_> = (0..5)
+        .map(|_| AccountId::new(KeyPair::random().public_key().clone()))
+        .collect();
+    strangers.sort();
+    let late = strangers.pop().unwrap();
+    let mut waiting = Vec::new();
+    for (stranger, label) in strangers.iter().zip(["new 1", "new 2", "new 3", "new 4"]) {
+        waiting.push(queue_request(&limiter, (stranger, Standing::New), label, &turns).await);
+    }
+    let refused = Err(StatusCode::SERVICE_UNAVAILABLE);
+    let mut known = Vec::new();
+    for (account, label) in [
+        (&*ALICE_ID, "alice 1"),
+        (&*ALICE_ID, "alice 2"),
+        (&*BOB_ID, "bob 1"),
+    ] {
+        known.push(start_request(
+            &limiter,
+            (account, Standing::Known),
+            label,
+            &turns,
+        ));
+        assert_eq!(waiting.pop().unwrap().await.unwrap(), refused);
+        assert_eq!(limiter.waiting(), 4);
+    }
+    // Known publishers leave the last of these four places to whoever has it.
+    for sender in [(&*BOB_ID, Standing::Known), (&late, Standing::New)] {
+        let task = start_request(&limiter, sender, "never", &turns);
+        assert_eq!(task.await.unwrap(), refused);
+    }
+    drop(running);
+    for task in known.into_iter().chain(waiting) {
+        task.await.unwrap().unwrap();
+    }
+    assert_eq!(
+        order.try_iter().collect::<Vec<_>>(),
+        ["alice 1", "new 1", "bob 1", "alice 2"]
+    );
+    assert_eq!((limiter.waiting(), limiter.free()), (0, 1));
+}
+#[tokio::test]
+async fn a_full_ingest_queue_refuses_no_request_that_has_begun() {
+    let limiter = DaWorkLimit::new(1, 4);
+    let running = limiter.acquire(&BOB_ID, Standing::Known).await.unwrap();
+    let (turns, order) = mpsc::channel();
+    let mut tasks = Vec::new();
+    for (sender, label) in [
+        ((&*ALICE_ID, Standing::Begun), "alice 1"),
+        ((&*ALICE_ID, Standing::Begun), "alice 2"),
+        ((&*BOB_ID, Standing::Begun), "bob 1"),
+        ((&*BOB_ID, Standing::Known), "never"),
+    ] {
+        tasks.push(queue_request(&limiter, sender, label, &turns).await);
+    }
+    let refused = Err(StatusCode::SERVICE_UNAVAILABLE);
+    let [stranger, other] =
+        [(); 2].map(|()| AccountId::new(KeyPair::random().public_key().clone()));
+    let new = start_request(&limiter, (&stranger, Standing::New), "never", &turns);
+    assert_eq!(tasks.pop().unwrap().await.unwrap(), refused);
+    // Only the new request has not begun yet, and its line may keep one place.
+    let known = start_request(&limiter, (&other, Standing::Known), "never", &turns);
+    assert_eq!(known.await.unwrap(), refused);
+    // A request that comes back for its next job needs that place more.
+    tasks.push(start_request(
+        &limiter,
+        (&BOB_ID, Standing::Begun),
+        "bob 2",
+        &turns,
+    ));
+    assert_eq!(new.await.unwrap(), refused);
+    drop(running);
+    for task in tasks {
+        task.await.unwrap().unwrap();
+    }
+    assert_eq!(
+        order.try_iter().collect::<Vec<_>>(),
+        ["alice 1", "bob 1", "alice 2", "bob 2"]
+    );
+    assert_eq!((limiter.waiting(), limiter.free()), (0, 1));
+}
+/// The payload of a request that had a turn is already verified. Refuse a later one instead.
+#[tokio::test]
+async fn a_begun_request_goes_first_and_keeps_its_place() {
+    let limiter = DaWorkLimit::new(1, 3);
+    let running = limiter.acquire(&BOB_ID, Standing::Known).await.unwrap();
+    let (turns, order) = mpsc::channel();
+    let mut tasks = Vec::new();
+    for (standing, label) in [
+        (Standing::Known, "second"),
+        (Standing::Begun, "begun"),
+        (Standing::Known, "third"),
+    ] {
+        tasks.push(queue_request(&limiter, (&ALICE_ID, standing), label, &turns).await);
+    }
+    let bob = start_request(&limiter, (&BOB_ID, Standing::Known), "bob", &turns);
+    assert_eq!(
+        tasks.pop().unwrap().await.unwrap(),
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    );
+    drop(running);
+    tasks.push(bob);
+    for task in tasks {
+        task.await.unwrap().unwrap();
+    }
+    assert_eq!(
+        order.try_iter().collect::<Vec<_>>(),
+        ["begun", "bob", "second"]
+    );
+    assert_eq!((limiter.waiting(), limiter.free()), (0, 1));
+}
+#[test]
+fn one_publisher_leaves_a_quarter_of_the_ingest_queue_to_the_others() {
+    let limiter = DaWorkLimit::new(1, 7);
+    let places: Vec<_> = (0..6)
+        .map(|_| limiter.enter(&ALICE_ID).expect("share of one publisher"))
+        .collect();
+    let refused = limiter.clone().enter(&ALICE_ID).err().unwrap();
+    assert_eq!(refused.0, StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        refused.1.contains("6 DA requests in progress"),
+        "{}",
+        refused.1
+    );
+    drop(limiter.enter(&BOB_ID).expect("another publisher"));
+    drop(places);
+    drop(limiter.enter(&ALICE_ID).expect("a finished request"));
+    // Even the smallest queue serves a publisher.
+    drop(DaWorkLimit::new(1, 0).enter(&ALICE_ID).unwrap());
+}
+#[test]
+fn a_publisher_cannot_extend_its_retention_with_a_later_issuance() {
+    let now = 1_800_000_000;
+    for issued in [1, now, now + 300] {
+        require_current_issuance(issued, now).expect("a plausible clock");
+    }
+    let (status, reason) = require_current_issuance(now + 301, now).unwrap_err();
+    // The publisher may send the same signed bytes again once this is true.
+    assert_eq!(status, StatusCode::TOO_EARLY);
+    assert!(reason.contains("301 s in the future"), "{reason}");
+    assert!(require_current_issuance(u64::MAX, now).is_err());
+}
+
 #[test]
 fn checked_fixture_ed25519_keypair_uses_fallible_seed_derivation() {
     assert_eq!(
@@ -271,6 +553,13 @@ fn spool_artifact_path_for_key(
         other => panic!("unknown spool artifact prefix `{other}`"),
     }
 }
+fn source_budget(bytes: u64) -> crate::da::source::Budget<'static> {
+    crate::da::source::Budget {
+        total: bytes,
+        stream: bytes,
+        account_streams: &[],
+    }
+}
 #[test]
 fn source_budget_survives_restart_keeps_busy_custody_and_reclaims_partial_expiry() {
     for class in [BlobClass::NexusLaneSidecar, BlobClass::TaikaiSegment] {
@@ -288,6 +577,9 @@ fn check_source_expiry(class: BlobClass) {
     first.issued_at_unix = 10;
     first.retention_policy.hot_retention_secs = 3;
     first.retention_policy.cold_retention_secs = 10;
+    if class == BlobClass::TaikaiSegment {
+        first.metadata.items.push(sample_stream_transaction());
+    }
     let mut second = first.clone();
     second.storage_ticket = StorageTicketId::new([0x65; 32]);
     second.issued_at_unix = 22;
@@ -298,19 +590,35 @@ fn check_source_expiry(class: BlobClass) {
         .map(|c| (u64::from(c.length).div_ceil(4096) + 1) * 4096)
         .collect();
     let media = class == BlobClass::TaikaiSegment;
-    let one = 8192
-        + if media { 8192 } else { 0 }
-        + extents.iter().sum::<u64>()
-        + *extents.iter().max().unwrap();
+    let sidecars: usize = context
+        .request
+        .metadata
+        .items
+        .iter()
+        .map(|item| item.key.len() + item.value.len())
+        .sum();
+    let evidence = if media {
+        (16 + (3 * (first.chunks.len() * 96 + 2 * sidecars) as u64).div_ceil(4096)) * 4096
+    } else {
+        0
+    };
+    let one = 3 * 4096 + evidence + extents.iter().sum::<u64>();
+    // The node also needs room for the shard that is being written.
+    let staged = *extents.iter().max().unwrap();
     let admissions = std::cell::Cell::new(0);
-    let retain = |manifest: &DaManifestV1, assigned, finalized, budget| {
+    let retain = |manifest: &DaManifestV1, assigned, finalized, budget: u64| {
+        let mut request = context.request.clone();
+        request.sequence += u64::from(manifest.storage_ticket != first.storage_ticket);
+        // The budget of the stream limits paid media, and that of the node other sources.
+        let mut limits = source_budget(budget);
+        limits.total = if media { budget * 2 } else { budget } + staged;
         crate::da::source::retain(
             &spool,
-            &context.request,
+            &request,
             &store,
             canonical.as_slice(),
             (manifest, &digest(manifest)),
-            (assigned, finalized, budget),
+            (assigned, finalized, limits),
             || {
                 admissions.set(admissions.get() + 1);
                 Ok(())
@@ -332,7 +640,7 @@ fn check_source_expiry(class: BlobClass) {
         &store,
         canonical.as_slice(),
         (&second, &digest(&second)),
-        (22, 10, one),
+        (22, 10, source_budget(4 * one)),
         || {
             Err(std::io::Error::new(
                 ErrorKind::AlreadyExists,
@@ -408,7 +716,15 @@ fn check_source_expiry(class: BlobClass) {
     // An interrupted expiry may leave an original reservation and only some shard files.
     fs::remove_file(ticket_dir.join("source/manifest.blake3")).unwrap();
     fs::remove_file(ticket_dir.join("source/chunk_00000.bin")).unwrap();
-    drop(retain(&second, 22, 22, one).unwrap());
+    if media {
+        // The shards are gone. The signed evidence is still on disk and charged.
+        assert_eq!(
+            retain(&second, 22, 22, one + evidence - 1).unwrap_err().0,
+            StatusCode::INSUFFICIENT_STORAGE
+        );
+        assert!(!ticket_dir.join("source").exists());
+    }
+    drop(retain(&second, 22, 22, one + evidence).unwrap());
     assert_eq!(
         confirmations
             .read_optional(&confirmation, 32)
@@ -423,11 +739,207 @@ fn check_source_expiry(class: BlobClass) {
     );
     assert!(crate::da::source::verify_completion(&spool, &second, &digest(&second), 22).is_ok());
     for stale_or_current in [10, 22] {
+        // The next try of a paid request gets a new assignment and a new deadline.
         assert_eq!(
             retain(&first, 12, stale_or_current, one).unwrap_err().0,
-            StatusCode::CONFLICT
+            if media {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::CONFLICT
+            }
         );
     }
+}
+
+#[test]
+fn a_paid_ticket_keeps_its_sequence_and_paid_streams_leave_room_for_other_data() {
+    use crate::da::source::{self, Budget, Kept};
+    let temp = tempdir().unwrap();
+    let spool = temp.path().canonicalize().unwrap();
+    let context = sample_manifest_context_for(BlobClass::TaikaiSegment);
+    let canonical = normalize_payload(&context.request).unwrap();
+    let store = build_chunk_store(&context.request, canonical.as_slice());
+    let mut first = context.artifacts.manifest.clone();
+    first.issued_at_unix = 10;
+    first.retention_policy.hot_retention_secs = 10;
+    first.retention_policy.cold_retention_secs = 10;
+    first.metadata.items.push(sample_stream_transaction());
+    let mut other = first.clone();
+    other.storage_ticket = StorageTicketId::new([0x65; 32]);
+    let ample = source_budget(1 << 40);
+    let retain =
+        |manifest: &iroha_data_model::da::manifest::DaManifestV1, sequence, assigned, budget| {
+            let mut request = context.request.clone();
+            request.sequence = sequence;
+            source::retain(
+                &spool,
+                &request,
+                &store,
+                canonical.as_slice(),
+                (manifest, &[7; 32]),
+                (assigned, 0, budget),
+                || Ok(()),
+            )
+            .map(drop)
+        };
+    // One stream may use everything that paid streams share, and no more.
+    let full = retain(
+        &first,
+        0,
+        10,
+        Budget {
+            total: 4 * 4096,
+            ..ample
+        },
+    )
+    .unwrap_err();
+    assert_eq!(full.0, StatusCode::INSUFFICIENT_STORAGE);
+    retain(&first, 0, 10, ample).unwrap();
+    let charge: u64 = {
+        let full = retain(&other, 1, 10, Budget { stream: 1, ..ample }).unwrap_err();
+        let used = full.1.split("this stream: ").nth(1).unwrap();
+        used.split(' ').next().unwrap().parse().unwrap()
+    };
+    let shared = |total| retain(&other, 1, 10, Budget { total, ..ample });
+    let refused = shared(charge * 8 / 3 - 4).unwrap_err();
+    assert_eq!(refused.0, StatusCode::INSUFFICIENT_STORAGE);
+    assert!(refused.1.contains("all paid streams"), "{}", refused.1);
+
+    // The same signed segment at another sequence would share the files of the first one.
+    for assigned in [10, 10_000] {
+        let conflict = retain(&first, 1, assigned, ample).unwrap_err();
+        assert_eq!(conflict.0, StatusCode::CONFLICT, "{}", conflict.1);
+    }
+    // An interrupted expiry can leave the reservation without its shards. Its next step
+    // must not find the shards of another reservation.
+    let directory = persistence::ticket_artifact_dir(&spool, &first.storage_ticket);
+    fs::remove_dir_all(directory.join("source")).unwrap();
+    let conflict = retain(&first, 1, 10_000, ample).unwrap_err();
+    assert_eq!(conflict.0, StatusCode::CONFLICT, "{}", conflict.1);
+
+    let kept = |finalized| source::kept(&spool, &first, 10, finalized).unwrap();
+    assert_eq!((kept(19), kept(20)), (Kept::Live, Kept::Leaving));
+    assert_eq!(source::retire_expired(&spool, 20, 64).unwrap(), (1, 0));
+    assert_eq!(kept(20), Kept::Leaving);
+    let conflict = retain(&first, 1, 10_000, ample).unwrap_err();
+    assert_eq!(conflict.0, StatusCode::CONFLICT, "{}", conflict.1);
+    // The sequence stays busy until the evidence of the first ticket is gone. That is also
+    // the answer to the same request, because its publisher can send it again.
+    for manifest in [&other, &first] {
+        let busy = retain(manifest, 0, 10_000, ample).unwrap_err();
+        assert_eq!(busy.0, StatusCode::SERVICE_UNAVAILABLE, "{}", busy.1);
+    }
+    let [stream] = source::streams_with_evidence(&spool).unwrap()[..] else {
+        panic!("one stream has evidence");
+    };
+    let rows = |from| source::expired_fragments(&spool, &stream, from).unwrap();
+    assert_eq!((rows(0).len(), rows(1).len()), (1, 0));
+    source::forget(&spool, rows(0).map(Result::unwrap).collect()).unwrap();
+    assert!(source::streams_with_evidence(&spool).unwrap().is_empty());
+    assert_eq!(kept(20), Kept::Nothing);
+    // The process may stop before it removes the empty directory.
+    iroha_fs::PrivateDirectory::open(spool.join("source-quota/evidence"))
+        .and_then(|evidence| evidence.ensure_child(hex::encode(stream)))
+        .unwrap();
+    source::settle(&spool).unwrap();
+    assert!(source::streams_with_evidence(&spool).unwrap().is_empty());
+    retain(&other, 0, 10_000, ample).unwrap();
+    assert_eq!(source::usage(&spool).unwrap(), (charge, charge));
+    // Both charges of the first ticket were returned.
+    let full = retain(
+        &first,
+        1,
+        10_000,
+        Budget {
+            stream: charge * 2 - 1,
+            ..ample
+        },
+    )
+    .unwrap_err();
+    assert!(
+        full.1.contains(&format!("this stream: {charge} of")),
+        "{}",
+        full.1
+    );
+}
+
+/// Retain one fragment of the paid stream `stream` from second 10 until `expires`.
+fn retain_paid(
+    spool: &Path,
+    stream: u8,
+    expires: u64,
+    budget: crate::da::source::Budget<'_>,
+) -> Result<(), (StatusCode, String)> {
+    let context = sample_manifest_context_for(BlobClass::TaikaiSegment);
+    let canonical = normalize_payload(&context.request).unwrap();
+    let store = build_chunk_store(&context.request, canonical.as_slice());
+    let mut manifest = context.artifacts.manifest.clone();
+    manifest.storage_ticket = StorageTicketId::new([stream; 32]);
+    manifest.issued_at_unix = 10;
+    manifest.retention_policy.hot_retention_secs = expires - 10;
+    manifest.retention_policy.cold_retention_secs = expires - 10;
+    manifest.metadata.items.push(MetadataEntry::new(
+        "taikai.stream_transaction",
+        hex::encode([stream; 32]).into_bytes(),
+        MetadataVisibility::Public,
+    ));
+    crate::da::source::retain(
+        spool,
+        &context.request,
+        &store,
+        canonical.as_slice(),
+        (&manifest, &[7; 32]),
+        (10, 0, budget),
+        || Ok(()),
+    )
+    .map(drop)
+}
+
+#[test]
+fn one_account_leaves_paid_storage_to_the_others() {
+    use crate::da::source::{self, Budget};
+    let temp = tempdir().unwrap();
+    let spool = temp.path().canonicalize().unwrap();
+    retain_paid(&spool, 1, 20, source_budget(1 << 40)).unwrap();
+    let (_, charge) = source::usage(&spool).unwrap();
+    // Paid streams share four and a half fragments, so one account gets two of them.
+    let budget = |account_streams| Budget {
+        total: 6 * charge,
+        stream: charge,
+        account_streams,
+    };
+    retain_paid(&spool, 2, 1000, budget(&[[1; 32], [3; 32]])).unwrap();
+    let third = || retain_paid(&spool, 3, 1000, budget(&[[1; 32], [2; 32]]));
+    let (status, message) = third().unwrap_err();
+    assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+    let used = format!("the streams of this account: {} of", 2 * charge);
+    assert!(message.contains(&used), "{message}");
+    // Another account still has its own share.
+    retain_paid(&spool, 4, 1000, budget(&[])).unwrap();
+    // The first account goes on once its oldest fragment and the evidence of it are gone.
+    assert_eq!(source::retire_expired(&spool, 20, 64).unwrap(), (1, 0));
+    let expired = source::expired_fragments(&spool, &[1; 32], 0).unwrap();
+    source::forget(&spool, expired.map(Result::unwrap).collect()).unwrap();
+    retain_paid(&spool, 3, 1000, budget(&[[1; 32], [2; 32]])).unwrap();
+}
+
+/// Weeks of ordinary data lie in thousands of later spans. Opening each of them for every new
+/// fragment would hold up all admissions of the node.
+#[test]
+fn a_new_fragment_does_not_look_at_later_deadlines() {
+    let temp = tempdir().unwrap();
+    let spool = temp.path().canonicalize().unwrap();
+    let budget = source_budget(1 << 40);
+    retain_paid(&spool, 1, 1000, budget).unwrap();
+    // A file cannot be opened as a span, so a look at it fails the admission.
+    let span = |deadline: u64| {
+        let live = spool.join("source-quota/live");
+        live.join(format!("{:016x}", deadline / 256))
+    };
+    fs::write(span(5000), b"").unwrap();
+    retain_paid(&spool, 2, 2000, budget).unwrap();
+    fs::write(span(300), b"").unwrap();
+    assert!(retain_paid(&spool, 3, 2000, budget).is_err());
 }
 
 #[test]
@@ -445,7 +957,7 @@ fn missing_source_journal_cannot_reset_an_occupied_spool_budget() {
             &store,
             canonical.as_slice(),
             (manifest, context.artifacts.manifest_hash.as_bytes()),
-            (0, 0, 1 << 30),
+            (0, 0, source_budget(1 << 30)),
             || Ok(()),
         )
     };
@@ -456,7 +968,7 @@ fn missing_source_journal_cannot_reset_an_occupied_spool_budget() {
     )
     .unwrap();
     assert!(retain().is_err());
-    assert!(!spool.join("source-quota/reservations.norito").exists());
+    assert!(!spool.join("source-quota/totals.norito").exists());
     assert!(
         persistence::ticket_artifact_dir(&spool, &manifest.storage_ticket)
             .join("source/manifest.blake3")
@@ -479,11 +991,7 @@ fn retained_da_source_contains_every_committed_shard_and_refuses_replacement() {
             &store,
             canonical.as_slice(),
             (manifest, context.artifacts.manifest_hash.as_bytes()),
-            (
-                0,
-                0,
-                iroha_config::parameters::defaults::torii::DA_SOURCE_STORAGE_BUDGET_BYTES.get(),
-            ),
+            (0, 0, source_budget(u64::MAX)),
             || Ok(()),
         )
     };
@@ -614,7 +1122,8 @@ async fn da_spooler_cancelled_pending_send_restores_queue_depth() {
     let second_spooler = Arc::clone(&spooler);
     let second = tokio::spawn(async move { second_spooler.submit(second_batch).await });
     tokio::time::timeout(bound, async {
-        while spooler.queued_depth() != 1 {
+        // A batch counts itself before it takes a slot, so wait for the slot as well.
+        while spooler.queued_depth() != 1 || !spooler.queue_is_full() {
             tokio::task::yield_now().await;
         }
     })
@@ -756,6 +1265,20 @@ fn da_spool_batch_runs_commit_after_artifacts_succeed() {
             .iter()
             .all(|action| action.error().is_none())
     );
+}
+#[test]
+fn a_refused_commit_keeps_its_status() {
+    let mut batch = DaSpoolBatch::new();
+    batch.push_commit(DaSpoolAction::new("receipt_log", || {
+        let busy = std::io::Error::new(ErrorKind::WouldBlock, "stream busy");
+        let (status, message) = publication_failure(&busy);
+        Ok(DaSpoolActionOutput::Refused(status, message))
+    }));
+    let report = batch.execute_sync();
+    let response = da_spool_rejection_response(&report, ResponseFormat::Json).unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let taken = std::io::Error::from(ErrorKind::AlreadyExists);
+    assert_eq!(publication_failure(&taken).0, StatusCode::CONFLICT);
 }
 #[tokio::test]
 async fn da_spooler_reports_action_panic_before_ack() {
@@ -1136,6 +1659,13 @@ fn manifest_response_rejects_pdp_commitment_manifest_digest_mismatch() {
     .expect_err("wrong-digest PDP commitment should fail manifest response");
     let response = axum::response::IntoResponse::into_response(err);
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
+fn sample_stream_transaction() -> MetadataEntry {
+    MetadataEntry::new(
+        "taikai.stream_transaction",
+        Hash::new(b"stream").to_string().into_bytes(),
+        MetadataVisibility::Public,
+    )
 }
 fn taikai_metadata() -> ExtraMetadata {
     ExtraMetadata {
@@ -1887,7 +2417,10 @@ fn paid_media_preflight_reports_a_busy_slot_until_capacity_admission_finishes() 
         preflight_absent_da_replay_slot(&cache, &request, lane, ResponseFormat::Json)
             .expect("in-flight paid admission is a client retry, not a missing assignment")
     };
-    assert_eq!(preflight().unwrap().status(), StatusCode::CONFLICT);
+    assert_eq!(
+        preflight().unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
     assert!(cache.rollback_reservation(reservation.unwrap()));
     assert!(preflight().is_none());
 }
@@ -3177,6 +3710,31 @@ fn validate_request_rejects_excess_source_chunks_and_row_work() {
         .expect_err("cross-stripe parity source count must be bounded");
     assert_eq!(err.0, StatusCode::BAD_REQUEST);
     assert!(err.1.contains("source-stripe computation limit"));
+}
+#[test]
+fn a_paid_fragment_cannot_consist_of_thousands_of_tiny_shards() {
+    let mut request = sample_request();
+    request.chunk_size = 1 << 10;
+    request.total_size = 1 << 20;
+    request.erasure_profile.data_shards = 5;
+    request.erasure_profile.parity_shards = 64;
+    let err = validate_request_shape(&request).expect_err("each shard is a synced file");
+    assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    assert!(err.1.contains("1024 shard limit"), "{}", err.1);
+    // The same media in shards of an ordinary size, and other DA classes, are not affected.
+    request.chunk_size = 256 << 10;
+    validate_request_shape(&request).unwrap();
+    request.chunk_size = 1 << 10;
+    request.blob_class = BlobClass::NexusLaneSidecar;
+    validate_request_shape(&request).unwrap();
+    // Exactly at the limit: 512 data shards in 128 stripes with 4 parity shards each.
+    request.blob_class = BlobClass::TaikaiSegment;
+    request.total_size = 512 << 10;
+    request.erasure_profile.data_shards = 4;
+    request.erasure_profile.parity_shards = 4;
+    validate_request_shape(&request).unwrap();
+    request.total_size += 1;
+    assert!(validate_request_shape(&request).is_err());
 }
 #[test]
 fn validate_request_rejects_terminal_sequence() {

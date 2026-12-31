@@ -649,7 +649,7 @@ impl StorageBackend {
         authorize()?;
         check_deadline()?;
         let target = root.path().join(name);
-        let published = match move_original_directory(preparation.take_original()?, &target) {
+        let published = match preparation.publish(&target) {
             Ok(published) => published,
             Err(error @ AtomicWriteError::DurabilityUncertain { .. }) => {
                 self.fail_stop_durability(&error);

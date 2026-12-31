@@ -1363,7 +1363,7 @@ pub mod network {
     /// Complete plaintext P2P frame ceiling used by the largest topic classes.
     pub const MAX_PLAINTEXT_FRAME_BYTES: NonZeroUsize = nonzero!(32 * 1024 * 1024_usize); // 32 MiB
     /// Nonce and authentication-tag bytes added by the first-release
-    /// ChaCha20-Poly1305 transport.
+    /// AES-256-GCM transport.
     pub const DEFAULT_AEAD_FRAME_OVERHEAD_BYTES: usize = 12 + 16;
     // Maximum allowed encrypted frame size for peer messages (bytes).
     /// Maximum encrypted frame size for peer messages in bytes.
@@ -2040,8 +2040,6 @@ pub mod sorafs {
             use std::path::PathBuf;
             /// The public publisher is opt-in until endpoints and secret paths are configured.
             pub const ENABLED: bool = false;
-            /// Head publication mode (`signed_http` or `ipns`).
-            pub const HEAD_MODE: &str = "signed_http";
             /// Poll interval for filesystem feed reconciliation.
             pub const POLL_INTERVAL_SECS: u64 = 5;
             /// Endpoint TCP/TLS connection timeout.
@@ -2052,12 +2050,8 @@ pub mod sorafs {
             pub const DNS_TIMEOUT_MS: u64 = 2_000;
             /// Maximum accepted remote response body.
             pub const MAX_RESPONSE_BYTES: Bytes = Bytes(4 * 1024 * 1024);
-            /// Maximum local block, head, CAR, or block-prefix archive request.
-            ///
-            /// Covers the canonical block ceiling (128 MiB plus a 64 KiB
-            /// signature allowance), the 1 MiB archive wrapper, and 64 KiB
-            /// of deterministic multipart framing.
-            pub const MAX_REQUEST_BYTES: Bytes = Bytes((129 * 1024 * 1024) + (128 * 1024));
+            /// Maximum signed-head request body; covers the canonical head ceiling.
+            pub const MAX_REQUEST_BYTES: Bytes = Bytes(64 * 1024);
             /// Maximum future clock skew accepted for blocks and heads.
             pub const MAX_FUTURE_SKEW_SECS: u64 = 60;
             /// Maximum lifetime accepted for one signed outbound request envelope.
@@ -2070,8 +2064,6 @@ pub mod sorafs {
             pub const REQUEST_AUTH_MAX_FUTURE_SKEW_LIMIT_SECS: u64 = 60;
             /// HTTPS is required by default.
             pub const ALLOW_INSECURE_HTTP: bool = false;
-            /// Publicly routable IPFS API addresses are required by default.
-            pub const ALLOW_PRIVATE_IPFS_ENDPOINT: bool = false;
             /// Publicly routable signed-head addresses are required by default.
             pub const ALLOW_PRIVATE_HEAD_ENDPOINT: bool = false;
             /// Existing public state must be resolved unless initial bootstrap is explicit.
@@ -3213,8 +3205,16 @@ pub mod torii {
     pub const DA_REPLAY_CACHE_MAX_SEQUENCE_LAG: u64 = 4_096;
     /// Maximum number of concurrent CPU-intensive DA ingest jobs.
     pub const DA_MAX_CONCURRENT_COMPUTE_JOBS: NonZeroUsize = nonzero!(1usize);
-    /// Total retained DA shard custody charge per manifest spool (4 GiB).
-    pub const DA_SOURCE_STORAGE_BUDGET_BYTES: std::num::NonZeroU64 = nonzero!(4_294_967_296u64);
+    /// DA requests that may wait for compute capacity before new ones are refused.
+    pub const DA_MAX_QUEUED_COMPUTE_JOBS: NonZeroUsize = nonzero!(16usize);
+    /// Total retained DA shard custody charge per manifest spool (32 GiB). Paid streams
+    /// share three quarters of it, which is four times the limit of one stream.
+    pub const DA_SOURCE_STORAGE_BUDGET_BYTES: std::num::NonZeroU64 = nonzero!(34_359_738_368u64);
+    /// Retained custody charge of one paid stream (6 GiB). This holds the default Taikai
+    /// retention of 720p, 480p and audio at 6 Mbit/s with parity and signed evidence.
+    pub const DA_STREAM_STORAGE_BUDGET_BYTES: std::num::NonZeroU64 = nonzero!(6_442_450_944u64);
+    /// Finalized seconds without retained media before a paid stream is closed.
+    pub const DA_STREAM_IDLE_SECS: std::num::NonZeroU64 = nonzero!(86_400u64);
     /// Maximum number of DA spool batches queued for async disk persistence.
     pub const DA_SPOOL_QUEUE_CAPACITY: NonZeroUsize = nonzero!(1024usize);
     /// Maximum number of DA spool batches flushed by one worker write pass.
@@ -3251,8 +3251,8 @@ pub mod torii {
             (
                 BlobClass::TaikaiSegment,
                 RetentionPolicy {
-                    hot_retention_secs: 24 * 60 * 60,
-                    cold_retention_secs: 14 * 24 * 60 * 60,
+                    hot_retention_secs: 60 * 60,
+                    cold_retention_secs: 60 * 60,
                     required_replicas: 5,
                     storage_class: SorafsStorageClass::Hot,
                     governance_tag: GovernanceTag::new("da.taikai.live"),
@@ -3281,6 +3281,9 @@ pub mod torii {
         ]
     }
     /// Availability-class overrides layered on top of the Taikai policy.
+    ///
+    /// The publisher picks the class, and any account can publish. No default
+    /// therefore reserves the storage of an operator for longer than a day.
     pub fn taikai_availability_overrides() -> Vec<(
         iroha_data_model::taikai::TaikaiAvailabilityClass,
         RetentionPolicy,
@@ -3289,8 +3292,8 @@ pub mod torii {
             (
                 iroha_data_model::taikai::TaikaiAvailabilityClass::Hot,
                 RetentionPolicy {
-                    hot_retention_secs: 24 * 60 * 60,
-                    cold_retention_secs: 14 * 24 * 60 * 60,
+                    hot_retention_secs: 60 * 60,
+                    cold_retention_secs: 60 * 60,
                     required_replicas: 5,
                     storage_class: SorafsStorageClass::Hot,
                     governance_tag: GovernanceTag::new("da.taikai.live"),
@@ -3300,7 +3303,7 @@ pub mod torii {
                 iroha_data_model::taikai::TaikaiAvailabilityClass::Warm,
                 RetentionPolicy {
                     hot_retention_secs: 6 * 60 * 60,
-                    cold_retention_secs: 30 * 24 * 60 * 60,
+                    cold_retention_secs: 6 * 60 * 60,
                     required_replicas: 4,
                     storage_class: SorafsStorageClass::Warm,
                     governance_tag: GovernanceTag::new("da.taikai.warm"),
@@ -3310,7 +3313,7 @@ pub mod torii {
                 iroha_data_model::taikai::TaikaiAvailabilityClass::Cold,
                 RetentionPolicy {
                     hot_retention_secs: 60 * 60,
-                    cold_retention_secs: 180 * 24 * 60 * 60,
+                    cold_retention_secs: 24 * 60 * 60,
                     required_replicas: 3,
                     storage_class: SorafsStorageClass::Cold,
                     governance_tag: GovernanceTag::new("da.taikai.archive"),

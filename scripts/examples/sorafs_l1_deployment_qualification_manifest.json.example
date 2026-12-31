@@ -54,12 +54,10 @@
   "governance_dag_instances": [
     {
       "instance_id": "governance-dag-eu",
-      "kubo_handle": "kubo-prod-eu-primary",
       "administrator_id": "dag-admin-a"
     },
     {
       "instance_id": "governance-dag-ap",
-      "kubo_handle": "kubo-prod-ap-primary",
       "administrator_id": "dag-admin-b"
     }
   ],

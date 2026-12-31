@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Size independent Torii source spools for synchronized, indivisible Taikai streams.
+"""Size the local media storage of a Torii operator for live Taikai streams.
 
-Each rendition contributes one distinct ticket per stream per segment starting at
-t=0. Every spool has the same budget and reservations. Exit 1 means the full
-workload exceeds one spool. The projection assumes repeated manifest geometry
-and timely reclamation. It does not authenticate manifests, route streams or
-predict I/O throughput, lock contention, repairs or other traffic.
+Each rendition stores one fragment per segment duration, and Torii keeps it for the
+longer of its hot and cold retention. Exit 1 means that the streams exceed the budget of
+one stream, of one account or of the operator. The projection assumes fragments of a constant size and a chain
+that keeps finalizing blocks. It does not predict throughput or other traffic.
 """
 
 from __future__ import annotations
@@ -15,15 +14,21 @@ import json
 from pathlib import Path
 
 
-# Checked against Torii, the DA geometry and the publisher in taikai_capacity_test.py.
+# Checked against Torii, its defaults and the publisher in taikai_capacity_test.py.
 BLOCK = 4096
-MAX_TICKETS = 4096
 MAX_CHUNKS = 16 * 1024
 MAX_LENGTH = 2 * 1024 * 1024
-DEFAULT_BUDGET = 4_294_967_296
-DEFAULT_HOT = 86_400
-DEFAULT_COLD = 1_209_600
+DEFAULT_BUDGET = 34_359_738_368
+DEFAULT_STREAM_BUDGET = 6_442_450_944
+DEFAULT_HOT = 3_600
+DEFAULT_COLD = 3_600
 DEFAULT_SEGMENT_US = 2_000_000
+MIN_SHARD = 16 * 1024
+MAX_SHARD = 256 * 1024
+DATA_SHARDS = 10
+PARITY_SHARDS = 2
+# Signed names, timing, the stream reference and a typical initialization segment.
+DEFAULT_METADATA = 4096
 U64_MAX = (1 << 64) - 1
 US = 1_000_000
 
@@ -34,19 +39,31 @@ def _integer(number: int, field: str, minimum: int = 0, maximum: int = U64_MAX) 
     return number
 
 
-def ticket_charge(lengths: list[int]) -> int:
-    """Match source_quota::Reservation::new including parity and the largest staging file."""
+def fragment_charge(lengths: list[int], metadata: int = DEFAULT_METADATA) -> int:
+    """Match source_quota::Reservation::new for a paid fragment."""
     _integer(len(lengths), "chunk count", 1, MAX_CHUNKS)
-    extents = []
-    for length in lengths:
-        _integer(length, "chunk length", 1, MAX_LENGTH)
-        extents.append(((length + BLOCK - 1) // BLOCK + 1) * BLOCK)
-    # Source directory and completion marker, plus the Taikai publication marker.
-    return 2 * BLOCK + 2 * BLOCK + sum(extents) + max(extents)
+    extents = [
+        ((_integer(length, "chunk length", 1, MAX_LENGTH) + BLOCK - 1) // BLOCK + 1) * BLOCK
+        for length in lengths
+    ]
+    copied = 3 * 96 * len(lengths) + 6 * metadata
+    evidence = (16 + (copied + BLOCK - 1) // BLOCK) * BLOCK
+    return 3 * BLOCK + evidence + sum(extents)
 
 
-def _manifest(path: str) -> tuple[list[int], int, int]:
-    """Read the accounting inputs of a DaManifestV1 JSON sidecar."""
+def fragment_shards(length: int) -> list[int]:
+    """Shard lengths that the publisher chooses by default, with 10+2 erasure coding."""
+    _integer(length, "fragment length", 1)
+    size = MIN_SHARD
+    while size < MAX_SHARD and size * DATA_SHARDS < length:
+        size *= 2
+    data = [min(size, length - start) for start in range(0, length, size)]
+    stripes = (len(data) + DATA_SHARDS - 1) // DATA_SHARDS
+    return data + [size] * (stripes * PARITY_SHARDS)
+
+
+def _manifest(path: str) -> tuple[list[int], int]:
+    """Read shard lengths and the retention of a DaManifestV1 JSON sidecar."""
     with Path(path).open("rb") as source:
         data = source.read((16 << 20) + 1)
     if len(data) > (16 << 20):
@@ -54,167 +71,118 @@ def _manifest(path: str) -> tuple[list[int], int, int]:
     manifest = json.loads(data)
     if (
         not isinstance(manifest, dict)
-        or type(manifest.get("version")) is not int
-        or manifest["version"] != 1
+        or manifest.get("version") != 1
         or manifest.get("blob_class") != {"class": "TaikaiSegment", "value": None}
+        or not isinstance(manifest.get("chunks"), list)
+        or not isinstance(manifest.get("retention_policy"), dict)
     ):
         raise ValueError(f"{path} must be a Taikai DaManifestV1 JSON sidecar")
-    chunks = manifest.get("chunks")
-    policy = manifest.get("retention_policy")
-    if not isinstance(chunks, list) or not isinstance(policy, dict):
-        raise ValueError(f"{path} needs chunks and retention_policy")
     lengths = []
-    for index, chunk in enumerate(chunks):
-        if not isinstance(chunk, dict) or _integer(chunk.get("index"), "chunk index") != index:
+    for index, chunk in enumerate(manifest["chunks"]):
+        if not isinstance(chunk, dict) or chunk.get("index") != index:
             raise ValueError(f"{path} chunk indices must be consecutive from zero")
         lengths.append(chunk.get("length"))
+    policy = manifest["retention_policy"]
     hot = _integer(policy.get("hot_retention_secs"), "hot_retention_secs")
     cold = _integer(policy.get("cold_retention_secs"), "cold_retention_secs")
-    issued = _integer(manifest.get("issued_at_unix"), "issued_at_unix")
-    _integer(issued + max(1, hot, cold), "retention deadline")
-    return lengths, hot, cold
+    return lengths, max(hot, cold)
 
 
-def _renditions(args: argparse.Namespace) -> dict:
+def plan(args: argparse.Namespace) -> dict:
+    """Peak storage of one stream, of the busiest account and of the whole operator."""
+    streams = _integer(args.streams, "--streams", 1)
+    accounts = _integer(args.accounts, "--accounts", 1)
+    period = _integer(args.segment_duration_us, "--segment-duration-us", 1, (1 << 32) - 1)
+    budget = _integer(args.budget_bytes, "--budget-bytes", 1)
+    stream_budget = _integer(args.stream_budget_bytes, "--stream-budget-bytes", 1, budget)
+    reserved = _integer(args.reserved_bytes, "--reserved-bytes", 0, budget)
+    lag = _integer(args.finalized_lag_secs, "--finalized-lag-secs")
+    metadata = _integer(args.metadata_bytes, "--metadata-bytes")
     renditions = {}
-    for is_file, specs in ((False, args.chunks), (True, args.manifest)):
+    per_stream = 0
+    for kind, specs in (("kbps", args.kbps), ("chunks", args.chunks), ("file", args.manifest)):
         for spec in specs:
             name, _, value = spec.partition("=")
             if not name.strip() or not value or name in renditions:
                 raise ValueError("each rendition needs a unique NAME=VALUE")
-            if is_file:
-                lengths, hot, cold = _manifest(value)
-            else:
+            retention = max(DEFAULT_HOT, DEFAULT_COLD)
+            if kind == "file":
+                lengths, retention = _manifest(value)
+            elif kind == "chunks":
                 lengths = [int(length) for length in value.split(",")]
-                hot, cold = DEFAULT_HOT, DEFAULT_COLD
-            if args.hot_retention_secs is not None:
-                hot = _integer(args.hot_retention_secs, "--hot-retention-secs")
-            if args.cold_retention_secs is not None:
-                cold = _integer(args.cold_retention_secs, "--cold-retention-secs")
-            # The later of manifest issue and server assignment starts the clock.
-            lifetime = _integer(max(hot, cold, 1) + args.issued_ahead_secs, "retention lifetime")
-            held = lifetime + args.finalized_lag_secs
+            else:
+                rate = _integer(int(value), "--kbps", 1, 10_000_000)
+                lengths = fragment_shards((rate * 1_000 * period + 8 * US - 1) // (8 * US))
+            if args.retention_secs is not None:
+                retention = _integer(args.retention_secs, "--retention-secs")
+            held = max(retention, 1) + lag
+            if args.duration_secs is not None:
+                held = min(held, _integer(args.duration_secs, "--duration-secs", 1))
+            charge = fragment_charge(lengths, metadata)
+            fragments = (held * US + period - 1) // period
+            per_stream += charge * fragments
             renditions[name] = {
-                "chunks": len(lengths),
-                "charge_bytes": ticket_charge(lengths),
-                "hot_retention_secs": hot,
-                "cold_retention_secs": cold,
-                "expires_after_assignment_secs": lifetime,
-                "batches_until_expiry": None if args.no_finality else (
-                    (held * US + args.segment_duration_us - 1) // args.segment_duration_us
-                ),
+                "charge_bytes": charge,
+                "retention_secs": retention,
+                "peak_fragments": fragments,
             }
     if not renditions:
-        raise ValueError("supply --chunks or --manifest for each rendition")
-    return renditions
-
-
-def plan(args: argparse.Namespace) -> dict:
-    """Bound the peak live set and find the first batch that cannot fit in full."""
-    streams = _integer(args.streams, "--streams", 1)
-    period = _integer(args.segment_duration_us, "--segment-duration-us", 1, (1 << 32) - 1)
-    budget = _integer(args.budget_bytes, "--budget-bytes", 1)
-    _integer(args.finalized_lag_secs, "--finalized-lag-secs")
-    _integer(args.issued_ahead_secs, "--issued-ahead-secs")
-    ceilings = {"bytes": budget, "tickets": MAX_TICKETS}
-    reserved = {
-        "bytes": _integer(args.reserved_bytes, "--reserved-bytes", 0, budget),
-        "tickets": _integer(args.reserved_tickets, "--reserved-tickets", 0, MAX_TICKETS),
-    }
-    renditions = _renditions(args)
-
-    def stream_demand(batches: int) -> dict:
-        tickets = charge = 0
-        for rung in renditions.values():
-            expiry = rung["batches_until_expiry"]
-            active = batches if expiry is None else min(batches, expiry)
-            tickets += active
-            charge += active * rung["charge_bytes"]
-        return {"tickets": tickets, "bytes": charge}
-
-    def demand(batches: int) -> dict:
-        return {key: reserved[key] + streams * n for key, n in stream_demand(batches).items()}
-
-    def limits(load: dict) -> list[str]:
-        return [key for key, limit in ceilings.items() if load[key] > limit]
-
-    # Until the last rung reaches steady state, each batch adds at least
-    # one ticket. The ticket cap therefore bounds the binary search.
-    steady = None if args.no_finality else max(
-        rung["batches_until_expiry"] for rung in renditions.values()
-    )
-    low, high = 0, min(steady or MAX_TICKETS + 1, MAX_TICKETS + 1)
-    refusal = None
-    if limits(demand(high)):
-        while low + 1 < high:
-            mid = (low + high) // 2
-            if limits(demand(mid)):
-                high = mid
-            else:
-                low = mid
-        refusal = {"at_us": low * period, "limits": limits(demand(high))}
-
-    batches = steady
-    if args.duration_secs is not None:
-        duration = _integer(args.duration_secs, "--duration-secs", 1)
-        batches = (duration * US + period - 1) // period
-    peak = None if batches is None else demand(batches)
-    exceeded = ["bytes", "tickets"] if peak is None else limits(peak)
-    # Floor each resource independently before dividing the workload. Free
-    # space on two spools cannot be combined to hold a single stream.
-    per_stream = None if batches is None else stream_demand(batches)
-    capacity = {
-        key: 0 if per_stream is None else (limit - reserved[key]) // per_stream[key]
-        for key, limit in ceilings.items()
-    }
-    whole = min(capacity.values())
+        raise ValueError("supply --kbps, --chunks or --manifest for each rendition")
+    required = reserved + streams * per_stream
+    # Torii leaves a quarter of the operator budget to ordinary DA producers.
+    paid_budget = min(budget - budget // 4, budget - reserved)
+    # One account leaves half of that part to the others, but can always use one stream budget.
+    account_budget = max((budget - budget // 4) // 2, stream_budget)
+    exceeded = []
+    if per_stream > stream_budget:
+        exceeded.append("stream")
+    if (streams + accounts - 1) // accounts * per_stream > account_budget:
+        exceeded.append("account")
+    if streams * per_stream > paid_budget:
+        exceeded.append("operator")
     return {
         "fits": not exceeded,
-        "duration_secs": args.duration_secs,
-        "streams": streams,
-        "segment_duration_us": period,
-        "tickets_per_second": streams * len(renditions) * US / period,
-        "finalized_lag_secs": None if args.no_finality else args.finalized_lag_secs,
-        "issued_ahead_secs": args.issued_ahead_secs,
-        "reserved": reserved,
-        "budget": ceilings,
-        "renditions": renditions,
-        "required_peak": peak,
-        "per_stream_peak": per_stream,
-        "stream_capacity_by_limit": capacity,
-        "max_whole_streams_per_spool": whole,
-        "minimum_independent_spools": (streams + whole - 1) // whole if whole else None,
         "exceeded": exceeded,
-        "continuous_first_incomplete_batch": refusal,
-        "saturation_persists_without_finality": args.no_finality,
+        "renditions": renditions,
+        "stream_peak_bytes": per_stream,
+        "operator_peak_bytes": required,
+        "stream_budget_bytes": stream_budget,
+        "account_budget_bytes": account_budget,
+        "operator_budget_bytes": budget,
+        "paid_stream_budget_bytes": paid_budget,
+        "streams_that_fit": 0 if "stream" in exceeded else paid_budget // per_stream,
+        "streams_per_account": 0 if "stream" in exceeded else
+        min(account_budget, paid_budget) // per_stream,
     }
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--chunks", action="append", default=[], metavar="NAME=LENGTH,...",
-                        help="all data and parity lengths in manifest order, once per rendition")
+    parser.add_argument("--kbps", action="append", default=[], metavar="NAME=RATE",
+                        help="average bit rate with the default shards, once per rendition")
     parser.add_argument("--manifest", action="append", default=[], metavar="NAME=FILE",
                         help="representative Taikai DA manifest JSON, once per rendition")
-    parser.add_argument("--streams", type=int, default=1, help="synchronized copies of this ladder")
+    parser.add_argument("--chunks", action="append", default=[], metavar="NAME=LENGTH,...",
+                        help="all data and parity shard lengths, once per rendition")
+    parser.add_argument("--streams", type=int, default=1, help="streams with this ladder")
+    parser.add_argument("--accounts", type=int, default=1,
+                        help="accounts that open these streams, in equal parts")
     parser.add_argument("--segment-duration-us", type=int, default=DEFAULT_SEGMENT_US)
     parser.add_argument("--duration-secs", type=int, help="event length, default continuous")
-    parser.add_argument("--budget-bytes", type=int, default=DEFAULT_BUDGET)
-    parser.add_argument("--reserved-bytes", type=int, default=0, help="existing non-expiring charge")
-    parser.add_argument("--reserved-tickets", type=int, default=0, help="existing non-expiring tickets")
-    parser.add_argument("--hot-retention-secs", type=int, help="override all policies in this model")
-    parser.add_argument("--cold-retention-secs", type=int, help="override all policies in this model")
-    parser.add_argument("--issued-ahead-secs", type=int, default=0,
-                        help="manifest clock lead over server assignment")
-    clock = parser.add_mutually_exclusive_group()
-    clock.add_argument("--finalized-lag-secs", type=int, help="constant delay to finality, default 0")
-    clock.add_argument("--no-finality", action="store_true", help="no finalized clock, no reclamation")
+    parser.add_argument("--retention-secs", type=int, help="override the retention of all renditions")
+    parser.add_argument("--finalized-lag-secs", type=int, default=0,
+                        help="delay until finalized time passes a deadline, including idle blocks")
+    parser.add_argument("--budget-bytes", type=int, default=DEFAULT_BUDGET,
+                        help="torii.da_ingest.source_storage_budget_bytes")
+    parser.add_argument("--stream-budget-bytes", type=int, default=DEFAULT_STREAM_BUDGET,
+                        help="torii.da_ingest.stream_storage_budget_bytes")
+    parser.add_argument("--reserved-bytes", type=int, default=0, help="storage used by other data")
+    parser.add_argument("--metadata-bytes", type=int, default=DEFAULT_METADATA,
+                        help="signed metadata per fragment, including the initialization segment")
     args = parser.parse_args()
-    if args.finalized_lag_secs is None:
-        args.finalized_lag_secs = 0
     try:
         result = plan(args)
-    except (ValueError, OSError, RecursionError) as error:
+    except (TypeError, ValueError, OSError, RecursionError) as error:
         parser.error(str(error))
     print(json.dumps(result, indent=2))
     return 0 if result["fits"] else 1

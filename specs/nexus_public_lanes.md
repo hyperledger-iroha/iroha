@@ -156,9 +156,10 @@ Lifecycle hooks (runtime enforced):
   For global seats the actual tenure ends only after certified release of current
   and frozen duties. The exit timestamp, tenure and custody checks all apply.
   Pruning frees the peer and registry slot after all retained positions settle.
-  Once exited or deactivated by slashing, the validator may schedule a complete
-  refund of an abandoned nomination and finalize matured requests. The signed
-  transfer always credits the retained stake owner.
+  Once a validator is exited or slashed and its tenure has ended, any account may
+  schedule the complete refund of a remaining position and finalize matured
+  requests. The signed transfer always credits the retained stake owner. No absent
+  operator or nominator can therefore hold one of the lane's finite slots.
 - Reward entitlement follows authenticated service and historical exposure.
   Later lifecycle labels cannot revoke an already earned entitlement.
 
@@ -429,9 +430,15 @@ staker to sign the registered commission.
 
 Starts the unbonding timer. Submitters provide a deterministic `request_id`
 (recommendation: `blake2b(invoice)`), `amount`, and `release_at_ms`. Runtime verifies the amount ≤ bonded stake and enforces the configured
-unbonding period. For nominations the timestamp can exceed the minimum delay
-by at most one nominal epoch, bounding the time an abandoned request can pin
-a registration.
+unbonding period. The timestamp can exceed the minimum delay by at most one
+nominal epoch: `epoch_length_blocks` times the block cadence of the committed
+`SumeragiParameters`. The same limit applies to `release_at_ms` of
+`ExitPublicLaneValidator`. It bounds the time a request can hold a registration,
+because a committed release cannot be moved earlier.
+
+A validator's self bond that stays after a withdrawal must meet
+`min_validator_stake`, and on lane 0 also `min_self_bond`. Withdraw all of it
+otherwise. A smaller remainder could hold a registry slot without election rights.
 
 ### 2.5 `FinalizePublicLaneUnbond`
 
@@ -487,6 +494,24 @@ only their authenticated quantity, restoring reserve preimages if transfer fails
 Withdrawals retain their source across configuration and alias changes, while
 new deposits must match existing custody. Snapshot current/predecessor cuts,
 account migration and entity deletion preserve these obligations.
+
+### 2.8 Gas charges
+
+The meter sees an instruction but not State, so each staking instruction pays a
+fixed charge for the largest work it can cause at the default limits: 32
+validators in a lane and 256 positions for one validator.
+
+| Instruction | Gas |
+| --- | --- |
+| Claim rewards | 308 |
+| Activate, exit, schedule unbond | 896 |
+| Register validator, finalize unbond | 1,076 |
+| Bond, slash | 3,124 |
+| Rebind peer | 32,896 |
+| Register candidate | 65,076 |
+
+The last two rows cover ML-DSA-65 peer signatures. A root that raises either limit
+must review these charges first.
 
 ## 3. Operations, lifecycle, and tooling
 

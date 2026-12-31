@@ -3,7 +3,7 @@
 use super::*;
 use iroha_allocation::AllocationBudget;
 use iroha_core::{
-    state::StateReadOnly,
+    state::{NativeExecutionTip, StateReadOnly},
     sumeragi::certified_chain::{CertifiedChain, CommittedBlock, QcVerification},
 };
 use iroha_data_model::sumeragi::finality::NativeFinalityLimits;
@@ -117,6 +117,47 @@ pub fn current_root_tip(
     limits: NativeFinalityLimits,
     unavailable: fn() -> Error,
 ) -> Result<CommittedBlock, NativeProjectionError> {
+    certified_root_cut(view, height, scope, None, limits, unavailable)
+}
+
+/// Authenticate the earlier Global cut that this node's State published at `tip`.
+///
+/// The source limits are those of [`current_global_tip`]: the read covers two blocks and the
+/// signed genesis, whatever the present height is.
+#[cfg(feature = "app_api")]
+#[expect(
+    clippy::result_large_err,
+    reason = "The original producer refusal remains inline until the HTTP boundary without an extra allocation."
+)]
+pub fn published_global_tip(
+    view: &impl StateReadOnly,
+    tip: NativeExecutionTip,
+    limits: NativeFinalityLimits,
+    unavailable: fn() -> Error,
+) -> Result<CommittedBlock, NativeProjectionError> {
+    certified_root_cut(
+        view,
+        tip.height(),
+        iroha_data_model::block::consensus::SumeragiRootScope::Global,
+        Some(tip),
+        limits,
+        unavailable,
+    )
+}
+
+// Without a published tip only the present height is available.
+#[expect(
+    clippy::result_large_err,
+    reason = "The original producer refusal remains inline until the HTTP boundary without an extra allocation."
+)]
+fn certified_root_cut(
+    view: &impl StateReadOnly,
+    height: u64,
+    scope: iroha_data_model::block::consensus::SumeragiRootScope,
+    published: Option<NativeExecutionTip>,
+    limits: NativeFinalityLimits,
+    unavailable: fn() -> Error,
+) -> Result<CommittedBlock, NativeProjectionError> {
     limits.validate().map_err(NativeProjectionError::Invalid)?;
     if iroha_core::sumeragi::lanes::routing::read_routing_root_scope(view.world())
         .map_err(NativeProjectionError::RootScope)?
@@ -124,7 +165,11 @@ pub fn current_root_tip(
     {
         return Err(NativeProjectionError::Unavailable(unavailable()));
     }
-    if height < 2 || u64::try_from(view.height()).ok() != Some(height) {
+    let present = u64::try_from(view.height()).ok();
+    if height < 2
+        || present.is_none_or(|present| height > present)
+        || (published.is_none() && present != Some(height))
+    {
         return Err(NativeProjectionError::Unavailable(unavailable()));
     }
     let index = usize::try_from(height)
@@ -153,9 +198,11 @@ pub fn current_root_tip(
     };
     let query_error = NativeProjectionError::History;
     let chain = CertifiedChain::new_with_source_admission(view, &mut admit).map_err(query_error)?;
-    let certified = chain
-        .certified_from_execution(index, &mut admit)
-        .map_err(query_error)?;
+    let certified = match published {
+        None => chain.certified_from_execution(index, &mut admit),
+        Some(tip) => chain.certified_from_published_execution(tip, &mut admit),
+    }
+    .map_err(query_error)?;
     if certified.verification() != QcVerification::Verified {
         return Err(NativeProjectionError::Unavailable(unavailable()));
     }

@@ -1413,9 +1413,8 @@ fn validate_wire_binding(binding: &ProviderBindingWireV1) -> Result<(), BrokerEr
     } else if has_new_role_metadata {
         return Err(BrokerError::BindingMismatch);
     }
-    let governance_request_auth = binding.slot
-        == IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator.wire_id()
-        || binding.slot == IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator.wire_id();
+    let governance_request_auth =
+        binding.slot == IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator.wire_id();
     let governance_checkpoint =
         binding.slot == IrohaRuntimeProviderSlotV1::GovernanceDagCheckpointStore.wire_id();
     let privacy_cycle_prf =

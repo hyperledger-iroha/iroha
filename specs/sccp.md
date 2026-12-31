@@ -275,9 +275,25 @@ Each `asset_id` text names one fixed Taira asset definition:
 | `xor` | the Taira XOR definition of the genesis profile | existing |
 | `kusd` | `4wunkFvKZdcBcHKFCQ9QHfAMy3p4` | UUIDv4 from the first 16 bytes of `SHA-256("iroha:taira:asset-definition:kusd:v1")` |
 
-Both definitions have scale 9 and the Global policy and come from genesis, so
-every amount in this spec is in Taira units (§0) of its route's asset. A network
-that registers a `ton-testnet-kusd` deployment MUST define KUSD in its genesis.
+Both definitions have the Global policy and keep at least 9 decimals, and every
+amount in this spec is in Taira units (§0) of its route's asset. XOR comes from
+genesis. A genesis that signs either SCCP foundation recipe creates the
+`ton-testnet-kusd` route whether or not the network defines KUSD, and any other
+genesis leaves that route out. KUSD MUST be defined, in genesis or by an ordinary
+registration, before the first revision of the route is registered. Core refuses
+a revision of any route whose
+asset is not defined that way (§4.14.3 P6). The KUSD id is public and Core does
+not record who defined it, so whoever proposes the route MUST check the owner of
+the definition and who can mint it. Where genesis omits KUSD, any domain owner
+can take the id first, also with settings that P6 refuses. The route then cannot
+be registered until that owner retires the definition.
+The owner of a definition, or an account it delegates to, can also suspend or
+limit transfers of any holder, the route's escrow included. It cannot take the
+escrow's balance, and no record is lost: a release or refund that it stops stays
+pending and settles by retry (§4.12.1) once the control is lifted. It holds the
+route's claims for that long, and ownership can be transferred later, so a route
+MUST NOT be registered over a definition whose owner is not trusted with that
+power for as long as the route has a revision.
 A route has numbered **revisions** (`u32`, from 1). Each revision binds exactly
 one deployed destination contract (§4.14).
 
@@ -3229,7 +3245,7 @@ time `T`):
   - **P0.** Both `parliament_binding_ballot_available()` and
     `sccp_reconciliation_available()` (§10.2) return true. Production keeps
     both closed until their owning implementations are qualified. Neither
-    P1–P5 nor an authenticated enactment bypasses either gate. Independently,
+    P1–P6 nor an authenticated enactment bypasses either gate. Independently,
     the qualified attempt latency must fit the current fast-pause hold (§4.1).
   - **P1.** `initial_committee.generation` is retained; `committee_root` and
     `start_height` match its record; `until_ms = deadline_ms(generation)`; and
@@ -3263,6 +3279,10 @@ time `T`):
   - **P5.** `sccp_forgery_max_generation < initial_committee.generation`, or no
     forgery evidence has been recorded; otherwise the revision would start held
     (§4.10).
+  - **P6.** The network defines the route's asset with the Global policy and at
+    least 9 decimals (§2.3), which every escrow movement needs. Neither can
+    change while the definition exists, and the definition stays while the route
+    has a revision (§4.15).
   - `revision = latest + 1`, where `latest` is the highest revision ever
     registered for the route, removed ones included (their destination words
     stay reserved), so a revision number is never reused and no per-revision
@@ -4068,6 +4088,14 @@ are operator-governed.
   and are enforced in core, not in the upgradable executor. Neither the owner
   of the XOR or KUSD definition (burn) nor holders of `CanTransferAssetWithDefinition` can
   move escrow funds.
+- **Definition retirement.** Retiring an asset definition, alone or with its
+  domain, deletes every balance of it. Core refuses to retire the definition of
+  a route's asset while the route has a registered revision
+  (`escrow::ensure_asset_definitions_not_retained_by_routes`). A revision that
+  was ever active is never removed, so every claim keeps the balance that backs
+  it. An empty route retains nothing: a network that never registers a KUSD
+  deployment can retire KUSD. Pinned staking custody and the
+  network XOR identity also retain XOR.
 - **Protocol-custody counterparties.** A staking slash and a moderation
   challenge settlement move value under protocol custody, which skips the
   guards above. Their accounts therefore refuse every escrow id where they are
@@ -8023,4 +8051,4 @@ version, since no backward compatibility is required).
 | D16 | **Idle chains create no empty blocks** (2026-10-05): a permissionless, due-gated keepalive produces the blocks heartbeats and governance work need | §4.7 |
 | D17 | **Cross-workstream agreement** (2026-10-04). SCCP owns the enactment proof (control leaf), the fast pause pipeline and the `governance_due` predicate with the block-start clock that the keepalive uses; the Parliament workstream owns the ballot; the standing panel is drawn outside the attempt reducer and registers no Parliament pulse demand; a missing pulse leaves the previous panel seated; the lift rule keys on the binding ballot's `s0`; the hold lifetime covers the full track with retries; re-pause has no cooldown. Applied with the hold rule amended on 2026-10-05: the ballot has no ballot retries, so the hold covers one full-track attempt (`parliament_sccp_attempt_latency_ms()`, ballot spec §11), and renewal before the lapse covers longer outages | §4.1, §4.7, §4.14.6, §4.14.7, §10.1 |
 | D18 | **Cross-workstream agreement** (2026-10-05). The certificate interface is unchanged by the ballot decision; citizenship bonds are independent of validator staking (SCCP's exit delay and slashing live in the staking module); the Prepare-vote clock guard is specified normatively in `specs/sumeragi.md`, `max_clock_drift_ms` is a committed chain parameter capped at 60 000 ms, and the residual early firing of deadlines is stated explicitly. Applied with the residual corrected from the agreed `max_clock_drift_ms` to `2·max_clock_drift_ms` relative to an individual honest clock, which the Parliament workstream confirmed on 2026-10-05 (§10.1 item 5; ballot spec §3.4) | §4.1, §4.3, §4.14.5; `specs/sumeragi.md` §4.5 |
-| D19 | **KUSD on TON testnet** (2026-12-22). KUSD is a native Taira asset, defined in genesis. The `ton-testnet-kusd` profile locks it on Taira and mints it on TON testnet, next to the XOR route of `ton-testnet` and under the same light client, governance and contract code. No other network carries it | preamble, §2.1, §2.3, §2.4, §4.15, §5.3.1, §9.6, §9.11 |
+| D19 | **KUSD on TON testnet** (2026-12-22). KUSD is a native Taira asset, defined in genesis or by an ordinary registration (§2.3). The `ton-testnet-kusd` profile locks it on Taira and mints it on TON testnet, next to the XOR route of `ton-testnet` and under the same light client, governance and contract code. No other network carries it | preamble, §2.1, §2.3, §2.4, §4.15, §5.3.1, §9.6, §9.11 |

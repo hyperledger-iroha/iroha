@@ -167,3 +167,68 @@ impl StateTransaction<'_, '_> {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroha_crypto::Hash;
+    use iroha_data_model::{
+        nexus::{PrivateSettlementPoolGovernanceLifecycleV1, PrivateSettlementRouteV1},
+        privacy::PrivacyPoolIdV1,
+    };
+    use iroha_model_base::topology::{DataSpaceId, LaneId};
+    use mv::storage::Storage;
+
+    /// The leakage comparison decodes these rows in Python
+    /// (`scripts/private_settlement_leakage_audit.py`, schema `padding-v1`). Both sides read
+    /// one fixture: an activation and then a rotation, so the undo cut lacks the second row.
+    #[test]
+    fn snapshot_rows_match_the_leakage_comparison_fixture() {
+        let pool = PoolKey {
+            route: PrivateSettlementRouteV1 {
+                dataspace_id: DataSpaceId::new(7),
+                lane_id: LaneId::new(3),
+                lane_incarnation: Hash::prehashed([0x31; 32]),
+            },
+            pool_id: PrivacyPoolIdV1::new([0x42; 32]),
+        };
+        let row = |revision: u64, capsule_padding| Row {
+            governance: Revision {
+                audit_policy_digest: Hash::prehashed([0x51; 32]),
+                audit_key_epoch: revision,
+                lifecycle: PrivateSettlementPoolGovernanceLifecycleV1 {
+                    governance_revision: revision,
+                    activation_height: 5 + revision,
+                    retirement_height: None,
+                },
+                governance_digest: Hash::prehashed([0x61; 32]),
+            },
+            capsule_padding,
+        };
+        let rows = Storage::<Key, Row>::new();
+        for (revision, padding) in [(1, Padding::KiB4), (2, Padding::KiB16)] {
+            let mut block = rows.block();
+            block.insert(Key { pool, revision }, row(revision, padding));
+            block.commit();
+        }
+        let pools = Storage::<PoolKey, u64>::new();
+        {
+            let mut block = pools.block();
+            block.insert(pool, 0);
+            block.commit();
+        }
+        let actual = format!(
+            r#"{{"private_settlement_padding":{},"private_settlement_pool_keys":{}}}"#,
+            norito::json::to_json(&rows).unwrap(),
+            norito::json::to_json(&pools).unwrap(),
+        );
+        let fixture = include_str!(
+            "../../../../fixtures/privacy/private_settlement_padding_snapshot_v1.json"
+        );
+        assert_eq!(
+            norito::json::from_str::<norito::json::Value>(&actual).unwrap(),
+            norito::json::from_str::<norito::json::Value>(fixture).unwrap(),
+            "actual rows: {actual}"
+        );
+    }
+}

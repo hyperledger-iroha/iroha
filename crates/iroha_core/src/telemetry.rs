@@ -4703,6 +4703,8 @@ impl Telemetry {
     [record_torii_da_spool_artifact(kind: &'static str, outcome: &'static str, count: u64);]
     /// Set the current Torii DA spool queue depth.
     [set_torii_da_spool_queue_depth(depth: u64);]
+    /// Set how much of one DA custody resource is in use, and its limit.
+    [set_torii_da_custody(resource: &'static str, used: u64, limit: u64);]
     /// Record the result of a DA receipt ingestion attempt.
     [record_da_receipt_outcome(
         lane_id: u32, epoch: u64, sequence: u64, outcome: &str, cursor_advanced: bool,

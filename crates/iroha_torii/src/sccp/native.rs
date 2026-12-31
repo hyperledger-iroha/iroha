@@ -207,6 +207,12 @@ impl Selection {
                 }
         )
     }
+
+    /// Certificates that no other height can stand in for. A handoff is proven only by the
+    /// last block of its generation, so that block must be readable whatever its size.
+    fn needs_exact_block(self) -> bool {
+        matches!(self, Self::Finality(_) | Self::Rotations { .. })
+    }
 }
 
 fn invalid(message: &'static str) -> Response {
@@ -297,11 +303,32 @@ fn rotations(query: &RotationsQuery) -> Result<Selection, Response> {
     })
 }
 
-pub(super) fn source_error(error: &SccpNativeReadError) -> Response {
+/// Whether a limit of the request's own memory grant refused this read, so that a larger
+/// grant can serve it. A failed physical allocation is not such a limit.
+fn refused_by_grant(error: &SccpNativeReadError) -> bool {
     use iroha_core::sumeragi::finality::NativeCommitCertificateReadErrorV1;
     use iroha_data_model::sumeragi_finality::{
         CommitmentError, certified_result::CertifiedResultError,
     };
+    match error {
+        SccpNativeReadError::Allocation(_)
+        | SccpNativeReadError::DecodeResource(_)
+        | SccpNativeReadError::Source(NativeCommitCertificateReadErrorV1::Allocation)
+        | SccpNativeReadError::CertifiedResult(CertifiedResultError::Body(
+            CommitmentError::Resource(_),
+        ))
+        | SccpNativeReadError::History(iroha_core::state::CommittedOutcomeReadError::Execution(
+            iroha_core::execution_attempt::ExecutionAttemptError::Deferred(_),
+        )) => true,
+        SccpNativeReadError::Source(NativeCommitCertificateReadErrorV1::Frame(frame)) => {
+            frame.decode_resource_error().is_some()
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn source_error(error: &SccpNativeReadError) -> Response {
+    use iroha_core::sumeragi::finality::NativeCommitCertificateReadErrorV1;
     // Only an original publishing/reader owner with a release source is transient.
     // Keep the one-shot acquisition and all permanent source classifications intact.
     if matches!(
@@ -335,22 +362,10 @@ pub(super) fn source_error(error: &SccpNativeReadError) -> Response {
         | SccpNativeReadError::Source(NativeCommitCertificateReadErrorV1::Deadline) => {
             (StatusCode::REQUEST_TIMEOUT, "request_timeout")
         }
-        SccpNativeReadError::Allocation(_)
-        | SccpNativeReadError::PhysicalAllocation
-        | SccpNativeReadError::PairingAllocation(_)
-        | SccpNativeReadError::DecodeResource(_)
-        | SccpNativeReadError::Source(NativeCommitCertificateReadErrorV1::Allocation)
-        | SccpNativeReadError::CertifiedResult(CertifiedResultError::Body(
-            CommitmentError::Resource(_),
-        )) => (StatusCode::SERVICE_UNAVAILABLE, "sccp_capacity"),
-        SccpNativeReadError::History(iroha_core::state::CommittedOutcomeReadError::Execution(
-            iroha_core::execution_attempt::ExecutionAttemptError::Deferred(_),
-        )) => (StatusCode::SERVICE_UNAVAILABLE, "sccp_capacity"),
-        SccpNativeReadError::Source(NativeCommitCertificateReadErrorV1::Frame(frame))
-            if frame.decode_resource_error().is_some() =>
-        {
+        SccpNativeReadError::PhysicalAllocation | SccpNativeReadError::PairingAllocation(_) => {
             (StatusCode::SERVICE_UNAVAILABLE, "sccp_capacity")
         }
+        error if refused_by_grant(error) => (StatusCode::SERVICE_UNAVAILABLE, "sccp_capacity"),
         // No local source failure or unimplemented source is evidence of pruning or absence.
         _ => (StatusCode::SERVICE_UNAVAILABLE, "sccp_unavailable"),
     };
@@ -479,22 +494,64 @@ async fn serve(
     let key = crate::rate_limit_key(&headers, Some(remote.ip()), route.path(), principal);
     crate::rate_limit_requests_with_cost(&app, &key, crate::FINALITY_HEAVY_QUERY_RATE_COST).await?;
     let mut admission = crate::acquire_query_admission(app.as_ref(), true).await?;
+    let inherited = admission.fanout_memory.is_some();
     if let Some(response) = admit_memory(&app, selection, &mut admission)? {
         return Ok(response);
     }
+    let (mut prepared, refused) =
+        produce(&app, selection, deadline, &headers, format, admission).await?;
+    if refused && !inherited && selection.needs_exact_block() {
+        // The ordinary grant cannot hold the frame of a large block. Read it once more under
+        // the grant of the native finality routes, which holds any legal block. The first
+        // grant is already released: the larger one can fill the whole pool.
+        drop(prepared);
+        let queue_deadline = tokio::time::Instant::now()
+            + crate::query_admission_remaining(&app)
+                .min(deadline.saturating_duration_since(Instant::now()));
+        let admission = crate::acquire_query_admission(app.as_ref(), true).await?;
+        let admission =
+            match crate::acquire_finite_finality_memory(&app, admission, queue_deadline).await {
+                Ok(admission) => admission,
+                Err(response) => return Ok(response),
+            };
+        (prepared, _) = produce(&app, selection, deadline, &headers, format, admission).await?;
+    }
+    crate::enforce_proof_egress(
+        app.as_ref(),
+        &headers,
+        Some(remote.ip()),
+        route.stable_route_id(),
+        u64::try_from(prepared.bytes).map_err(|_| native_projection_response::capacity())?,
+        true,
+    )
+    .await?;
+    Ok(prepared.response)
+}
+
+/// Read and encode one selection under `admission`, which is released before this returns.
+/// The flag says that a limit of that grant refused the read. It also marks the grant itself,
+/// so that the routed-read middleware serves its own routes again with the next larger one.
+async fn produce(
+    app: &SharedAppState,
+    selection: Selection,
+    deadline: Instant,
+    headers: &HeaderMap,
+    format: ResponseFormat,
+    admission: crate::QueryAdmissionPermit,
+) -> Result<(PreparedResponse, bool), Error> {
     let owner = HistoryProducerOwner::from_admission(&admission)?;
     let state = app.state.clone();
     let maximum = app
         .torii_proxy_max_response_bytes
         .min(owner.response_bytes());
     let request_headers = headers.clone();
-    let prepared = crate::finality_interval::run_with_stop(admission, owner, move |owner, stop| {
+    crate::finality_interval::run_with_stop(admission, owner, move |owner, stop| {
         let control = SccpNativeReadControl {
             deadline,
             stop: &stop,
         };
         if let Some(response) = stopped(control, format) {
-            return Ok(response);
+            return Ok((response, false));
         }
         let output = owner.scope(|| {
             read::with_state_view(&state, control, |view| {
@@ -626,27 +683,21 @@ async fn serve(
             })
         });
         if let Some(response) = stopped(control, format) {
-            return Ok(response);
+            return Ok((response, false));
         }
         match output {
-            Ok(response) => response,
-            Err(error) => Ok(PreparedResponse {
-                response: source_error(&(error)),
-                bytes: 0,
-            }),
+            Ok(response) => Ok((response?, false)),
+            Err(error) => {
+                let refused = refused_by_grant(&error);
+                if refused {
+                    owner.note_owner_limit_refused();
+                }
+                let response = source_error(&error);
+                Ok((PreparedResponse { response, bytes: 0 }, refused))
+            }
         }
     })
-    .await?;
-    crate::enforce_proof_egress(
-        app.as_ref(),
-        &headers,
-        Some(remote.ip()),
-        route.stable_route_id(),
-        u64::try_from(prepared.bytes).map_err(|_| native_projection_response::capacity())?,
-        true,
-    )
-    .await?;
-    Ok(prepared.response)
+    .await
 }
 
 /// Original current-generation collateral under the admitted request.

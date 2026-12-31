@@ -14022,29 +14022,103 @@ seiyaku PrivilegedBinding { permission CanAdministerContract;
         assert_eq!(materialized.spends, spends);
         assert!(host.completed_axt.is_empty());
     }
-    #[test]
-    fn axt_spends_keep_the_original_contract_through_nested_rollback_and_apply() {
-        let (descriptor, spends) = signed_axt_fixture();
+    fn axt_contract_authorization(
+        spend: &AxtAnchoredSpendV1,
+    ) -> ContractEntrypointAuthorizationSnapshot {
         let sender = ALICE_ID.clone();
         let address = ContractAddress::derive(
-            &spends[0].authorization.anchor.network_id,
+            &spend.authorization.anchor.network_id,
             &sender,
             14,
             DataSpaceId::UNIVERSAL,
         )
         .unwrap();
-        let root = ContractEntrypointAuthorizationSnapshot::new(
-            sender.clone(),
+        ContractEntrypointAuthorizationSnapshot::new(
+            sender,
             "pay".to_owned(),
             iroha_data_model::smart_contract::manifest::EntrypointAuthorizationV1::Anyone,
             &crate::smartcontracts::code::BoundContractIdentity {
                 lifecycle_revision: 1,
-                contract_address: address.clone(),
+                contract_address: address,
                 contract_alias: None,
                 contract_alias_binding: None,
                 code_hash: Hash::new(b"AXT issuer contract"),
             },
-        );
+        )
+    }
+
+    #[test]
+    fn refused_anchored_pair_preserves_the_spend_prefix_and_output_budget() {
+        use iroha_data_model::nexus::AxtAnchoredSpendPairV1;
+
+        let (descriptor, spends) = signed_axt_fixture();
+        let root = axt_contract_authorization(&spends[0]);
+        let mut host = CoreHost::new(ALICE_ID.clone());
+        host.restrict_output_limits(HostOutputLimits::new(4, u64::MAX));
+        host.bind_contract_runtime_context(root.contract_address.subject_id(), root.clone());
+        let mut vm = IVM::new(1_000_000);
+        begin_axt_envelope(&mut host, &mut vm, &descriptor);
+
+        // The transport is structurally valid. Only the first spend belongs
+        // to the open descriptor. Source evidence is opaque until State admission.
+        let mut first = spends[0].clone();
+        first.source_evidence = vec![1];
+        let mut second = first.clone();
+        second.draft.source_occurrence.delta_index += 1;
+        second.draft.source_occurrence.pair_ordinal += 1;
+        second.authorization.nonce = spends[1].authorization.nonce;
+        second.draft.handle.axt_binding = AxtBinding::new([0; 32]);
+        let pair = AxtAnchoredSpendPairV1::from_spends(&[first, second]).unwrap();
+        let ptr = store_tlv(&mut vm, PointerType::Blob, &norito_blob(&pair));
+        for (index, spend) in spends.iter().enumerate() {
+            let before = (host.retained_output_items(), host.retained_output_bytes());
+            vm.set_register(10, ptr);
+            assert!(matches!(
+                host.handle_axt_stage_anchored_pair(&vm),
+                Err(ivm::VMError::Trap(VmTrap::PermissionDenied))
+            ));
+            assert_eq!(host.axt_state.as_ref().unwrap().spends(), &spends[..index]);
+            assert_eq!(
+                host.axt_spend_authorization.as_deref(),
+                (index > 0).then_some(&root)
+            );
+            assert_eq!(
+                (host.retained_output_items(), host.retained_output_bytes()),
+                before
+            );
+            assert!(host.output_budget_violation().is_none());
+
+            let good = store_tlv(
+                &mut vm,
+                PointerType::AxtAnchoredSpendV1,
+                &norito_blob(spend),
+            );
+            vm.set_register(10, good);
+            host.syscall(ivm_sys::SYSCALL_AXT_STAGE_ANCHORED_SPEND, &mut vm)
+                .unwrap();
+            assert_eq!(host.retained_output_items(), before.0 + 1);
+            assert!(host.retained_output_bytes() > before.1);
+        }
+        // An actual budget refusal takes precedence and still blocks export.
+        vm.set_register(10, ptr);
+        assert!(host.handle_axt_stage_anchored_pair(&vm).is_err());
+        assert_eq!(host.axt_state.as_ref().unwrap().spends(), spends);
+        assert!(matches!(
+            host.output_budget_violation(),
+            Some(HostOutputBudgetViolation::ItemCount {
+                attempted: 5,
+                limit: 4
+            })
+        ));
+        assert!(host.take_execution_artifacts(None).is_err());
+    }
+
+    #[test]
+    fn axt_spends_keep_the_original_contract_through_nested_rollback_and_apply() {
+        let (descriptor, spends) = signed_axt_fixture();
+        let sender = ALICE_ID.clone();
+        let root = axt_contract_authorization(&spends[0]);
+        let address = &root.contract_address;
         let mut host = CoreHost::new(sender.clone());
         let mut vm = IVM::new(1_000_000);
         host.bind_contract_runtime_context(address.subject_id(), root.clone());

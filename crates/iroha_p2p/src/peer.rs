@@ -4721,7 +4721,7 @@ mod run {
     mod tests {
         use super::*;
         use crate::Priority;
-        use iroha_crypto::encryption::ChaCha20Poly1305;
+        use iroha_crypto::encryption::Aes256Gcm;
         use iroha_model_base::peer::Peer;
         use norito::codec::{Decode, Encode};
         use std::{sync::Arc, time::Duration};
@@ -4774,7 +4774,7 @@ mod run {
             let (service_tx, mut service_rx) = mpsc::channel::<ServiceMessage<Dummy>>(2);
             let authentication_deadline = PreauthDeadline::from_now(Duration::from_secs(35))
                 .expect("authentication deadline");
-            let task = tokio::spawn(run::<Dummy, ChaCha20Poly1305, _>(RunPeerArgs {
+            let task = tokio::spawn(run::<Dummy, Aes256Gcm, _>(RunPeerArgs {
                 peer: PendingHandshake,
                 service_message_sender: service_tx,
                 idle_timeout: Duration::from_secs(300),

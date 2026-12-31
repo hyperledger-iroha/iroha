@@ -44,6 +44,11 @@ pub const META_TAIKAI_INGEST_LATENCY_MS: &str = "taikai.instrumentation.ingest_l
 pub const META_TAIKAI_LIVE_EDGE_DRIFT_MS: &str = "taikai.instrumentation.live_edge_drift_ms";
 /// Canonical `taikai.instrumentation.ingest_node_id` metadata key.
 pub const META_TAIKAI_INGEST_NODE_ID: &str = "taikai.instrumentation.ingest_node_id";
+/// Public metadata key with the raw CMAF initialization segment of a rendition.
+/// The envelope carries it, so the publisher's segment signature covers it.
+pub const META_TAIKAI_INIT_SEGMENT: &str = "taikai.init_segment";
+/// Largest CMAF initialization segment that one fragment may carry.
+pub const MAX_INIT_SEGMENT_BYTES: usize = 64 * 1024;
 /// Canonical `taikai.ssm` metadata key.
 pub const META_TAIKAI_SSM: &str = "taikai.ssm";
 /// Canonical `taikai.trm` metadata key.

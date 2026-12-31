@@ -3321,12 +3321,60 @@ mod named_host_session_tests {
     use super::*;
 
     #[test]
+    fn private_test_helpers_require_proof_in_each_host_profile() {
+        for host_policy in [
+            crate::SyscallPolicy::AbiV1,
+            crate::SyscallPolicy::AbiV1RuntimeLifecycle,
+            crate::SyscallPolicy::AbiV1AxtPair,
+        ] {
+            let session = CompilerSession::new(CompilerOptions {
+                mode: CompilerMode::Test,
+                host_policy,
+                ..CompilerOptions::default()
+            });
+            let target = TestSourceUnit {
+                source_name: "helpers.ko".to_owned(),
+                source: "seiyaku Helpers {
+                    fn active() -> bool ensures(result) { true }
+                    #[test] fn smoke() { test::assert(active()); }
+                }"
+                .to_owned(),
+            };
+            // There is no public entrypoint to trigger a second verification pass.
+            let valid = session.build_test_sources(&target, &[]).unwrap();
+            assert!(valid.runtime.is_none());
+            let refuted = TestSourceUnit {
+                source: target.source.replace("{ true }", "{ false }"),
+                ..target.clone()
+            };
+            let error = session.build_test_sources(&refuted, &[]).unwrap_err();
+            let reason = error.render_human();
+            assert!(
+                reason.contains("E_VERIFY_REFUTED"),
+                "{host_policy:?}: {reason}"
+            );
+
+            let coverage = session.with_verification(VerificationOptions {
+                require_coverage: true,
+                ..VerificationOptions::default()
+            });
+            let error = coverage.build_test_sources(&target, &[]).unwrap_err();
+            let reason = error.render_human();
+            assert!(
+                reason.contains("full coverage"),
+                "{host_policy:?}: {reason}"
+            );
+        }
+    }
+
+    #[test]
     fn test_frontends_check_the_production_projection_in_each_host_profile() {
         use crate::linker::{ModuleBuildGraph, SourceLinkRequest, SourceModuleUnit};
 
         for policy in [
             crate::SyscallPolicy::AbiV1,
             crate::SyscallPolicy::AbiV1RuntimeLifecycle,
+            crate::SyscallPolicy::AbiV1AxtPair,
         ] {
             let options = CompilerOptions {
                 mode: CompilerMode::Test,
@@ -3400,6 +3448,7 @@ mod named_host_session_tests {
     fn test_runtime_uses_requested_coverage_and_compares_the_deployable_image() {
         for policy in [
             crate::SyscallPolicy::AbiV1RuntimeLifecycle,
+            crate::SyscallPolicy::AbiV1AxtPair,
             crate::SyscallPolicy::AbiV1,
         ] {
             let session = CompilerSession::new(CompilerOptions {

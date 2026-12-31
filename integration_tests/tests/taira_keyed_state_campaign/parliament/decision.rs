@@ -471,8 +471,9 @@ fn row_read_backoff(error: &iroha::Error, round: u32) -> Option<Duration> {
     (delay <= Duration::from_secs(10)).then_some(delay)
 }
 
-/// Torii proves rows only at its current execution tip. Acquire all four original batches
-/// before walking the signed history; a tip overtaken during acquisition gets a fresh cut.
+/// Torii proves rows only at its present execution tip and a few heights before it. Acquire all
+/// four original batches before walking the signed history; a height that a validator no longer
+/// serves gets a fresh cut.
 pub(super) fn current_rows(
     fixture: &Fixture,
     selectors: &[StateKeyV1],

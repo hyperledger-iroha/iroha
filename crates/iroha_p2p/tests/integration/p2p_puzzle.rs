@@ -69,7 +69,7 @@ fn config(addr: iroha_primitives::addr::SocketAddr, handshake: ActualSoranetHand
         p2p_queue_cap_low: core::num::NonZeroUsize::new(1024).unwrap(),
         p2p_post_queue_cap: core::num::NonZeroUsize::new(256).unwrap(),
         // `max_frame_bytes` is the encrypted ceiling, while topic caps are
-        // plaintext. Reserve the fixed ChaCha20-Poly1305 nonce and tag.
+        // plaintext. Reserve the fixed AES-256-GCM nonce and tag.
         max_frame_bytes: 1_048_576 + DEFAULT_AEAD_FRAME_OVERHEAD_BYTES,
         ..super::test_network_config(
             addr,

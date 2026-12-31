@@ -543,7 +543,6 @@ GATE_METADATA_FIELDS: dict[str, frozenset[str]] = {
             "metric_count_values",
             "metrics",
             "valid_checkpoint_digests",
-            "valid_kubo_ingress_binding_digests",
             "valid_policy_digests",
             "valid_public_head_cids",
             "valid_receiver_policy_digests",
@@ -726,7 +725,6 @@ PAYLOAD_FREE_SUMMARY_HEX_LIST_METADATA_FIELDS = frozenset(
         "valid_failure_bundle_digests",
         "valid_governance_archive_handoff_digests",
         "valid_handoff_digests",
-        "valid_kubo_ingress_binding_digests",
         "valid_notification_manifest_digests",
         "valid_policy_digests",
         "valid_pop_snapshot_digests",
@@ -956,7 +954,6 @@ PAYLOAD_FREE_SUMMARY_FINGERPRINT_HEX_LIST_BINDINGS = {
         "governance_archive_handoff_digest_hex"
     ),
     "valid_handoff_digests": "handoff_digest_hex",
-    "valid_kubo_ingress_binding_digests": "kubo_ingress_binding_digest_hex",
     "valid_notification_manifest_digests": "manifest_body_blake3_hex",
     "valid_policy_digests": "policy_digest_hex",
     "valid_pop_snapshot_digests": "pop_snapshot_digest_hex",
@@ -1010,9 +1007,6 @@ PAYLOAD_FREE_SUMMARY_FINGERPRINT_HEX_LIST_SOURCE_KINDS = {
     ("gateway_load", "valid_staging_report_digests"): ("staging_load",),
     ("gateway_load", "valid_suite_report_digests"): ("local_conformance",),
     ("governance_dag", "valid_checkpoint_digests"): ("operator_recovery",),
-    ("governance_dag", "valid_kubo_ingress_binding_digests"): (
-        "publisher_service",
-    ),
     ("governance_dag", "valid_policy_digests"): ("publisher_service",),
     ("governance_dag", "valid_public_head_cids"): ("publisher_service",),
     ("governance_dag", "valid_receiver_policy_digests"): ("publisher_service",),

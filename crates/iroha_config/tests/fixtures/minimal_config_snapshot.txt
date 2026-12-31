@@ -533,8 +533,11 @@ Root {
             replay_cache_max_sequence_lag: 4096,
             replay_cache_store_dir: "./storage/da_replay",
             manifest_store_dir: "./storage/da_manifests",
-            source_storage_budget_bytes: 4294967296,
+            source_storage_budget_bytes: 34359738368,
+            stream_storage_budget_bytes: 6442450944,
+            stream_idle_secs: 86400,
             max_concurrent_compute_jobs: 1,
+            max_queued_compute_jobs: 16,
             spool_queue_capacity: 1024,
             spool_batch_max: 32,
             governance_metadata_key: [REDACTED; 0 configured],
@@ -552,8 +555,8 @@ Root {
                 },
                 overrides: {
                     TaikaiSegment: RetentionPolicy {
-                        hot_retention_secs: 86400,
-                        cold_retention_secs: 1209600,
+                        hot_retention_secs: 3600,
+                        cold_retention_secs: 3600,
                         required_replicas: 5,
                         storage_class: Hot,
                         governance_tag: GovernanceTag(
@@ -581,8 +584,8 @@ Root {
                 },
                 taikai_availability: {
                     Hot: RetentionPolicy {
-                        hot_retention_secs: 86400,
-                        cold_retention_secs: 1209600,
+                        hot_retention_secs: 3600,
+                        cold_retention_secs: 3600,
                         required_replicas: 5,
                         storage_class: Hot,
                         governance_tag: GovernanceTag(

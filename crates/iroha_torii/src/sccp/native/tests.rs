@@ -966,6 +966,144 @@ async fn anchor_admission_funds_a_complete_scan_without_replacing_inherited_limi
     assert!(constrained.fanout_memory.is_none());
 }
 
+async fn response_code(response: Response) -> String {
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let error: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
+    error
+        .get("code")
+        .and_then(norito::json::Value::as_str)
+        .unwrap()
+        .to_owned()
+}
+
+/// The smallest routed-read grant is below the fixed scratch of the certificate reader. The
+/// middleware must see that refusal, or no message or control proof is ever served.
+#[tokio::test]
+async fn a_routed_proof_refused_by_the_smallest_grant_is_read_again_with_a_larger_one() {
+    use std::sync::{Arc, Mutex};
+    use tower::ServiceExt as _;
+
+    let (app, mut chain) = genesis_finality_app();
+    chain.commit(Vec::new());
+    let available = app.query_fanout_inflight.available_permits();
+    let remote: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+    for descriptor in [sccp::MESSAGE_PROOF, sccp::CONTROL_PROOF] {
+        let grants = Arc::new(Mutex::new(Vec::new()));
+        let (seen, state) = (Arc::clone(&grants), app.clone());
+        let router = axum::Router::new()
+            .route(
+                descriptor.path(),
+                axum::routing::get(move || {
+                    let (seen, state) = (Arc::clone(&seen), state.clone());
+                    async move {
+                        let owner = HistoryProducerOwner::current().unwrap();
+                        seen.lock()
+                            .unwrap()
+                            .push(owner.cold_frames().limit_bytes());
+                        drop(owner);
+                        // The same certificate read as in a proof, without a stored message.
+                        serve(
+                            state,
+                            Selection::Finality(NonZeroU64::new(2)),
+                            Instant::now() + Duration::from_secs(30),
+                            HeaderMap::new(),
+                            remote,
+                        )
+                        .await
+                    }
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                app.clone(),
+                crate::enforce_app_routed_read_http_admission,
+            ))
+            .layer(axum::middleware::from_fn(
+                move |mut request: axum::extract::Request, next: axum::middleware::Next| async move {
+                    request
+                        .extensions_mut()
+                        .insert(crate::MatchedRouteMetadata::from_descriptor(descriptor));
+                    next.run(request).await
+                },
+            ));
+        let path = descriptor
+            .path()
+            .replace("{message_id}", &"01".repeat(32))
+            .replace("{network}", "ethereum")
+            .replace("{revision}", "1")
+            .replace("{control_nonce}", "1");
+        let request = axum::http::Request::builder()
+            .uri(path)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        // The chain has no active bridge, so a complete read ends in that refusal.
+        assert_eq!(response_code(response).await, "sccp_unavailable");
+        let grants = grants.lock().unwrap().clone();
+        assert_eq!(grants.len(), 2, "{grants:?}");
+        assert!(grants[0] < 1024 * 1024 && grants[1] > 1024 * 1024);
+        assert_eq!(app.query_fanout_inflight.available_permits(), available);
+    }
+}
+
+/// A handoff is proven only by the last block of its generation, so a certificate too large
+/// for the ordinary grant is read under the grant of the native finality routes.
+#[tokio::test]
+async fn a_certificate_beyond_the_ordinary_grant_is_read_with_the_finality_grant() {
+    let (mut app, mut chain) = genesis_finality_app();
+    chain.commit(Vec::new());
+    let ordinary = 20_000_000;
+    let finality = {
+        let fixture = std::sync::Arc::get_mut(&mut app).unwrap();
+        fixture.query_fanout_working_set_bytes = ordinary;
+        fixture.finality_working_set_bytes
+    };
+    let read = |app: SharedAppState| async move {
+        let response = handler_finality(
+            State(app),
+            Path("2".into()),
+            Extension(RouteExecutionDeadline(
+                Instant::now() + Duration::from_secs(30),
+            )),
+            HeaderMap::new(),
+            ConnectInfo("127.0.0.1:1234".parse().unwrap()),
+        );
+        // A capacity refusal is encoded in the format negotiated for the request.
+        let response = crate::utils::with_current_response_format(ResponseFormat::Json, response)
+            .await
+            .unwrap();
+        (response.status(), response_code(response).await)
+    };
+    let available = app.query_fanout_inflight.available_permits();
+    assert_eq!(
+        read(app.clone()).await,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "sccp_unavailable".to_owned()
+        )
+    );
+    assert_eq!(app.query_fanout_inflight.available_permits(), available);
+
+    // An operator's smaller finality ceiling still refuses.
+    assert!(finality > ordinary);
+    std::sync::Arc::get_mut(&mut app)
+        .unwrap()
+        .finality_working_set_bytes = ordinary;
+    let (status, code) = read(app.clone()).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{code}");
+    assert_eq!(app.query_fanout_inflight.available_permits(), available);
+
+    for (selection, exact) in [
+        (Selection::Finality(None), true),
+        (Selection::Rotations { after: 1, limit: 1 }, true),
+        (Selection::Committee(None), false),
+        (Selection::Capabilities, false),
+    ] {
+        assert_eq!(selection.needs_exact_block(), exact, "{selection:?}");
+    }
+}
+
 #[tokio::test]
 async fn latest_genesis_finality_is_unavailable_and_never_cacheable() {
     let (app, _chain) = genesis_finality_app();
@@ -1195,6 +1333,11 @@ async fn permanent_state_and_source_refusals_retain_their_original_mapping() {
             "sccp_capacity",
         ),
     ] {
+        // Only the request's own limit is worth another read with a larger grant.
+        assert_eq!(
+            refused_by_grant(&error),
+            matches!(error, SccpNativeReadError::Source(_))
+        );
         let actual = source_error(&error);
         let expected =
             super::super::error(StatusCode::SERVICE_UNAVAILABLE, code, error.to_string());

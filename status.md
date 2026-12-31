@@ -235,7 +235,7 @@ ignores. Concurrent initialization retries transient metadata inspection
 on the same directory handle. The Node CLI passes 22 tests and the pin
 workflows pass 17. The SORA CARS release case still needs its distribution
 and native package. The [December checks](docs/validation/windows_native.md#december-2026-component-checks)
-also cover the complete Linux Node library and both real Kubo tests.
+also cover the complete Linux Node library.
 Linux passes the complete orchestrator library and CLI suite and selected
 CLI, Core, Torii, daemon and telemetry filesystem consumers. Core's pipeline
 fixtures now capture runtime consent from a founded State; its repaired selected

@@ -2381,18 +2381,6 @@ impl GovernanceDagBrokerRequestAuthenticator {
         }
         Ok(qualification)
     }
-    fn expected_scope(&self) -> Result<sorafs_node::GovernanceDagAuthenticationScope, BrokerError> {
-        if self.binding.slot == IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator.wire_id()
-        {
-            Ok(sorafs_node::GovernanceDagAuthenticationScope::Ipfs)
-        } else if self.binding.slot
-            == IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator.wire_id()
-        {
-            Ok(sorafs_node::GovernanceDagAuthenticationScope::SignedHead)
-        } else {
-            Err(BrokerError::BindingMismatch)
-        }
-    }
 }
 impl sorafs_node::GovernanceDagRequestAuthenticator for GovernanceDagBrokerRequestAuthenticator {
     fn handle(&self) -> &str {
@@ -2408,12 +2396,9 @@ impl sorafs_node::GovernanceDagRequestAuthenticator for GovernanceDagBrokerReque
         &self,
         request: &sorafs_node::GovernanceDagCanonicalRequestV1,
     ) -> Result<sorafs_node::GovernanceDagRequestAuthenticationEnvelopeV1, String> {
-        if self.expected_scope().map_err(redacted_provider_error)? != request.scope()
-            || self.ingress_binding.scope() != request.scope()
+        if self.ingress_binding.scope() != request.scope()
+            || request.body_length() > self.ingress_binding.max_body_bytes()
         {
-            return Err(ERROR_REJECTED.to_owned());
-        }
-        if request.body_length() > self.ingress_binding.max_body_bytes() {
             return Err(ERROR_REJECTED.to_owned());
         }
         let qualification = self

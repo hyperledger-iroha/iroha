@@ -580,6 +580,8 @@ torii_da_chunking_seconds	torii_da_chunking_seconds	DA chunking and erasure codi
 torii_da_spool_batches_total	torii_da_spool_batches_total	DA spool worker batch outcomes	registered
 torii_da_spool_artifacts_total	torii_da_spool_artifacts_total	DA spool worker artifact outcomes by artifact kind	registered
 torii_da_spool_queue_depth	torii_da_spool_queue_depth	Current number of DA spool batches waiting for disk persistence	registered
+torii_da_custody_used	torii_da_custody_used	Storage and paid streams that retained DA media occupies on this node, by resource	registered
+torii_da_custody_limit	torii_da_custody_limit	Configured limits of `torii_da_custody_used`, by resource	registered
 torii_da_spool_batch_write_ms	torii_da_spool_batch_write_ms	DA spool worker batch disk-write duration in milliseconds	registered
 da_shard_cursor_events_total	da_shard_cursor_events_total	DA shard cursor events grouped by outcome, lane, and shard	registered
 da_shard_cursor_height	da_shard_cursor_height	Latest block height recorded per DA shard cursor entry	registered

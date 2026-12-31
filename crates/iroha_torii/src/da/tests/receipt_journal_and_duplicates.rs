@@ -943,11 +943,7 @@ fn duplicate_da_ingest_reuses_durable_artifacts_after_timestamp_retry() {
         &chunk_store,
         canonical.as_slice(),
         (&manifest.manifest, manifest.manifest_hash.as_bytes()),
-        (
-            1_701_000_999,
-            0,
-            iroha_config::parameters::defaults::torii::DA_SOURCE_STORAGE_BUDGET_BYTES.get(),
-        ),
+        (1_701_000_999, 0, source_budget(u64::MAX)),
         || Ok(()),
     )
     .expect("retain duplicate fixture source");
@@ -1111,6 +1107,9 @@ fn bound_manifest(
     let mut request = bound_sample_request();
     request.blob_class = blob_class;
     request.sequence = sequence;
+    if blob_class == BlobClass::TaikaiSegment {
+        request.metadata.items.push(sample_stream_transaction());
+    }
     resign_sample_request(&mut request);
     super::replay_manifest_and_metrics::manifest_for_signed_request(request)
 }
@@ -1208,11 +1207,7 @@ fn duplicate_retry_finalizes_only_after_exact_pin_scope_signature() {
         &store,
         canonical.as_slice(),
         (&manifest.manifest, manifest.manifest_hash.as_bytes()),
-        (
-            receipt.queued_at_unix,
-            0,
-            iroha_config::parameters::defaults::torii::DA_SOURCE_STORAGE_BUDGET_BYTES.get(),
-        ),
+        (receipt.queued_at_unix, 0, source_budget(u64::MAX)),
         || Ok(()),
     )
     .unwrap();
@@ -1286,6 +1281,18 @@ fn duplicate_retry_finalizes_only_after_exact_pin_scope_signature() {
         ErrorKind::NotFound
     );
     fs::rename(held, file).unwrap();
+    // An upload stores its manifest before it can publish.
+    persistence::persist_manifest_for_sorafs(
+        temp_dir.path(),
+        &manifest.encoded,
+        request.lane_id,
+        request.epoch,
+        sequence,
+        &manifest.storage_ticket,
+        &manifest.fingerprint,
+    )
+    .unwrap()
+    .unwrap();
     let pending = verified_artifacts();
     let (finalized_artifacts, finalized) = finalize_duplicate_da_pin_intent(
         temp_dir.path(),
@@ -1326,8 +1333,7 @@ fn duplicate_retry_finalizes_only_after_exact_pin_scope_signature() {
     );
     let publish = || {
         taikai_ingest::publish_segment(
-            temp_dir.path(),
-            stream,
+            &mut taikai_ingest::stream_guard(temp_dir.path(), &stream.alias_binding()).unwrap(),
             finalized_artifacts.pin_intent.as_ref().unwrap(),
             &request.metadata,
             (&crate::routing::MaybeTelemetry::disabled(), "test"),
@@ -1398,11 +1404,7 @@ fn finalization_never_verifies_the_authenticated_witnesses_again() {
         &store,
         canonical.as_slice(),
         (&manifest.manifest, manifest.manifest_hash.as_bytes()),
-        (
-            receipt.queued_at_unix,
-            0,
-            iroha_config::parameters::defaults::torii::DA_SOURCE_STORAGE_BUDGET_BYTES.get(),
-        ),
+        (receipt.queued_at_unix, 0, source_budget(u64::MAX)),
         || Ok(()),
     )
     .unwrap();
@@ -1561,11 +1563,7 @@ fn a_stored_pin_its_owner_rule_refuses_is_released_so_a_corrected_retry_finalize
         &store,
         canonical.as_slice(),
         (&manifest.manifest, manifest.manifest_hash.as_bytes()),
-        (
-            receipt.queued_at_unix,
-            0,
-            iroha_config::parameters::defaults::torii::DA_SOURCE_STORAGE_BUDGET_BYTES.get(),
-        ),
+        (receipt.queued_at_unix, 0, source_budget(u64::MAX)),
         || Ok(()),
     )
     .unwrap();
@@ -1758,7 +1756,7 @@ fn persist_completed_duplicate_fixture(
         (
             manifest.manifest.issued_at_unix.max(1),
             0,
-            iroha_config::parameters::defaults::torii::DA_SOURCE_STORAGE_BUDGET_BYTES.get(),
+            source_budget(u64::MAX),
         ),
         || Ok(()),
     )
@@ -1968,7 +1966,31 @@ fn check_taikai_pin_recovery(checkpoint: bool) {
         &assignment,
     )
     .unwrap();
+    // Nothing is accepted yet. A publisher that returns after the retention sends the same
+    // request, and it gets a new assignment.
+    let policy = &request.retention_policy;
+    let expires = queued + policy.hot_retention_secs.max(policy.cold_retention_secs);
+    let load = |finalized| {
+        crate::da::ingest::keep_live_assignment(root, &request, assignment.clone(), finalized)
+            .unwrap()
+    };
+    assert_eq!(load(expires - 1), Some(assignment.clone()));
+    assert_eq!(load(expires), None);
+    let stored = || {
+        persistence::load_da_ingest_server_assignment(root, &request, operator.public_key())
+            .unwrap()
+    };
+    assert_eq!(stored(), None);
+    persistence::load_or_create_da_ingest_server_assignment(
+        root,
+        &request,
+        operator.public_key(),
+        &assignment,
+    )
+    .unwrap();
     let log = persist_completed_duplicate_fixture(root, &request, &manifest);
+    // A receipt fixes the assignment for good.
+    assert_eq!(load(expires), Some(assignment.clone()));
     taikai_ingest::persist_envelope(
         root,
         request.lane_id,
@@ -2030,7 +2052,11 @@ fn check_taikai_pin_recovery(checkpoint: bool) {
     };
     let ready = taikai_ready_path(root, &request, &manifest);
     let marker = root.join("taikai-published").join(ticket);
-    let recover = || taikai_ingest::recover_pending_lineages(root, &log);
+    let recover = || {
+        // One damaged stream never keeps the node from starting.
+        taikai_ingest::recover_pending_lineages(root, &log).unwrap();
+        taikai_ingest::recover_pin(root, stream, &log)
+    };
 
     // The replay epoch only identifies a prefix of the paid transaction.
     let mut other_hash = *stream.transaction_hash.as_ref();
@@ -2104,32 +2130,18 @@ fn check_taikai_pin_recovery(checkpoint: bool) {
     assert_eq!(fs::read(&ready).unwrap(), expected_ready);
     assert!(pending.entries(1).unwrap().is_empty());
 
+    check_replaced_reservation(root, &request, &store, &manifest, queued);
+
     // Finality can retire a source while the delivery marker is outstanding.
     // Recovery must keep the historical slot without reinstating custody.
     fs::remove_file(&ready).unwrap();
     stage();
-    let next = zero_sequence_manifest_context_for(BlobClass::NexusLaneSidecar);
-    let canonical = normalize_payload(&next.request).unwrap();
-    let chunks = build_chunk_store(&next.request, canonical.as_slice());
-    let finalized = queued + request.retention_policy.cold_retention_secs;
-    crate::da::source::retain(
-        root,
-        &next.request,
-        &chunks,
-        canonical.as_slice(),
-        (
-            &next.artifacts.manifest,
-            next.artifacts.manifest_hash.as_bytes(),
-        ),
-        (
-            finalized,
-            finalized,
-            iroha_config::parameters::defaults::torii::DA_SOURCE_STORAGE_BUDGET_BYTES.get(),
-        ),
-        || Ok(()),
-    )
-    .unwrap();
     let source = persistence::ticket_artifact_dir(root, &manifest.storage_ticket).join("source");
+    let finalized = expires;
+    let retire = |finalized| crate::da::source::retire_expired(root, finalized, 64).unwrap();
+    assert_eq!(retire(finalized - 1), (0, 0));
+    assert!(source.exists());
+    assert_eq!(retire(finalized), (1, 0));
     assert!(!source.exists() && !marker.exists());
     let envelope = spool.join(format!("taikai-envelope-{base}.norito"));
     fs::remove_file(&envelope).unwrap();
@@ -2152,6 +2164,236 @@ fn check_taikai_pin_recovery(checkpoint: bool) {
     .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidInput);
     assert!(pending.entries(1).unwrap().is_empty());
+    drop(log);
+    check_media_reclamation(root, &request, &manifest, finalized, checkpoint);
+}
+
+fn media_custody(
+    root: &Path,
+    request: &DaIngestRequest,
+    cursors: &Path,
+    anchored: bool,
+) -> crate::da::custody::MediaCustody {
+    let signer = checked_fixture_ed25519_keypair(0x6a).public_key().clone();
+    crate::da::custody::MediaCustody {
+        spool: root.to_path_buf(),
+        network_id: request.network_id,
+        receipt_log: Arc::new(
+            DaReceiptLog::open(
+                root.to_path_buf(),
+                Arc::new(ReplayCursorStore::open(cursors.to_path_buf()).unwrap()),
+                signer,
+            )
+            .unwrap(),
+        ),
+        replay_cache: Arc::new(ReplayCache::new(iroha_core::da::ReplayCacheConfig::new())),
+        lifecycle: Arc::new(parking_lot::Mutex::new(())),
+        stream_idle_secs: 60,
+        anchored,
+        shutdown: iroha_futures::supervisor::ShutdownSignal::new(),
+    }
+}
+
+/// A refused request can leave a reservation at a sequence that another ticket used later.
+/// Its expiry must not touch the published fragment.
+fn check_replaced_reservation(
+    root: &Path,
+    request: &DaIngestRequest,
+    store: &sorafs_car::ChunkStore,
+    manifest: &ManifestArtifacts,
+    queued: u64,
+) {
+    use crate::da::custody::Reclaimed;
+    let mut refused = manifest.manifest.clone();
+    refused.storage_ticket = StorageTicketId::new([0x5e; 32]);
+    refused.retention_policy.hot_retention_secs = 1;
+    refused.retention_policy.cold_retention_secs = 1;
+    crate::da::source::retain(
+        root,
+        request,
+        store,
+        &request.payload,
+        (&refused, &[5; 32]),
+        (queued, queued, source_budget(u64::MAX)),
+        || Ok(()),
+    )
+    .unwrap();
+    let files = || {
+        let mut files = BTreeMap::new();
+        let mut open = vec![root.to_path_buf()];
+        while let Some(directory) = open.pop() {
+            for entry in fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    open.push(path);
+                } else if !path.starts_with(root.join("source-quota")) {
+                    files.insert(path.clone(), fs::read(path).unwrap());
+                }
+            }
+        }
+        files
+    };
+    let mut before = files();
+    let left = hex::encode(refused.storage_ticket.as_bytes());
+    before.retain(|path, _| !path.to_string_lossy().contains(&left));
+    let cursors = tempdir().unwrap();
+    let custody = media_custody(root, request, cursors.path(), false);
+    assert_eq!(
+        custody
+            .sweep(refused.issued_at_unix.max(queued) + 1)
+            .unwrap(),
+        Reclaimed {
+            sources: 1,
+            fragments: 1,
+            ..Reclaimed::default()
+        }
+    );
+    assert_eq!(files(), before);
+    let lane_epoch = LaneEpoch::new(request.lane_id, request.epoch);
+    assert!(crate::da::floors::load(root, lane_epoch).unwrap().is_none());
+}
+
+/// Continue from a retired source: its evidence, floor and window leave in order.
+fn check_media_reclamation(
+    root: &Path,
+    request: &DaIngestRequest,
+    manifest: &ManifestArtifacts,
+    finalized: u64,
+    checkpoint: bool,
+) {
+    use crate::da::custody::Reclaimed;
+    let cursors = tempdir().unwrap();
+    let open = |anchored| media_custody(root, request, cursors.path(), anchored);
+    let lane_epoch = LaneEpoch::new(request.lane_id, request.epoch);
+    let ticket = hex::encode(manifest.storage_ticket.as_bytes());
+    let mentions = || {
+        let mut found = Vec::new();
+        let mut open = vec![root.to_path_buf()];
+        while let Some(directory) = open.pop() {
+            for entry in fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    open.push(path.clone());
+                }
+                if path.to_string_lossy().contains(&ticket) {
+                    found.push(path);
+                }
+            }
+        }
+        found
+    };
+    // The anchor has not acknowledged this fragment.
+    let waiting = Reclaimed {
+        postponed: 1,
+        ..Reclaimed::default()
+    };
+    assert_eq!(open(true).sweep(finalized).unwrap(), waiting);
+    if checkpoint {
+        // The fragment is acknowledged, but the routing checkpoint over it is not. Its
+        // request needs the record of every fragment.
+        let ready = taikai_ready_path(root, request, manifest);
+        let marker = fs::read(&ready).unwrap();
+        fs::remove_file(&ready).unwrap();
+        assert_eq!(open(true).sweep(finalized).unwrap(), waiting);
+        fs::write(&ready, marker).unwrap();
+    }
+    assert!(!mentions().is_empty());
+    // A process that stopped while it wrote the manifest left this beside it.
+    let directory = persistence::ticket_artifact_dir(root, &manifest.storage_ticket);
+    fs::write(
+        directory.join(".manifest.norito.tmp-1-0000000000000000"),
+        b"half",
+    )
+    .unwrap();
+
+    let custody = open(false);
+    assert_eq!(custody.receipt_log.window_head(lane_epoch), Some(0));
+    let telemetry = crate::routing::MaybeTelemetry::for_tests();
+    let usage = || {
+        crate::da::custody::report_usage(&custody, source_budget(1 << 30), &telemetry).unwrap();
+        let mut found = Vec::new();
+        telemetry.with_metrics(|telemetry| {
+            let metrics = telemetry.metrics();
+            for gauge in [
+                &metrics.torii_da_custody_used,
+                &metrics.torii_da_custody_limit,
+            ] {
+                found.extend(
+                    ["paid_bytes", "paid_streams"]
+                        .map(|resource| gauge.with_label_values(&[resource]).get()),
+                );
+            }
+        });
+        found
+    };
+    let before = usage();
+    assert!(before[0] > 0 && before[1] == 1, "{before:?}");
+    assert_eq!(before[2], (1 << 30) / 4 * 3);
+    let free = telemetry
+        .with_metrics(|telemetry| {
+            let metrics = telemetry.metrics();
+            [
+                &metrics.torii_da_custody_used,
+                &metrics.torii_da_custody_limit,
+            ]
+            .map(|gauge| gauge.with_label_values(&["free_space"]).get())
+        })
+        .unwrap();
+    assert_eq!(free[0], 2 << 30);
+    assert!(free[1] > 0, "free bytes of the file system");
+    if !checkpoint {
+        // No checkpoint covers this fragment yet, and a later one has to name it.
+        assert_eq!(custody.sweep(finalized).unwrap(), Reclaimed::default());
+        assert!(!mentions().is_empty());
+        // Nobody closes the window of a stream that has been idle for so long.
+        assert_eq!(
+            custody.sweep(finalized + custody.stream_idle_secs).unwrap(),
+            Reclaimed {
+                fragments: 1,
+                streams: 1,
+                ..Reclaimed::default()
+            }
+        );
+        assert_eq!(mentions(), Vec::<PathBuf>::new());
+        assert_eq!(usage()[0], 0);
+        assert_eq!(custody.receipt_log.window_head(lane_epoch), None);
+        return;
+    }
+    // A node that stops does not begin the work of a sweep.
+    let mut stopping = custody.clone();
+    stopping.shutdown = iroha_futures::supervisor::ShutdownSignal::new();
+    stopping.shutdown.send();
+    assert_eq!(stopping.sweep(finalized).unwrap(), Reclaimed::default());
+    assert!(!mentions().is_empty());
+    // A file that does not belong to the ledger holds nothing back.
+    let stray = root.join("source-quota/live/.DS_Store");
+    fs::write(&stray, b"finder").unwrap();
+    assert_eq!(
+        custody.sweep(finalized).unwrap(),
+        Reclaimed {
+            fragments: 1,
+            postponed: 1,
+            ..Reclaimed::default()
+        }
+    );
+    fs::remove_file(stray).unwrap();
+    assert_eq!(mentions(), Vec::<PathBuf>::new());
+    assert_eq!(usage()[0], 0, "expired media must return its whole charge");
+    let floor = crate::da::floors::load(root, lane_epoch).unwrap().unwrap();
+    assert_eq!((floor.sequence, floor.media), (1, 1));
+    assert_eq!(custody.receipt_log.window_head(lane_epoch), Some(0));
+
+    // A restart keeps the consumed sequence without its receipt.
+    drop(custody);
+    let custody = open(false);
+    assert_eq!(custody.receipt_log.window_head(lane_epoch), Some(0));
+    let idle = floor.deadline + custody.stream_idle_secs;
+    assert_eq!(custody.sweep(idle - 1).unwrap(), Reclaimed::default());
+    assert_eq!(custody.sweep(idle).unwrap().streams, 1);
+    assert_eq!(custody.receipt_log.window_head(lane_epoch), None);
+    assert!(crate::da::floors::load(root, lane_epoch).unwrap().is_none());
+    drop(custody);
+    assert_eq!(open(false).receipt_log.window_head(lane_epoch), None);
 }
 
 fn load_duplicate_da_artifacts_and_publish_taikai_ready(
@@ -2185,16 +2427,19 @@ fn load_duplicate_da_artifacts_and_publish_taikai_ready(
             .pin_intent
             .as_ref()
             .expect("finalized durable pin");
-        taikai_ingest::publish_segment(
-            spool_dir,
-            iroha_data_model::taikai::TaikaiStreamBindingV1::new(
-                iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"stream")),
-            ),
-            intent,
-            &request.metadata,
-            (&crate::routing::MaybeTelemetry::disabled(), "test"),
-        )
-        .map_err(|err| DuplicateDaArtifactsError::Internal(err.into()))?;
+        let stream = iroha_data_model::taikai::TaikaiStreamBindingV1::new(
+            iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"stream")),
+        );
+        taikai_ingest::stream_guard(spool_dir, &stream.alias_binding())
+            .and_then(|mut guard| {
+                taikai_ingest::publish_segment(
+                    &mut guard,
+                    intent,
+                    &request.metadata,
+                    (&crate::routing::MaybeTelemetry::disabled(), "test"),
+                )
+            })
+            .map_err(|err| DuplicateDaArtifactsError::Internal(err.into()))?;
     }
     Ok(artifacts)
 }

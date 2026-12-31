@@ -3,9 +3,18 @@
 
 #[path = "atomic_private_settlement_registered_expiry.rs"]
 mod expiry;
+#[path = "atomic_private_settlement_process_cuts.rs"]
+mod process_cuts;
+#[path = "atomic_private_settlement_registered_abort.rs"]
+mod sponsor_abort;
+#[path = "atomic_private_settlement_storage_loss.rs"]
+mod storage_loss;
 
 use super::*;
-use iroha_data_model::nexus::{PrivateSettlementNullifierKeyV1, PrivateSettlementOutputKeyV1};
+use iroha_data_model::{
+    nexus::{PrivateSettlementNullifierKeyV1, PrivateSettlementOutputKeyV1},
+    sumeragi_finality::WorldStateSnapshotV1,
+};
 
 const LOCKS: &str = "world.private_settlement_staged_locks";
 const NULLIFIERS: &str = "world.private_settlement_nullifiers";
@@ -44,6 +53,8 @@ enum Cut {
     Registered,
     Finalized,
     Expired,
+    /// Markers of bundles whose sponsor aborted them.
+    Aborted(usize),
 }
 
 fn require_effect_counts(rows: [usize; 5], cut: Cut) -> Result<()> {
@@ -53,12 +64,24 @@ fn require_effect_counts(rows: [usize; 5], cut: Cut) -> Result<()> {
         Cut::Registered => [17, 0, 0, 0, 0],
         Cut::Finalized => [0, 4, 6, 1, 0],
         Cut::Expired => [0; 5],
+        Cut::Aborted(markers) => [0, 0, 0, 0, markers],
     };
     ensure!(
         rows == expected,
         "unexpected lock, nullifier, output, receipt or abort counts {rows:?}"
     );
     Ok(())
+}
+
+/// Rows of each settlement effect table in one complete World snapshot.
+fn effect_counts(snapshot: &WorldStateSnapshotV1) -> [usize; 5] {
+    [LOCKS, NULLIFIERS, OUTPUTS, RECEIPTS, ABORTS].map(|field| {
+        snapshot
+            .entries
+            .iter()
+            .filter(|row| row.field_id == field)
+            .count()
+    })
 }
 
 fn require_live_retry(registered: u64, finalized: u64, tip: u64, expiry: u64) -> Result<()> {
@@ -114,8 +137,14 @@ fn restart_requires_one_complete_transition_and_a_live_next_height() -> Result<(
         (Cut::Registered, [17, 0, 0, 0, 0]),
         (Cut::Finalized, [0, 4, 6, 1, 0]),
         (Cut::Expired, [0; 5]),
+        (Cut::Aborted(2), [0, 0, 0, 0, 2]),
     ] {
-        for stage in [Cut::Registered, Cut::Finalized, Cut::Expired] {
+        for stage in [
+            Cut::Registered,
+            Cut::Finalized,
+            Cut::Expired,
+            Cut::Aborted(2),
+        ] {
             assert_eq!(require_effect_counts(rows, stage).is_ok(), stage == cut);
         }
         for i in 0..rows.len() {
@@ -212,13 +241,7 @@ fn check_registered_cut(
         let world = snapshot.authenticate(&block)?;
         if let Some(first) = root {
             ensure!(world.world_root() == first, "pool cuts disagree on World");
-            let counts = [LOCKS, NULLIFIERS, OUTPUTS, RECEIPTS, ABORTS].map(|field| {
-                snapshot
-                    .entries
-                    .iter()
-                    .filter(|row| row.field_id == field)
-                    .count()
-            });
+            let counts = effect_counts(snapshot);
             let cut = if receipt.is_some() {
                 Cut::Finalized
             } else if height > barrier.manifest.expiry_height {

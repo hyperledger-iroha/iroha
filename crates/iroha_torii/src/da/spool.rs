@@ -1,11 +1,13 @@
 //! Async DA spool batching for Torii ingest persistence.
 use super::ReceiptInsertOutcome;
 use crate::{panic_recovery, routing::MaybeTelemetry};
+use axum::http::StatusCode;
 use iroha_futures::supervisor::ShutdownSignal;
 use iroha_logger::warn;
 use iroha_panic_hook::catch_unwind_suppressed;
 use std::{
     any::Any,
+    io,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -17,6 +19,7 @@ const OUTCOME_OK: &str = "ok";
 const OUTCOME_PARTIAL_ERROR: &str = "partial_error";
 const OUTCOME_ERROR: &str = "error";
 const KIND_WORKER: &str = "worker";
+const KIND_FLUSH: &str = "flush";
 /// Result payload emitted by a DA spool action.
 #[derive(Debug)]
 pub enum DaSpoolActionOutput {
@@ -24,6 +27,8 @@ pub enum DaSpoolActionOutput {
     None,
     /// The action appended to the durable receipt log.
     ReceiptOutcome(ReceiptInsertOutcome),
+    /// The action refused the request, and the handler answers with this status.
+    Refused(StatusCode, String),
 }
 /// One synchronous persistence action executed by the DA spool worker.
 pub struct DaSpoolAction {
@@ -140,12 +145,35 @@ impl DaSpoolBatch {
     }
     /// Execute the batch synchronously on the current thread.
     pub(crate) fn execute_sync(self) -> DaSpoolBatchReport {
+        self.execute_with(|artifacts| {
+            iroha_fs::durable_commit(
+                || {
+                    artifacts();
+                    Ok(())
+                },
+                |error| error,
+            )
+        })
+    }
+    /// `commit` runs all artifact actions and returns once they are durable. One flush covers
+    /// them on Apple. The commit actions do not start when it fails.
+    fn execute_with(
+        self,
+        commit: impl FnOnce(&mut dyn FnMut()) -> io::Result<()>,
+    ) -> DaSpoolBatchReport {
         let started_at = Instant::now();
-        let mut action_reports: Vec<_> = self
-            .actions
-            .into_iter()
-            .map(DaSpoolAction::execute)
-            .collect();
+        let mut actions = self.actions.into_iter();
+        let mut action_reports = Vec::with_capacity(actions.len() + self.commit_actions.len());
+        let flushed =
+            commit(&mut || action_reports.extend(actions.by_ref().map(DaSpoolAction::execute)));
+        if let Err(error) = flushed {
+            action_reports.push(DaSpoolActionReport {
+                kind: KIND_FLUSH,
+                outcome: DaSpoolActionOutcome::Error,
+                error: Some(format!("failed to flush DA spool artifacts: {error}")),
+                output: None,
+            });
+        }
         if action_reports
             .iter()
             .all(|report| matches!(report.outcome, DaSpoolActionOutcome::Ok))
@@ -404,6 +432,11 @@ impl DaSpooler {
     pub(crate) fn queued_depth(&self) -> usize {
         self.depth.load(Ordering::Acquire)
     }
+    /// Return whether every queue slot is taken, so the next submission has to wait.
+    #[cfg(test)]
+    pub(crate) fn queue_is_full(&self) -> bool {
+        self.tx.capacity() == 0
+    }
     fn try_increment_depth(depth: &AtomicUsize) -> Option<usize> {
         depth
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
@@ -452,6 +485,55 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
         },
     };
+    #[test]
+    fn a_failed_flush_reports_an_error_and_starts_no_commit_action() {
+        let artifacts = Arc::new(AtomicUsize::new(0));
+        let commits = Arc::new(AtomicUsize::new(0));
+        let batch = || {
+            let mut batch = DaSpoolBatch::new();
+            for kind in ["manifest", "pin_scope"] {
+                let artifacts = Arc::clone(&artifacts);
+                batch.push(DaSpoolAction::new(kind, move || {
+                    artifacts.fetch_add(1, Ordering::SeqCst);
+                    Ok(DaSpoolActionOutput::None)
+                }));
+            }
+            let commits = Arc::clone(&commits);
+            batch.push_commit(DaSpoolAction::new("receipt_log", move || {
+                commits.fetch_add(1, Ordering::SeqCst);
+                Ok(DaSpoolActionOutput::None)
+            }));
+            batch
+        };
+        let failed = batch().execute_with(|artifacts| {
+            artifacts();
+            Err(io::Error::other("no space for the drive's cache"))
+        });
+        let kinds: Vec<_> = failed
+            .actions()
+            .iter()
+            .map(DaSpoolActionReport::kind)
+            .collect();
+        assert_eq!(kinds, ["manifest", "pin_scope", KIND_FLUSH]);
+        assert!(
+            failed.actions()[2]
+                .error()
+                .is_some_and(|error| error.contains("no space for the drive's cache"))
+        );
+        assert_eq!(failed.batch_outcome_label(), OUTCOME_PARTIAL_ERROR);
+        assert_eq!(artifacts.load(Ordering::SeqCst), 2);
+        assert_eq!(commits.load(Ordering::SeqCst), 0);
+
+        let written = batch().execute_sync();
+        let kinds: Vec<_> = written
+            .actions()
+            .iter()
+            .map(DaSpoolActionReport::kind)
+            .collect();
+        assert_eq!(kinds, ["manifest", "pin_scope", "receipt_log"]);
+        assert_eq!(written.batch_outcome_label(), OUTCOME_OK);
+        assert_eq!(commits.load(Ordering::SeqCst), 1);
+    }
     #[test]
     fn queue_depth_increment_rejects_overflow_without_wrapping() {
         let depth = AtomicUsize::new(usize::MAX);

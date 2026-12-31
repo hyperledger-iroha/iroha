@@ -46,7 +46,8 @@ defaulting, redacting, or migrating it.
 
 `POST /v1/ledger/state-proof/{height}` accepts a network-bound canonical
 account signature over the exact request target and JSON body. The height
-must equal the current certified non-genesis Global tip. The request names
+must be the present certified non-genesis Global tip or one of the
+[recent heights](#recent-heights) that the node keeps. The request names
 one to 32 distinct rows in ascending order by registry table name and bare
 Norito key bytes. Each key uses lowercase hexadecimal. Cells use the empty key.
 
@@ -72,7 +73,8 @@ against independently authenticated finality, the original request and a
 Pin its digest independently. The verifier rejects undeclared tables and nonempty
 cell keys even when a lookup witness for those bytes would match the root. Only
 the governed keyed commitment can supply these witnesses. A root running LtHash,
-an unavailable execution version or a stale height cannot serve this evidence.
+an unavailable execution version or a height that the node does not keep cannot
+serve this evidence.
 Existing full-World snapshot projections require the LtHash profile. On a
 keyed root, clients read individual rows through the signed POST. The request
 body is bounded to 64 KiB, and the
@@ -83,6 +85,44 @@ witness can also carry an adjacent leaf's key and value digests. These
 deterministic digests can allow guessing low-entropy entries when the reader
 has enough information about a neighboring subtree. The response omits
 unrelated raw values and the full list of World hashes.
+
+### Recent heights
+
+A client asks for the newest block that it has verified. While its request
+travels, the chain moves on. With a block every 100 ms, a client on a slow link
+would never name the present height. Each Torii therefore keeps the certified
+rows of up to 32 heights before the present one, which is about three seconds at
+that rate. An earlier height goes ten seconds after it was replaced, also if no
+further block commits.
+
+**Who may read.** The present State decides at every height, before the read and
+again at egress. Whoever lost access gets no earlier height either. For an earlier
+height the reader must also have had the same grant, or the same place in the
+Kaigi call, at that height. A value that was replaced before the reader got access
+therefore stays closed. The present height follows the present State alone.
+
+**Which heights are available.** A client does not need to ask. Every other height
+gets the retryable refusal `state_rows_unavailable` (HTTP 503), and its message
+names the first and the last height that the node keeps. The client then verifies
+a newer block and asks for that one. The window belongs to one node and starts
+empty after a restart, a State restore or a schema change, so another node can
+answer differently. A reply for an earlier height proves the State of that height
+and says nothing about later ones. A client that needs fresh rows bounds the age
+of the block that it accepts.
+
+**What it costs.** Block execution and publication do nothing for the window. The
+State already keeps its present and its previous version. A Torii worker wakes
+after each publication and copies a reference. Consecutive versions share every
+tree node that a block did not change, so an earlier height costs the nodes that
+the next block replaced. These nodes stay charged to the execution pool
+(`pipeline.ivm_execution_max_bytes`). When more than half of that pool is in use,
+the worker drops every earlier height, within 100 ms if no block commits. A block
+whose execution needs that memory waits until the worker has freed it. A node whose
+State alone fills half of the pool keeps no earlier height. The worker frees the
+nodes on a thread of its own, never on the thread that commits.
+
+The count, the age and the pool share are constants of the node software. They are
+no protocol rules, and no block or certificate depends on them.
 
 ### HTTP comparison
 

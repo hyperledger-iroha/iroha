@@ -63,12 +63,22 @@ def takeLots : Lots → Nat → Lots × Lots
       let (taken,kept) := takeLots rest (n+1-q)
       ((h,q)::taken,kept)
 
-def operatorRefund (s : State) (a : AccountId) (k : ShareKey) : Bool :=
-  a == k.2.1 && a != k.2.2 && (s.validators.lookup (validatorKey k)).any fun v =>
+/-- Once the tenure is closed, any other account may return a complete position to its owner. -/
+def closedRefund (s : State) (a : AccountId) (k : ShareKey) : Bool :=
+  a != k.2.2 && (s.validators.lookup (validatorKey k)).any fun v =>
     (v.status matches .exited | .slashed _) && v.deactivation.any (· <= s.height)
 
 def nominationFloor (s : State) (amount : Nat) : Except Err Unit := do
   if amount > 0 then check (amount >= (← admissionPolicy s).minNomination)
+
+/-- A self bond that stays must meet the floors that admitted it. Zero always passes. -/
+def selfFloor (s : State) (m : MoneyPolicy) (lane amount : Nat) : Except Err Unit := do
+  if amount > 0 then
+    if lane == 0 then check (amount >= (← admissionPolicy s).minSelf)
+    check (amount >= m.minimum)
+
+def remainingFloor (s : State) (m : MoneyPolicy) (k : ShareKey) (amount : Nat) : Except Err Unit :=
+  if k.2.1 == k.2.2 then selfFloor s m k.1 amount else nominationFloor s amount
 
 def afterSelfUnbond (s : State) (v : Validator) (k : ShareKey) (endHeight : Nat) :
     Except Err Validator := do
@@ -82,9 +92,7 @@ def prepareUnbond (s : State) (l : Ledger) (a : AccountId) (x : UnbondRequest) :
   let money ← s.monetary.read
   check (x.atMs-s.nowMs >= money.delayMs)
   check (x.atMs >= s.nowMs)
-  if x.key.2.1 != x.key.2.2 then
-    let p ← admissionPolicy s
-    check (x.atMs <= sat64 (s.nowMs + money.delayMs + p.epoch * s.cadenceMs))
+  check (x.atMs <= latestRelease s money)
   let key := validatorKey x.key
   let asset ← retained s l key
   let spec ← get (l.spec asset.definition)
@@ -98,14 +106,14 @@ def prepareUnbond (s : State) (l : Ledger) (a : AccountId) (x : UnbondRequest) :
   check ((share.pending.lookup x.id).isNone)
   check (share.pending.length < money.maxPending)
   check (share.bonded >= x.amount)
-  check (!operatorRefund s a x.key || share.bonded == x.amount)
+  check (!closedRefund s a x.key || share.bonded == x.amount)
   check (v.totalStake >= x.amount)
   let totalStake ← subQuantity v.totalStake x.amount
   let selfStake ← selfAfterUnbond v key x.key.2.2 x.amount
   let v ← afterSelfUnbond s {v with totalStake, selfStake} x.key endHeight
   frozen s v
   let bonded ← subQuantity share.bonded x.amount
-  if x.key.2.1 != x.key.2.2 then nominationFloor s bonded
+  remainingFloor s money x.key bonded
   check (validLots share.lots share.bonded && remainingAfterLots share.lots x.amount == some 0)
   let (taken,kept) := takeLots share.lots x.amount
   let u : Unbond := ⟨x.id,x.amount,x.atMs,through,release,taken⟩
@@ -120,13 +128,13 @@ def scheduleUnbond (a : AccountId) (x : UnbondRequest) : Prog State Unit := do
   common x.key.1
   let w ← view
   let s ← readResult (lifecycle w.fam)
-  require (a == x.key.2.2 || operatorRefund s a x.key) .unauthorized
+  require (a == x.key.2.2 || closedRefund s a x.key) .unauthorized
   let c ← readResult (prepareUnbond s w.ledger a x)
   setFam (scheduleAfter s x c)
 
 theorem schedule_ok (a x) (w w' : World State) :
     (scheduleUnbond a x).run w = .ok ((),w') ↔ eligibleLane w.fam x.key.1 ∧
-    ∃ s, lifecycle w.fam = .ok s ∧ (a = x.key.2.2 ∨ operatorRefund s a x.key) ∧
+    ∃ s, lifecycle w.fam = .ok s ∧ (a = x.key.2.2 ∨ closedRefund s a x.key) ∧
     ∃ c, prepareUnbond s w.ledger a x = .ok c ∧
     w' = {w with fam := scheduleAfter s x c} := by
   isi_ok [scheduleUnbond, common_ok, eligibleLane, readResult_ok]
@@ -136,7 +144,7 @@ theorem schedule_within (a x) : (scheduleUnbond a x).Within Effects.tables := by
 
 theorem schedule_authority (a x) {w w' : World State}
     (h : (scheduleUnbond a x).run w = .ok ((),w')) :
-    ∃ s, lifecycle w.fam = .ok s ∧ (a = x.key.2.2 ∨ operatorRefund s a x.key) := by
+    ∃ s, lifecycle w.fam = .ok s ∧ (a = x.key.2.2 ∨ closedRefund s a x.key) := by
   obtain ⟨_,s,hs,ha,_⟩ := (schedule_ok ..).mp h
   exact ⟨s,hs,ha⟩
 
@@ -151,7 +159,10 @@ isi "iroha.instruction.v1::staking::SchedulePublicLaneUnbond" where
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_lane_allows_staking(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_canonical_staking_owner(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_staker_authority(",
-    "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(in crate::smartcontracts::isi) fn operator_refund(",
+    "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(in crate::smartcontracts::isi) fn closed_refund(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_bounded_release(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn meets_registration_minimum(",
+    "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn check_self_floor(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn check_floor(",
     "crates/iroha_data_model/src/nexus/staking/lots.rs::pub fn take_bonded_lots(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn finalize_validator_lifecycle(",

@@ -6,7 +6,7 @@
 
 /// Register `peer` as the authenticated owner of `connection_id`.
 fn connect_link_test_peer<T: Pload>(
-    network: &mut NetworkBase<T, ChaCha20Poly1305>,
+    network: &mut NetworkBase<T, Aes256Gcm>,
     peer: &Peer,
     connection_id: ConnectionId,
     role: RelayRole,

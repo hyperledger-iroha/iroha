@@ -2326,3 +2326,16 @@ fn records_soracloud_runtime_metrics() {
         assert!(exposition.contains(series), "{series} is not exported");
     }
 }
+#[test]
+fn records_da_custody_against_its_limits() {
+    let metrics = Metrics::default();
+    metrics.set_torii_da_custody("paid_bytes", 5, 12);
+    metrics.set_torii_da_custody("paid_bytes", 7, 12);
+    let exposition = metrics.try_to_string().expect("exposition");
+    for series in [
+        r#"torii_da_custody_used{resource="paid_bytes"} 7"#,
+        r#"torii_da_custody_limit{resource="paid_bytes"} 12"#,
+    ] {
+        assert!(exposition.contains(series), "{series} is not exported");
+    }
+}

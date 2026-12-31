@@ -189,7 +189,7 @@ const GOVERNANCE_FENCED_PRIVACY_PENDING_VERSION_V1: u8 = 1;
 const GOVERNANCE_FENCED_PRIVACY_STATE_VERSION_V1: u8 = 1;
 const GOVERNANCE_PUBLISHER_LOCK_FILE: &str = ".governance-publisher.lock";
 pub(crate) const GOVERNANCE_MUTABLE_INDEX_MAX_BYTES: usize = 64 * 1024 * 1024;
-const GOVERNANCE_RUNTIME_DAG_HEAD_MAX_BYTES_V1: usize = 64 * 1024;
+pub(crate) const GOVERNANCE_RUNTIME_DAG_HEAD_MAX_BYTES_V1: usize = 64 * 1024;
 const GOVERNANCE_RUNTIME_DAG_COMMITTED_STATE_MAX_BYTES_V1: usize = 65 * 1024 * 1024;
 const GOVERNANCE_CAR_SOURCE_ENCODED_MAX_BYTES: usize =
     GOVERNANCE_DAG_SOURCE_PAYLOAD_MAX_CANONICAL_BYTES_V1;
@@ -331,8 +331,6 @@ include!("governance/signing_purpose.rs");
 /// Authenticated Governance DAG endpoint class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum GovernanceDagAuthenticationScope {
-    /// Kubo/IPFS control-plane request.
-    Ipfs,
     /// Signed-head compare-and-swap request.
     SignedHead,
 }
@@ -341,13 +339,11 @@ impl GovernanceDagAuthenticationScope {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Ipfs => "ipfs",
             Self::SignedHead => "signed-head",
         }
     }
     const fn signing_tag(self) -> u8 {
         match self {
-            Self::Ipfs => 1,
             Self::SignedHead => 2,
         }
     }
@@ -436,8 +432,7 @@ impl fmt::Display for GovernanceDagRequestIngressQualificationErrorV1 {
 impl std::error::Error for GovernanceDagRequestIngressQualificationErrorV1 {}
 /// Compute the exact public binding for one configured request-ingress endpoint.
 ///
-/// IPFS endpoints bind their normalized base URL with exactly one trailing slash. Signed-head
-/// endpoints bind the exact normalized URL. Credentials, query strings, fragments, percent-escaped
+/// The binding covers the exact normalized URL. Credentials, query strings, fragments, percent-escaped
 /// paths, non-HTTP schemes, and hostless URLs are rejected. The digest is domain-separated by
 /// endpoint scope.
 ///
@@ -448,7 +443,7 @@ pub fn governance_dag_request_ingress_endpoint_binding_v1(
     scope: GovernanceDagAuthenticationScope,
     endpoint: &str,
 ) -> Result<[u8; 32], GovernanceDagRequestIngressQualificationErrorV1> {
-    let url = canonical_governance_dag_request_ingress_endpoint_url_v1(scope, endpoint)?;
+    let url = canonical_governance_dag_request_ingress_endpoint_url_v1(endpoint)?;
     let canonical = url.as_str().as_bytes();
     let canonical_len = u32::try_from(canonical.len())
         .map_err(|_| GovernanceDagRequestIngressQualificationErrorV1::InvalidEndpointBinding)?;
@@ -461,7 +456,6 @@ pub fn governance_dag_request_ingress_endpoint_binding_v1(
     Ok(*hasher.finalize().as_bytes())
 }
 fn canonical_governance_dag_request_ingress_endpoint_url_v1(
-    scope: GovernanceDagAuthenticationScope,
     endpoint: &str,
 ) -> Result<Url, GovernanceDagRequestIngressQualificationErrorV1> {
     if endpoint.is_empty()
@@ -471,7 +465,7 @@ fn canonical_governance_dag_request_ingress_endpoint_url_v1(
     {
         return Err(GovernanceDagRequestIngressQualificationErrorV1::InvalidEndpointBinding);
     }
-    let mut url = Url::parse(endpoint)
+    let url = Url::parse(endpoint)
         .map_err(|_| GovernanceDagRequestIngressQualificationErrorV1::InvalidEndpointBinding)?;
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
@@ -483,15 +477,6 @@ fn canonical_governance_dag_request_ingress_endpoint_url_v1(
         || url.path().contains('%')
     {
         return Err(GovernanceDagRequestIngressQualificationErrorV1::InvalidEndpointBinding);
-    }
-    if scope == GovernanceDagAuthenticationScope::Ipfs {
-        let path = url.path().trim_end_matches('/');
-        let normalized_path = if path.is_empty() {
-            "/".to_owned()
-        } else {
-            format!("{path}/")
-        };
-        url.set_path(&normalized_path);
     }
     Ok(url)
 }
@@ -1071,9 +1056,8 @@ impl<'a> GovernanceDagHttpRequestReceiverV1<'a> {
         binding: GovernanceDagRequestIngressBindingV1,
         replay_store: &'a mut dyn GovernanceDagRequestAuthenticationReplayStoreV1,
     ) -> Result<Self, GovernanceDagRequestAuthenticationErrorV1> {
-        let endpoint =
-            canonical_governance_dag_request_ingress_endpoint_url_v1(binding.scope(), endpoint)
-                .map_err(|_| GovernanceDagRequestAuthenticationErrorV1::NoncanonicalRequest)?;
+        let endpoint = canonical_governance_dag_request_ingress_endpoint_url_v1(endpoint)
+            .map_err(|_| GovernanceDagRequestAuthenticationErrorV1::NoncanonicalRequest)?;
         let endpoint_binding =
             governance_dag_request_ingress_endpoint_binding_v1(binding.scope(), endpoint.as_str())
                 .map_err(|_| GovernanceDagRequestAuthenticationErrorV1::NoncanonicalRequest)?;
@@ -1105,11 +1089,8 @@ impl<'a> GovernanceDagHttpRequestReceiverV1<'a> {
     ) -> Result<GovernanceDagVerifiedHttpRequestV1<B>, GovernanceDagRequestAuthenticationErrorV1>
     {
         let (mut parts, body) = request.into_parts();
-        let canonical_url = canonical_governance_dag_request_url_from_parts_v1(
-            &self.endpoint,
-            self.binding.scope(),
-            &parts,
-        )?;
+        let canonical_url =
+            canonical_governance_dag_request_url_from_parts_v1(&self.endpoint, &parts)?;
         let canonical_url_parts = Url::parse(&canonical_url)
             .map_err(|_| GovernanceDagRequestAuthenticationErrorV1::NoncanonicalRequest)?;
         let canonical_origin_form = match canonical_url_parts.query() {
@@ -1160,7 +1141,6 @@ impl<'a> GovernanceDagHttpRequestReceiverV1<'a> {
 #[cfg(test)]
 fn canonical_governance_dag_request_url_from_parts_v1(
     endpoint: &Url,
-    scope: GovernanceDagAuthenticationScope,
     parts: &Parts,
 ) -> Result<String, GovernanceDagRequestAuthenticationErrorV1> {
     if parts.version == Version::HTTP_09 {
@@ -1227,11 +1207,7 @@ fn canonical_governance_dag_request_url_from_parts_v1(
     if url.path().contains('%') {
         return Err(GovernanceDagRequestAuthenticationErrorV1::NoncanonicalRequest);
     }
-    let within_endpoint = match scope {
-        GovernanceDagAuthenticationScope::SignedHead => url == *endpoint,
-        GovernanceDagAuthenticationScope::Ipfs => url.path().starts_with(endpoint.path()),
-    };
-    if !within_endpoint {
+    if url != *endpoint {
         return Err(GovernanceDagRequestAuthenticationErrorV1::RequestMismatch);
     }
     Ok(canonical_url)
@@ -1919,7 +1895,6 @@ pub fn parse_governance_dag_request_authentication_headers_v1<'a>(
         return Err(GovernanceDagRequestAuthenticationErrorV1::NoncanonicalHeader);
     }
     let scope = match scope {
-        b"ipfs" => GovernanceDagAuthenticationScope::Ipfs,
         b"signed-head" => GovernanceDagAuthenticationScope::SignedHead,
         _ => return Err(GovernanceDagRequestAuthenticationErrorV1::NoncanonicalHeader),
     };
@@ -2094,8 +2069,6 @@ pub enum GovernanceDagSealedStateSlot {
     ProducerCheckpoint,
     /// Exact local signed-producer filesystem transaction intent.
     ProducerPublishIntent,
-    /// Live request-authentication nonces for Kubo/IPFS/IPNS operations.
-    IpfsRequestReplay,
     /// Live request-authentication nonces for signed-head operations.
     SignedHeadRequestReplay,
 }
@@ -2108,7 +2081,6 @@ impl GovernanceDagSealedStateSlot {
             Self::ProducerPublishIntent => {
                 b"sorafs.governance_dag.sealed.producer-publish-intent.v1"
             }
-            Self::IpfsRequestReplay => b"sorafs.governance_dag.sealed.ipfs-request-replay.v1",
             Self::SignedHeadRequestReplay => {
                 b"sorafs.governance_dag.sealed.signed-head-request-replay.v1"
             }
@@ -2131,8 +2103,7 @@ pub const fn governance_dag_sealed_state_payload_max_bytes_v1(
         GovernanceDagSealedStateSlot::ProducerPublishIntent => {
             GOVERNANCE_RUNTIME_DAG_PRODUCER_INTENT_SEALED_MAX_BYTES_V1
         }
-        GovernanceDagSealedStateSlot::IpfsRequestReplay
-        | GovernanceDagSealedStateSlot::SignedHeadRequestReplay => {
+        GovernanceDagSealedStateSlot::SignedHeadRequestReplay => {
             GOVERNANCE_DAG_REQUEST_AUTH_REPLAY_SEALED_MAX_BYTES_V1
         }
         GovernanceDagSealedStateSlot::Checkpoint | GovernanceDagSealedStateSlot::PublishIntent => {
@@ -4085,7 +4056,7 @@ fn rooted_target(
     root_guard.revalidate()?;
     Ok(target)
 }
-fn rooted_atomic_temp_name(target: &OsStr) -> io::Result<OsString> {
+pub(crate) fn rooted_atomic_temp_name(target: &OsStr) -> io::Result<OsString> {
     let target = target.to_str().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -13640,7 +13611,7 @@ fn runtime_dag_index_entry_files_exist(root: &Path, entry: &JsonValue) -> bool {
         .and_then(|path| resolve_index_path(root, path).ok())
         .is_some_and(|path| path.is_file())
 }
-fn runtime_dag_block_path(root: &Path, sequence: u64, block_cid_hex: &str) -> PathBuf {
+pub(crate) fn runtime_dag_block_path(root: &Path, sequence: u64, block_cid_hex: &str) -> PathBuf {
     root.join(GOVERNANCE_RUNTIME_DAG_DIR)
         .join(GOVERNANCE_RUNTIME_DAG_BLOCKS_DIR)
         .join(format!("{sequence:020}_{block_cid_hex}.to"))

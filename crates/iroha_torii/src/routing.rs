@@ -60668,8 +60668,9 @@ pub async fn handle_v1_nexus_public_lane_validators(
     }
     let world = view.world();
     let mut entries = Vec::new();
-    for (key, record) in world.public_lane_validators().iter() {
-        if key.0 == lane_id && public_lane_validator_record_matches_key(key, record) {
+    for (key, record) in iroha_core::smartcontracts::isi::staking::lane_validators(world, &lane_id)
+    {
+        if public_lane_validator_record_matches_key(key, record) {
             entries.push(validator_record_to_json(record));
         }
     }
@@ -60742,20 +60743,17 @@ pub async fn handle_v1_nexus_public_lane_stake(
     }
     let world = view.world();
     let mut entries = Vec::new();
-    for (key, share) in world.public_lane_stake_shares().iter() {
-        let (lane, validator, _) = key;
-        if *lane != lane_id {
-            continue;
+    let mut collect = |key: &(LaneId, AccountId, AccountId), share: &PublicLaneStakeShare| {
+        if public_lane_stake_share_matches_key(key, share) {
+            entries.push(stake_share_to_json(share));
         }
-        if !public_lane_stake_share_matches_key(key, share) {
-            continue;
-        }
-        if let Some(filter) = validator_filter.as_ref()
-            && validator != filter
-        {
-            continue;
-        }
-        entries.push(stake_share_to_json(share));
+    };
+    if let Some(validator) = validator_filter.as_ref() {
+        iroha_core::smartcontracts::isi::staking::positions(world, &lane_id, validator)
+            .for_each(|(key, share)| collect(key, share));
+    } else {
+        iroha_core::smartcontracts::isi::staking::lane_positions(world, &lane_id)
+            .for_each(|(key, share)| collect(key, share));
     }
     entries.sort_by(|lhs, rhs| lhs.0.cmp(&rhs.0));
     lane_items_response(
@@ -61142,6 +61140,92 @@ routing_test! { async public_lane_handlers_hide_future_created_autoscale_stale_r
     .expect("rewards handler should succeed")
     .into_response();
     assert_empty_public_lane_items(&public_lane_items_payload(rewards).await, future_lane);
+}
+#[cfg(all(test, feature = "app_api"))]
+routing_test! { async public_lane_stake_returns_only_the_named_lane_and_validator
+    let account = |seed: u8| AccountId::new(
+        checked_routing_fixture_keypair(seed, Algorithm::Ed25519, "derive stake lookup fixture")
+            .public_key()
+            .clone(),
+    );
+    let mut validators = [account(0x7C), account(0x7D), account(0x7E)];
+    validators.sort();
+    let mut stakers = [account(0x7F), account(0x80)];
+    stakers.sort();
+    let lanes = [LaneId::new(0), LaneId::new(1)];
+    let state = CoreState::new_for_testing(
+        iroha_core::state::World::default(),
+        Kura::blank_kura_for_testing(),
+        iroha_core::query::store::LiveQueryStore::start_test(),
+    );
+    let nexus = {
+        let second = LaneConfig {
+            id: lanes[1],
+            alias: "second-lane".to_owned(),
+            dataspace_id: DataSpaceId::UNIVERSAL,
+            visibility: iroha_data_model::nexus::LaneVisibility::Public,
+            ..LaneConfig::default()
+        };
+        let mut nexus = state.nexus_snapshot();
+        nexus.lane_catalog = iroha_data_model::nexus::LaneCatalog::new(
+            iroha_primitives::nonzero!(2_u32),
+            vec![LaneConfig::default(), second],
+        )
+        .expect("two-lane catalog");
+        nexus
+    };
+    {
+        let header = BlockHeader::new(iroha_primitives::nonzero!(1_u64), None, None, 0, 0);
+        let mut block = state.block(header);
+        let mut stx = block.transaction();
+        for lane in lanes {
+            for validator in &validators {
+                for staker in &stakers {
+                    stx.world.public_lane_stake_shares_mut_for_testing().insert(
+                        (lane, validator.clone(), staker.clone()),
+                        PublicLaneStakeShare {
+                            lane_id: lane,
+                            validator: validator.clone(),
+                            staker: staker.clone(),
+                            lots: [(1, iroha_primitives::numeric::Quantity::from(5_u32))].into(),
+                            bonded: iroha_primitives::numeric::Quantity::from(5_u32),
+                            pending_unbonds: BTreeMap::new(),
+                            metadata: Metadata::default(),
+                        },
+                    );
+                }
+            }
+        }
+        stx.apply();
+        block
+            .commit_world_overlay_for_testing()
+            .expect("commit stake lookup fixture");
+    }
+    state.install_synthetic_routing_snapshot_for_testing(nexus);
+    let state = Arc::new(state);
+    let named = crate::account_literal::display_literal(&validators[1]);
+    for lane in lanes {
+        // The middle validator has neighbours on both sides of its key range.
+        for (validator, expected) in [(None, 6), (Some(validators[1].to_string()), 2)] {
+            let response = handle_v1_nexus_public_lane_stake(
+                Arc::clone(&state),
+                RoutingDecision::new(lane, DataSpaceId::UNIVERSAL),
+                PublicLaneStakeQueryParams { validator: validator.clone() },
+                MaybeTelemetry::disabled(),
+            )
+            .await
+            .expect("stake handler should succeed")
+            .into_response();
+            let payload = public_lane_items_payload(response).await;
+            let items = payload["items"].as_array().expect("stake items");
+            assert_eq!(items.len(), expected);
+            assert!(items.iter().all(|item| {
+                item["lane_id"].as_u64() == Some(u64::from(lane))
+                    && (validator.is_none()
+                        || item["validator"].as_str() == Some(named.as_str()))
+            }));
+        }
+    }
 }
 app_api_items! {
 fn validator_record_to_json(record: &PublicLaneValidatorRecord) -> (String, Value) {

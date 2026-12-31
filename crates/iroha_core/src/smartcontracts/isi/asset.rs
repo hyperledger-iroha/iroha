@@ -5158,7 +5158,7 @@ pub mod isi {
                     && pending.release_at_ms <= state_transaction.block_unix_timestamp_ms()
             });
         if (authority != staker
-            && !crate::smartcontracts::isi::staking::delegation::operator_refund(
+            && !crate::smartcontracts::isi::staking::delegation::closed_refund(
                 state_transaction,
                 lane_id,
                 validator,

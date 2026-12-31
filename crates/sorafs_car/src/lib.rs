@@ -83,6 +83,7 @@ pub mod streaming_verifier;
 #[cfg(feature = "cli")]
 pub mod taikai;
 pub mod taikai_bundle;
+pub mod taikai_cmaf;
 #[cfg(feature = "manifest")]
 pub mod taikai_publication;
 #[cfg(feature = "manifest")]

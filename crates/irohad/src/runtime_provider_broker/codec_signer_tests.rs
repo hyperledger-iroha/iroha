@@ -286,7 +286,7 @@ fn operation_request_prelude_enforces_role_limit_and_global_inbound_budget() {
     );
     let mut oversized_request_auth = Vec::new();
     oversized_request_auth.extend_from_slice(
-        &IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator
+        &IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator
             .wire_id()
             .to_be_bytes(),
     );
@@ -658,7 +658,7 @@ fn governance_request_auth_binds_scope_key_signature_and_body_bound() {
     assert!(matches!(
         prepare_test_server_state(
             &catalog,
-            RuntimeProviderBrokerBackendsV1::new().with_governance_dag_ipfs_authenticator(
+            RuntimeProviderBrokerBackendsV1::new().with_governance_dag_head_authenticator(
                 Arc::new(ServerTestGovernanceRequestAuthenticator::with_public_key(
                     TEST_SIGNER_KEY,
                 ),)
@@ -669,9 +669,8 @@ fn governance_request_auth_binds_scope_key_signature_and_body_bound() {
     assert!(matches!(
         prepare_test_server_state(
             &catalog,
-            request_auth_server_test_backends().with_governance_dag_head_authenticator(Arc::new(
-                ServerTestGovernanceRequestAuthenticator::exact()
-            )),
+            request_auth_server_test_backends()
+                .with_governance_dag_signer(Arc::new(ServerTestGovernanceSigner)),
         ),
         Err(RuntimeProviderBrokerServerErrorV1::BackendSetMismatch)
     ));
@@ -717,8 +716,7 @@ fn governance_request_auth_binds_scope_key_signature_and_body_bound() {
         governance_request_ingress_qualification_from_wire(zero_replay),
         Err(BrokerError::Protocol)
     );
-    let request =
-        canonical_request_auth_test_request(sorafs_node::GovernanceDagAuthenticationScope::Ipfs);
+    let request = canonical_request_auth_test_request();
     let wire = governance_request_auth_to_wire(&request);
     assert_eq!(
         governance_request_auth_from_wire(&wire, 1024),
@@ -764,38 +762,40 @@ fn governance_request_auth_binds_scope_key_signature_and_body_bound() {
         Err(BrokerError::Rejected)
     );
     let mut percent_alias = wire.clone();
-    percent_alias.canonical_url = "https://kubo.example/api/%41".to_owned();
+    percent_alias.canonical_url = "https://governance-ingress.invalid/%41".to_owned();
     assert_eq!(
         governance_request_auth_from_wire(&percent_alias, 1024),
         Err(BrokerError::Rejected)
     );
-    let mut noncanonical_url = wire;
-    noncanonical_url.canonical_url = "https://kubo.example/api/v0/dag/put?z=1&a=2".to_owned();
+    let mut noncanonical_url = wire.clone();
+    noncanonical_url.canonical_url = "https://governance-ingress.invalid/head?z=1&a=2".to_owned();
     assert_eq!(
         governance_request_auth_from_wire(&noncanonical_url, 1024),
         Err(BrokerError::Rejected)
     );
-    let wrong_scope = canonical_request_auth_test_request(
-        sorafs_node::GovernanceDagAuthenticationScope::SignedHead,
-    );
-    let payload = encode_canonical(
-        &governance_request_auth_to_wire(&wrong_scope),
-        MAX_GOVERNANCE_REQUEST_AUTH_FRAME_BYTES_V1,
-    )
-    .expect("encode wrong-scope request-auth operation");
-    let operation = make_operation_request(
-        TEST_SESSION_ID,
-        1,
-        binding.clone(),
-        state.observations[0].metadata_digest,
-        OPERATION_GOVERNANCE_REQUEST_AUTHENTICATE_V1,
-        payload,
-    )
-    .expect("seal wrong-scope request-auth operation");
-    assert_eq!(
-        validate_operation_request(&operation),
-        Err(BrokerError::BindingMismatch)
-    );
+    // Scope code 1 is unassigned, like every code other than the signed head's.
+    for scope in [0, 1, 3, u8::MAX] {
+        let mut unassigned_scope = wire.clone();
+        unassigned_scope.scope = scope;
+        let payload = encode_canonical(
+            &unassigned_scope,
+            MAX_GOVERNANCE_REQUEST_AUTH_FRAME_BYTES_V1,
+        )
+        .expect("encode unassigned-scope request-auth operation");
+        let operation = make_operation_request(
+            TEST_SESSION_ID,
+            1,
+            binding.clone(),
+            state.observations[0].metadata_digest,
+            OPERATION_GOVERNANCE_REQUEST_AUTHENTICATE_V1,
+            payload,
+        )
+        .expect("seal unassigned-scope request-auth operation");
+        assert_eq!(
+            validate_operation_request(&operation),
+            Err(BrokerError::Rejected)
+        );
+    }
 }
 #[test]
 fn governance_request_auth_round_trips_over_the_stock_broker() {
@@ -803,12 +803,12 @@ fn governance_request_auth_round_trips_over_the_stock_broker() {
     let dependencies = resolve_test_process(&request_auth_server_test_catalog(), &policy)
         .expect("resolve request-auth broker dependency");
     let authenticator = dependencies
-        .sorafs_governance_dag_ipfs_authenticator
+        .sorafs_governance_dag_head_authenticator
         .as_ref()
-        .expect("resolved IPFS request authenticator");
+        .expect("resolved signed-head request authenticator");
     let ingress_qualification = authenticator
         .ingress_qualification()
-        .expect("qualify resolved IPFS request ingress");
+        .expect("qualify resolved signed-head request ingress");
     assert_eq!(
         ingress_qualification.binding().public_key(),
         server_test_request_auth_public_key()
@@ -817,8 +817,7 @@ fn governance_request_auth_round_trips_over_the_stock_broker() {
         ingress_qualification,
         server_test_request_ingress_qualification(server_test_request_auth_public_key())
     );
-    let request =
-        canonical_request_auth_test_request(sorafs_node::GovernanceDagAuthenticationScope::Ipfs);
+    let request = canonical_request_auth_test_request();
     let envelope = authenticator
         .authenticate(&request)
         .expect("broker signs the exact canonical request");

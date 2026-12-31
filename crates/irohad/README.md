@@ -383,29 +383,28 @@ qualification:
   every worker probe, each fetch, and each signer resolution recheck the exact
   role-specific qualification before and after provider work.
 
-Governance DAG Kubo request authentication, signed-HTTP head CAS
-authentication, and sealed monotonic checkpoint/publish-intent storage are
-separate required registry slots. When the service is enabled, irohad qualifies
-their exact stable handles, revisions, and public-policy digests before Sumeragi
-startup, then prepares and supervises the service from the already resolved
-config view. The Kubo and head adapters must each return a live
-`GovernanceDagRequestIngressQualificationV1` matching the exact configured
+Governance DAG signed-HTTP head CAS authentication and sealed monotonic
+checkpoint/publish-intent storage are separate required registry slots. When the
+service is enabled, irohad qualifies their exact stable handles, revisions, and
+public-policy digests before Sumeragi startup, then prepares and supervises the
+service from the already resolved config view. The head adapter must return a
+live `GovernanceDagRequestIngressQualificationV1` matching the exact configured
 `GovernanceDagRequestIngressBindingV1`, exposed by
-`ipfs_request_ingress_binding()` and `head_request_ingress_binding()`. The only
+`head_request_ingress_binding()`. The only
 accepted ingress contract is an exclusive authenticated receiver backed by one
 shared sealed atomic replay namespace for the complete replica set through
 envelope expiry. The service rechecks identity around every authenticated
 request and sealed CAS operation.
 
-The publisher uses one fixed Kubo UnixFS profile, locally derives every expected
-CID, and publishes the public head only through signed-HTTP strong-ETag CAS.
-Its mirror retains the protocol-fixed suffix of at most 65,536 blocks and 512
-MiB of canonical source bytes. A sealed intent owns the derived mirror candidate;
-checkpoint/source recovery must reproduce its exact digest. All referenced Kubo
-objects are verified or repaired before the public-head CAS, each checkpoint
-generation receives a full first audit, and later polls rotate through the
-retained objects. A missing post-CAS pin or object is restored from authenticated
-bytes only when it reproduces the same deterministic CID.
+The publisher needs no external object store and publishes the public head only
+through signed-HTTP strong-ETag CAS. Its mirror retains the protocol-fixed suffix
+of at most 65,536 blocks and 512 MiB of canonical source bytes. A sealed intent
+owns the derived mirror candidate; checkpoint/source recovery must reproduce its
+exact digest. Blocks that leave the suffix are first written to digest-linked
+archive files in the service state directory and read back. The mirror's
+loopback listener serves retained blocks by block CID and archives by BLAKE3
+digest. A missing or damaged archive fails closed until the operator restores the
+exact file.
 
 Preparation also yields the service-owned authenticated mirror-read capability.
 The launcher installs it into the embedded `NodeHandle` exactly once, before

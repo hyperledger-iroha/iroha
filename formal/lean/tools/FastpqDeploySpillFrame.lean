@@ -42,7 +42,8 @@ theorem spilled (space : Space a s cache) (borrow : ChallengeInputs.Borrow a b s
     (h : Frame a s cache b m d raw) (width : v.length = 64) :
     Frame a s cache b (patch m (sp a-64) v) d raw := by
   have live := patch_live space h.live (sp a-64) v (by omega) (by omega)
-  refine ⟨⟨live.host,live.image,?_⟩,h.acc.same (patch_allow _ _ _),h.sources,h.context⟩
+  refine ⟨⟨live.host,live.image,?_⟩,h.acc.same (patch_allow _ _ _),h.key.patch _ _ (by omega)
+    (by have := space.low;omega),h.scalar,h.sources,h.context⟩
   intro p hit
   have low := space.low
   have sep : p < sp a-64 ∨ sp a-64+v.length ≤ p := by
@@ -76,6 +77,17 @@ private theorem batchOutside (src : Source disk b a s cache) (h : Resident a s c
       PlatformCoherence.changeData,PlatformProcess.replace_at,access.outside _ _ away,
       ← PlatformProcess.replace_at,PlatformProcess.replace_bytes]
 
+theorem batchKey (src : Source disk b a s cache) (h : Resident a s cache b m d)
+    (sched : Schedule stack r k msg s) (room : PlatformBorrow.Regions a)
+    (mem : ∀ x ∈ xs, x ∈ imports.zip (PlatformTrace.jobs a reg))
+    (calls : DeployCaller.batch s m xs = some t) (key : DeploySig.Key a b m) :
+    DeploySig.Key a b t := by
+  refine key.kept (DeployPadReturn.batch_allow calls) ?_
+  apply List.map_congr_left
+  intro i hi
+  have same := batchOutside src h sched room mem calls _ (key.outside i (List.mem_range.mp hi))
+  simp only [bytes,same]
+
 theorem readback (src : Source disk b a s cache) (space : Space a s cache)
     (borrow : ChallengeInputs.Borrow a b sig k msg) (h : Frame a s cache b m d raw)
     (sched : Schedule stack r k msg s) (width : v.length = 64)
@@ -97,5 +109,6 @@ theorem readback (src : Source disk b a s cache) (space : Space a s cache)
   simp only [bytes,same]
 
 #print axioms spilled
+#print axioms batchKey
 #print axioms readback
 end Fastpq.Security.DeploySpill

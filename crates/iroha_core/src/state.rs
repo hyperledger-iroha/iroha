@@ -1975,7 +1975,7 @@ mod world_commit;
     )
 )]
 mod world_journals;
-pub use keyed_state::{FundedKeyedStateRows, GameSessionProofRetentionV1};
+pub use keyed_state::{FundedKeyedStateRows, GameSessionProofRetentionV1, KeyedExecution};
 pub(crate) mod world_projection;
 pub use world_projection::world_state_accumulator::{
     NativeProviderSnapshotV1, NativeResourceNamesSnapshotV1, NativeZkX509StateV1,

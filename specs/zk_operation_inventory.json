@@ -10041,7 +10041,7 @@
     "effect": "read",
     "sdk": "true",
     "product": "wg",
-    "does": "Read a bounded ordered set of exact original State rows with inclusion or absence under the current certified keyed Global execution. Requires signed all-ledger or exact direct read authority for all positions. Python StateProofSchemaV1 and verify_state_rows_v1 verify the selected schema, certified height and exact rows independently.",
+    "does": "Read a bounded ordered set of exact original State rows with inclusion or absence under the present certified keyed Global execution or one of the recent ones that the node keeps. Requires signed all-ledger or exact direct read authority for all positions. Python StateProofSchemaV1 and verify_state_rows_v1 verify the selected schema, certified height and exact rows independently.",
     "operations": [],
     "handler": {"path": "crates/iroha_torii/src/ledger_state_rows.rs", "symbol": "pub async fn handler("},
     "sdk_literal": "/v1/ledger/state-proof/",

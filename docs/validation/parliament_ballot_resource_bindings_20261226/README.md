@@ -15,6 +15,14 @@ The workspace now uses a local Apple Blocks dependency for Metal.
 That patch and the lockfile edits to the CLI, Core and adoption importer leave the
 211-package proof dependency closure unchanged.
 
+The transport dependency on `aes-gcm` uses its built-in AES provider only
+with `iroha_crypto/p2p-accel`. That provider enables the defaults of the
+shared AES crate. Other builds use the same AES-256-GCM type with the
+explicit AES dependency and a 96-bit nonce. The worker ledger still
+requires exactly `zeroize` for portable AES and `hardware` plus `zeroize`
+for accelerated AES. Cargo must report these features for the compiled
+artifacts. The lockfile includes optional dependencies for both builds.
+
 The primitives and two Norito derive manifests change package metadata
 and formatting. Their dependency declarations and feature lists are
 unchanged. A compact length below 128 consumes one byte. Continuation
@@ -167,6 +175,10 @@ the verifier's workspace. The registration wire and debit are unchanged.
 Core shares native prices with the IVM. Its batch meter visits borrowed
 instructions in order and stops at the first refusal. The Parliament
 registration rates and proof debit stay independent of those shared prices.
+The staking meter adds charges for individual staking instruction types.
+It returns no price for credential registration, which still reaches the
+same proof charge and payload calculation.
+
 The game meter branches on concrete game instructions. It returns no
 charge for a Parliament credential, which still reaches the registration
 meter. Declaring the installed sponsor module alongside the other installed

@@ -8,14 +8,19 @@ use iroha_torii_shared::da::upload::{
 };
 use std::{collections::HashSet, io};
 
-// One active upload per producer and a fixed total staging budget of at most 1 GiB.
+// One active upload per producer, or per paid stream, and a fixed total staging budget of at
+// most 1 GiB. A publisher delivers the fragments of a stream one after the other, but it may
+// run several streams at the same time.
 const MAX_SESSIONS: usize = 16;
+/// Anyone can open streams, so one account cannot take all sessions.
+const MAX_OWNER_SESSIONS: usize = 4;
 const MAX_PARTS: usize = DA_UPLOAD_MAX_BYTES / DA_UPLOAD_PART_BYTES;
 const METADATA: &str = "session.json";
 
 #[derive(norito::derive::JsonDeserialize, norito::derive::JsonSerialize)]
 #[norito(deny_unknown_fields)]
 struct Session {
+    owner: BlobDigest,
     upload: DaUploadDescriptor,
     expires: u64,
 }
@@ -40,11 +45,11 @@ fn clear_session(dir: PrivateDirectory) -> Result<(), UploadError> {
     dir.remove_empty().map_err(storage)
 }
 
+/// The record of a session, or nothing if it is missing or damaged. The parts of such a
+/// session are of no use, and its publisher begins again.
 fn session_record(dir: &PrivateDirectory) -> Result<Option<Session>, UploadError> {
-    dir.read_optional(METADATA, 4096)
-        .map_err(storage)?
-        .map(|bytes| norito::json::from_slice(&bytes).map_err(storage))
-        .transpose()
+    let bytes = dir.read_optional(METADATA, 4096).map_err(storage)?;
+    Ok(bytes.and_then(|bytes| norito::json::from_slice(&bytes).ok()))
 }
 
 fn staging_root(spool: &Path) -> Result<PrivateDirectory, UploadError> {
@@ -146,17 +151,23 @@ fn operate(
         })?;
     }
     root.require_same_lock("lock", &lock).map_err(storage)?;
-    let owner_name = blake3_hash(&to_bytes(owner).map_err(storage)?)
-        .to_hex()
-        .to_string();
+    let mut key = to_bytes(owner).map_err(storage)?;
+    let owner_digest = BlobDigest::from_hash(blake3_hash(&key));
+    if let Some(stream) = &upload.stream_transaction {
+        key.extend_from_slice(stream.to_string().as_bytes());
+    }
+    let owner_name = blake3_hash(&key).to_hex().to_string();
     let mut session = root.open_child_optional(&owner_name).map_err(storage)?;
     if let Some(dir) = session.take() {
         match session_record(&dir)? {
             Some(record) if now < record.expires => {
                 if record.upload != upload {
                     return Err((
-                        StatusCode::CONFLICT,
-                        "producer already has another active DA upload".into(),
+                        StatusCode::TOO_MANY_REQUESTS,
+                        format!(
+                            "this producer has another active DA upload; retry when it ends or expires in {}s",
+                            record.expires - now
+                        ),
                     ));
                 }
                 session = Some(dir);
@@ -174,40 +185,52 @@ fn operate(
     let dir = match session {
         Some(dir) => dir,
         None if matches!(action, DaUploadAction::Begin) => {
-            let entries = root.entries(MAX_SESSIONS + 1).map_err(storage)?;
-            if entries.len() > MAX_SESSIONS {
-                let mut occupied = 0;
-                for entry in entries {
-                    if entry == "lock" {
-                        continue;
-                    }
-                    let dir = root.open_child(entry).map_err(storage)?;
-                    if session_record(&dir)?.is_some_and(|record| now < record.expires) {
+            let (mut occupied, mut own) = (0, 0);
+            for entry in root.entries(MAX_SESSIONS + 1).map_err(storage)? {
+                if entry == "lock" {
+                    continue;
+                }
+                let dir = root.open_child(entry).map_err(storage)?;
+                match session_record(&dir)? {
+                    Some(record) if now < record.expires => {
                         occupied += 1;
-                    } else {
-                        clear_session(dir)?;
+                        own += usize::from(record.owner == owner_digest);
                     }
+                    _ => clear_session(dir)?,
                 }
-                if occupied >= MAX_SESSIONS {
-                    return Err((
-                        StatusCode::TOO_MANY_REQUESTS,
-                        "DA upload staging capacity is full".into(),
-                    ));
-                }
+            }
+            if own >= MAX_OWNER_SESSIONS {
+                return Err((
+                    StatusCode::TOO_MANY_REQUESTS,
+                    format!(
+                        "this account has {own} active DA uploads; retry when one ends or expires"
+                    ),
+                ));
+            }
+            if occupied >= MAX_SESSIONS {
+                return Err((
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "DA upload staging capacity is full".into(),
+                ));
             }
             let dir = root.create_child(&owner_name).map_err(storage)?;
             let expires = now
                 .checked_add(ttl.as_secs().max(1))
                 .ok_or_else(|| storage("upload expiry overflow"))?;
-            let data = norito::json::to_vec(&Session { upload, expires }).map_err(storage)?;
+            let session = Session {
+                owner: owner_digest,
+                upload,
+                expires,
+            };
+            let data = norito::json::to_vec(&session).map_err(storage)?;
             dir.write_atomic(METADATA, &data, PublishMode::CreateNew)
                 .map_err(storage)?;
             dir
         }
         None => {
             return Err((
-                StatusCode::NOT_FOUND,
-                "DA upload expired or was never started".into(),
+                StatusCode::REQUEST_TIMEOUT,
+                "DA upload expired or was never started; begin it again".into(),
             ));
         }
     };
@@ -294,18 +317,26 @@ pub async fn handler_post_da_parts(
         .map_err(fail)?;
         None
     };
+    let place = stream
+        .as_ref()
+        .map(|_| app.da_ingest_compute_inflight.enter(&principal.account))
+        .transpose()
+        .map_err(fail)?;
+    let standing = match &stream {
+        Some((app, hash)) if !app.taikai_openings.contains(hash, &principal.account) => {
+            Standing::New
+        }
+        _ => Standing::Known,
+    };
+    let beginning = matches!(&envelope.action, DaUploadAction::Begin);
     let finishing = matches!(&envelope.action, DaUploadAction::Finish(_));
     // Bound restored request bodies through admission as well as during the disk read.
     let finish_permit = if finishing {
         Some(Arc::new(
-            Arc::clone(&app.da_upload_finishes)
-                .try_acquire_owned()
-                .map_err(|_| {
-                    fail((
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "DA upload finalization capacity is saturated".into(),
-                    ))
-                })?,
+            app.da_upload_finishes
+                .acquire(&principal.account, standing)
+                .await
+                .map_err(fail)?,
         ))
     } else {
         None
@@ -318,17 +349,21 @@ pub async fn handler_post_da_parts(
     let spool = app.da_ingest.manifest_store_dir.clone();
     let owner = principal.account.clone();
     let ttl = app.da_ingest.replay_cache_ttl;
-    let outcome =
-        run_da_ingest_compute_job(Arc::clone(&app.da_ingest_compute_inflight), move || {
+    let outcome = run_da_ingest_compute_job(
+        app.da_ingest_compute_inflight.clone(),
+        &principal.account,
+        standing,
+        move || {
             // Authenticate the opening in the same bounded worker before touching staging.
             if let Some((app, hash)) = stream {
-                taikai::stream::authenticate_upload(
-                    &app,
-                    &owner,
-                    envelope.upload.lane_id,
-                    envelope.upload.epoch,
-                    hash,
-                )?;
+                let (lane, epoch) = (envelope.upload.lane_id, envelope.upload.epoch);
+                let paid = taikai::stream::authenticate_upload(&app, &owner, lane, epoch, hash)?;
+                if beginning {
+                    // A closed stream cannot use its media, so it gets no session. The sequence is
+                    // not known yet, and the finished request is checked again.
+                    StreamWindow::new(&app, paid, LaneEpoch::new(lane, epoch), u64::MAX)
+                        .require_open(finalized_source_time(&app.state))?;
+                }
             }
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -336,9 +371,12 @@ pub async fn handler_post_da_parts(
                 .as_secs();
             let _guard = worker_permit;
             operate(&spool, &owner, envelope, now, ttl)
-        })
-        .await
-        .map_err(fail)?;
+        },
+    )
+    .await
+    .map_err(fail)?;
+    // The ingest of a finished upload takes a place of its own.
+    drop(place);
     match outcome {
         Outcome::Progress(next_part) => Ok(utils::respond_with_format(
             &DaUploadProgress { next_part },
@@ -436,19 +474,63 @@ mod tests {
         });
         let mut next_upload = upload;
         next_upload.wire_hash = BlobDigest::from_hash(blake3_hash(&[2]));
+        let begin = |upload| {
+            let action = DaUploadAction::Begin;
+            let envelope = DaUploadRequest { upload, action };
+            operate(&path, &request.owner, envelope, 3, ttl)
+        };
+        assert!(matches!(begin(next_upload), Ok(Outcome::Progress(0))));
+        // Another upload has to wait, unless it belongs to a stream of its own.
         assert!(matches!(
-            operate(
-                &path,
-                &request.owner,
-                DaUploadRequest {
-                    upload: next_upload,
-                    action: DaUploadAction::Begin
-                },
-                3,
-                ttl
-            ),
-            Ok(Outcome::Progress(0))
+            begin(upload),
+            Err((StatusCode::TOO_MANY_REQUESTS, _))
         ));
+        for seed in 3..6 {
+            let mut streamed = upload;
+            streamed.stream_transaction = Some(iroha_crypto::HashOf::from_untyped_unchecked(
+                iroha_crypto::Hash::prehashed([seed; 32]),
+            ));
+            assert!(matches!(begin(streamed), Ok(Outcome::Progress(0))));
+            streamed.wire_hash = next_upload.wire_hash;
+            assert!(matches!(
+                begin(streamed),
+                Err((StatusCode::TOO_MANY_REQUESTS, _))
+            ));
+        }
+        // One account cannot take all sessions, however many streams it opened. A damaged
+        // session counts for nobody.
+        let stream = |seed| {
+            let mut streamed = upload;
+            streamed.stream_transaction = Some(iroha_crypto::HashOf::from_untyped_unchecked(
+                iroha_crypto::Hash::prehashed([seed; 32]),
+            ));
+            streamed
+        };
+        let refused = begin(stream(6)).err().unwrap();
+        assert_eq!(refused.0, StatusCode::TOO_MANY_REQUESTS);
+        assert!(refused.1.contains("4 active DA uploads"), "{}", refused.1);
+        let other = |seed| {
+            let upload = stream(seed);
+            let action = DaUploadAction::Begin;
+            let owner = &iroha_test_samples::BOB_ID;
+            operate(&path, owner, DaUploadRequest { upload, action }, 3, ttl)
+        };
+        assert!(matches!(other(3), Ok(Outcome::Progress(0))));
+        let session = dir
+            .entries(MAX_SESSIONS + 1)
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry != "lock")
+            .map(|entry| dir.open_child(entry).unwrap())
+            .find(|dir| {
+                let record = session_record(dir).unwrap().unwrap();
+                record.upload.stream_transaction == stream(5).stream_transaction
+            })
+            .unwrap();
+        session
+            .write_atomic(METADATA, b"{}", PublishMode::Replace)
+            .unwrap();
+        assert!(matches!(begin(stream(6)), Ok(Outcome::Progress(0))));
     }
 
     #[test]
@@ -541,7 +623,7 @@ mod tests {
         ));
         assert!(matches!(
             call(DaUploadAction::Finish(Box::new(metadata)), 12),
-            Err((StatusCode::NOT_FOUND, _))
+            Err((StatusCode::REQUEST_TIMEOUT, _))
         ));
     }
 }

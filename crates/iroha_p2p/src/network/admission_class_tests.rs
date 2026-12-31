@@ -355,7 +355,7 @@ fn shipping_default_geometry_funds_every_admission_class() {
         validate_transport_queue_geometry,
     };
     use iroha_config::parameters::defaults::network as d;
-    use iroha_crypto::encryption::ChaCha20Poly1305 as Cipher;
+    use iroha_crypto::encryption::Aes256Gcm as Cipher;
     let caps = TopicFrameCaps {
         consensus: d::MAX_FRAME_BYTES_CONSENSUS.get(),
         control: d::MAX_FRAME_BYTES_CONTROL.get(),

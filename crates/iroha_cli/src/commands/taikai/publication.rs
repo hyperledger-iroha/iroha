@@ -1,14 +1,15 @@
-//! Sign once per fragment and keep the exact request across both phases of DA admission.
+//! Sign each closed fragment once and keep the exact request until every operator holds it.
 //!
-//! Watchers share one exclusive cursor per network, lane and stream epoch. A cursor advances
-//! only after publication and durable artifact capture. An interrupted watcher recovers the
-//! pending bytes even if the original media file has already been rotated away.
+//! All watchers of one stream share a journal per network, lane and stream epoch. Signing assigns
+//! the next DA sequence and stores the request in the outbox before any network traffic, so the
+//! encoder may rotate its files at once. [`super::delivery`] sends the outbox to each operator
+//! independently. A slow operator delays neither the encoder nor its siblings.
 
-use super::*;
+use super::{delivery::Progress, *};
 use iroha_crypto::{PublicKey, SignatureOf};
 use iroha_data_model::{
     da::{
-        ingest::{DaIngestReceipt, DaIngestRequest, DaPinScopeProposalV1, DaPinScopeSignatureV1},
+        ingest::DaIngestRequest,
         manifest::DaManifestV1,
         types::{DaRentPolicyV1, MetadataEncryption, MetadataEntry, MetadataVisibility},
     },
@@ -19,28 +20,36 @@ use iroha_data_model::{
     },
 };
 use iroha_fs::{OwnerDirectory, PrivateDirectory, PublishMode};
-use iroha_torii_shared::da::upload::{DA_UPLOAD_MAX_BYTES, DA_UPLOAD_REQUEST_MAX_BYTES};
+use iroha_torii_shared::da::upload::{
+    DA_UPLOAD_MAX_BYTES, DA_UPLOAD_REQUEST_MAX_BYTES, DaUploadDescriptor,
+};
 use norito::codec::{Decode, Encode};
 use sorafs_car::{
     taikai::{
         IngestMetadataParams, build_ingest_metadata, bundle_segment_with_envelope,
         encode_segment_envelope,
     },
-    taikai_publication::prepare_publication,
+    taikai_publication::{MAX_INIT_SEGMENT_BYTES, META_TAIKAI_INIT_SEGMENT, prepare_publication},
 };
-use std::collections::BTreeMap;
+use std::{
+    cell::OnceCell,
+    collections::{BTreeMap, BTreeSet},
+};
 use url::Url;
 
 const CURSOR: &str = "cursor.norito";
-const LOCK: &str = "publication.lock";
+const STATE_LOCK: &str = "state.lock";
+const SIGNING_LOCK: &str = "signing.lock";
 const MAX_STATE_BYTES: usize = 4 << 20;
 const MAX_MIRRORS: usize = 8;
-// The next DA sequence, all rendition heads and the exact pending request
-// share one durable rename. No recovery decision relies on a second file.
-const MAX_CURSOR_BYTES: usize = DA_UPLOAD_MAX_BYTES
-    + 2 * DA_UPLOAD_REQUEST_MAX_BYTES
-    + MAX_STATE_BYTES
-    + (1 + MAX_MIRRORS) * da::DA_INGEST_RESPONSE_MAX_BYTES_V1;
+/// Largest `--max-backlog`. The outbox holds at most this many fragments that too few operators
+/// have, and as many again that the slowest operator still lacks.
+pub(super) const MAX_BACKLOG: usize = 256;
+// The next DA sequence, all rendition heads and the delivery progress share one durable
+// rename. The outbox holds only immutable requests named by that state.
+const MAX_CURSOR_BYTES: usize = 64 << 20;
+const MAX_FRAGMENT_BYTES: usize =
+    DA_UPLOAD_MAX_BYTES + DA_UPLOAD_REQUEST_MAX_BYTES + MAX_STATE_BYTES;
 
 #[derive(Debug, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_cli::taikai::publication::RenditionHead")]
@@ -54,109 +63,142 @@ struct RenditionHead {
     availability: TaikaiAvailabilityClass,
 }
 
+/// One immutable outbox entry. Everything needed to finish the publication is here, even if the
+/// encoder has deleted the original file and the publisher's defaults have changed.
 #[derive(Debug, Encode, Decode, norito::NoritoSchema)]
-#[norito_schema(name = "iroha_cli::taikai::publication::Pending")]
-struct Pending {
+#[norito_schema(name = "iroha_cli::taikai::publication::Fragment")]
+pub(super) struct Fragment {
     source: String,
-    // Presentation only. The media bytes come from the signed request even
-    // if the encoder moved or deleted the original input directory.
+    // Presentation only. The media bytes come from the signed request.
     source_directory: String,
-    rendition: String,
-    artifact_root: String,
-    request: DaIngestRequest,
+    pub(super) rendition: String,
+    pub(super) artifact_root: String,
+    pub(super) request: DaIngestRequest,
     rent: DaRentPolicyV1,
-    summary: Option<SummaryPosition>,
-    // The request carries only the in-flight operator's pin witness. Retain
-    // completed proofs in order without duplicating the media in the cursor.
-    completed: Vec<CompletedPin>,
 }
 
-/// Lightweight restart information. The full request stays in the journal.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct PendingSource {
-    pub(super) source: String,
-    pub(super) sequence: u64,
-    pub(super) retention: RetentionPolicy,
-}
+impl Fragment {
+    pub(super) fn source(&self) -> PathBuf {
+        Path::new(&self.source_directory).join(&self.source)
+    }
 
-/// Only a verified final response from Torii advances this state. The initial
-/// proposal carries a receipt too, but does not acknowledge the pin.
-#[derive(Debug, Encode, Decode, norito::NoritoSchema)]
-#[norito_schema(name = "iroha_cli::taikai::publication::PublishedPin")]
-pub(super) struct PublishedPin {
-    receipt: DaIngestReceipt,
-    scope: DaPinScopeProposalV1,
-}
-
-impl PublishedPin {
-    // Match Torii's source_quota::Reservation::new. Finalized time governs
-    // reclamation, so this deadline alone never asserts current availability.
-    fn source_deadline(&self, issued_at: u64) -> Result<u64> {
-        let policy = &self.receipt.retention_policy;
-        issued_at
-            .max(self.receipt.queued_at_unix)
-            .checked_add(
-                policy
-                    .hot_retention_secs
-                    .max(policy.cold_retention_secs)
-                    .max(1),
-            )
-            .ok_or_else(|| eyre!("Taikai source retention deadline overflow"))
+    fn manifest(&self) -> Result<DaManifestV1> {
+        Ok(DaManifestV1::decode_canonical(
+            self.request
+                .norito_manifest
+                .as_deref()
+                .ok_or_else(|| eyre!("signed fragment lacks its manifest"))?,
+        )?)
     }
 }
 
-#[derive(Debug, Encode, Decode, norito::NoritoSchema)]
-#[norito_schema(name = "iroha_cli::taikai::publication::CompletedPin")]
-struct CompletedPin {
-    witness: DaPinScopeSignatureV1,
-    pin: PublishedPin,
+/// A fragment whose signature and derived commitments this process has produced or verified.
+pub(super) struct Signed {
+    fragment: Fragment,
+    manifest: DaManifestV1,
+    envelope: TaikaiSegmentEnvelopeV1,
 }
 
-pub(super) trait PublicationSink {
-    fn publish(
-        &self,
-        bytes: &[u8],
-        before_send: &mut dyn FnMut(&DaIngestRequest) -> Result<()>,
-    ) -> Result<PublishedPin>;
-}
+impl Signed {
+    pub(super) fn retention(&self) -> &RetentionPolicy {
+        &self.fragment.request.retention_policy
+    }
 
-impl PublicationSink for DaPublisher {
-    fn publish(
-        &self,
-        bytes: &[u8],
-        before_send: &mut dyn FnMut(&DaIngestRequest) -> Result<()>,
-    ) -> Result<PublishedPin> {
-        let response = self.publish_with_witness(bytes, before_send)?;
-        Ok(PublishedPin {
-            receipt: response.receipt,
-            scope: response
-                .pin_scope
-                .ok_or_else(|| eyre!("missing published pin scope"))?,
-        })
+    pub(super) fn payload(&self) -> &[u8] {
+        &self.fragment.request.payload
+    }
+
+    pub(super) fn start_pts(&self) -> u64 {
+        self.envelope.segment_start_pts.as_micros()
     }
 }
 
+/// State shared by every watcher and delivery worker of one stream.
 #[derive(Debug, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_cli::taikai::publication::Cursor")]
-struct Cursor {
+pub(super) struct Cursor {
     scope: JournalScope,
-    next_da_sequence: u64,
+    pub(super) next_da_sequence: u64,
+    // Heads advance when a fragment is signed. Its delivery may still be in progress.
     heads: BTreeMap<String, RenditionHead>,
-    pending: Option<Pending>,
+    pub(super) backlog: BTreeMap<u64, Progress>,
+    // Operators the publisher has given up on for this stream, with the sequence they missed.
+    pub(super) detached: BTreeMap<u32, u64>,
 }
 
 impl Cursor {
-    fn pending(&self) -> Result<&Pending> {
-        self.pending
-            .as_ref()
-            .ok_or_else(|| eyre!("missing pending request"))
+    pub(super) fn progress(&mut self, sequence: u64) -> Result<&mut Progress> {
+        self.backlog
+            .get_mut(&sequence)
+            .ok_or_else(|| eyre!("DA sequence {sequence} is no longer waiting for delivery"))
     }
 
-    fn pending_mut(&mut self) -> Result<&mut Pending> {
-        self.pending
-            .as_mut()
-            .ok_or_else(|| eyre!("missing pending request"))
+    /// Forget every fragment that has been recorded and that no attached operator still needs.
+    pub(super) fn settle(&mut self, operators: usize) -> Vec<u64> {
+        let detached = &self.detached;
+        let done: Vec<_> = self
+            .backlog
+            .iter()
+            .filter(|(_, progress)| {
+                progress.recorded
+                    && (0..).take(operators).all(|index| {
+                        detached.contains_key(&index) || progress.captured(index).is_some()
+                    })
+            })
+            .map(|(sequence, _)| *sequence)
+            .collect();
+        for sequence in &done {
+            self.backlog.remove(sequence);
+        }
+        done
     }
+
+    /// The fragments that fewer than `quorum` operators hold.
+    fn undelivered(&self, quorum: usize) -> impl Iterator<Item = &Progress> {
+        self.backlog
+            .values()
+            .filter(move |progress| progress.held().count() < quorum)
+    }
+
+    /// Operators that lack `max_backlog` fragments which the stream has published without them,
+    /// each with the oldest one. Fragments that nobody accepted yet do not count.
+    fn laggards(&self, operators: usize, quorum: usize, max_backlog: usize) -> Vec<(u32, u64)> {
+        (0..)
+            .take(operators)
+            .filter(|index| !self.detached.contains_key(index))
+            .filter_map(|index| {
+                let mut missed = self
+                    .backlog
+                    .iter()
+                    .filter(|(_, progress)| {
+                        progress.captured(index).is_none() && progress.held().count() >= quorum
+                    })
+                    .map(|(sequence, _)| *sequence);
+                let oldest = missed.next()?;
+                (missed.count() + 1 >= max_backlog).then_some((index, oldest))
+            })
+            .collect()
+    }
+}
+
+/// Where this rendition continues after a restart.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Resume {
+    pub(super) last: Option<String>,
+    pub(super) pts: u64,
+    /// Signed fragments of this rendition whose result has not been recorded.
+    pub(super) unrecorded: Vec<u64>,
+}
+
+/// Why no fragment was signed. The caller polls again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Hold {
+    /// The file disappeared between discovery and signing, or its name is already signed.
+    Gone,
+    /// Another rendition has not finished the current routing window.
+    Checkpoint,
+    /// Too many signed fragments are still waiting for an operator.
+    Backlog,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
@@ -278,9 +320,10 @@ pub(super) struct PublicationOptions<'a> {
     rent: DaRentPolicyV1,
     event: TaikaiEventId,
     stream: TaikaiStreamId,
-    rendition: TaikaiRenditionId,
+    pub(super) rendition: TaikaiRenditionId,
     track: TaikaiTrackMetadata,
     extra: Option<ExtraMetadata>,
+    init: OnceCell<Option<Vec<u8>>>,
 }
 
 impl<'a> PublicationOptions<'a> {
@@ -331,10 +374,35 @@ impl<'a> PublicationOptions<'a> {
             rent,
             track,
             extra,
+            init: OnceCell::new(),
             event: TaikaiEventId::new(parse_name(&args.event_id, "event-id")?),
             stream: TaikaiStreamId::new(parse_name(&args.stream_id, "stream-id")?),
             rendition: TaikaiRenditionId::new(parse_name(&args.rendition_id, "rendition-id")?),
         })
+    }
+
+    /// The CMAF initialization segment, read once when the first fragment is ready. Encoders
+    /// write it before any fragment and a new encoder run needs a new watcher.
+    pub(super) fn init_segment(&self) -> Result<Option<&[u8]>> {
+        if self.init.get().is_none() {
+            let init = self
+                .args
+                .init_segment
+                .as_ref()
+                .map(|path| {
+                    let bytes = iroha_fs::read_regular(path, MAX_INIT_SEGMENT_BYTES)
+                        .wrap_err_with(|| format!("read --init-segment `{}`", path.display()))?;
+                    eyre::ensure!(
+                        bytes.get(4..8) == Some(b"ftyp".as_slice()),
+                        "--init-segment `{}` is not a CMAF initialization segment",
+                        path.display()
+                    );
+                    Ok(bytes.to_vec())
+                })
+                .transpose()?;
+            let _ = self.init.set(init);
+        }
+        Ok(self.init.get().and_then(Option::as_deref))
     }
 
     // Match Torii's DaRetentionTemplate validation before reserving a sequence.
@@ -365,6 +433,15 @@ impl<'a> PublicationOptions<'a> {
         if let Some(extra) = &self.extra {
             metadata.items.extend_from_slice(&extra.items);
         }
+        // Every signed envelope carries the initialization segment, so a player can join at
+        // any fragment without an unauthenticated download.
+        if let Some(init) = self.init_segment()? {
+            metadata.items.push(MetadataEntry::new(
+                META_TAIKAI_INIT_SEGMENT,
+                init.to_vec(),
+                MetadataVisibility::Public,
+            ));
+        }
         if let Some(hash) = self.args.stream_transaction_hash {
             metadata.items.push(MetadataEntry::new(
                 "taikai.stream_transaction",
@@ -374,6 +451,10 @@ impl<'a> PublicationOptions<'a> {
         }
         let mut params = self.da.clone();
         params.sequence = cursor.next_da_sequence;
+        params.chunk_size = self
+            .args
+            .da_chunk_size
+            .unwrap_or_else(|| shard_bytes(payload.len(), self.da.erasure_profile.data_shards));
         let mut request = da::build_da_request(
             config.network_id,
             config.account.clone(),
@@ -442,9 +523,17 @@ impl<'a> PublicationOptions<'a> {
 
 pub(super) struct PublisherJournal {
     dir: PrivateDirectory,
+    // All atomic writes stage here under the state lock, so a crash leaves only files that
+    // the next writer can identify and remove.
+    staging: PrivateDirectory,
+    outbox: PrivateDirectory,
     scope: JournalScope,
     start: u64,
-    targets: Vec<(PublicKey, Url)>,
+    owner: (iroha_data_model::account::AccountId, PublicKey),
+    lane: LaneId,
+    epoch: u64,
+    network: iroha_data_model::NetworkId,
+    pub(super) targets: Vec<(PublicKey, Url)>,
 }
 
 impl PublisherJournal {
@@ -528,6 +617,8 @@ impl PublisherJournal {
             options.da.epoch
         );
         let dir = PrivateDirectory::open_or_create(root.join(&coordinates))?;
+        let staging = dir.ensure_child("staging")?;
+        let outbox = dir.ensure_child("outbox")?;
         if let Some(path) = &args.summary_out {
             for reserved in [
                 dir.path(),
@@ -571,18 +662,57 @@ impl PublisherJournal {
                 .collect(),
             checkpoint: Checkpoint::from_args(args)?,
         };
-        Ok(Self {
+        let journal = Self {
             dir,
+            staging,
+            outbox,
             scope,
             start: options.da.sequence,
+            owner: (config.account.clone(), config.key_pair.public_key().clone()),
+            lane: options.da.lane_id,
+            epoch: options.da.epoch,
+            network: config.network_id,
             targets,
-        })
+        };
+        journal.discard_interrupted_writes()?;
+        Ok(journal)
     }
 
-    fn locked_cursor(&self) -> Result<(File, Cursor)> {
-        let lock = self.dir.open_lock(LOCK)?;
+    fn outbox_name(sequence: u64) -> String {
+        format!("{sequence:020}.norito")
+    }
+
+    /// A crash can leave staged bytes, a fragment that was never assigned its sequence, or one
+    /// that was already settled. None of them is named by the cursor.
+    fn discard_interrupted_writes(&self) -> Result<()> {
+        // Another watcher may be between staging an outbox entry and naming it.
+        let signing = self.dir.open_lock(SIGNING_LOCK)?;
+        signing.lock()?;
+        let (_state, cursor) = self.locked()?;
+        self.staging
+            .reconcile_atomic_staging(&[STATE_LOCK], 1, 16, MAX_FRAGMENT_BYTES)?;
+        let known: BTreeSet<_> = cursor
+            .backlog
+            .keys()
+            .map(|sequence| Self::outbox_name(*sequence))
+            .collect();
+        // The cursor can name 2 * MAX_BACKLOG fragments. A watcher that was killed while it
+        // removed settled ones leaves more, and only this loop can remove them.
+        for name in self.outbox.entries(4 * MAX_BACKLOG)? {
+            let name = name
+                .into_string()
+                .map_err(|_| eyre!("unexpected file in the Taikai outbox"))?;
+            if !known.contains(&name) {
+                self.outbox.remove_private(&name)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn locked(&self) -> Result<(File, Cursor)> {
+        let lock = self.staging.open_lock(STATE_LOCK)?;
         lock.lock()?;
-        self.dir.require_same_lock(LOCK, &lock)?;
+        self.staging.require_same_lock(STATE_LOCK, &lock)?;
         let cursor = match self.dir.read_optional(CURSOR, MAX_CURSOR_BYTES)? {
             Some(bytes) => {
                 norito::decode_canonical(&bytes).wrap_err("invalid Taikai publication cursor")?
@@ -591,7 +721,8 @@ impl PublisherJournal {
                 scope: self.scope.clone(),
                 next_da_sequence: self.start,
                 heads: BTreeMap::new(),
-                pending: None,
+                backlog: BTreeMap::new(),
+                detached: BTreeMap::new(),
             },
         };
         eyre::ensure!(
@@ -607,331 +738,319 @@ impl PublisherJournal {
             bytes.len() <= MAX_CURSOR_BYTES,
             "Taikai publication cursor exceeds its bound"
         );
-        self.dir.require_same_lock(LOCK, lock)?;
+        self.staging.require_same_lock(STATE_LOCK, lock)?;
         self.dir
-            .write_atomic(CURSOR, &bytes, PublishMode::Replace)?;
+            .write_atomic_from_staging(&self.staging, CURSOR, &bytes, PublishMode::Replace)?;
         Ok(())
     }
 
-    /// A response can be lost on either side of the pin exchange. The first
-    /// durable snapshot stores the original signature, the second stores the
-    /// exact producer witness and the third stores a final acknowledgement.
-    /// Failed local artifact writes can then complete without another upload.
-    fn complete_next(
-        &self,
-        lock: &File,
-        cursor: &mut Cursor,
-        publisher: &dyn PublicationSink,
-        operator: &PublicKey,
-        paths: &DaRequestPaths,
-    ) -> Result<()> {
-        let bytes = norito::to_bytes(&cursor.pending()?.request)?;
-        let pin = publisher.publish(&bytes, &mut |authorized| {
-            let pending = cursor.pending_mut()?;
-            eyre::ensure!(
-                pending.request.signing_digest() == authorized.signing_digest()
-                    && pending.request.signatures == authorized.signatures
-                    && pending.request.pin_scope_signatures.is_empty()
-                    && authorized.pin_scope_signatures.len() == 1
-                    && authorized.pin_scope_signatures[0].signer
-                        == pending.request.signatures[0].signer,
-                "pin negotiation changed the original signed publication"
-            );
-            pending
-                .request
-                .pin_scope_signatures
-                .clone_from(&authorized.pin_scope_signatures);
-            let primary = pending.completed.is_empty();
-            self.save(lock, cursor)?;
-            if primary {
-                write_request(paths, authorized)?;
-            }
-            Ok(())
-        })?;
-        let pending = cursor.pending_mut()?;
-        da::verify_da_pin_receipt(&pending.request, &pin.scope, &pin.receipt, operator)?;
-        let witness =
-            pending.request.pin_scope_signatures.pop().ok_or_else(|| {
-                eyre!("operator acknowledged a pin without a saved producer witness")
-            })?;
-        pending.completed.push(CompletedPin { witness, pin });
-        self.save(lock, cursor)
+    /// Read one consistent state. Delivery and signing in other processes may advance it at once.
+    pub(super) fn read<T>(&self, read: impl FnOnce(&Cursor) -> T) -> Result<T> {
+        self.locked().map(|(_lock, cursor)| read(&cursor))
     }
 
-    /// Recover each completed proof locally. Only the next outstanding
-    /// operator receives a request, with its own saved witness if present.
-    fn finish_pins(
-        &self,
-        lock: &File,
-        cursor: &mut Cursor,
-        publishers: &[&dyn PublicationSink],
-        paths: &DaRequestPaths,
-        slug: &str,
-        issued_at: u64,
-    ) -> Result<Vec<Value>> {
-        let pending = cursor.pending()?;
-        let active = &pending.request.pin_scope_signatures;
-        eyre::ensure!(
-            pending.completed.len() <= publishers.len()
-                && (active.is_empty()
-                    || (pending.completed.len() < publishers.len()
-                        && active.len() == 1
-                        && active[0].signer == pending.request.signatures[0].signer)),
-            "invalid pending Taikai pin progress"
-        );
-        let mut mirrors = Vec::new();
-        for (index, (publisher, (operator, _))) in publishers.iter().zip(&self.targets).enumerate()
-        {
-            let recovering = index < cursor.pending()?.completed.len();
-            if !recovering {
-                self.complete_next(lock, cursor, *publisher, operator, paths)?;
-            }
-            let pending = cursor.pending_mut()?;
-            let CompletedPin { witness, pin } = &pending.completed[index];
-            // Temporarily attach this target's witness to the shared payload.
-            // A later target may already have an in-flight witness on restart.
-            let request = &mut pending.request;
-            let active =
-                std::mem::replace(&mut request.pin_scope_signatures, vec![witness.clone()]);
-            if recovering {
-                eyre::ensure!(
-                    witness.signer == request.signatures[0].signer,
-                    "pin witness differs from publisher"
-                );
-                da::verify_da_pin_receipt(request, &pin.scope, &pin.receipt, operator)?;
-            }
-            if index == 0 {
-                if recovering {
-                    write_request(paths, request)?;
-                }
-                write_output(&paths.receipt, &norito::to_bytes(&pin.receipt)?)?;
-                write_output(
-                    &paths.receipt_json,
-                    json::to_json_pretty(&pin.receipt)?.as_bytes(),
-                )?;
-            } else {
-                let dir = policy_output_parent(&paths.receipt);
-                let receipt = dir.join(format!("{slug}.m{index}.receipt.norito"));
-                let authorization = dir.join(format!("{slug}.m{index}.pin.norito"));
-                write_output(&receipt, &norito::to_bytes(&pin.receipt)?)?;
-                write_output(
-                    &authorization,
-                    &norito::to_bytes(&request.pin_scope_authorization(pin.scope.scope()))?,
-                )?;
-                mirrors.push(Value::Object(Map::from_iter([
-                    (
-                        "operator_public_key".into(),
-                        Value::from(operator.to_string()),
-                    ),
-                    ("da_receipt".into(), Value::from(path_to_string(&receipt))),
-                    (
-                        "source_expires_at_unix".into(),
-                        Value::from(pin.source_deadline(issued_at)?),
-                    ),
-                    (
-                        "pin_authorization".into(),
-                        Value::from(path_to_string(&authorization)),
-                    ),
-                ])));
-            }
-            request.pin_scope_signatures = active;
+    /// Whether this operator has given a signed answer for this stream. It gets every fragment in
+    /// order.
+    pub(super) fn has_accepted(&self, index: u32) -> Result<bool> {
+        self.read(|cursor| {
+            let next = cursor
+                .backlog
+                .iter()
+                .find(|(_, progress)| progress.captured(index).is_none());
+            next.map_or(
+                cursor.next_da_sequence != self.start,
+                |(sequence, progress)| *sequence != self.start || progress.answered(index),
+            )
+        })
+    }
+
+    /// Change the shared state durably, then delete the fragments nobody needs any more.
+    pub(super) fn update<T>(&self, change: impl FnOnce(&mut Cursor) -> Result<T>) -> Result<T> {
+        let (lock, mut cursor) = self.locked()?;
+        let value = change(&mut cursor)?;
+        let settled = cursor.settle(self.targets.len());
+        self.save(&lock, &cursor)?;
+        for sequence in settled {
+            self.outbox.remove_private(Self::outbox_name(sequence))?;
         }
-        Ok(mirrors)
+        Ok(value)
     }
 
-    /// Resume strictly after the last acknowledged filename, replaying the pending
-    /// request first even when its originating file no longer exists.
-    pub(super) fn resume(
+    /// Hold the private lock that makes one process the only sender for an operator.
+    pub(super) fn try_operator_lease(&self, index: u32) -> Result<Option<File>> {
+        self.try_lease(&format!("operator-{index}.lock"))
+    }
+
+    /// Hold the private lock that makes one process the only watcher of a rendition.
+    pub(super) fn try_rendition_lease(
         &self,
-        options: &PublicationOptions<'_>,
-    ) -> Result<(Option<String>, Option<PendingSource>, u64)> {
-        let (_lock, cursor) = self.locked_cursor()?;
-        let last = cursor.heads.get(&options.args.rendition_id);
-        let pending = cursor
-            .pending
-            .filter(|p| p.rendition == options.args.rendition_id)
-            .map(|p| PendingSource {
-                source: p.source,
-                sequence: p.request.sequence,
-                retention: p.request.retention_policy,
-            });
-        if pending.is_none() {
+        rendition: &TaikaiRenditionId,
+    ) -> Result<Option<File>> {
+        let name = blake3::hash(rendition.to_string().as_bytes()).to_hex();
+        self.try_lease(&format!("rendition-{name}.lock"))
+    }
+
+    fn try_lease(&self, name: &str) -> Result<Option<File>> {
+        let lease = self.dir.open_lock(name)?;
+        match lease.try_lock() {
+            Ok(()) => {
+                self.dir.require_same_lock(name, &lease)?;
+                Ok(Some(lease))
+            }
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    pub(super) fn fragment(&self, sequence: u64) -> Result<Fragment> {
+        let bytes = self
+            .outbox
+            .read(Self::outbox_name(sequence), MAX_FRAGMENT_BYTES)
+            .wrap_err_with(|| format!("read signed DA sequence {sequence} from the outbox"))?;
+        let fragment: Fragment =
+            norito::decode_canonical(&bytes).wrap_err("invalid signed Taikai fragment")?;
+        let request = &fragment.request;
+        request
+            .verify_signatures()
+            .map_err(|error| eyre!("signed Taikai fragment authorization failed: {error}"))?;
+        eyre::ensure!(
+            (&request.owner, request.network_id) == (&self.owner.0, self.network)
+                && (request.lane_id, request.epoch, request.sequence)
+                    == (self.lane, self.epoch, sequence)
+                && request.pin_scope_signatures.is_empty()
+                && request.signatures.len() == 1
+                && request.signatures[0].signer == self.owner.1,
+            "signed Taikai fragment differs from the journal"
+        );
+        Ok(fragment)
+    }
+
+    pub(super) fn resume(&self, options: &PublicationOptions<'_>) -> Result<Resume> {
+        let resume = self.read(|cursor| {
+            let last = cursor.heads.get(&options.args.rendition_id);
+            Resume {
+                last: last.map(|head| head.source.clone()),
+                pts: last.map_or(options.args.first_segment_pts, |head| head.pts),
+                unrecorded: cursor
+                    .backlog
+                    .iter()
+                    .filter(|(_, progress)| {
+                        !progress.recorded && progress.rendition == options.args.rendition_id
+                    })
+                    .map(|(sequence, _)| *sequence)
+                    .collect(),
+            }
+        })?;
+        if resume.unrecorded.is_empty() {
             options.validate_retention()?;
         }
-        Ok((
-            last.map(|head| head.source.clone()),
-            pending,
-            last.map_or(options.args.first_segment_pts, |head| head.pts),
-        ))
+        Ok(resume)
     }
 
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    pub(super) fn process(
+    /// Verify one of this rendition's fragments after a restart and reproduce its commitments
+    /// from the recorded rates, even if this process signs new segments with other settings.
+    pub(super) fn reopen(
+        &self,
+        options: &PublicationOptions<'_>,
+        layout: &IngestOutputLayout,
+        sequence: u64,
+    ) -> Result<Signed> {
+        let fragment = self.fragment(sequence)?;
+        eyre::ensure!(
+            Path::new(&fragment.artifact_root) == layout.root.canonicalize()?,
+            "resume the signed fragments with their original output root `{}`",
+            fragment.artifact_root
+        );
+        let manifest = fragment.manifest()?;
+        let (canonical, envelope) =
+            prepare_publication(&fragment.request, manifest.issued_at_unix, &fragment.rent)?;
+        let media = self.read(|cursor| {
+            cursor
+                .backlog
+                .get(&sequence)
+                .map(|progress| progress.media_sequence)
+        })?;
+        eyre::ensure!(
+            canonical == manifest
+                && fragment.rendition == options.args.rendition_id
+                && (
+                    &envelope.event_id,
+                    &envelope.stream_id,
+                    &envelope.rendition_id
+                ) == (&options.event, &options.stream, &options.rendition)
+                && media == Some(envelope.segment_sequence),
+            "signed Taikai manifest differs from the journal or recorded rent policy"
+        );
+        Ok(Signed {
+            fragment,
+            manifest,
+            envelope,
+        })
+    }
+
+    /// Assign the next DA and media sequence to one closed file and store the signed request.
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn sign(
         &self,
         source: &Path,
         layout: &IngestOutputLayout,
         options: &PublicationOptions<'_>,
         config: &Config,
-        publishers: &[&dyn PublicationSink],
         anchors: &DriftAnchors,
-        summary_log: Option<&mut IngestSummaryLog>,
-    ) -> Result<Option<IngestSummary>> {
+    ) -> Result<std::result::Result<Signed, Hold>> {
         let filename = source
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(|| eyre!("expected UTF-8 source filename"))?;
-        let (lock, mut cursor) = self.locked_cursor()?;
         let args = options.args;
         eyre::ensure!(
-            args.publish_da == !publishers.is_empty() && publishers.len() == self.targets.len(),
-            "Taikai publisher mode mismatch"
+            (&config.account, config.key_pair.public_key()) == (&self.owner.0, &self.owner.1),
+            "the Taikai journal was opened for a different publisher"
         );
+        // One signer at a time. Delivery continues while the media is hashed.
+        let signing = self.dir.open_lock(SIGNING_LOCK)?;
+        signing.lock()?;
+        self.dir.require_same_lock(SIGNING_LOCK, &signing)?;
+        let quorum = args.min_operators.unwrap_or(self.targets.len());
+        self.detach_laggards(quorum, args.max_backlog)?;
+        let (state, cursor) = self.locked()?;
+        drop(state);
         let previous = cursor.heads.get(&args.rendition_id);
-        // A sibling may have lost a response since this batch was scanned.
-        // Let its watcher resume the durable request. The caller refreshes
-        // its own pending filename and polls again without advancing either head.
-        if previous.is_some_and(|head| filename <= head.source.as_str())
-            || cursor.pending.as_ref().is_some_and(|pending| {
-                pending.rendition != args.rendition_id || pending.source != filename
-            })
-        {
-            return Ok(None);
+        if previous.is_some_and(|head| filename <= head.source.as_str()) {
+            return Ok(Err(Hold::Gone));
         }
-        let sequence = previous.map_or(args.sequence_start, |head| head.sequence);
+        let media_sequence = previous.map_or(args.sequence_start, |head| head.sequence);
         if self
             .scope
             .checkpoint
             .as_ref()
-            .is_some_and(|checkpoint| checkpoint.waiting(&cursor, sequence))
+            .is_some_and(|checkpoint| checkpoint.waiting(&cursor, media_sequence))
         {
-            return Ok(None);
+            return Ok(Err(Hold::Checkpoint));
+        }
+        if cursor.undelivered(quorum).count() >= args.max_backlog
+            || cursor.backlog.len() >= 2 * MAX_BACKLOG
+        {
+            return Ok(Err(Hold::Backlog));
         }
         let pts = previous.map_or(args.first_segment_pts, |head| head.pts);
-        let next_da = cursor
-            .next_da_sequence
+        let sequence = cursor.next_da_sequence;
+        let next_da = sequence
             .checked_add(1)
             .ok_or_else(|| eyre!("DA sequence exhausted"))?;
-        let next_media = sequence
+        let next_media = media_sequence
             .checked_add(1)
             .ok_or_else(|| eyre!("media sequence exhausted"))?;
-        let (manifest, envelope) = if let Some(pending) = &cursor.pending {
-            eyre::ensure!(
-                Path::new(&pending.artifact_root) == layout.root.canonicalize()?,
-                "resume the pending publication with its original output root"
-            );
-            let request = &pending.request;
-            eyre::ensure!(
-                pending.summary.is_some() == summary_log.is_some(),
-                "resume the pending publication with its original --summary-out setting"
-            );
-            if let (Some(expected), Some(log)) = (&pending.summary, &summary_log) {
-                log.require_original(expected)?;
-            }
-            request
-                .verify_signatures()
-                .map_err(|error| eyre!("pending Taikai request authorization failed: {error}"))?;
-            eyre::ensure!(
-                (&request.owner, request.network_id) == (&config.account, config.network_id)
-                    && request.lane_id == options.da.lane_id
-                    && request.epoch == options.da.epoch
-                    && request.sequence == cursor.next_da_sequence
-                    && request.signatures.len() == 1
-                    && &request.signatures[0].signer == config.key_pair.public_key(),
-                "pending Taikai request differs from the journal"
-            );
-            // Reproduce the signed quote with the original rates even if this
-            // process uses a different policy for newly signed segments.
-            let manifest = DaManifestV1::decode_canonical(
-                request
-                    .norito_manifest
-                    .as_deref()
-                    .ok_or_else(|| eyre!("pending request lacks a manifest"))?,
-            )?;
-            let (canonical, envelope) =
-                prepare_publication(request, manifest.issued_at_unix, &pending.rent)?;
-            eyre::ensure!(
-                canonical == manifest
-                    && (
-                        &envelope.event_id,
-                        &envelope.stream_id,
-                        &envelope.rendition_id
-                    ) == (&options.event, &options.stream, &options.rendition)
-                    && envelope.segment_sequence == sequence
-                    && envelope.segment_start_pts.as_micros() == pts,
-                "pending Taikai manifest differs from the journal or recorded rent policy"
-            );
-            (manifest, envelope)
-        } else {
-            // A rotating encoder may have already retired a filename discovered
-            // in a previous scan. Only initial absence permits a rescan.
-            let directory = OwnerDirectory::open(policy_output_parent(source))?;
-            let Some(bytes) = directory.read_regular_optional(filename, DA_UPLOAD_MAX_BYTES)?
-            else {
-                return Ok(None);
-            };
-            let payload = bytes.to_vec();
-            drop(bytes);
-            let now = SystemTime::now();
-            let wallclock = now.duration_since(UNIX_EPOCH)?.as_millis();
-            let drift = anchors
-                .measure(pts, wallclock)
-                .clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32;
-            let media = IngestMetadataParams {
-                event_id: &options.event,
-                stream_id: &options.stream,
-                rendition_id: &options.rendition,
-                track: &options.track,
-                segment_sequence: sequence,
-                segment_start_pts: pts,
-                segment_duration: args.segment_duration,
-                wallclock_unix_ms: u64::try_from(wallclock)?,
-                ingest_latency_ms: compute_ingest_latency_ms(args.ingest_latency_ms, source, now),
-                live_edge_drift_ms: Some(drift),
-                ingest_node_id: args
-                    .ingest_node_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty()),
-            };
-            // An invalid end timestamp must leave the journal available for
-            // a corrected invocation, without reserving an impossible request.
-            pts.checked_add(u64::from(media.segment_duration))
-                .ok_or_else(|| eyre!("Taikai presentation timestamp exhausted"))?;
-            let (request, manifest, envelope) =
-                options.prepare(config, payload, &cursor, &media)?;
-            cursor.pending = Some(Pending {
-                source: filename.to_owned(),
-                source_directory: source.parent().map(path_to_string).unwrap_or_default(),
-                rendition: args.rendition_id.clone(),
-                artifact_root: layout
-                    .root
-                    .canonicalize()?
-                    .into_os_string()
-                    .into_string()
-                    .map_err(|_| eyre!("Taikai output root must be valid UTF-8"))?,
-                request,
-                rent: options.rent.clone(),
-                summary: summary_log.as_ref().map(|log| log.position()).transpose()?,
-                completed: Vec::new(),
-            });
-            self.save(&lock, &cursor)?;
-            (manifest, envelope)
-        };
-        let request = &cursor
-            .pending
-            .as_ref()
-            .ok_or_else(|| eyre!("missing pending request"))?
-            .request;
-        let duration = envelope.segment_duration.as_micros();
+        // An invalid end timestamp must leave the journal available for
+        // a corrected invocation, without reserving an impossible request.
         let next_pts = pts
-            .checked_add(u64::from(duration))
+            .checked_add(u64::from(args.segment_duration))
             .ok_or_else(|| eyre!("Taikai presentation timestamp exhausted"))?;
-        let outputs = layout.allocate_paths(source, sequence, request.sequence);
+        // A rotating encoder may have already retired a filename discovered
+        // in a previous scan. Only initial absence permits a rescan.
+        let directory = OwnerDirectory::open(policy_output_parent(source))?;
+        let Some(bytes) = directory.read_regular_optional(filename, DA_UPLOAD_MAX_BYTES)? else {
+            return Ok(Err(Hold::Gone));
+        };
+        let payload = bytes.to_vec();
+        drop(bytes);
+        let now = SystemTime::now();
+        let wallclock = now.duration_since(UNIX_EPOCH)?.as_millis();
+        let drift = anchors
+            .measure(pts, wallclock)
+            .clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32;
+        let media = IngestMetadataParams {
+            event_id: &options.event,
+            stream_id: &options.stream,
+            rendition_id: &options.rendition,
+            track: &options.track,
+            segment_sequence: media_sequence,
+            segment_start_pts: pts,
+            segment_duration: args.segment_duration,
+            wallclock_unix_ms: u64::try_from(wallclock)?,
+            ingest_latency_ms: compute_ingest_latency_ms(args.ingest_latency_ms, source, now),
+            live_edge_drift_ms: Some(drift),
+            ingest_node_id: args
+                .ingest_node_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        };
+        let (request, manifest, envelope) = options.prepare(config, payload, &cursor, &media)?;
+        let head = RenditionHead {
+            source: filename.to_owned(),
+            sequence: next_media,
+            pts: next_pts,
+            last_manifest: envelope.ingest.manifest_hash,
+            last_car: envelope.ingest.car.clone(),
+            availability: request.retention_policy.storage_class.into(),
+        };
+        let fragment = Fragment {
+            source: filename.to_owned(),
+            source_directory: source.parent().map(path_to_string).unwrap_or_default(),
+            rendition: args.rendition_id.clone(),
+            artifact_root: layout
+                .root
+                .canonicalize()?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| eyre!("Taikai output root must be valid UTF-8"))?,
+            request,
+            rent: options.rent.clone(),
+        };
+        let bytes = norito::to_bytes(&fragment)?;
+        eyre::ensure!(
+            bytes.len() <= MAX_FRAGMENT_BYTES,
+            "signed Taikai fragment exceeds its bound"
+        );
+        let (state, mut cursor) = self.locked()?;
+        eyre::ensure!(
+            cursor.next_da_sequence == sequence,
+            "another writer advanced the DA sequence without the signing lock"
+        );
+        // Nobody reads this entry until the cursor names it. A crash before that leaves
+        // the sequence free for the next fragment.
+        self.outbox.write_atomic_from_staging(
+            &self.staging,
+            Self::outbox_name(sequence),
+            &bytes,
+            PublishMode::Replace,
+        )?;
+        cursor.next_da_sequence = next_da;
+        cursor.heads.insert(args.rendition_id.clone(), head);
+        cursor.backlog.insert(
+            sequence,
+            Progress::new(&args.rendition_id, media_sequence, manifest.issued_at_unix),
+        );
+        self.save(&state, &cursor)?;
+        Ok(Ok(Signed {
+            fragment,
+            manifest,
+            envelope,
+        }))
+    }
+
+    /// Write the CAR, envelope and signed artifacts. Repeating this is harmless.
+    pub(super) fn bundle(
+        &self,
+        signed: &Signed,
+        layout: &IngestOutputLayout,
+    ) -> Result<IngestSummary> {
+        let Signed {
+            fragment,
+            manifest,
+            envelope,
+        } = signed;
+        let request = &fragment.request;
+        let source = fragment.source();
+        let outputs = layout.allocate_paths(&source, envelope.segment_sequence, request.sequence);
         let paths = layout.allocate_da_paths(&outputs.slug);
         let instrument = &envelope.instrumentation;
-        let summary = bundle_segment_with_envelope(
+        let start_pts = envelope.segment_start_pts.as_micros();
+        let duration = envelope.segment_duration.as_micros();
+        let bundle = bundle_segment_with_envelope(
             &BundleRequest {
-                payload_path: source,
+                payload_path: &source,
                 payload_bytes: Some(&request.payload),
                 da_chunk_size: request.chunk_size,
                 car_out: &outputs.car,
@@ -944,8 +1063,8 @@ impl PublisherJournal {
                 stream_id: envelope.stream_id.clone(),
                 rendition_id: envelope.rendition_id.clone(),
                 track: envelope.track.clone(),
-                segment_sequence: sequence,
-                segment_start_pts: pts,
+                segment_sequence: envelope.segment_sequence,
+                segment_start_pts: start_pts,
                 segment_duration: duration,
                 wallclock_unix_ms: envelope.wallclock_unix_ms,
                 ingest_latency_ms: instrument.encoder_to_ingest_latency_ms,
@@ -953,7 +1072,7 @@ impl PublisherJournal {
                 ingest_node_id: instrument.ingest_node_id.clone(),
                 extra_metadata: Some(envelope.metadata.clone()),
             },
-            &envelope,
+            envelope,
         )?;
         for path in [
             &outputs.car,
@@ -970,88 +1089,231 @@ impl PublisherJournal {
                 .as_deref()
                 .ok_or_else(|| eyre!("Taikai publication requires its DA manifest"))?,
         )?;
-        write_output(&paths.manifest_json, &json::to_vec(&manifest)?)?;
-        if args.stream_transaction_hash.is_some() {
-            let ssm = request
+        write_output(&paths.manifest_json, &json::to_vec(manifest)?)?;
+        let signed_entry = |key: &str| {
+            request
                 .metadata
                 .items
                 .iter()
-                .find(|entry| entry.key == "taikai.ssm")
+                .find(|entry| entry.key == key)
+                .map(|entry| entry.value.as_slice())
+        };
+        let paid = self.scope.transaction.is_some();
+        if paid {
+            let ssm = signed_entry("taikai.ssm")
                 .ok_or_else(|| eyre!("paid stream publication requires a signed segment"))?;
-            write_output(&paths.ssm, &ssm.value)?;
+            write_output(&paths.ssm, ssm)?;
         }
-        let trm = request
-            .metadata
-            .items
-            .iter()
-            .find(|entry| entry.key == "taikai.trm");
+        let trm = signed_entry("taikai.trm");
         if let Some(trm) = trm {
-            write_output(&paths.trm, &trm.value)?;
+            write_output(&paths.trm, trm)?;
         }
-        if cursor.pending()?.completed.is_empty() {
-            write_request(&paths, request)?;
-        }
-        let has_trm = trm.is_some();
-        let mirrors = self.finish_pins(
-            &lock,
-            &mut cursor,
-            publishers,
-            &paths,
-            &outputs.slug,
-            manifest.issued_at_unix,
-        )?;
-        let pending = cursor.pending()?;
-        let request = &pending.request;
+        // The request never changes. Each operator's pin witness is a separate file.
+        write_output(&paths.request, &norito::to_bytes(request)?)?;
         let drift = instrument.live_edge_drift_ms.unwrap_or_default();
-        let summary = IngestSummary {
-            payload_path: Path::new(&pending.source_directory).join(&pending.source),
-            bundle: summary,
+        Ok(IngestSummary {
+            payload_path: source,
+            bundle,
             drift_ms: i128::from(drift),
             live_edge_drift_ms: drift,
             da_sequence: request.sequence,
-            stream_transaction: args.stream_transaction_hash,
+            stream_transaction: paid
+                .then(|| DaUploadDescriptor::stream_for_request(request))
+                .transpose()
+                .map_err(eyre::Report::msg)?
+                .flatten(),
             da_request_path: paths.request,
             manifest_path: paths.manifest,
             manifest_json_path: paths.manifest_json,
-            ssm_path: args.stream_transaction_hash.map(|_| paths.ssm),
-            trm_path: has_trm.then_some(paths.trm),
-            da_receipt_path: args.publish_da.then_some(paths.receipt),
-            source_expires_at_unix: pending
-                .completed
-                .first()
-                .map(|proof| proof.pin.source_deadline(manifest.issued_at_unix))
-                .transpose()?,
-            mirrors,
+            ssm_path: paid.then_some(paths.ssm),
+            trm_path: trm.is_some().then_some(paths.trm),
+            operators: Vec::new(),
+            operators_expected: self.targets.len(),
+            published_unix_ms: None,
             slug: outputs.slug,
             manifest_hash: envelope.ingest.manifest_hash,
             storage_ticket: envelope.ingest.storage_ticket,
-            sequence,
-            segment_start_pts: pts,
+            sequence: envelope.segment_sequence,
+            segment_start_pts: start_pts,
             segment_duration: duration,
             wallclock_unix_ms: envelope.wallclock_unix_ms,
             ingest_latency_ms: instrument.encoder_to_ingest_latency_ms,
             ingest_node_id: instrument.ingest_node_id.clone(),
-        };
-        if let (Some(log), Some(position)) = (summary_log, &pending.summary) {
-            log.write_entry(&summary, position)?;
-        }
-        let availability = request.retention_policy.storage_class.into();
-        cursor.next_da_sequence = next_da;
-        cursor.heads.insert(
-            args.rendition_id.clone(),
-            RenditionHead {
-                source: filename.to_owned(),
-                sequence: next_media,
-                pts: next_pts,
-                last_manifest: envelope.ingest.manifest_hash,
-                last_car: envelope.ingest.car.clone(),
-                availability,
-            },
-        );
-        cursor.pending = None;
-        self.save(&lock, &cursor)?;
-        Ok(Some(summary))
+        })
     }
+
+    /// Finish this rendition's oldest fragment once `quorum` operators hold it. The summary line
+    /// is reserved in the journal first, so an interrupted append is completed and never repeated.
+    pub(super) fn record(
+        &self,
+        summary: &mut IngestSummary,
+        layout: &IngestOutputLayout,
+        quorum: usize,
+        log: Option<&mut IngestSummaryLog>,
+    ) -> Result<bool> {
+        let sequence = summary.da_sequence;
+        let (lock, mut cursor) = self.locked()?;
+        let shared = cursor.backlog.iter().find_map(|(other, progress)| {
+            let reserved = progress.summary.as_ref()?;
+            (*other != sequence).then(|| (progress.rendition.clone(), reserved.position.file))
+        });
+        let progress = cursor.progress(sequence)?;
+        let held: Vec<_> = progress.held().collect();
+        if held.len() < quorum {
+            return Ok(false);
+        }
+        eyre::ensure!(
+            progress.summary.is_none() || log.is_some(),
+            "resume the signed fragments with their original --summary-out setting"
+        );
+        // The moment the publication reached its required number of operators.
+        let mut times: Vec<_> = held
+            .iter()
+            .map(|(_, pin)| pin.acknowledged_unix_ms)
+            .collect();
+        times.sort_unstable();
+        summary.published_unix_ms = quorum
+            .checked_sub(1)
+            .and_then(|last| times.get(last).copied());
+        summary.operators = held
+            .into_iter()
+            .map(|(index, pin)| {
+                let (receipt, authorization) = layout.operator_paths(&summary.slug, index);
+                OperatorProof {
+                    primary: index == 0,
+                    public_key: self.targets[index as usize].0.to_string(),
+                    receipt,
+                    authorization,
+                    source_expires_at_unix: pin.source_expires_at_unix,
+                    acknowledged_unix_ms: pin.acknowledged_unix_ms,
+                }
+            })
+            .collect();
+        if let Some(log) = log {
+            let line = match &progress.summary {
+                Some(reserved) if log.holds(&reserved.position)? => None,
+                // The place of this entry is gone with its file. The new one gets all of it.
+                Some(reserved) => Some(reserved.line.clone()),
+                None => Some(summary_line(summary)?),
+            };
+            if let Some(line) = line {
+                let position = log.position()?;
+                if let Some((rendition, file)) = shared {
+                    eyre::ensure!(
+                        file != position.file,
+                        "rendition `{rendition}` has an unfinished entry in this summary file. Restart its watcher first, or give each watcher its own --summary-out"
+                    );
+                }
+                progress.summary = Some(ReservedSummary { position, line });
+                self.save(&lock, &cursor)?;
+            }
+            let progress = cursor.progress(sequence)?;
+            let reserved = progress
+                .summary
+                .as_ref()
+                .ok_or_else(|| eyre!("missing reserved summary entry"))?;
+            log.write_entry(&reserved.line, &reserved.position)?;
+        }
+        let progress = cursor.progress(sequence)?;
+        progress.recorded = true;
+        progress.summary = None;
+        let settled = cursor.settle(self.targets.len());
+        self.save(&lock, &cursor)?;
+        for sequence in settled {
+            self.outbox.remove_private(Self::outbox_name(sequence))?;
+        }
+        Ok(true)
+    }
+
+    /// Delete the oldest media copies in this output directory beyond `keep` fragments.
+    /// A fragment that still waits for an operator keeps its copy, and all evidence stays.
+    pub(super) fn drop_old_media(&self, layout: &IngestOutputLayout, keep: usize) -> Result<()> {
+        let (next, pending) = self.read(|cursor| {
+            let pending: BTreeSet<u64> = cursor.backlog.keys().copied().collect();
+            (cursor.next_da_sequence, pending)
+        })?;
+        let mut copies = BTreeMap::new();
+        for entry in fs::read_dir(&layout.car_dir)? {
+            let name = entry?.file_name();
+            let Some(slug) = name.to_str().and_then(|name| name.strip_suffix(".car")) else {
+                continue;
+            };
+            let sequence = slug
+                .rsplit_once('_')
+                .and_then(|(_, digits)| digits.parse::<u64>().ok());
+            if let Some(sequence) = sequence
+                && sequence < next
+                && !pending.contains(&sequence)
+            {
+                copies.insert(sequence, slug.to_owned());
+            }
+        }
+        while copies.len() > keep
+            && let Some((_, slug)) = copies.pop_first()
+        {
+            // The CAR goes last. Its name brings an interrupted deletion back here.
+            for path in [
+                layout.allocate_da_paths(&slug).request,
+                layout.car_dir.join(format!("{slug}.car")),
+            ] {
+                match fs::remove_file(&path) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(eyre::Report::new(error)
+                            .wrap_err(format!("delete the old copy `{}`", path.display())));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Give up on operators that lack a full backlog of fragments the stream already published
+    /// without them. DA sequences are contiguous, so such an operator cannot rejoin this stream.
+    fn detach_laggards(&self, quorum: usize, max_backlog: usize) -> Result<()> {
+        let laggards = |cursor: &Cursor| cursor.laggards(self.targets.len(), quorum, max_backlog);
+        if self.read(|cursor| laggards(cursor).is_empty())? {
+            return Ok(());
+        }
+        self.update(|cursor| {
+            let laggards = laggards(cursor);
+            cursor.detached.extend(laggards);
+            Ok(())
+        })
+    }
+
+    /// Renditions whose fragments keep the backlog full.
+    pub(super) fn undelivered_renditions(&self, quorum: usize) -> Result<BTreeSet<String>> {
+        self.read(|cursor| {
+            cursor
+                .undelivered(quorum)
+                .map(|progress| progress.rendition.clone())
+                .collect()
+        })
+    }
+
+    /// Renditions that have to sign before `rendition` can pass its next checkpoint.
+    pub(super) fn checkpoint_waits_for(&self, rendition: &str) -> Result<Vec<String>> {
+        self.read(|cursor| {
+            let next = |id: &str| cursor.heads.get(id).map_or(0, |head| head.sequence);
+            let own = next(rendition);
+            self.scope
+                .checkpoint
+                .iter()
+                .flat_map(|checkpoint| &checkpoint.renditions)
+                .filter(|id| next(id) < own)
+                .cloned()
+                .collect()
+        })
+    }
+}
+
+/// One summary line, reserved before it is appended.
+#[derive(Debug, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_cli::taikai::publication::ReservedSummary")]
+pub(super) struct ReservedSummary {
+    position: SummaryPosition,
+    line: Vec<u8>,
 }
 
 // The CAR packer flushes its staging files. Make the four final files and
@@ -1072,12 +1334,7 @@ fn sync_output(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn write_request(paths: &DaRequestPaths, request: &DaIngestRequest) -> Result<()> {
-    write_output(&paths.request, &norito::to_bytes(request)?)?;
-    write_output(&paths.request_json, &json::to_vec(request)?)
-}
-
-fn write_output(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(super) fn write_output(path: &Path, bytes: &[u8]) -> Result<()> {
     let directory = OwnerDirectory::open(policy_output_parent(path))?;
     directory.write_private_atomic(
         path.file_name()

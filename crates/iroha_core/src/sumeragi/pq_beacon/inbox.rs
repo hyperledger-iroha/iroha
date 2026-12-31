@@ -277,7 +277,9 @@ impl Inbox {
 
     // Preserve each verified original across view changes. A new proposal
     // must not evict an earlier lock. Only a certified decision may occupy
-    // the public archive. Do not copy rejected candidate bytes.
+    // the public archive. Do not copy rejected candidate bytes. A restart replays
+    // finished rounds from the archive. Do not stage those originals again:
+    // their round is already retired, so nothing would remove the copies.
     pub(super) fn retain(
         &self,
         height: u64,
@@ -290,18 +292,24 @@ impl Inbox {
                 "cannot retain PQ proposals during offline replay",
             ));
         }
-        let name = pinned_name(height, control);
-        match self.input.read_optional(&name, MAX_FREEZE_BYTES)? {
-            Some(original) if original.as_slice() != bytes => {
-                return Err(refused("conflicting original"));
+        let archived = self
+            .archive
+            .read_optional(beacon_name(height), MAX_FREEZE_BYTES)?
+            .is_some_and(|original| original.as_slice() == bytes);
+        if !archived {
+            let name = pinned_name(height, control);
+            match self.input.read_optional(&name, MAX_FREEZE_BYTES)? {
+                Some(original) if original.as_slice() != bytes => {
+                    return Err(refused("conflicting original"));
+                }
+                Some(_) => {}
+                None => self
+                    .input
+                    .write_atomic(name, bytes, PublishMode::CreateNew)?,
             }
-            Some(_) => {}
-            None => self
-                .input
-                .write_atomic(name, bytes, PublishMode::CreateNew)?,
+            self.input.sync()?;
+            self.input.revalidate()?;
         }
-        self.input.sync()?;
-        self.input.revalidate()?;
         let _ = self
             .wanted
             .lock()

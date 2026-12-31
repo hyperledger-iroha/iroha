@@ -70,11 +70,18 @@ def exitAfter (s : State) (key : VKey) (release : Nat) (v : Validator) (boundary
   frozen s v
   prune (setValidator s key v)
 
+/-- A committed release cannot be moved earlier. One nominal epoch past the unbonding delay
+leaves room for inclusion and bounds how long a request can hold a finite registry slot. -/
+def latestRelease (s : State) (m : MoneyPolicy) : Nat :=
+  sat64 (s.nowMs + m.delayMs + s.epochBlocks * s.cadenceMs)
+
 def exitValidator (a : AccountId) (key : VKey) (release : Nat) : Prog State Unit := do
   common key.1
   require (a == key.2) .unauthorized
   let w ← view
   require (release >= w.fam.nowMs) .policy
+  let money ← readResult w.fam.monetary.read
+  require (release <= latestRelease w.fam money) .policy
   let v ← readResult (valAt w.fam key)
   let boundary ← readResult (eligibleHeight w.fam key.1 w.fam.height)
   let out ← readResult (exitAfter w.fam key release v boundary)
@@ -82,7 +89,8 @@ def exitValidator (a : AccountId) (key : VKey) (release : Nat) : Prog State Unit
 
 theorem exit_ok (a key release) (w w' : World State) :
     (exitValidator a key release).run w = .ok ((),w') ↔ eligibleLane w.fam key.1 ∧
-    a = key.2 ∧ w.fam.nowMs <= release ∧ ∃ v boundary out, valAt w.fam key = .ok v ∧
+    a = key.2 ∧ w.fam.nowMs <= release ∧ ∃ money, w.fam.monetary.read = .ok money ∧
+    release <= latestRelease w.fam money ∧ ∃ v boundary out, valAt w.fam key = .ok v ∧
     eligibleHeight w.fam key.1 w.fam.height = .ok boundary ∧
     exitAfter w.fam key release v boundary = .ok out ∧ w' = {w with fam := out} := by
   isi_ok [exitValidator, common_ok, eligibleLane, readResult_ok]
@@ -93,6 +101,14 @@ theorem exit_within (a key release) : (exitValidator a key release).Within Effec
 theorem exit_authority (a key release) {w w' : World State}
     (h : (exitValidator a key release).run w = .ok ((),w')) : a = key.2 :=
   ((exit_ok ..).mp h).2.1
+
+/-- No accepted exit can hold its registry slot beyond the committed bound. -/
+theorem exit_release_bounded (a key release) {w w' : World State}
+    (h : (exitValidator a key release).run w = .ok ((),w')) :
+    ∃ money, w.fam.monetary.read = .ok money ∧ w.fam.nowMs <= release ∧
+      release <= latestRelease w.fam money := by
+  obtain ⟨_,_,now,money,hm,hr,_⟩ := (exit_ok ..).mp h
+  exact ⟨money,hm,now,hr⟩
 
 isi "iroha.staking.exit_public_lane_validator" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/staking.rs::impl Execute for ExitPublicLaneValidator",
@@ -108,6 +124,7 @@ isi "iroha.staking.exit_public_lane_validator" where
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_lane_allows_staking(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_canonical_staking_owner(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_validator_authority(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_bounded_release(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_public_lane_validator_record_matches_key(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn scheduled_validator_deactivation_height(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn validator_eligibility_height(",
@@ -121,5 +138,6 @@ isi "iroha.staking.exit_public_lane_validator" where
   characterization := [exit_ok]
   effects := [exit_within]
   authority := [exit_authority]
+  invariant := [exit_release_bounded]
 
 end Iroha.Isi.Finance.Staking

@@ -27,9 +27,12 @@ fn authenticated_candidate(
 
 async fn observe_geometry(
     transport: OwnedTransport,
-    cipher: crate::peer::cryptographer::Cryptographer<iroha_crypto::encryption::ChaCha20Poly1305>,
+    cipher: crate::peer::cryptographer::Cryptographer<iroha_crypto::encryption::Aes256Gcm>,
     network: iroha_data_model::NetworkId,
-    peers: (iroha_model_base::peer::PeerId, iroha_model_base::peer::PeerId),
+    peers: (
+        iroha_model_base::peer::PeerId,
+        iroha_model_base::peer::PeerId,
+    ),
     seen: oneshot::Sender<([u8; 32], [u8; 32])>,
     finish: oneshot::Receiver<()>,
 ) {
@@ -47,15 +50,15 @@ async fn crossed_authenticated_candidates_complete_same_geometry_after_exact_rea
     use crate::network::reader_arbitration_fixture::Owner;
     use crate::peer::cryptographer::Cryptographer;
     use futures::FutureExt;
-    use iroha_crypto::encryption::ChaCha20Poly1305;
+    use iroha_crypto::encryption::Aes256Gcm;
     let a = peer(61);
     let b = peer(62);
     let pa = pool(3);
     let pb = pool(3);
     let mut ca = Owner::default();
     let mut cb = Owner::default();
-    let first = Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[61; 32]).unwrap();
-    let second = Cryptographer::<ChaCha20Poly1305>::new_with_raw_key_bytes(&[62; 32]).unwrap();
+    let first = Cryptographer::<Aes256Gcm>::new_with_raw_key_bytes(&[61; 32]).unwrap();
+    let second = Cryptographer::<Aes256Gcm>::new_with_raw_key_bytes(&[62; 32]).unwrap();
     let (low, high) = if first.session_binding < second.session_binding {
         (first, second)
     } else {
@@ -117,10 +120,20 @@ async fn crossed_authenticated_candidates_complete_same_geometry_after_exact_rea
     let (release_a, finish_a) = oneshot::channel();
     let (release_b, finish_b) = oneshot::channel();
     let left_task = tokio::spawn(a_permit.run(observe_geometry(
-        left, high.clone(), network, (a.id().clone(), b.id().clone()), seen_a, finish_a,
+        left,
+        high.clone(),
+        network,
+        (a.id().clone(), b.id().clone()),
+        seen_a,
+        finish_a,
     )));
     let right_task = tokio::spawn(b_permit.run(observe_geometry(
-        right, high.clone(), network, (b.id().clone(), a.id().clone()), seen_b, finish_b,
+        right,
+        high.clone(),
+        network,
+        (b.id().clone(), a.id().clone()),
+        seen_b,
+        finish_b,
     )));
     let (left, right) = tokio::time::timeout(Duration::from_secs(2), async {
         tokio::try_join!(observe_a, observe_b)

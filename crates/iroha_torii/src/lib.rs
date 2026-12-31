@@ -70,6 +70,8 @@ mod query_memory_reclamation_tests;
 #[cfg(feature = "app_api")]
 mod ram_lfe_taira;
 #[cfg(feature = "app_api")]
+mod recent_state_rows;
+#[cfg(feature = "app_api")]
 mod reserve_account_proof;
 #[cfg(feature = "app_api")]
 mod reserve_policy_proof;
@@ -2750,6 +2752,9 @@ struct AppState {
     transaction_batch_max_transactions: usize,
     transaction_batch_max_bytes: usize,
     state: Arc<CoreState>,
+    /// Certified State rows of the last few heights, for readers on slow links.
+    #[cfg(feature = "app_api")]
+    recent_state_rows: Arc<recent_state_rows::RecentStateRows>,
     #[cfg(feature = "app_api")]
     musubi_search: Arc<RwLock<iroha_core::musubi_search::MusubiSearchIndexV1>>,
     /// Summaries of blocks the Explorer feed has read, so repeat reads skip body I/O.
@@ -2867,8 +2872,10 @@ struct AppState {
     #[cfg(feature = "app_api")]
     recipient_lookup_rate_limiter: limits::RateLimiter,
     da_ingest: iroha_config::parameters::actual::DaIngest,
-    da_ingest_compute_inflight: Arc<tokio::sync::Semaphore>,
-    da_upload_finishes: Arc<tokio::sync::Semaphore>,
+    da_ingest_compute_inflight: da::DaWorkLimit,
+    da_upload_finishes: da::DaWorkLimit,
+    #[cfg(feature = "app_api")]
+    taikai_openings: da::Openings,
     da_spooler: Option<Arc<da::DaSpooler>>,
     sumeragi: Option<iroha_core::sumeragi::node::NodeHandle>,
     #[cfg(any(feature = "app_api", feature = "connect"))]
@@ -39439,6 +39446,8 @@ impl Torii {
                 INGEST => limited_canonical_account_post(da::handler_post_da_ingest, app_state, body_limit, body_limit);
                 INGEST_PARTS => limited_canonical_account_post(da::handler_post_da_parts, app_state, part_limit, part_limit);
                 MANIFEST => public_get(da::handler_get_da_manifest);
+                TAIKAI_FRAGMENTS => public_get(da::handler_get_taikai_fragments);
+                TAIKAI_SHARD => public_get(da::handler_get_taikai_shard);
             );
         }
         mount_catalog_route_rows!(
@@ -42757,6 +42766,10 @@ ingress,
             "da_ingest.max_concurrent_compute_jobs",
             self.da_ingest.max_concurrent_compute_jobs.get(),
         )?;
+        validate_semaphore_permits(
+            "da_ingest.max_queued_compute_jobs",
+            self.da_ingest.max_queued_compute_jobs.get(),
+        )?;
         let mcp_max_inflight_dispatches = validate_semaphore_permits(
             "mcp.max_inflight_dispatches",
             self.mcp.max_inflight_dispatches.get(),
@@ -43027,6 +43040,11 @@ ingress,
                 replay_lifecycle_lock: Arc::new(parking_lot::Mutex::new(())),
                 spooler: None,
             });
+        }
+        // These files hold no custody, so a problem with them does not stop the node.
+        #[cfg(feature = "app_api")]
+        if let Err(error) = da::remove_unpublished_artifacts(&self.da_ingest.manifest_store_dir) {
+            iroha_logger::warn!(%error, "unfinished DA files of an earlier run remain in the spool");
         }
         let replay_store_dir = self.da_ingest.replay_cache_store_dir.clone();
         let replay_cursor_store = da::ReplayCursorStore::open_with_max_lane_epochs(
@@ -43326,12 +43344,18 @@ ingress,
             "da_ingest.max_concurrent_compute_jobs",
             self.da_ingest.max_concurrent_compute_jobs.get(),
         )?;
-        let da_upload_finishes = Arc::new(tokio::sync::Semaphore::new(
+        let da_ingest_max_queued_compute_jobs = validate_semaphore_permits(
+            "da_ingest.max_queued_compute_jobs",
+            self.da_ingest.max_queued_compute_jobs.get(),
+        )?;
+        let da_ingest_compute_inflight = da::DaWorkLimit::new(
             da_ingest_max_concurrent_compute_jobs,
-        ));
-        let da_ingest_compute_inflight = Arc::new(tokio::sync::Semaphore::new(
+            da_ingest_max_queued_compute_jobs,
+        );
+        let da_upload_finishes = da::DaWorkLimit::new(
             da_ingest_max_concurrent_compute_jobs,
-        ));
+            da_ingest_max_queued_compute_jobs,
+        );
         let mcp_tools = Arc::new(if self.mcp.enabled {
             mcp::build_tool_specs(&self.mcp)
         } else {
@@ -43409,6 +43433,8 @@ ingress,
             transaction_batch_max_transactions: self.transaction_batch_max_transactions,
             transaction_batch_max_bytes: self.transaction_max_content_len,
             state: self.state.clone(),
+            #[cfg(feature = "app_api")]
+            recent_state_rows: Arc::default(),
             #[cfg(feature = "app_api")]
             musubi_search: self.musubi_search.clone(),
             #[cfg(feature = "app_api")]
@@ -43524,6 +43550,8 @@ ingress,
             da_ingest: self.da_ingest.clone(),
             da_ingest_compute_inflight,
             da_upload_finishes,
+            #[cfg(feature = "app_api")]
+            taikai_openings: da::Openings::new(self.da_ingest.replay_cache_max_lane_epochs.get()),
             da_spooler: da_runtime.spooler,
             sumeragi: self.sumeragi.clone(),
             #[cfg(any(feature = "app_api", feature = "connect"))]
@@ -44117,6 +44145,15 @@ ingress,
                     shutdown_signal.clone(),
                 )),
             });
+            #[cfg(feature = "app_api")]
+            critical_workers.push(ToriiCriticalWorker {
+                name: "recent_state_rows",
+                task: tokio::spawn(recent_state_rows::keep(
+                    app_state.recent_state_rows.clone(),
+                    app_state.state.clone(),
+                    shutdown_signal.clone(),
+                )),
+            });
         }
         if let Some(runtime) = self.iso_bridge.as_ref() {
             critical_workers.push(ToriiCriticalWorker {
@@ -44281,6 +44318,27 @@ ingress,
             critical_workers.push(ToriiCriticalWorker {
                 name: "musubi_search_projection",
                 task: self.spawn_musubi_search_projection_worker(shutdown_signal.clone()),
+            });
+        }
+        #[cfg(feature = "app_api")]
+        if !emergency_fast {
+            critical_workers.push(ToriiCriticalWorker {
+                name: "da_media_custody",
+                task: da::spawn_media_custody_worker(
+                    da::MediaCustody {
+                        spool: self.da_ingest.manifest_store_dir.clone(),
+                        network_id: *self.state.network_id_ref(),
+                        receipt_log: Arc::clone(&app_state.da_receipt_log),
+                        replay_cache: Arc::clone(&app_state.da_replay_cache),
+                        lifecycle: Arc::clone(&app_state.da_replay_lifecycle_lock),
+                        stream_idle_secs: self.da_ingest.stream_idle_secs.get(),
+                        anchored: self.da_ingest.taikai_anchor.is_some(),
+                        shutdown: shutdown_signal.clone(),
+                    },
+                    &self.da_ingest,
+                    app_state.telemetry_handle(),
+                    Arc::clone(&self.state),
+                ),
             });
         }
         #[cfg(feature = "app_api")]

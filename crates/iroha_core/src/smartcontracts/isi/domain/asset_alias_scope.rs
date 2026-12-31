@@ -2662,6 +2662,12 @@ impl Execute for Unregister<AssetDefinition> {
             &BTreeSet::from([asset_definition_id.clone()]),
             &format!("unregister asset definition {asset_definition_id}"),
         )?;
+        // The escrow of a registered SCCP route backs the route's outstanding liability.
+        crate::smartcontracts::isi::sccp::escrow::ensure_asset_definitions_not_retained_by_routes(
+            state_transaction.world(),
+            &BTreeSet::from([asset_definition_id.clone()]),
+            &format!("unregister asset definition {asset_definition_id}"),
+        )?;
         if let Some(reference) = crate::smartcontracts::isi::sorafs_moderation::retained_moderation_asset_definition_reference(
                 state_transaction.world(),
                 &asset_definition_id,

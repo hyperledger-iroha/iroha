@@ -50,7 +50,7 @@ theorem Step.keeps_receipt (h : Step w v) (key : Nat × Nat) (record : ClaimRece
     have eq := (rebindAfter_frame _ _ _ _ ht).trans (lifecycle_frame _ _ hs)
     rw [show t.rewards = w.fam.rewards from congrArg StakingFrame.rewards eq]; exact stored
   | exit k t =>
-    obtain ⟨_,_,_,r,d,out,_,_,ht,rfl⟩ := (exit_ok ..).mp h
+    obtain ⟨_,_,_,_,_,_,r,d,out,_,_,ht,rfl⟩ := (exit_ok ..).mp h
     have eq := exitAfter_frame _ _ _ _ _ _ ht
     rw [show out.rewards = w.fam.rewards from congrArg StakingFrame.rewards eq]; exact stored
   | bond x =>

@@ -5901,6 +5901,10 @@ fn release_sources_do_not_construct_fee_free_non_genesis_transactions() {
             "priced settlement",
             include_str!("atomic_private_settlement_priced.rs"),
         ),
+        (
+            "sponsor abort",
+            include_str!("atomic_private_settlement_registered_abort.rs"),
+        ),
     ] {
         assert!(
             !source.contains(&forbidden_constructor),

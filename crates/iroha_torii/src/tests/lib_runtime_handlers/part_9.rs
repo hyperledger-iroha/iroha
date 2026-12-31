@@ -2230,14 +2230,14 @@ async fn appeal_finance_publication_routes_authenticate_before_decoding() {
     }
     #[derive(Debug)]
     struct RouterGovernanceDagCheckpointState {
-        records: [Option<GovernanceDagSealedStateRecord>; 6],
-        generation_floors: [u64; 6],
+        records: [Option<GovernanceDagSealedStateRecord>; 5],
+        generation_floors: [u64; 5],
     }
     impl Default for RouterGovernanceDagCheckpointState {
         fn default() -> Self {
             Self {
                 records: std::array::from_fn(|_| None),
-                generation_floors: [0; 6],
+                generation_floors: [0; 5],
             }
         }
     }
@@ -2254,8 +2254,7 @@ async fn appeal_finance_publication_routes_authenticate_before_decoding() {
                 GovernanceDagSealedStateSlot::PublishIntent => 1,
                 GovernanceDagSealedStateSlot::ProducerCheckpoint => 2,
                 GovernanceDagSealedStateSlot::ProducerPublishIntent => 3,
-                GovernanceDagSealedStateSlot::IpfsRequestReplay => 4,
-                GovernanceDagSealedStateSlot::SignedHeadRequestReplay => 5,
+                GovernanceDagSealedStateSlot::SignedHeadRequestReplay => 4,
             }
         }
         fn expected_qualification() -> GovernanceDagRuntimeProviderQualificationV1 {

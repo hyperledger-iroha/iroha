@@ -22,7 +22,7 @@ use crate::{
 use iroha_data_model::{
     NetworkId,
     account::{Account, AccountId},
-    asset::{AssetDefinitionId, AssetId},
+    asset::{AssetBalancePolicy, AssetDefinitionId, AssetId},
     bridge::SccpNetworkV1,
     isi::Register,
     sccp::{
@@ -134,6 +134,45 @@ pub(super) fn route_asset(network: SccpNetworkV1) -> Result<AssetDefinitionId, E
     sccp_route_asset_definition_id(network).ok_or_else(|| {
         Error::InvariantViolation(format!("SCCP: {} has no route", network.profile_key()).into())
     })
+}
+
+/// Check that the network defines the asset of `network`'s route as every escrow movement needs it
+/// (§4.14.3 P6). `RegisterRoute` runs this for each revision; the definition then stays
+/// ([`ensure_asset_definitions_not_retained_by_routes`]).
+///
+/// Core cannot tell who defined the asset: whoever proposes the route checks its owner.
+///
+/// # Errors
+///
+/// Fails when the asset is not defined, does not keep global balances, which are the ones the
+/// escrow and every release name, or keeps fewer decimals than SCCP amounts have.
+pub(super) fn ensure_route_asset(
+    world: &(impl WorldReadOnly + ?Sized),
+    network: SccpNetworkV1,
+) -> Result<(), Error> {
+    let definition = world.asset_definition(&route_asset(network)?)?;
+    let refuse = |reason: &str| {
+        Error::InvariantViolation(
+            format!(
+                "SCCP: the asset of route {} {reason}",
+                network.profile_key()
+            )
+            .into(),
+        )
+    };
+    if definition.balance_scope_policy() != AssetBalancePolicy::Global {
+        return Err(refuse("does not keep global balances"));
+    }
+    if definition
+        .spec()
+        .scale()
+        .is_some_and(|scale| scale < SCCP_ASSET_SCALE)
+    {
+        return Err(refuse(&format!(
+            "keeps fewer than {SCCP_ASSET_SCALE} decimals"
+        )));
+    }
+    Ok(())
 }
 
 /// Return the balance id of `network`'s registered route escrow in the route's asset.
@@ -258,6 +297,34 @@ pub fn strand(
     Ok(())
 }
 
+/// Refuse to `context` while a route with a registered revision carries one of `definitions`.
+///
+/// Retiring a definition deletes every balance of it, and the escrow balance backs what the route
+/// owes (§4.15). A revision that was ever active stays registered, so its asset does too.
+///
+/// # Errors
+///
+/// Names the first route that carries one of `definitions`.
+pub(crate) fn ensure_asset_definitions_not_retained_by_routes(
+    world: &(impl WorldReadOnly + ?Sized),
+    definitions: &std::collections::BTreeSet<AssetDefinitionId>,
+    context: &str,
+) -> Result<(), Error> {
+    for (network, route) in store::routes::iter(world) {
+        let asset = route_asset(*network)?;
+        if !route.revisions.is_empty() && definitions.contains(&asset) {
+            return Err(Error::InvariantViolation(
+                format!(
+                    "cannot {context}: asset definition {asset} backs the escrow of SCCP route {}",
+                    network.profile_key()
+                )
+                .into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Return whether `account` is the escrow of a registered route.
 #[must_use]
 pub fn is_escrow(world: &(impl WorldReadOnly + ?Sized), account: &AccountId) -> bool {
@@ -284,12 +351,14 @@ mod tests {
     use crate::{
         kura::Kura,
         query::store::LiveQueryStore,
-        smartcontracts::isi::sccp::test_support::{authority, blank_state, header},
+        smartcontracts::isi::sccp::test_support::{
+            authority, blank_state, create_empty_routes, header, install_value_route, route_balance,
+        },
         state::{State, World},
     };
     use iroha_data_model::{
         Registrable,
-        asset::{AssetBalancePolicy, AssetDefinition},
+        asset::AssetDefinition,
         isi::{Burn, Mint, Transfer, Unregister},
         sccp::escrow::sccp_taira_xor_asset_definition_id,
     };
@@ -610,5 +679,138 @@ mod tests {
         let route = store::routes::get(&*stx.world, &SccpNetworkV1::TonMainnet).expect("route");
         assert_eq!(route.stranded, 10);
         strand(&mut stx, SccpNetworkV1::TonMainnet, u128::MAX).expect_err("overflow");
+    }
+
+    const KUSD: SccpNetworkV1 = SccpNetworkV1::TonTestnetKusd;
+
+    #[test]
+    fn a_route_asset_must_exist_with_global_balances_and_nine_decimals() {
+        use iroha_data_model::domain::Domain;
+        use iroha_model_base::domain::DomainId;
+        use iroha_primitives::numeric::NumericSpec;
+
+        let holder = authority(1);
+        let state = funded_state(&holder, 5);
+        let domain = DomainId::try_new("kusd", "universal").expect("domain id");
+        let asset = route_asset(KUSD).expect("asset");
+        let mut block = state.block(header(1));
+        let mut checked = |definition: Option<(NumericSpec, AssetBalancePolicy)>| {
+            let mut stx = block.transaction();
+            if let Some((spec, policy)) = definition {
+                // Restricted balances need a definition that a domain owns.
+                Register::domain(Domain::new(domain.clone()))
+                    .execute(&holder, &mut stx)
+                    .expect("the domain of the asset");
+                Register::asset_definition(AssetDefinition::new(
+                    asset.clone(),
+                    "KUSD".to_owned(),
+                    spec,
+                    policy,
+                    Some(domain.clone()),
+                ))
+                .execute(&holder, &mut stx)
+                .expect("asset definition");
+            }
+            ensure_route_asset(&*stx.world, SccpNetworkV1::TonTestnet)
+                .expect("the XOR route of the same chain is judged by XOR");
+            ensure_route_asset(&*stx.world, KUSD).map_err(|error| error.to_string())
+        };
+        let nine = NumericSpec::fractional(SCCP_ASSET_SCALE);
+        for spec in [
+            nine,
+            NumericSpec::fractional(18),
+            NumericSpec::unconstrained(),
+        ] {
+            assert_eq!(checked(Some((spec, AssetBalancePolicy::Global))), Ok(()));
+        }
+        checked(None).expect_err("the asset is not defined");
+        for (definition, reason) in [
+            (
+                (NumericSpec::fractional(8), AssetBalancePolicy::Global),
+                "SCCP: the asset of route ton-testnet-kusd keeps fewer than 9 decimals",
+            ),
+            (
+                (nine, AssetBalancePolicy::DataspaceRestricted),
+                "SCCP: the asset of route ton-testnet-kusd does not keep global balances",
+            ),
+        ] {
+            let error = checked(Some(definition)).expect_err("the escrow cannot use it");
+            assert!(error.contains(reason), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_registered_route_retains_its_asset_definition_and_domain() {
+        use iroha_data_model::{
+            IntoKeyValue as _,
+            asset::Asset,
+            domain::Domain,
+            parameter::{Parameter, system::SumeragiNposParameters},
+            sccp::registry::SccpRouteActivationV1,
+        };
+        use iroha_model_base::domain::DomainId;
+
+        let holder = authority(1);
+        let mut state = funded_state(&holder, 5);
+        // A retirement reads the staking policy that was committed before its block.
+        let policy = crate::sumeragi::test_chain::staking_fixture_policy(
+            SumeragiNposParameters::default().xor_asset_definition_id,
+        );
+        state
+            .world
+            .set_parameter_for_testing(Parameter::Custom(
+                policy.into_custom_parameter().expect("staking policy"),
+            ))
+            .expect("commit the staking policy");
+        let domain = DomainId::try_new("kusd", "universal").expect("domain id");
+        let asset = route_asset(KUSD).expect("asset");
+        let mut block = state.block(header(1));
+        for (registered, by_domain) in [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let mut stx = block.transaction();
+            Register::domain(Domain::new(domain.clone()))
+                .execute(&holder, &mut stx)
+                .expect("the domain of the asset");
+            Register::asset_definition(AssetDefinition::numeric(
+                asset.clone(),
+                "KUSD".to_owned(),
+                AssetBalancePolicy::Global,
+                Some(domain.clone()),
+            ))
+            .execute(&holder, &mut stx)
+            .expect("the asset");
+            // Genesis creates the empty route whether or not the network ever uses it.
+            create_empty_routes(&mut stx);
+            let escrow = escrow_account(stx.network_id(), KUSD).expect("route");
+            if registered {
+                install_value_route(&mut stx, KUSD, 1, SccpRouteActivationV1::InboundOnly, 100);
+                let (id, value) = Asset::new(
+                    AssetId::of(asset.clone(), escrow.clone()),
+                    unit_quantity(7).expect("quantity"),
+                )
+                .into_key_value();
+                stx.world.assets.insert(id, value);
+            }
+            let retired = if by_domain {
+                Unregister::domain(domain.clone()).execute(&holder, &mut stx)
+            } else {
+                Unregister::asset_definition(asset.clone()).execute(&holder, &mut stx)
+            };
+            if registered {
+                let error = retired
+                    .expect_err("the definition backs the escrow")
+                    .to_string();
+                assert!(
+                    error.contains("backs the escrow of SCCP route ton-testnet-kusd"),
+                    "{error}"
+                );
+                assert!(stx.world.asset_definition(&asset).is_ok());
+                assert!(stx.world.domain(&domain).is_ok());
+                assert_eq!(route_balance(&*stx.world, KUSD, &escrow), 7);
+            } else {
+                retired.expect("no revision carries the asset");
+                assert!(stx.world.asset_definition(&asset).is_err());
+            }
+        }
     }
 }

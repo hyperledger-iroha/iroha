@@ -124,6 +124,58 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
         self.read_execution_pair::<false>(height, before_read)
     }
 
+    /// Authenticate a recent local certificate through the tip that this State published it with.
+    ///
+    /// `published` was this State's own authenticated execution tip, so the read starts there and
+    /// covers the target and its parent only, however many blocks followed. The present journal
+    /// must still hold that block at that height. Every other check is the one of
+    /// [`Self::certified_from_execution`]. What it reads depends on what this node retained, so
+    /// never use it to determine on-chain costs.
+    ///
+    /// # Errors
+    /// Refuses genesis, non-State sources, a tip that the present history does not contain,
+    /// exhausted source admission, changed execution ancestry or invalid native certificates.
+    pub fn certified_from_published_execution(
+        &self,
+        published: crate::state::NativeExecutionTip,
+        before_read: impl FnMut(u64, u64) -> Result<(), ExecutionAttemptError<QueryExecutionFail>>,
+    ) -> Result<CertifiedBlock, ExecutionAttemptError<QueryExecutionFail>> {
+        let invalid = |message: &str| {
+            ExecutionAttemptError::Rejected(QueryExecutionFail::Conversion(message.into()))
+        };
+        let ChainSource::State(view) = &self.source else {
+            return Err(invalid(
+                "certificate read requires original State authority",
+            ));
+        };
+        let parent_height = published
+            .height()
+            .checked_sub(1)
+            .and_then(|height| usize::try_from(height).ok())
+            .and_then(NonZeroUsize::new)
+            .ok_or_else(|| invalid("genesis alone has no native CommitQC"))?;
+        let mut parent = None;
+        let mut current = None;
+        view.canonical_history()
+            .visit_executed_backwards_from_identity(
+                crate::state::AuthenticatedExecutionIdentity::tip(published),
+                parent_height,
+                before_read,
+                |receipt| {
+                    if receipt.height() == published.height() {
+                        current = Some(receipt);
+                    } else {
+                        parent = Some(receipt);
+                    }
+                    Ok(())
+                },
+            )?;
+        let parent = parent.ok_or_else(|| invalid("authenticated parent is absent"))?;
+        let current = current.ok_or_else(|| invalid("authenticated target is absent"))?;
+        self.verify_executed_successor(&parent, current)
+            .map_err(verification_attempt_failure)
+    }
+
     /// Verify a submitted exact quorum and availability frame against the
     /// original execution and its parent's authorized schedule. Different
     /// exact quorums may certify the same result. Never compare the incoming

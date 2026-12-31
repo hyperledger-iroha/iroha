@@ -41,6 +41,8 @@ use super::{
     persist::Write,
     traits::PublicationError,
 };
+#[cfg(any(test, feature = "test-network-private-settlement-evidence"))]
+use crate::private_settlement::process_cut;
 
 /// Sequential phases of one local Global offer, before RS16 authoring.
 #[derive(Clone, Copy)]
@@ -194,11 +196,22 @@ pub(super) struct WorkerTiming {
     block: Hash32,
     certified: bool,
     started: Instant,
+    /// The body whose durable append the test daemon reports to its process cuts.
+    #[cfg(any(test, feature = "test-network-private-settlement-evidence"))]
+    append: Option<std::sync::Arc<super::exec::Commit>>,
 }
 
 impl WorkerTiming {
     pub(super) fn start(op: &ExecOp) -> Option<Self> {
-        if !tracing::enabled!(tracing::Level::DEBUG) {
+        let enabled = tracing::enabled!(tracing::Level::DEBUG);
+        #[cfg(any(test, feature = "test-network-private-settlement-evidence"))]
+        let append = match op {
+            ExecOp::Append(commit) => Some(std::sync::Arc::clone(commit)),
+            _ => None,
+        };
+        #[cfg(any(test, feature = "test-network-private-settlement-evidence"))]
+        let enabled = enabled || append.is_some();
+        if !enabled {
             return None;
         }
         let (phase, body, block, certified) = match op {
@@ -219,10 +232,19 @@ impl WorkerTiming {
             block,
             certified,
             started: Instant::now(),
+            #[cfg(any(test, feature = "test-network-private-settlement-evidence"))]
+            append,
         })
     }
 
     pub(super) fn finish(self, done: &ExecDone) {
+        #[cfg(any(test, feature = "test-network-private-settlement-evidence"))]
+        if let (Some(commit), ExecDone::Appended { durable: true, .. }) = (&self.append, done) {
+            process_cut::after_carrier(
+                process_cut::CarrierStage::Kura,
+                commit.block.payload().as_slice(),
+            );
+        }
         let elapsed = self.started.elapsed();
         let outcome =
             match done {
@@ -285,6 +307,8 @@ pub(super) fn block_applied(block: &AvailableBody, commit_qc: &Qc) {
         payload_bytes = block.header().payload_len,
         "sumeragi block applied"
     );
+    #[cfg(any(test, feature = "test-network-private-settlement-evidence"))]
+    process_cut::after_carrier(process_cut::CarrierStage::World, block.payload().as_slice());
 }
 
 /// Lowercase hex of raw bytes.
@@ -844,5 +868,17 @@ mod tests {
         assert_eq!(line.field("result"), Some(hex32(0xe1).as_str()));
         assert_eq!(line.field("proposer"), Some("0"));
         assert_eq!(line.field("payload_bytes"), Some("2"));
+    }
+
+    /// With no armed process cut, `block_applied` logs its line and returns.
+    #[test]
+    fn block_applied_line_names_the_certified_block() {
+        let applied = block(4, Hash32([0xa0; 32]), Hash32([0xa1; 32]), &[9]);
+        let qc = commit_qc(&applied, Hash32([0xe2; 32]));
+        let lines = Capture::lines(|| block_applied(&applied, &qc));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].message, "sumeragi block applied");
+        assert_eq!(lines[0].field("height"), Some("4"));
+        assert_eq!(lines[0].field("result"), Some(hex32(0xe2).as_str()));
     }
 }

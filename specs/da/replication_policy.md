@@ -12,7 +12,7 @@ number of epochs and replicas without relying on submitter intent.
 
 | Blob class | Hot retention | Cold retention | Required replicas | Storage class | Governance tag |
 |------------|---------------|----------------|-------------------|----------------|----------------|
-| `taikai_segment` | 24 hours | 14 days | 5 | `hot` | `da.taikai.live` |
+| `taikai_segment` | 1 hour | 1 hour | 5 | `hot` | `da.taikai.live` |
 | `nexus_lane_sidecar` | 6 hours | 7 days | 4 | `warm` | `da.sidecar` |
 | `governance_artifact` | 12 hours | 180 days | 3 | `cold` | `da.governance` |
 | _Default (all other classes)_ | 6 hours | 30 days | 3 | `warm` | `da.default` |
@@ -32,13 +32,17 @@ renditions without editing the global policy table. The defaults are:
 
 | Availability class | Hot retention | Cold retention | Required replicas | Storage class | Governance tag |
 |--------------------|---------------|----------------|-------------------|----------------|----------------|
-| `hot` | 24 hours | 14 days | 5 | `hot` | `da.taikai.live` |
-| `warm` | 6 hours | 30 days | 4 | `warm` | `da.taikai.warm` |
-| `cold` | 1 hour | 180 days | 3 | `cold` | `da.taikai.archive` |
+| `hot` | 1 hour | 1 hour | 5 | `hot` | `da.taikai.live` |
+| `warm` | 6 hours | 6 hours | 4 | `warm` | `da.taikai.warm` |
+| `cold` | 1 hour | 24 hours | 3 | `cold` | `da.taikai.archive` |
 
-If the manifest omits `availability_class`, the ingest path falls back to the
-`hot` profile so live streams keep their full replica set. Operators can
-override these values by editing the new
+If the manifest omits `availability_class`, the ingest path uses the `hot`
+profile. Live media is kept for one hour, which fits the default storage budget
+of a stream. `required_replicas` states the policy. Torii itself holds one copy
+and orders no replication for live media. The publisher picks the class, and anyone can
+publish, so no default holds an operator's storage for more than a day. Publish a
+recording to SoraFS to keep it longer. Operators can
+override these values with the
 `torii.da_ingest.replication_policy.taikai_availability` block in configuration.
 
 ## Configuration
@@ -66,8 +70,8 @@ governance_tag = "da.default"
 [[torii.da_ingest.replication_policy.overrides]]
 class = "taikai_segment"
 [torii.da_ingest.replication_policy.overrides.retention]
-hot_retention_secs = 86400          # 24 h
-cold_retention_secs = 1209600       # 14 d
+hot_retention_secs = 3600           # 1 h
+cold_retention_secs = 3600          # 1 h
 required_replicas = 5
 storage_class = "hot"
 governance_tag = "da.taikai.live"
@@ -87,7 +91,7 @@ To adjust specific Taikai availability classes, add entries under
 availability_class = "warm"
 [torii.da_ingest.replication_policy.taikai_availability.retention]
 hot_retention_secs = 14400         # 4 h
-cold_retention_secs = 604800       # 7 d
+cold_retention_secs = 14400        # 4 h
 required_replicas = 4
 storage_class = "warm"
 governance_tag = "da.taikai.warm"

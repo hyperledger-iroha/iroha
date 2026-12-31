@@ -725,6 +725,7 @@ fn register_route(
         // Eligibility can change between the attempt and this isolated effect.
         require_attempt_hold(world, gates.2)?;
     }
+    escrow::ensure_route_asset(world, network)?;
     let revision = SccpRouteRevisionV1::staged(
         register.revision,
         register.deployment,

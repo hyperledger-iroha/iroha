@@ -146804,6 +146804,217 @@
         "x-iroha-tool-effect": "operator"
       }
     },
+    "/v1/taikai/streams/{transaction}/fragments": {
+      "get": {
+        "description": "Return the signed evidence of published fragments in DA order as a canonical Norito `TaikaiFragmentPageV1`. The viewer must verify the publisher signature and every commitment. An empty page keeps the `next` position until the publisher adds a fragment.",
+        "operationId": "taikaiFragmentsList",
+        "parameters": [
+          {
+            "description": "Hash of the signed transaction that opened the stream.",
+            "in": "path",
+            "name": "transaction",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-fA-F]{64}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "First DA sequence to return. The default is the oldest retained fragment.",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Most fragments to return.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "uint32",
+              "maximum": 64,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/x-norito": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "One page of published fragments."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The transaction hash, sequence, limit or shard index is invalid."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "This caller has too many answers that it has not read yet."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Retained media cannot be read now."
+          }
+        },
+        "security": [
+          {},
+          {
+            "IrohaApiToken": []
+          }
+        ],
+        "summary": "List published Taikai fragments.",
+        "tags": [
+          "DataAvailability"
+        ],
+        "x-iroha-route-auth": {
+          "admission": "public",
+          "authentication": "torii_default",
+          "schemaVersion": 1,
+          "stableRouteId": "data_availability.taikai.fragment.list"
+        },
+        "x-iroha-tool-effect": "read"
+      }
+    },
+    "/v1/taikai/streams/{transaction}/fragments/{sequence}/shards/{index}": {
+      "get": {
+        "description": "Return the exact data or parity shard committed at this index of the fragment's signed manifest. This operator serves it until the fragment's retention expires.",
+        "operationId": "taikaiShardRead",
+        "parameters": [
+          {
+            "description": "Hash of the signed transaction that opened the stream.",
+            "in": "path",
+            "name": "transaction",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-fA-F]{64}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "DA sequence of the fragment.",
+            "in": "path",
+            "name": "sequence",
+            "required": true,
+            "schema": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Shard index in the manifest.",
+            "in": "path",
+            "name": "index",
+            "required": true,
+            "schema": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Shard bytes."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The transaction hash, sequence, limit or shard index is invalid."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "This operator does not retain the shard, or its copy is damaged."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "This caller has too many answers that it has not read yet."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Retained media cannot be read now."
+          }
+        },
+        "security": [
+          {},
+          {
+            "IrohaApiToken": []
+          }
+        ],
+        "summary": "Read one retained Taikai shard.",
+        "tags": [
+          "DataAvailability"
+        ],
+        "x-iroha-route-auth": {
+          "admission": "public",
+          "authentication": "torii_default",
+          "schemaVersion": 1,
+          "stableRouteId": "data_availability.taikai.shard.read"
+        },
+        "x-iroha-tool-effect": "read"
+      }
+    },
     "/v1/telemetry/live": {
       "get": {
         "description": "Stream peer and network telemetry updates via SSE.",

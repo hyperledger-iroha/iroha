@@ -10,7 +10,7 @@
 //! `R_g` through its signed `parent_result`; a genesis-only result requires local deterministic
 //! execution trust or a separately authenticated replay anchor.
 //!
-//! The reader offers three reads with explicit authority sources:
+//! The reader offers four reads with explicit authority sources:
 //!
 //! - [`committed_block`]: **consensus-visible data only**, authenticated by the
 //!   original native execution tip captured in the same State publication generation.
@@ -33,6 +33,9 @@
 //!   supplies the target authority. This State-only read refuses genesis and
 //!   unanchored/offline sources. It charges each frame before I/O under one retained
 //!   allocation scope, avoiding repeated genesis-prefix decoding for recent queries.
+//! - [`CertifiedChain::certified_from_published_execution`]: the same read anchored at an earlier
+//!   tip that this State itself published and a node-local reader kept. It reads the target and
+//!   its parent only.
 //!
 //! **Epoch authority.** Every result retains its complete native epoch and schedule graph.
 //! The reader verifies the prefix iteratively from the signed genesis context, checks both

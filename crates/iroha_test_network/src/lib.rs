@@ -123,9 +123,10 @@ use iroha_torii_shared::status::Status;
 pub use network_test_stack::run_on_network_test_stack;
 use norito::json::{self, Value as JsonValue};
 pub use private_settlement_route_control::{
-    PrivateSettlementRouteControl, PrivateSettlementRouteControlAck,
-    PrivateSettlementRouteControlAction, PrivateSettlementRouteControlCommand,
-    PrivateSettlementRouteControlPhase,
+    PrivateSettlementProcessCut, PrivateSettlementProcessCutAck,
+    PrivateSettlementProcessCutCommand, PrivateSettlementRouteControl,
+    PrivateSettlementRouteControlAck, PrivateSettlementRouteControlAction,
+    PrivateSettlementRouteControlCommand, PrivateSettlementRouteControlPhase,
 };
 pub use retained_genesis::RetainedNetworkGenesis;
 use std::{

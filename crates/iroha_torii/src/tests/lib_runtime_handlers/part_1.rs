@@ -2620,12 +2620,13 @@ fn mk_app_state_for_tests_with_native_scope(
         iroha_core::da::ReplayCacheConfig::new(),
     ));
     let da_ingest = iroha_config::parameters::actual::DaIngest::default();
-    let da_upload_finishes = Arc::new(tokio::sync::Semaphore::new(
-        da_ingest.max_concurrent_compute_jobs.get(),
-    ));
-    let da_ingest_compute_inflight = Arc::new(tokio::sync::Semaphore::new(
-        da_ingest.max_concurrent_compute_jobs.get(),
-    ));
+    // A finished upload holds its place while its ingest waits for another one.
+    let [da_ingest_compute_inflight, da_upload_finishes] = [(); 2].map(|()| {
+        crate::da::DaWorkLimit::new(
+            da_ingest.max_concurrent_compute_jobs.get(),
+            da_ingest.max_queued_compute_jobs.get(),
+        )
+    });
     let da_receipt_signer = checked_torii_test_keypair_from_seed_byte(
         0xb4,
         Algorithm::Secp256k1,
@@ -2786,6 +2787,7 @@ fn mk_app_state_for_tests_with_native_scope(
             query_memory.routed_read_body_pool_bytes,
         )
         .expect("default query memory geometry admits retained routed-read bodies"),
+        recent_state_rows: Arc::default(),
         sccp_history: std::sync::Mutex::new(
             iroha_core::smartcontracts::isi::sccp::read::SccpHistoryNodeCache::new(),
         ),
@@ -2966,6 +2968,8 @@ fn mk_app_state_for_tests_with_native_scope(
         da_ingest,
         da_ingest_compute_inflight,
         da_upload_finishes,
+        #[cfg(feature = "app_api")]
+        taikai_openings: crate::da::Openings::new(1),
         da_spooler: None,
         #[cfg(feature = "app_api")]
         sorafs_cache,

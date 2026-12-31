@@ -10,9 +10,13 @@
 //! | deposit | its owner and the host |
 //!
 //! The answer comes from the present State and not from a grant, so an eviction ends it at once.
+//! For a row as it was at an earlier height the same rule must have held at that height as well.
 //! Nobody else learns from this rule whether a row exists. An auditor needs `CanReadStateRow`.
 
 use super::*;
+use crate::state::KeyedExecution;
+use iroha_data_model::kaigi::session::KaigiDepositV1;
+use norito::codec::Encode as _;
 use rows::seats_in_lineage;
 
 /// One stored row of a typed call.
@@ -81,34 +85,93 @@ impl KaigiReader {
     /// Whether the present State opens `row` to this reader.
     #[must_use]
     pub fn may_read(&self, world: &impl WorldReadOnly, row: &KaigiRow) -> bool {
-        let Some(call) = world.kaigi_calls().get(row.call()) else {
+        self.opens(
+            row,
+            world.kaigi_calls().get(row.call()),
+            |call| {
+                let seats = seats_in_lineage(world, call, &self.lineage).ok()?;
+                Some(
+                    seats
+                        .into_iter()
+                        .next()
+                        .map(|(_, seat)| seat)
+                        .unwrap_or_default(),
+                )
+            },
+            |deposit| world.kaigi_deposits().get(deposit).is_some(),
+        )
+    }
+
+    /// Whether `row` was already open to this reader at an earlier `execution`.
+    ///
+    /// The reader counts every account ID it has now. This never replaces [`Self::may_read`].
+    #[must_use]
+    pub fn could_read(&self, execution: &KeyedExecution, row: &KaigiRow) -> bool {
+        // The order of `seats_in_lineage`: a live seat, then a ban, then an invitation.
+        let order = |seat: &KaigiSeatV1| match (seat.page, seat.admission) {
+            (Some(_), _) => 0,
+            (None, KaigiAdmissionV1::Banned) => 1,
+            (None, KaigiAdmissionV1::Invited) => 2,
+            (None, KaigiAdmissionV1::Undecided) => 3,
+        };
+        let Ok(call) = execution.row::<KaigiCallV1>("world.kaigi_calls", &row.call().encode())
+        else {
+            return false;
+        };
+        self.opens(
+            row,
+            call.as_ref(),
+            |call| {
+                let seats = self
+                    .lineage
+                    .iter()
+                    .map(|owner| {
+                        execution.row("world.kaigi_seats", &seat_key(call, owner).encode())
+                    })
+                    .collect::<Result<Vec<Option<KaigiSeatV1>>, _>>()
+                    .ok()?;
+                let seats = seats.into_iter().flatten();
+                // As there, one participant never holds two live seats.
+                (seats.clone().filter(|seat| seat.page.is_some()).count() <= 1)
+                    .then(|| seats.min_by_key(order).unwrap_or_default())
+            },
+            |deposit| {
+                execution
+                    .row::<KaigiDepositV1>("world.kaigi_deposits", &deposit.encode())
+                    .is_ok_and(|deposit| deposit.is_some())
+            },
+        )
+    }
+
+    /// The rule itself, over the call, the seat that decides for this reader, and the deposits
+    /// of one version of the ledger. `seat` returns `None` if the seat rows cannot be trusted.
+    fn opens(
+        &self,
+        row: &KaigiRow,
+        call: Option<&KaigiCallV1>,
+        seat: impl FnOnce(&KaigiId) -> Option<KaigiSeatV1>,
+        holds_deposit: impl Fn(&KaigiSeatKeyV1) -> bool,
+    ) -> bool {
+        let Some(call) = call else {
             return false;
         };
         if self.lineage.contains(&call.host) {
             return true;
         }
-        let decisive = || {
-            seats_in_lineage(world, &call.id, &self.lineage)
-                .ok()
-                .map(|seats| seats.into_iter().next().map(|(_, seat)| seat))
-        };
         match row {
             KaigiRow::Seat(key) | KaigiRow::Deposit(key) => self.lineage.contains(&key.owner),
-            KaigiRow::Page(_) => decisive().flatten().is_some_and(|seat| seat.page.is_some()),
+            KaigiRow::Page(_) => seat(&call.id).is_some_and(|seat| seat.page.is_some()),
             KaigiRow::Call(_) => {
-                let Some(seat) = decisive() else {
+                let Some(seat) = seat(&call.id) else {
                     return false;
                 };
-                let seat = seat.unwrap_or_default();
                 // Whoever paid can follow the call until the money is settled.
                 seat.page.is_some()
                     || policy_admits(call.room_policy, seat.admission)
-                    || self.lineage.iter().any(|owner| {
-                        world
-                            .kaigi_deposits()
-                            .get(&seat_key(&call.id, owner))
-                            .is_some()
-                    })
+                    || self
+                        .lineage
+                        .iter()
+                        .any(|owner| holds_deposit(&seat_key(&call.id, owner)))
             }
         }
     }

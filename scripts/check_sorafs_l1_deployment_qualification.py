@@ -78,7 +78,6 @@ RUNTIME_HANDLE_COMPACT_ROLES = frozenset(
         "key",
         "keycustody",
         "kms",
-        "kubo",
         "monitoring",
         "provider",
         "runtime",
@@ -125,9 +124,7 @@ DEPLOYMENT_FIELDS = frozenset(
 VALIDATOR_FIELDS = frozenset({"validator_id", "voting", "da_enabled"})
 PROVIDER_FIELDS = frozenset({"provider_id", "operator_id"})
 GATEWAY_FIELDS = frozenset({"gateway_id", "region", "administrator_id"})
-GOVERNANCE_DAG_FIELDS = frozenset(
-    {"instance_id", "kubo_handle", "administrator_id"}
-)
+GOVERNANCE_DAG_FIELDS = frozenset({"instance_id", "administrator_id"})
 RUNTIME_HANDLE_FIELDS = frozenset(RUNTIME_HANDLE_KINDS)
 RUNTIME_MATERIAL_POLICY_FIELDS = frozenset(
     {
@@ -383,7 +380,6 @@ def _validate_governance_dag(value: Any, errors: list[str]) -> int:
             f"{EXPECTED_GOVERNANCE_DAG_COUNT} entries"
         )
     instance_ids: list[str] = []
-    kubo_handles: list[str] = []
     administrator_ids: list[str] = []
     for index, item in enumerate(rows):
         label = f"governance_dag_instances[{index}]"
@@ -393,21 +389,15 @@ def _validate_governance_dag(value: Any, errors: list[str]) -> int:
         instance_id = _canonical_identifier(
             row.get("instance_id"), f"{label}.instance_id", errors
         )
-        kubo_handle = _production_runtime_handle(
-            row.get("kubo_handle"), f"{label}.kubo_handle", errors
-        )
         administrator_id = _canonical_identifier(
             row.get("administrator_id"), f"{label}.administrator_id", errors
         )
         if instance_id is not None:
             instance_ids.append(instance_id)
-        if kubo_handle is not None:
-            kubo_handles.append(kubo_handle)
         if administrator_id is not None:
             administrator_ids.append(administrator_id)
     for label, values in (
         ("Governance DAG instance identities", instance_ids),
-        ("Kubo runtime handles", kubo_handles),
         ("Governance DAG administrator identities", administrator_ids),
     ):
         _require_unique(values, EXPECTED_GOVERNANCE_DAG_COUNT, label, errors)

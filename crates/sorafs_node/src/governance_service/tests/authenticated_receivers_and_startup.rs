@@ -1,17 +1,14 @@
 #[test]
-fn sealed_http_receiver_accepts_canonical_ipfs_and_signed_head_requests() {
+fn sealed_http_receiver_accepts_canonical_signed_head_requests() {
     let now = 1_700_000_000;
     let store = Arc::new(TestSealedStore::new(TEST_CHECKPOINT_STORE_HANDLE));
     let cases = [
         (
-            GovernanceDagAuthenticationScope::Ipfs,
-            "POST",
-            "https://example.invalid/api/v0/add?pin=false",
-            vec![
-                ("accept-encoding", "identity"),
-                ("content-type", "application/vnd.ipld.raw"),
-            ],
-            b"canonical-block".as_slice(),
+            GovernanceDagAuthenticationScope::SignedHead,
+            "GET",
+            "https://example.invalid/governance/head",
+            vec![("accept-encoding", "identity")],
+            b"".as_slice(),
             [0x41; 32],
         ),
         (
@@ -55,19 +52,18 @@ fn sealed_http_receiver_accepts_canonical_ipfs_and_signed_head_requests() {
         assert_eq!(observed, expected);
     }
     let inner = store.inner.lock().expect("lock sealed replay state");
-    assert!(inner.ipfs_request_replay.is_some());
     assert!(inner.signed_head_request_replay.is_some());
 }
 #[test]
 fn sealed_http_receiver_constructor_rejects_missing_or_unqualified_store() {
-    let policy = test_request_auth_policy(test_request_auth_public_key(TEST_IPFS_AUTH_HANDLE));
+    let policy = test_request_auth_policy(test_request_auth_public_key(TEST_HEAD_AUTH_HANDLE));
     let construct =
         |max_body_bytes,
          handle: &str,
          qualification,
          store: Option<Arc<dyn GovernanceDagSealedCheckpointStore>>| {
             GovernanceDagSealedHttpRequestReceiverV1::try_new(
-                GovernanceDagAuthenticationScope::Ipfs,
+                GovernanceDagAuthenticationScope::SignedHead,
                 max_body_bytes,
                 policy,
                 handle,
@@ -147,12 +143,14 @@ fn sealed_http_receiver_constructor_rejects_missing_or_unqualified_store() {
 fn sealed_http_receiver_rejects_duplicate_across_receiver_instances() {
     let now = 1_700_000_000;
     let store = Arc::new(TestSealedStore::new(TEST_CHECKPOINT_STORE_HANDLE));
-    let first = test_sealed_http_receiver(GovernanceDagAuthenticationScope::Ipfs, store.clone());
-    let second = test_sealed_http_receiver(GovernanceDagAuthenticationScope::Ipfs, store.clone());
+    let first =
+        test_sealed_http_receiver(GovernanceDagAuthenticationScope::SignedHead, store.clone());
+    let second =
+        test_sealed_http_receiver(GovernanceDagAuthenticationScope::SignedHead, store.clone());
     let (request, headers) = sealed_receiver_request_parts(
-        GovernanceDagAuthenticationScope::Ipfs,
-        "POST",
-        "https://example.invalid/api/v0/pin/add?arg=cid&recursive=true",
+        GovernanceDagAuthenticationScope::SignedHead,
+        "GET",
+        "https://example.invalid/governance/head",
         &[("accept-encoding", "identity")],
         b"",
         now,
@@ -182,9 +180,9 @@ fn sealed_http_receiver_cas_race_accepts_exactly_one_replica() {
         TestSealedStore::new(TEST_CHECKPOINT_STORE_HANDLE).with_replay_load_barrier(barrier),
     );
     let request_parts = sealed_receiver_request_parts(
-        GovernanceDagAuthenticationScope::Ipfs,
-        "POST",
-        "https://example.invalid/api/v0/pin/add?arg=cid&recursive=true",
+        GovernanceDagAuthenticationScope::SignedHead,
+        "GET",
+        "https://example.invalid/governance/head",
         &[("accept-encoding", "identity")],
         b"",
         now,
@@ -193,7 +191,7 @@ fn sealed_http_receiver_cas_race_accepts_exactly_one_replica() {
     let mut threads = Vec::new();
     for _ in 0..2 {
         let receiver =
-            test_sealed_http_receiver(GovernanceDagAuthenticationScope::Ipfs, store.clone());
+            test_sealed_http_receiver(GovernanceDagAuthenticationScope::SignedHead, store.clone());
         let (request, headers) = request_parts.clone();
         threads.push(std::thread::spawn(move || {
             receiver.verify_http_request(
@@ -219,11 +217,12 @@ fn sealed_http_receiver_cas_race_accepts_exactly_one_replica() {
 fn sealed_http_receiver_rejects_request_failures_before_state_mutation() {
     let now = 1_700_000_000;
     let store = Arc::new(TestSealedStore::new(TEST_CHECKPOINT_STORE_HANDLE));
-    let receiver = test_sealed_http_receiver(GovernanceDagAuthenticationScope::Ipfs, store.clone());
+    let receiver =
+        test_sealed_http_receiver(GovernanceDagAuthenticationScope::SignedHead, store.clone());
     let (request, valid_headers) = sealed_receiver_request_parts(
-        GovernanceDagAuthenticationScope::Ipfs,
-        "POST",
-        "https://example.invalid/api/v0/add?pin=false",
+        GovernanceDagAuthenticationScope::SignedHead,
+        "PUT",
+        "https://example.invalid/governance/head",
         &[("accept-encoding", "identity")],
         b"body",
         now,
@@ -256,11 +255,20 @@ fn sealed_http_receiver_rejects_request_failures_before_state_mutation() {
         )
         .is_err()
     );
-    assert!(verify("PUT", request.canonical_url(), &valid_headers, b"body", now,).is_err());
+    assert!(
+        verify(
+            "POST",
+            request.canonical_url(),
+            &valid_headers,
+            b"body",
+            now,
+        )
+        .is_err()
+    );
     assert!(
         verify(
             request.method(),
-            "https://example.invalid/api/v0/add?pin=true",
+            "https://example.invalid/governance/head-v8",
             &valid_headers,
             b"body",
             now,
@@ -288,7 +296,7 @@ fn sealed_http_receiver_rejects_request_failures_before_state_mutation() {
         .is_err()
     );
     let wrong_key_envelope = signed_test_request_auth_envelope(
-        TEST_HEAD_AUTH_HANDLE,
+        "vault:governance/head:other",
         &request,
         now,
         now + 15,
@@ -340,24 +348,8 @@ fn sealed_http_receiver_rejects_request_failures_before_state_mutation() {
         )
         .is_err()
     );
-    let head_receiver =
-        test_sealed_http_receiver(GovernanceDagAuthenticationScope::SignedHead, store.clone());
-    assert!(
-        head_receiver
-            .verify_http_request(
-                request.method(),
-                request.canonical_url(),
-                valid_headers
-                    .iter()
-                    .map(|(name, value)| (name.as_str(), value.as_slice())),
-                b"body",
-                now,
-            )
-            .is_err()
-    );
     assert_eq!(store.replay_cas_calls.load(AtomicOrdering::SeqCst), 0);
     let inner = store.inner.lock().expect("lock unchanged sealed state");
-    assert!(inner.ipfs_request_replay.is_none());
     assert!(inner.signed_head_request_replay.is_none());
 }
 #[test]
@@ -375,11 +367,11 @@ fn sealed_http_receiver_fails_closed_on_store_drift_and_readback_divergence() {
             _ => unreachable!(),
         }
         let receiver =
-            test_sealed_http_receiver(GovernanceDagAuthenticationScope::Ipfs, store.clone());
+            test_sealed_http_receiver(GovernanceDagAuthenticationScope::SignedHead, store.clone());
         let (request, headers) = sealed_receiver_request_parts(
-            GovernanceDagAuthenticationScope::Ipfs,
-            "POST",
-            "https://example.invalid/api/v0/pin/add?arg=cid&recursive=true",
+            GovernanceDagAuthenticationScope::SignedHead,
+            "GET",
+            "https://example.invalid/governance/head",
             &[("accept-encoding", "identity")],
             b"",
             now,
@@ -417,19 +409,19 @@ fn sealed_http_receiver_rejects_corrupt_and_noncanonical_replay_payloads() {
         let store = Arc::new(TestSealedStore::new(TEST_CHECKPOINT_STORE_HANDLE));
         {
             let mut inner = store.inner.lock().expect("lock replay state");
-            inner.ipfs_request_replay = Some(GovernanceDagSealedStateRecord::new(
-                GovernanceDagSealedStateSlot::IpfsRequestReplay,
+            inner.signed_head_request_replay = Some(GovernanceDagSealedStateRecord::new(
+                GovernanceDagSealedStateSlot::SignedHeadRequestReplay,
                 1,
                 payload,
             ));
-            inner.ipfs_request_replay_generation_floor = 1;
+            inner.signed_head_request_replay_generation_floor = 1;
         }
         let receiver =
-            test_sealed_http_receiver(GovernanceDagAuthenticationScope::Ipfs, store.clone());
+            test_sealed_http_receiver(GovernanceDagAuthenticationScope::SignedHead, store.clone());
         let (request, headers) = sealed_receiver_request_parts(
-            GovernanceDagAuthenticationScope::Ipfs,
+            GovernanceDagAuthenticationScope::SignedHead,
             "GET",
-            "https://example.invalid/api/v0/cat?arg=cid",
+            "https://example.invalid/governance/head",
             &[("accept-encoding", "identity")],
             b"",
             now,
@@ -471,18 +463,19 @@ fn sealed_http_receiver_prunes_expiry_without_evicting_live_capacity() {
         })
         .expect("encode full live replay state");
         let mut inner = store.inner.lock().expect("lock replay state");
-        inner.ipfs_request_replay = Some(GovernanceDagSealedStateRecord::new(
-            GovernanceDagSealedStateSlot::IpfsRequestReplay,
+        inner.signed_head_request_replay = Some(GovernanceDagSealedStateRecord::new(
+            GovernanceDagSealedStateSlot::SignedHeadRequestReplay,
             1,
             payload,
         ));
-        inner.ipfs_request_replay_generation_floor = 1;
+        inner.signed_head_request_replay_generation_floor = 1;
     }
-    let receiver = test_sealed_http_receiver(GovernanceDagAuthenticationScope::Ipfs, store.clone());
+    let receiver =
+        test_sealed_http_receiver(GovernanceDagAuthenticationScope::SignedHead, store.clone());
     let (request, headers) = sealed_receiver_request_parts(
-        GovernanceDagAuthenticationScope::Ipfs,
+        GovernanceDagAuthenticationScope::SignedHead,
         "GET",
-        "https://example.invalid/api/v0/cat?arg=cid",
+        "https://example.invalid/governance/head",
         &[("accept-encoding", "identity")],
         b"",
         now,
@@ -510,12 +503,12 @@ fn sealed_http_receiver_prunes_expiry_without_evicting_live_capacity() {
         })
         .expect("encode replay state with one expired entry");
         let mut inner = store.inner.lock().expect("lock replay state");
-        inner.ipfs_request_replay = Some(GovernanceDagSealedStateRecord::new(
-            GovernanceDagSealedStateSlot::IpfsRequestReplay,
+        inner.signed_head_request_replay = Some(GovernanceDagSealedStateRecord::new(
+            GovernanceDagSealedStateSlot::SignedHeadRequestReplay,
             2,
             payload,
         ));
-        inner.ipfs_request_replay_generation_floor = 2;
+        inner.signed_head_request_replay_generation_floor = 2;
     }
     receiver
         .verify_http_request(
@@ -533,12 +526,12 @@ fn sealed_http_receiver_prunes_expiry_without_evicting_live_capacity() {
         .inner
         .lock()
         .expect("lock committed replay state")
-        .ipfs_request_replay
+        .signed_head_request_replay
         .clone()
         .expect("committed replay state");
     let state = decode_request_auth_replay_state(
         &observed,
-        GovernanceDagSealedStateSlot::IpfsRequestReplay,
+        GovernanceDagSealedStateSlot::SignedHeadRequestReplay,
         now,
     )
     .expect("decode committed replay state");
@@ -555,14 +548,8 @@ fn sealed_http_receiver_prunes_expiry_without_evicting_live_capacity() {
     assert!(state.entries.iter().any(|entry| entry.nonce == [0xff; 32]));
 }
 #[test]
-fn inbound_request_auth_accepts_canonical_ipfs_and_head_operations() {
+fn inbound_request_auth_accepts_canonical_head_operations() {
     let now = 1_700_000_000;
-    let ipfs_policy = GovernanceDagRequestAuthenticationPolicyV1::try_new(
-        test_request_auth_public_key(TEST_IPFS_AUTH_HANDLE),
-        30,
-        5,
-    )
-    .expect("valid IPFS receiver policy");
     let head_policy = GovernanceDagRequestAuthenticationPolicyV1::try_new(
         test_request_auth_public_key(TEST_HEAD_AUTH_HANDLE),
         30,
@@ -571,86 +558,73 @@ fn inbound_request_auth_accepts_canonical_ipfs_and_head_operations() {
     .expect("valid signed-head receiver policy");
     let cases = vec![
         (
-            GovernanceDagAuthenticationScope::Ipfs,
             "GET",
-            "https://example.invalid/api/v0/cat?arg=cid",
             vec![("accept-encoding", b"identity".as_slice())],
             b"".as_slice(),
-            TEST_IPFS_AUTH_HANDLE,
             [0x31; 32],
         ),
         (
-            GovernanceDagAuthenticationScope::Ipfs,
-            "POST",
-            "https://example.invalid/api/v0/add?pin=false",
+            "PUT",
             vec![
-                (
-                    "content-type",
-                    b"multipart/form-data;boundary=gdag".as_slice(),
-                ),
+                ("if-none-match", b"*".as_slice()),
+                ("content-type", b"application/vnd.iroha.norito".as_slice()),
                 ("accept-encoding", b"identity".as_slice()),
             ],
-            b"canonical-block".as_slice(),
-            TEST_IPFS_AUTH_HANDLE,
+            b"canonical-initial-head".as_slice(),
             [0x32; 32],
         ),
         (
-            GovernanceDagAuthenticationScope::SignedHead,
             "GET",
-            "https://example.invalid/governance/head",
             vec![
                 ("if-none-match", b"\"v7\"".as_slice()),
                 ("accept-encoding", b"identity".as_slice()),
             ],
             b"".as_slice(),
-            TEST_HEAD_AUTH_HANDLE,
             [0x33; 32],
         ),
         (
-            GovernanceDagAuthenticationScope::SignedHead,
             "PUT",
-            "https://example.invalid/governance/head",
             vec![
                 ("if-match", b"\"v7\"".as_slice()),
                 ("content-type", b"application/vnd.iroha.norito".as_slice()),
                 ("accept-encoding", b"identity".as_slice()),
             ],
             b"canonical-head".as_slice(),
-            TEST_HEAD_AUTH_HANDLE,
             [0x34; 32],
         ),
     ];
     let backend_calls = AtomicU64::new(0);
-    let mut ipfs_replay_cache = GovernanceDagRequestAuthenticationReplayCacheV1::new();
     let mut head_replay_cache = GovernanceDagRequestAuthenticationReplayCacheV1::new();
-    for (scope, method, url, headers, body, handle, nonce) in cases {
+    for (method, headers, body, nonce) in cases {
         let request = GovernanceDagCanonicalRequestV1::try_from_http_parts(
-            scope,
+            GovernanceDagAuthenticationScope::SignedHead,
             method,
-            url,
+            "https://example.invalid/governance/head",
             headers,
             body,
             1024 * 1024,
         )
         .expect("canonical inbound request");
-        let envelope = signed_test_request_auth_envelope(handle, &request, now, now + 15, nonce);
+        let envelope = signed_test_request_auth_envelope(
+            TEST_HEAD_AUTH_HANDLE,
+            &request,
+            now,
+            now + 15,
+            nonce,
+        );
         let mut headers = request_auth_header_fields(&envelope);
         headers.push((
             "content-length".to_owned(),
             body.len().to_string().into_bytes(),
         ));
-        let (policy, replay_cache) = match scope {
-            GovernanceDagAuthenticationScope::Ipfs => (&ipfs_policy, &mut ipfs_replay_cache),
-            GovernanceDagAuthenticationScope::SignedHead => (&head_policy, &mut head_replay_cache),
-        };
         verify_request_before_test_backend(
             &request,
             &headers,
             body,
-            scope,
-            policy,
+            GovernanceDagAuthenticationScope::SignedHead,
+            &head_policy,
             now,
-            replay_cache,
+            &mut head_replay_cache,
             &backend_calls,
         )
         .expect("verified request reaches the test backend");
@@ -661,14 +635,14 @@ fn inbound_request_auth_accepts_canonical_ipfs_and_head_operations() {
 fn inbound_request_auth_header_mapping_is_an_exact_hard_cut() {
     let now = 1_700_000_000;
     let request = canonical_test_request(
-        GovernanceDagAuthenticationScope::Ipfs,
-        "POST",
-        "https://example.invalid/api/v0/pin/add?arg=cid&recursive=true",
+        GovernanceDagAuthenticationScope::SignedHead,
+        "GET",
+        "https://example.invalid/governance/head",
         &[("accept-encoding", "identity")],
         b"",
     );
     let envelope = signed_test_request_auth_envelope(
-        TEST_IPFS_AUTH_HANDLE,
+        TEST_HEAD_AUTH_HANDLE,
         &request,
         now,
         now + 15,
@@ -684,16 +658,16 @@ fn inbound_request_auth_header_mapping_is_an_exact_hard_cut() {
     .expect("ignore ordinary headers and parse the exact auth header set");
     assert_eq!(parsed, envelope);
     let policy = GovernanceDagRequestAuthenticationPolicyV1::try_new(
-        test_request_auth_public_key(TEST_IPFS_AUTH_HANDLE),
+        test_request_auth_public_key(TEST_HEAD_AUTH_HANDLE),
         30,
         5,
     )
-    .expect("valid IPFS receiver policy");
+    .expect("valid signed-head receiver policy");
     let zero_bound_error = GovernanceDagRequestIngressBindingV1::try_new(
-        GovernanceDagAuthenticationScope::Ipfs,
+        GovernanceDagAuthenticationScope::SignedHead,
         governance_dag_request_ingress_endpoint_binding_v1(
-            GovernanceDagAuthenticationScope::Ipfs,
-            "https://example.invalid/",
+            GovernanceDagAuthenticationScope::SignedHead,
+            "https://example.invalid/governance/head",
         )
         .expect("canonical zero-bound test endpoint"),
         policy.public_key(),
@@ -747,7 +721,7 @@ fn inbound_request_auth_header_mapping_is_an_exact_hard_cut() {
             &request,
             &fields,
             b"",
-            GovernanceDagAuthenticationScope::Ipfs,
+            GovernanceDagAuthenticationScope::SignedHead,
             &policy,
             now,
             &mut GovernanceDagRequestAuthenticationReplayCacheV1::new(),
@@ -769,7 +743,7 @@ fn inbound_request_auth_header_mapping_is_an_exact_hard_cut() {
             &request,
             &fields,
             b"",
-            GovernanceDagAuthenticationScope::Ipfs,
+            GovernanceDagAuthenticationScope::SignedHead,
             &policy,
             now,
             &mut GovernanceDagRequestAuthenticationReplayCacheV1::new(),
@@ -785,7 +759,7 @@ fn inbound_request_auth_header_mapping_is_an_exact_hard_cut() {
         &request,
         &canonical,
         b"",
-        GovernanceDagAuthenticationScope::Ipfs,
+        GovernanceDagAuthenticationScope::SignedHead,
         &policy,
         now,
         &mut UnavailableTestReplayStore,
@@ -798,7 +772,8 @@ fn inbound_request_auth_header_mapping_is_an_exact_hard_cut() {
     );
     for (index, value) in [
         (0, b"01".to_vec()),
-        (1, b"IPFS".to_vec()),
+        (1, b"SIGNED-HEAD".to_vec()),
+        (1, b"unknown".to_vec()),
         (2, b"01".to_vec()),
         (4, "AA".repeat(32).into_bytes()),
         (5, b"00".to_vec()),
@@ -809,7 +784,7 @@ fn inbound_request_auth_header_mapping_is_an_exact_hard_cut() {
             &request,
             &fields,
             b"",
-            GovernanceDagAuthenticationScope::Ipfs,
+            GovernanceDagAuthenticationScope::SignedHead,
             &policy,
             now,
             &mut GovernanceDagRequestAuthenticationReplayCacheV1::new(),
@@ -856,17 +831,6 @@ fn inbound_request_auth_binds_every_request_part_before_backend_dispatch() {
     )
     .expect("valid signed-head receiver policy");
     let tampered = [
-        canonical_test_request(
-            GovernanceDagAuthenticationScope::Ipfs,
-            "PUT",
-            "https://example.invalid/governance/head",
-            &[
-                ("accept-encoding", "identity"),
-                ("content-type", "application/vnd.iroha.norito"),
-                ("if-match", "\"v7\""),
-            ],
-            b"head-v7",
-        ),
         canonical_test_request(
             GovernanceDagAuthenticationScope::SignedHead,
             "POST",
@@ -934,7 +898,7 @@ fn inbound_request_auth_binds_every_request_part_before_backend_dispatch() {
     ];
     let backend_calls = AtomicU64::new(0);
     for (index, tampered_request) in tampered.iter().enumerate() {
-        let body = if index == 5 {
+        let body = if index == 4 {
             b"HEAD-v7".as_slice()
         } else {
             b"head-v7".as_slice()
@@ -955,23 +919,8 @@ fn inbound_request_auth_binds_every_request_part_before_backend_dispatch() {
             GovernanceDagRequestAuthenticationErrorV1::RequestMismatch
         );
     }
-    let error = verify_request_before_test_backend(
-        &request,
-        &headers,
-        b"head-v7",
-        GovernanceDagAuthenticationScope::Ipfs,
-        &policy,
-        now,
-        &mut GovernanceDagRequestAuthenticationReplayCacheV1::new(),
-        &backend_calls,
-    )
-    .expect_err("wrong receiver scope must stop before backend dispatch");
-    assert_eq!(
-        error,
-        GovernanceDagRequestAuthenticationErrorV1::RequestMismatch
-    );
     let wrong_key_policy = GovernanceDagRequestAuthenticationPolicyV1::try_new(
-        test_request_auth_public_key(TEST_IPFS_AUTH_HANDLE),
+        test_request_auth_public_key("vault:governance/head:other"),
         30,
         5,
     )
@@ -1001,18 +950,18 @@ fn inbound_request_auth_binds_every_request_part_before_backend_dispatch() {
 fn inbound_request_auth_rejects_time_nonce_signature_and_replay_failures() {
     let now = 1_700_000_000;
     let request = canonical_test_request(
-        GovernanceDagAuthenticationScope::Ipfs,
+        GovernanceDagAuthenticationScope::SignedHead,
         "GET",
-        "https://example.invalid/api/v0/cat?arg=cid",
+        "https://example.invalid/governance/head",
         &[("accept-encoding", "identity")],
         b"",
     );
     let policy = GovernanceDagRequestAuthenticationPolicyV1::try_new(
-        test_request_auth_public_key(TEST_IPFS_AUTH_HANDLE),
+        test_request_auth_public_key(TEST_HEAD_AUTH_HANDLE),
         30,
         5,
     )
-    .expect("valid IPFS receiver policy");
+    .expect("valid signed-head receiver policy");
     let backend_calls = AtomicU64::new(0);
     for (issued_at, expires_at, nonce) in [
         (now - 20, now - 1, [0x71; 32]),
@@ -1020,7 +969,7 @@ fn inbound_request_auth_rejects_time_nonce_signature_and_replay_failures() {
         (now, now + 31, [0x73; 32]),
     ] {
         let envelope = signed_test_request_auth_envelope(
-            TEST_IPFS_AUTH_HANDLE,
+            TEST_HEAD_AUTH_HANDLE,
             &request,
             issued_at,
             expires_at,
@@ -1030,7 +979,7 @@ fn inbound_request_auth_rejects_time_nonce_signature_and_replay_failures() {
             &request,
             &request_auth_header_fields(&envelope),
             b"",
-            GovernanceDagAuthenticationScope::Ipfs,
+            GovernanceDagAuthenticationScope::SignedHead,
             &policy,
             now,
             &mut GovernanceDagRequestAuthenticationReplayCacheV1::new(),
@@ -1043,7 +992,7 @@ fn inbound_request_auth_rejects_time_nonce_signature_and_replay_failures() {
         );
     }
     let valid = signed_test_request_auth_envelope(
-        TEST_IPFS_AUTH_HANDLE,
+        TEST_HEAD_AUTH_HANDLE,
         &request,
         now,
         now + 15,
@@ -1055,7 +1004,7 @@ fn inbound_request_auth_rejects_time_nonce_signature_and_replay_failures() {
         &request,
         &zero_nonce_headers,
         b"",
-        GovernanceDagAuthenticationScope::Ipfs,
+        GovernanceDagAuthenticationScope::SignedHead,
         &policy,
         now,
         &mut GovernanceDagRequestAuthenticationReplayCacheV1::new(),
@@ -1074,7 +1023,7 @@ fn inbound_request_auth_rejects_time_nonce_signature_and_replay_failures() {
         &request,
         &bad_signature_headers,
         b"",
-        GovernanceDagAuthenticationScope::Ipfs,
+        GovernanceDagAuthenticationScope::SignedHead,
         &policy,
         now,
         &mut GovernanceDagRequestAuthenticationReplayCacheV1::new(),
@@ -1092,7 +1041,7 @@ fn inbound_request_auth_rejects_time_nonce_signature_and_replay_failures() {
         &request,
         &headers,
         b"",
-        GovernanceDagAuthenticationScope::Ipfs,
+        GovernanceDagAuthenticationScope::SignedHead,
         &policy,
         now,
         &mut replay_cache,
@@ -1103,7 +1052,7 @@ fn inbound_request_auth_rejects_time_nonce_signature_and_replay_failures() {
         &request,
         &headers,
         b"",
-        GovernanceDagAuthenticationScope::Ipfs,
+        GovernanceDagAuthenticationScope::SignedHead,
         &policy,
         now,
         &mut replay_cache,
@@ -1117,7 +1066,7 @@ fn inbound_request_auth_rejects_time_nonce_signature_and_replay_failures() {
         "replay rejection must not invoke the backend again"
     );
     let second = signed_test_request_auth_envelope(
-        TEST_IPFS_AUTH_HANDLE,
+        TEST_HEAD_AUTH_HANDLE,
         &request,
         now,
         now + 15,
@@ -1130,7 +1079,7 @@ fn inbound_request_auth_rejects_time_nonce_signature_and_replay_failures() {
         &request,
         &headers,
         b"",
-        GovernanceDagAuthenticationScope::Ipfs,
+        GovernanceDagAuthenticationScope::SignedHead,
         &policy,
         now,
         &mut bounded_cache,
@@ -1141,7 +1090,7 @@ fn inbound_request_auth_rejects_time_nonce_signature_and_replay_failures() {
         &request,
         &request_auth_header_fields(&second),
         b"",
-        GovernanceDagAuthenticationScope::Ipfs,
+        GovernanceDagAuthenticationScope::SignedHead,
         &policy,
         now,
         &mut bounded_cache,
@@ -1231,9 +1180,9 @@ fn canonical_request_hard_cut_rejects_credentials_aliases_and_bounds() {
     ];
     assert!(
         GovernanceDagCanonicalRequestV1::try_new(
-            GovernanceDagAuthenticationScope::Ipfs,
+            GovernanceDagAuthenticationScope::SignedHead,
             "POST",
-            "https://example.invalid/api/v0/cat?arg=cid",
+            "https://example.invalid/governance/head?arg=cid",
             duplicate,
             0,
             blake3_array(b""),
@@ -1243,7 +1192,7 @@ fn canonical_request_hard_cut_rejects_credentials_aliases_and_bounds() {
     );
     assert!(
         GovernanceDagCanonicalRequestV1::try_new(
-            GovernanceDagAuthenticationScope::Ipfs,
+            GovernanceDagAuthenticationScope::SignedHead,
             "GET",
             "https://example.invalid/",
             Vec::new(),
@@ -1255,7 +1204,7 @@ fn canonical_request_hard_cut_rejects_credentials_aliases_and_bounds() {
     );
     assert!(
         GovernanceDagCanonicalRequestV1::try_new(
-            GovernanceDagAuthenticationScope::Ipfs,
+            GovernanceDagAuthenticationScope::SignedHead,
             "PATCH",
             "https://example.invalid/",
             Vec::new(),
@@ -1267,7 +1216,7 @@ fn canonical_request_hard_cut_rejects_credentials_aliases_and_bounds() {
     );
     assert!(
         GovernanceDagCanonicalRequestV1::try_new(
-            GovernanceDagAuthenticationScope::Ipfs,
+            GovernanceDagAuthenticationScope::SignedHead,
             "POST",
             "https://example.invalid/",
             Vec::new(),
@@ -1278,16 +1227,16 @@ fn canonical_request_hard_cut_rejects_credentials_aliases_and_bounds() {
         .is_err()
     );
     for noncanonical_url in [
-        "/api/v0/cat?arg=cid",
-        "https://user@example.invalid/api/v0/cat?arg=cid",
-        "https://example.invalid/api/v0/cat?z=1&a=2",
-        "https://example.invalid/api/v0/cat?arg=%2f",
-        "https://example.invalid/api/%41",
-        "https://example.invalid/api/v0/cat?arg=cid#fragment",
+        "/governance/head?arg=cid",
+        "https://user@example.invalid/governance/head?arg=cid",
+        "https://example.invalid/governance/head?z=1&a=2",
+        "https://example.invalid/governance/head?arg=%2f",
+        "https://example.invalid/governance/%41",
+        "https://example.invalid/governance/head?arg=cid#fragment",
     ] {
         assert!(
             GovernanceDagCanonicalRequestV1::try_new(
-                GovernanceDagAuthenticationScope::Ipfs,
+                GovernanceDagAuthenticationScope::SignedHead,
                 "GET",
                 noncanonical_url,
                 Vec::new(),
@@ -1302,7 +1251,7 @@ fn canonical_request_hard_cut_rejects_credentials_aliases_and_bounds() {
     assert!(
         GovernanceDagRequestAuthenticationEnvelopeV1::try_new(
             &canonical_test_request(
-                GovernanceDagAuthenticationScope::Ipfs,
+                GovernanceDagAuthenticationScope::SignedHead,
                 "GET",
                 "https://example.invalid/",
                 &[],
@@ -1325,7 +1274,7 @@ fn canonical_request_hard_cut_rejects_credentials_aliases_and_bounds() {
     assert!(
         canonical_outbound_request_descriptor(
             &credential_request,
-            GovernanceDagAuthenticationScope::Ipfs,
+            GovernanceDagAuthenticationScope::SignedHead,
             1024,
         )
         .is_err()
@@ -1337,7 +1286,7 @@ fn canonical_request_hard_cut_rejects_credentials_aliases_and_bounds() {
     assert!(
         canonical_outbound_request_descriptor(
             &unsorted_query,
-            GovernanceDagAuthenticationScope::Ipfs,
+            GovernanceDagAuthenticationScope::SignedHead,
             1024,
         )
         .is_err()
@@ -1415,9 +1364,9 @@ fn outbound_descriptor_rejects_credentials_auth_prefixes_and_ambiguous_framing()
         "X-Sorafs-Governance-Auth-Extension",
     ] {
         let error = canonicalize_governance_dag_outbound_http_request_v1(
-            GovernanceDagAuthenticationScope::Ipfs,
+            GovernanceDagAuthenticationScope::SignedHead,
             "GET",
-            "https://example.invalid/api/v0/cat?arg=cid",
+            "https://example.invalid/governance/head?arg=cid",
             [(forbidden_name, b"must-not-pass".as_slice())],
             b"",
             1024,
@@ -1507,7 +1456,7 @@ fn public_auth_headers_preserve_final_body_and_conditional_headers() {
 #[tokio::test]
 async fn authenticated_execute_discards_response_after_qualification_drift() {
     let provider = Arc::new(TestAuthenticator::new(
-        TEST_IPFS_AUTH_HANDLE,
+        TEST_HEAD_AUTH_HANDLE,
         "in-flight-secret-token",
     ));
     let router = Router::new()
@@ -1516,7 +1465,7 @@ async fn authenticated_execute_discards_response_after_qualification_drift() {
     let (endpoint, task) = spawn_router_with_authenticator(
         router,
         "/drift",
-        GovernanceDagAuthenticationScope::Ipfs,
+        GovernanceDagAuthenticationScope::SignedHead,
         provider,
     )
     .await;
@@ -1534,14 +1483,14 @@ async fn authenticated_execute_discards_response_after_qualification_drift() {
 #[tokio::test]
 async fn authenticated_response_discards_body_when_qualification_drifts_before_eof() {
     let provider = Arc::new(TestAuthenticator::new(
-        TEST_IPFS_AUTH_HANDLE,
+        TEST_HEAD_AUTH_HANDLE,
         "response-lifetime-secret",
     ));
     let router = Router::new().route("/body", get(|| async { "authenticated-body" }));
     let (endpoint, task) = spawn_router_with_authenticator(
         router,
         "/body",
-        GovernanceDagAuthenticationScope::Ipfs,
+        GovernanceDagAuthenticationScope::SignedHead,
         provider.clone(),
     )
     .await;
@@ -1571,9 +1520,6 @@ async fn runtime_registry_injection_reaches_startup_with_exact_bindings() {
         .state_dir
         .clone()
         .expect("test state directory");
-    let request_auth_max_body_bytes =
-        authenticated_ipfs_wire_body_max_bytes(view.service.max_request_bytes.0)
-            .expect("derive authenticated wire-body binding");
     let registry = Arc::new(TestRuntimeProviderRegistry::returning(
         test_runtime_providers(
             &view,
@@ -1592,28 +1538,13 @@ async fn runtime_registry_injection_reaches_startup_with_exact_bindings() {
         .expect("lock observed registry bindings")
         .clone()
         .expect("registry was called");
-    assert_eq!(observed.ipfs_authenticator_handle(), TEST_IPFS_AUTH_HANDLE);
+    assert_eq!(observed.head_authenticator_handle(), TEST_HEAD_AUTH_HANDLE);
     assert_eq!(
-        observed.ipfs_authenticator_qualification(),
+        observed.head_authenticator_qualification(),
         TEST_AUTH_QUALIFICATION
     );
     assert_eq!(
-        observed.head_authenticator_handle(),
-        Some(TEST_HEAD_AUTH_HANDLE)
-    );
-    assert_eq!(
-        observed.head_authenticator_qualification(),
-        Some(TEST_AUTH_QUALIFICATION)
-    );
-    assert_eq!(
-        observed.ipfs_request_ingress_binding().max_body_bytes(),
-        request_auth_max_body_bytes
-    );
-    assert_eq!(
-        observed
-            .head_request_ingress_binding()
-            .expect("signed-head ingress binding")
-            .max_body_bytes(),
+        observed.head_request_ingress_binding().max_body_bytes(),
         view.service.max_request_bytes.0
     );
     assert_eq!(
@@ -1664,37 +1595,6 @@ fn embedding_launcher_preflight_qualifies_adapters_without_opening_state() {
     .expect_err("test-marked provider must fail launcher preflight");
     assert!(error.to_string().contains("test-marked"));
     assert!(!state_dir.exists());
-}
-#[test]
-fn ipns_runtime_bindings_omit_and_reject_signed_head_provider() {
-    let root = secure_temp_dir();
-    let mut view = runtime_boundary_view(root.path());
-    view.service.head_mode = "ipns".to_owned();
-    view.service.signed_head_url = None;
-    view.service.ipns_name = Some("k51qzi5uqu5dl-governance".to_owned());
-    view.service.ipns_key_name = Some("governance-publisher".to_owned());
-    view.service.head_authenticator_handle = None;
-    view.service.head_authenticator_revision = None;
-    view.service.head_authenticator_policy_digest = None;
-    view.service.head_request_auth_public_key = None;
-    let bindings = runtime_provider_bindings(&view).expect("derive IPNS runtime bindings");
-    assert_eq!(bindings.head_authenticator_handle(), None);
-    assert_eq!(bindings.head_authenticator_qualification(), None);
-    assert_eq!(bindings.head_request_ingress_binding(), None);
-    let store = Arc::new(TestSealedStore::new(TEST_CHECKPOINT_STORE_HANDLE));
-    let providers = test_runtime_providers(&view, store);
-    validate_governance_dag_service_runtime_providers(&view, &providers)
-        .expect("IPNS mode requires only IPFS authentication and sealed checkpoint providers");
-    let substituted = GovernanceDagServiceRuntimeProviders {
-        head_authenticator: Some(Arc::new(TestAuthenticator::new(
-            TEST_HEAD_AUTH_HANDLE,
-            "must-not-be-used",
-        ))),
-        ..providers
-    };
-    let error = validate_governance_dag_service_runtime_providers(&view, &substituted)
-        .expect_err("a signed-head provider must fail closed in IPNS mode");
-    assert!(error.to_string().contains("must be absent in IPNS mode"));
 }
 #[tokio::test]
 async fn prepare_reconciles_initial_state_without_publication() {
@@ -1860,7 +1760,6 @@ async fn prepare_repairs_nonempty_checkpoint_incoherent_derived_mirror() {
         &checkpoint.mirror_blocks,
         &checkpoint.archive_head,
         checkpoint.generation,
-        &checkpoint.head_ipfs_cid,
         checkpoint.published_at_unix,
     )
     .expect("build canonical mirror fixture");
@@ -1910,7 +1809,6 @@ async fn prepare_repairs_nonempty_checkpoint_incoherent_derived_mirror() {
             &checkpoint.mirror_blocks,
             &checkpoint.archive_head,
             checkpoint.generation,
-            &checkpoint.head_ipfs_cid,
             checkpoint.published_at_unix,
         )
         .expect("rebuild expected derived mirror")
@@ -1987,7 +1885,6 @@ async fn sealed_producer_intent_blocks_all_publication_io_before_checkpoint_comm
         .fallback(any(count_unexpected_publication_io))
         .with_state(request_count.clone());
     let (endpoint, task) = spawn_router(router, "/").await;
-    view.service.ipfs_api_url = Some(endpoint.url.to_string());
     view.service.signed_head_url = Some(endpoint.url.to_string());
     let provider = Arc::new(TestSealedStore::new(TEST_CHECKPOINT_STORE_HANDLE));
     let producer_checkpoint = seed_producer_checkpoint(&provider, source_dir, &previous_source);
@@ -2014,7 +1911,7 @@ async fn sealed_producer_intent_blocks_all_publication_io_before_checkpoint_comm
     assert_eq!(
         request_count.load(AtomicOrdering::SeqCst),
         0,
-        "service must perform no Kubo or public-head I/O before producer checkpoint commit"
+        "service must perform no public-head I/O before producer checkpoint commit"
     );
     task.abort();
 }
@@ -2033,14 +1930,11 @@ async fn incomplete_service_intent_suffix_fails_before_all_publication_io() {
         .fallback(any(count_unexpected_publication_io))
         .with_state(request_count.clone());
     let (endpoint, task) = spawn_router(router, "/").await;
-    view.service.ipfs_api_url = Some(endpoint.url.to_string());
     view.service.signed_head_url = Some(endpoint.url.to_string());
     let provider = Arc::new(TestSealedStore::new(TEST_CHECKPOINT_STORE_HANDLE));
     seed_producer_checkpoint(&provider, source_dir, &source);
     let mut incomplete_intent = intent_from_source(&source);
     incomplete_intent.blocks.remove(0);
-    incomplete_intent.blocks[0].ipfs_cid = None;
-    incomplete_intent.head_ipfs_cid = None;
     save_publish_intent(
         &test_checkpoint_store(provider.clone()),
         None,
@@ -2062,7 +1956,7 @@ async fn incomplete_service_intent_suffix_fails_before_all_publication_io() {
     assert_eq!(
         request_count.load(AtomicOrdering::SeqCst),
         0,
-        "invalid service intent must perform no Kubo or public-head I/O"
+        "invalid service intent must perform no public-head I/O"
     );
     task.abort();
 }
@@ -2082,7 +1976,6 @@ async fn substituted_producer_binding_fails_before_all_publication_io() {
         let publisher_key_hex = hex::encode(&source.head.head_signature.public_key);
         view.producer_publisher_public_key_hex = Some(publisher_key_hex.clone());
         view.service.publisher_public_key_hex = Some(publisher_key_hex);
-        view.service.ipfs_api_url = Some(endpoint.url.to_string());
         view.service.signed_head_url = Some(endpoint.url.to_string());
         let provider = Arc::new(TestSealedStore::new(TEST_CHECKPOINT_STORE_HANDLE));
         let mut checkpoint = producer_checkpoint_from_source(source_dir, &source);
@@ -2122,7 +2015,7 @@ async fn substituted_producer_binding_fails_before_all_publication_io() {
         assert_eq!(
             request_count.load(AtomicOrdering::SeqCst),
             0,
-            "{substitution} substitution reached Kubo or public-head I/O"
+            "{substitution} substitution reached public-head I/O"
         );
     }
     task.abort();
@@ -2152,7 +2045,6 @@ async fn replaced_source_or_state_root_fails_before_all_publication_io() {
         let publisher_key_hex = hex::encode(&source.head.head_signature.public_key);
         view.producer_publisher_public_key_hex = Some(publisher_key_hex.clone());
         view.service.publisher_public_key_hex = Some(publisher_key_hex);
-        view.service.ipfs_api_url = Some(endpoint.url.to_string());
         view.service.signed_head_url = Some(endpoint.url.to_string());
         let provider = Arc::new(TestSealedStore::new(TEST_CHECKPOINT_STORE_HANDLE));
         seed_producer_checkpoint(&provider, &source_dir, &source);
@@ -2188,7 +2080,7 @@ async fn replaced_source_or_state_root_fails_before_all_publication_io() {
         assert_eq!(
             request_count.load(AtomicOrdering::SeqCst),
             0,
-            "{replaced_role} replacement reached Kubo or public-head I/O"
+            "{replaced_role} replacement reached public-head I/O"
         );
     }
     task.abort();
@@ -2202,7 +2094,7 @@ async fn service_rejects_configured_provider_qualification_substitution_before_s
         .state_dir
         .clone()
         .expect("test state directory");
-    view.service.ipfs_authenticator_policy_digest = Some([0x99; 32]);
+    view.service.head_authenticator_policy_digest = Some([0x99; 32]);
     let error = Service::from_view(
         view.clone(),
         test_runtime_providers(
@@ -2324,25 +2216,10 @@ async fn service_fails_closed_when_runtime_providers_are_missing_or_mismatched()
     );
     let checkpoint_store = Arc::new(TestSealedStore::new(TEST_CHECKPOINT_STORE_HANDLE));
     let error = Service::from_view(
-        view.clone(),
-        GovernanceDagServiceRuntimeProviders {
-            checkpoint_store: Some(checkpoint_store.clone()),
-            ..GovernanceDagServiceRuntimeProviders::default()
-        },
-    )
-    .await
-    .err()
-    .expect("missing IPFS authenticator must fail");
-    assert!(error.to_string().contains("IPFS authentication"));
-    let error = Service::from_view(
         view,
         GovernanceDagServiceRuntimeProviders {
             checkpoint_store: Some(checkpoint_store),
-            ipfs_authenticator: Some(Arc::new(TestAuthenticator::new(
-                TEST_IPFS_AUTH_HANDLE,
-                "test-only-ipfs",
-            ))),
-            head_authenticator: None,
+            ..GovernanceDagServiceRuntimeProviders::default()
         },
     )
     .await
@@ -2375,29 +2252,6 @@ async fn service_rejects_stale_providers_before_state_access() {
         !state_dir.exists(),
         "stale provider must fail before mutable state is opened"
     );
-    let stale_ipfs = Arc::new(TestAuthenticator::new(
-        TEST_IPFS_AUTH_HANDLE,
-        "test-only-ipfs",
-    ));
-    stale_ipfs
-        .qualification_refuse
-        .store(true, AtomicOrdering::SeqCst);
-    let error = Service::from_view(
-        view.clone(),
-        GovernanceDagServiceRuntimeProviders {
-            checkpoint_store: Some(Arc::new(TestSealedStore::new(TEST_CHECKPOINT_STORE_HANDLE))),
-            ipfs_authenticator: Some(stale_ipfs),
-            head_authenticator: Some(Arc::new(TestAuthenticator::new(
-                TEST_HEAD_AUTH_HANDLE,
-                "test-only-head",
-            ))),
-        },
-    )
-    .await
-    .err()
-    .expect("stale IPFS authenticator must fail startup");
-    assert!(error.to_string().contains("stale"));
-    assert!(!state_dir.exists());
     let stale_head = Arc::new(TestAuthenticator::new(
         TEST_HEAD_AUTH_HANDLE,
         "test-only-head",
@@ -2409,10 +2263,6 @@ async fn service_rejects_stale_providers_before_state_access() {
         view.clone(),
         GovernanceDagServiceRuntimeProviders {
             checkpoint_store: Some(Arc::new(TestSealedStore::new(TEST_CHECKPOINT_STORE_HANDLE))),
-            ipfs_authenticator: Some(Arc::new(TestAuthenticator::new(
-                TEST_IPFS_AUTH_HANDLE,
-                "test-only-ipfs",
-            ))),
             head_authenticator: Some(stale_head),
         },
     )
@@ -2439,10 +2289,6 @@ async fn service_rejects_test_marked_provider_before_state_access() {
         GovernanceDagServiceRuntimeProviders {
             checkpoint_store: Some(Arc::new(TestSealedStore::new(
                 "kms:governance/checkpoint:test",
-            ))),
-            ipfs_authenticator: Some(Arc::new(TestAuthenticator::new(
-                TEST_IPFS_AUTH_HANDLE,
-                "test-only-ipfs",
             ))),
             head_authenticator: Some(Arc::new(TestAuthenticator::new(
                 TEST_HEAD_AUTH_HANDLE,

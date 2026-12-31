@@ -17735,6 +17735,11 @@ pub mod isi {
                 &remove_asset_definitions,
                 &format!("unregister domain {domain_id}"),
             )?;
+            crate::smartcontracts::isi::sccp::escrow::ensure_asset_definitions_not_retained_by_routes(
+                state_transaction.world(),
+                &remove_asset_definitions,
+                &format!("unregister domain {domain_id}"),
+            )?;
             // Pinned custody survives staking selector and alias changes. Protect it before
             // domain teardown stages permission, endorsement or balance removals.
             if let Some(asset) = state_transaction

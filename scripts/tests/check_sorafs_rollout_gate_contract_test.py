@@ -144,9 +144,6 @@ SORAFS_GOVERNANCE_DAG_SERVICE_RS = (
     REPO_ROOT / "crates" / "sorafs_node" / "src" / "governance_service.rs"
 )
 SORAFS_GOVERNANCE_RS = REPO_ROOT / "crates" / "sorafs_node" / "src" / "governance.rs"
-SORAFS_GOVERNANCE_DAG_KUBO_WORKFLOW = (
-    REPO_ROOT / ".github" / "workflows" / "sorafs-governance-dag-kubo.yml"
-)
 SORAFS_HEDGING_PLAN = DOCS_SOURCE_DIR / "sorafs_hedging_plan.md"
 SORAFS_MODERATION_PANEL_PLAN = DOCS_SOURCE_DIR / "sorafs_moderation_panel_plan.md"
 SORAFS_ORDERBOOK_PLAN = DOCS_SOURCE_DIR / "sorafs_orderbook_plan.md"
@@ -12186,7 +12183,6 @@ def test_rollout_checkers_use_shared_remaining_require_validation_primitives() -
                 or "routes[{index}].latency_ms must be <=" in read(path)
                 or "max_route_latency_ms must be <=" in read(path)
                 or "max_settlement_lag_seconds must be <=" in read(path)
-                or "pin_lag_seconds must be <=" in read(path)
                 or "head_age_seconds must be <=" in read(path)
                 or "feed_lag_seconds must be <=" in read(path)
                 or "divergence_bps must be <=" in read(path)
@@ -12218,7 +12214,6 @@ def test_rollout_checkers_use_shared_remaining_require_validation_primitives() -
                 or "latency > options.max_route_latency_ms" in read(path)
                 or "max_latency > options.max_route_latency_ms" in read(path)
                 or "lag > options.max_settlement_lag_secs" in read(path)
-                or "pin_lag > options.max_pin_lag_secs" in read(path)
                 or "head_age > options.max_head_age_secs" in read(path)
                 or "lag > options.max_feed_lag_secs" in read(path)
                 or "divergence > options.max_divergence_bps" in read(path)
@@ -16911,7 +16906,7 @@ def test_moderation_panel_parent_services_stay_open_in_docs() -> None:
         "Construct and inject the reference deployment's qualified messaging, settlement/publication, signer, request-authentication, and authenticated downstream providers through the shipped qualified boundaries.",
         "Deploy the existing appeal/panel transaction outbox, finalized-chain orchestrator, retry/reconciliation worker, supervised panel-notification pass, and challenge/no-show maintenance with the remaining juror portal and scheduled settlement provider integrations",
         "Connect panel outcomes to gateway compliance caches, transparency publication, settlement reconciliation, and reputation scoring.",
-        "Connect committed native moderation events to the durable Governance DAG and public IPFS/IPNS decision trail.",
+        "Connect committed native moderation events to the durable Governance DAG and its public signed-HTTP decision trail.",
         "Capture reviewed, payload-free deployed evidence for appeal intake, sortition roster, evidence viewer, operator workflow, juror notification, commit/reveal, decision publication, settlement integration, transparency/reputation handoff, panel metrics, end-to-end panel simulation, and governance approval that passes the SFM-4b rollout evidence gate.",
         "Use the rollout gate after the deployed moderation appeal service, panel sortition, evidence viewer, operator workflow, juror notification transport, commit/reveal voting path, decision publication, settlement handoff, transparency/reputation handoff, metrics, end-to-end panel simulation, and governance packet have produced reviewed, payload-free JSON evidence",
     )
@@ -21215,11 +21210,13 @@ def test_governance_dag_publication_service_is_documented_as_shipped() -> None:
     )
     required_shipped = (
         "The `sorafs_governance_dag` service implementation, exposed through the public `run_governance_dag_service` library launcher, is the always-on production service",
-        "uploads and recursively pins every new block plus the signed head",
-        "authenticated HTTP compare-and-swap or IPNS resolve/publish/",
+        "The service publishes from its own store and needs no external object store.",
+        "authenticated HTTP compare-and-swap with one strong ETag",
+        "`block-prefix-archives-v1/<blake3 hex>.to` in its own state directory",
+        "publishing it as a paid SoraFS object with `sorafs_cli`",
         "A service-specific authenticated checkpoint and write-ahead publish intent",
         "bounded public mirror, head, block, node, checkpoint, health, and Prometheus surface",
-        "The standard outbound path already consumes verified nonces through separate sealed IPFS and signed-head slots",
+        "The standard outbound path already consumes verified nonces through one sealed signed-head slot",
         "receiver-side sealed cross-replica replay adapter",
     )
     normalized_source = re.sub(r"\s+", " ", source)
@@ -21229,21 +21226,21 @@ def test_governance_dag_publication_service_is_documented_as_shipped() -> None:
     assert "Reconcile the rollout checker" not in normalized_outstanding
 
     for marker in (
-        "async fn ipfs_add_verified(",
-        "async fn ipfs_pin(",
-        "async fn ipfs_verify_pin(",
-        "async fn ipfs_cat(",
+        "fn store_block_prefix_archive(",
+        "fn load_block_prefix_archive(",
+        "fn verify_block_prefix_archive_chain(",
+        "async fn verify_steady_state(",
         "async fn put_signed_http_head(",
         "async fn fetch_signed_http_head(",
         "GovernanceDagSealedCheckpointStore",
         "GovernanceDagSealedStateSlot::PublishIntent",
-        "GovernanceDagSealedStateSlot::IpfsRequestReplay",
         "GovernanceDagSealedStateSlot::SignedHeadRequestReplay",
         "consume_sealed_request_auth_nonce",
         "run_governance_dag_service",
         '"/v1/sorafs/governance/dag/checkpoint"',
-        "sorafs_governance_dag_ipfs_pin_lag_seconds",
-        "real_kubo_publication_signed_head_restart_and_tamper_lane",
+        '"/v1/sorafs/governance/dag/blocks/{block_cid_hex}/bytes"',
+        '"/v1/sorafs/governance/dag/archives/{archive_blake3_hex}"',
+        "publication_signed_head_restart_and_tamper_lane",
     ):
         assert marker in service
 
@@ -21252,17 +21249,8 @@ def test_governance_dag_rollout_constants_and_bindings_are_source_bound() -> Non
     checker = read(SCRIPTS_DIR / "check_sorafs_governance_dag_rollout_evidence.py")
     service = governance_service_source(SORAFS_GOVERNANCE_DAG_SERVICE_RS)
     governance = governance_source(SORAFS_GOVERNANCE_RS)
-    kubo_workflow = read(SORAFS_GOVERNANCE_DAG_KUBO_WORKFLOW)
 
     for checker_marker, source_marker in (
-        (
-            "KUBO_UNIXFS_CHUNK_SIZE_BYTES = 1024 * 1024",
-            "const IPFS_UNIXFS_CHUNK_BYTES: usize = 1024 * 1024;",
-        ),
-        (
-            "KUBO_UNIXFS_MAX_LINKS_PER_NODE = 1024",
-            "const IPFS_UNIXFS_MAX_FILE_LINKS: usize = 1024;",
-        ),
         (
             "MIRROR_RETENTION_MAX_ENTRIES = 65_536",
             "pub const GOVERNANCE_DAG_MIRROR_MAX_ENTRIES_V1: usize = 65_536;",
@@ -21271,29 +21259,16 @@ def test_governance_dag_rollout_constants_and_bindings_are_source_bound() -> Non
             "MIRROR_RETENTION_MAX_BYTES = 512 * 1024 * 1024",
             "pub const GOVERNANCE_DAG_MIRROR_MAX_BYTES_V1: u64 = 512 * 1024 * 1024;",
         ),
-        (
-            "STEADY_AUDIT_MAX_ENTRIES_PER_POLL = 64",
-            "const STEADY_IPFS_AUDIT_MAX_ENTRIES_PER_POLL: usize = 64;",
-        ),
-        (
-            "STEADY_AUDIT_MAX_BYTES_PER_POLL = 16 * 1024 * 1024",
-            "const STEADY_IPFS_AUDIT_MAX_BYTES_PER_POLL: u64 = 16 * 1024 * 1024;",
-        ),
     ):
         assert checker_marker in checker
         assert source_marker in service
 
     for marker in (
-        '("cid-version", "1")',
-        '("hash", "sha2-256")',
-        '("chunker", "size-1048576")',
-        '("max-file-links", "1024")',
-        '("raw-leaves", "true")',
-        'const KUBO_CONFORMANCE_VERSION_V1: &str = "0.42.0";',
-        '("below-chunk", IPFS_UNIXFS_CHUNK_BYTES - 1)',
-        '("at-chunk", IPFS_UNIXFS_CHUNK_BYTES)',
-        '("over-chunk", IPFS_UNIXFS_CHUNK_BYTES + 1)',
-        '("max-object", GOVERNANCE_DAG_BLOCK_MAX_CANONICAL_BYTES_V1)',
+        "const BLOCK_PREFIX_ARCHIVE_MAX_ENTRIES_V1: usize = 1024;",
+        "block_prefix_archive_store_is_create_only_and_ignores_stale_temporaries",
+        "block_prefix_archive_store_refuses_damaged_and_oversized_files",
+        "pruned_prefix_archives_resume_and_fail_closed_across_restarts",
+        "archive_and_block_routes_serve_only_exact_ready_objects",
     ):
         assert marker in service
     for marker in (
@@ -21306,23 +21281,10 @@ def test_governance_dag_rollout_constants_and_bindings_are_source_bound() -> Non
         assert marker in governance
     for marker in (
         "state.metrics.mirror_drift = 1;",
-        "failed_object_repair_latches_mirror_drift_until_coherent_retry",
+        "failed_publication_latches_mirror_drift_until_coherent_retry",
     ):
         assert marker in service
-    for marker in (
-        '"kubo_ingress_binding_digest_hex"',
-        '"signed_head_ingress_binding_digest_hex"',
-    ):
-        assert marker in checker
-    for marker in (
-        "KUBO_VERSION: v0.42.0",
-        "KUBO_LINUX_AMD64_SHA512:",
-        "sha512sum --check --strict",
-        "SORAFS_RUN_KUBO_INTEGRATION: \"1\"",
-        "real_kubo_publication_signed_head_restart_and_tamper_lane",
-        "-- --ignored --exact --nocapture",
-    ):
-        assert marker in kubo_workflow
+    assert '"signed_head_ingress_binding_digest_hex"' in checker
 
 
 def test_governance_dag_docs_keep_rollout_contract_markers() -> None:
@@ -21331,15 +21293,16 @@ def test_governance_dag_docs_keep_rollout_contract_markers() -> None:
         "the runner dry-run emits the checker-backed `evidence_contract` map for selected SF-12 evidence kinds, and validates the schema-closed collection plan, required kinds, thresholds, external evidence map, evidence contract, and command steps before dry-run output or verifier execution.",
         "Evidence payloads and nested dashboard route rows are schema-closed.",
         "Mirror datastore, checkpoint recovery, dashboard, observability, `publication_e2e`, and governance approval artifacts must carry the same `public_head_cid_hex` as a valid publisher-service artifact",
-        "governance approval artifacts must match that publisher policy digest plus its receiver-policy, replay-namespace, and replica-set qualification digests and the complete per-Kubo and per-signed- head ingress-binding digests before promotion.",
-        "Publisher evidence must prove the deterministic 1 MiB/raw-leaf/balanced Kubo UnixFS profile, locally derived CIDv1 SHA-256 roots, strong single-ETag signed-HTTP CAS and readback, and the exact exclusive receiver/shared sealed atomic replay qualification.",
+        "governance approval artifacts must match that publisher policy digest plus its receiver-policy, replay-namespace, and replica-set qualification digests and the complete signed-head ingress-binding digest before promotion.",
+        "Publisher evidence must prove strong single-ETag signed-HTTP CAS and readback, and the exact exclusive receiver/shared sealed atomic replay qualification.",
         "Mirror and governance evidence must bind the protocol-fixed 65,536-block/512 MiB suffix.",
-        "Recovery, observability, dashboard, and `publication_e2e` evidence respectively prove same-CID post-loss repair, the full-first then 64-entry/16 MiB rotating audit, fresh checkpoint-coherent reads, and reader withdrawal after service liveness ends.",
+        "Mirror evidence also proves that block bytes are served exactly and that the archive chain verifies from the sealed digest.",
+        "Recovery, observability, dashboard, and `publication_e2e` evidence respectively prove that a damaged source withdraws readiness while the public head stays unchanged, that readiness waits for a complete steady-state audit, fresh checkpoint-coherent reads, and reader withdrawal after service liveness ends.",
         "Dashboard API artifacts also bind `route_count` to the unique canonical `routes[].name` inventory and reject duplicate or unknown route entries before promotion can report ready",
         "Observability artifacts also bind `metric_count` to the unique canonical `metrics` inventory and reject duplicate or unknown metric entries before promotion can report ready",
         "The summary exports the sorted reviewed `metrics` inventory plus `metric_count_values`, and the aggregate production-readiness gate requires those fields to match the observability artifact fingerprint before final promotion can report ready.",
         "Governance DAG aggregate promotion also rechecks the lane-proven relationships: public-head bound artifact fingerprints must match `valid_public_head_cids`, and policy-bound artifact fingerprints must match `valid_policy_digests` before final promotion can report ready.",
-        "Governance DAG rollout summaries must expose exactly one active public head CID, publisher policy digest, checkpoint digest, receiver-policy digest, replay-namespace digest, replica-set digest, Kubo ingress-binding digest, and signed-head ingress-binding digest; mixed valid anchors fail closed before final promotion can report ready.",
+        "Governance DAG rollout summaries must expose exactly one active public head CID, publisher policy digest, checkpoint digest, receiver-policy digest, replay-namespace digest, replica-set digest, and signed-head ingress-binding digest; mixed valid anchors fail closed before final promotion can report ready.",
     )
     missing_current: dict[str, list[str]] = {}
 
@@ -21449,11 +21412,14 @@ def test_governance_dag_docs_keep_rollout_contract_markers() -> None:
     assert "test_publication_payload_kinds_must_not_duplicate" in checker_test
     assert "test_publication_payload_kinds_must_not_include_unknown_values" in checker_test
     assert "test_evidence_payloads_are_schema_closed" in checker_test
-    assert "test_publisher_requires_fixed_unixfs_and_signed_http_contract" in checker_test
+    assert "test_publisher_requires_the_signed_http_head_contract" in checker_test
     assert "test_publisher_requires_qualified_exclusive_ingress_and_shared_replay" in checker_test
     assert "test_governance_approval_must_bind_publisher_ingress_qualification" in checker_test
     assert "test_fixed_retention_contract_is_exact_across_mirror_and_approval" in checker_test
-    assert "test_rotating_audit_budgets_are_fixed_v1_values" in checker_test
+    assert (
+        "test_rollout_requires_recovery_audit_and_live_fresh_read_guarantees"
+        in checker_test
+    )
     assert (
         "test_payload_kinds_reject_trim_normalized_and_unicode_variants"
         in checker_test
@@ -21528,9 +21494,7 @@ def test_governance_dag_canary_builder_is_checked_in() -> None:
     assert "write_payload_atomic" in builder
     assert "must not be a symlink" in builder
     assert "raw_head_included" in builder
-    assert "KUBO_UNIXFS_PROFILE" in builder
     assert "MIRROR_RETENTION_MAX_ENTRIES" in builder
-    assert "STEADY_AUDIT_MAX_ENTRIES_PER_POLL" in builder
     assert "INGRESS_QUALIFICATION_DIGEST_KINDS" in builder
     assert "--receiver-policy-digest-hex" in builder
     assert "raw_checkpoint_included" in builder
@@ -24793,11 +24757,6 @@ def test_transparency_stock_broker_wiring_is_complete_and_deployment_backends_st
         ),
         ("GovernanceDagSigner", 7, "sorafs_governance_dag_signer"),
         (
-            "GovernanceDagIpfsAuthenticator",
-            8,
-            "sorafs_governance_dag_ipfs_authenticator",
-        ),
-        (
             "GovernanceDagHeadAuthenticator",
             9,
             "sorafs_governance_dag_head_authenticator",
@@ -24830,7 +24789,6 @@ def test_transparency_stock_broker_wiring_is_complete_and_deployment_backends_st
         "storage.privacy_aggregates.leader_lease_provider.as_ref()",
         "storage.privacy_aggregates.fenced_privacy_publisher.as_ref()",
         "storage.governance_dag_signer_handle.as_deref()",
-        "governance_service.ipfs_authenticator_handle.as_deref()",
         "governance_service.head_authenticator_handle.as_deref()",
         "governance_service.checkpoint_store_handle.as_deref()",
     ):
@@ -24876,7 +24834,6 @@ def test_transparency_stock_broker_wiring_is_complete_and_deployment_backends_st
         "with_fenced_privacy_publisher",
         "with_fenced_privacy_head_reader",
         "with_governance_dag_signer",
-        "with_governance_dag_ipfs_authenticator",
         "with_governance_dag_head_authenticator",
         "with_governance_dag_checkpoint_store",
     ):
@@ -28132,7 +28089,6 @@ def test_sorafs_proto_plan_documents_only_active_fixture_generators() -> None:
     ]
     expected_fixture_bins = [
         "provider_admission_fixtures",
-        "sorafs_manifest_builder",
         "generate_orderbook_fixtures",
         "generate_por_fixtures",
     ]
@@ -28145,7 +28101,12 @@ def test_sorafs_proto_plan_documents_only_active_fixture_generators() -> None:
 
     assert documented_fixture_bins == expected_fixture_bins
     assert [name for name in documented_fixture_bins if name not in existing_bins] == []
-    assert "Do not document retired generator names as required workflow" in source
+    # The replication order bytes come from the manifest builder, documented beside the fixture.
+    fixture_guide = "fixtures/sorafs_manifest/replication_order/README.md"
+    assert f"(../{fixture_guide})" in source
+    guide_bins = re.findall(r"--bin\s+([A-Za-z0-9_-]+)", read(REPO_ROOT / fixture_guide))
+    assert "sorafs_manifest_builder" in guide_bins
+    assert set(guide_bins) - {"iroha"} <= existing_bins
     assert "not defining a separate\n`sora-proto` codec outside Norito" in source
 
 

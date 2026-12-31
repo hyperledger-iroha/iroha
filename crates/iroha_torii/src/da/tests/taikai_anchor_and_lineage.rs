@@ -844,6 +844,32 @@ async fn check_checkpoint_anchor_retirement(committed: bool) {
             .expect("missing slots")
             .contains("failed to seal Taikai window")
     );
+    // This node released the first fragments before it had an anchor. The checkpoint cannot
+    // be sealed any more, so it must not hold the rest of the stream.
+    let floor = crate::da::floors::StreamFloor {
+        transaction: [1; 32],
+        lane: 1,
+        epoch: 2,
+        sequence: 3,
+        media: trm.segment_window.start_sequence + 1,
+        deadline: 1,
+    };
+    let root = dir.path().canonicalize().unwrap();
+    crate::da::floors::store(&root, &floor).unwrap();
+    let ready = spool_dir.join(format!(
+        "{TAIKAI_ANCHOR_READY_PREFIX}{base_id}{TAIKAI_ANCHOR_READY_SUFFIX}"
+    ));
+    let dropped = collect_pending_uploads(&spool_dir).await.err().unwrap();
+    assert!(dropped.contains("stays without an anchor"), "{dropped}");
+    assert!(!ready.exists());
+    assert!(
+        collect_pending_uploads(&spool_dir)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    crate::da::floors::remove(&root, floor.lane_epoch()).unwrap();
+    async_fs::write(&ready, b"window-v1\n").await.unwrap();
     taikai::window::store_segment(dir.path(), &trm.alias_binding, &envelope).unwrap();
     if committed {
         let mut guard = taikai_ingest::TrmLineageGuard::new(dir.path(), &trm.alias_binding)

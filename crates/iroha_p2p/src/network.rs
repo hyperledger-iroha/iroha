@@ -9606,7 +9606,7 @@ mod accept_stream_tests {
     use iroha_config::parameters::actual::{
         LaneProfile, Network as NetCfg, RelayMode, SoranetPrivacy as ActualSoranetPrivacy,
     };
-    use iroha_crypto::{KeyPair, encryption::ChaCha20Poly1305};
+    use iroha_crypto::{KeyPair, encryption::Aes256Gcm};
     use iroha_model_base::peer::{Peer, PeerId};
     use iroha_primitives::addr::socket_addr;
     use norito::codec::{Decode, DecodeAll, Encode};
@@ -9659,7 +9659,7 @@ mod accept_stream_tests {
             Ok(Some(value.topic()))
         }
     }
-    type TestNetworkHandle = super::NetworkBaseHandle<Dummy, ChaCha20Poly1305>;
+    type TestNetworkHandle = super::NetworkBaseHandle<Dummy, Aes256Gcm>;
     async fn start_test_network(
         key_pair: KeyPair,
         cfg: NetCfg,
@@ -10026,16 +10026,16 @@ mod accept_stream_tests {
             connect: 512,
             other: 512,
         };
-        let max_ordinary = crate::frame_queue_charge_for::<ChaCha20Poly1305>(4_096)
+        let max_ordinary = crate::frame_queue_charge_for::<Aes256Gcm>(4_096)
             .expect("small ordinary progress charge");
         let safety =
-            crate::frame_queue_charge_for::<ChaCha20Poly1305>(1_024).expect("small safety charge");
-        let lane = crate::frame_queue_charge_for::<ChaCha20Poly1305>(2_048)
-            .expect("small lane progress charge");
+            crate::frame_queue_charge_for::<Aes256Gcm>(1_024).expect("small safety charge");
+        let lane =
+            crate::frame_queue_charge_for::<Aes256Gcm>(2_048).expect("small lane progress charge");
         let exact_total = max_ordinary
             .checked_add(safety)
             .expect("small dual-progress geometry");
-        let exact = validate_transport_queue_geometry::<ChaCha20Poly1305>(
+        let exact = validate_transport_queue_geometry::<Aes256Gcm>(
             8_192,
             topic_caps,
             max_ordinary,
@@ -10065,7 +10065,7 @@ mod accept_stream_tests {
                 },
             }
         );
-        let below = validate_transport_queue_geometry::<ChaCha20Poly1305>(
+        let below = validate_transport_queue_geometry::<Aes256Gcm>(
             8_192,
             topic_caps,
             max_ordinary,
@@ -10086,7 +10086,7 @@ mod accept_stream_tests {
             matches!(below, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput),
             "one byte below safety plus ordinary progress geometry must fail closed"
         );
-        let per_peer_below = validate_transport_queue_geometry::<ChaCha20Poly1305>(
+        let per_peer_below = validate_transport_queue_geometry::<Aes256Gcm>(
             8_192,
             topic_caps,
             max_ordinary,
@@ -10107,7 +10107,7 @@ mod accept_stream_tests {
             matches!(per_peer_below, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput),
             "a per-peer byte owner below the dual-progress boundary must fail closed"
         );
-        let two_slots = validate_transport_queue_geometry::<ChaCha20Poly1305>(
+        let two_slots = validate_transport_queue_geometry::<Aes256Gcm>(
             8_192,
             topic_caps,
             max_ordinary,
@@ -10135,10 +10135,10 @@ mod accept_stream_tests {
     fn connect_frame_cap_requires_matching_low_stream_capacity() {
         let mut caps = TopicFrameCaps::uniform(32_768);
         caps.connect = 8 * 1024 * 1024;
-        let required = crate::frame_queue_charge_for::<ChaCha20Poly1305>(caps.connect)
+        let required = crate::frame_queue_charge_for::<Aes256Gcm>(caps.connect)
             .expect("bounded Connect stream charge");
         let validate = |low_bytes| {
-            validate_transport_queue_geometry::<ChaCha20Poly1305>(
+            validate_transport_queue_geometry::<Aes256Gcm>(
                 16 * 1024 * 1024,
                 caps,
                 16 * 1024 * 1024,
@@ -10165,7 +10165,7 @@ mod accept_stream_tests {
     }
 
     #[test]
-    fn shipped_defaults_form_valid_chacha_transport_geometry() {
+    fn shipped_defaults_form_valid_encrypted_transport_geometry() {
         use iroha_config::parameters::defaults::network as defaults;
         let topic_caps = TopicFrameCaps {
             consensus: defaults::MAX_FRAME_BYTES_CONSENSUS.get(),
@@ -10177,7 +10177,7 @@ mod accept_stream_tests {
             connect: defaults::MAX_FRAME_BYTES_CONNECT.get(),
             other: defaults::MAX_FRAME_BYTES_OTHER.get(),
         };
-        let geometry = validate_transport_queue_geometry::<ChaCha20Poly1305>(
+        let geometry = validate_transport_queue_geometry::<Aes256Gcm>(
             defaults::MAX_FRAME_BYTES.get(),
             topic_caps,
             defaults::P2P_OUTBOUND_FRAME_QUEUE_MAX_HIGH_BYTES.get(),
@@ -10197,22 +10197,18 @@ mod accept_stream_tests {
         .expect("the shipped network configuration must pass pre-bind transport validation");
         assert_eq!(
             geometry.safety_reserve_bytes,
-            crate::frame_queue_charge_for::<ChaCha20Poly1305>(
-                defaults::MAX_FRAME_BYTES_CONTROL.get()
-            )
-            .expect("default control charge")
+            crate::frame_queue_charge_for::<Aes256Gcm>(defaults::MAX_FRAME_BYTES_CONTROL.get())
+                .expect("default control charge")
         );
         assert_eq!(
             geometry.progress_reserve_bytes,
-            crate::frame_queue_charge_for::<ChaCha20Poly1305>(
-                defaults::MAX_PLAINTEXT_FRAME_BYTES.get()
-            )
-            .expect("default progress charge")
+            crate::frame_queue_charge_for::<Aes256Gcm>(defaults::MAX_PLAINTEXT_FRAME_BYTES.get())
+                .expect("default progress charge")
         );
         // Single-frame admission alone cannot prove that all independent
         // receive pools and the plaintext/encrypted writer copies fit.
         let maximum = topic_caps
-            .admission_maxima(crate::frame_plaintext_cap_for::<ChaCha20Poly1305>(
+            .admission_maxima(crate::frame_plaintext_cap_for::<Aes256Gcm>(
                 defaults::MAX_FRAME_BYTES.get(),
             ))
             .unwrap();
@@ -10535,7 +10531,7 @@ mod accept_stream_tests {
         let addr = std_listener.local_addr().unwrap();
         drop(std_listener);
         let shutdown = ShutdownSignal::new();
-        let listener_task = start_tls_listener::<super::WireMessage<Dummy>, ChaCha20Poly1305>(
+        let listener_task = start_tls_listener::<super::WireMessage<Dummy>, Aes256Gcm>(
             addr,
             None,
             Arc::new(key_pair),
@@ -10630,7 +10626,7 @@ mod accept_stream_tests {
             .expect("pre-existing source reservation");
         let global_capacity = Arc::new(Semaphore::new(1));
         let shutdown = ShutdownSignal::new();
-        let listener_task = start_tls_listener::<super::WireMessage<Dummy>, ChaCha20Poly1305>(
+        let listener_task = start_tls_listener::<super::WireMessage<Dummy>, Aes256Gcm>(
             addr,
             None,
             Arc::new(key_pair),
@@ -10802,7 +10798,7 @@ mod accept_stream_tests {
         let source_gate = Arc::new(PreauthSourceGate::new(NonZeroUsize::new(1).unwrap()));
         let global_capacity = Arc::new(Semaphore::new(1));
         let shutdown = ShutdownSignal::new();
-        let tls_listener = start_tls_listener::<super::WireMessage<Dummy>, ChaCha20Poly1305>(
+        let tls_listener = start_tls_listener::<super::WireMessage<Dummy>, Aes256Gcm>(
             tls_addr,
             None,
             Arc::new(key_pair.clone()),
@@ -10839,7 +10835,7 @@ mod accept_stream_tests {
         )
         .await
         .expect("start TLS listener");
-        let quic_listener = start_quic_listener::<super::WireMessage<Dummy>, ChaCha20Poly1305>(
+        let quic_listener = start_quic_listener::<super::WireMessage<Dummy>, Aes256Gcm>(
             &quic_addr,
             Arc::new(key_pair),
             soranet_transport_key_pair,
@@ -11133,7 +11129,7 @@ mod accept_stream_tests {
         drop(std_listener);
         let soranet = test_soranet_handshake_runtime();
         let shutdown = ShutdownSignal::new();
-        let _listener_task = start_tls_listener::<super::WireMessage<Dummy>, ChaCha20Poly1305>(
+        let _listener_task = start_tls_listener::<super::WireMessage<Dummy>, Aes256Gcm>(
             addr,
             None,
             Arc::new(key_pair),
@@ -11379,7 +11375,7 @@ mod accept_stream_tests {
         let addr = udp.local_addr().unwrap();
         drop(udp);
         let soranet = test_soranet_handshake_runtime();
-        let _listener_task = start_quic_listener::<super::WireMessage<Dummy>, ChaCha20Poly1305>(
+        let _listener_task = start_quic_listener::<super::WireMessage<Dummy>, Aes256Gcm>(
             &addr,
             Arc::new(key_pair),
             soranet_transport_key_pair,
@@ -12068,7 +12064,7 @@ where
 #[cfg(all(test, feature = "quic"))]
 mod quic_tests {
     use super::*;
-    use iroha_crypto::{KeyPair, encryption::ChaCha20Poly1305};
+    use iroha_crypto::{KeyPair, encryption::Aes256Gcm};
     use iroha_primitives::addr::socket_addr;
     use norito::codec::{Decode, Encode};
     use std::sync::Arc;
@@ -12116,7 +12112,7 @@ mod quic_tests {
         >(1);
         let soranet = test_soranet_handshake_runtime();
         let shutdown = ShutdownSignal::new();
-        let task = match start_quic_listener::<WireMessage<Dummy>, ChaCha20Poly1305>(
+        let task = match start_quic_listener::<WireMessage<Dummy>, Aes256Gcm>(
             &addr,
             Arc::new(kp),
             transport,

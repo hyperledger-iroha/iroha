@@ -2165,22 +2165,14 @@ fn resolve_governance_dag_service_launch(
     )>,
     sorafs_node::GovernanceDagServiceError,
 > {
-    let public_service_provider_presence = [
-        runtime_deps
-            .sorafs_governance_dag_ipfs_authenticator
-            .is_some(),
-        runtime_deps
-            .sorafs_governance_dag_head_authenticator
-            .is_some(),
-    ];
     validate_governance_dag_service_publisher_binding(
         storage,
         runtime_deps.sorafs_governance_dag_signer.as_deref(),
     )?;
     if !storage.governance_dag_service.enabled {
-        if public_service_provider_presence
-            .into_iter()
-            .any(|present| present)
+        if runtime_deps
+            .sorafs_governance_dag_head_authenticator
+            .is_some()
         {
             return Err(sorafs_node::GovernanceDagServiceError::Config(
                 "disabled Governance DAG service rejects unexpected public-service runtime providers"
@@ -2190,12 +2182,6 @@ fn resolve_governance_dag_service_launch(
         return Ok(None);
     }
     let mut providers = sorafs_node::GovernanceDagServiceRuntimeProviders::default();
-    if let Some(authenticator) = runtime_deps
-        .sorafs_governance_dag_ipfs_authenticator
-        .as_ref()
-    {
-        providers = providers.with_ipfs_authenticator(Arc::clone(authenticator));
-    }
     if let Some(authenticator) = runtime_deps
         .sorafs_governance_dag_head_authenticator
         .as_ref()
@@ -2572,7 +2558,7 @@ impl Iroha {
     /// boundary. The Torii proxy bridge signer remains a separate native node
     /// role. Any configured signed Governance DAG producer requires a sealed
     /// monotonic checkpoint store; enabling its public service additionally
-    /// requires separately qualified IPFS/head authenticators. The exact
+    /// requires a separately qualified signed-head authenticator. The exact
     /// historical reputation query is daemon-owned and backed only by the
     /// configured Kura-authenticated archive.
     ///
@@ -10557,11 +10543,6 @@ mod tests {
         assert!(dependencies.sorafs_moderation_settlement_handoff.is_none());
         assert!(dependencies.sorafs_moderation_publication_handoff.is_none());
         assert!(dependencies.sorafs_moderation_panel_notification.is_none());
-        assert!(
-            dependencies
-                .sorafs_governance_dag_ipfs_authenticator
-                .is_none()
-        );
         assert!(
             dependencies
                 .sorafs_governance_dag_head_authenticator

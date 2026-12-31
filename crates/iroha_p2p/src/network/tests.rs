@@ -4,7 +4,7 @@
 mod network_requirement;
 use super::handle_update_tests::handle_with_network_receivers;
 use super::*;
-use iroha_crypto::{KeyPair, encryption::ChaCha20Poly1305};
+use iroha_crypto::{KeyPair, encryption::Aes256Gcm};
 use iroha_primitives::addr::socket_addr;
 use norito::codec::DecodeAll;
 use std::collections::{BTreeSet, HashSet};
@@ -51,7 +51,7 @@ fn network_handle_debug_preserves_literal_flags_failures_without_debug_bounds() 
         let _: &dyn fmt::Debug = handle;
     }
 
-    let handle = NetworkBaseHandle::<DummyMsg, ChaCha20Poly1305>::closed_for_tests();
+    let handle = NetworkBaseHandle::<DummyMsg, Aes256Gcm>::closed_for_tests();
     assert_generic_debug(&handle);
     let expected = "core::any::type_name::<Self>()";
     assert_eq!(format!("{handle:?}"), expected);
@@ -331,7 +331,7 @@ macro_rules! defer_frame {
 /// through the real authenticated/Connected handoff, then release it. Native
 /// arbitration tests below exercise actual delayed physical reader ownership.
 fn connect_authenticated_fixture(
-    network: &mut NetworkBase<DummyMsg, ChaCha20Poly1305>,
+    network: &mut NetworkBase<DummyMsg, Aes256Gcm>,
     connected: Connected<WireMessage<DummyMsg>>,
 ) {
     let mut session = [0; iroha_crypto::Hash::LENGTH];
@@ -521,7 +521,7 @@ macro_rules! reserve_direct_lane_lease {
 }
 /// Keep the production item window while byte pressure admits only one lane frame per source.
 fn set_one_frame_lane_source_budget(
-    handle: &mut NetworkBaseHandle<DeferredProgressMsg, ChaCha20Poly1305>,
+    handle: &mut NetworkBaseHandle<DeferredProgressMsg, Aes256Gcm>,
     target: &PeerId,
 ) {
     let direct = NetworkMessage::Post(Post {
@@ -581,7 +581,7 @@ fn admitted_test_network_message<T>(message: NetworkMessage<T>) -> AdmittedNetwo
     AdmittedNetworkMessage::new(message, lease)
 }
 fn admitted_with_exact_actor_bytes<T: Pload + message::ClassifyTopic>(
-    network: &NetworkBase<T, ChaCha20Poly1305>,
+    network: &NetworkBase<T, Aes256Gcm>,
     message: NetworkMessage<T>,
 ) -> (
     AdmittedNetworkMessage<T>,
@@ -611,7 +611,7 @@ fn admitted_with_exact_actor_bytes<T: Pload + message::ClassifyTopic>(
         plaintext_frame_bytes <= topic_cap,
         "test message must fit its production topic cap"
     );
-    let retained_bytes = crate::frame_queue_charge_for::<ChaCha20Poly1305>(plaintext_frame_bytes)
+    let retained_bytes = crate::frame_queue_charge_for::<Aes256Gcm>(plaintext_frame_bytes)
         .expect("test message must have a bounded stream charge");
     let budget = NetworkActorByteBudget::new(retained_bytes, 0)
         .expect("one exact test actor owner must fit");
@@ -3050,7 +3050,7 @@ fn reply_admission_rejects_retargeting_foreign_handles_and_wrong_tickets() {
 }
 #[test]
 fn subscribe_with_filter_returns_error_when_closed() {
-    let handle = NetworkBaseHandle::<DummyMsg, ChaCha20Poly1305>::closed_for_tests();
+    let handle = NetworkBaseHandle::<DummyMsg, Aes256Gcm>::closed_for_tests();
     let (tx, _rx) = mpsc::channel(1);
     assert!(
         handle
@@ -3138,7 +3138,7 @@ fn relay_frame<T: Pload>(origin: PeerId, target: &PeerId, payload: T) -> WireMes
     )
 }
 fn insert_ref_peer<T: Pload>(
-    network: &mut NetworkBase<T, ChaCha20Poly1305>,
+    network: &mut NetworkBase<T, Aes256Gcm>,
     peer_id: PeerId,
     peer_addr: SocketAddr,
     conn_id: ConnectionId,
@@ -3157,7 +3157,7 @@ fn insert_ref_peer<T: Pload>(
     );
 }
 fn insert_dummy_ref_peer(
-    network: &mut NetworkBase<DummyMsg, ChaCha20Poly1305>,
+    network: &mut NetworkBase<DummyMsg, Aes256Gcm>,
     peer_id: PeerId,
     peer_addr: SocketAddr,
     conn_id: ConnectionId,
@@ -3186,7 +3186,7 @@ fn test_reply_tenure(
     })
 }
 fn install_test_reply_route(
-    network: &mut NetworkBase<DeferredProgressMsg, ChaCha20Poly1305>,
+    network: &mut NetworkBase<DeferredProgressMsg, Aes256Gcm>,
     peer_addr: SocketAddr,
     connection_id: ConnectionId,
     connection_ordinal: u128,
@@ -3234,7 +3234,7 @@ fn install_test_reply_route(
     )
 }
 fn replace_test_authenticated_source_geometry(
-    network: &mut NetworkBase<DummyMsg, ChaCha20Poly1305>,
+    network: &mut NetworkBase<DummyMsg, Aes256Gcm>,
     max_sources: usize,
     protected_sources: Option<HashSet<PeerId>>,
 ) {
@@ -3254,14 +3254,11 @@ fn replace_test_authenticated_source_geometry(
         );
     }
 }
-fn reserve_test_incoming<T: Pload>(
-    network: &mut NetworkBase<T, ChaCha20Poly1305>,
-    conn_id: ConnectionId,
-) {
+fn reserve_test_incoming<T: Pload>(network: &mut NetworkBase<T, Aes256Gcm>, conn_id: ConnectionId) {
     assert!(network.reserve_incoming_pending(conn_id));
 }
 #[allow(clippy::too_many_lines)]
-fn bare_network() -> Option<NetworkBase<DummyMsg, ChaCha20Poly1305>> {
+fn bare_network() -> Option<NetworkBase<DummyMsg, Aes256Gcm>> {
     bare_network_with::<DummyMsg>()
 }
 #[tokio::test(start_paused = true)]
@@ -3398,8 +3395,7 @@ async fn handshake_actor_ack_preserves_policy_on_rejection() {
     assert_eq!(active.puzzle_parameters().difficulty(), 6);
     assert!(!Arc::ptr_eq(&initial, &active));
 }
-fn bare_network_with<T: Pload + message::ClassifyTopic>() -> Option<NetworkBase<T, ChaCha20Poly1305>>
-{
+fn bare_network_with<T: Pload + message::ClassifyTopic>() -> Option<NetworkBase<T, Aes256Gcm>> {
     let _guard = enter_test_runtime();
     let key_pair = KeyPair::try_from_seed(vec![0x42; 32], Algorithm::BlsNormal)
         .expect("test BLS-normal node key");
@@ -3407,7 +3403,7 @@ fn bare_network_with<T: Pload + message::ClassifyTopic>() -> Option<NetworkBase<
 }
 pub(super) fn network_fixture_with_listener<T: Pload + message::ClassifyTopic>(
     key_pair: KeyPair,
-) -> Option<(NetworkBase<T, ChaCha20Poly1305>, std::net::TcpListener)> {
+) -> Option<(NetworkBase<T, Aes256Gcm>, std::net::TcpListener)> {
     let std_listener = match std::net::TcpListener::bind("127.0.0.1:0") {
         Ok(listener) => listener,
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -4551,7 +4547,7 @@ fn network_actor_drop_retires_routes_and_only_its_waiters() {
     let Some(mut independent_actor) = bare_network() else {
         return;
     };
-    let prepare_waiter = |actor: &mut NetworkBase<DummyMsg, ChaCha20Poly1305>,
+    let prepare_waiter = |actor: &mut NetworkBase<DummyMsg, Aes256Gcm>,
                           connection_id: ConnectionId,
                           connection_ordinal: u128,
                           label: &'static [u8]| {
@@ -7884,7 +7880,7 @@ fn actor_progress_retries_exactly_once_on_peer_writer_replacement() {
 // Combine the same synthetic reader handoff with the two real service-entry paths.
 // A test may close the writer independently before the handoff, or fill its lane.
 fn joint_handoff(
-    network: &mut NetworkBase<DeferredProgressMsg, ChaCha20Poly1305>,
+    network: &mut NetworkBase<DeferredProgressMsg, Aes256Gcm>,
     peer: &Peer,
     connection_id: ConnectionId,
     writer: PeerHandle<WireMessage<DeferredProgressMsg>>,
@@ -9674,7 +9670,7 @@ fn send_frame_to_peer_clears_stale_retry_and_safety_rank_even_without_frames() {
     let peer_addr = socket_addr!(127.0.0.1:45690);
     let (handle, mut receivers) = test_wire_peer_handle::<DummyMsg>(4);
     insert_dummy_ref_peer(&mut network, peer_id.clone(), peer_addr, 92, handle);
-    let mut send_once = |network: &mut NetworkBase<DummyMsg, ChaCha20Poly1305>| {
+    let mut send_once = |network: &mut NetworkBase<DummyMsg, Aes256Gcm>| {
         assert!(network.send_frame_to_peer(
             &peer_id,
             dummy_relay_frame(network.self_id.clone(), &peer_id),

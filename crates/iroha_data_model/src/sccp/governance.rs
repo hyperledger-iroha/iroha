@@ -222,7 +222,7 @@ pub struct SccpSetFastPauseSuspendedActionV1 {
 /// `RegisterRoute`: stage a new revision bound to one destination deployment.
 ///
 /// The pin is mandatory DATA. Core must authenticate it against retained generations, every
-/// intervening deadline, resolved membership and the destination deployment (§4.14.3 P0–P5).
+/// intervening deadline, resolved membership and the destination deployment (§4.14.3 P0–P6).
 #[derive(
     Debug,
     Clone,

@@ -876,15 +876,10 @@ fn make_server_observation(
                 public_key,
             });
         }
-        slot if slot == IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator.wire_id()
-            || slot == IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator.wire_id() =>
-        {
-            let authenticator =
-                if slot == IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator.wire_id() {
-                    backends.governance_dag_ipfs_authenticator.as_ref()
-                } else {
-                    backends.governance_dag_head_authenticator.as_ref()
-                }
+        slot if slot == IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator.wire_id() => {
+            let authenticator = backends
+                .governance_dag_head_authenticator
+                .as_ref()
                 .ok_or(RuntimeProviderBrokerServerErrorV1::BackendSetMismatch)?;
             let expected_binding =
                 governance_request_ingress_binding_from_provider_binding(binding)
@@ -1409,8 +1404,6 @@ fn validate_exact_backend_set(
                 == backends.fenced_privacy_head_reader.is_some()
             && requested(IrohaRuntimeProviderSlotV1::GovernanceDagSigner)
                 == backends.governance_dag_signer.is_some()
-            && requested(IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator)
-                == backends.governance_dag_ipfs_authenticator.is_some()
             && requested(IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator)
                 == backends.governance_dag_head_authenticator.is_some()
             && requested(IrohaRuntimeProviderSlotV1::GovernanceDagCheckpointStore)

@@ -322,6 +322,21 @@ fn sora_nexus_v1_literals_are_the_defaults_for_discriminant_369() {
 /// The custody account is a keyless derivation scoped to the base profile. The code-default
 /// custody and governance literals belong to the published sample key and must not be reused.
 #[test]
+fn every_compiled_profile_keeps_stake_and_slashes_in_its_keyless_custody() {
+    for (id, base) in [
+        (ProfileId::SoraNexusV1, ProfileId::SoraNexusV1),
+        (ProfileId::SoraNexusV1Qual, ProfileId::SoraNexusV1),
+        (ProfileId::IrohaDevV1, ProfileId::IrohaDevV1),
+    ] {
+        let profile = Profile::compiled(id).unwrap();
+        let staking = &profile.genesis_recipe().public_lane_staking;
+        let custody = protocol_custody_account(base);
+        assert_eq!(staking.stake_escrow_account_id, custody, "{id}");
+        assert_eq!(staking.slash_sink_account_id, custody, "{id}");
+    }
+}
+
+#[test]
 fn protocol_custody_account_is_keyless_and_profile_scoped() {
     let sora = protocol_custody_account(ProfileId::SoraNexusV1);
     assert_eq!(sora, protocol_custody_account(ProfileId::SoraNexusV1));

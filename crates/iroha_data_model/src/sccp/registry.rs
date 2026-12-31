@@ -135,7 +135,7 @@ impl SccpRouteActivationV1 {
 /// One route revision (§4.14.1).
 ///
 /// Decoding these fields does not authorize registration: Core must enforce the complete
-/// native pin, destination deployment and launch-gate checks (§4.14.3 P0–P5).
+/// native pin, destination deployment and launch-gate checks (§4.14.3 P0–P6).
 #[derive(
     Debug,
     Clone,
