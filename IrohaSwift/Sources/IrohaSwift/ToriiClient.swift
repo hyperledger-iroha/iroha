@@ -18208,6 +18208,23 @@ public extension ToriiClientError {
     }
 }
 
+private extension ToriiClientError {
+    var isPipelineInterruption: Bool {
+        if case .transport(let error as URLError) = self {
+            return error.code == .timedOut || error.code == .networkConnectionLost
+        }
+        return status == 408 || status == 504
+    }
+
+    var isRetryablePipelineRead: Bool {
+        // A phone may remain offline for several polls after losing the POST response.
+        if case .transport(let error as URLError) = self, error.code == .notConnectedToInternet {
+            return true
+        }
+        return isPipelineInterruption
+    }
+}
+
 extension ToriiClientError: LocalizedError {
     public var errorDescription: String? {
         switch self {
@@ -20630,6 +20647,14 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
 
     public func waitForTransactionStatus(hashHex: String,
                                          pollOptions: PipelineStatusPollOptions = .default) async throws -> ToriiPipelineTransactionStatus {
+        try await waitForTransactionStatus(hashHex: hashHex, pollOptions: pollOptions, retryInterruptedReads: false)
+    }
+
+    func waitForTransactionStatus(
+        hashHex: String,
+        pollOptions: PipelineStatusPollOptions,
+        retryInterruptedReads: Bool
+    ) async throws -> ToriiPipelineTransactionStatus {
         try pollOptions.validate()
         let expectedHash = try ToriiRequestValidation.exactTransactionHashHex(
             hashHex,
@@ -20646,17 +20671,27 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
             return deadline.uptimeNanoseconds - now
         }
 
+        // A lost status response consumes one attempt and never resets the deadline.
+        @Sendable func readStatus() async throws -> ToriiPipelineTransactionStatus? {
+            do {
+                return try await self.getTransactionStatus(hashHex: expectedHash)
+            } catch let error as ToriiClientError where retryInterruptedReads && error.isRetryablePipelineRead {
+                try Task.checkCancellation()
+                return nil
+            }
+        }
+
         var attempts = 0
         while true {
             _ = try remainingTime(attempts: attempts)
             attempts += 1
             let observation: ToriiPipelineTransactionStatus?
             if deadline == .distantFuture {
-                observation = try await getTransactionStatus(hashHex: expectedHash)
+                observation = try await readStatus()
             } else {
                 // Cancel the URLSession read if it outlives the total polling budget.
                 observation = try await withThrowingTaskGroup(of: ToriiPipelineTransactionStatus?.self) { group in
-                    group.addTask { try await self.getTransactionStatus(hashHex: expectedHash) }
+                    group.addTask { try await readStatus() }
                     group.addTask { [attempts] in
                         try await Task.sleep(nanoseconds: remainingTime(attempts: attempts))
                         throw PipelineStatusError.timeout(hash: expectedHash, attempts: attempts)
@@ -23615,6 +23650,12 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
 
     public func submitTransaction(data: Data,
                                   idempotencyKey: String? = nil) async throws -> ToriiSubmitTransactionResponse? {
+        try await submitTransaction(data: data, idempotencyKey: idempotencyKey, reconcileOnInterruption: false)
+    }
+
+    func submitTransaction(data: Data,
+                           idempotencyKey: String?,
+                           reconcileOnInterruption: Bool) async throws -> ToriiSubmitTransactionResponse? {
         guard !data.isEmpty,
               data.first == 1,
               NoritoNativeBridge.shared.decodeSignedTransaction(data) != nil else {
@@ -23626,7 +23667,8 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                                                   data: data,
                                                   contentType: "application/x-norito",
                                                   idempotencyKey: idempotencyKey,
-                                                  expectedHash: Self.externalIntentHash(canonicalV1: data))
+                                                  expectedHash: Self.externalIntentHash(canonicalV1: data),
+                                                  reconcileOnInterruption: reconcileOnInterruption)
     }
 
     /// Project the payload identity used by the external entrypoint. This can detect a stale
@@ -24227,8 +24269,10 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                                           data: Data,
                                           contentType: String,
                                           idempotencyKey: String?,
-                                          expectedHash: String? = nil) async throws -> ToriiSubmitTransactionResponse? {
+                                          expectedHash: String? = nil,
+                                          reconcileOnInterruption: Bool = false) async throws -> ToriiSubmitTransactionResponse? {
         try await ensureDataModelValidation()
+        try Task.checkCancellation()
         var headers: [String: String] = [
             "Content-Type": contentType,
             "Accept": wireFormatPreference.acceptHeader
@@ -24240,11 +24284,19 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                                       method: .post,
                                       body: data,
                                       headers: headers)
-        let (responseData, response) = try await sendBoundedResponse(
-            request, context: "transaction submission", maximumBytes: 1_048_576,
-            requireDirectTransactionResponse: true
-        )
-        try ensureStatus(response, equals: 202, responseBody: responseData)
+        // Only a lost POST response can start recovery. Preflight and receipt errors still throw.
+        let responseData: Data
+        let response: HTTPURLResponse
+        do {
+            (responseData, response) = try await sendBoundedResponse(
+                request, context: "transaction submission", maximumBytes: 1_048_576,
+                requireDirectTransactionResponse: true
+            )
+            try ensureStatus(response, equals: 202, responseBody: responseData)
+        } catch let error as ToriiClientError where reconcileOnInterruption && error.isPipelineInterruption {
+            try Task.checkCancellation()
+            return nil
+        }
         let entrypoint = try ToriiRequestValidation.exactTransactionHashHex(
             response.value(forHTTPHeaderField: "x-iroha-entrypoint-hash") ?? "",
             field: "x-iroha-entrypoint-hash"

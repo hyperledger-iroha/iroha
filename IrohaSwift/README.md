@@ -1999,6 +1999,40 @@ if #available(iOS 15, macOS 12, *) {
 }
 ```
 
+### Recovering a signed transaction after a timeout
+
+Persist the transaction hash and network with the payment intent **before** dispatch.
+Call `submitAndReconcile` once for that intent. The SDK polls the original hash after
+a valid acknowledgement, a POST timeout, a lost connection, or HTTP 408 or 504.
+These interruptions and offline errors during status reads consume attempts from
+one polling budget. The deadline starts after the submission attempt. A failure
+during the node compatibility check throws before submission or polling.
+
+```swift
+let options = PipelineStatusPollOptions(pollInterval: 1, timeout: 20, maxAttempts: 10)
+let outcome = try await sdk.submitAndReconcile(envelope: envelope, pollOptions: options)
+switch outcome {
+case .applied(let status):
+    print("Applied", status.hash)
+case .failed(let status):
+    print(status.status.kind, status.hash) // Rejected or Expired in global state
+case .unresolved(let hash, let attempts):
+    print("Still awaiting confirmation", hash, attempts)
+}
+```
+
+After a restart, cancellation or unresolved result, restore the original network
+and use only the saved hash. This call never signs or submits a transaction.
+
+```swift
+let outcomeAfterRestart = try await sdk.reconcileTransaction(hashHex: savedHash, pollOptions: options)
+```
+
+Keep the record until a definitive result is available. A missing status or a
+cache hint does not prove that a payment failed. Cancellation, invalid receipts,
+mismatched hashes and other validation errors still throw. An error after dispatch
+is not permission to submit again. Existing `submitAndWait` behavior is unchanged.
+
 ### Recovering a Nexus transfer
 
 Nexus transfer drafts use the current Unix time in milliseconds when
@@ -2039,10 +2073,11 @@ review rejects a missing or different witness. The signing prehash and
 external transaction ID remain bound to the payload.
 
 `FilePendingTransactionQueue` can persist signed envelopes for explicit application recovery,
-but `IrohaSDK` never drains or submits that archive. A signed transaction submission is one
-HTTP attempt: redirects, transport failures, and 429/5xx responses are surfaced immediately.
-After an ambiguous outcome, query pipeline status by the envelope hash before deciding whether
-to construct a new transaction or explicitly resubmit an archived envelope:
+but `IrohaSDK` never drains or submits that archive. Each submission makes at most one POST.
+`submit` and `submitAndWait` surface redirects, transport failures, and 429/5xx responses
+immediately. Only `submitAndReconcile` automatically checks the original hash after the
+interruptions described above. After an ambiguous outcome, use `reconcileTransaction`
+with the saved hash before deciding whether to submit another transaction.
 
 ```swift
 let archiveURL = FileManager.default
