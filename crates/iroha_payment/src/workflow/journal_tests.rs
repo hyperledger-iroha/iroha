@@ -666,6 +666,10 @@ fn undispatched_expiry_is_scoped_to_amx_and_checked_across_replacement() {
     ] {
         let mut plan = plan();
         plan.kind = kind;
+        if kind == WorkflowKindV1::NativePayment {
+            // Keep the same transaction and replacement limit without the DKG follow-up steps.
+            plan.steps.truncate(1);
+        }
         let mut journal = WorkflowJournalV1::new(&plan, &binding(), 1_000_000).unwrap();
         journal.sequence = 1;
         for input in [
