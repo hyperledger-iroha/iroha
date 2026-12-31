@@ -288,7 +288,17 @@ fn supported_pairs_source() -> String {
     let (network, selected, published) = ironwood::parliament_with_signing_keys();
     let reads = catalog::additions::RESTRICTED_DATASPACE_READ.module;
     let referenda = catalog::additions::CITIZEN_REFERENDA_KEYLESS.module;
-    for modules in [&[][..], &[reads], &[referenda], &[reads, referenda]] {
+    let polls = catalog::additions::APPLICATION_POLLS.module;
+    for modules in [
+        &[][..],
+        &[reads],
+        &[referenda],
+        &[reads, referenda],
+        &[polls],
+        &[reads, polls],
+        &[referenda, polls],
+        &[reads, referenda, polls],
+    ] {
         let mut previous = selected.clone();
         let mut known = published.clone();
         for (height, &module) in (19_000_u64..).zip(modules) {
@@ -314,6 +324,10 @@ fn supported_pairs_source() -> String {
         assert_eq!(
             selected_owners.citizen_referenda.is_some(),
             modules.contains(&referenda)
+        );
+        assert_eq!(
+            selected_owners.application_polls.is_some(),
+            modules.contains(&polls)
         );
         selections.push(applied.selection);
     }

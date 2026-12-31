@@ -3240,7 +3240,7 @@ pub mod runtime_governance {
     .with_feature_gate(FeatureGate::Feature("app_api"))
     .with_projections(RouteProjections::OPENAPI_AND_SDK);
     /// Read every commitment and accepted proof for an application poll at one height.
-    pub const GOV_APPLICATION_POLL_READ: RouteDescriptor = RouteDescriptor::new(
+    pub const GOV_ANONYMOUS_BALLOT_POLL_READ: RouteDescriptor = RouteDescriptor::new(
         "governance.application_poll.read",
         HttpMethod::Get,
         "/v1/gov/anonymous-ballots/polls/{session}",
@@ -3501,7 +3501,7 @@ pub mod runtime_governance {
         GOV_ANONYMOUS_PARLIAMENT_CREDENTIAL_DRAFT,
         GOV_ANONYMOUS_BALLOT_SUBMIT,
         GOV_ANONYMOUS_BALLOT_BOARD_READ,
-        GOV_APPLICATION_POLL_READ,
+        GOV_ANONYMOUS_BALLOT_POLL_READ,
         GOV_ANONYMOUS_BALLOT_ATTEMPT_READ,
         VALIDATION_FEE_CURRENT_POLICY_PROOF,
         VALIDATION_FEE_RETAIL_QUOTE,

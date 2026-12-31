@@ -30440,9 +30440,7 @@ async fn handler_gov_application_poll_read(
             "application poll state unavailable".into(),
         ))
     };
-    let permit = app
-        .anonymous_ballot_ingress_inflight
-        .clone()
+    let permit = Arc::clone(&app.anonymous_ballot_ingress_inflight)
         .try_acquire_owned()
         .map_err(|_| Error::ProofRateLimited {
             endpoint: "gov/anonymous-ballots/polls",
@@ -40794,7 +40792,7 @@ impl Torii {
                 GOV_ANONYMOUS_PARLIAMENT_TRANSITION_DRAFT => canonical_account_post(gov::anonymous_drafts::transition, app_state, runtime_governance_body_limit);
                 GOV_ANONYMOUS_PARLIAMENT_CREDENTIAL_DRAFT => canonical_account_post(gov::anonymous_drafts::credential, app_state, runtime_governance_body_limit);
                 GOV_ANONYMOUS_BALLOT_SUBMIT => limited_unauthenticated_post(handler_gov_anonymous_ballot_submit, anonymous_ballot_body_limit);
-                GOV_APPLICATION_POLL_READ => public_get(handler_gov_application_poll_read);
+                GOV_ANONYMOUS_BALLOT_POLL_READ => public_get(handler_gov_application_poll_read);
                 GOV_ANONYMOUS_BALLOT_BOARD_READ => public_get(handler_gov_anonymous_ballot_board_read);
                 GOV_ANONYMOUS_BALLOT_ATTEMPT_READ => public_get(handler_gov_anonymous_parliament_attempt_read);
                 VALIDATION_FEE_CURRENT_POLICY_PROOF => canonical_account_post(validation_fee_api::handler_current_policy_proof, app_state, runtime_governance_body_limit);
