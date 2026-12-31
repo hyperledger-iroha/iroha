@@ -300,6 +300,9 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
     /// The same kernel backs the owned public reader. Its consuming destination runs only
     /// after every original source admission, selected certificate and presence check has
     /// succeeded; it introduces no graph clone, allocation, scope or authority verdict.
+    ///
+    /// The walk is its own phase and fills these two slots. Its receipts and working copies
+    /// leave the stack before `finish` decodes the certificates again for a portable proof.
     #[inline(never)]
     pub(crate) fn certified_with_ancestor_from_execution_into<Output>(
         &self,
@@ -308,6 +311,27 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
         select: impl FnOnce(&CertifiedBlock) -> Result<Option<NonZeroUsize>, QueryExecutionFail>,
         finish: impl FnOnce(CertifiedBlock, Option<CertifiedBlock>) -> Output,
     ) -> Result<Output, ExecutionAttemptError<QueryExecutionFail>> {
+        let mut latest = None;
+        let mut ancestor = None;
+        self.walk_certified_with_ancestor(height, before_read, select, &mut latest, &mut ancestor)?;
+        match latest {
+            Some(latest) => Ok(finish(latest, ancestor)),
+            None => {
+                Err(QueryExecutionFail::Conversion("authenticated target is absent".into()).into())
+            }
+        }
+    }
+
+    // Fills `ancestor` only after `latest`. An absent target is the caller's refusal.
+    #[inline(never)]
+    fn walk_certified_with_ancestor(
+        &self,
+        height: NonZeroUsize,
+        before_read: impl FnMut(u64, u64) -> Result<(), ExecutionAttemptError<QueryExecutionFail>>,
+        select: impl FnOnce(&CertifiedBlock) -> Result<Option<NonZeroUsize>, QueryExecutionFail>,
+        latest: &mut Option<CertifiedBlock>,
+        ancestor: &mut Option<CertifiedBlock>,
+    ) -> Result<(), ExecutionAttemptError<QueryExecutionFail>> {
         let invalid = |message: &str| {
             ExecutionAttemptError::Rejected(QueryExecutionFail::Conversion(message.into()))
         };
@@ -331,8 +355,6 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
         let mut select = Some(select);
         let mut target_height = height.get() as u64;
         let mut target = None;
-        let mut latest = None;
-        let mut ancestor = None;
         view.canonical_history().visit_executed_backwards_until(
             floor,
             height,
@@ -344,7 +366,7 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
                         .map_err(verification_attempt_failure)?;
                     if let Some(select) = select.take() {
                         let selected = select(&certified)?;
-                        latest = Some(certified);
+                        *latest = Some(certified);
                         let Some(selected) = selected else {
                             return Ok(core::ops::ControlFlow::Break(()));
                         };
@@ -358,7 +380,7 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
                             .map_err(|error| query_chain_failure(error.into()))?;
                         target_height = selected.get() as u64;
                     } else {
-                        ancestor = Some(certified);
+                        *ancestor = Some(certified);
                         return Ok(core::ops::ControlFlow::Break(()));
                     }
                 }
@@ -383,16 +405,19 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
                         .into(),
                     ));
                 }
-                latest = Some(certified);
+                *latest = Some(certified);
             } else {
-                ancestor = Some(certified);
+                *ancestor = Some(certified);
             }
         }
-        let latest = latest.ok_or_else(|| invalid("authenticated target is absent"))?;
-        if select.is_none() && target_height != height.get() as u64 && ancestor.is_none() {
+        if latest.is_some()
+            && select.is_none()
+            && target_height != height.get() as u64
+            && ancestor.is_none()
+        {
             return Err(invalid("authenticated selected ancestor is absent"));
         }
-        Ok(finish(latest, ancestor))
+        Ok(())
     }
 
     // The State-only relation uses the source owner's existing physical pool.

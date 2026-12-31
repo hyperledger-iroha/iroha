@@ -1855,6 +1855,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
     ),
     function(
         "crates/iroha_core/src/sumeragi/finality.rs",
+        "admitted_attestation_proof",
+        1,
+        UseOwner::Other(Use::ResultBinding, CERTIFIED_IDENTITY),
+    ),
+    function(
+        "crates/iroha_core/src/sumeragi/finality.rs",
         "attestation_genesis_proof",
         1,
         UseOwner::Other(Use::ResultBinding, CERTIFIED_IDENTITY),

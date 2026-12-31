@@ -11605,6 +11605,7 @@ fn state_hash_scan_current_execution_proof_classifies_certified_identity() {
     const PQ: &str = "crates/iroha_core/src/sumeragi/finality/pq.rs";
     const TRANSPORT: &str = "crates/iroha_core/src/sumeragi/finality/pq/transport.rs";
     for (path, name) in [
+        (FINALITY, "admitted_attestation_proof"),
         (FINALITY, "attestation_proofs"),
         (FINALITY, "complete_attestation_proof"),
         (FINALITY, "current_execution_proof"),

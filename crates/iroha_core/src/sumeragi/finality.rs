@@ -632,26 +632,7 @@ fn attestation_proofs(
             complete_attestation_proof(view, &proof_chain, height, genesis_decision)
                 .map_err(Error::FinalityProof)?
         } else {
-            // The retained authority's producer authenticated every frame below the
-            // target (see `retained`), and admission read any lead above it. Verify the
-            // exact target quorum and signed availability through its parent only.
-            let target = usize::try_from(height)
-                .ok()
-                .and_then(std::num::NonZeroUsize::new)
-                .ok_or_else(|| Error::FinalityProof(ChainReadError::NotInView { height }.into()))?;
-            let certified = proof_chain
-                .certified_from_execution(target, |_, _| Ok(()))
-                .map_err(|error| {
-                    Error::FinalityProof(match error {
-                        crate::execution_attempt::ExecutionAttemptError::Rejected(error) => {
-                            ProofError::NativeExecution(error)
-                        }
-                        crate::execution_attempt::ExecutionAttemptError::Deferred(local) => {
-                            ProofError::Deferred(local)
-                        }
-                    })
-                })?;
-            proof_from_certified(certified, height).map_err(Error::FinalityProof)?
+            admitted_attestation_proof(&proof_chain, height).map_err(Error::FinalityProof)?
         };
         (tip, admission)
     } else {
@@ -661,6 +642,32 @@ fn attestation_proofs(
         )
     };
     Ok((genesis, tip, admission))
+}
+
+// The retained authority's producer authenticated every frame below the target (see
+// `retained`), and admission read any lead above it. Verify the exact target quorum and
+// signed availability through its parent only. The native receipt's large stack slots
+// belong to this phase, so the complete walk never runs above them.
+#[inline(never)]
+fn admitted_attestation_proof<V: StateReadOnly>(
+    chain: &CertifiedChain<'_, V>,
+    height: u64,
+) -> Result<SumeragiFinalityProof, ProofError> {
+    let target = usize::try_from(height)
+        .ok()
+        .and_then(std::num::NonZeroUsize::new)
+        .ok_or(ChainReadError::NotInView { height })?;
+    let certified = chain
+        .certified_from_execution(target, |_, _| Ok(()))
+        .map_err(|error| match error {
+            crate::execution_attempt::ExecutionAttemptError::Rejected(error) => {
+                ProofError::NativeExecution(error)
+            }
+            crate::execution_attempt::ExecutionAttemptError::Deferred(local) => {
+                ProofError::Deferred(local)
+            }
+        })?;
+    proof_from_certified(certified, height)
 }
 
 // The lowest block whose certificate names its parent's decision: H2, or the first block after

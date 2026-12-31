@@ -52,6 +52,15 @@ fn capture(
     challenge: [u8; 32],
     status: SumeragiStatus,
 ) -> Result<SumeragiFinalityAttestation, AttestationBuildError> {
+    capture_at(view, chain.height(), challenge, status)
+}
+
+fn capture_at(
+    view: &impl StateReadOnly,
+    height: u64,
+    challenge: [u8; 32],
+    status: SumeragiStatus,
+) -> Result<SumeragiFinalityAttestation, AttestationBuildError> {
     let signer = installed_signer();
     let identity = NodeIdentity {
         node_id: iroha_model_base::peer::PeerId::new(signer.public_key().clone()),
@@ -62,7 +71,7 @@ fn capture(
         status,
         &identity,
         Hash::new(b"exact attestation proof reader build"),
-        chain.height(),
+        height,
         challenge,
         &signer,
     )
