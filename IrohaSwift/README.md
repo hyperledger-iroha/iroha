@@ -901,7 +901,8 @@ let transfer = TransferRequest(
     ttlMs: 60_000
 )
 let envelope = try sdk.buildSignedTransfer(transfer: transfer, signingKey: signingKey)
-// Use submit(envelope:) only if you skip submitAndWait below.
+let status = try await sdk.submitAndWait(envelope: envelope)
+print("pipeline status:", status)
 
 // Interleave canonical instruction frames and deployed-contract calls in one
 // atomic transaction. All items share the signed gas limit.
@@ -922,16 +923,6 @@ let mixedEnvelope = try sdk.buildSignedExecutableBatch(
     feePayment: .authority(chargeLimits: [], gasLimit: 500_000),
     signingKey: signingKey
 )
-
-// Query pipeline status if needed
-torii.getTransactionStatus(hashHex: envelope.hashHex) { status in
-    print(status)
-}
-
-// Await pipeline completion using the helper.
-sdk.submitAndWait(envelope: envelope) { result in
-    print("pipeline status:", result)
-}
 ```
 
 Executable batches must be non-empty. Contract-call entries require a positive
@@ -940,12 +931,13 @@ invalid payloads are rejected before signing.
 
 ### Review a transfer fee before submission
 
-For an Ed25519 account, pass the existing wallet keypair and the network's
-signing context. The canonical credentials authenticate the quote request.
-Start with empty charge limits. Preparation contacts the quote endpoint only.
+Use the wallet's Ed25519 keypair and the network's signing context. Use the
+configured I105 `networkPrefix` for both sender and recipient. Preparation
+authenticates only a fee quote request and rejects drafts that already have
+charge limits.
 
 ```swift
-let sender = try keypair.accountId()
+let sender = try keypair.accountId(networkPrefix: networkPrefix)
 let payments = IrohaSDK(
     baseURL: toriiURL,
     localSigningContext: ToriiLocalSigningContext(networkId: networkId),

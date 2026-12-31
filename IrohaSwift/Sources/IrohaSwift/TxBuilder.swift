@@ -230,6 +230,7 @@ public struct PreparedTransfer: Sendable {
     public let quote: FeeQuoteResponse
     /// Signed maxima in the fee assets, not a receipt for the eventual debit.
     public var chargeLimits: [FeeChargeLimit] { quote.intent.chargeLimits }
+    /// Transaction identifier for tracking the reviewed envelope after submission.
     public var hashHex: String { envelope.hashHex }
 }
 
@@ -966,7 +967,7 @@ public final class IrohaSDK: @unchecked Sendable {
 
     /// Quote fees and sign a transfer without submitting it. The configured canonical
     /// credentials authenticate the quote request. The keypair signs the transaction.
-    /// Use an empty charge limit list for the draft. After review, call
+    /// The draft must have empty charge limits. After review, call
     /// `submitAndWait(envelope:)` with the returned envelope. A new quote requires new review.
     public func prepareTransfer(_ transfer: TransferRequest, keypair: Keypair) async throws -> PreparedTransfer {
         let client = try collections
@@ -975,6 +976,9 @@ public final class IrohaSDK: @unchecked Sendable {
         }
         guard let auth = client.canonicalRequestAuth else {
             throw ToriiClientError.invalidPayload("Transfer fee quotation requires canonical request authentication.")
+        }
+        guard transfer.feePayment.chargeLimits.isEmpty else {
+            throw ToriiClientError.invalidPayload("Transfer fee quotation requires empty draft charge limits.")
         }
         let prefix = try AccountAddress.inspectI105NetworkPrefix(transfer.authority).chainDiscriminant
         let quantity = try KotodamaQuantity(transfer.quantity).canonicalString

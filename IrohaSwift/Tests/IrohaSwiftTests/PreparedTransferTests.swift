@@ -5,6 +5,7 @@ import XCTest
 final class PreparedTransferTests: XCTestCase {
     private let asset = "6TEAJqbb8oEPmLncoNiMRbLEK6tw"
     private let created: UInt64 = 1_797_425_901_411
+    private let prefix: UInt16 = 369
 
     override func tearDown() {
         StubURLProtocol.handler = nil
@@ -14,7 +15,8 @@ final class PreparedTransferTests: XCTestCase {
     private func sdk(_ key: Keypair, authenticated: Bool = true) throws -> IrohaSDK {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [StubURLProtocol.self]
-        let auth = try ToriiCanonicalRequestAuth(accountId: key.accountId(), privateKey: key.privateKeyBytes)
+        let auth = try ToriiCanonicalRequestAuth(accountId: key.accountId(networkPrefix: prefix),
+                                                 privateKey: key.privateKeyBytes)
         return IrohaSDK(
             baseURL: try XCTUnwrap(URL(string: "https://transfer.invalid")),
             session: URLSession(configuration: configuration),
@@ -28,8 +30,8 @@ final class PreparedTransferTests: XCTestCase {
                          amount: String = "1.2300", limits: [FeeChargeLimit] = []) throws -> TransferRequest {
         let recipient = try Keypair(privateKeyBytes: Data(repeating: 0x42, count: 32))
         return try TransferRequest(
-            networkId: network, authority: key.accountId(), assetDefinitionId: asset,
-            quantity: amount, destination: recipient.accountId(), description: " Café 42 ",
+            networkId: network, authority: key.accountId(networkPrefix: prefix), assetDefinitionId: asset,
+            quantity: amount, destination: recipient.accountId(networkPrefix: prefix), description: " Café 42 ",
             feePayment: .authority(chargeLimits: limits, gasLimit: 1_000), ttlMs: 120_000, nonce: 91
         )
     }
@@ -52,6 +54,13 @@ final class PreparedTransferTests: XCTestCase {
             XCTAssertEqual(url.path, "/v1/fees/quote")
             let header = try AccountAddress.fromI105(authority).canonicalHex()
             XCTAssertEqual(request.value(forHTTPHeaderField: "X-Iroha-Account"), header)
+            let body = toriiClientTestBodyJSON(from: request)
+            XCTAssertEqual(Set(body.keys), ["payload", "authority_witness"])
+            let payload = try XCTUnwrap(body["payload"] as? [String: Any])
+            XCTAssertEqual(payload["authority"] as? String, authority)
+            let fee = try XCTUnwrap(payload["fee_payment"] as? [String: Any])
+            let value = try XCTUnwrap(fee["value"] as? [String: Any])
+            XCTAssertEqual((value["charge_limits"] as? [Any])?.count, 0)
             return (try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
                                                  headerFields: ["Content-Type": "application/json"])), response)
         }
@@ -60,7 +69,7 @@ final class PreparedTransferTests: XCTestCase {
     func testPreparationReturnsExactSignedTransferWithoutSubmitting() async throws {
         let key = try Keypair.generate()
         let client = try sdk(key)
-        stubQuote(authority: try key.accountId())
+        stubQuote(authority: try key.accountId(networkPrefix: prefix))
         let prepared = try await client.prepareTransfer(request(key), keypair: key)
         let limit = try FeeChargeLimit(kind: .nexus, assetDefinitionId: asset, maxAmount: "0.01715")
         let expected = try client.buildSignedTransfer(
@@ -78,11 +87,26 @@ final class PreparedTransferTests: XCTestCase {
 
     func testPreparationRejectsChangedGasLimit() async throws {
         let key = try Keypair.generate()
-        stubQuote(authority: try key.accountId(), gas: 1_001)
+        stubQuote(authority: try key.accountId(networkPrefix: prefix), gas: 1_001)
         do {
             _ = try await sdk(key).prepareTransfer(request(key), keypair: key)
             XCTFail("Accepted a different gas limit")
         } catch FeeQuoteValidationError.changedPayerOrGas {}
+    }
+
+    func testPreparationRejectsExistingChargeLimitsBeforeDispatch() async throws {
+        let key = try Keypair.generate()
+        let limit = try FeeChargeLimit(kind: .nexus, assetDefinitionId: asset, maxAmount: "0.01")
+        StubURLProtocol.handler = { _ in
+            XCTFail("A capped transfer must not be requoted")
+            throw URLError(.unsupportedURL)
+        }
+        do {
+            _ = try await sdk(key).prepareTransfer(request(key, limits: [limit]), keypair: key)
+            XCTFail("Accepted a transfer with existing charge limits")
+        } catch ToriiClientError.invalidPayload(let message) {
+            XCTAssertTrue(message.contains("empty draft charge limits"))
+        }
     }
 
     func testPreparationRejectsZeroAndMismatchedSignerBeforeDispatch() async throws {
