@@ -868,7 +868,8 @@ The checkpoint policy and the two certified facts about a root's history are com
   - `RatifyRuntimeAdoptionAnchorV1 { anchor }` commits the `AdoptionRecordV1` with one statement
     of it from every validator. The root holds no boundary yet, and the record names this
     network and the block the chain committed at its height. A ratified anchor never changes.
-    `authorization` is zero for a network whose node configuration authorized the adoption.
+    `authorization` is zero exactly on the original `TAIRA_NETWORK_ID_V1`. Other adoptions bind
+    the boundary, import evidence and governance approval in `AdoptionAuthorizationV1`.
   - `RaiseRuntimeStartupFloorV1 { floor, attestations }` commits a floor. A raise needs the
     committed policy, names the block the chain committed at its height, and lies above the
     latest floor and the anchor. The kernel, not the relayer, sets the time the floor comes into
@@ -1555,6 +1556,20 @@ The checkpoint stays as the history boundary (`iroha_core::state::upgrade_checkp
 `[snapshot.upgrade_checkpoint]` names `H` and its block hash, and Kura refuses a store whose block at
 `H` has another hash. Blocks up to `H` are never re-executed or replayed: startup restores a
 snapshot of this release above `H`, and `--check-replay` refuses to start below it.
+
+For any other adoption the operator must set `adoption_record` to the independently
+approved record ID and place the canonical Norito certificate at
+`<kura.store_dir>/adoption/certificate.norito` in private owner storage.
+Startup checks the configured chain and checkpoint, approval binding, predecessor
+proofs and unanimous committee statements. The certificate is limited to 64 MiB,
+65,536 ledger headers and 4,096 Core headers. Fast startup, a supplied genesis,
+a missing authenticated snapshot or a mismatched ratified record prevents startup.
+Kura checks the durable hash journal. The certified first successor must commit the
+approved imported State as its parent. The original Taira archive uses no record pin.
+
+The certificate alone cannot start a node on retired block bytes. The ordinary
+history walk and snapshot restore still need current-format history and a snapshot
+above the checkpoint. See [the remaining readers](account_id_commitment.md#115-items-17-and-24-in-detail).
 
 ### Taking over a Taira store
 
