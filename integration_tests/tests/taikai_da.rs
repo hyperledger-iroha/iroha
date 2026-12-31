@@ -821,11 +821,17 @@ async fn taikai_mirrored_cmaf_playback_after_ingress_loss() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn taikai_restart_recovers_a_paid_pin_before_a_competing_checkpoint() -> Result<()> {
+#[test]
+fn taikai_restart_recovers_a_paid_pin_before_a_competing_checkpoint() -> Result<()> {
+    iroha_test_network::run_on_network_test_stack(
+        stringify!(taikai_restart_recovers_a_paid_pin_before_a_competing_checkpoint),
+        &mut tokio::runtime::Builder::new_current_thread(),
+        check_paid_pin_restart,
+    )
+}
+
+async fn check_paid_pin_restart() -> Result<()> {
     let builder = streaming_network()?;
-    // Leave room for synchronous genesis validation on the ordinary libtest
-    // stack while this scenario also owns the peer restart and pin evidence.
     let Some(network) =
         Box::pin(start_network_async_or_skip(builder, "taikai_pin_restart")).await?
     else {
@@ -919,7 +925,8 @@ async fn taikai_restart_recovers_a_paid_pin_before_a_competing_checkpoint() -> R
     for path in live_pin_paths(&spool, &late_scope) {
         assert!(
             !path.try_exists()?,
-            "unexpected late pin evidence at {path:?}"
+            "unexpected late pin evidence at {}",
+            path.display()
         );
     }
     network.shutdown_and_release().await;
