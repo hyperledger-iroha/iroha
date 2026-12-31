@@ -1978,9 +1978,11 @@ if #available(iOS 15, macOS 12, *) {
 ### Recovering a signed transaction after a timeout
 
 Persist the transaction hash and network with the payment intent **before** dispatch.
-Call `submitAndReconcile` once for that intent. If the submission response times out
-or the connection drops, the SDK polls the original hash. Status reads share one
-polling budget, including interrupted attempts. The budget starts after submission.
+Call `submitAndReconcile` once for that intent. The SDK polls the original hash after
+a valid acknowledgement, a POST timeout, a lost connection, or HTTP 408 or 504.
+These interruptions and offline errors during status reads consume attempts from
+one polling budget. The deadline starts after the submission attempt. A failure
+during the node compatibility check throws before submission or polling.
 
 ```swift
 let options = PipelineStatusPollOptions(pollInterval: 1, timeout: 20, maxAttempts: 10)
@@ -2047,10 +2049,11 @@ review rejects a missing or different witness. The signing prehash and
 external transaction ID remain bound to the payload.
 
 `FilePendingTransactionQueue` can persist signed envelopes for explicit application recovery,
-but `IrohaSDK` never drains or submits that archive. A signed transaction submission is one
-HTTP attempt: redirects, transport failures, and 429/5xx responses are surfaced immediately.
-After an ambiguous outcome, query pipeline status by the envelope hash before deciding whether
-to construct a new transaction or explicitly resubmit an archived envelope:
+but `IrohaSDK` never drains or submits that archive. Each submission makes at most one POST.
+`submit` and `submitAndWait` surface redirects, transport failures, and 429/5xx responses
+immediately. Only `submitAndReconcile` automatically checks the original hash after the
+interruptions described above. After an ambiguous outcome, use `reconcileTransaction`
+with the saved hash before deciding whether to submit another transaction.
 
 ```swift
 let archiveURL = FileManager.default

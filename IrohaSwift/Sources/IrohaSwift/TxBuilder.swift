@@ -789,19 +789,6 @@ public enum TransactionFinality: Sendable {
     case unresolved(hashHex: String, attempts: Int)
 }
 
-extension ToriiClientError {
-    var isPipelineInterruption: Bool {
-        switch self {
-        case .transport(let error as URLError):
-            return error.code == .timedOut || error.code == .networkConnectionLost
-        case .api(let error):
-            return error.status == 408 || error.status == 504
-        default:
-            return false
-        }
-    }
-}
-
 public final class IrohaSDK: @unchecked Sendable {
     public let baseURL: URL
     public let defaultSigningAlgorithm: SigningAlgorithm
@@ -1578,15 +1565,9 @@ public final class IrohaSDK: @unchecked Sendable {
         let options = pollOptions ?? pipelinePollOptions
         try options.validate()
         let client = try collections
-        try Task.checkCancellation()
-        try envelope.validateSubmissionHash()
-        // A capabilities timeout precedes dispatch. Keep it outside the recovery path.
-        try await client.validateTransactionSubmissionCompatibility()
-        do {
-            try await submit(envelope: envelope)
-        } catch let error as ToriiClientError where error.isPipelineInterruption {
-            try Task.checkCancellation()
-        }
+        let key = try submissionKey(for: envelope, options: pipelineSubmitOptions)
+        _ = try await client.submitTransaction(data: envelope.norito, idempotencyKey: key,
+                                               reconcileOnInterruption: true)
         return try await reconcileTransaction(hashHex: envelope.hashHex, pollOptions: options)
     }
 
@@ -1599,7 +1580,7 @@ public final class IrohaSDK: @unchecked Sendable {
     ) async throws -> TransactionFinality {
         do {
             let status = try await collections.waitForTransactionStatus(
-                hashHex: hashHex, pollOptions: pollOptions ?? pipelinePollOptions, retryReadTimeouts: true
+                hashHex: hashHex, pollOptions: pollOptions ?? pipelinePollOptions, retryInterruptedReads: true
             )
             return .applied(status)
         } catch PipelineStatusError.failure(_, _, let status) {
@@ -2101,12 +2082,18 @@ public final class IrohaSDK: @unchecked Sendable {
         )
     }
 
-    private func submitTransactionOnce(envelope: SignedTransactionEnvelope,
-                                       options: PipelineSubmitOptions) async throws -> ToriiSubmitTransactionResponse? {
+    private func submissionKey(for envelope: SignedTransactionEnvelope,
+                               options: PipelineSubmitOptions) throws -> String? {
         try Task.checkCancellation()
         try envelope.validateSubmissionHash()
         let idempotencyKey = options.idempotencyKeyFactory?(envelope)
         try Task.checkCancellation()
+        return idempotencyKey
+    }
+
+    private func submitTransactionOnce(envelope: SignedTransactionEnvelope,
+                                       options: PipelineSubmitOptions) async throws -> ToriiSubmitTransactionResponse? {
+        let idempotencyKey = try submissionKey(for: envelope, options: options)
         let receipt = try await toriiClient.submitTransaction(data: envelope.norito,
                                                               idempotencyKey: idempotencyKey)
         // Custom submitters can acknowledge with no body. A receipt must bind
