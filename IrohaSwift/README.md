@@ -901,7 +901,8 @@ let transfer = TransferRequest(
     ttlMs: 60_000
 )
 let envelope = try sdk.buildSignedTransfer(transfer: transfer, signingKey: signingKey)
-try await sdk.submit(envelope: envelope)
+let status = try await sdk.submitAndWait(envelope: envelope)
+print("pipeline status:", status)
 
 // Interleave canonical instruction frames and deployed-contract calls in one
 // atomic transaction. All items share the signed gas limit.
@@ -922,21 +923,44 @@ let mixedEnvelope = try sdk.buildSignedExecutableBatch(
     feePayment: .authority(chargeLimits: [], gasLimit: 500_000),
     signingKey: signingKey
 )
-
-// Query pipeline status if needed
-torii.getTransactionStatus(hashHex: envelope.hashHex) { status in
-    print(status)
-}
-
-// Await pipeline completion using the helper.
-sdk.submitAndWait(envelope: envelope) { result in
-    print("pipeline status:", result)
-}
 ```
 
 Executable batches must be non-empty. Contract-call entries require a positive
 signature-bound gas limit and an exact lowercase V1 Bech32m contract address;
 invalid payloads are rejected before signing.
+
+### Review a transfer fee before submission
+
+Use the wallet's Ed25519 keypair and the network's signing context. Use the
+configured I105 `networkPrefix` for both sender and recipient. Preparation
+authenticates only a fee quote request and rejects drafts that already have
+charge limits.
+
+```swift
+let sender = try keypair.accountId(networkPrefix: networkPrefix)
+let payments = IrohaSDK(
+    baseURL: toriiURL,
+    localSigningContext: ToriiLocalSigningContext(networkId: networkId),
+    canonicalRequestAuth: ToriiCanonicalRequestAuth(
+        accountId: sender, privateKey: keypair.privateKeyBytes
+    )
+)
+let draft = TransferRequest(
+    networkId: networkId, authority: sender, assetDefinitionId: asset,
+    quantity: "1.23", destination: recipient,
+    feePayment: .authority(chargeLimits: [], gasLimit: 1_000), ttlMs: 60_000
+)
+let prepared = try await payments.prepareTransfer(draft, keypair: keypair)
+```
+
+Show the payer from `prepared.quote.intent` and all `prepared.chargeLimits`.
+These limits are signed maxima. Check ledger balances for the actual debit.
+After confirmation, persist `prepared.hashHex` and submit the exact signed bytes
+with `try await payments.submitAndWait(envelope: prepared.envelope)`.
+If the outcome is uncertain, look up the original hash with
+`try await payments.collections.getTransactionStatus(hashHex: prepared.hashHex)`.
+A timeout or missing status alone does not justify another payment.
+Ask for confirmation again if a new quote is needed.
 
 ### Cancel an asset lock with an exact state precondition
 

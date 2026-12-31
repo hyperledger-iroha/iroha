@@ -81,15 +81,29 @@ public enum InstructionTransactionV1 {
         chainDiscriminant: UInt16,
         build: (FeePaymentIntent) throws -> Data
     ) async throws -> (payload: Data, feePayment: FeePaymentIntent) {
-        // Canonical decoding requires a signed envelope. Neither local draft is dispatched.
-        func decodeUnsigned(_ payload: Data) throws -> [String: ToriiJSONValue]? {
-            let signed = try verifiedEnvelope(
+        let result = try await quotedEnvelope(
+            draftFeePayment: draftFeePayment, client: client, transactionKey: transactionKey,
+            canonicalAuth: canonicalAuth, chainDiscriminant: chainDiscriminant, build: build
+        )
+        return (result.payload, result.quote.intent)
+    }
+
+    /// Reuse the exact signature verified during the quote round trip.
+    static func quotedEnvelope(
+        draftFeePayment: FeePaymentIntent,
+        client: ToriiClient,
+        transactionKey: Keypair,
+        canonicalAuth: ToriiCanonicalRequestAuth,
+        chainDiscriminant: UInt16,
+        build: (FeePaymentIntent) throws -> Data
+    ) async throws -> (payload: Data, envelope: SignedTransactionEnvelope, quote: FeeQuoteResponse) {
+        func sign(_ payload: Data) throws -> SignedTransactionEnvelope {
+            try verifiedEnvelope(
                 payload: payload, ed25519PublicKey: transactionKey.publicKey, signatureForMessage: transactionKey.sign
             )
-            return unsignedPayloadJSON(signed, chainDiscriminant: chainDiscriminant)
         }
-        let draft = try build(draftFeePayment)
-        guard let unsigned = try decodeUnsigned(draft) else {
+        let draft = try sign(build(draftFeePayment))
+        guard let unsigned = unsignedPayloadJSON(draft, chainDiscriminant: chainDiscriminant) else {
             throw SwiftTransactionEncoderError.nativeBridgeUnavailable
         }
         let quoted = try await client.quoteAndApplyFees(
@@ -98,10 +112,11 @@ public enum InstructionTransactionV1 {
             canonicalAuth: canonicalAuth
         )
         let payload = try build(quoted.quote.intent)
-        guard try decodeUnsigned(payload) == quoted.payload else {
+        let envelope = try sign(payload)
+        guard unsignedPayloadJSON(envelope, chainDiscriminant: chainDiscriminant) == quoted.payload else {
             throw ToriiClientError.invalidPayload("The rebuilt transaction differs from the quoted payload.")
         }
-        return (payload, quoted.quote.intent)
+        return (payload, envelope, quoted.quote)
     }
 }
 
