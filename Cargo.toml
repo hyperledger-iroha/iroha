@@ -821,6 +821,46 @@ opt-level = 2
 [profile.test.package.fastpq_prover]
 opt-level = 2
 
+# Sampling both complete library suites found these arithmetic crates unoptimized:
+# `iroha_fhe` took over half of the busy time of `iroha_torii` tests, and post-quantum
+# signatures, Keccak, P-256 and Poseidon about a quarter of `iroha_core` tests. Local nodes
+# run the same code on live paths. Both profiles keep assertions and overflow checks.
+[profile.dev.package.iroha_fhe]
+opt-level = 3
+
+[profile.test.package.iroha_fhe]
+opt-level = 3
+
+[profile.dev.package.soranet_pq]
+opt-level = 3
+
+[profile.test.package.soranet_pq]
+opt-level = 3
+
+[profile.dev.package.keccak]
+opt-level = 3
+
+[profile.test.package.keccak]
+opt-level = 3
+
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+
+[profile.test.package.crypto-bigint]
+opt-level = 3
+
+[profile.dev.package.p256]
+opt-level = 3
+
+[profile.test.package.p256]
+opt-level = 3
+
+[profile.dev.package.iroha_zkp_poseidon]
+opt-level = 3
+
+[profile.test.package.iroha_zkp_poseidon]
+opt-level = 3
+
 # `iroha_data_model` is a very broad derive-heavy crate. LLVM `-O3` for this
 # one package exceeds the reviewed mobile release-build memory
 # envelope even with a single job and hundreds of codegen units. Measured O2

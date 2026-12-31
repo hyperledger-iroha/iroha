@@ -4,6 +4,7 @@ The descriptors cover the literal cases below. The live
 authority for admission, enactment and asset movements remains in Core.
 """
 import hashlib
+import json
 from pathlib import Path
 import sys
 import unittest
@@ -33,7 +34,7 @@ MANDATE = fields(
     LIMITS, fields(*([ID] * 7)), *([ACCOUNT] * 5), NONE, NONE,
 )
 REQUEST = fields(ID, ID, ID, ID, U64, U32)
-RECEIPT = fields(ID, ID, ID, ID, ID, U64, U64, U32, fields(*([U64] * 17)), NONE)
+RECEIPT = fields(ID, ID, ID, ID, ID, U64, U64, U32, fields(*([U64] * 18)), NONE)
 
 
 # Independent Python producer for the signed guidance inputs. The Rust model
@@ -104,13 +105,41 @@ class ParliamentWire(unittest.TestCase):
         self.assertEqual(len({bytes(role) for role in m[13:18] if len(role) == 50}), 5)
         self.assertEqual(m[18:], (None, None))
 
+    def test_facility_read_is_bound_to_the_same_signer_as_private_participation(self):
+        vectors = json.loads((FIXTURES / "economic_reads_v1.json").read_text())
+        facility = fields(COMMITMENT, U64, ID, ACCOUNT, NONE, U64)
+        own = fields(COMMITMENT, U64, ID, ACCOUNT, NONE)
+        projections = {}
+        for row in vectors["reads"] + vectors["foreign"]:
+            if row["name"] not in ("facility", "own_participation"):
+                continue
+            kind = "FacilityReadV1" if row["name"] == "facility" else "OwnParticipationReadV1"
+            schema = SchemaDescriptor.type_name(SCHEMA + "reads::" + kind)
+            raw = bytes.fromhex(row["frame_hex"])
+            adapter = facility if row["name"] == "facility" else own
+            observed = codec.decode(raw, adapter, schema=schema, layout=header.WireLayout.CURRENT)
+            self.assertIsNone(observed[4])
+            if row["name"] == "facility":
+                self.assertEqual(observed[5], 0)
+            key = (row.get("identity"), row["name"])
+            self.assertNotIn(key, projections)
+            projections[key] = observed[:4]
+        base = projections[None, "facility"]
+        self.assertEqual(base[1], int(vectors["height"]))
+        self.assertEqual(base[2], bytes.fromhex(vectors["id"]))
+        self.assertEqual(len(projections), 8)
+        for identity, positions in [(None, []), ("network", [0]), ("subject", [2]), ("account", [3])]:
+            item = projections[identity, "facility"]
+            self.assertEqual(item, projections[identity, "own_participation"])
+            self.assertEqual([i for i in range(4) if base[i] != item[i]], positions)
+
     def test_prefunding_and_receipt(self):
         m, mandate = self.read("funded", "MandateV1", MANDATE)
         op, request = self.read("administration", "OperationV1", REQUEST)
         receipt, _ = self.read("receipt", "FacilityReceiptV1", RECEIPT)
         self.assertEqual(op, (m[1], mandate, m[1], bytes([14])*32, 0, 1))
         self.assertEqual(receipt[:8], (request, m[1], mandate, m[1], op[3], m[5], 1, 0))
-        self.assertEqual(receipt[8], (0,)*11 + (180, 180) + (0,)*4)
+        self.assertEqual(receipt[8], (0,)*11 + (180, 180) + (0,)*5)
         self.assertIsNone(receipt[9])
 
 

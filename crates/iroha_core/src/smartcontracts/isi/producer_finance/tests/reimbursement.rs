@@ -45,6 +45,275 @@ fn batch(m: &mut MandateV1) -> (CommitmentV1, PaidBatchV1) {
 }
 
 #[test]
+fn g03_filing_must_leave_time_for_selection_before_award_expiry() {
+    let mut m = sample_mandate();
+    let (mut c, batch) = batch(&mut m);
+    let mut b = Book::new(&m).unwrap();
+    let admin = b.fund_administration(&m.manager).unwrap();
+    account_cash(&mut b, &admin).unwrap();
+    let before = b.clone();
+    assert_eq!(b.seal_clearing(&m.auditor, &batch, 28), Err(R::Expired));
+    assert_eq!(b, before);
+    b.seal_clearing(&m.auditor, &batch, 27).unwrap();
+    for cutoff in [29, 28] {
+        c.quote_until = cutoff;
+        c.validate(&m).unwrap();
+        let op = OperationV1 {
+            mandate: c.mandate,
+            facility: m.facility,
+            business: c.order,
+            prior: 0,
+            operation: [90; 32],
+            action: ActionV1::Apply(c.clone()),
+        };
+        let filed = apply_entry(
+            &mut b,
+            &m,
+            &c.producer,
+            &op,
+            None,
+            27,
+            journal::CivicStep::default(),
+        );
+        if cutoff == 29 {
+            assert!(matches!(filed, Err(R::Expired)));
+            assert_eq!(b.live, 0);
+        } else {
+            assert_eq!(filed.unwrap().receipt.stage, StageV1::Quoting);
+            assert_eq!(b.live, 1);
+        }
+    }
+}
+
+#[test]
+fn g03_successor_seals_refuse_existing_orders_and_spent_titles() {
+    use state_execution::{at, dispatch, fixture, replay_to_last};
+
+    for paid in [true, false] {
+        let (state, previous) = fixture(sample_mandate(), Mintable::Not);
+        let mut pilot = Pilot::boats(previous.clone());
+        if paid {
+            pilot.release_all();
+            pilot.step(7, 60, ActionV1::Repay(800)).unwrap();
+            pilot.step(7, 61, ActionV1::PayFee).unwrap();
+        } else {
+            pilot.select();
+            pilot.step(8, 30, ActionV1::Expire).unwrap();
+        }
+        let (signer, height, op) = replay_to_last(&state, &previous, &pilot);
+        dispatch(&state, height, &signer, &op).unwrap();
+        assert_eq!(pilot.loan.stage, StageV1::Closed);
+        let mut replay = journal::Replay::new(&previous, 9).unwrap();
+        {
+            let view = state.view();
+            let world = view.world();
+            let b = read::<Book>(world, "book", previous.facility)
+                .unwrap()
+                .unwrap();
+            for n in 1..=b.entries {
+                let key = entry_key(previous.facility, n);
+                let entry: Entry = decode(world.economic_records().get(&key).unwrap()).unwrap();
+                let outcome = receipt(world, entry.request.operation).unwrap().unwrap();
+                replay
+                    .verify(world, state.network_id_ref(), &previous, &entry, &outcome)
+                    .unwrap();
+            }
+            assert_eq!(replay.book, b);
+        }
+
+        // Install only the successor's pre-chain component rows, as in
+        // fixture(). This exercise cannot supply a Parliament authorization.
+        let (mut m, mut auth) = change(&previous, EconomicActionV1::Amend, 62);
+        let (_, mut awards) = batch(&mut m);
+        awards.policy.deadline = 63;
+        awards.policy.expires_at = 100;
+        m.rules.priority = digest(&awards.policy).unwrap();
+        awards.mandate = m.id().unwrap();
+        auth.mandate = awards.mandate;
+        replay.advance(&m, &auth).unwrap();
+        {
+            let mut block = at(&state, 62);
+            let mut tx = block.transaction();
+            tx.world
+                .economic_records
+                .insert(key("book", m.facility), encode(&replay.book).unwrap());
+            tx.world
+                .economic_records
+                .insert(key("terms", awards.mandate), encode(&m).unwrap());
+            tx.world.economic_records.insert(
+                key("origin", awards.mandate),
+                encode(&replay.origins[&awards.mandate]).unwrap(),
+            );
+            tx.apply();
+            block.commit_world_overlay_for_testing().unwrap();
+        }
+        // Reuse the operation identity after each refusal. Both dispatch
+        // and replay must admit the corrected batch, with no consumed seal.
+        let mut check = |signer: &AccountId, h, action, expected: Result<()>| {
+            let request = OperationV1 {
+                facility: m.facility,
+                business: m.facility,
+                mandate: auth.mandate,
+                operation: [u8::try_from(h).unwrap(); 32],
+                prior: replay.book.revision,
+                action,
+            };
+            assert_eq!(
+                dispatch(&state, h, signer, &request),
+                expected.map_err(refusal)
+            );
+            let applied = apply_entry(
+                &mut replay.book.clone(),
+                &m,
+                signer,
+                &request,
+                None,
+                h,
+                journal::CivicStep::default(),
+            )
+            .unwrap();
+            let entry = Entry {
+                active: auth.mandate,
+                observation: None,
+                signer: signer.clone(),
+                request,
+                cash: applied.cash,
+            };
+            let view = state.view();
+            assert_eq!(
+                replay.verify(
+                    view.world(),
+                    state.network_id_ref(),
+                    &m,
+                    &entry,
+                    &applied.receipt
+                ),
+                expected,
+            );
+            assert_eq!(
+                read::<Book>(view.world(), "book", m.facility)
+                    .unwrap()
+                    .unwrap(),
+                replay.book
+            );
+            if expected.is_err() {
+                assert!(
+                    view.world()
+                        .economic_records()
+                        .get(&clearing_key(&m))
+                        .is_none()
+                );
+                assert!(
+                    receipt(view.world(), entry.request.operation)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        };
+        check(&m.manager, 62, ActionV1::FundAdministration, Ok(()));
+        check(
+            &m.auditor,
+            64,
+            ActionV1::SealClearing(awards.clone()),
+            Err(R::Duplicate),
+        );
+        awards.applications[0].order = filed(&m, 124);
+        if paid {
+            for title in [pilot.loan.c.title, pilot.loan.c.schedule[0].id] {
+                awards.applications[0].receipt = title;
+                check(
+                    &m.auditor,
+                    64,
+                    ActionV1::SealClearing(awards.clone()),
+                    Err(R::Conflict),
+                );
+            }
+            awards.applications[0].receipt = [125; 32];
+        }
+        // An expired subscription without any payment freed its title.
+        check(&m.auditor, 64, ActionV1::SealClearing(awards), Ok(()));
+    }
+}
+
+#[test]
+fn g01_changed_path_needs_a_fresh_close_even_when_the_budget_would_match() {
+    use EconomicActionV1::{Amend, Terminate, Transfer};
+    for action in [Amend, Transfer] {
+        let mut m = productive();
+        let (_, mut awards) = batch(&mut m);
+        let mut b = Book::new(&m).unwrap();
+        let original = observation(&m);
+        b.observe(original, 10).unwrap();
+        let prior = b.exposure().guidance.unwrap();
+        assert_eq!(prior.budget, 1_000);
+        if action == Transfer {
+            let (stopped, auth) = change(&m, Terminate, 11);
+            b.successor(&auth, &stopped).unwrap();
+        }
+        let (mut next, mut auth) = change(&b.terms, action, 12);
+        // The old close clears both depth thresholds and all other factors.
+        next.path.as_mut().unwrap().minimum_depth += 1;
+        auth.mandate = next.id().unwrap();
+        awards.mandate = auth.mandate;
+        b.successor(&auth, &next).unwrap();
+        let admin = b.fund_administration(&next.manager).unwrap();
+        account_cash(&mut b, &admin).unwrap();
+        let mut restored: Book = decode(&encode(&b).unwrap()).unwrap();
+        assert_eq!(restored.exposure().guidance, None);
+        assert_eq!(restored.guidance_period(12), Err(R::Stale));
+        assert_eq!(restored.observe(original, 12), Err(R::Stale));
+        assert_eq!(
+            restored.seal_clearing(&next.auditor, &awards, 12),
+            Err(R::Stale)
+        );
+        assert_eq!(restored, b);
+
+        // Reinstating a former policy also requires a new determination.
+        let (mut reverted, mut auth) = change(&next, Amend, 13);
+        reverted.path = m.path;
+        auth.mandate = reverted.id().unwrap();
+        b.successor(&auth, &reverted).unwrap();
+        assert_eq!(b.exposure().guidance, None);
+        assert_eq!(b.guidance_period(13), Err(R::Stale));
+
+        let correction = guidance::ObservationV1 {
+            version: 2,
+            ..original
+        };
+        restored.observe(correction, 13).unwrap();
+        let close = restored.exposure().guidance.unwrap();
+        assert_eq!((close.version, close.budget), (2, prior.budget));
+        restored.seal_clearing(&next.auditor, &awards, 13).unwrap();
+    }
+}
+
+#[test]
+fn g02_path_amendment_keeps_the_predecessor_budget_and_actual_draws_for_carry() {
+    let m = productive();
+    let mut pilot = Pilot::new(m.clone());
+    pilot.release_all();
+    let mut b = pilot.b;
+    let mut correction = observation(&m);
+    correction.version = 2;
+    correction.trailing = 7_600;
+    b.observe(correction, 45).unwrap();
+    assert_eq!(b.exposure().guidance.unwrap().budget, 100);
+    let (mut next, mut auth) = change(&m, EconomicActionV1::Amend, 46);
+    next.path.as_mut().unwrap().target += 400;
+    auth.mandate = next.id().unwrap();
+    b.successor(&auth, &next).unwrap();
+    assert_eq!(b.exposure().guidance, None);
+    let mut x = observation(&next);
+    x.quarter = 1;
+    x.available_at = 110;
+    x.expires_at = 190;
+    b.observe(x, 110).unwrap();
+    let close = b.exposure().guidance.unwrap();
+    assert_eq!(close.carry, 800 - 100);
+    assert_eq!(b.guidance_period(110), Ok(2));
+}
+
+#[test]
 fn g03_only_positive_productive_fills_need_a_current_close() {
     let mut m = productive();
     let (c, batch) = batch(&mut m);

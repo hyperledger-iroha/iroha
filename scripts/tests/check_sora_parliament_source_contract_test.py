@@ -5505,6 +5505,14 @@ def test_kura_claim_cleanup_live_noop_cannot_hide_behind_disabled_copy(
     (PUBLICATION_PATH, "    pub(crate) fn try_publish_with_queue_fees(",
      "            .geometry_cleanup\n            .retire_notices();",
      "            .geometry_cleanup.release_writers();"),
+    (PUBLICATION_PATH, "    pub(crate) fn try_publish_with_queue_fees(",
+     "if matches!(result, StatePublicationOutcome::Published) {", "if terminal {"),
+    (PUBLICATION_PATH, "    pub(crate) fn try_publish_with_queue_fees(",
+     "self.state_ref.transactions.schedule_history_merge();", ""),
+    (PUBLICATION_PATH, "    pub(crate) fn try_publish_with_queue_fees(", TERMINAL_NOTICES,
+     "        self.state_ref.transactions.schedule_history_merge();\n" + TERMINAL_NOTICES),
+    (PUBLICATION_PATH, "    pub(crate) fn try_publish_with_queue_fees(",
+     "        result\n    }", "        StatePublicationOutcome::Published\n    }"),
     # Each mutation isolates retirement from the unchanged runtime checkpoint.
     (PUBLICATION_PATH, "    pub(crate) fn try_publish_with_queue_fees(", TERMINAL_RELEASE,
      "        if terminal {\n" + KEYED_RETIREMENT

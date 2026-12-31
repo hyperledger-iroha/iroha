@@ -128,9 +128,10 @@ pub fn handle_v1_account_history_sse(
         request,
         app_query_limits().max_fetch_size,
         move || {
-            let reservation = crate::try_acquire_new_query_fanout_memory(&app)
-                .map_err(|_| crate::native_projection_response::capacity())?;
-            crate::history_producer::HistoryProducerOwner::from_reservation(&reservation)
+            let app = Arc::clone(&app);
+            Box::pin(async move {
+                crate::history_producer::HistoryProducerOwner::stream_read(&app).await
+            })
         },
     )
 }
@@ -143,7 +144,12 @@ fn account_history_stream<F>(
     acquire: F,
 ) -> Sse<impl futures::Stream<Item = Result<SseEvent, Infallible>>>
 where
-    F: Fn() -> Result<crate::history_producer::HistoryProducerOwner> + Send + Sync + 'static,
+    F: Fn() -> futures::future::BoxFuture<
+            'static,
+            Result<crate::history_producer::HistoryProducerOwner>,
+        > + Send
+        + Sync
+        + 'static,
 {
     // Rows at or below the height published at admission belong to history
     // pages; the stream owns every later height.
@@ -214,7 +220,7 @@ where
                                 state,
                             ));
                         }
-                        let owner = if let Ok(owner) = (state.acquire)() { owner } else {
+                        let owner = if let Ok(owner) = (state.acquire)().await { owner } else {
                             state.terminal = true;
                             return Some((
                                 Ok(stream_error_event(
@@ -296,7 +302,7 @@ fn project_heights(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use http_body_util::BodyExt as _;
     use iroha_core::{
@@ -403,7 +409,11 @@ mod tests {
                 visibility,
                 self.request(query).expect("valid subscription"),
                 maximum_backlog,
-                || Ok(crate::history_producer::HistoryProducerOwner::for_test()),
+                || {
+                    Box::pin(async {
+                        Ok(crate::history_producer::HistoryProducerOwner::for_test())
+                    })
+                },
             )
             .into_response()
             .into_body()
@@ -411,11 +421,14 @@ mod tests {
     }
 
     /// Read SSE frames until `count` named events arrive; heartbeats are skipped.
-    async fn read_events(body: &mut axum::body::Body, count: usize) -> Vec<(String, String)> {
+    pub(in crate::routing) async fn read_events(
+        body: &mut axum::body::Body,
+        count: usize,
+    ) -> Vec<(String, String)> {
         let mut buffered = String::new();
         let mut out = Vec::new();
         while out.len() < count {
-            let frame = tokio::time::timeout(Duration::from_secs(10), body.frame())
+            let frame = tokio::time::timeout(crate::test_utils::HANG_LIMIT, body.frame())
                 .await
                 .expect("stream frame before timeout")
                 .expect("stream still open")
@@ -582,7 +595,7 @@ mod tests {
             "{}",
             streamed[0].1
         );
-        let terminal = tokio::time::timeout(Duration::from_secs(1), body.frame())
+        let terminal = tokio::time::timeout(crate::test_utils::HANG_LIMIT, body.frame())
             .await
             .expect("a terminal stream ends");
         assert!(terminal.is_none());

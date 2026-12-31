@@ -1171,6 +1171,57 @@ async fn long_poll_quota_preserves_capacity_for_bounded_tools() {
 }
 
 #[tokio::test]
+async fn one_client_holds_only_its_share_of_the_long_polls() {
+    assert_eq!(long_poll_share(8), 2);
+    assert_eq!(long_poll_share(1), 1);
+    let mut app = mk_app_state_for_tests();
+    let router = axum::Router::new().fallback(|| std::future::pending::<StatusCode>());
+    let _mcp_dispatch_router_owner = {
+        let state = std::sync::Arc::get_mut(&mut app).expect("unique app state");
+        state.mcp_tools = std::sync::Arc::new(vec![iroha_transactions_wait_tool()]);
+        state.mcp_long_poll_shares = crate::shares::Shares::new(1);
+        state.mcp_dispatch_router.install(router)
+    };
+    let available = app.mcp_long_poll_inflight.available_permits();
+    let wait = |client: &str| {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            limits::REMOTE_ADDR_HEADER,
+            client.parse().expect("client address header"),
+        );
+        let app = std::sync::Arc::clone(&app);
+        Box::pin(async move {
+            handle_named_tool_call(
+                Some(Value::from(1_u64)),
+                app,
+                &headers,
+                "iroha.transactions.wait",
+                &norito::json!({ "query": { "hash": ("ab".repeat(32)) } }),
+            )
+            .await
+        })
+    };
+    let mut first = wait("2001:db8:1:2::1");
+    assert!(futures::poll!(first.as_mut()).is_pending());
+    let refused = wait("2001:db8:1:2::2").await;
+    assert_eq!(
+        refused["error"]["data"]["error_code"],
+        Value::from("long_poll_capacity_exhausted"),
+        "one host has one share: {refused:?}"
+    );
+    let mut other = wait("192.0.2.1");
+    assert!(futures::poll!(other.as_mut()).is_pending());
+    assert_eq!(
+        app.mcp_long_poll_inflight.available_permits(),
+        available - 2
+    );
+    drop((first, other));
+    assert_eq!(app.mcp_long_poll_inflight.available_permits(), available);
+    let mut again = wait("2001:db8:1:2::2");
+    assert!(futures::poll!(again.as_mut()).is_pending());
+}
+
+#[tokio::test]
 async fn real_long_poll_cannot_starve_bounded_dispatch_and_releases_both_permits() {
     let started = std::sync::Arc::new(tokio::sync::Notify::new());
     let release = std::sync::Arc::new(tokio::sync::Notify::new());
@@ -1241,7 +1292,7 @@ async fn real_long_poll_cannot_starve_bounded_dispatch_and_releases_both_permits
         )
         .await
     });
-    tokio::time::timeout(Duration::from_secs(2), started.notified())
+    tokio::time::timeout(crate::test_utils::HANG_LIMIT, started.notified())
         .await
         .expect("first long poll reaches nested status route");
     assert_eq!(global.available_permits(), 1);
@@ -1279,7 +1330,7 @@ async fn real_long_poll_cannot_starve_bounded_dispatch_and_releases_both_permits
     assert!(health.get("result").is_some());
 
     release.notify_one();
-    let _ = tokio::time::timeout(Duration::from_secs(2), first_wait)
+    let _ = tokio::time::timeout(crate::test_utils::HANG_LIMIT, first_wait)
         .await
         .expect("released long poll finishes")
         .expect("long-poll task joins");
@@ -1345,7 +1396,7 @@ async fn cancelling_real_long_poll_releases_both_quotas_and_allows_reentry() {
     let first_wait = tokio::spawn(async move {
         handle_tool_call_request(wait_app, &wait_headers, wait_request).await
     });
-    tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+    tokio::time::timeout(crate::test_utils::HANG_LIMIT, started_rx.recv())
         .await
         .expect("first long poll reaches nested status route")
         .expect("nested status router remains live");
@@ -1358,7 +1409,7 @@ async fn cancelling_real_long_poll_releases_both_quotas_and_allows_reentry() {
         &cancel_notification(&(Value::String("cancel-long-poll".to_owned()))),
     );
     assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(2), first_wait)
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, first_wait)
             .await
             .expect("cancelled long poll completes")
             .expect("long-poll task joins"),
@@ -1382,7 +1433,7 @@ async fn cancelling_real_long_poll_releases_both_quotas_and_allows_reentry() {
     let second_wait = tokio::spawn(async move {
         handle_tool_call_request(second_app, &second_headers, replacement_request).await
     });
-    tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+    tokio::time::timeout(crate::test_utils::HANG_LIMIT, started_rx.recv())
         .await
         .expect("replacement long poll reaches nested status route")
         .expect("nested status router remains live");
@@ -1394,7 +1445,7 @@ async fn cancelling_real_long_poll_releases_both_quotas_and_allows_reentry() {
         &cancel_notification(&(Value::String("replacement-long-poll".to_owned()))),
     );
     assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(2), second_wait)
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, second_wait)
             .await
             .expect("replacement long poll cancellation completes")
             .expect("replacement long-poll task joins"),
@@ -1774,7 +1825,7 @@ async fn oversized_numeric_ids_cannot_enter_or_target_cancellation_registry() {
         )
         .await
     });
-    tokio::time::timeout(Duration::from_secs(2), started.notified())
+    tokio::time::timeout(crate::test_utils::HANG_LIMIT, started.notified())
         .await
         .expect("largest supported numeric id reaches dispatch");
 
@@ -1790,7 +1841,7 @@ async fn oversized_numeric_ids_cannot_enter_or_target_cancellation_registry() {
     );
     release.notify_one();
     assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(2), call)
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, call)
             .await
             .expect("released request completes")
             .expect("request task joins"),
@@ -1869,15 +1920,15 @@ async fn cancellation_is_bound_to_authenticated_client_exact_id_and_nonce() {
     let request_b = cancellable_health_request(&(shared_id));
     let call_b =
         tokio::spawn(async move { handle_tool_call_request(app_b, &headers_b, request_b).await });
-    tokio::time::timeout(Duration::from_secs(2), started_a.notified())
+    tokio::time::timeout(crate::test_utils::HANG_LIMIT, started_a.notified())
         .await
         .expect("client A dispatch starts");
-    tokio::time::timeout(Duration::from_secs(2), started_b.notified())
+    tokio::time::timeout(crate::test_utils::HANG_LIMIT, started_b.notified())
         .await
         .expect("client B dispatch starts");
 
     let duplicate = tokio::time::timeout(
-        Duration::from_secs(2),
+        crate::test_utils::HANG_LIMIT,
         handle_tool_call_request(
             std::sync::Arc::clone(&app),
             &cancellation_test_headers("client-a"),
@@ -1907,7 +1958,7 @@ async fn cancellation_is_bound_to_authenticated_client_exact_id_and_nonce() {
         &cancel_notification(&(shared_id)),
     );
     assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(2), call_a)
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, call_a)
             .await
             .expect("client A cancellation completes")
             .expect("client A task joins"),
@@ -1923,7 +1974,7 @@ async fn cancellation_is_bound_to_authenticated_client_exact_id_and_nonce() {
         &cancel_notification(&(shared_id)),
     );
     assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(2), call_b)
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, call_b)
             .await
             .expect("client B cancellation completes")
             .expect("client B task joins"),
@@ -1939,7 +1990,7 @@ async fn cancellation_is_bound_to_authenticated_client_exact_id_and_nonce() {
     let reused = tokio::spawn(async move {
         handle_tool_call_request(reused_app, &reused_headers, reused_request).await
     });
-    tokio::time::timeout(Duration::from_secs(2), started_a.notified())
+    tokio::time::timeout(crate::test_utils::HANG_LIMIT, started_a.notified())
         .await
         .expect("reused id with a new nonce starts after cleanup");
     handle_cancelled_notification(
@@ -1974,7 +2025,7 @@ async fn cancellation_is_bound_to_authenticated_client_exact_id_and_nonce() {
         &cancel_notification_with_nonce(&(shared_id), replacement_nonce.as_str()),
     );
     assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(2), reused)
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, reused)
             .await
             .expect("replacement nonce cancellation completes")
             .expect("replacement request task joins"),
@@ -2037,7 +2088,7 @@ async fn cancellation_registry_capacity_rejects_overflow_and_recovers_after_drop
         .await
     });
     for label in ["first", "second"] {
-        tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, started_rx.recv())
             .await
             .unwrap_or_else(|_| panic!("{label} request reaches nested route"))
             .expect("nested router remains live");
@@ -2084,7 +2135,7 @@ async fn cancellation_registry_capacity_rejects_overflow_and_recovers_after_drop
         &cancel_notification(&(Value::String("one".to_owned()))),
     );
     assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(2), first)
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, first)
             .await
             .expect("first cancellation completes")
             .expect("first request task joins"),
@@ -2102,7 +2153,7 @@ async fn cancellation_registry_capacity_rejects_overflow_and_recovers_after_drop
         )
         .await
     });
-    tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+    tokio::time::timeout(crate::test_utils::HANG_LIMIT, started_rx.recv())
         .await
         .expect("replacement request reaches nested route")
         .expect("nested router remains live");
@@ -2116,14 +2167,14 @@ async fn cancellation_registry_capacity_rejects_overflow_and_recovers_after_drop
         );
     }
     assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(2), second)
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, second)
             .await
             .expect("second cancellation completes")
             .expect("second request task joins"),
         JsonRpcRequestOutcome::Cancelled
     ));
     assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(2), replacement)
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, replacement)
             .await
             .expect("replacement cancellation completes")
             .expect("replacement request task joins"),

@@ -103,7 +103,7 @@ fn original_lane_read_request_survives_refusal_busy_state_and_incidental_publica
     });
     drop(fixture_epoch);
     let (budget, correct) = observed.lock().unwrap().take().unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + crate::unit_test_support::HANG_LIMIT;
     while budget.reserved_bytes() != 0 && std::time::Instant::now() < deadline {
         crossbeam_epoch::pin().flush();
         std::thread::yield_now();
@@ -175,7 +175,7 @@ fn final_global_worker_drop_cancels_its_actual_ready_lane_read_without_a_runner_
     });
     drop(fixture_epoch);
     let (budget, correct) = observed.lock().unwrap().take().unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + crate::unit_test_support::HANG_LIMIT;
     while budget.reserved_bytes() != 0 && std::time::Instant::now() < deadline {
         crossbeam_epoch::pin().flush();
         std::thread::yield_now();
@@ -235,7 +235,7 @@ fn successful_parent_commit_cancels_proposal_read_only_after_original_publicatio
         );
     });
     let budget = observed.lock().unwrap().take().unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + crate::unit_test_support::HANG_LIMIT;
     while budget.reserved_bytes() != 0 && std::time::Instant::now() < deadline {
         crossbeam_epoch::pin().flush();
         std::thread::yield_now();
@@ -500,7 +500,7 @@ fn discarded_incoming_execution_releases_its_original_lane_read_after_keep_exclu
     });
     drop(fixture_epoch);
     let (budget, decoded_retired, read_retired) = observed.lock().unwrap().take().unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + crate::unit_test_support::HANG_LIMIT;
     while budget.reserved_bytes() != 0 && std::time::Instant::now() < deadline {
         crossbeam_epoch::pin().flush();
         std::thread::yield_now();
@@ -629,7 +629,7 @@ fn authenticated_incoming_execution_moves_the_original_local_lane_request_withou
     });
     drop(fixture_epoch);
     let (budget, transferred) = observed.lock().unwrap().take().unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + crate::unit_test_support::HANG_LIMIT;
     while budget.reserved_bytes() != 0 && std::time::Instant::now() < deadline {
         crossbeam_epoch::pin().flush();
         std::thread::yield_now();

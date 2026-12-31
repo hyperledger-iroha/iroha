@@ -32,7 +32,6 @@ fn parse_wallet_runtime_trust(
         (None, None) => return Ok(None),
         (Some("boi-taira-v1"), Some(value)) => ("BoiTairaV1", value),
         (Some("boi-taira-v2"), Some(value)) => ("BoiTairaV2", value),
-        (Some("cbsi-release-v1"), Some(value)) => ("CbsiReleaseV1", value),
         (Some("application-release-v1"), Some(value)) => ("ApplicationReleaseV1", value),
         _ => return Err("expected an exact application authority and public key pair"),
     };
@@ -94,12 +93,7 @@ mod tests {
             "1".repeat(65),
             format!("{}\n", "1".repeat(64)),
         ] {
-            for authority in [
-                "boi-taira-v1",
-                "boi-taira-v2",
-                "cbsi-release-v1",
-                "application-release-v1",
-            ] {
+            for authority in ["boi-taira-v1", "boi-taira-v2", "application-release-v1"] {
                 assert!(parse_wallet_runtime_trust(Some(authority), Some(&key)).is_err());
             }
         }
@@ -112,7 +106,6 @@ mod tests {
         for (authority, variant) in [
             ("boi-taira-v1", "BoiTairaV1"),
             ("boi-taira-v2", "BoiTairaV2"),
-            ("cbsi-release-v1", "CbsiReleaseV1"),
             ("application-release-v1", "ApplicationReleaseV1"),
         ] {
             assert_eq!(
@@ -125,12 +118,7 @@ mod tests {
     fn partial_unknown_or_normalized_authority_never_selects_a_profile() {
         let key = "1".repeat(64);
         assert!(parse_wallet_runtime_trust(None, Some(&key)).is_err());
-        for authority in [
-            "boi-taira-v1",
-            "boi-taira-v2",
-            "cbsi-release-v1",
-            "application-release-v1",
-        ] {
+        for authority in ["boi-taira-v1", "boi-taira-v2", "application-release-v1"] {
             assert!(parse_wallet_runtime_trust(Some(authority), None).is_err());
         }
         for authority in [
@@ -147,7 +135,8 @@ mod tests {
             "cbsi",
             "BPNG-TAIRA-V7",
             "bpng-taira-v7\n",
-            " cbsi-release-v1",
+            "cbsi-release-v1",
+            " application-release-v1",
         ] {
             assert!(parse_wallet_runtime_trust(Some(authority), Some(&key)).is_err());
         }

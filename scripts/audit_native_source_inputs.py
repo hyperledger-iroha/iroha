@@ -92,7 +92,7 @@ CANONICAL_GENERATED = {
 # Every variant that crates/connect_norito_bridge/build.rs can write, by target. The bridge
 # is built with BoiTairaV2 for Android only (scripts/run_mobile_hermetic_command.py and
 # kotlin/client-android/build.gradle.kts); an output for any other target must not name it.
-WALLET_RUNTIME_SELECTIONS = frozenset({'BoiTairaV1', 'CbsiReleaseV1', 'ApplicationReleaseV1'})
+WALLET_RUNTIME_SELECTIONS = frozenset({'BoiTairaV1', 'ApplicationReleaseV1'})
 ANDROID_WALLET_RUNTIME_SELECTIONS = WALLET_RUNTIME_SELECTIONS | {'BoiTairaV2'}
 ANDROID_TARGETS = frozenset({'aarch64-linux-android', 'armv7-linux-androideabi', 'x86_64-linux-android'})
 

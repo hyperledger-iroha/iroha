@@ -5,6 +5,9 @@ use iroha_core_zk::kagemusha_wallet_registration_v1::{
     RegistrationErrorV1, RegistrationSourceV1, verify_registration_source_v1,
 };
 
+/// The runtime field naming the one issuer that every session of a release uses.
+const SHARED_ISSUER: &str = "enrollment_certificate_original_base64";
+
 pub(super) fn application(document: &Value) -> Result<&Map> {
     let app = exact(
         document,
@@ -138,21 +141,23 @@ fn load_with_registration(
         transport_identity: blob(field(financial, "transport")?, CATALOG_MAX_BYTES_V1)?,
     };
     let runtime_value = json(input.wallet_runtime, WALLET_RUNTIME_MAX, true)?;
-    let runtime = exact(
-        &runtime_value,
-        &[
-            "schema",
-            "version",
-            "scheme_id",
-            "scheme_original_base64",
-            "enrollment_certificate_original_base64",
-            "artifact_signer_certificate_original_base64",
-            "artifact_manifest_original_base64",
-            "android",
-            "apple",
-            "sessions",
-        ],
-    )?;
+    let mut fields = vec![
+        "schema",
+        "version",
+        "scheme_id",
+        "scheme_original_base64",
+        "artifact_signer_certificate_original_base64",
+        "artifact_manifest_original_base64",
+        "android",
+        "apple",
+        "sessions",
+    ];
+    // A release names one issuer for all sessions here, or one issuer in each session row.
+    let shares_issuer = object(&runtime_value)?.contains_key(SHARED_ISSUER);
+    if shares_issuer {
+        fields.push(SHARED_ISSUER);
+    }
+    let runtime = exact(&runtime_value, &fields)?;
     if text(runtime, "schema")? != "iroha.kagemusha.wallet-runtime.v1"
         || field(runtime, "version")?.as_u64() != Some(1)
     {
@@ -188,18 +193,11 @@ fn load_with_registration(
     manifest
         .verify(&scheme, &artifact_signer)
         .map_err(|_| invalid())?;
-    let enrollment_certificate = KagemushaWalletSignerCertificateV1::decode_canonical(
-        &raw(
-            runtime,
-            "enrollment_certificate_original_base64",
-            KAGEMUSHA_WALLET_CERTIFICATE_MAX_BYTES_V1,
-        )?,
-        &scheme,
-    )
-    .map_err(|_| invalid())?;
-    enrollment_certificate
-        .verify_role(&scheme, KagemushaWalletSignerRoleV1::Enrollment)
-        .map_err(|_| invalid())?;
+    let shared_enrollment_certificate = if shares_issuer {
+        Some(session::enrollment_issuer(runtime, SHARED_ISSUER, &scheme)?)
+    } else {
+        None
+    };
     let genesis = finality(app, input, &scheme)?;
     let base = Arc::new(AuthenticatedBase {
         _originals: RetainedBaseOriginals {
@@ -266,8 +264,13 @@ fn load_with_registration(
     };
     let android = platform("android")?;
     let apple = platform("apple")?;
-    let sessions =
-        session::universal_authorities(field(runtime, "sessions")?, &android.0, &apple.0)?;
+    let sessions = session::universal_authorities(
+        field(runtime, "sessions")?,
+        &scheme,
+        shared_enrollment_certificate.as_ref(),
+        &android.0,
+        &apple.0,
+    )?;
     Ok(Selection {
         base,
         // The generic application release names no Spartan profile.
@@ -276,7 +279,7 @@ fn load_with_registration(
             _registration: Box::new(registration),
             _source: input.registration_source.into(),
         },
-        enrollment_certificate,
+        shared_enrollment_certificate,
         asset,
         asset_original,
         android_app_policy: android.0.policy_digest().map_err(|_| invalid())?,

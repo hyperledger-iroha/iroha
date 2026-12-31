@@ -147,6 +147,37 @@ theorem sync_complete_iff (ok : Journal → Bool) (js : List Journal) :
   | cons j js ih =>
     cases h : ok j <;> simp [sync,h,ih]
 
+/-- One flush of a store object: its journal syncs and the marker publication after them. -/
+structure Flush where
+  syncOk : Journal → Bool
+  expected : Marker
+  marker : MarkerIO
+
+/-- Result of one flush, and whether the store object is refused after it. A failed journal
+sync refuses the object at once: the kernel may drop the failed pages and report the next
+sync of the same file as successful. -/
+def Flush.run (refused : Bool) (x : Flush) : Option Publication × Bool :=
+  if refused || (sync x.syncOk syncOrder).isNone then (none,true)
+  else (publish x.expected x.marker,false)
+
+def flushes : Bool → List Flush → List (Option Publication)
+  | _,[] => []
+  | refused,x :: xs => (x.run refused).1 :: flushes (x.run refused).2 xs
+
+theorem refused_flushes (xs : List Flush) : ∀ p ∈ flushes true xs, p = none := by
+  induction xs with
+  | nil => simp [flushes]
+  | cons x xs ih =>
+    have stop : x.run true = (none,true) := by simp [Flush.run]
+    simpa [flushes,stop] using ih
+
+/-- After a failed journal sync neither this flush nor any later one of the same store
+object publishes a marker, whatever the later syncs report. -/
+theorem failed_journal_sync_is_final (refused : Bool) (x : Flush) (later : List Flush)
+    (failed : sync x.syncOk syncOrder = none) : ∀ p ∈ flushes refused (x :: later), p = none := by
+  have stop : x.run refused = (none,true) := by simp [Flush.run,failed]
+  simpa [flushes,stop] using refused_flushes later
+
 inductive FsyncMode where
   | always | batched
   deriving DecidableEq, Repr
@@ -175,7 +206,8 @@ def Frame.marker (f : Frame) : Marker := ⟨1,f.height,some f.headerHash⟩
 
 /-- On the staged path Rust also reads the marker after a sync error. Its exact
 new marker selects stage recovery. On the ordinary path a sync error returns
-immediately. The outer forced flush covers both eager and batched modes. -/
+immediately and refuses the store object (`failed_journal_sync_is_final`). The outer
+forced flush covers both eager and batched modes. -/
 private def publicationStep (f : Frame) (io : AppendIO) : Option Publication :=
   let synced := (sync io.syncOk syncOrder).isSome
   if synced then publish f.marker io.marker
@@ -456,8 +488,32 @@ private def Journal.syncRust : Journal → String
   | .index => "self.sync_target(FsyncTarget::Index, Self::ensure_index_file)?;"
 
 def rustRules : List (String × String) := [
-  ("kuraSyncSequence", String.intercalate "\n" (syncOrder.map Journal.syncRust ++
-    ["self.commit_pending_marker()?;", "self.fsync.clear();"])),
+  ("kuraSyncJournals", String.intercalate "\n" ("fn sync_journals(&mut self) -> Result<()> {" ::
+    syncOrder.map Journal.syncRust ++ ["Ok(())","}"])),
+  ("kuraSyncSequence", "if let Err(error) = self.sync_journals() {
+    self.commit_marker_pending = None;
+    self.fsync.clear();
+    self.journal_sync_failed = true;
+    return Err(Self::unknown_da_rewrite_state(
+    \"a sync of the canonical block journals failed\",
+    &error,
+    ));
+    }
+    self.commit_pending_marker()?;
+    self.fsync.clear();"),
+  ("kuraRefusedStore", "fn ensure_journal_syncs_succeeded(&self) -> Result<()> {
+    if self.journal_sync_failed {
+    return Err(Error::DaBlockRewriteCommitStateUnknown {
+    detail: \"a sync of the canonical block journals failed; their durable state is \\
+    unknown until the store is opened again\"
+    .to_owned(),
+    });
+    }
+    Ok(())
+    }"),
+  ("kuraAppendRefuses", "self.ensure_journal_syncs_succeeded()?;"),
+  ("kuraMarkerRefuses", "self.ensure_journal_syncs_succeeded()?;"),
+  ("kuraPruneRefuses", "self.ensure_journal_syncs_succeeded()?;"),
   ("kuraReadSyncedMarker", "fn read_synced_commit_marker(
     &mut self,
     expected: &BlockStoreCommitMarker,

@@ -46,6 +46,18 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+/// How long a test waits for something that must happen before it reports a hang.
+///
+/// The wait only separates "late" from "never": it is not a performance bound, so a loaded
+/// host must not reach it. Assert a bound the code promises with a controlled clock instead.
+pub const HANG_LIMIT: Duration = Duration::from_secs(120);
+
+/// How long a test keeps a lock or a worker held if nobody releases it.
+///
+/// It exceeds [`HANG_LIMIT`], so an observer that wrongly waits for the holder reports the
+/// hang before the holder lets go.
+pub const HOLD_LIMIT: Duration = Duration::from_secs(300);
+
 /// Attach a complete structural output collection for transport/projection tests.
 /// Each successful fixture row represents one declared fragment. This helper
 /// does not execute State or authenticate economic results or finality.

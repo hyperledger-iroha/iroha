@@ -237,7 +237,7 @@ pub(crate) fn request<'a>(
         (0, Some(key)) if first.len() == 32 && !second.is_empty() && !third.is_empty() => {
             Action::Begin(originals, key)
         }
-        // The authenticated product selection requires either genuine DPoP (CBSI)
+        // The authenticated product selection requires either genuine DPoP
         // or an empty proof frame (BOI), and the exact selected Apple root DER on Apple or
         // an empty root on Android, whose KeyMint chain carries its own root. This boundary
         // only checks frame bounds.

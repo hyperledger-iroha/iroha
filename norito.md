@@ -2100,9 +2100,25 @@ NCB readers enforce the following rules.
   boundary. Equal adjacent offsets encode an empty field.
 - Trailing bytes after the NCB payload are rejected.
 
-Integer columns use little-endian words. Rust views can borrow fixed-width
-columns directly on suitably aligned little-endian inputs. They reconstruct
-the same values for unaligned inputs, big-endian hosts and delta columns.
+Integer columns use little-endian words. Rust views borrow fixed-width
+columns as byte arrays at any input alignment, including after the adaptive
+tag. `ids_slice()` exposes a native integer slice only for aligned fixed IDs
+on little-endian hosts. Delta columns require storage for the expanded words.
+
+Rust optional and enum blocks enforce `MAX_CACHE_ROWS` before expanding
+deltas. Indexed optional views cache the number of present values before
+each 256-row chunk. Sequential decoding consumes one dense value per set
+presence bit and skips that cache. The same row limit applies to both paths.
+
+Under `DecodeLimits`, Rust NCB decoders charge expanded integer columns,
+presence and tag indexes, the owned row vector and the bytes copied into
+its strings or byte vectors before each allocation. Reading the view charges
+the string blob separately. A borrowed dictionary stores each distinct name
+once. Materialization counts the UTF-8
+bytes of every occurrence, including repeated names in enum rows. The
+per-field limit applies to the encoded blob and the cumulative allocation
+limit covers the expanded result. Calling `materialize_ncb` on an existing
+view uses the allocation budget active at the time of the call.
 
 Delta columns start with a fixed-width base when nonempty. Each following
 value stores its signed difference from the previous unsigned value as a
@@ -2206,13 +2222,18 @@ When the row count exceeds the NCB `u32` limit, adaptive writers use AoS.
 
 The Python and Kotlin helpers use compact lengths. They check the row count
 against the remaining body before allocating rows, bound each variable-length
-field and reject malformed UTF-8 in names. In Rust, the owned three- and
-four-column string decoders check the complete byte-row structure, then
-validate UTF-8 while reusing each name's allocation.
+field and reject malformed UTF-8 in names. Rust charges row-vector storage
+for both views and owned rows under `DecodeLimits`. Each field prefix charges
+its declared bytes once. The owned three- and four-column plain string
+decoders validate names while reading rows. After invalid UTF-8 they skip
+further name copies and finish checking the body so structural and budget
+errors retain precedence.
+
 Compact field lengths below 128 occupy one byte, which the row writer appends
 directly. The count prefix already records the body's compact-length use.
-The four-column byte decoder can step through consecutive equal short fields
-using their common row width. It checks and accounts for each row's own prefix.
+Three- and four-column byte and string decoders can step through consecutive
+equal short fields using their common row width. They check and account for
+each row's own prefix.
 
 ## Derived Record Layout
 

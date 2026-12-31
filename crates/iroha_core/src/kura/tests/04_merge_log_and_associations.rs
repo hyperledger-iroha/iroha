@@ -1545,7 +1545,7 @@ fn total_disk_usage_scan_retries_across_replacement_and_unfinished_mutation() {
             .send(scan_kura.refresh_total_disk_usage_bytes())
             .expect("report total-usage scan result");
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::unit_test_support::HANG_LIMIT;
     while !kura.total_disk_usage_scan_paused_for_tests() {
         assert!(
             Instant::now() < deadline,
@@ -1566,7 +1566,7 @@ fn total_disk_usage_scan_retries_across_replacement_and_unfinished_mutation() {
     );
     kura.resume_total_disk_usage_scan_for_tests();
     let refreshed = scan_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(crate::unit_test_support::HANG_LIMIT)
         .expect("total-usage scan must retry")
         .expect("retried total-usage scan succeeds");
     scan.join().expect("join total-usage scan");
@@ -1592,7 +1592,7 @@ fn total_disk_usage_scan_retries_across_replacement_and_unfinished_mutation() {
             .send(budget_scan_kura.refresh_disk_usage_bytes())
             .expect("report enforced-usage scan result");
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::unit_test_support::HANG_LIMIT;
     while !kura.total_disk_usage_scan_paused_for_tests() {
         assert!(
             Instant::now() < deadline,
@@ -1610,7 +1610,7 @@ fn total_disk_usage_scan_retries_across_replacement_and_unfinished_mutation() {
     ));
     kura.resume_total_disk_usage_scan_for_tests();
     let refreshed_enforced = budget_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(crate::unit_test_support::HANG_LIMIT)
         .expect("enforced-usage scan must retry")
         .expect("retried enforced-usage scan succeeds");
     budget_scan.join().expect("join enforced-usage scan");
@@ -1694,7 +1694,7 @@ fn cached_total_usage_read_waits_for_in_flight_mutation_publication() {
     kura.update_disk_usage_delta(0, 17);
     accounting_mutation.finish();
     let observed = reader_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(crate::unit_test_support::HANG_LIMIT)
         .expect("cached reader must resume after publication")
         .expect("cached total-usage read succeeds");
     reader.join().expect("join cached total-usage reader");

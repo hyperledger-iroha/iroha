@@ -2110,7 +2110,9 @@ class HttpClientTransport private constructor(
     )
 
     /**
-     * Read `FacilityReadV1`: admission, limits and public exposure of one economic facility.
+     * Read `FacilityReadV1`: admission, limits and public exposure of one economic facility,
+     * and the income it holds for the signer. Do not cache or share it. [canonicalAuth] must
+     * name the canonical account ID, because an alias cannot be compared with the answer.
      *
      * This and the six economic reads below return the node's original canonical Norito frame.
      * The transport first checks its record type, checksum, network and requested identity.
@@ -2119,7 +2121,8 @@ class HttpClientTransport private constructor(
     fun getEconomicFacilityWireV1(
         facilityId: String,
         canonicalAuth: ToriiCanonicalRequestAuth,
-    ): CompletableFuture<ByteArray> = readEconomicWireV1(EconomicReadV1.facility(facilityId), canonicalAuth)
+    ): CompletableFuture<ByteArray> =
+        readEconomicWireV1(EconomicReadV1.facility(facilityId, canonicalAuth.accountId), canonicalAuth)
 
     /** Read `MandateReadV1` for one exact mandate digest. */
     fun getEconomicMandateWireV1(

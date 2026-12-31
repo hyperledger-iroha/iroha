@@ -3669,7 +3669,7 @@ fn hold_canonical_auth_publication_for_test(
         });
     });
     held_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(crate::test_utils::HANG_LIMIT)
         .expect("hold original State header");
     (release_tx, holder)
 }

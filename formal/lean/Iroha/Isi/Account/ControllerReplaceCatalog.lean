@@ -74,7 +74,8 @@ theorem replace_anonymous_clear {c who old target} {w v : World State}
   rw [Parliament.anonymous_retained_member_blocks _ _ retained] at clear
   contradiction
 
-/-- Successful controller replacement excludes an economic obligation. -/
+/-- Successful replacement excludes economic duties, unexpired nominee holds
+and recused or bonded members of an open economic attempt. -/
 theorem replace_economic_clear {c who old target} {w v : World State}
     (h : (replace c who old target).run w = .ok ((),v)) :
     EconomicRetention.retained w.fam.parliament.economic old ≠ true := by
@@ -182,6 +183,26 @@ theorem removed_account_refuses_credit {c who old k} {w v : World State}
 isi "iroha.account.controller.replace" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs::pub(in crate::smartcontracts::isi) fn retained_account(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs::pub(super) fn stage(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs::pub(in crate::smartcontracts::isi) fn kept_account(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs::fn transaction_key(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs::pub(super) fn account_row(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/office.rs::pub(crate) fn nominees_until(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/office.rs::pub(crate) fn keep_nominees(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/office.rs::pub(super) fn keeps_nominee(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/office.rs::pub(super) fn restore_nominees(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/office.rs::pub(super) fn accept(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/office.rs::fn in_force(",
+    "crates/iroha_core/src/governance/economic_authority/offices.rs::pub(super) fn check(",
+    "crates/iroha_core/src/governance/economic_authority/offices.rs::pub(super) fn check_registered(",
+    "crates/iroha_core/src/governance/economic_authority/offices.rs::pub(super) fn check_kept(",
+    "crates/iroha_core/src/governance/economic_authority/offices.rs::pub(super) fn check_recusals(",
+    "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn admit(",
+    "crates/iroha_core/src/governance/economic_authority.rs::fn validate_attempt(",
+    "crates/iroha_data_model/src/governance/economics/authority.rs::pub fn offices(",
+    "crates/iroha_data_model/src/governance/economics/authority.rs::pub fn required_acceptances(",
+    "crates/iroha_data_model/src/governance/economics/authority.rs::pub fn required_recusals(",
+    "crates/iroha_data_model/src/governance/economics/roll.rs::pub const MOTION_WINDOW_MS_V1:",
+    "crates/iroha_data_model/src/parameter/parliament_ballot.rs::pub const MAX_NONTERMINAL_ATTEMPTS:",
     "crates/iroha_core/src/smartcontracts/isi/account.rs::impl Execute for ReplaceAccountController {",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub(crate) fn replace_account_controller(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_account_id(",
@@ -221,7 +242,8 @@ isi "iroha.account.controller.replace" where
   effects := [replace_within]
   authority := [replace_authority]
   conservation := [replace_balances]
-  invariant := [replace_objects, replace_guards, replace_keeps_payees, replace_keeps_open_referendum, replace_anonymous_clear, replace_backed]
+  invariant := [replace_objects, replace_guards, replace_keeps_payees, replace_keeps_open_referendum, replace_anonymous_clear,
+    replace_economic_clear, replace_backed]
   property := [stranded_counterexample, reserve_escape_counterexample, exempt_authority_counterexample,
     removed_account_refuses_credit]
 

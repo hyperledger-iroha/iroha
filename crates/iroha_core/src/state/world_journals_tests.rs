@@ -23,7 +23,6 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
-    time::Duration,
 };
 
 // Publish an untouched replacement through each field's ordinary writer.
@@ -184,7 +183,7 @@ fn assert_all_writers_released(world: &Arc<World>) {
         sent.send(()).unwrap();
     });
     received
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(crate::unit_test_support::HANG_LIMIT)
         .expect("every World writer must be released");
     thread.join().unwrap();
 }

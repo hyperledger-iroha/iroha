@@ -1317,6 +1317,10 @@ async fn accounts_faucet_puzzle_exposes_current_anchor() {
             Request::builder()
                 .method("GET")
                 .uri("/v1/accounts/faucet/puzzle")
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                    [127, 0, 0, 1],
+                    40_000,
+                ))))
                 .body(axum::body::Body::empty())
                 .unwrap(),
         )
@@ -1473,6 +1477,10 @@ async fn accounts_faucet_puzzle_ignores_uncertified_claim() {
             Request::builder()
                 .method("GET")
                 .uri("/v1/accounts/faucet/puzzle")
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                    [127, 0, 0, 1],
+                    40_000,
+                ))))
                 .body(axum::body::Body::empty())
                 .unwrap(),
         )

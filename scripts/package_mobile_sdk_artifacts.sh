@@ -103,6 +103,7 @@ Packages built mobile SDK artifacts into an explicit external cache directory:
   --apple    Package NoritoBridge.xcframework and its artifact manifest.
   --android  Package Kotlin core/client/kagemusha-wallet-android release outputs,
              same-version Maven graph, generated native bridge bytes, and provenance.
+             The Android ZIP uses sorted, stored entries with a fixed 1980 timestamp.
 
 MOBILE_SDK_APPLE_ARTIFACT_DIR is required for Apple packaging and must select an
 external Apple artifact directory.
@@ -954,7 +955,8 @@ package_android() {
   : > "$stage_checksums"
   run_isolated_python "$ROOT_DIR/scripts/mobile_sdk_android_package_inputs.py" copy \
     --snapshot "$snapshot" --snapshot-sha256 "$snapshot_sha" --stage "$stage" > "$stage_checksums"
-  (cd "$stage_container" && zip -qr "$android_zip" "$(basename "$stage")")
+  run_isolated_python "$ROOT_DIR/scripts/mobile_sdk_android_package_inputs.py" archive \
+    --snapshot "$snapshot" --snapshot-sha256 "$snapshot_sha" --stage "$stage" --archive "$android_zip"
   ANDROID_INPUT_SNAPSHOT="$snapshot"
   ANDROID_INPUT_SNAPSHOT_SHA="$snapshot_sha"
   ANDROID_INPUT_STAGE="$stage"

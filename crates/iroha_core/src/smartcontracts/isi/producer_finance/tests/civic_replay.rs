@@ -1,9 +1,11 @@
 //! Replay an unfunded petition through extinction and discharge, checking
 //! the original standing and the administration reserve independently.
 use super::*;
-use crate::{governance::economic_participation::CivicObservationV1, state::World};
+use crate::state::World;
 use iroha_data_model::NetworkId;
-use journal::{CivicStep, Replay};
+use journal::{CivicInputs, CivicStep, Replay};
+
+mod sponsor;
 
 fn officer(i: u8) -> OfficerV1 {
     OfficerV1 {
@@ -115,7 +117,7 @@ fn civic_cash_is_private_across_facility_heads_and_financial_receipts() {
         } else {
             None
         };
-        let observation = outcome.as_ref().map(|_| CivicObservationV1::default());
+        let observation = outcome.as_ref().map(|_| CivicInputs::default());
         let accepted = apply_entry(
             &mut book,
             &m,
@@ -171,6 +173,7 @@ fn civic_cash_is_private_across_facility_heads_and_financial_receipts() {
             network,
             height,
             m.facility,
+            entry.signer.clone(),
             summary(&block, m.facility).unwrap(),
         )
         .unwrap()
@@ -182,7 +185,10 @@ fn civic_cash_is_private_across_facility_heads_and_financial_receipts() {
                 .unwrap()
                 .receipt
                 .unwrap();
-        assert_eq!(public.totals, observation.is_none().then_some(expected));
+        assert_eq!(
+            public.totals,
+            entry.observation.is_none().then_some(expected)
+        );
     }
     for invalid in [1, book.totals.custody + 1] {
         book.civic_balance = invalid;
@@ -450,7 +456,7 @@ fn i17_a_zero_cash_appeal_keeps_paid_administration_through_termination() {
         let had_service = civic.outstanding_obligations();
         let mut observation = None;
         let outcome = if let ActionV1::Civic(bytes) = &op.action {
-            observation = Some(CivicObservationV1::default());
+            observation = Some(CivicInputs::default());
             Some(
                 civic
                     .apply(&signer, height, CivicActionV1::from_frame(bytes).unwrap())
@@ -706,29 +712,56 @@ fn i01_compelled_hearing_can_receive_its_budget_after_review() {
         hearing_height + 2,
         command(&petition(PetitionStepV1::AttestAvailable(root))),
     );
-    // A third party cannot reclassify income as a capital refund by
-    // waiting for expiry. The rejected transaction leaves the exact payable
-    // in escrow, including its availability record and administration.
+    // A third party closing the hearing cannot take the attestor's pay.
+    // Preserve the payable in custody without bypassing the receiving limit.
     let lapse = command(&petition(PetitionStepV1::Lapse));
-    let op = request(&m, replay.book.revision, lapse.clone());
     state_execution::limit_holding(&state, by + 1, &m, 14, Some(50));
-    assert!(dispatch(&state, by + 1, &actor(16), &op).is_err());
-    {
+    assert_eq!(
+        run(&mut replay, &actor(16), by + 1, lapse),
+        [Cash::Reserved(actor(14), cost)]
+    );
+    assert_eq!(status(&replay).phase, PetitionPhaseV1::Closed);
+    assert_eq!(status(&replay).record, root);
+    let check_payable = |r: &Replay, admin, unpaid| {
+        assert_eq!((r.book.civic_balance, r.book.civic_reserved), (0, unpaid));
+        assert_eq!(r.book.totals.reserved_payouts, unpaid);
+        assert_eq!(r.book.totals.custody, admin + unpaid);
         let view = state.view();
-        assert!(receipt(view.world(), op.operation).unwrap().is_none());
-        assert_eq!(
-            replay.civic,
-            civic_observation(view.world(), m.facility).unwrap()
-        );
-        assert_eq!(
-            Some(&replay.book),
-            read::<Book>(view.world(), "book", m.facility)
-                .unwrap()
-                .as_ref()
-        );
+        let world = view.world();
+        assert_eq!(claimable(world, m.facility, &actor(14)), Ok(unpaid));
+        assert_eq!(claimable(world, m.facility, &actor(16)), Ok(0));
+        let recipient = AssetId::new(m.currency.asset.clone(), actor(14));
+        let balance: Quantity = world.assets().get(&recipient).unwrap().as_ref().clone();
+        assert_eq!(balance, Quantity::from(50 + cost - unpaid));
+        let public = summary(world, m.facility).unwrap().unwrap().2;
+        assert_eq!((public.custody, public.reserved_payouts), (admin, 0));
+    };
+    check_payable(&replay, m.limits.administration, cost);
+    let after = m.expires + 1;
+    let close = request(&m, replay.book.revision, ActionV1::CloseAdministration);
+    run(&mut replay, &actor(16), after, close.action);
+    check_payable(&replay, 0, cost);
+    let claim = request(&m, replay.book.revision, ActionV1::ClaimReserved(cost));
+    assert_eq!(
+        dispatch(&state, after, &actor(16), &claim),
+        Err(refusal(R::Limit))
+    );
+    assert!(dispatch(&state, after, &actor(14), &claim).is_err());
+    {
+        let mut block = at(&state, after);
+        let tx = block.transaction();
+        assert!(has_live(&tx.world));
+        assert!(retained_account(&tx.world, &actor(14)));
+        let totals = receipt(&*tx.world, close.operation)
+            .unwrap()
+            .unwrap()
+            .totals;
+        assert_eq!((totals.custody, totals.reserved_payouts), (0, 0));
+        assert!(receipt(&*tx.world, claim.operation).unwrap().is_none());
     }
-    state_execution::limit_holding(&state, by + 2, &m, 14, None);
-    let cash = run(&mut replay, &actor(16), by + 2, lapse);
+    state_execution::limit_holding(&state, after + 1, &m, 14, None);
+    let cash = run(&mut replay, &actor(14), after + 1, claim.action);
+    check_payable(&replay, 0, 0);
     let [Cash::Pay(attestor, paid)] = cash.as_slice() else {
         panic!("missing investigation pay");
     };
@@ -746,15 +779,8 @@ fn i01_compelled_hearing_can_receive_its_budget_after_review() {
         }),
         example["expect"]
     );
-    assert_eq!(status(&replay).phase, PetitionPhaseV1::Closed);
-    assert_eq!(replay.book.civic_balance, 0);
-    run(
-        &mut replay,
-        &actor(16),
-        m.expires + 1,
-        ActionV1::CloseAdministration,
-    );
-    assert_eq!(replay.book.totals.custody, 0);
-    let mut block = at(&state, m.expires + 2);
-    assert!(!has_live(&block.transaction().world));
+    let mut block = at(&state, after + 2);
+    let tx = block.transaction();
+    assert!(!has_live(&tx.world));
+    assert!(!retained_account(&tx.world, &actor(14)));
 }

@@ -361,7 +361,7 @@ mod tests {
 
     fn control(stop: &AtomicBool) -> SccpNativeReadControl<'_> {
         SccpNativeReadControl {
-            deadline: Instant::now() + Duration::from_secs(10),
+            deadline: Instant::now() + crate::unit_test_support::HANG_LIMIT,
             stop,
         }
     }

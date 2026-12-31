@@ -625,8 +625,8 @@ fn matches_native_queue(
         })
 }
 
-fn native_queue_fixture() -> (ContractAddress, AssetDefinitionId, State) {
-    let address = ContractAddress::derive(
+fn native_queue_address() -> ContractAddress {
+    ContractAddress::derive(
         &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
             .parse()
             .unwrap(),
@@ -634,7 +634,11 @@ fn native_queue_fixture() -> (ContractAddress, AssetDefinitionId, State) {
         222,
         DataSpaceId::UNIVERSAL,
     )
-    .unwrap();
+    .unwrap()
+}
+
+fn native_queue_fixture() -> (ContractAddress, AssetDefinitionId, State) {
+    let address = native_queue_address();
     let definition =
         AssetDefinitionId::derive_from_components(fixture_domain_id(), "rose".parse().unwrap());
     let state = scoped_transfer_state(
@@ -1015,6 +1019,269 @@ fn oracle_mixed_queue_matches_lean_at_both_funding_boundaries() {
             );
         }
     }
+}
+
+/// Construct the before and after documents independently of the host update.
+/// Keep the set of counters fixed while sizing the final canonical JSON. ASCII
+/// suffixes contribute exactly one byte each and keep every Name below 255 bytes.
+fn usage_documents(plan_id: &AssetDefinitionId, key: &Name, bytes: usize) -> (Json, Json) {
+    let document = |units: u32, extra: usize| {
+        let mut counters = BTreeMap::new();
+        counters.insert(key.clone(), Quantity::from(units));
+        for i in 0..20 {
+            let padding = extra / 20 + usize::from(i < extra % 20);
+            let name = format!("history{i:02}{}", "x".repeat(padding));
+            counters.insert(name.parse().unwrap(), Quantity::one());
+        }
+        Json::try_new(SubscriptionState {
+            plan_id: plan_id.clone(),
+            provider: BOB_ID.clone(),
+            subscriber: ALICE_ID.clone(),
+            status: SubscriptionStatus::Active,
+            current_period_start_ms: 0,
+            current_period_end_ms: 1_000,
+            next_charge_ms: 1_000,
+            cancel_at_period_end: false,
+            cancel_at_ms: None,
+            failure_count: 0,
+            usage_accumulated: counters,
+            billing_trigger_id: "sub-usage".parse().unwrap(),
+        })
+        .unwrap()
+    };
+    let extra = bytes.checked_sub(document(15, 0).get().len()).unwrap();
+    let updated = document(15, extra);
+    assert_eq!(updated.get().len(), bytes);
+    (document(10, extra), updated)
+}
+
+struct UsageBatchFixture {
+    state: State,
+    args: Json,
+    payload: Vec<u8>,
+    write: InstructionBox,
+    transfer: InstructionBox,
+}
+
+impl UsageBatchFixture {
+    fn new(bytes: usize) -> Self {
+        let domain = fixture_domain_id();
+        let definition = |name: &str| {
+            AssetDefinitionId::derive_from_components(domain.clone(), name.parse().unwrap())
+        };
+        let plan_id = definition("usage_plan");
+        let asset_id = definition("usd");
+        let unit: Name = "compute_ms".parse().unwrap();
+        let plan = SubscriptionPlan {
+            provider: BOB_ID.clone(),
+            billing: SubscriptionBilling {
+                cadence: SubscriptionCadence::FixedPeriod(SubscriptionFixedPeriodCadence {
+                    period_ms: 1_000,
+                }),
+                bill_for: SubscriptionBillFor::PreviousPeriod,
+                retry_backoff_ms: 100,
+                max_failures: 3,
+                grace_ms: 500,
+            },
+            pricing: SubscriptionPricing::Usage(SubscriptionUsagePricing {
+                unit_price: Quantity::from(2_u32),
+                unit_key: unit.clone(),
+                asset_definition: asset_id.clone(),
+            }),
+        };
+        let mut plan_def = AssetDefinition::numeric(
+            plan_id.clone(),
+            "usage_plan",
+            AssetBalancePolicy::Global,
+            None,
+        )
+        .build(&BOB_ID);
+        plan_def.metadata.insert(
+            SUBSCRIPTION_PLAN_METADATA_KEY.parse().unwrap(),
+            Json::try_new(plan).unwrap(),
+        );
+        let charge_def =
+            AssetDefinition::numeric(asset_id.clone(), "usd", AssetBalancePolicy::Global, None)
+                .build(&BOB_ID);
+        let asset = Asset::new(
+            AssetId::of(asset_id.clone(), ALICE_ID.clone()),
+            Quantity::from(100_u32),
+        );
+        let nft_id = NftId::of(domain.clone(), "sub-usage".parse().unwrap());
+        let key: Name = SUBSCRIPTION_METADATA_KEY.parse().unwrap();
+        let (previous, updated) = usage_documents(&plan_id, &unit, bytes);
+        let mut metadata = Metadata::default();
+        metadata.insert(key.clone(), previous);
+        let nft = Nft::new(nft_id.clone(), metadata).build(&ALICE_ID);
+        let world = World::with_assets(
+            [Domain::new(domain).build(&BOB_ID)],
+            [
+                build_fixture_account(&ALICE_ID, &BOB_ID),
+                build_fixture_account(&BOB_ID, &BOB_ID),
+            ],
+            [plan_def, charge_def],
+            [asset],
+            [nft],
+        );
+        let args = Json::try_new(SubscriptionUsageDelta {
+            subscription_nft_id: nft_id.clone(),
+            unit_key: unit,
+            delta: Quantity::from(5_u32),
+        })
+        .unwrap();
+        let write = InstructionBox::from(SetKeyValue::nft(nft_id, key, updated));
+        let batch = TransferAssetBatch::new(vec![TransferAssetBatchEntry::new(
+            ALICE_ID.clone(),
+            BOB_ID.clone(),
+            asset_id,
+            4_u64,
+        )]);
+        let payload = norito_blob(&batch);
+        let transfer = InstructionBox::from(batch);
+        let meter = |isi: &InstructionBox| {
+            crate::gas::meter_instruction(isi, &crate::gas::DEFAULT_ZK_GAS).unwrap()
+        };
+        assert_eq!(meter(&write), 64 + u64::try_from(bytes).unwrap());
+        assert_eq!(meter(&transfer), 180);
+        Self {
+            state: State::new_for_testing(
+                world,
+                Kura::blank_kura_for_testing(),
+                LiveQueryStore::start_test(),
+            ),
+            args,
+            payload,
+            write,
+            transfer,
+        }
+    }
+
+    fn check(
+        &self,
+        calls: [u32; 2],
+        opening: u64,
+        balances: &[u64],
+        completed: usize,
+        left: u64,
+        success: bool,
+    ) {
+        use ivm::execution_step_recorder::{
+            DiagnosticStepOutcome, DiagnosticStepRecord, DiagnosticStepRecorder,
+        };
+
+        let view = self.state.view();
+        let address = native_queue_address();
+        let words = calls.map(encoding::wide::encode_scall);
+        let body = words.map(u32::to_le_bytes).concat();
+        let expected = calls.map(|number| match number {
+            SYSCALL_SUBSCRIPTION_RECORD_USAGE => self.write.clone(),
+            SYSCALL_TRANSFER_V1_BATCH_APPLY => self.transfer.clone(),
+            _ => unreachable!(),
+        });
+        let setup = authenticated_test_probe_setup_gas();
+        assert_eq!(setup, 21);
+        // The subscription reads host arguments and leaves r10 alone. The
+        // prologue moves the batch TLV from r14 to r10 before either order.
+        for diagnostic in [false, true] {
+            let mut vm = oracle_program(&body);
+            let pointer = store_tlv(&mut vm, PointerType::NoritoBytes, &self.payload);
+            vm.set_register(14, pointer);
+            vm.set_gas_limit(setup + opening);
+            let mut host = CoreHostImpl::with_accounts_and_args(
+                ALICE_ID.clone(),
+                Arc::new(vec![BOB_ID.clone(), ALICE_ID.clone()]),
+                self.args.clone(),
+            );
+            host.set_query_state(&view);
+            host.set_contract_runtime_context(Some(ContractRuntimeExecutionContext {
+                contract_address: address.clone(),
+                contract_subject: address.subject_id(),
+                contract_alias: None,
+                entrypoint: "main".to_owned(),
+            }));
+            let result = if diagnostic {
+                let budget = iroha_allocation::AllocationBudget::new(
+                    32 * std::mem::size_of::<DiagnosticStepRecord>(),
+                );
+                let mut recorder = DiagnosticStepRecorder::try_new(32, &budget).unwrap();
+                let outcome = vm.run_with_host_diagnostic_steps(&mut host, &mut recorder);
+                let mut calls_seen = recorder
+                    .records()
+                    .iter()
+                    .filter(|step| step.instruction.is_some_and(|word| words.contains(&word)));
+                let mut before = opening;
+                for (i, &after) in balances.iter().enumerate() {
+                    let step = calls_seen.next().expect("missing SCALL");
+                    assert_eq!(step.instruction, Some(words[i]));
+                    assert_eq!(step.opcode_gas, Some(5));
+                    assert_eq!(step.before.gas_remaining, before);
+                    assert_eq!(step.after.gas_remaining, after);
+                    let expected_outcome = if i < completed {
+                        DiagnosticStepOutcome::Completed
+                    } else {
+                        DiagnosticStepOutcome::Trapped(ivm_abi::error::VmTrapKind::OutOfGas)
+                    };
+                    assert_eq!(step.outcome, expected_outcome);
+                    before = after;
+                }
+                assert!(calls_seen.next().is_none());
+                outcome
+            } else {
+                vm.run_with_host(&mut host)
+            };
+            if success {
+                result.unwrap();
+                assert_eq!(vm.call_result_word_count().unwrap(), 1);
+                assert_eq!(vm.public_call_result_word(0).unwrap(), 0);
+            } else {
+                assert!(
+                    matches!(result, Err(ivm::VMError::Trap(VmTrap::OutOfGas))),
+                    "calls={calls:?}, opening={opening}: {result:?}"
+                );
+            }
+            assert_eq!(
+                vm.remaining_gas(),
+                left,
+                "calls={calls:?}, opening={opening}"
+            );
+            assert_eq!(vm.syscall_reserved_gas(), 0);
+            assert!(
+                matches_native_queue(&host.queued, &expected[..completed], &address),
+                "calls={calls:?}, opening={opening}, diagnostic={diagnostic}"
+            );
+        }
+    }
+}
+
+/// Replay Kotodama.OracleTrace.Mixed.subscription_boundaries. The retained
+/// host queue is inspected before any outer transaction rollback.
+#[test]
+fn oracle_subscription_and_batch_match_lean_at_funding_boundaries() {
+    let usage = SYSCALL_SUBSCRIPTION_RECORD_USAGE;
+    let batch = SYSCALL_TRANSFER_V1_BATCH_APPLY;
+    let forward = [usage, batch];
+    let reverse = [batch, usage];
+    let fixture = UsageBatchFixture::new(3_840);
+    // Arguments after the order are opening gas after setup, balances after
+    // each attempted SCALL, retained effects, final balance and return status.
+    fixture.check(forward, 4, &[4], 0, 4, false);
+    fixture.check(forward, 4_100, &[4_095], 0, 4_095, false);
+    // At 4,101 both calls complete. The protected return needs another 24
+    // gas after the 4,094 debit. Its last eight-gas word is indivisible.
+    fixture.check(forward, 4_101, &[192, 7], 2, 0, false);
+    fixture.check(forward, 4_117, &[208, 23], 2, 7, false);
+    fixture.check(forward, 4_118, &[209, 24], 2, 0, true);
+    fixture.check(reverse, 20, &[15], 0, 15, false);
+    fixture.check(reverse, 184, &[0], 0, 0, false);
+    fixture.check(reverse, 4_285, &[4_100, 4_095], 1, 4_095, false);
+    fixture.check(reverse, 4_286, &[4_101, 192], 2, 168, true);
+
+    // The batch leaves 4,101. At 4,032 bytes the usage write exactly fits
+    // and only the return fails. One extra byte rolls back just the write.
+    UsageBatchFixture::new(4_032).check(reverse, 4_286, &[4_101, 0], 2, 0, false);
+    let larger = UsageBatchFixture::new(4_033);
+    larger.check(reverse, 4_286, &[4_101, 0], 1, 0, false);
+    larger.check(reverse, 4_311, &[4_126, 24], 2, 0, true);
 }
 
 #[test]

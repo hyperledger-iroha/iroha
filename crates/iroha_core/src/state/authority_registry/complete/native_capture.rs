@@ -338,7 +338,7 @@ mod tests {
         assert_eq!(budget.reserved_bytes(), 0);
     }
     fn collect_original_ebr_until(budget: &iroha_allocation::AllocationBudget, expected: usize) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + crate::unit_test_support::HANG_LIMIT;
         while budget.reserved_bytes() != expected {
             assert!(
                 std::time::Instant::now() < deadline,

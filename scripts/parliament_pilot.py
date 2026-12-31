@@ -68,6 +68,11 @@ class Procedure:
     applicant_consent: bool = True
     disclose: bool = True
 
+    @property
+    def selection_day(self) -> int:
+        """The first synthetic decision after the inclusive reply window."""
+        return self.deadline + 1
+
     def validate(self) -> None:
         groups = {self.applicant_group, self.reviewer_group, *(p.group for p in self.providers)}
         names = {p.name for p in self.providers}
@@ -76,9 +81,10 @@ class Procedure:
         if (len(self.providers) < 2 or len(names) != len(self.providers)
                 or len(groups) != len(self.providers) + 2 or "" in groups or "" in names):
             raise ValueError("independence-required")
-        if not all(p.authorized for p in self.providers) or {p.service for p in self.providers} != {True, False}:
+        if not all(p.authorized for p in self.providers) or sum(p.service for p in self.providers) != 1:
             raise ValueError("authorized-comparison-required")
-        if not self.procedure or not self.alternative or not 0 <= self.opened < self.deadline < self.due:
+        if (not self.procedure or not self.alternative
+                or not 0 <= self.opened < self.deadline < self.selection_day < self.due):
             raise ValueError("preregistration-required")
         if min(self.hours, self.rate, self.investigation) <= 0:
             raise ValueError("unpaid-procedure")
@@ -88,7 +94,8 @@ class Procedure:
     def identity(self) -> str:
         """Offline procedure commitment. Protocol frames remain the Rust model's job."""
         self.validate()
-        raw = json.dumps([asdict(self), ORDER], sort_keys=True, separators=(",", ":"))
+        terms = {**asdict(self), "selection_day": self.selection_day}
+        raw = json.dumps([terms, ORDER], sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -140,7 +147,7 @@ class Reply:
             return "late"
         if self.refusal is not None:
             return "refused" if self.refusal else "missing-reason"
-        if self.valid_until < p.deadline:
+        if self.valid_until < p.selection_day:
             return "expired"
         if min(self.inspection, self.subsidy, self.fee, self.monthly_late_fee, self.rights_offer) < 0:
             return "invalid-cost"
@@ -173,6 +180,16 @@ def compare(p: Procedure, replies: list[Reply], choice: str | None) -> dict:
     selected = by_name.get(choice)
     categories = Counter(statuses.values())
     eligible = [r for r in replies if statuses[r.provider] == "eligible"]
+    # As in Loan::Choose, the designated service has to answer. A timely
+    # reasoned refusal counts as an answer, never as an offer of finance.
+    responses = {name for name, status in statuses.items() if status in {"eligible", "refused"}}
+    service = next(i.name for i in p.providers if i.service)
+    if selected is None:
+        outcome = "declined-all" if eligible else "no-eligible-offer"
+    elif len(responses) < 2 or service not in responses:
+        outcome = "insufficient-responses"
+    else:
+        outcome = "accepted"
     # The first ordinary lender in the frozen invitation is the comparator.
     # A missing or late quote leaves the comparison unknown, even if a
     # different bank offered dearer credit that would make the service look good.
@@ -192,12 +209,16 @@ def compare(p: Procedure, replies: list[Reply], choice: str | None) -> dict:
                 "delay_days": r.received - p.opened,
                 "days_late": max(0, r.received - p.deadline),
                 "refusal": r.refusal,
-                "interest": "service operator" if provider.service else "incumbent lender",
+                "interest": (
+                    "design rights buyer" if r.rights_requested else
+                    "service operator" if provider.service else
+                    "incumbent lender" if name == benchmark else "competing lender"
+                ),
                 "disagreement": r.disagreement,
             })
             if r.refusal is None:
                 shadow = (
-                    r.fx.shadow(1600, p.deadline) if r.fx and statuses[name] == "eligible" else None
+                    r.fx.shadow(1600, p.selection_day) if r.fx and statuses[name] == "eligible" else None
                 )
                 row.update({
                     "principal": r.principal, "fee": r.fee, "inspection": r.inspection,
@@ -225,9 +246,9 @@ def compare(p: Procedure, replies: list[Reply], choice: str | None) -> dict:
         "procedure_sha256": p.identity(),
         "terms": {
             "method": p.procedure, "alternative": p.alternative, "invited_day": p.opened,
-            "reply_deadline": p.deadline, "repayment_due_day": p.due,
+            "reply_deadline": p.deadline, "selection_day": p.selection_day, "repayment_due_day": p.due,
         } if p.disclose else None,
-        "outcome": "accepted" if selected else "declined-all" if eligible else "no-eligible-offer",
+        "outcome": outcome,
         "reporting_complete": complete,
         "applicant_time_paid": p.hours * p.rate,
         "independent_review_paid": p.investigation,
@@ -245,12 +266,13 @@ def compare(p: Procedure, replies: list[Reply], choice: str | None) -> dict:
 class FundedOrder:
     """Double-entry synthetic payments, with no method for issue or burning."""
 
-    def __init__(self, reply: Reply, procedure: Procedure):
-        if reply.status(procedure) != "eligible" or reply.provider not in {p.name for p in procedure.providers}:
-            raise ValueError("ineligible-reply")
-        self.reply = reply
+    def __init__(self, procedure: Procedure, replies: list[Reply], choice: str):
+        comparison = compare(procedure, replies, choice)
+        if comparison["outcome"] != "accepted":
+            raise ValueError(comparison["outcome"])
+        self.reply = next(r for r in replies if r.provider == choice)
         self.due = procedure.due
-        self.accepted_at = procedure.deadline
+        self.accepted_at = procedure.selection_day
         self.phase = "agreed"
         self.balances = {
             "owner": ORDER["owner_xor"], "boats": BOAT_DEPOSITS,
@@ -433,8 +455,10 @@ def scenario(name: str) -> dict:
     if name not in CASES:
         raise ValueError("unknown-synthetic-case")
     bank = replace(BANK, disclose=name != "withheld_consent")
-    provider = replace(SERVICE, name="cooperative") if name == "rights_requested" else SERVICE
-    rules = Procedure(providers=(bank, provider))
+    cooperative = Provider("cooperative", "cooperative-group", False)
+    provider = cooperative if name == "rights_requested" else SERVICE
+    providers = (bank, SERVICE, cooperative) if name == "rights_requested" else (bank, SERVICE)
+    rules = Procedure(providers=providers)
     invitation = rules.identity()
     incumbent = Reply(bank.name, invitation, fee=45, checked_cost=45)
     challenger = Reply(provider.name, invitation)
@@ -463,12 +487,16 @@ def scenario(name: str) -> dict:
         )
         choice = bank.name
     by_provider = {r.provider: r for r in (challenger, incumbent)}
+    if name == "rights_requested":
+        # The separate rights offer cannot supply the missing loan response.
+        by_provider[SERVICE.name] = Reply(SERVICE.name, invitation, refusal="capacity")
     if name == "unanswered":
         del by_provider[bank.name]
         choice = None
-    result = compare(rules, list(by_provider.values()), choice)
-    if choice:
-        order = FundedOrder(by_provider[choice], rules)
+    replies = list(by_provider.values())
+    result = compare(rules, replies, choice)
+    if choice and result["outcome"] == "accepted":
+        order = FundedOrder(rules, replies, choice)
         order.prefund()
         order.samples(accepted=True)
         order.report(verified=True, passed=name != "negative_report")

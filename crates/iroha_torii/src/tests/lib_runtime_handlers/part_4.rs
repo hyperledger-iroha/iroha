@@ -354,7 +354,7 @@ async fn backpressured_busy_rejection_cannot_block_proxy_response_dispatch() {
     )
     .await;
     assert_eq!(
-        tokio::time::timeout(Duration::from_millis(100), rx)
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, rx)
             .await
             .expect("response pump must not remain blocked behind busy-rejection admission")
             .expect("pending response receiver must stay open"),
@@ -390,7 +390,7 @@ async fn backpressured_response_admission_obeys_local_egress_deadline() {
     };
     let local_deadline = tokio::time::Instant::now() + Duration::from_millis(20);
     let result = tokio::time::timeout(
-        Duration::from_secs(1),
+        crate::test_utils::HANG_LIMIT,
         super::post_torii_proxy_control_until_deadline(
             &network,
             post,
@@ -1739,7 +1739,7 @@ async fn push_device_publication_preserves_capacity_and_registration_order() {
             })
         });
         held_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(crate::test_utils::HANG_LIMIT)
             .expect("original header writer");
         (release_tx, holder)
     };

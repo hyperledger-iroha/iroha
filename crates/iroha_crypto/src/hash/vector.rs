@@ -164,8 +164,8 @@ fn splat(value: u64) -> Word {
 #[cfg(target_arch = "aarch64")]
 #[inline]
 #[target_feature(enable = "neon")]
-fn gather(blocks: [&[u8; BLOCK]; WIDTH], i: usize) -> Word {
-    let [a, b, c, d] = blocks.map(|block| u64::from_le_bytes(block.as_chunks::<8>().0[i]));
+fn gather(blocks: [&[u8; BLOCK]; WIDTH], word: usize) -> Word {
+    let [a, b, c, d] = blocks.map(|block| u64::from_le_bytes(block.as_chunks::<8>().0[word]));
     [
         vcombine_u64(vcreate_u64(a), vcreate_u64(b)),
         vcombine_u64(vcreate_u64(c), vcreate_u64(d)),
@@ -249,8 +249,8 @@ fn splat(value: u64) -> __m256i {
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
-fn gather(blocks: [&[u8; BLOCK]; WIDTH], i: usize) -> __m256i {
-    let [a, b, c, d] = blocks.map(|block| i64::from_le_bytes(block.as_chunks::<8>().0[i]));
+fn gather(blocks: [&[u8; BLOCK]; WIDTH], word: usize) -> __m256i {
+    let [a, b, c, d] = blocks.map(|block| i64::from_le_bytes(block.as_chunks::<8>().0[word]));
     _mm256_setr_epi64x(a, b, c, d)
 }
 

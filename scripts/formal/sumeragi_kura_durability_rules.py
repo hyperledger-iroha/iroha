@@ -15,6 +15,8 @@ RULES = {
     "kuraSyncDue": (FSYNC, "FsyncState", "fn is_due("),
     "kuraHeightGuard": (DURABLE, "Kura", "fn validate_next_or_existing_block("),
     "kuraReadSyncedMarker": (KURA, "BlockStore", "fn read_synced_commit_marker("),
+    "kuraSyncJournals": (KURA, "BlockStore", "fn sync_journals("),
+    "kuraRefusedStore": (KURA, "BlockStore", "fn ensure_journal_syncs_succeeded("),
     "kuraExactWire": (WIRE, "Kura", "fn ensure_existing_block_wire_matches("),
 }
 
@@ -33,6 +35,7 @@ WIRING = {
     "kuraAppendExtent": (KURA, "BlockStore", "fn finish_append_extent("),
     "kuraWriteHashExtent": (KURA, "BlockStore", "fn write_hash_extent("),
     "kuraAppendBatch": (KURA, "BlockStore", "fn append_block_batch_at<B:"),
+    "kuraPruneTail": (f"{DIRECTORY}/prune_block_store_tail.rs", "BlockStore", "fn prune_durable("),
     "kuraFlushPending": (KURA, "BlockStore", "fn flush_pending_fsync("),
     "kuraCommitPending": (KURA, "BlockStore", "fn commit_pending_marker("),
     "kuraSyncTarget": (KURA, "BlockStore", "fn sync_target("),
@@ -54,7 +57,10 @@ STATEMENTS = {
     "kuraCleanRestart": ("kuraStrictOpen", "self.validate_commit_marker_tip(&marker, marker.count)", 3),
     "kuraAuditRestart": ("kuraInitMarker", "Kura::validate_committed_block_prefix(self, &hashes, None)", 2),
     "kuraStageRestart": ("kuraRecoverStage", "self.confirm_commit_marker(&marker)", 5),
-    "kuraSyncSequence": ("kuraFlushPending", "self.sync_target(FsyncTarget::Data,", 5),
+    "kuraSyncSequence": ("kuraFlushPending", "if let Err(error) = self.sync_journals()", 6),
+    "kuraAppendRefuses": ("kuraAppendBatch", "self.ensure_journal_syncs_succeeded()", 1),
+    "kuraMarkerRefuses": ("kuraWriteMarker", "self.ensure_journal_syncs_succeeded()", 1),
+    "kuraPruneRefuses": ("kuraPruneTail", "self.ensure_journal_syncs_succeeded()", 1),
     "kuraPushStored": ("kuraStoreDurable", "block_data.push((block_hash,", 1),
 }
 

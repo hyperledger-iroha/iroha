@@ -1,5 +1,7 @@
 //! Signed economic reads and unsigned application and civic drafts for SORA Parliament.
 
+mod attempt;
+mod materials;
 mod reconciliation;
 
 use super::*;
@@ -41,6 +43,7 @@ impl AccountClient {
 
         eyre::ensure!(
             view.network == *self.network_id()
+                && &view.account == self.authority()
                 && &mandate.root == self.network_id().as_bytes()
                 && view.facility == mandate.facility,
             "foreign economic facility"
@@ -68,6 +71,7 @@ impl AccountClient {
             view.network,
             view.height,
             view.facility,
+            view.account.clone(),
             Some((
                 mandate.clone(),
                 head.action,
@@ -77,7 +81,10 @@ impl AccountClient {
             )),
         )
         .map_err(|e| eyre!("invalid economic head: {e:?}"))?;
-        eyre::ensure!(&projected == view, "stale or inconsistent economic head");
+        eyre::ensure!(
+            projected.head == view.head,
+            "stale or inconsistent economic head"
+        );
         let next = view
             .height
             .checked_add(1)
@@ -104,6 +111,33 @@ impl AccountClient {
         .map_err(|e| eyre!("invalid economic operation: {e:?}"))
     }
 
+    /// Prepare an unsigned claim for the account's earned income using a
+    /// signed facility observation and the exact reviewed mandate digest.
+    /// The claim may be partial. The operation contains no beneficiary field.
+    /// Core uses the transaction signer and checks the current debt, revision
+    /// and receiving limits before paying. A draft grants no payment authority.
+    ///
+    /// # Errors
+    /// Rejects a foreign network or claimant, missing or stale mandate, invalid amounts,
+    /// inconsistent facility balances and malformed instructions.
+    pub fn prepare_economic_claim(
+        &self,
+        view: &FacilityReadV1,
+        reviewed: Id,
+        operation: Id,
+        amount: u64,
+    ) -> Result<ExecuteEconomicOperationV1> {
+        eyre::ensure!(
+            view.network == *self.network_id() && &view.account == self.authority(),
+            "foreign economic facility or claimant"
+        );
+        let request = view
+            .claim_operation(reviewed, operation, amount)
+            .map_err(|e| eyre!("invalid economic claim: {e:?}"))?;
+        ExecuteEconomicOperationV1::new(&request)
+            .map_err(|e| eyre!("invalid economic instruction: {e:?}"))
+    }
+
     /// Prepare an unsigned civic transaction against an observed facility head.
     /// The exact fee payer is mandatory. A wallet can pass an explicitly reviewed
     /// sponsor revision for a principal who holds no fee asset. No transaction is
@@ -120,7 +154,10 @@ impl AccountClient {
         action: &CivicActionV1,
         fee: FeePaymentIntent,
     ) -> Result<TransactionPayload> {
-        eyre::ensure!(view.network == *self.network_id(), "foreign civic network");
+        eyre::ensure!(
+            view.network == *self.network_id() && &view.account == self.authority(),
+            "foreign civic network or viewer"
+        );
         // Intake requires acceptance of the current terms. A retained reserve
         // can still service an earlier appeal while renewal is pending.
         if matches!(
@@ -292,22 +329,12 @@ fn check_materials(docket: &DocketV1) -> Result<()> {
         open.len() == usize::from(s.unanswered),
         "economic question count mismatch"
     );
-    if docket.attested_root.is_some() {
-        eyre::ensure!(
-            [
-                Kind::Proposal,
-                Kind::Competing,
-                Kind::NoAction,
-                Kind::Investigation
-            ]
-            .iter()
-            .all(|required| published.values().any(|kind| kind == required))
-                && published
-                    .values()
-                    .any(|kind| matches!(kind, Kind::Translation(_))),
-            "incomplete attested economic hearing"
-        );
-    }
+    let missing = materials::missing_kinds(docket);
+    eyre::ensure!(
+        published.len() + missing <= iroha_data_model::governance::economics::civic::MAX_MATERIALS
+            && (docket.attested_root.is_none() || missing == 0),
+        "inconsistent economic hearing material requirements"
+    );
     Ok(())
 }
 
@@ -441,20 +468,23 @@ impl Client {
             .map_err(|error| eyre!("invalid economic observation: {error:?}"))
     }
 
-    /// Read the facility head and its cumulative, cross-mandate totals.
-    /// The answer is an authenticated query observation, not a certified state proof.
+    /// Read the facility head, cross-mandate financial totals and the signing
+    /// viewer's claimable income. Keep this account-specific observation private.
+    /// It authenticates the query and carries no certified state proof.
     ///
     /// # Errors
-    /// Refuses failed transport, noncanonical records and network or subject mismatches.
+    /// Refuses failed transport, noncanonical records and network, signer or subject mismatches.
     pub fn get_economic_facility(&self, id: Id) -> Result<FacilityReadV1> {
         let view: FacilityReadV1 = self.read_economics(routes::GOV_ECONOMIC_FACILITY.path(), id)?;
         eyre::ensure!(
-            view.network == self.network_id && view.facility == id,
+            view.network == self.network_id && view.facility == id && view.account == self.account,
             "economic facility response binding mismatch"
         );
         if let Some(head) = &view.head {
             head.validate_exposure()
                 .map_err(|e| eyre!("inconsistent economic exposure: {e:?}"))?;
+        } else {
+            eyre::ensure!(view.claimable == 0, "income on absent economic facility");
         }
         Ok(view)
     }
@@ -619,7 +649,7 @@ mod tests {
     };
     use iroha_data_model::governance::economics::{civic::PublicationV1, frame};
 
-    fn pending_docket(
+    pub(super) fn pending_docket(
         network: iroha_data_model::NetworkId,
         facility: Id,
         case: Id,
@@ -658,7 +688,7 @@ mod tests {
         }
     }
 
-    fn civic_facility(
+    pub(super) fn civic_facility(
         network: &iroha_data_model::NetworkId,
     ) -> iroha_data_model::governance::economics::MandateV1 {
         use iroha_data_model::governance::economics::{
@@ -720,6 +750,7 @@ mod tests {
             *account.network_id(),
             13,
             m.facility,
+            account.authority().clone(),
             Some((
                 m.clone(),
                 EconomicActionV1::Grant,
@@ -774,6 +805,8 @@ mod tests {
                 settlement: None,
             }],
         };
+        // Viewer-only balances do not alter the projected public head.
+        view.claimable = 7;
         let operation = [42; 32];
         let prepare = |view: &FacilityReadV1, c: &CommitmentV1, reviewed| {
             account.prepare_economic_application(view, &m, c, reviewed, operation)
@@ -797,6 +830,9 @@ mod tests {
         }
         c.days = 105;
         let reviewed = digest(&c).unwrap();
+        let mut foreign = view.clone();
+        foreign.account = actor();
+        assert!(prepare(&foreign, &c, reviewed).is_err());
         let mut changed = c.clone();
         changed.rights = [99; 32];
         assert!(prepare(&view, &changed, reviewed).is_err());
@@ -847,36 +883,36 @@ mod tests {
             custody: m.limits.administration,
             ..TotalsV1::default()
         };
-        let view = FacilityReadV1::project(
-            *principal.network_id(),
-            20,
-            m.facility,
-            Some((
-                m,
-                EconomicActionV1::Grant,
-                totals,
-                7,
-                ExposureV1 {
-                    administration_ready: true,
-                    ..ExposureV1::default()
-                },
-            )),
-        )
-        .unwrap();
-        let approve = CivicActionV1::Accept(standing.clone());
-        let mut renewing = view.clone();
-        renewing
-            .head
-            .as_mut()
+        let observation = |viewer: &AccountClient, administration_ready| {
+            FacilityReadV1::project(
+                *viewer.network_id(),
+                20,
+                m.facility,
+                viewer.authority().clone(),
+                Some((
+                    m.clone(),
+                    EconomicActionV1::Grant,
+                    totals,
+                    7,
+                    ExposureV1 {
+                        administration_ready,
+                        ..ExposureV1::default()
+                    },
+                )),
+            )
             .unwrap()
-            .exposure
-            .administration_ready = false;
+        };
+        let view = observation(&principal, true);
+        let sponsor_view = observation(&sponsor, true);
+        let approve = CivicActionV1::Accept(standing.clone());
+        let renewing = observation(&principal, false);
         assert!(
             principal
                 .prepare_civic_action(&renewing, [40; 32], &approve, fee.clone())
                 .is_err()
         );
         for signer in [&principal, &sponsor] {
+            let renewing = observation(signer, false);
             let error = signer
                 .prepare_economic_filing(&renewing, [41; 32], &standing, &filing, fee.clone())
                 .unwrap_err();
@@ -891,6 +927,7 @@ mod tests {
                          docket: &PetitionReadV1,
                          filing: &FilingV1,
                          reason| {
+            let renewing = observation(signer, false);
             signer.prepare_economic_appeal(&renewing, docket, [43; 32], filing, reason, fee.clone())
         };
         let draft = challenge(&principal, &petition, &filing, [77; 32]).unwrap();
@@ -932,8 +969,13 @@ mod tests {
             .unwrap();
         assert_eq!(consent.fee_payment, fee);
         assert!(
+            principal
+                .prepare_civic_action(&sponsor_view, [40; 32], &approve, fee.clone())
+                .is_err()
+        );
+        assert!(
             sponsor
-                .prepare_civic_action(&view, [40; 32], &approve, fee.clone())
+                .prepare_civic_action(&sponsor_view, [40; 32], &approve, fee.clone())
                 .is_err()
         );
         let command = CivicActionV1::Petition(PetitionCommandV1 {
@@ -942,6 +984,7 @@ mod tests {
         });
         let expected = view.civic_operation([41; 32], &command).unwrap();
         for signer in [&principal, &sponsor] {
+            let view = observation(signer, true);
             let (id, transaction) = signer
                 .prepare_economic_filing(&view, [41; 32], &standing, &filing, fee.clone())
                 .unwrap();
@@ -971,12 +1014,12 @@ mod tests {
         };
         assert!(
             sponsor
-                .prepare_economic_filing(&view, [42; 32], &standing, &changed, fee)
+                .prepare_economic_filing(&sponsor_view, [42; 32], &standing, &changed, fee)
                 .is_err()
         );
     }
 
-    fn response(bytes: Vec<u8>) -> Response<Vec<u8>> {
+    pub(super) fn response(bytes: Vec<u8>) -> Response<Vec<u8>> {
         Response::builder()
             .status(StatusCode::OK)
             .header("content-type", APPLICATION_NORITO)
@@ -1178,6 +1221,101 @@ mod tests {
     }
 
     #[test]
+    fn signed_claim_observation_prepares_a_bounded_unsigned_self_payment() {
+        use iroha_data_model::governance::economics::{ActionV1, OperationV1, TotalsV1};
+        let client = client_with_base_url(base_url());
+        let account = client.account_client().unwrap();
+        let m = civic_facility(account.network_id());
+        let facility = m.facility;
+        let reviewed = m.id().unwrap();
+        let operation = [42; 32];
+        let totals = TotalsV1 {
+            custody: 3,
+            reserved_payouts: 3,
+            ..Default::default()
+        };
+        let mut view = FacilityReadV1::project(
+            *account.network_id(),
+            m.expires + 1,
+            facility,
+            account.authority().clone(),
+            Some((
+                m,
+                EconomicActionV1::Terminate,
+                totals,
+                15,
+                Default::default(),
+            )),
+        )
+        .unwrap();
+        // The signed viewer also has private civic income. No identity or
+        // personal balance is added to the facility's public totals.
+        view.claimable = 8;
+        let read = |view: &FacilityReadV1| {
+            let (answer, snapshot) = capture_request(response(frame(view).unwrap()), |transport| {
+                client
+                    .clone()
+                    .with_test_http_transport(transport)
+                    .get_economic_facility(facility)
+            });
+            assert!(snapshot.url.query().is_none());
+            assert_canonical_account_signed_request(&client, &snapshot);
+            answer
+        };
+        let observed = read(&view).unwrap();
+        assert_eq!(observed, view);
+        for amount in [2, 8] {
+            let instruction = account
+                .prepare_economic_claim(&observed, reviewed, operation, amount)
+                .unwrap();
+            let expected = OperationV1 {
+                facility,
+                mandate: reviewed,
+                business: facility,
+                operation,
+                prior: 15,
+                action: ActionV1::ClaimReserved(amount),
+            };
+            assert_eq!(instruction.payload, frame(&expected).unwrap());
+            assert_eq!(instruction.operation(), Ok(expected));
+        }
+        for (pin, amount) in [(reviewed, 0), (reviewed, 9), ([22; 32], 1)] {
+            assert!(
+                account
+                    .prepare_economic_claim(&view, pin, operation, amount)
+                    .is_err()
+            );
+        }
+        let mut foreign = view.clone();
+        foreign.network = iroha_data_model::NetworkId::from_genesis_hash(
+            iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(
+                b"another network",
+            )),
+        );
+        assert!(
+            account
+                .prepare_economic_claim(&foreign, reviewed, operation, 1)
+                .is_err()
+        );
+        // Reject a substituted viewer even for a well-formed, empty result.
+        let mut wrong_account = view.clone();
+        wrong_account.account = client_with_base_url(base_url()).account;
+        assert!(read(&wrong_account).is_err());
+        assert!(
+            account
+                .prepare_economic_claim(&wrong_account, reviewed, operation, 1)
+                .is_err()
+        );
+        wrong_account.head = None;
+        wrong_account.claimable = 0;
+        assert!(read(&wrong_account).is_err());
+        view.head.as_mut().unwrap().totals.custody -= 1;
+        assert!(read(&view).is_err());
+        view.head = None;
+        assert!(read(&view).is_err());
+    }
+
+    #[test]
     fn requests_bind_the_account_network_route_and_key() {
         let client = client_with_base_url(base_url());
         let id = [0xab; 32];
@@ -1185,7 +1323,9 @@ mod tests {
             network: client.network_id,
             height: 9,
             facility: id,
+            account: client.account.clone(),
             head: None,
+            claimable: 0,
         };
         let receipt = ReceiptReadV1 {
             network: client.network_id,
@@ -1297,6 +1437,7 @@ mod tests {
             client.network_id,
             50,
             terms.facility,
+            client.account.clone(),
             Some((
                 terms,
                 EconomicActionV1::Grant,
@@ -1397,6 +1538,55 @@ mod tests {
                 .get_economic_participation(facility)
         });
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn public_economic_participation_checks_alternate_denominators() {
+        use iroha_data_model::governance::economics::civic::{CohortV1, ParticipationReportV1};
+
+        let client = client_with_base_url(base_url());
+        let facility = [11; 32];
+        let group = CohortV1 {
+            invited: 2,
+            available: 2,
+            attended: 1,
+            completed: 1,
+            paid: 22,
+            ..Default::default()
+        };
+        let mut report = ParticipationReportV1 {
+            prepaid: group,
+            ordinary: group,
+            before_seal: 1,
+            after_seal: 1,
+            alternates: Some(group),
+        };
+        let view =
+            ParticipationReadV1::project(client.network_id, 40, facility, Ok(report)).unwrap();
+        let read = |value: &ParticipationReadV1| {
+            capture_request(response(frame(value).unwrap()), |t| {
+                client
+                    .clone()
+                    .with_test_http_transport(t)
+                    .get_economic_participation(facility)
+            })
+            .0
+        };
+        assert_eq!(read(&view).unwrap(), view);
+        report.after_seal = 0;
+        assert!(
+            read(&ParticipationReadV1 {
+                report: Some(report),
+                ..view
+            })
+            .is_err()
+        );
+        report.alternates = None;
+        let hidden = ParticipationReadV1 {
+            report: Some(report),
+            ..view
+        };
+        assert_eq!(read(&hidden).unwrap(), hidden);
     }
 
     #[test]

@@ -80,7 +80,9 @@ impl AccountProfileValidationObserver {
             // unrelated pool broadcasts.
             let (visits, _) = self
                 .arrived
-                .wait_timeout_while(visits, Duration::from_secs(5), |visits| visits.len() < 2)
+                .wait_timeout_while(visits, crate::unit_test_support::HANG_LIMIT, |visits| {
+                    visits.len() < 2
+                })
                 .expect("wait for both static validation jobs");
             assert_eq!(
                 visits.len(),

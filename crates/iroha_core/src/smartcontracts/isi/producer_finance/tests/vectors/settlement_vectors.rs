@@ -363,6 +363,9 @@ impl Invoice {
             inspector: digest(&c.inspector).unwrap(),
             local: digest(&c.buyer).unwrap(),
             common: digest(&m.auditor).unwrap(),
+            foreign: matches!(kind, SettlementKindV1::Import { .. })
+                .then(|| digest(&actor(26)).unwrap()),
+            residual_risk: guidance::SettlementRiskV1::Local,
             kind,
         };
         c.schedule[0].settlement = Some(terms);
@@ -403,8 +406,12 @@ impl Invoice {
 
     fn approved(kind: SettlementKindV1) -> Self {
         let mut invoice = Self::new(kind);
-        invoice.record(7, Consent).unwrap();
-        invoice.record(3, Consent).unwrap();
+        let consent = invoice.outside.terms().consent().unwrap();
+        invoice.record(7, consent).unwrap();
+        invoice.record(3, consent).unwrap();
+        if invoice.outside.terms().foreign.is_some() {
+            invoice.record(26, consent).unwrap();
+        }
         invoice
     }
 
@@ -537,11 +544,13 @@ fn i13_local_and_common_consent_cannot_reuse_shipping_receipts() {
                 local_currency: [61; 32],
             });
             assert_eq!(pair.len(), 2);
+            let consent = invoice.outside.terms().consent().unwrap();
+            invoice.record(26, consent).unwrap();
             if pair[0] {
-                invoice.record(7, Consent).unwrap();
+                invoice.record(7, consent).unwrap();
             }
             if pair[1] {
-                invoice.record(3, Consent).unwrap();
+                invoice.record(3, consent).unwrap();
             }
             let shipping = invoice.record(2, pledge(70, 60, amount(g, "shipping_crowns")));
             admitted.push(shipping.is_ok());

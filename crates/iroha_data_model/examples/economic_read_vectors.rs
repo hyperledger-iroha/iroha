@@ -11,10 +11,12 @@ use iroha_data_model::{
     account::{AccountId, address::ChainDiscriminantGuard},
     block::BlockHeader,
     governance::economics::{
-        Id, RefusalV1, StageV1, frame,
+        FinalityV1, Id, RefusalV1, StageV1, frame,
+        guidance::SettlementRiskV1,
         reads::{
-            FacilityReadV1, MandateReadV1, OrderReadV1, OrderStatusV1, OwnParticipationReadV1,
-            ParticipationReadV1, PetitionReadV1, ReceiptReadV1,
+            ExternalClaimV1, ExternalDispositionV1, FacilityReadV1, MandateReadV1, OrderReadV1,
+            OrderStatusV1, OwnParticipationReadV1, ParticipationReadV1, PetitionReadV1,
+            ReceiptReadV1,
         },
     },
     id::NetworkId,
@@ -52,6 +54,18 @@ fn account(seed: u8) -> AccountId {
 }
 
 fn order_status(order: Id) -> OrderStatusV1 {
+    let mut external = [None; 16];
+    external[0] = Some(ExternalClaimV1 {
+        deadline: HEIGHT - 1,
+        residual_risk: SettlementRiskV1::Foreign,
+        local_consent: true,
+        foreign_consent: Some(true),
+        common_consent: true,
+        backed: true,
+        finality: Some(FinalityV1::Covered),
+        contested: false,
+        disposition: ExternalDispositionV1::Released,
+    });
     OrderStatusV1 {
         facility: [1; 32],
         mandate: [2; 32],
@@ -77,6 +91,7 @@ fn order_status(order: Id) -> OrderStatusV1 {
         expired_settlements: 0,
         compensated_settlements: 0,
         contested_claims: 0,
+        external,
     }
 }
 
@@ -99,7 +114,9 @@ fn responses(request: Request) -> io::Result<[(&'static str, &'static str, Strin
                 network,
                 height,
                 facility: id,
+                account: account.clone(),
                 head: None,
+                claimable: 0,
             })?,
         ),
         (
@@ -231,7 +248,7 @@ fn fixture() -> io::Result<String> {
     let mut foreign = Vec::new();
     for (identity, change) in changes {
         for (row, right) in responses(change)?.iter().zip(&expected) {
-            // Only the petition names a case and only the own view an account.
+            // Only the petition names a case. The facility and own views bind the signer.
             if row.3 != right.3 {
                 foreign.push(json!({
                     "name": (row.0),

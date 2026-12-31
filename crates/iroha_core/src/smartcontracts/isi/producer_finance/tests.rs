@@ -120,7 +120,13 @@ fn installing_the_table_alone_grants_no_economic_authority() {
 #[test]
 fn rejected_economic_attempts_leave_the_book_and_parliament_unchanged() {
     use crate::{kura::Kura, query::store::LiveQueryStore, state::State};
-    use iroha_data_model::block::BlockHeader;
+    use iroha_data_model::{
+        block::BlockHeader,
+        governance::{
+            anonymous_ballot::anonymous_governance_attempt_id_v1,
+            types::{ProposalContentId, ProposalKind},
+        },
+    };
 
     let state = State::new_for_testing(
         economic_world(),
@@ -137,11 +143,14 @@ fn rejected_economic_attempts_leave_the_book_and_parliament_unchanged() {
     let mut tx = block.transaction();
     let m = sample_mandate();
     let proposal = crate::governance::economic_authority::tests::example();
+    let kind = ProposalKind::EconomicMandate(Box::new(proposal.clone()));
+    let content = ProposalContentId::derive_v1(&kind);
+    let attempt_id = |sequence| anonymous_governance_attempt_id_v1(content, sequence).into_bytes();
     let op = OperationV1 {
         facility: m.facility,
         mandate: [42; 32],
         business: m.facility,
-        operation: digest(&proposal).unwrap(),
+        operation: attempt_id(0),
         prior: 0,
         action: ActionV1::CreateEconomicAttempt {
             proposal: frame(&proposal).unwrap(),
@@ -170,6 +179,34 @@ fn rejected_economic_attempts_leave_the_book_and_parliament_unchanged() {
             .execute(&m.auditor, &mut tx),
         Err(Error::InvariantViolation(
             "economic proposal signed by another account".into()
+        ))
+    );
+    // A different retry is a new operation on the same proposal lineage. Neither
+    // the original attempt nor a digest of the motion alone can name the retry.
+    let mut retry = OperationV1 {
+        action: ActionV1::CreateEconomicAttempt {
+            proposal: frame(&proposal).unwrap(),
+            attempt_sequence: 1,
+        },
+        ..bound
+    };
+    for reused in [attempt_id(0), digest(&proposal).unwrap()] {
+        retry.operation = reused;
+        assert_eq!(
+            ExecuteEconomicOperationV1::new(&retry)
+                .unwrap()
+                .execute(&m.manager, &mut tx),
+            Err(refusal(R::Stale))
+        );
+    }
+    // With the correct identifier, Parliament still enforces the predecessor.
+    retry.operation = attempt_id(1);
+    assert_eq!(
+        ExecuteEconomicOperationV1::new(&retry)
+            .unwrap()
+            .execute(&m.manager, &mut tx),
+        Err(Error::InvariantViolation(
+            "an anonymous Parliament retry requires its exact predecessor".into()
         ))
     );
     let mut invalid = request;
@@ -928,7 +965,7 @@ fn i02_dispute_is_scoped_and_external_pending_cannot_be_released_or_refunded() {
         },
     )
     .unwrap();
-    let status = p.loan.status(p.original.facility, 31);
+    let status = p.loan.status(p.original.facility, 31).unwrap();
     assert_eq!(status.unresolved_external_claims, 0);
     assert_eq!(
         (status.pending_settlements, status.contested_claims),
@@ -942,7 +979,7 @@ fn i02_dispute_is_scoped_and_external_pending_cannot_be_released_or_refunded() {
         Err(R::Unauthorized)
     );
     p.step(4, 42, ActionV1::Resolve(proof(10, false))).unwrap();
-    let status = p.loan.status(p.original.facility, 42);
+    let status = p.loan.status(p.original.facility, 42).unwrap();
     assert_eq!(
         (status.pending_settlements, status.contested_claims),
         (1, 0)
@@ -961,7 +998,7 @@ fn i02_dispute_is_scoped_and_external_pending_cannot_be_released_or_refunded() {
     .unwrap();
     p.step(6, 53, ActionV1::Expire).unwrap();
     p.step(7, 54, ActionV1::Repay(300)).unwrap();
-    let status = p.loan.status(p.original.facility, 54);
+    let status = p.loan.status(p.original.facility, 54).unwrap();
     assert_eq!(status.stage, StageV1::Closed);
     assert_eq!(
         (status.pending_settlements, status.expired_settlements),
@@ -1117,6 +1154,98 @@ fn g01_a_correction_that_cannot_be_assessed_closes_the_earlier_approval() {
 }
 
 #[test]
+fn i16_a_producer_cannot_split_live_exposure_by_relabelling_its_group() {
+    let m = sample_mandate();
+    let mut book = Book::new(&m).unwrap();
+    let first = order(&m);
+    let mut next = order(&m);
+    next.order = filed(&m, 102);
+    next.title = [112; 32];
+    next.schedule[0].id = [12; 32];
+    next.schedule[1].id = [13; 32];
+    // Both reservations fit the outstanding and loss ceilings together.
+    // The 1,000 group cap is the only limit that rules out 800 + 800.
+    book.reserve(&m, &first, 500, 20).unwrap();
+    let before = book.clone();
+    assert_eq!(book.reserve(&m, &next, 500, 20), Err(R::Limit));
+    assert_eq!(book, before);
+    next.cluster = [113; 32];
+    next.groups[0] = next.cluster;
+    next.validate(&m).unwrap();
+    assert_eq!(book.reserve(&m, &next, 500, 20), Err(R::Limit));
+    assert_eq!(book, before);
+    // A second producer in an independent group can use the remaining room.
+    next.producer = actor(21);
+    next.order = order_id(m.facility, digest(&next.producer).unwrap(), [102; 16]);
+    let mut affiliate = next.clone();
+    affiliate.cluster = first.cluster;
+    affiliate.groups[0] = first.cluster;
+    assert_eq!(book.reserve(&m, &affiliate, 500, 20), Err(R::Limit));
+    assert_eq!(book, before);
+    book.reserve(&m, &next, 500, 20).unwrap();
+    assert_eq!(book.totals.undrawn, 1_600);
+    assert_eq!(book.totals.at_risk, 600);
+}
+
+#[test]
+fn i16_group_binding_survives_partial_discharge_and_ends_at_zero() {
+    let mut m = sample_mandate();
+    m.limits.cluster = 1_600;
+    let mut book = Book::new(&m).unwrap();
+    let first = order(&m);
+    let mut next = first.clone();
+    next.order = filed(&m, 102);
+    next.title = [112; 32];
+    next.schedule[0].id = [12; 32];
+    next.schedule[1].id = [13; 32];
+    book.reserve(&m, &first, 500, 20).unwrap();
+    book.reserve(&m, &next, 500, 20).unwrap();
+    assert_eq!(book.producers[&first.producer], (first.cluster, 1_600));
+    let mut relabelled = first.clone();
+    relabelled.cluster = [113; 32];
+    relabelled.groups[0] = relabelled.cluster;
+    for (order, prior, amount) in [(&first, 800, 800), (&next, 800, 799), (&next, 1, 1)] {
+        // The same gate precedes application and provider subscription.
+        for stake in [None, Some(500)] {
+            assert_eq!(book.check_award(&relabelled, 20, stake), Err(R::Limit));
+        }
+        book.discharge(order, prior, amount, 0, 500).unwrap();
+        book.totals.undrawn -= amount;
+        book.validate().unwrap();
+    }
+    assert!(book.producers.is_empty() && book.clusters.is_empty());
+    book.check_award(&relabelled, 20, None).unwrap();
+    book.reserve(&m, &relabelled, 500, 20).unwrap();
+    let before = book.clone();
+    book.producers.get_mut(&first.producer).unwrap().1 -= 1;
+    assert_eq!(book.validate(), Err(R::Evidence));
+    let mut invalid = before.clone();
+    invalid.producers.insert(actor(42), (first.cluster, 0));
+    assert_eq!(invalid.validate(), Err(R::Evidence));
+    let mut invalid = before;
+    assert_eq!(invalid.discharge(&first, 800, 1, 0, 500), Err(R::Evidence));
+}
+
+#[test]
+fn i16_restore_rebuilds_producers_even_when_control_group_totals_match() {
+    let mut p = Pilot::new(sample_mandate());
+    p.select();
+    p.step(1, 20, ActionV1::Reserve).unwrap();
+    p.b.live = 1;
+    let mut rebuilt = restore::Reconciliation::default();
+    rebuilt.include(&p.loan, &p.original).unwrap();
+    rebuilt.check(&p.b).unwrap();
+    let exposure = p.b.producers.remove(&p.loan.c.producer).unwrap();
+    p.b.producers.insert(actor(42), exposure);
+    p.b.validate().unwrap();
+    assert_eq!(rebuilt.check(&p.b), Err(R::Evidence));
+    let mut other = p.loan.clone();
+    other.c.cluster = [113; 32];
+    other.c.groups[0] = other.c.cluster;
+    assert_eq!(rebuilt.include(&other, &p.original), Err(R::Evidence));
+}
+
+#[test]
 fn i16_only_one_last_loss_reservation_in_either_order() {
     for ids in [[21, 22], [22, 21]] {
         let mut m = sample_mandate();
@@ -1133,7 +1262,8 @@ fn i16_only_one_last_loss_reservation_in_either_order() {
         b.clone().reserve(&m, &c, 600, 20).unwrap();
         b.reserve(&m, &c, 650, 20).unwrap();
         let first = b.clone();
-        c.order = filed(&m, ids[1]);
+        c.producer = actor(21);
+        c.order = order_id(m.facility, digest(&c.producer).unwrap(), [ids[1]; 16]);
         c.cluster = [ids[1]; 32];
         c.groups[0] = c.cluster;
         assert_eq!(b.reserve(&m, &c, 650, 20), Err(R::Limit));
@@ -1378,7 +1508,7 @@ fn i02_compensation_requires_prior_uncertainty_and_an_independent_finding() {
     );
     assert_eq!(p.step(1, 35, ActionV1::Release([10; 32])), Err(R::Evidence));
     p.step(6, 81, ActionV1::Expire).unwrap();
-    let status = p.loan.status(p.original.facility, 81);
+    let status = p.loan.status(p.original.facility, 81).unwrap();
     assert_eq!(status.stage, StageV1::Closed);
     assert_eq!(
         (status.pending_settlements, status.compensated_settlements),
@@ -1414,17 +1544,17 @@ fn i18_arrears_use_the_committed_height_and_remaining_principal() {
     let mut p = Pilot::new(sample_mandate());
     p.release_all();
     let id = p.original.facility;
-    assert_eq!(p.loan.status(id, 150).arrears, 0);
-    assert_eq!(p.loan.status(id, 151).arrears, 800);
+    assert_eq!(p.loan.status(id, 150).unwrap().arrears, 0);
+    assert_eq!(p.loan.status(id, 151).unwrap().arrears, 800);
     p.step(7, 152, ActionV1::Repay(555)).unwrap();
-    let status = p.loan.status(id, 152);
+    let status = p.loan.status(id, 152).unwrap();
     assert_eq!(status.arrears, 245);
     assert_eq!(status.stage, StageV1::Current);
     p.step(1, 153, ActionV1::Workout([77; 32])).unwrap();
-    assert_eq!(p.loan.status(id, 153).arrears, 245);
+    assert_eq!(p.loan.status(id, 153).unwrap().arrears, 245);
     p.step(7, 154, ActionV1::Repay(245)).unwrap();
-    assert_eq!(p.loan.status(id, 154).arrears, 0);
-    assert_eq!(p.loan.status(id, 154).fees_paid, 0);
+    assert_eq!(p.loan.status(id, 154).unwrap().arrears, 0);
+    assert_eq!(p.loan.status(id, 154).unwrap().fees_paid, 0);
 }
 
 fn gauges() -> Pilot {
@@ -1468,7 +1598,7 @@ fn i10_funded_junior_capital_is_spent_once_and_returns_after_issued_principal() 
     p.prove(10, 30);
     p.step(1, 30, ActionV1::Release([10; 32])).unwrap();
     assert_eq!((p.b.totals.issued, p.b.totals.custody), (1800, 160));
-    let released = p.loan.status(p.original.facility, 30);
+    let released = p.loan.status(p.original.facility, 30).unwrap();
     assert_eq!(
         (
             released.protection,
@@ -1537,7 +1667,7 @@ fn i10_funded_junior_capital_is_spent_once_and_returns_after_issued_principal() 
         .step(7, 155, ActionV1::Recover { loss, amount: 300 })
         .unwrap();
     let t = failed.b.totals;
-    let recovered = failed.loan.status(failed.original.facility, 155);
+    let recovered = failed.loan.status(failed.original.facility, 155).unwrap();
     assert_eq!(
         (
             recovered.junior_open,
@@ -1704,6 +1834,8 @@ fn dock_order() -> Pilot {
         inspector: digest(&c.inspector).unwrap(),
         local: digest(&c.buyer).unwrap(),
         common: digest(&m.auditor).unwrap(),
+        foreign: Some(digest(&actor(26)).unwrap()),
+        residual_risk: guidance::SettlementRiskV1::Foreign,
         kind: guidance::SettlementKindV1::Import {
             invoice: 8000,
             substitution: 1000,
@@ -1711,9 +1843,26 @@ fn dock_order() -> Pilot {
             local_currency: [61; 32],
         },
     });
+    for party in [
+        m.appeal.clone(),
+        m.manager.clone(),
+        c.producer.clone(),
+        c.providers[0].clone(),
+    ] {
+        let mut tainted = c.clone();
+        tainted.schedule[0].settlement.as_mut().unwrap().foreign = Some(digest(&party).unwrap());
+        assert_eq!(tainted.validate(&m), Err(R::Conflict));
+    }
     let mut substituted = c.clone();
     substituted.schedule[0].settlement.as_mut().unwrap().common = digest(&actor(29)).unwrap();
     assert_eq!(substituted.validate(&m), Err(R::Evidence));
+    let first = c.schedule[0];
+    for (claim, deadline) in [([99; 32], first.deadline), (first.id, first.deadline - 1)] {
+        let mut substituted = c.clone();
+        let terms = substituted.schedule[0].settlement.as_mut().unwrap();
+        (terms.claim, terms.deadline) = (claim, deadline);
+        assert_eq!(substituted.validate(&m), Err(R::Evidence));
+    }
     p.loan = Loan::open(c, &m, &actor(6), 10).unwrap();
     p.select();
     p.step(1, 20, ActionV1::Reserve).unwrap();
@@ -1749,14 +1898,36 @@ fn pledge(id: u8, unit: u8, amount: u64) -> guidance::SettlementChangeV1 {
 }
 
 #[test]
-fn i13_two_consents_and_separate_coverage_before_the_first_irreversible_transfer() {
+fn i13_three_consents_and_separate_coverage_before_the_first_irreversible_transfer() {
     use guidance::SettlementChangeV1::*;
     let mut p = dock_order();
+    let contract = p.loan.c.schedule[0].settlement.unwrap();
+    let consent = contract.consent().unwrap();
     assert_eq!(p.step(1, 23, ActionV1::Start), Err(R::Pending));
-    assert!(p.step(1, 23, outside(40, Consent)).is_err());
-    p.step(7, 23, outside(40, Consent)).unwrap();
+    assert!(p.step(1, 23, outside(40, consent)).is_err());
+    p.step(7, 23, outside(40, consent)).unwrap();
     assert!(p.step(2, 23, outside(41, pledge(70, 60, 6400))).is_err());
-    p.step(3, 23, outside(42, Consent)).unwrap();
+    p.step(3, 23, outside(42, consent)).unwrap();
+    let mut altered = contract;
+    altered.residual_risk = guidance::SettlementRiskV1::Local;
+    let before = p.clone();
+    assert_eq!(
+        p.step(2, 23, outside(43, pledge(70, 60, 6400))),
+        Err(R::Pending)
+    );
+    assert_eq!(
+        p.step(26, 23, outside(49, altered.consent().unwrap())),
+        Err(R::Evidence)
+    );
+    assert_eq!(p.step(27, 23, outside(49, consent)), Err(R::Unauthorized));
+    assert_eq!(p, before);
+    let observed = p.loan.status(p.original.facility, 23).unwrap().external[0].unwrap();
+    assert_eq!(observed.foreign_consent, Some(false));
+    assert!(!observed.accepted());
+    assert!(!p.loan.parties(&p.original).contains(&actor(26)));
+    p.step(26, 23, outside(49, consent)).unwrap();
+    assert!(p.loan.parties(&p.original).contains(&actor(26)));
+    assert_eq!(p.step(26, 23, outside(50, consent)), Err(R::Duplicate));
     p.step(2, 23, outside(43, pledge(70, 60, 6400))).unwrap();
     p.step(2, 23, outside(44, pledge(72, 61, 12000))).unwrap();
     let before = p.clone();
@@ -1769,12 +1940,28 @@ fn i13_two_consents_and_separate_coverage_before_the_first_irreversible_transfer
     assert_eq!(
         p.loan
             .status(p.original.facility, 24)
+            .unwrap()
             .unresolved_external_claims,
         1
     );
     assert_eq!(
         p.step(1, 25, ActionV1::Start).unwrap(),
         vec![Cash::Pay(actor(8), 400)]
+    );
+    let mut disputed = p.clone();
+    let dispute = |id| ActionV1::Dispute {
+        claim: [id; 32],
+        objection: [59; 32],
+    };
+    assert_eq!(disputed.step(26, 25, dispute(11)), Err(R::Unauthorized));
+    assert_eq!(disputed.step(27, 25, dispute(10)), Err(R::Unauthorized));
+    assert_eq!(disputed, p);
+    disputed.step(26, 25, dispute(10)).unwrap();
+    let held = disputed.loan.status(p.original.facility, 25).unwrap();
+    assert!(held.external[0].unwrap().contested);
+    assert_eq!(
+        disputed.step(1, 30, ActionV1::Release([10; 32])),
+        Err(R::Conflict)
     );
     p.prove(10, 30);
     p.step(1, 30, ActionV1::Release([10; 32])).unwrap();
@@ -1783,9 +1970,19 @@ fn i13_two_consents_and_separate_coverage_before_the_first_irreversible_transfer
     assert_eq!(
         p.loan
             .status(p.original.facility, 30)
+            .unwrap()
             .unresolved_external_claims,
         0
     );
+    let completed = p.loan.status(p.original.facility, 30).unwrap().external[0].unwrap();
+    assert!(completed.accepted() && completed.backed);
+    assert_eq!(completed.finality, Some(FinalityV1::Covered));
+    assert_eq!(
+        completed.disposition,
+        reads::ExternalDispositionV1::Released
+    );
+    assert_eq!(completed.residual_risk, guidance::SettlementRiskV1::Foreign);
+    assert!(!p.loan.parties(&p.original).contains(&actor(26)));
     assert!(p.step(2, 51, outside(49, Cancel)).is_err());
     assert_eq!(p.b.totals.issued, 0);
 }
@@ -1795,7 +1992,7 @@ fn i13_declined_application_cannot_retain_an_external_claim() {
     let mut p = Pilot::new(sample_mandate());
     p.loan = Loan::open(dock_order().loan.c, &p.original, &actor(6), 10).unwrap();
     p.step(6, 11, ActionV1::Decline).unwrap();
-    let status = p.loan.status(p.original.facility, 11);
+    let status = p.loan.status(p.original.facility, 11).unwrap();
     assert_eq!(status.stage, StageV1::Closed);
     assert_eq!(status.unresolved_external_claims, 0);
 }
@@ -1804,8 +2001,11 @@ fn i13_declined_application_cannot_retain_an_external_claim() {
 fn i13_pending_pledge_requires_custodian_reconciliation_before_a_refund() {
     use guidance::SettlementChangeV1::*;
     let mut p = dock_order();
-    p.step(7, 23, outside(40, Consent)).unwrap();
-    p.step(3, 23, outside(42, Consent)).unwrap();
+    let contract = p.loan.c.schedule[0].settlement.unwrap();
+    let consent = contract.consent().unwrap();
+    p.step(7, 23, outside(40, consent)).unwrap();
+    p.step(3, 23, outside(42, consent)).unwrap();
+    p.step(26, 23, outside(48, consent)).unwrap();
     p.step(2, 23, outside(43, pledge(70, 60, 400))).unwrap();
     assert_eq!(p.step(1, 51, ActionV1::Expire), Err(R::Pending));
     assert!(p.step(1, 51, outside(44, Cancel)).is_err());
@@ -1813,9 +2013,17 @@ fn i13_pending_pledge_requires_custodian_reconciliation_before_a_refund() {
     assert!(completion(&cancel));
     assert!(!completion(&outside(46, Finalize)));
     p.step(2, 51, cancel).unwrap();
+    assert!(!p.loan.parties(&p.original).contains(&actor(26)));
+    assert_eq!(
+        p.loan.status(p.original.facility, 51).unwrap().external[0]
+            .unwrap()
+            .disposition,
+        reads::ExternalDispositionV1::Cancelled
+    );
     assert_eq!(
         p.loan
             .status(p.original.facility, 51)
+            .unwrap()
             .unresolved_external_claims,
         0
     );
@@ -1824,6 +2032,7 @@ fn i13_pending_pledge_requires_custodian_reconciliation_before_a_refund() {
     assert_eq!(
         p.loan
             .status(p.original.facility, 81)
+            .unwrap()
             .unresolved_external_claims,
         0
     );
@@ -1939,4 +2148,36 @@ fn i18_advance_roster_binds_amount_order_and_independent_accounts() {
     assert_eq!(c.validate(&m), Err(R::InvalidTerms));
     c.deposits.pop();
     c.validate(&m).unwrap();
+}
+
+#[test]
+fn i18_review_and_first_draw_bound_selection_and_approval() {
+    let mut m = sample_mandate();
+    m.review = 15;
+    assert_eq!(order(&m).validate(&m), Err(R::InvalidTerms));
+    m.review += 1;
+    assert_eq!(order(&m).validate(&m), Ok(()));
+    let mut p = Pilot::new(sample_mandate());
+    let mut quote = p.quote();
+    quote.valid_until = p.loan.c.title_until;
+    p.step(11, 12, ActionV1::Quote(quote)).unwrap();
+    p.step(12, 13, ActionV1::Refuse([21; 32])).unwrap();
+    let last = p.loan.c.schedule[0].earliest;
+    let before = p.clone();
+    assert_eq!(
+        p.step(6, last + 1, ActionV1::Choose(actor(11))),
+        Err(R::Expired)
+    );
+    assert_eq!(p, before);
+    p.step(6, last, ActionV1::Choose(actor(11))).unwrap();
+    let approval = ActionV1::Approve {
+        selection: p.loan.selection().unwrap(),
+        evidence: [25; 32],
+    };
+    let before = p.clone();
+    assert_eq!(p.step(7, last + 1, approval.clone()), Err(R::Expired));
+    assert_eq!(p, before);
+    p.step(7, last, approval).unwrap();
+    p.step(7, last + 1, ActionV1::Expire).unwrap();
+    assert_eq!(p.loan.stage, StageV1::Closed);
 }

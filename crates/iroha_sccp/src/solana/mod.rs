@@ -13,4 +13,5 @@ pub mod member;
 pub mod proof;
 pub mod record;
 pub mod request;
+pub mod route;
 pub mod statement;

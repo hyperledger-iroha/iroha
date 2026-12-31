@@ -41,7 +41,7 @@ fn original_pool_preflight_allocates_nothing_with_every_world_writer_held() {
             });
             sent.send(allocations).unwrap();
         });
-        let result = received.recv_timeout(std::time::Duration::from_secs(5));
+        let result = received.recv_timeout(crate::unit_test_support::HANG_LIMIT);
         // A regression that acquires a writer is allowed to unwind after release,
         // so the failure cannot strand its thread or the rest of the test binary.
         drop(held);

@@ -249,7 +249,7 @@ fn retained_live_actor_delivers_signed_native_ingress() {
     remote_actor.update_topology(UpdateTopology([local_peer].into_iter().collect()));
     local.update_peers_addresses(UpdatePeers(vec![(remote_peer, remote_address)]));
     let outcome = runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::time::timeout(crate::unit_test_support::HANG_LIMIT, async {
             for network in [&local, &remote_actor] {
                 let mut peers = network.online_peers_receiver();
                 while peers.borrow().is_empty() {

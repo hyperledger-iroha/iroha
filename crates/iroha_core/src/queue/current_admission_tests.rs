@@ -48,7 +48,7 @@ fn exact_pending_retry_requires_live_healthy_original_input() {
         scope.spawn(move || {
             let _ = send.send(queue.contains_exact_pending_input(&other, state));
         });
-        let missed = recv.recv_timeout(Duration::from_secs(30));
+        let missed = recv.recv_timeout(crate::unit_test_support::HANG_LIMIT);
         drop(writer.take());
         missed
     });

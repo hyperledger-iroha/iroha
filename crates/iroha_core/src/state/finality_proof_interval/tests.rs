@@ -170,13 +170,16 @@ fn interval_post_read_writer_refusal_retires_response_and_preserves_original_rel
     let (result, expected) = std::thread::scope(|scope| {
         let state = Arc::clone(&state);
         let worker = scope.spawn(move || {
-            if request_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+            if request_rx
+                .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+                .is_err()
+            {
                 return;
             }
             state.with_held_view_publication_for_reader_test(|wait| {
                 held_tx.send(wait).unwrap();
                 // Natural cleanup even if the producer unexpectedly unwinds.
-                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                let _ = release_rx.recv_timeout(crate::unit_test_support::HOLD_LIMIT);
             });
         });
         let mut expected = None;
@@ -187,7 +190,11 @@ fn interval_post_read_writer_refusal_retires_response_and_preserves_original_rel
             None,
             || {
                 request_tx.send(()).unwrap();
-                expected = Some(held_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+                expected = Some(
+                    held_rx
+                        .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+                        .unwrap(),
+                );
             },
         );
         let _ = release_tx.send(());
@@ -329,7 +336,10 @@ fn waiting_interval_repeats_only_a_busy_recheck_and_keeps_its_single_walk() {
         let holder = {
             let state = Arc::clone(&state);
             scope.spawn(move || {
-                if request_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                if request_rx
+                    .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+                    .is_err()
+                {
                     return;
                 }
                 state.with_held_view_publication_for_reader_test(|_| {
@@ -347,7 +357,9 @@ fn waiting_interval_repeats_only_a_busy_recheck_and_keeps_its_single_walk() {
                 Some(&mut waiter),
                 || {
                     request_tx.send(()).unwrap();
-                    held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    held_rx
+                        .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+                        .unwrap();
                 },
             )
         });
@@ -585,10 +597,12 @@ fn ladder_completed_interval_busy_receipt_preserves_original_publisher_release()
             held_state.with_held_view_publication_for_reader_test(|original| {
                 held_tx.send(original).unwrap();
                 // Natural bounded release even if a regression retries the Busy view.
-                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                let _ = release_rx.recv_timeout(crate::unit_test_support::HOLD_LIMIT);
             });
         });
-        let expected = held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let expected = held_rx
+            .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+            .unwrap();
         let result = state.finish_certified_ladder_receipt(
             &owner,
             &interval,
@@ -906,12 +920,15 @@ fn interval_climb_keeps_its_completed_steps_through_a_busy_publication() {
     let (result, expected) = std::thread::scope(|scope| {
         let publisher = Arc::clone(&state);
         let worker = scope.spawn(move || {
-            if request_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+            if request_rx
+                .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+                .is_err()
+            {
                 return;
             }
             publisher.with_held_view_publication_for_reader_test(|wait| {
                 held_tx.send(wait).unwrap();
-                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                let _ = release_rx.recv_timeout(crate::unit_test_support::HOLD_LIMIT);
             });
         });
         let mut expected = None;
@@ -926,7 +943,11 @@ fn interval_climb_keeps_its_completed_steps_through_a_busy_publication() {
             || {
                 if expected.is_none() {
                     request_tx.send(()).unwrap();
-                    expected = Some(held_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+                    expected = Some(
+                        held_rx
+                            .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+                            .unwrap(),
+                    );
                 }
             },
         );
@@ -964,7 +985,10 @@ fn waiting_climb_waits_out_a_busy_step_and_verifies_each_height_once() {
         let holder = {
             let state = Arc::clone(&state);
             scope.spawn(move || {
-                if request_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                if request_rx
+                    .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+                    .is_err()
+                {
                     return;
                 }
                 state.with_held_view_publication_for_reader_test(|_| {
@@ -985,7 +1009,9 @@ fn waiting_climb_waits_out_a_busy_step_and_verifies_each_height_once() {
                 || {
                     if std::mem::take(&mut first) {
                         request_tx.send(()).unwrap();
-                        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        held_rx
+                            .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+                            .unwrap();
                     }
                 },
             )

@@ -35,6 +35,7 @@ can refuse are input boundaries. A failed visit grants no authority to dispatch.
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::pub(super) fn bind_signed_identity(
 -- Rust: crates/iroha_fs/src/unix.rs::pub(super) fn write_atomic_from_staging_observed(
 -- Rust: crates/iroha_fs/src/unix.rs::fn remove_file_native(
+-- Rust: crates/iroha_fs/src/unix.rs::fn unlink_file_native(
 -- Rust: crates/iroha_fs/src/unix.rs::fn publish_new(source: &File, temporary:
 -- Rust: crates/iroha_fs/src/unix.rs::#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 -- Rust: crates/iroha_fs/src/unix.rs::pub(super) fn open_mutable(

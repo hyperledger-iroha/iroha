@@ -170,7 +170,8 @@ the transport never abandons an attempt or starts key generation automatically.
 The generic installed selector now uses one independently signed application release and
 asset-independent enrollment templates. A separate bounded registration source must prove a
 successful direct Global Register under the installed genesis before it can select the exact
-asset, incarnation, scale and consenting reserve. CBSI retains a dedicated
+asset, incarnation, scale and consenting reserve. A release names one enrollment
+issuer for all its session authorities, or one for each of them. BOI retains a dedicated
 deployment authentication adapter. Neither the generic selector nor the operator
 `iroha offline registration-package` command contains a token allowlist or grants enrollment
 from caller-supplied metadata. The package command publishes a fresh immutable source only

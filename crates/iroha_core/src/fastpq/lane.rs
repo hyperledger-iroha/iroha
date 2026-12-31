@@ -1165,7 +1165,7 @@ mod tests {
             None,
             move || Some(Arc::new(Observe(observer))),
         );
-        let observed = tokio::time::timeout(Duration::from_secs(30), async {
+        let observed = tokio::time::timeout(crate::unit_test_support::HANG_LIMIT, async {
             (calls.recv().await, calls.recv().await)
         })
         .await;
@@ -1229,7 +1229,7 @@ mod tests {
             metal_debug_enum: iroha_config::parameters::defaults::zk::fastpq::METAL_DEBUG_ENUM,
         };
         let (handle, task) = start(&cfg).expect("lane starts");
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + crate::unit_test_support::HANG_LIMIT;
         loop {
             if handle.is_ready_for_test() {
                 break;
@@ -1242,7 +1242,7 @@ mod tests {
         }
         let job = sample_job();
         let receipt = try_submit(job).expect("native job queues");
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + crate::unit_test_support::HANG_LIMIT;
         loop {
             if *calls.lock().unwrap() > 0 {
                 break;
@@ -1258,18 +1258,18 @@ mod tests {
             FastpqJobOutcome::Complete(_)
         ));
         shutdown();
-        tokio::time::timeout(Duration::from_secs(1), task)
+        tokio::time::timeout(crate::unit_test_support::HANG_LIMIT, task)
             .await
             .expect("fastpq lane stops after shutdown")
             .expect("fastpq worker joins cleanly");
     }
     #[tokio::test]
     async fn worker_start_does_not_wait_for_backend_initialisation() {
-        use std::time::Instant as StdInstant;
-        use tokio::time::sleep;
         let (_tx, rx) = mpsc::channel::<WorkRequest>(1);
         let ready = Arc::new(AtomicBool::new(false));
-        let started_at = StdInstant::now();
+        let initialised = Arc::new(AtomicBool::new(false));
+        let backend_initialised = Arc::clone(&initialised);
+        let (release, released) = std::sync::mpsc::channel::<()>();
         let task = spawn_worker(
             rx,
             Arc::clone(&ready),
@@ -1277,19 +1277,21 @@ mod tests {
             Arc::new(FastpqLaneGenerationLease { generation: 0 }),
             ShutdownSignal::new(),
             None,
-            || {
-                std::thread::sleep(Duration::from_millis(200));
+            move || {
+                let _ = released.recv_timeout(crate::unit_test_support::HOLD_LIMIT);
+                backend_initialised.store(true, Ordering::Release);
                 None
             },
         );
         assert!(
-            started_at.elapsed() < Duration::from_millis(100),
+            !initialised.load(Ordering::Acquire),
             "worker startup waited for backend initialisation"
         );
         assert!(!ready.load(Ordering::Acquire));
-        sleep(Duration::from_millis(250)).await;
-        assert!(!ready.load(Ordering::Acquire));
+        release.send(()).expect("backend initialisation waits");
         task.await.expect("worker task joins");
+        assert!(initialised.load(Ordering::Acquire));
+        assert!(!ready.load(Ordering::Acquire));
     }
     #[tokio::test]
     async fn new_lane_generation_starts_with_digest_acceleration_disabled() {
@@ -1325,7 +1327,7 @@ mod tests {
             Some(Arc::new(MockEngine { calls: retry_calls }))
         })
         .expect("lane retry registers");
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + crate::unit_test_support::HANG_LIMIT;
         while !retry_handle.is_ready_for_test() {
             assert!(
                 Instant::now() < deadline,
@@ -1334,7 +1336,7 @@ mod tests {
             sleep(Duration::from_millis(10)).await;
         }
         shutdown();
-        tokio::time::timeout(Duration::from_secs(1), retry_task)
+        tokio::time::timeout(crate::unit_test_support::HANG_LIMIT, retry_task)
             .await
             .expect("retried lane observes shutdown")
             .expect("retried worker joins cleanly");
@@ -1351,14 +1353,14 @@ mod tests {
                 Some(Arc::new(MockEngine { calls }))
             })
             .expect("lane registers");
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + crate::unit_test_support::HANG_LIMIT;
         while !handle.is_ready_for_test() {
             assert!(Instant::now() < deadline, "lane did not become ready");
             sleep(Duration::from_millis(10)).await;
         }
 
         external_shutdown.send();
-        tokio::time::timeout(Duration::from_secs(1), task)
+        tokio::time::timeout(crate::unit_test_support::HANG_LIMIT, task)
             .await
             .expect("idle lane exits on node shutdown")
             .expect("worker joins cleanly");
@@ -1392,7 +1394,7 @@ mod tests {
                 None
             })
             .expect("lane registers");
-        tokio::time::timeout(Duration::from_secs(5), started_rx)
+        tokio::time::timeout(crate::unit_test_support::HANG_LIMIT, started_rx)
             .await
             .expect("blocking setup starts without blocking the runtime")
             .expect("blocking setup reports startup");
@@ -1407,7 +1409,7 @@ mod tests {
         release
             .send(())
             .expect("blocking setup remains alive until explicitly released");
-        tokio::time::timeout(Duration::from_secs(1), task)
+        tokio::time::timeout(crate::unit_test_support::HANG_LIMIT, task)
             .await
             .expect("lane exits once blocking setup returns")
             .expect("worker joins cleanly");
@@ -1432,7 +1434,7 @@ mod tests {
                 None
             })
             .expect("lane registers");
-        tokio::time::timeout(Duration::from_secs(5), started_rx)
+        tokio::time::timeout(crate::unit_test_support::HANG_LIMIT, started_rx)
             .await
             .expect("blocking setup starts without blocking the runtime")
             .expect("blocking setup reports startup");
@@ -1448,7 +1450,7 @@ mod tests {
         release
             .send(())
             .expect("blocking setup remains alive until explicitly released");
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + crate::unit_test_support::HANG_LIMIT;
         while lock_global_lane().current.is_some() {
             assert!(
                 Instant::now() < deadline,
@@ -2157,7 +2159,7 @@ mod tests {
         let original_pointer = std::ptr::from_ref(job.source.entry(0).unwrap().effects()) as usize;
         let receipt = handle.submit(job).expect("native source queues");
         let FastpqJobOutcome::Complete(completed) =
-            tokio::time::timeout(Duration::from_secs(30), receipt)
+            tokio::time::timeout(crate::unit_test_support::HANG_LIMIT, receipt)
                 .await
                 .expect("bounded native preparation completes")
                 .unwrap()

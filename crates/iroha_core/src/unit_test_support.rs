@@ -2,6 +2,18 @@
 
 pub(crate) mod archive;
 
+/// How long a test waits for something that must happen before it reports a hang.
+///
+/// The wait only separates "late" from "never": it is not a performance bound, so a loaded
+/// host must not reach it. Assert a bound the code promises with a controlled clock instead.
+pub(crate) const HANG_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// How long a test keeps a lock or a worker held if nobody releases it.
+///
+/// It exceeds [`HANG_LIMIT`], so an observer that wrongly waits for the holder reports the
+/// hang before the holder lets go.
+pub(crate) const HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
+
 use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::{NetworkId, block::BlockHeader};
 
@@ -286,9 +298,11 @@ pub(crate) fn prove_axt_bound_batch_with_tree_bytes(
     binding: &iroha_data_model::nexus::AxtFastpqBinding,
     tree_bytes: usize,
 ) -> Vec<u8> {
-    // A full libtest run can queue many multi-minute debug proofs on the
-    // same process-wide permit. Allow the queue to drain without waiting forever.
+    // The prover has one process-wide permit. A later libtest worker must not
+    // repeatedly beat an older fixture to that permit between busy retries.
+    static FIXTURES: parking_lot::FairMutex<()> = parking_lot::FairMutex::new(());
     try_axt_fixture_proof(
+        &FIXTURES,
         tree_bytes,
         std::time::Duration::from_hours(2),
         |budget, reservation| {
@@ -299,6 +313,7 @@ pub(crate) fn prove_axt_bound_batch_with_tree_bytes(
 }
 
 fn try_axt_fixture_proof(
+    fixtures: &parking_lot::FairMutex<()>,
     tree_bytes: usize,
     wait_limit: std::time::Duration,
     mut produce: impl FnMut(
@@ -308,6 +323,9 @@ fn try_axt_fixture_proof(
 ) -> fastpq_prover::Result<Vec<u8>> {
     use std::time::{Duration, Instant};
 
+    // Wait in arrival order before starting the busy clock or reserving a
+    // tree. Keep the turn across retries if a non-fixture producer is active.
+    let _turn = fixtures.lock();
     let budget = iroha_allocation::AllocationBudget::new(tree_bytes);
     let start = Instant::now();
     let mut delay = Duration::from_millis(10);
@@ -344,9 +362,14 @@ mod tests {
         use fastpq_prover::Error;
         use std::time::Duration;
 
+        let fixtures = parking_lot::FairMutex::new(());
         let mut calls = 0;
-        let result =
-            super::try_axt_fixture_proof(64, Duration::from_secs(60), |budget, reservation| {
+        let result = super::try_axt_fixture_proof(
+            &fixtures,
+            64,
+            Duration::from_secs(60),
+            |budget, reservation| {
+                assert!(fixtures.try_lock().is_none());
                 calls += 1;
                 assert_eq!(budget.reserved_bytes(), 64);
                 assert_eq!(reservation.remaining_bytes(), 64);
@@ -357,15 +380,18 @@ mod tests {
                     2 => Err(Error::AllocationForeignPool),
                     _ => panic!("a non-busy failure must not be retried"),
                 }
-            });
+            },
+        );
         assert!(matches!(result, Err(Error::AllocationForeignPool)));
         assert_eq!(calls, 2);
-        let result = super::try_axt_fixture_proof(64, Duration::ZERO, |_, _| {
+        assert!(fixtures.try_lock().is_some());
+        let result = super::try_axt_fixture_proof(&fixtures, 64, Duration::ZERO, |_, _| {
             calls += 1;
             Err(Error::ProducerBusy)
         });
         assert!(matches!(result, Err(Error::ProducerBusy)));
         assert_eq!(calls, 3);
+        assert!(fixtures.try_lock().is_some());
     }
 
     #[cfg(target_os = "macos")]

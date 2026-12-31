@@ -417,6 +417,7 @@ impl<'a> LaneRounds<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fetch::finish_server;
 
     #[test]
     fn incarnation_prefix_formats_only_the_first_six_bytes() {
@@ -515,7 +516,7 @@ mod tests {
         );
         assert_eq!(details.lanes_error, None);
         assert!(matches!(details.lanes.as_deref(), Some([])));
-        task.abort();
+        finish_server(task, true).await;
     }
 
     fn fixture(rows: &'static str, name: &str) -> &'static str {
@@ -591,7 +592,7 @@ mod tests {
             oversized.lanes_error,
             Some(format!("body exceeds {LANES_BODY_LIMIT} bytes"))
         );
-        task.abort();
+        finish_server(task, true).await;
     }
 
     #[tokio::test]
@@ -650,6 +651,6 @@ mod tests {
         for error in [mismatch.global_error, mismatch.lanes_error] {
             assert_eq!(error.as_deref(), Some("unsupported Sumeragi version 2"));
         }
-        task.abort();
+        finish_server(task, true).await;
     }
 }

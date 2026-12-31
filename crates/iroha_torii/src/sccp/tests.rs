@@ -739,7 +739,7 @@ async fn capabilities_list_paths_profiles_and_limits() {
         &state.view(),
         &budget,
         read::native::SccpNativeReadControl {
-            deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
+            deadline: std::time::Instant::now() + crate::test_utils::HANG_LIMIT,
             stop: &stop,
         },
         iroha_torii_shared::route_catalog::sccp::ROUTES
@@ -1012,7 +1012,7 @@ async fn committee_routes_report_current_records_and_reject_zero_or_absent_gener
         &stx,
         &iroha_allocation::AllocationBudget::new(32_768),
         iroha_core::smartcontracts::isi::sccp::read::native::SccpNativeReadControl {
-            deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
+            deadline: std::time::Instant::now() + crate::test_utils::HANG_LIMIT,
             stop: &std::sync::atomic::AtomicBool::new(false),
         },
         std::iter::empty(),

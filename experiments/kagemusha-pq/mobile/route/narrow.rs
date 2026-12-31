@@ -141,7 +141,7 @@ impl Query {
 // C=T·X·G. Its middle word equals y. Translating the two sides
 // independently by cubics does not disturb that coefficient.
 // Only the two masked sides are sealed, before either evaluation point.
-fn masked(x: &[F], point: &[E; BITS], y: E, pads: &[F; 8]) -> Result<Product> {
+pub(super) fn masked(x: &[F], point: &[E; BITS], y: E, pads: &[F; 8]) -> Result<Product> {
     ensure!(x.len() == LEN, "source length");
     let mut p = Product(vec![E::ZERO; 2 * LEN + 1]);
     for (slot, &c) in p.0[1..=LEN].iter_mut().zip(x) {
@@ -209,9 +209,16 @@ impl Private {
         tape: &Tape,
         secret: &Secret,
         claim: &point::Claim,
+        occupied: usize,
     ) -> Result<Self> {
         let start = Instant::now();
-        let inner = secret.encoded.digest(&secret.salt);
+        let raw = point::support::Support::capture(occupied, &secret.words, &secret.encoded)?;
+        let x = raw.expand(&claim.point, claim.value)?;
+        ensure!(x.0 == secret.encoded.0, "coefficient layout");
+        let inner = secret.inner();
+        secret
+            .source_blind
+            .check(hiding::Role::Source, x.digest(&secret.salt), inner)?;
         ensure!(
             tape.digest == source(inner, &secret.pads),
             "early commitment"
@@ -222,16 +229,38 @@ impl Private {
             point: claim.point,
             y: claim.value,
         };
-        let product = masked(&secret.encoded.0, &s.point, s.y, &secret.pads)?;
+        drop(x);
+        let x = &secret.encoded.0;
+        let product = masked(x, &s.point, s.y, &secret.pads)?;
         let (u, v) = (&product.0[..LEN], &product.0[LEN + 1..]);
         let mut salt = Zeroizing::new([0; 32]);
         getrandom::fill(&mut *salt).map_err(|_| anyhow::anyhow!("late salt entropy"))?;
-        let seal = commit(u, v, &salt)?;
+        let blind = hiding::Blind::sample()?;
+        let seal = blind.seal(hiding::Role::Product, commit(u, v, &salt)?);
         let query = Query::derive(public, &s, seal)?;
         let z = query.endpoints();
         let formed = start.elapsed().as_micros();
+        let check_start = Instant::now();
+        orbit::linear_form::check(&s, z, &query.extra, x, u, v, &secret.pads)?;
+        let check_us = check_start.elapsed().as_micros();
+        eprintln!(
+            "joint_form source_words={} occupied={occupied} terms={} base_coordinates=8 check_us={check_us} public_opening=false",
+            raw.width(),
+            3 * LEN + 8
+        );
+        let begin_fold = Instant::now();
+        let residues = orbit::middle::derive(&raw, &s.point, s.y, &secret.pads, z, &query.extra)?;
+        let fold_us = begin_fold.elapsed().as_micros();
+        drop(raw);
         let before = Instant::now();
-        let residues = query.extra.check(z, secret, &s, u, v)?;
+        let reduced = query.extra.check(z, secret, &s, u, v)?;
+        ensure!(
+            residues.0 == reduced.0,
+            "direct and dense cubic remainders differ"
+        );
+        eprintln!(
+            "middle_fold terms=12 late_reads=0 fold_us={fold_us} dense_match=true public_opening=false"
+        );
         let added_us = before.elapsed().as_micros();
         let start_checks = Instant::now();
         let (direct, reference) = rayon::join(
@@ -243,10 +272,14 @@ impl Private {
         let original_us = start_checks.elapsed().as_micros();
         eprintln!("combined_mask rank=8 recovered=8 individual_checks=9 fixed_points_only=true");
         eprintln!(
+            "block_mask rank=18 direct_rank=26 residual_dimensions=16 joint_dimensions=24 fixed_points_only=true added_wire=0"
+        );
+        eprintln!(
             "quartic_private degree={} axes=22 vectors=3 residues=12 internal_bytes=192 added_wire=0 independent=true check_us={added_us} authentication_pending=true",
             2 * LEN
         );
-        ensure!(commit(u, v, &salt)? == query.seal, "late commitment");
+        blind.check(hiding::Role::Product, commit(u, v, &salt)?, query.seal)?;
+        eprintln!("hidden_seals count=2 bytes=96 private_replay=true public_opening=false");
         eprintln!(
             "narrow_private source={LEN} late={} pads=8 degree={} points=2 joint_cubics=2 form_us={formed} both_checks_us={} authentication_pending=true",
             2 * LEN,
@@ -294,6 +327,7 @@ pub(in crate::recursive::whole) fn layout(
     let zero = b.zero_extension();
     let comp = point.map(|r| b.sub_extension(one, r));
     let mut weights = [[zero; 8]; 2];
+    let mut lanes = [[zero; 3]; 2];
     for (index, t) in z.into_iter().enumerate() {
         let mut power = t;
         let mut g = one;
@@ -322,24 +356,13 @@ pub(in crate::recursive::whole) fn layout(
         }
         let difference = b.sub_extension(rhs, adjustment);
         let remaining = b.scalar_mul_ext(active.target, difference);
-        // The same three residue polynomials supply both original
-        // quadratic reads and the additional quartic read.
-        let [rx, ru, rv] = rows.map(|row| {
-            row[..3]
-                .iter()
-                .rev()
-                .fold(row[3], |acc, &a| b.mul_add_extension(acc, t, a))
-        });
-        let low = b.mul_extension(x, rx);
-        let low = b.sub_extension(low, ru);
-        let lhs = b.mul_add_extension(v, rv, low);
-        b.connect_extension(lhs, remaining);
+        lanes[index] = [x, step, rhs];
         for a in [x, v].into_iter().chain(e).chain([rhs, remaining]) {
             out.extend(a.0);
         }
     }
     let extra = orbit::constrain(
-        b, &mut fs, z, point, y, pads, rows, weights, active, &mut out,
+        b, &mut fs, z, point, y, pads, rows, weights, lanes, active, &mut out,
     );
     guard = b.mul_extension(guard, extra);
     let inv = b.inverse_extension(guard);
@@ -371,7 +394,7 @@ fn late_vectors_and_two_reads() -> Result<()> {
     let s = Statement {
         public: [F::ZERO; P],
         source: a,
-        point: [E::TWO; BITS],
+        point: orbit::block_mask::test_point(),
         y: E::ONE,
     };
     let q = Query::derive(&p, &s, c)?;
@@ -388,6 +411,9 @@ fn late_vectors_and_two_reads() -> Result<()> {
     let pads = [F::ZERO; 8];
     let x = vec![F::ZERO; LEN];
     ensure!(q.check(&x, &u.0, &v.0, &pads).is_err());
+    ensure!(orbit::linear_form::check(&s, q.endpoints(), &q.extra, &x, &u.0, &v.0, &pads).is_err());
+    h.y += E::ONE;
+    ensure!(orbit::linear_form::check(&h, q.endpoints(), &q.extra, &x, &u.0, &v.0, &pads).is_err());
     Ok(())
 }
 

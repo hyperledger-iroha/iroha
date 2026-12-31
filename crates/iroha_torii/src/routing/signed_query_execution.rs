@@ -142,8 +142,10 @@ fn validate_signed_query_context_at(
 fn consume_signed_query_nonce(
     payload: &QueryRequestWithAuthority,
     admission: &SignedQueryAdmission,
+    registered: bool,
+    now_ms: u64,
 ) -> Result<()> {
-    consume_signed_query_replay_key(payload, None, admission)
+    consume_signed_query_replay_key(payload, None, admission, registered, now_ms)
 }
 /// Consume one authenticated internal route-scan replay key.
 ///
@@ -155,13 +157,37 @@ pub fn consume_signed_query_route_scan_nonce(
     payload: &QueryRequestWithAuthority,
     route: RoutingDecision,
     admission: &SignedQueryAdmission,
+    state: &CoreState,
 ) -> Result<()> {
-    consume_signed_query_replay_key(payload, Some(route), admission)
+    consume_signed_query_replay_key(
+        payload,
+        Some(route),
+        admission,
+        state.has_account(&payload.authority),
+        signed_query_now_unix_ms()?,
+    )
+}
+/// How long the nonce of an admitted query must be remembered.
+///
+/// The query expires at a signed time, after which every clock that is less than the accepted
+/// skew behind this one refuses it without the nonce.
+fn signed_query_evidence_lifetime(
+    payload: &QueryRequestWithAuthority,
+    admission: &SignedQueryAdmission,
+    now_ms: u64,
+) -> Duration {
+    let expires_at_ms = payload
+        .creation_time_ms
+        .saturating_add(payload.time_to_live_ms.get());
+    Duration::from_millis(expires_at_ms.saturating_sub(now_ms))
+        .saturating_add(admission.max_clock_skew)
 }
 fn consume_signed_query_replay_key(
     payload: &QueryRequestWithAuthority,
     route: Option<RoutingDecision>,
     admission: &SignedQueryAdmission,
+    registered: bool,
+    now_ms: u64,
 ) -> Result<()> {
     const CLIENT_DOMAIN: &[u8] = b"iroha:torii:signed-query-client-replay:v1\0";
     const ROUTE_DOMAIN: &[u8] = b"iroha:torii:signed-query-route-replay:v1\0";
@@ -215,7 +241,16 @@ fn consume_signed_query_replay_key(
             QueryExecutionFail::CapacityLimit,
         ))
     })?;
-    match admission.replay_cache.check_and_insert_digest(replay_key) {
+    let owner = ReplayOwner::of(&payload.authority, registered).map_err(|_| {
+        Error::from(ValidationFail::QueryFailed(
+            QueryExecutionFail::CapacityLimit,
+        ))
+    })?;
+    match admission.replay_cache.check_and_insert_for(
+        replay_key,
+        owner,
+        signed_query_evidence_lifetime(payload, admission, now_ms),
+    ) {
         Ok(()) => Ok(()),
         Err(ReplayInsertError::Replay) => Err(Error::from(ValidationFail::NotPermitted(
             "signed query nonce already used".to_owned(),
@@ -228,13 +263,18 @@ fn consume_signed_query_replay_key(
 /// Verify and consume one exact-lineage, fresh signed query request.
 ///
 /// Network and time bounds are checked before signature work. The nonce is consumed only after a
-/// valid single-key signature, and before account authorization or query execution.
+/// valid single-key signature, and before account authorization or query execution. `state` only
+/// tells whether the authority is registered: an authority that is not may still read public
+/// data, but all of them share one part of the replay cache.
 pub fn verify_signed_query_request(
     query: SignedQuery,
     admission: &SignedQueryAdmission,
+    state: &CoreState,
 ) -> Result<iroha_data_model::query::QueryRequestWithAuthority> {
     let now_ms = signed_query_now_unix_ms()?;
-    verify_signed_query_request_at(query, admission, now_ms)
+    verify_signed_query_request_at(query, admission, now_ms, |authority| {
+        state.has_account(authority)
+    })
 }
 /// Authenticate a fresh internal fanout route scan without consuming the
 /// client-wide nonce a second time.
@@ -254,9 +294,11 @@ fn verify_signed_query_request_at(
     query: SignedQuery,
     admission: &SignedQueryAdmission,
     now_ms: u64,
+    registered: impl FnOnce(&AccountId) -> bool,
 ) -> Result<iroha_data_model::query::QueryRequestWithAuthority> {
     let payload = authenticate_signed_query_request_at(query, admission, now_ms)?;
-    consume_signed_query_nonce(&payload, admission)?;
+    let registered = registered(&payload.authority);
+    consume_signed_query_nonce(&payload, admission, registered, now_ms)?;
     Ok(payload)
 }
 /// The fixed `NotPermitted` reason for a signed query whose carried `authority_key` is not a
@@ -314,6 +356,21 @@ mod signed_query_verification_tests {
         },
     };
     const NOW_MS: u64 = 1_000_000;
+    /// Verify a query whose authority is registered.
+    fn verify_signed_query_request_at(
+        query: SignedQuery,
+        admission: &SignedQueryAdmission,
+        now_ms: u64,
+    ) -> Result<QueryRequestWithAuthority> {
+        super::verify_signed_query_request_at(query, admission, now_ms, |_| true)
+    }
+    fn consume_route_scan_nonce(
+        payload: &QueryRequestWithAuthority,
+        route: RoutingDecision,
+        admission: &SignedQueryAdmission,
+    ) -> Result<()> {
+        consume_signed_query_replay_key(payload, Some(route), admission, true, NOW_MS)
+    }
     fn network_id(seed: u8) -> NetworkId {
         NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
             Hash::prehashed([seed; Hash::LENGTH]),
@@ -714,7 +771,7 @@ mod signed_query_verification_tests {
             )
             .expect("multisig policy"),
         );
-        let error = consume_signed_query_nonce(&payload, &admission)
+        let error = consume_signed_query_nonce(&payload, &admission, true, NOW_MS)
             .expect_err("only a single-key authority has a replay identity");
         assert!(matches!(
             error,
@@ -740,7 +797,7 @@ mod signed_query_verification_tests {
             NOW_MS,
         )
         .expect("the fanout coordinator consumes the client nonce once");
-        consume_signed_query_route_scan_nonce(&client, first_route, &admission)
+        consume_route_scan_nonce(&client, first_route, &admission)
             .expect("the first authorized route has an independent replay key");
         let second = authenticate_signed_query_request_at(
             fresh_signed_find_abi_version(&signer, network_id, 12),
@@ -748,7 +805,7 @@ mod signed_query_verification_tests {
             NOW_MS,
         )
         .expect("an internal route scan re-authenticates the client signature");
-        consume_signed_query_route_scan_nonce(&second, second_route, &admission)
+        consume_route_scan_nonce(&second, second_route, &admission)
             .expect("one validator may serve a second authorized dataspace");
         let replay = authenticate_signed_query_request_at(
             fresh_signed_find_abi_version(&signer, network_id, 12),
@@ -756,7 +813,7 @@ mod signed_query_verification_tests {
             NOW_MS,
         )
         .expect("the replay remains cryptographically authentic");
-        let error = consume_signed_query_route_scan_nonce(&replay, first_route, &admission)
+        let error = consume_route_scan_nonce(&replay, first_route, &admission)
             .expect_err("the same internal route scan must remain one-shot");
         assert!(format!("{error:?}").contains("nonce already used"));
     }
@@ -798,6 +855,50 @@ mod signed_query_verification_tests {
             Err(error) => error,
         };
         assert!(format!("{error:?}").contains("nonce already used"));
+    }
+    #[test]
+    fn unregistered_authorities_share_one_part_of_the_replay_cache() {
+        let network_id = network_id(0x4b);
+        let admission = admission_with_capacity(
+            network_id,
+            NonZeroUsize::new(4_096).expect("nonzero replay capacity"),
+        );
+        let signer = checked_routing_fixture_keypair(
+            0xf1,
+            Algorithm::Ed25519,
+            "derive signed-query share fixture key",
+        );
+        let mut payload = fresh_signed_find_abi_version(&signer, network_id, 1).payload;
+        let mut consume = |seed: u32, registered| {
+            payload.nonce[..4].copy_from_slice(&seed.to_le_bytes());
+            payload.nonce[31] = 1;
+            consume_signed_query_nonce(&payload, &admission, registered, NOW_MS)
+        };
+        for seed in 0..512 {
+            consume(seed, false).expect("within the shared part");
+        }
+        assert!(matches!(
+            consume(512, false),
+            Err(Error::Query(ValidationFail::QueryFailed(
+                QueryExecutionFail::CapacityLimit
+            )))
+        ));
+        consume(512, true).expect("a registered authority has its own part");
+    }
+    #[test]
+    fn replay_evidence_covers_the_signed_expiry_and_the_clock_skew() {
+        let network_id = network_id(0x4c);
+        let admission = admission_for(network_id);
+        let signer = checked_routing_fixture_keypair(
+            0xf2,
+            Algorithm::Ed25519,
+            "derive signed-query lifetime fixture key",
+        );
+        let payload = signed_find_abi_version(&signer, network_id, NOW_MS, 5_000, 1).payload;
+        let lifetime = |now_ms| signed_query_evidence_lifetime(&payload, &admission, now_ms);
+        assert_eq!(lifetime(NOW_MS), Duration::from_secs(6));
+        assert_eq!(lifetime(NOW_MS + 4_000), Duration::from_secs(2));
+        assert_eq!(lifetime(NOW_MS + 9_000), Duration::from_secs(1));
     }
 }
 /// Immutable ordinary-query execution facts shared by admission and Core.

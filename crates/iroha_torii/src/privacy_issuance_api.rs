@@ -1912,7 +1912,6 @@ mod tests {
             atomic::{AtomicBool, AtomicUsize, Ordering},
             mpsc,
         },
-        time::Duration,
     };
     fn raw(byte: u8) -> [u8; 32] {
         [byte; 32]
@@ -3171,7 +3170,7 @@ iroha_core_privacy::privacy_engines::bootle_lantern::issuer::BootleLanternIssuan
             "request cancellation must not detach capacity from running crypto"
         );
         release_tx.send(()).expect("release blocking operation");
-        let _reacquired = tokio::time::timeout(Duration::from_secs(30), async {
+        let _reacquired = tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
             loop {
                 match admission.try_acquire_global() {
                     Ok(permit) => break permit,

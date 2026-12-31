@@ -138,7 +138,7 @@ fn authenticate_one(
             policy: policy.clone(),
             attestation_root_der,
             installation: selection.installation,
-            enrollment_certificate: selection.enrollment_certificate,
+            enrollment_certificate: *selection.shared_issuer()?,
             service_origin: selected.issuer.as_bytes().to_vec(),
             fi: selected.fi.as_bytes().to_vec(),
             actor,

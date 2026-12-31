@@ -13,17 +13,36 @@ fn account_key(account: &AccountId) -> Result<String> {
     digest(account).map(|id| key("party", id))
 }
 
-// Same canonical digest as at restore. A local allocation refusal must
-// defer the enclosing execution, never decide a rekey or removal.
 fn transaction_key(world: &WorldTransaction<'_, '_>, account: &AccountId) -> Result<String> {
-    let bytes = enc_bounded(account, "economic account", MAX_OPERATION_BYTES)
-        .map_err(|error| transaction_error(world, error, R::InvalidTerms))?;
-    Ok(key("party", iroha_crypto::Hash::new(bytes).into()))
+    account_row(world, "party", account)
 }
 
-/// Never let an unsigned nomination lock another person's account. A motion binds
-/// its actual signer and its occupied seats. A nomination takes effect when a live
-/// facility first relies on the officer, after checking the account still exists.
+// Same canonical digest as at restore. A local allocation refusal must
+// defer the enclosing execution, never decide a rekey or removal.
+pub(super) fn account_row(
+    world: &WorldTransaction<'_, '_>,
+    family: &str,
+    account: &AccountId,
+) -> Result<String> {
+    let bytes = enc_bounded(account, "economic account", MAX_OPERATION_BYTES)
+        .map_err(|error| transaction_error(world, error, R::InvalidTerms))?;
+    Ok(key(family, iroha_crypto::Hash::new(bytes).into()))
+}
+
+/// Whether deleting or replacing the ID of `account` would strand an economic duty or a
+/// vote: [`retained_account`], or a signed acceptance of a motion that can still take effect.
+pub(in crate::smartcontracts::isi) fn kept_account(
+    state: &StateTransaction<'_, '_>,
+    account: &AccountId,
+) -> bool {
+    retained_account(&state.world, account)
+        || office::keeps_nominee(&state.world, account, state.block_unix_timestamp_ms())
+}
+
+/// An open attempt binds its occupied seats and everyone its motion excludes from the
+/// voters: the proposer, incumbents and nominees. Each of them signed for that role, because
+/// no motion opens without the signatures of the people it newly names. Under a new ID an
+/// excluded person could vote on the motion.
 pub(in crate::smartcontracts::isi) fn retained_account(
     world: &WorldTransaction<'_, '_>,
     account: &AccountId,
@@ -40,7 +59,8 @@ pub(in crate::smartcontracts::isi) fn retained_account(
             world.parliament_anonymous_attempts.get(id).is_none_or(|a| {
                 a.attempt().id != *id
                     || matches!(a.proposal(), ProposalKind::EconomicMandate(p)
-                            if p.motion.proposer == *account || a.retains_citizenship_bond(account))
+                            if p.motion.recusals.binary_search(account).is_ok()
+                                || a.retains_citizenship_bond(account))
             })
         })
 }
@@ -59,11 +79,20 @@ impl References {
         Ok(())
     }
 
+    pub(super) fn payout(&mut self, owner: &AccountId) -> Result<()> {
+        self.include(BTreeSet::from([owner.clone()]))
+    }
+
     pub(super) fn book(&mut self, book: &Book, service: bool) -> Result<()> {
         if !is_live(book) && !service {
             return Ok(());
         }
         let m = &book.terms;
+        // Once all ordinary duties end, the credit needs only its original
+        // owner (indexed separately), the vault and the asset definition.
+        if !service && book.live == 0 && book.totals.custody == book.totals.reserved_payouts {
+            return self.include(BTreeSet::from([m.custody()]));
+        }
         let mut accounts: BTreeSet<_> = m.roles().into_iter().cloned().collect();
         accounts.insert(m.custody());
         // The administrator that funded the reserve keeps the refund, even
@@ -211,16 +240,19 @@ mod tests {
             Err(R::Limit)
         );
         assert!(tx.world.economic_records.is_empty());
+        assert!(writes.is_empty() && removes.is_empty());
         let name = account_key(&ALICE_ID).unwrap();
         assert_eq!(transaction_key(&tx.world, &ALICE_ID).unwrap(), name);
         for (old, new) in [(0, 2), (1, 0), (1, 0)] {
+            let mut writes = Vec::new();
+            let mut removes = Vec::new();
             owner(old)
                 .stage(&tx.world, owner(new), &mut writes, &mut removes)
                 .unwrap();
-            for (k, v) in std::mem::take(&mut writes) {
+            for (k, v) in writes {
                 tx.world.economic_records.insert(k, v);
             }
-            for k in std::mem::take(&mut removes) {
+            for k in removes {
                 tx.world.economic_records.remove(k);
             }
             assert!(!retained_account(&tx.world, &BOB_ID));

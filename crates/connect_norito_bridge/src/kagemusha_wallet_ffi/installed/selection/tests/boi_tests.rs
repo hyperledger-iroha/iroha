@@ -11,10 +11,6 @@ impl BoiFixture {
         Self::with_asset_and_mode(asset, SumeragiConsensusMode::Permissioned)
     }
     fn with_asset_and_mode(asset: &str, mode: SumeragiConsensusMode) -> Self {
-        let short_mode = match &mode {
-            SumeragiConsensusMode::Permissioned => "permissioned",
-            SumeragiConsensusMode::Npos => "npos",
-        };
         let mut base = BaseFixture::with_asset_and_mode(asset, mode);
         // Complete public BOI v1 DATA fixture from the maintained Android runtime
         // fixture. Replace its graph selections with this genuine signed genesis and
@@ -78,21 +74,17 @@ impl BoiFixture {
             "balanceScopePolicy",
             Value::String("Global".into()),
         );
-        let native = native_installation_mut(&mut base.app);
-        let mut ledger = native["ledger"].clone();
+        let mut ledger = base.app["ledger"].clone();
         mutate(
             &mut ledger,
             "toriiUrl",
             Value::String("https://taira.sora.org".into()),
         );
         mutate(&mut app, "ledger", ledger);
-        let mut consensus = native["consensus"].clone();
+        let mut consensus = base.app["consensus"].clone();
         // Preserve the maintained BOI v1 renderer grammar while replacing only
-        // its public genesis/roster selections with genuine fixture originals. BOI
-        // signs no finality-verifier pin.
-        object_mut(&mut consensus).remove("finalityVerifierSha256");
+        // its public genesis/roster selections with genuine fixture originals.
         mutate(&mut consensus, "nodeSourceCommit", node_source_commit);
-        mutate(&mut consensus, "mode", Value::String(short_mode.into()));
         for name in [
             "checkpointSha256",
             "checkpointHeight",
@@ -394,20 +386,6 @@ fn boi_node_source_commit_requires_the_maintained_schema_shape() {
 }
 
 #[test]
-fn boi_node_source_commit_does_not_extend_cbsi_consensus() {
-    let mut fixture = BaseFixture::new();
-    fixture.load().unwrap();
-    mutate(
-        native_installation_mut(&mut fixture.app)
-            .get_mut("consensus")
-            .unwrap(),
-        "nodeSourceCommit",
-        Value::String("1".repeat(40)),
-    );
-    assert!(fixture.load().is_err());
-}
-
-#[test]
 fn boi_offline_pin_requires_its_signed_sponsor_object() {
     let fixture = BoiFixture::new();
     let (app, _, runtime) = fixture.originals();
@@ -563,22 +541,14 @@ fn boi_signed_application_refuses_localnet_foreign_asset_routes_and_participants
 fn boi_signature_has_no_foreign_authority_or_key_fallback() {
     let fixture = BoiFixture::new();
     let (app, envelope, runtime) = fixture.originals();
-    for authority in [
-        RuntimeAuthority::CbsiReleaseV1,
-        RuntimeAuthority::ApplicationReleaseV1,
-    ] {
-        assert!(
-            signed_app(
-                &RuntimeTrust {
-                    authority,
-                    key: fixture.0.key.public_key().clone()
-                },
-                &app,
-                &envelope
-            )
-            .is_err()
-        );
-    }
+    assert!(
+        signed_app(
+            &RuntimeTrust::test(fixture.0.key.public_key().clone()),
+            &app,
+            &envelope
+        )
+        .is_err()
+    );
     let foreign = KeyPair::from_seed(vec![88; 32], Algorithm::Ed25519);
     assert!(
         fixture
@@ -1134,7 +1104,7 @@ fn boi_current_runtime_requires_exact_policy_originals_and_core_data_paths() {
     for (name, value) in [
         (
             "schema",
-            Value::String("cbsi.kagemusha.wallet-runtime.v1".into()),
+            Value::String("iroha.kagemusha.wallet-runtime.v1".into()),
         ),
         ("python_path", Value::String("/usr/../python".into())),
         ("openssl_sha256", Value::String("0".repeat(64))),
@@ -1161,6 +1131,100 @@ fn boi_current_runtime_requires_exact_policy_originals_and_core_data_paths() {
             assert!(fixture.load().is_err());
         }
     }
+}
+
+#[test]
+fn boi_runtime_requires_its_policy_preimages_and_their_exact_challenge_lifetime() {
+    for name in ["android", "apple"] {
+        for key in [
+            "app_policy_original_base64",
+            "enrollment_policy_original_base64",
+        ] {
+            let mut fixture = BoiFixture::new();
+            object_mut(object_mut(&mut fixture.0.runtime).get_mut(name).unwrap()).remove(key);
+            assert!(fixture.load().is_err(), "{name}.{key} removed");
+            let mut fixture = BoiFixture::new();
+            let other = if name == "android" {
+                "apple"
+            } else {
+                "android"
+            };
+            let foreign = fixture.0.runtime[other][key].clone();
+            mutate(
+                object_mut(&mut fixture.0.runtime).get_mut(name).unwrap(),
+                key,
+                foreign,
+            );
+            assert!(fixture.load().is_err(), "{name}.{key} rebound");
+        }
+    }
+    // Both policies name 120000 ms. 120001 is within bounds and still differs from them.
+    for lifetime in [0_u64, 120_001, 600_001] {
+        let mut fixture = BoiFixture::new();
+        mutate(
+            &mut fixture.0.runtime,
+            "challenge_lifetime_ms",
+            Value::from(lifetime),
+        );
+        assert!(fixture.load().is_err(), "{lifetime}");
+    }
+}
+
+#[test]
+fn boi_resigned_application_cannot_change_the_genesis_key_network_or_asset_scale() {
+    let fixture = BoiFixture::new();
+    let runtime = fixture.originals().2;
+    let foreign_key = KeyPair::from_seed(vec![0x5a; 32], Algorithm::Ed25519);
+    for (section, name, value) in [
+        (
+            "consensus",
+            "genesisPublicKey",
+            Value::String(foreign_key.public_key().to_string()),
+        ),
+        (
+            "consensus",
+            "genesisBlockHash",
+            Value::String("1f".repeat(32)),
+        ),
+        (
+            "consensus",
+            "signedGenesisSha256",
+            Value::String("1f".repeat(32)),
+        ),
+        ("consensus", "protocolVersion", Value::from(2_u64)),
+        ("digitalShekel", "scale", Value::from(3_u64)),
+    ] {
+        let mut app: Value = norito::json::from_slice(&fixture.originals().0).unwrap();
+        let target = object_mut(&mut app).get_mut(section).unwrap();
+        assert!(object(target).unwrap().contains_key(name), "{name}");
+        mutate(target, name, value);
+        let app = canonical(&app);
+        assert!(
+            fixture
+                .load_originals(&app, &boi_sign(&fixture.0.key, &app), &runtime)
+                .is_err(),
+            "{section}.{name}"
+        );
+    }
+}
+
+#[test]
+fn boi_android_policy_naming_an_unqualified_or_unknown_vendor_adapter_fails_configuration() {
+    // The `huawei` profile ships unqualified until a genuine chain qualifies it; an unknown
+    // adapter is never implemented. Either fails installation before any session or challenge.
+    for adapter in ["huawei", "unknown-vendor"] {
+        let mut roots = google_roots();
+        roots.push(vendor_root(adapter));
+        let mut fixture = BoiFixture::new();
+        fixture.0.set_android_platform(android_platform(roots));
+        assert!(fixture.load().is_err(), "{adapter}");
+    }
+    // The same policy edit with Google roots only is still admitted.
+    let mut fixture = BoiFixture::new();
+    fixture
+        .0
+        .set_android_platform(android_platform(vec![google_roots().remove(1)]));
+    fixture.load().unwrap();
 }
 
 #[test]

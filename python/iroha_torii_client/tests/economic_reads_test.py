@@ -104,7 +104,11 @@ def test_the_fixture_covers_every_method() -> None:
     assert list(_READS) == list(_METHODS)
     covered = {(row["name"], row["identity"]) for row in _FIXTURE["foreign"]}
     expected = {(name, identity) for name in _METHODS for identity in ("network", "subject")}
-    assert covered == expected | {("petition", "case"), ("own_participation", "account")}
+    assert covered == expected | {
+        ("petition", "case"),
+        ("facility", "account"),
+        ("own_participation", "account"),
+    }
 
 
 @pytest.mark.parametrize("name", _METHODS)
@@ -162,11 +166,14 @@ def test_reads_refuse_a_foreign_identity(row: dict[str, str]) -> None:
         read(*args, canonical_auth=_auth())
 
 
-def test_the_own_read_binds_the_signer_of_the_request() -> None:
-    other = next(row for row in _FIXTURE["foreign"] if row["identity"] == "account")
-    read, args, _ = _bound("own_participation", _Response(bytes.fromhex(other["frame_hex"])))
+@pytest.mark.parametrize("name, padding", [("facility", 8), ("own_participation", 0)])
+def test_private_reads_bind_the_signer_of_the_request(name: str, padding: int) -> None:
+    other = next(
+        row for row in _FIXTURE["foreign"] if (row["name"], row["identity"]) == (name, "account")
+    )
+    read, args, _ = _bound(name, _Response(bytes.fromhex(other["frame_hex"])))
     # The account field follows network, height and facility in the payload.
-    start = 40 + 33 + 9 + 65
+    start = 40 + padding + 33 + 9 + 65
     account = decode_account_id_norito(bytes.fromhex(other["frame_hex"])[start + 1 : start + 59])
     literal = encode_i105_account_id(account, _FIXTURE["chain_discriminant"])
     assert literal != _FIXTURE["account_id"]

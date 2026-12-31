@@ -17,7 +17,9 @@ use super::{
     DaSpoolBatchReport, persistence, storage_class_label, taikai, taikai::taikai_ingest,
 };
 use crate::{
-    SharedAppState, panic_recovery,
+    SharedAppState,
+    blocking_lane::BlockingLane,
+    panic_recovery,
     routing::MaybeTelemetry,
     sorafs::api::ResponseError,
     utils::{self, ResponseFormat},
@@ -54,7 +56,6 @@ use iroha_torii_shared::da::sampling::compute_sample_window;
 #[cfg(test)]
 use norito::json::Map;
 use norito::{
-    decode_from_bytes,
     json::{self, JsonSerialize},
     to_bytes,
 };
@@ -75,6 +76,8 @@ const META_DA_REGISTRY_OWNER: &str = "da.registry.owner";
 const RETIRED_TAIKAI_CACHE_HINT_KEY: &str = "taikai.cache_hint";
 const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
 const SECS_PER_MONTH: u64 = 30 * 24 * 60 * 60;
+/// How far a publisher's clock may run ahead of this node's.
+const ISSUE_TIME_SKEW_SECS: u64 = 5 * 60;
 struct FreshReplayReservation {
     cache: Arc<ReplayCache>,
     reservation: Option<ReplayReservation>,
@@ -209,7 +212,7 @@ mod fresh_replay_reservation_tests {
         let (lock, wake) = &*release;
         *lock.lock().expect("release lock") = true;
         wake.notify_all();
-        tokio::time::timeout(Duration::from_secs(2), finished_rx)
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, finished_rx)
             .await
             .expect("worker must finish after release")
             .expect("commit action must signal completion");
@@ -3079,6 +3082,8 @@ fn duplicate_da_ingest_response_from_artifacts(
     );
     Ok(with_status(http_response, StatusCode::ACCEPTED))
 }
+/// Public manifest reads: file reads, a complete decode and the chunk plan.
+static MANIFEST_READ_LANE: BlockingLane = BlockingLane::new(4);
 /// HTTP handler for `/v1/da/manifests/{ticket}`.
 pub async fn handler_get_da_manifest(
     State(app): State<SharedAppState>,
@@ -3100,10 +3105,25 @@ pub async fn handler_get_da_manifest(
         }
     };
     let ticket = StorageTicketId::new(ticket_bytes);
-    let manifest_artifact = match persistence::load_manifest_artifact_from_spool(
-        &app.da_ingest.manifest_store_dir,
-        &ticket,
-    ) {
+    MANIFEST_READ_LANE
+        .run(move || da_manifest_response(&app.da_ingest.manifest_store_dir, &ticket, format))
+        .await
+        .map_err(|err| {
+            ResponseError::from(build_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("DA manifest read failed: {err}"),
+                format,
+            ))
+        })?
+}
+/// Read one stored manifest and describe it with its chunk plan and PDP commitment.
+fn da_manifest_response(
+    spool_dir: &Path,
+    ticket: &StorageTicketId,
+    format: ResponseFormat,
+) -> Result<Response, ResponseError> {
+    let manifest_artifact = match persistence::load_manifest_artifact_from_spool(spool_dir, ticket)
+    {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == ErrorKind::NotFound => {
             return Err(ResponseError::from(build_error_response(
@@ -3121,17 +3141,9 @@ pub async fn handler_get_da_manifest(
         }
     };
     let manifest_bytes = manifest_artifact.bytes.as_slice();
-    let manifest: DaManifestV1 = match decode_from_bytes(manifest_bytes) {
-        Ok(manifest) => manifest,
-        Err(err) => {
-            return Err(ResponseError::from(build_error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("failed to decode stored manifest: {err}"),
-                format,
-            )));
-        }
-    };
-    let plan = match build_plan_from_da_manifest(&manifest) {
+    // Loading decoded and checked these bytes already.
+    let manifest = &manifest_artifact.manifest;
+    let plan = match build_plan_from_da_manifest(manifest) {
         Ok(plan) => plan,
         Err(err) => {
             return Err(ResponseError::from(build_error_response(
@@ -3151,7 +3163,7 @@ pub async fn handler_get_da_manifest(
             )));
         }
     };
-    let manifest_json = match json::to_value(&manifest) {
+    let manifest_json = match json::to_value(manifest) {
         Ok(value) => value,
         Err(err) => {
             return Err(ResponseError::from(build_error_response(
@@ -3184,7 +3196,7 @@ pub async fn handler_get_da_manifest(
     })?;
     let response = utils::respond_value_with_format(&(body), format);
     attach_pdp_commitment_header_from_spool(
-        &app.da_ingest.manifest_store_dir,
+        spool_dir,
         &manifest_artifact,
         &manifest_hash,
         response,
@@ -3984,6 +3996,16 @@ fn resolve_manifest_with_observer(
                 StatusCode::BAD_REQUEST,
                 "caller-supplied Taikai manifest issued_at_unix must be greater than zero"
                     .to_owned(),
+            ));
+        }
+        // Retention starts at the later of both times and storage is reclaimed only after it, so
+        // a time from the far future would hold this node's source budget for good.
+        if supplied_taikai_issued_at_unix
+            .is_some_and(|issued| issued > queued_at_unix.saturating_add(ISSUE_TIME_SKEW_SECS))
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "caller-supplied Taikai manifest issued_at_unix is in the future".to_owned(),
             ));
         }
         let expected_ipa = ipa_commitment_from_chunks(&chunk_commitments)?;

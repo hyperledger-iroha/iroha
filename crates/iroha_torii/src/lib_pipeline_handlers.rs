@@ -2336,10 +2336,14 @@ async fn handler_pipeline_transaction_details(
     if !limits::is_allowed_by_cidr(&headers, Some(remote.ip()), &app.api_rate_limit_bypass_nets) {
         admit_signed_query_preauth(app.as_ref(), &headers, Some(remote.ip())).await?;
     }
-    // Exact network, freshness, signature, and one-shot nonce checks complete before the first
-    // state or Kura access. The signed request itself binds the sole permitted entrypoint hash.
-    let verified =
-        routing::verify_signed_query_request(query, app.signed_query_admission.as_ref())?;
+    // Exact network, freshness, signature, and one-shot nonce checks complete before any state
+    // read beyond the authority's registration. The signed request itself binds the sole
+    // permitted entrypoint hash.
+    let verified = routing::verify_signed_query_request(
+        query,
+        app.signed_query_admission.as_ref(),
+        &app.state,
+    )?;
     let authority = verified.authority().clone();
     let entrypoint_hash = exact_transaction_details_query_hash(&verified)?;
     admit_signed_query_authority(app.as_ref(), &authority).await?;

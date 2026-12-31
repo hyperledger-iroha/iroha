@@ -65,7 +65,7 @@ that workflow for local release verification.
 - Access to the Hyperledger Iroha release signing keys for tagging Swift artifacts.
 
 Authenticated native builds also require `MOBILE_SDK_WALLET_RUNTIME_AUTHORITY`
-to select `boi-taira-v1`, `cbsi-release-v1` or `application-release-v1`, together with
+to select `boi-taira-v1` or `application-release-v1`, together with
 `MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX` containing the independently
 selected, nonzero lowercase 32-byte public signer key. The same pair is embedded
 in every slice and bound into its build evidence; retired authority identifiers
@@ -471,6 +471,14 @@ compares both staged files and actual ZIP payloads against the captured bytes.
 The source inventory, copied payloads and archive are rechecked immediately
 before the existing atomic no-replace package publication. Source/copy mutation
 or later restoration cannot replace the original validated payload.
+
+The Android package owner writes the ZIP in lexical path order, including
+parent directories. It stores the original bytes without recompression, uses
+the ZIP epoch (1980-01-01 00:00:00), and records modes `0700` for directories
+and `0600` for files. The same package label and identical inputs yield the
+same ZIP, manifest and checksum bytes regardless of staging times or time zone.
+This covers the outer package. Each input JAR, AAR and native library still
+requires its own origin and reproducibility checks.
 
 For each Android ELF slice, `scripts/check_mobile_sdk_artifacts.sh` requires the
 current C and wallet JNI inventories, including installation, enrollment,

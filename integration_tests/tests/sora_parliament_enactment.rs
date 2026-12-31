@@ -250,7 +250,8 @@ pub(crate) async fn retain_economic_history(
         )
         .await?;
         assert_eq!(last.height(), tip);
-        assert_eq!(*context.get_or_insert(last.context_id()), last.context_id());
+        let observed = last.context_id();
+        assert_eq!(*context.get_or_insert(observed), observed);
     }
     assert_eq!(network.peers().len(), VALIDATOR_COUNT);
     // Run the offline reader with pins from this fixture, independent of
@@ -356,6 +357,8 @@ pub async fn assert_economic_release_refused(
         let observer = peer_client.client().clone();
         let head =
             read_on_dedicated_thread(move || observer.get_economic_facility(facility)).await?;
+        assert_eq!(&head.account, peer_client.client().account());
+        assert_eq!(head.claimable, 0);
         let observer = peer_client.client().clone();
         let mandate = operation.mandate;
         let origin =

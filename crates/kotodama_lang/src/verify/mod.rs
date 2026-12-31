@@ -1,6 +1,6 @@
 //! Native verification of Kotodama specifications (`specs/kotodama_verification.md`).
 //!
-//! [`verify`] generates every proof obligation of a specified typed program and discharges it with
+//! [`verify`] generates the source obligations of a specified typed program and discharges them with
 //! the proof kernel of [`kotodama_verify`]. Nothing here runs on a node: an artifact is unaffected
 //! by its specification except for the runtime checks a public `requires` names.
 
@@ -141,6 +141,7 @@ pub struct VerificationOptions {
     /// Also render every proved obligation with its certificate as a Lean theorem.
     pub emit_lean: bool,
     /// Also compile the program and compare the emitted bytecode with it (Level 3).
+    /// This requires a compiler session. The typed [`verify`] API reports it as unsupported.
     pub bytecode: bool,
     /// Prove public method contracts from any queued ledger prefix. The separate
     /// snapshot used for executable ledger reads is still nonnegative.
@@ -353,9 +354,31 @@ fn return_feasibility(machine: &mut Machine<'_>, mut limits: Limits) -> ReturnFe
     }
 }
 
-/// Discharge every obligation of a specified program.
+/// Discharge source obligations for an already typed program.
+///
+/// A typed program carries no compiler policy or emitted image. For bytecode comparison or
+/// full coverage, use [`CompilerSession::verify`](crate::session::CompilerSession::verify) or
+/// [`CompilerSession::verify_source_bundle`](crate::session::CompilerSession::verify_source_bundle).
 #[must_use]
 pub fn verify(program: &TypedProgram, options: &VerificationOptions) -> VerificationReport {
+    if options.bytecode {
+        let mut report = VerificationReport::new(program, options.upgrade);
+        let mut unit = UnitReport::new(&report.subject, "coverage");
+        unit.push(report::unsupported(&Unsupported::new(
+            "bytecode comparison requires CompilerSession::verify or CompilerSession::verify_source_bundle",
+        )));
+        report.push(unit);
+        return report;
+    }
+    verify_source_obligations(program, options)
+}
+
+/// First phase for compiler sessions that check their own emitted image before returning.
+#[must_use]
+pub(crate) fn verify_source_obligations(
+    program: &TypedProgram,
+    options: &VerificationOptions,
+) -> VerificationReport {
     let mut report = VerificationReport::new(program, options.upgrade);
     // Library callers can rearrange or replace proofs after verifying a callee.
     // Check the entire chain before any machine can assume an imported clause.

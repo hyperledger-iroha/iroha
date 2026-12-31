@@ -195,7 +195,9 @@ fn file_stores_survive_disk_errors() {
             .status()
             .map_or(0, |status| status.committed_height)
     };
-    wait_until("15 heights", Duration::from_secs(30), || committed() >= 15);
+    wait_until("15 heights", crate::unit_test_support::HANG_LIMIT, || {
+        committed() >= 15
+    });
     assert!(running.handle().halted().is_none());
     drop(work);
     running.shutdown();

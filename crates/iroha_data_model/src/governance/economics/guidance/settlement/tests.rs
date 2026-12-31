@@ -4,6 +4,7 @@ use super::{SettlementChangeV1::*, SettlementKindV1::*, SettlementSourceV1::*, *
 use crate::governance::economics::{frame, read_frame};
 
 const LOCAL: Id = [242; 32];
+const FOREIGN: Id = [241; 32];
 const COMMON: Id = [243; 32];
 const CUSTODIAN: Id = [244; 32];
 const INSPECTOR: Id = [245; 32];
@@ -36,6 +37,8 @@ fn terms(kind: SettlementKindV1) -> SettlementTermsV1 {
         currency: OUTSIDE,
         local: LOCAL,
         common: COMMON,
+        foreign: matches!(kind, Import { .. }).then_some(FOREIGN),
+        residual_risk: SettlementRiskV1::Local,
         inspector: INSPECTOR,
         custodian: CUSTODIAN,
         kind,
@@ -83,8 +86,12 @@ fn approved(kind: SettlementKindV1) -> SettlementV1 {
     let mut b = SettlementV1::new(terms(kind)).unwrap();
     assert!(b.is_empty());
     assert_eq!(b.terms(), &terms(kind));
-    apply(&mut b, LOCAL, Consent);
-    apply(&mut b, COMMON, Consent);
+    let consent = b.terms().consent().unwrap();
+    apply(&mut b, LOCAL, consent);
+    apply(&mut b, COMMON, consent);
+    if b.terms().foreign.is_some() {
+        apply(&mut b, FOREIGN, consent);
+    }
     b
 }
 
@@ -185,18 +192,20 @@ fn i13_four_consent_pairs_still_need_both_distinct_currencies() {
     for local in [false, true] {
         for common in [false, true] {
             let mut b = SettlementV1::new(terms(DOCK)).unwrap();
+            let consent = b.terms().consent().unwrap();
+            apply(&mut b, FOREIGN, consent);
             if common {
-                apply(&mut b, COMMON, Consent);
+                apply(&mut b, COMMON, consent);
             }
             if local {
-                apply(&mut b, LOCAL, Consent);
+                apply(&mut b, LOCAL, consent);
             }
             let shipping = pledge(TITLE, 6400, Final);
             if !(local && common) {
                 refused(&mut b, CUSTODIAN, shipping, R::Pending);
                 continue;
             }
-            refused(&mut b, LOCAL, Consent, R::Duplicate);
+            refused(&mut b, LOCAL, consent, R::Duplicate);
             refused(&mut b, COMMON, shipping, R::Unauthorized);
             apply(&mut b, CUSTODIAN, shipping);
             let view = b.view().unwrap();
@@ -301,9 +310,9 @@ fn i15_fresh_assignment_and_acceptance_compete_in_both_orders() {
         if assigning_first {
             pair.reverse();
         }
-        let [(a, x), (z, y)] = pair;
-        apply(&mut b, a, x);
-        refused(&mut b, z, y, R::Conflict);
+        let [(first_actor, first), (second_actor, second)] = pair;
+        apply(&mut b, first_actor, first);
+        refused(&mut b, second_actor, second, R::Conflict);
         assert_eq!(
             b.view().unwrap().due,
             if assigning_first { 12_000 } else { 1800 }
@@ -410,4 +419,71 @@ fn i15_cap_and_checked_values_prevent_negative_or_overlarge_offsets() {
         };
         assert_eq!(SettlementV1::new(t), Err(R::InvalidTerms));
     }
+}
+
+#[test]
+fn i13_three_distinct_institutions_must_accept_the_same_risk_before_pledging() {
+    let mut contract = terms(DOCK);
+    contract.residual_risk = SettlementRiskV1::Foreign;
+    let consent = contract.consent().unwrap();
+    for mask in 0..8 {
+        let mut book = SettlementV1::new(contract).unwrap();
+        for (bit, party) in [(1, LOCAL), (2, COMMON), (4, FOREIGN)] {
+            if mask & bit != 0 {
+                apply(&mut book, party, consent);
+                refused(&mut book, party, consent, R::Duplicate);
+            }
+        }
+        let view = book.view().unwrap();
+        assert_eq!(view.foreign, Some(mask & 4 != 0));
+        let receipt = pledge(TITLE, 6400, Final);
+        if mask == 7 {
+            apply(&mut book, CUSTODIAN, receipt);
+            let mut replay: SettlementV1 = read_frame(&frame(&book).unwrap()).unwrap();
+            assert_eq!(replay.view(), book.view());
+            replay.terms.residual_risk = SettlementRiskV1::Local;
+            assert_eq!(replay.view(), Err(R::Evidence));
+        } else {
+            refused(&mut book, CUSTODIAN, receipt, R::Pending);
+        }
+    }
+    let mut empty = SettlementV1::new(contract).unwrap();
+    refused(&mut empty, INSPECTOR, consent, R::Unauthorized);
+    refused(&mut empty, CUSTODIAN, consent, R::Unauthorized);
+    refused(
+        &mut empty,
+        FOREIGN,
+        terms(DOCK).consent().unwrap(),
+        R::Evidence,
+    );
+    for foreign in [Some(CUSTODIAN), Some(COMMON), Some(INSPECTOR), Some(LOCAL)] {
+        assert_eq!(
+            SettlementTermsV1 {
+                foreign,
+                ..contract
+            }
+            .validate(),
+            Err(R::Conflict)
+        );
+    }
+    for foreign in [None, Some([0; 32])] {
+        assert_eq!(
+            SettlementTermsV1 {
+                foreign,
+                ..terms(DOCK)
+            }
+            .validate(),
+            Err(R::InvalidTerms)
+        );
+    }
+    assert_eq!(
+        SettlementTermsV1 {
+            residual_risk: SettlementRiskV1::Foreign,
+            ..terms(DESIGN)
+        }
+        .validate(),
+        Err(R::InvalidTerms)
+    );
+    // No foreign invoice and no foreign risk allocation imply no third signature.
+    assert_eq!(approved(DESIGN).view().unwrap().foreign, None);
 }

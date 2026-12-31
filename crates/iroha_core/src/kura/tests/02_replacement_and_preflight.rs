@@ -654,7 +654,7 @@ fn indices<const N: usize>(value: [(u64, u64); N]) -> [BlockIndex; N] {
 }
 
 fn wait_for_block_hash(kura: &Arc<Kura>, height: usize, expected: HashOf<BlockHeader>) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::unit_test_support::HANG_LIMIT;
     let target_index = height
         .checked_sub(1)
         .expect("block height should be non-zero");

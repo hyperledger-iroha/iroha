@@ -284,7 +284,7 @@ fn synchronous_effect_preparation_releases_prefix_while_waiting_for_the_last_ori
     });
     // Record every observation before assertions. Regardless of a channel
     // timeout, release the only external blocker and join the original worker.
-    let started = started_rx.recv_timeout(Duration::from_secs(5));
+    let started = started_rx.recv_timeout(crate::unit_test_support::HANG_LIMIT);
     let early = done_rx.recv_timeout(Duration::from_millis(50));
     macro_rules! free_prefix {
         ($($field:ident: $ty:ty,)*) => { [$(state.$field.try_write().is_some(),)*] };
@@ -294,7 +294,7 @@ fn synchronous_effect_preparation_releases_prefix_while_waiting_for_the_last_ori
     let completed = if early.is_ok() {
         early
     } else {
-        done_rx.recv_timeout(Duration::from_secs(5))
+        done_rx.recv_timeout(crate::unit_test_support::HANG_LIMIT)
     };
     let joined = worker.join();
     assert!(started.is_ok());

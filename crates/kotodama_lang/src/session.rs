@@ -1139,7 +1139,7 @@ impl CompilerSession {
             {
                 return emit(program);
             }
-            let mut report = crate::verify::verify(&program, proof);
+            let mut report = crate::verify::verify_source_obligations(&program, proof);
             if let Some(diagnostics) = crate::verify::diagnostics(&program, &report) {
                 return Err(diagnostics);
             }
@@ -1200,7 +1200,7 @@ impl CompilerSession {
         source_name: Option<&str>,
         options: &VerificationOptions,
     ) -> Result<VerificationReport, DiagnosticBundle> {
-        let mut report = crate::verify::verify(&program, options);
+        let mut report = crate::verify::verify_source_obligations(&program, options);
         if options.bytecode {
             let output = self.build_typed_program_inner(program.clone(), source_name)?;
             crate::verify::validate_bytecode(&program, &output.artifact, options, &mut report);
@@ -1224,7 +1224,7 @@ impl CompilerSession {
         options
             .callees
             .retain(|callee| called.contains(&callee.code_hash));
-        let mut report = crate::verify::verify(&program, &options);
+        let mut report = crate::verify::verify_source_obligations(&program, &options);
         let output = self.build_typed_program_inner(program.clone(), source_name)?;
         if options.bytecode {
             crate::verify::validate_bytecode(&program, &output.artifact, &options, &mut report);

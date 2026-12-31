@@ -592,9 +592,10 @@ ID is 64 lowercase hexadecimal digits.
 | `get_own_economic_participation_wire_v1` | Facility | `OwnParticipationReadV1` |
 
 A response is at most 32 KiB. Before returning it, the client checks the record
-type, checksum, network and requested IDs, and the signing account for the own
-participation read. Keep that last record private. Decode the rest with the
-matching [Rust record](../../crates/iroha_data_model/src/governance/economics/reads.rs).
+type, checksum, network and requested IDs, and the signing account for the
+facility read and the own participation read. Keep these two records private.
+The facility record says how much income the facility holds for that account.
+Decode the records with the matching [Rust record](../../crates/iroha_data_model/src/governance/economics/reads.rs).
 Absence and withholding are part of the record. The reads do not follow
 redirects or retry, and a successful read establishes no financial authority.
 

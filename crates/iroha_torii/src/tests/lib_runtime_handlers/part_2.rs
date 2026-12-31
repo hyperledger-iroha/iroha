@@ -182,13 +182,13 @@ async fn cancelled_transaction_ingress_worker_retains_physical_capacity() {
         },
     ));
     started_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(crate::test_utils::HANG_LIMIT)
         .expect("physical worker started");
     request.abort();
     let _ = request.await;
     let retained_after_cancellation = try_acquire_transaction_ingress_compute(&limiter).is_err();
     release_tx.send(()).expect("release physical worker");
-    let replacement = tokio::time::timeout(Duration::from_secs(5), async {
+    let replacement = tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
         loop {
             if let Ok(permit) = try_acquire_transaction_ingress_compute(&limiter) {
                 break permit;

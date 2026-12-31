@@ -7,7 +7,7 @@
 //! does not submit or confirm those drafts. Every top-level POST request schema
 //! is strict and excludes inline account authority/private-key fields; caller
 //! identity comes only from the verified HTTP signature or witness headers.
-use crate::{JsonBody, NoritoJson, NoritoQuery, SharedAppState};
+use crate::{JsonBody, NoritoJson, NoritoQuery, SharedAppState, blocking_lane::BlockingLane};
 use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
@@ -7192,6 +7192,25 @@ pub async fn handle_health_access_request(
         )],
     )
 }
+/// Reads that copy and hash the complete audit history.
+static AUDIT_READ_LANE: BlockingLane = BlockingLane::new(2);
+/// Answer one read over the complete audit history on a blocking thread.
+async fn answer_audit_read<T>(
+    read: impl FnOnce() -> Result<T, SoracloudError> + Send + 'static,
+) -> Response
+where
+    T: norito::json::JsonSerialize + Send + 'static,
+{
+    let answer = AUDIT_READ_LANE.run(read).await.unwrap_or_else(|error| {
+        Err(SoracloudError::internal(format!(
+            "Soracloud audit read failed: {error}"
+        )))
+    });
+    match answer {
+        Ok(response) => JsonBody(response).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
 pub async fn handle_ciphertext_query(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
@@ -7209,10 +7228,7 @@ pub async fn handle_ciphertext_query(
     {
         return err.into_response();
     }
-    match authoritative_ciphertext_query_response(&app, &(request)) {
-        Ok(response) => JsonBody(response).into_response(),
-        Err(err) => err.into_response(),
-    }
+    answer_audit_read(move || authoritative_ciphertext_query_response(&app, &request)).await
 }
 pub async fn handle_training_job_start(
     State(app): State<SharedAppState>,
@@ -8367,15 +8383,15 @@ pub async fn handle_health_compliance_report(
         },
         None => DEFAULT_HEALTH_COMPLIANCE_LIMIT,
     };
-    match authoritative_health_compliance_report(
-        &app,
-        query.service_name.as_deref(),
-        query.jurisdiction_tag.as_deref(),
-        limit,
-    ) {
-        Ok(response) => JsonBody(response).into_response(),
-        Err(err) => err.into_response(),
-    }
+    answer_audit_read(move || {
+        authoritative_health_compliance_report(
+            &app,
+            query.service_name.as_deref(),
+            query.jurisdiction_tag.as_deref(),
+            limit,
+        )
+    })
+    .await
 }
 #[cfg(test)]
 pub(super) use tests::fixture_service_deploy_audit_event;

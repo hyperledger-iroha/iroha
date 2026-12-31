@@ -22,7 +22,7 @@ fn limits(maximum: usize) -> norito::DecodeLimits {
 }
 
 fn reclaim(pool: &AllocationBudget, retained: usize) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + crate::unit_test_support::HANG_LIMIT;
     while pool.reserved_bytes() != retained {
         assert!(
             std::time::Instant::now() < deadline,

@@ -9,6 +9,9 @@ use PetitionStepV1 as Step;
 pub(super) struct Case {
     filing: FilingV1,
     submitter: AccountId,
+    // Frozen with the private case so restore detects a substituted fee
+    // program, even if both programs have the same owner or control group.
+    fee_sponsor: Option<FeeSponsorProgramRevisionKey>,
     status: PetitionStatusV1,
     interests: BTreeSet<Id>,
     support: BTreeSet<Id>,
@@ -121,6 +124,7 @@ impl CivicStateV1 {
         &mut self,
         signer: &AccountId,
         command: PetitionCommandV1,
+        sponsor: Option<&FeeSponsorProgramRevisionKey>,
     ) -> Result<(PetitionStatusV1, Option<CivicTransferV1>)> {
         let id = command.case;
         let mut row = if let Step::File(filing) = command.step {
@@ -133,7 +137,7 @@ impl CivicStateV1 {
             if self.cases.len() >= MAX_PETITIONS {
                 return Err(Error::Capacity);
             }
-            let row = Case::file(self, signer, id, *filing)?;
+            let row = Case::file(self, signer, id, *filing, sponsor)?;
             for account in [signer, &row.filing.principal] {
                 if self.last_filing.get(account).is_some_and(|prior| {
                     self.height.saturating_sub(*prior) < self.policy.filing_interval
@@ -180,7 +184,13 @@ impl Case {
         }
     }
 
-    fn file(state: &CivicStateV1, signer: &AccountId, case: Id, filing: FilingV1) -> Result<Self> {
+    fn file(
+        state: &CivicStateV1,
+        signer: &AccountId,
+        case: Id,
+        filing: FilingV1,
+        sponsor: Option<&FeeSponsorProgramRevisionKey>,
+    ) -> Result<Self> {
         let principal = state.accredited(&filing.principal)?;
         if filing.case_for(signer, principal, state.height)? != case {
             return Err(Error::Evidence);
@@ -196,7 +206,10 @@ impl Case {
                 return Err(Error::Conflict);
             }
         }
-        for account in [signer, &filing.principal, &filing.speaker] {
+        for account in [signer, &filing.principal, &filing.speaker]
+            .into_iter()
+            .chain(sponsor.map(|key| &key.program_id.sponsor))
+        {
             let group = state.accredited(account)?.holder.group;
             if [&filing.underwriter, &filing.custodian, &filing.attestor]
                 .iter()
@@ -243,6 +256,7 @@ impl Case {
         Ok(Self {
             filing,
             submitter: signer.clone(),
+            fee_sponsor: sponsor.cloned(),
             status,
             interests,
             support: BTreeSet::from([principal.subject]),
@@ -660,7 +674,6 @@ impl Case {
     fn validate_clocks(&self, state: &CivicStateV1) -> Result<()> {
         let s = &self.status;
         let p = &state.policy;
-        let height = state.height;
         let mut deadline = s
             .received
             .checked_add(p.decision_blocks)
@@ -668,7 +681,7 @@ impl Case {
         let mut earliest = s.received;
         for &(at, reason) in &s.deferrals {
             evidence(reason)?;
-            if at < earliest || at > deadline || at > height {
+            if at < earliest || at > deadline || at > state.height {
                 return Err(Error::Evidence);
             }
             earliest = at;
@@ -680,10 +693,11 @@ impl Case {
             evidence(reason)?;
             s.refusal.is_some()
                 && s.appeal_from >= earliest
-                && s.appeal_from <= deadline.min(height)
+                && s.appeal_from <= deadline.min(state.height)
         } else {
             deadline.checked_add(1) == Some(s.appeal_from)
         };
+        let before_appeal = state.height < s.appeal_from;
         if !valid_start
             || s.decision_by != deadline
             || s.appeal_from.checked_add(p.appeal_blocks - 1) != Some(s.appeal_until)
@@ -694,14 +708,14 @@ impl Case {
                     || s.support < s.threshold
                     || by.checked_sub(p.completion_blocks).is_none_or(|at| {
                         at < earliest
-                            || at > height.min(s.review_by)
+                            || at > state.height.min(s.review_by)
                             || (s.appeal.is_some() && at < s.appeal_from)
                     })
             })
             || (s.phase == Phase::Refused && (s.refusal.is_none() || s.reason.is_none()))
             || (s.phase == Phase::Appealed && s.appeal.is_none())
             || s.appeal
-                .is_some_and(|appeal| appeal == [0; 32] || height < s.appeal_from)
+                .is_some_and(|appeal| appeal == [0; 32] || before_appeal)
         {
             return Err(Error::Evidence);
         }
@@ -711,7 +725,7 @@ impl Case {
             || (endorsed
                 && (s.order != Some(s.hearing_order()?)
                     || s.support < s.threshold
-                    || height < s.appeal_from))
+                    || before_appeal))
         {
             return Err(Error::Evidence);
         }
@@ -749,7 +763,17 @@ impl Case {
             }
         }
         let mut speakers = BTreeSet::new();
-        for account in [&f.borrower, &f.principal, &f.speaker, &self.submitter] {
+        if self
+            .fee_sponsor
+            .as_ref()
+            .is_some_and(|key| key.revision == 0)
+        {
+            return Err(Error::Evidence);
+        }
+        for account in [&f.borrower, &f.principal, &f.speaker, &self.submitter]
+            .into_iter()
+            .chain(self.fee_sponsor.as_ref().map(|key| &key.program_id.sponsor))
+        {
             let group = row(account)?.holder.group;
             if interests.contains(&group) {
                 return Err(Error::Conflict);

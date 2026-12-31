@@ -692,6 +692,9 @@ const fn lifecycle_receipt_item(item: AnonymousLifecycleItemV1) -> GovernanceLif
         AnonymousLifecycleItemV1::RejectExhausted { slot } => {
             GovernanceLifecycleItemV1::RejectExhausted { slot }
         }
+        AnonymousLifecycleItemV1::LapseRequest { body } => {
+            GovernanceLifecycleItemV1::LapseRequest { body }
+        }
         AnonymousLifecycleItemV1::CloseInvitations { body, election } => {
             GovernanceLifecycleItemV1::CloseInvitations { body, election }
         }
@@ -974,25 +977,27 @@ fn apply_close(
         .sortition_policy
         .minimum_citizenship_bond
         .clone();
-    let economic = match attempt.proposal() {
-        iroha_data_model::governance::types::ProposalKind::EconomicMandate(proposal) => {
-            Some(proposal.clone())
-        }
-        _ => None,
-    };
-    let mut snapshot = Ok(());
+    let mut unread = None;
     let result = attempt.close_ballot_board(&mut board, &network_id, at, || {
-        let mut candidates = eligible_citizens(&tx.world.citizens, &minimum_bond);
-        if let Some(proposal) = economic {
-            snapshot = crate::governance::economic_authority::filter_candidates(
-                &*tx.world,
-                &proposal,
-                &mut candidates,
-            );
-        }
-        candidates
+        let eligible = eligible_citizens(&tx.world.citizens, &minimum_bond);
+        crate::governance::economic_authority::confirmation_voters(&*tx.world, &id, eligible)
+            .unwrap_or_else(|error| {
+                unread = Some(error);
+                Vec::new()
+            })
     });
-    snapshot.map_err(Error::from)?;
+    // A node that could not read the roll decides nothing. The block is tried again.
+    match unread {
+        Some(crate::execution_attempt::ExecutionAttemptError::Deferred(original)) => {
+            return Err(PassError::Execution(original));
+        }
+        Some(crate::execution_attempt::ExecutionAttemptError::Rejected(_)) => {
+            return Err(PassError::World(
+                "an economic attempt has no earlier assembly",
+            ));
+        }
+        None => {}
+    }
     let (_, closure) = result?;
     let record = board.record();
     rows.admit_item(

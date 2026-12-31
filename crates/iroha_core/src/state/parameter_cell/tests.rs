@@ -3,7 +3,7 @@
 use super::*;
 use crate::{pipeline_gas_policy::StateParameters, test_allocations::allocations_during};
 use iroha_data_model::parameter::{Parameter, Parameters, SumeragiParameter};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 fn fixture() -> String {
     let cell = Cell::new(StateParameters::default());
@@ -16,7 +16,7 @@ fn fixture() -> String {
     json::to_json(&cell).unwrap()
 }
 fn collect(pool: &AllocationBudget) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::unit_test_support::HANG_LIMIT;
     while pool.reserved_bytes() != 0 {
         assert!(
             Instant::now() < deadline,

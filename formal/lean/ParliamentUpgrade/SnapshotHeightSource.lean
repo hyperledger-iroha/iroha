@@ -4,6 +4,7 @@ import ParliamentUpgrade.RestoreSource
 unsigned fields, erasing positions and timestamps. Every realized anchor inspected
 by the native method is represented. The full World gate binds the same attempt
 map to both validation passes, with separate observations for external services. -/
+-- Rust: crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub(super) fn draw(
 -- Rust: crates/iroha_core/src/governance/parliament_anonymous/restore.rs::pub(crate) fn validate_restored_height_v1(
 -- Rust: crates/iroha_core/src/governance/parliament_anonymous/restore.rs::pub(crate) fn validate_restored_retry_v1<
 -- Rust: crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn validate_cut(
@@ -35,13 +36,28 @@ structure Election where
   closed : Option Nat
   deriving Inhabited
 
+/-- Preserve the first assent request's historical count. Its coverage
+belongs to structural validation and has no effect on the height checks. -/
+inductive GenerationStatus
+  | awaitingPulse
+  | capacityEvidence
+  | drawn (atHeight : Nat)
+  | assentAwaitingPulse (eligible : Nat)
+  | assentDrawn (eligible atHeight : Nat)
+  deriving Inhabited
+
 structure Generation where
   requested : Nat
   slot : Nat
-  /-- Present exactly for AnonymousGenerationStatusV1::Drawn. -/
-  drawnAt : Option Nat
+  status : GenerationStatus
   elections : List Election
   deriving Inhabited
+
+/-- The draw accessor is shared by the slot and election pulse checks. -/
+def Generation.drawnAt (g : Generation) : Option Nat :=
+  match g.status with
+  | .drawn h | .assentDrawn _ h => some h
+  | _ => none
 
 structure Body where
   sealedAt : Nat
@@ -56,6 +72,7 @@ inductive Rejection
   | confirmationCapacity (closure : Closure)
   | publicFinding (atHeight : Nat)
   | exhausted (atHeight : Nat)
+  | requestLapsed (atHeight : Nat)
   deriving Inhabited
 
 structure Facts where
@@ -92,7 +109,7 @@ def futureBody (cut : Nat) (b : Body) : Bool :=
 
 def futureRejection (cut : Nat) : Rejection → Bool
   | .ballot c | .confirmationCapacity c => futureClosure cut c
-  | .publicFinding h | .exhausted h => future cut h
+  | .publicFinding h | .exhausted h | .requestLapsed h => future cut h
 
 def validate (cut : Nat) (facts : Facts) (results : List Row) (certificate : Option (List Row)) : Bool :=
   !(facts.qualificationStart.any (future cut) || facts.qualificationEnd.any (future cut) ||
@@ -150,6 +167,8 @@ structure WorldChecks (A : Type) where
   supportedKind : A → Bool
   /-- Mandatory retained-motion, qualification, recusal and predecessor check for economic attempts. -/
   economicAdmission : Nat → List (Nat × A) → A → Bool
+  /-- The proposer's canonical account on an economic attempt, absent for other kinds. -/
+  economicProposer : A → Option Nat
   /-- Selected G3 owner and unrestricted production handlers on this cut. -/
   productionSupport : Bool
   /-- The retry validator observes the exact predecessor in the same immutable map. -/
@@ -167,6 +186,9 @@ structure WorldChecks (A : Type) where
 def tablesAdmitted (w : WorldChecks A) (attempts : List (Nat × A)) : Bool :=
   w.installed.any fun has => (has 0 || attempts.isEmpty) && (has 1 || w.registrations.isEmpty) &&
     (has 2 || w.boards.isEmpty) && (has 3 || w.due.isEmpty) && (has 4 || w.receipts.isEmpty)
+
+def openProposers (w : WorldChecks A) (attempts : List (Nat × A)) : List Nat :=
+  attempts.filterMap fun (_, a) => if w.terminal a then none else w.economicProposer a
 
 def derivedDue (w : WorldChecks A) (attempts : List (Nat × A)) : List (Nat × List Nat) :=
   attempts.filterMap fun (id, a) => if w.terminal a then none else
@@ -210,6 +232,7 @@ def validateWorldCut (cut network : Nat) (heights : A → StoredAttempt) (struct
     (w : WorldChecks A) (attempts : List (Nat × A)) : Bool :=
   let accepted := attempts.flatMap (fun pair => w.accepted pair.2)
   tablesAdmitted w attempts &&
+    decide (openProposers w attempts).Nodup &&
     (attempts.all fun pair => w.economicAdmission network attempts pair.2 &&
       (!w.production pair.2 || (w.supportedKind pair.2 && (w.terminal pair.2 || w.productionSupport)))) &&
     decide (w.due.length ≤ 16) &&

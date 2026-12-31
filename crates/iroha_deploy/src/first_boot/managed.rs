@@ -50,7 +50,7 @@ pub(crate) fn install_managed(
     let crypto = BlsCrypto::new();
     let chain = &configs[0].common.chain;
     let instance = scope
-        .instance_id(&crypto, context.network_id, &chain.to_string())
+        .instance_id(&crypto, context.network_id, chain.as_ref())
         .map_err(|error| eyre!("invalid managed root: {error}"))?;
     let epoch = core_epoch(&context)
         .map_err(|error| eyre!("invalid managed epoch: {error}"))?

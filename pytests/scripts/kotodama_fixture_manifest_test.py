@@ -68,6 +68,19 @@ def test_checked_in_inventory_seals_current_consumers() -> None:
     assert stats.tests == 720
 
 
+def test_compiler_inventory_keeps_both_anchored_spend_cases() -> None:
+    payload = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    compiler, = (
+        row for row in payload["source_files"]
+        if row["path"] == "crates/kotodama_lang/src/compiler.rs"
+    )
+    for name in (
+        "signed_axt_spend_source_emits_the_typed_v1_staging_syscall",
+        "governed_axt_pair_stages_owned_argument_once_only_on_the_selected_profile",
+    ):
+        assert compiler["test_names"].count(name) == 1, name
+
+
 def test_corrupt_fixture_inventory_digest_fails_closed(tmp_path: Path) -> None:
     copied_manifest = _copy_fixture_tree(tmp_path)
     payload = json.loads(copied_manifest.read_text(encoding="utf-8"))

@@ -67,7 +67,7 @@ fn committed_entrypoint_binding_waits_for_complete_publication() {
         drop(publication);
         assert_eq!(during, Err(mpsc::RecvTimeoutError::Timeout));
         assert_eq!(
-            result_rx.recv_timeout(Duration::from_secs(5)),
+            result_rx.recv_timeout(crate::unit_test_support::HANG_LIMIT),
             Ok(Some((height, Some(block))))
         );
     });

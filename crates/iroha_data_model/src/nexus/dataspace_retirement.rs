@@ -356,8 +356,8 @@ mod tests {
     fn request() -> DataSpaceRetirementRequestV1 {
         DataSpaceRetirementRequestV1 {
             version: 1,
-            dataspace_id: DataSpaceId::new(6_983_892_400_042_691_068),
-            alias: "cbsi".into(),
+            dataspace_id: crate::sns::dataspace_id_for_alias("reserve").unwrap(),
+            alias: "reserve".into(),
             owner: owner(),
             expected_ownership_generation: 1,
             lanes: vec![LaneId::new(6)],
@@ -426,7 +426,7 @@ mod tests {
         );
         assert_eq!(
             object.get("dataspace_id").and_then(json::Value::as_u64),
-            Some(6_983_892_400_042_691_068)
+            Some(request.dataspace_id.as_u64())
         );
         let lanes: Vec<_> = object
             .get("lanes")
@@ -441,10 +441,11 @@ mod tests {
 
     #[test]
     fn documented_set_parameter_json_decodes_to_the_request() {
-        // The runbook's `iroha parameter set` stdin shape for Taira's `cbsi` (lane 6).
+        // The `iroha parameter set` stdin shape for one restricted data space on lane 6.
         let owner_json = json::to_json(&owner()).unwrap();
+        let id = request().dataspace_id.as_u64();
         let text = format!(
-            r#"{{"Custom":{{"id":"nexus_dataspace_retirement_v1","payload":{{"version":1,"dataspace_id":6983892400042691068,"alias":"cbsi","owner":{owner_json},"expected_ownership_generation":1,"lanes":[6]}}}}}}"#
+            r#"{{"Custom":{{"id":"nexus_dataspace_retirement_v1","payload":{{"version":1,"dataspace_id":{id},"alias":"reserve","owner":{owner_json},"expected_ownership_generation":1,"lanes":[6]}}}}}}"#
         );
         let crate::parameter::Parameter::Custom(custom) =
             json::from_str::<crate::parameter::Parameter>(&text).unwrap()
@@ -458,7 +459,7 @@ mod tests {
         let record = DataSpaceRetirementsV1::default()
             .with_retirement(RetiredDataSpaceV1 {
                 dataspace_id: request().dataspace_id,
-                alias: "cbsi".into(),
+                alias: "reserve".into(),
                 owner: owner(),
                 ownership_generation: 1,
                 lanes: vec![LaneId::new(6)],
@@ -468,7 +469,7 @@ mod tests {
             .into_custom_parameter()
             .unwrap();
         let expected = format!(
-            r#"{{"retired":[{{"alias":"cbsi","dataspace_id":6983892400042691068,"lanes":[6],"owner":{owner_json},"ownership_generation":1,"retirement_height":12700}}],"version":1}}"#
+            r#"{{"retired":[{{"alias":"reserve","dataspace_id":{id},"lanes":[6],"owner":{owner_json},"ownership_generation":1,"retirement_height":12700}}],"version":1}}"#
         );
         assert_eq!(record.payload().get(), expected.as_str());
     }
@@ -490,7 +491,7 @@ mod tests {
                 ..request()
             },
             DataSpaceRetirementRequestV1 {
-                alias: " cbsi".into(),
+                alias: " reserve".into(),
                 ..request()
             },
             DataSpaceRetirementRequestV1 {

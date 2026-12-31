@@ -45,6 +45,9 @@ impl ExecutionFeeExemption {
 /// Private meter for one admitted signed execution, never caller-supplied costs.
 pub struct ExecutionFeeMeter {
     source: iroha_crypto::HashOf<SignedTransaction>,
+    // Authenticated by fee admission before this meter opens. Never inferred
+    // from the beneficiary, transaction metadata or an instruction argument.
+    sponsor: Option<FeeSponsorProgramRevisionKey>,
     proposal: iroha_crypto::HashOf<iroha_data_model::block::BlockHeader>,
     network: iroha_data_model::NetworkId,
     lane: Option<iroha_model_base::topology::LaneId>,
@@ -148,6 +151,13 @@ impl StateTransaction<'_, '_> {
             instruction_record_gas_cap(self.world.runtime_selection.get(), transaction)?;
         self.execution_fee_meter = Some(ExecutionFeeMeter {
             source: transaction.hash(),
+            sponsor: transaction
+                .fee_payment_intent()
+                .sponsor_program()
+                .filter(|_| !exemption.skips_fee_on_success())
+                .map(|(program, revision)| {
+                    FeeSponsorProgramRevisionKey::new(program.clone(), revision)
+                }),
             proposal: self.curr_block_hash(),
             network: self.network_id,
             lane: self.current_lane_id,
@@ -167,6 +177,23 @@ impl StateTransaction<'_, '_> {
             closed: false,
         });
         Ok(())
+    }
+
+    /// The admitted program paying for this signed body, while it executes.
+    /// The meter can outlive the body for settlement, but later callbacks
+    /// cannot inherit sponsorship. A mismatched source cannot drop a conflict.
+    pub(crate) fn admitted_fee_sponsor(
+        &self,
+    ) -> Result<Option<&FeeSponsorProgramRevisionKey>, ValidationFail> {
+        let Some(meter) = self.execution_fee_meter.as_ref().filter(|m| !m.closed) else {
+            return Ok(None);
+        };
+        if meter.sponsor.is_some() && self.current_tx_hash != Some(meter.source) {
+            return Err(ValidationFail::InternalError(
+                "fee sponsor differs from the executing signed source".into(),
+            ));
+        }
+        Ok(meter.sponsor.as_ref())
     }
 
     /// Reserve write 3 (`specs/account_id_commitment.md` section 7.1) before its record is

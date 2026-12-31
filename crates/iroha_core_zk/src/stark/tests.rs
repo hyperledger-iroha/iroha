@@ -330,12 +330,15 @@ fn air_composition_root_uses_its_own_role_for_every_tree_level() {
     for domain in [1_u64, 2, 16] {
         let values = (0..domain).collect::<Vec<_>>();
         let fields = values.iter().copied().map(Fq::new).collect::<Vec<_>>();
-        let expected =
-            merkle_levels_from_values(&params, &fields, StarkMerkleDomainV1::air_composition())
-                .and_then(|levels| merkle_root_from_levels(&levels))
-                .expect("AIR composition root");
+        let expected = merkle_levels_from_values(
+            &StarkTreeHasherV1::new(&params),
+            &fields,
+            StarkMerkleDomainV1::air_composition(),
+        )
+        .and_then(|levels| merkle_root_from_levels(&levels))
+        .expect("AIR composition root");
         let auxiliary = merkle_levels_from_values(
-            &params,
+            &StarkTreeHasherV1::new(&params),
             &fields,
             StarkMerkleDomainV1::auxiliary_composition(),
         )
@@ -505,11 +508,12 @@ fn six_lane_merkle_paths_bind_tree_role_and_indices() {
     let leaf = Fq::from_canonical_u64(7).expect("canonical leaf");
     let values = [leaf, Fq::zero()];
     let fri_domain = StarkMerkleDomainV1::fri_layer(0).expect("FRI layer");
-    let levels = merkle_levels_from_values(&params, &values, fri_domain).expect("Merkle levels");
+    let levels = merkle_levels_from_values(&StarkTreeHasherV1::new(&params), &values, fri_domain)
+        .expect("Merkle levels");
     let root = merkle_root_from_levels(&levels).expect("Merkle root");
     let canonical_path = merkle_path_from_levels(0, &levels).expect("Merkle path");
     assert!(merkle_verify(
-        &params,
+        &StarkTreeHasherV1::new(&params),
         fri_domain,
         &root,
         leaf,
@@ -517,7 +521,7 @@ fn six_lane_merkle_paths_bind_tree_role_and_indices() {
     ));
     assert!(
         !merkle_verify(
-            &params,
+            &StarkTreeHasherV1::new(&params),
             StarkMerkleDomainV1::air_composition(),
             &root,
             leaf,
@@ -990,12 +994,16 @@ fn binding_air_rejects_sparse_composition_layer_substitution_via_exact_zero_root
         .iter()
         .enumerate()
         .map(|(index, row)| {
-            stark_air_trace_leaf_hash(&params, row, index).expect("hash canonical Binding AIR row")
+            stark_air_trace_leaf_hash(&StarkTreeHasherV1::new(&params), row, index)
+                .expect("hash canonical Binding AIR row")
         })
         .collect::<Vec<_>>();
-    let trace_levels =
-        merkle_levels_from_hashes(&params, trace_leaves, StarkMerkleDomainV1::air_trace())
-            .expect("build Binding trace tree");
+    let trace_levels = merkle_levels_from_hashes(
+        &StarkTreeHasherV1::new(&params),
+        trace_leaves,
+        StarkMerkleDomainV1::air_trace(),
+    )
+    .expect("build Binding trace tree");
     let trace_root = merkle_root_from_levels(&trace_levels).expect("derive Binding trace root");
     let zero_composition_root = stark_constant_field_merkle_root_v1(&params, Fq::zero(), domain)
         .expect("derive exact zero-composition root");
@@ -1006,7 +1014,7 @@ fn binding_air_rejects_sparse_composition_layer_substitution_via_exact_zero_root
             let mut base_values = vec![Fq::zero(); domain];
             base_values[bad_pair * 2] = Fq::one();
             let composition_levels = merkle_levels_from_values(
-                &params,
+                &StarkTreeHasherV1::new(&params),
                 &base_values,
                 StarkMerkleDomainV1::air_composition(),
             )
@@ -1029,7 +1037,7 @@ fn binding_air_rejects_sparse_composition_layer_substitution_via_exact_zero_root
                 .enumerate()
                 .map(|(round, values)| {
                     fri_merkle_levels_from_values(
-                        &params,
+                        &StarkTreeHasherV1::new(&params),
                         values,
                         StarkMerkleDomainV1::fri_layer(round).expect("bounded FRI round"),
                     )
@@ -2579,4 +2587,51 @@ fn composition_producer_retains_input_and_original_self_verifier_refusal() {
         envelope.proof.comp_values.as_ref().unwrap().len(),
         envelope.proof.queries.len()
     );
+}
+
+#[test]
+fn tree_hasher_and_fold_challenges_match_their_one_shot_definitions() {
+    let params = StarkFriParamsV1 {
+        version: 1,
+        n_log2: 3,
+        blowup_log2: 1,
+        fold_arity: 2,
+        queries: 2,
+        merkle_arity: 2,
+        domain_tag: "iroha:test:tree-hasher".to_owned(),
+    };
+    let hasher = StarkTreeHasherV1::new(&params);
+    let (left, right) = ([7_u8; 48], [9_u8; 48]);
+    let roles: [&'static [u8]; 2] = [b"fri-layer", b"air-trace"];
+    let phases: [&'static [u8]; 2] = [b"node", b"fp4-leaf"];
+    // The second pass resumes every known prefix, in an order that differs from the first.
+    for level in [0, 1, u64::MAX, 1, 0] {
+        for (role, phase) in roles
+            .into_iter()
+            .zip(phases)
+            .chain(roles.map(|role| (role, phases[0])))
+        {
+            for (index, counter) in [(0, 0), (5, 3), (u64::MAX, u64::MAX)] {
+                for fields in [&[][..], &[&left[..]], &[&left[..], &right[..]]] {
+                    assert_eq!(
+                        hasher.digest(role, phase, level, index, counter, fields),
+                        stark_digest_v1(&params, role, phase, level, index, counter, fields),
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(hasher.prefixes.borrow().len(), 9);
+
+    let roots = [3_u8, 5]
+        .map(|byte| stark_public_digest_v1(&params, "circuit", &[byte]).expect("test root digest"));
+    let mut challenges = StarkFriChallengesV1::new(&params, "label");
+    // A round of its own, a repetition, another root for the same round, and a skipped round.
+    for (round, root) in [(0, 0), (0, 0), (0, 1), (2, 1), (1, 1), (1, 1), (0, 0)] {
+        assert_eq!(
+            challenges.at(round, &roots[root]),
+            fri_round_challenge(&params, "label", round, &roots[root]),
+        );
+    }
+    assert_eq!(challenges.rounds.len(), 2);
 }

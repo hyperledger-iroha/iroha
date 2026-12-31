@@ -447,7 +447,7 @@ fn create_attempt(
         .map_err(refused)?;
     }
     if matches!(&request.proposal, ProposalKind::EconomicMandate(_))
-        && !crate::governance::economic_authority::qualified(&purpose)
+        && !crate::governance::economic_authority::binds(&purpose)
     {
         return Err(refused(
             "economic mandates require a qualified binding ballot",
@@ -458,10 +458,18 @@ fn create_attempt(
         crate::governance::parliament_anonymous::world_pass::AnonymousPassWorldErrorV1::Execution(original) => attempt_refusal(state, ExecutionAttemptError::Deferred(original)),
         error => refused(format!("admission cap: {error}")),
     })?;
-    if nonterminal_attempts(&state.world.parliament_anonymous_due) >= limit {
-        return Err(refused(format!(
-            "the anonymous Parliament admission cap of {limit} nonterminal attempts is reached"
-        )));
+    let available = crate::governance::economic_authority::slot_limit(&request.proposal, limit);
+    if nonterminal_attempts(&state.world.parliament_anonymous_due) >= available {
+        return Err(refused(if available < limit {
+            format!(
+                "{available} of {limit} anonymous Parliament attempts are open, and the last \
+                 slot is kept for the later stages of motions under way"
+            )
+        } else {
+            format!(
+                "the anonymous Parliament admission cap of {limit} nonterminal attempts is reached"
+            )
+        }));
     }
     let (risk_tier, pipeline) = anonymous_pipeline_v1(&request.proposal);
     let mut policy = frozen_policy(&pipeline, state)?;
@@ -481,6 +489,7 @@ fn create_attempt(
         crate::governance::economic_authority::admit(
             state,
             proposal,
+            request.attempt_sequence,
             &purpose,
             expected_head,
             created_at_ms,
@@ -586,42 +595,55 @@ impl Execute for SubmitAnonymousParliamentTransitionV1 {
             .get(&id)
             .cloned()
             .ok_or_else(|| refused("unknown anonymous Parliament attempt"))?;
-        let snapshot = |state: &StateTransaction<'_, '_>,
+        let eligible = |state: &StateTransaction<'_, '_>,
                         attempt: &AnonymousParliamentAttemptStateV1| {
-            let mut candidates = eligible_citizens(
+            eligible_citizens(
                 &state.world.citizens,
                 &attempt.policy().sortition_policy.minimum_citizenship_bond,
-            );
-            if let ProposalKind::EconomicMandate(proposal) = attempt.proposal() {
-                crate::governance::economic_authority::filter_candidates(
-                    &*state.world,
-                    proposal,
-                    &mut candidates,
-                )?;
-            }
-            Ok::<_, norito::core::DecodeAttemptError>(candidates)
+            )
         };
         let result = match self.transition {
             Transition::EscalateRisk(payload) => attempt.escalate_risk(id, payload.target),
             Transition::CloseQualificationEarly => attempt.close_qualification_early(id, now_ms),
             Transition::RegisterInitialSortition => {
-                let candidates = snapshot(state, &attempt).map_err(|original| {
-                    state.attempt_error_to_instruction_error(
-                        crate::execution_attempt::canonical_decode_attempt_error(original, refused),
-                    )
-                })?;
-                attempt
-                    .register_initial_sortition(id, &network_id, height, now_ms, candidates)
-                    .map(|_| ())
+                let candidates = eligible(state, &attempt);
+                match attempt.economic_proposal().cloned() {
+                    Some(proposal) => {
+                        let voters = crate::governance::economic_authority::voters(
+                            &*state.world,
+                            &attempt,
+                            &proposal,
+                            candidates,
+                        )
+                        .map_err(|error| state.attempt_error_to_instruction_error(error))?;
+                        crate::governance::economic_authority::register_first_draw(
+                            &mut attempt,
+                            &proposal,
+                            height,
+                            now_ms,
+                            &network_id,
+                            voters,
+                        )
+                    }
+                    None => attempt
+                        .register_initial_sortition(id, &network_id, height, now_ms, candidates)
+                        .map(|_| ()),
+                }
             }
             Transition::RegisterSortitionRetry => {
-                let eligible = snapshot(state, &attempt).map_err(|original| {
-                    state.attempt_error_to_instruction_error(
-                        crate::execution_attempt::canonical_decode_attempt_error(original, refused),
+                let mut candidates = eligible(state, &attempt);
+                if let Some(proposal) = attempt.economic_proposal() {
+                    candidates = crate::governance::economic_authority::voters(
+                        &*state.world,
+                        &attempt,
+                        proposal,
+                        candidates,
                     )
-                })?;
+                    .map_err(|error| state.attempt_error_to_instruction_error(error))?
+                    .invited;
+                }
                 attempt
-                    .register_sortition_retry(id, &network_id, height, now_ms, eligible)
+                    .register_sortition_retry(id, &network_id, height, now_ms, candidates)
                     .map(|_| ())
             }
             Transition::RecordInvitationResponse(payload) => attempt

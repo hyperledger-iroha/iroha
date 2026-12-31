@@ -1038,7 +1038,7 @@ fn published_canonical_poison_already_closes_native_admission() {
             &Error::CanonicalStoragePoisoned,
         );
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::unit_test_support::HANG_LIMIT;
     while !kura
         .canonical_poison_paused_after_latch
         .load(Ordering::Acquire)

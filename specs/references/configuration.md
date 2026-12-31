@@ -143,16 +143,20 @@ Defaults first: configuration values are curated for typical Iroha blockchain de
   rejected during configuration parsing. The default trusts only
   `127.0.0.1/32` and `::1/128`. When a request arrives through a configured
   trusted proxy, this policy is evaluated against Torii's validated effective
-  client address.
+  client address. A request that carries `X-Forwarded-For` from any other peer
+  is relayed for an unknown caller and is refused.
 - `torii.transport.trusted_proxy_cidrs`: Explicit proxy transport hosts
   (`/32` for IPv4 or `/128` for IPv6) whose
   `X-Forwarded-For` chain Torii may use for client-IP rate limits and CIDR
   policy. Network-wide and wildcard trust ranges are rejected during
   configuration parsing. A trusted proxy must overwrite the header or append
-  its observed source address. Torii walks the chain from the transport side,
-  ignores any attacker-selected prefix before the first untrusted address,
-  rejects malformed or longer-than-32-hop chains, and never accepts the
-  internal `x-iroha-remote-addr` header from the network.
+  its observed source address. Torii walks the chain from the transport side
+  and stops at the first untrusted address, so it never reads an
+  attacker-selected prefix. It refuses a request with `400`
+  `forwarded_for_invalid` when it meets a malformed address, or more than 32
+  hops, before an untrusted one, and it never accepts the internal
+  `x-iroha-remote-addr` header from the network. IPv4-mapped IPv6 addresses
+  follow the policy of their IPv4 address.
 - `[torii.transport.http]`: HTTP/1 socket and request-head limits enforced
   before request middleware. `max_connections` defaults to `1024`, while
   `max_connections_per_ip` defaults to `64` and cannot exceed the global

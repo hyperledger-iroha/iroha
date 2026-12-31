@@ -1,4 +1,4 @@
-//! Base58 text of Solana's 32-byte values: accounts, hashes and mints.
+//! Base58 text of Solana's accounts, hashes and transaction ids.
 
 /// Digits of Solana's base58, without `0`, `O`, `I` and `l`.
 const DIGITS: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -7,11 +7,12 @@ const MAX_DIGITS: usize = 44;
 
 /// The base58 text of `value`. Every leading zero byte is one leading `1`.
 #[must_use]
-pub fn encode(value: &[u8; 32]) -> String {
+pub fn encode<const N: usize>(value: &[u8; N]) -> String {
     let zeros = value.iter().take_while(|byte| **byte == 0).count();
-    let mut digits = Vec::with_capacity(MAX_DIGITS);
+    // A digit holds more than 5.8 bits.
+    let mut digits = Vec::with_capacity(N * 7 / 5);
     let mut rest = *value;
-    while rest != [0; 32] {
+    while rest != [0; N] {
         let remainder = rest.iter_mut().fold(0_u32, |remainder, byte| {
             let current = (remainder << 8) | u32::from(*byte);
             *byte = u8::try_from(current / 58).expect("a remainder is below 58");

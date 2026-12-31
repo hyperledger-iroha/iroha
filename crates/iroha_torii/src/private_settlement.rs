@@ -519,7 +519,7 @@ mod runtime_startup_tests {
                     let _ = tx.send(result);
                 });
                 assert_eq!(
-                    rx.recv_timeout(std::time::Duration::from_secs(5)),
+                    rx.recv_timeout(crate::test_utils::HANG_LIMIT),
                     Ok(Ok((expected, 0)))
                 );
             });
@@ -547,7 +547,7 @@ mod runtime_startup_tests {
                 scope.spawn(move || {
                     let _ = tx.send(reconcile_private_settlement_page_v1(store, state, None));
                 });
-                assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(Ok(None)));
+                assert_eq!(rx.recv_timeout(crate::test_utils::HANG_LIMIT), Ok(Ok(None)));
             });
         });
     }

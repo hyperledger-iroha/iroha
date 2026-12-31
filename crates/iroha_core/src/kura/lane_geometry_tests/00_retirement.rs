@@ -43,7 +43,7 @@ fn geometry_fixture_blocks(
     )
 }
 fn wait_for_total_usage_scan_pause(kura: &Kura) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::unit_test_support::HANG_LIMIT;
     while !kura.total_disk_usage_scan_paused_for_tests() {
         if Instant::now() >= deadline {
             kura.resume_total_disk_usage_scan_for_tests();

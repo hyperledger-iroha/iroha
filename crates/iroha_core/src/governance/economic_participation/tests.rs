@@ -11,6 +11,7 @@ use norito::{json, json::Value};
 
 mod deadline;
 mod maturity;
+mod sponsor;
 
 fn civic_example(id: &str) -> Value {
     let examples: Value = norito::json::from_str(include_str!(concat!(
@@ -847,6 +848,90 @@ fn reverse_references_survive_restart_and_end_with_their_obligations() {
 }
 
 #[test]
+fn i12_service_draws_shift_bank_representation_when_only_available_citizens_enroll() {
+    // Fix the sample and tolerance before the draws. A quarter seat is more
+    // than six standard errors for either five-seat sample without replacement.
+    const DRAWS: u64 = 512;
+    const TOLERANCE: u64 = DRAWS / 4;
+    let cases: Value = norito::json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/governance/parliament_economics_v1.json"
+    )))
+    .unwrap();
+    let given = &cases["I12"]["given"];
+    let expected = &cases["I12"]["expect"];
+    let count = |key: &str| usize::try_from(given[key].as_u64().unwrap()).unwrap();
+    let bank = count("bank_available");
+    let available = bank + count("others_available");
+    let seats = count("seats");
+    assert_eq!(
+        (count("citizens"), bank, available, seats),
+        (100, 20, 25, 5)
+    );
+
+    let mut policy = rules();
+    let terms = policy.experiment.as_mut().unwrap();
+    terms.invitations = u16::try_from(seats).unwrap();
+    terms.alternates = 0;
+    let slot = terms.slot;
+    let mut full = CivicStateV1::new(policy).unwrap();
+    let funder = account(10);
+    accredit(&mut full, authorization(10));
+    let citizens: Vec<_> = (0..count("citizens"))
+        .map(|i| {
+            let id = u8::try_from(20 + i).unwrap();
+            accredit(&mut full, authorization(id));
+            account(id)
+        })
+        .collect();
+    full.apply(&funder, 2, Act::Service(Service::Fund)).unwrap();
+    for member in &citizens[..available] {
+        full.apply(member, 3, Act::Service(Service::Enroll))
+            .unwrap();
+    }
+    let restricted = full.clone();
+    for member in &citizens[available..] {
+        full.apply(member, 3, Act::Service(Service::Enroll))
+            .unwrap();
+    }
+
+    let employees: BTreeSet<_> = citizens[..bank].iter().collect();
+    for (roster, target) in [
+        (full, "expected_bank_full"),
+        (restricted, "expected_bank_available"),
+    ] {
+        let mut total = 0u64;
+        let mut counts = BTreeSet::new();
+        for index in 0..DRAWS {
+            // Pair both populations on the same deterministic pulse outputs.
+            let mut sample = roster.clone();
+            let seed = digest(&([12_u8; 32], index)).unwrap();
+            sample.draw(&network(), slot, seed, slot).unwrap();
+            sample.apply(&funder, slot, Act::RecordDraw).unwrap();
+            let invited: BTreeSet<_> = citizens
+                .iter()
+                .filter(|id| sample.service_invitation(id).is_some())
+                .collect();
+            assert_eq!(invited.len(), seats);
+            assert!(
+                invited
+                    .iter()
+                    .all(|id| roster.trial.enrolled.contains_key(*id))
+            );
+            let bank_seats = invited.intersection(&employees).count();
+            total += u64::try_from(bank_seats).unwrap();
+            counts.insert(bank_seats);
+        }
+        assert!(counts.len() > 1, "invariant draw count for {target}");
+        let mean = expected[target].as_u64().unwrap();
+        assert!(
+            total.abs_diff(DRAWS * mean) <= TOLERANCE,
+            "{target}: {total} bank seats across {DRAWS} draws"
+        );
+    }
+}
+
+#[test]
 fn c1_i12_subscription_has_no_nomination_power_and_substitution_preserves_tenure() {
     let example = civic_example("C1");
     let g = &example["given"];
@@ -1214,6 +1299,9 @@ fn c2_last_boat_replacement_never_changes_the_original_denominator() {
             alternate_cost += cost.transfer.unwrap().amount;
             if leave_early && advisory && alternate_cost == 22 {
                 s.apply(member, 22, tx(Service::Leave(false))).unwrap();
+            } else {
+                s.apply(&account(2), 22, tx(Service::Complete(member.clone())))
+                    .unwrap();
             }
         }
         let substitutes = volunteers
@@ -1246,7 +1334,18 @@ fn c2_last_boat_replacement_never_changes_the_original_denominator() {
             totals.prepaid.paid + totals.ordinary.paid + balance + alternate_cost,
             132
         );
-        assert_eq!(totals.alternate_paid, (substitutes >= 2).then_some(44));
+        assert_eq!(
+            totals.alternates,
+            (substitutes >= 2).then_some(CohortV1 {
+                invited: 2,
+                available: 2,
+                attended: 2,
+                departed: 1,
+                completed: 1,
+                paid: 44,
+                ..Default::default()
+            })
+        );
         assert_eq!(totals.before_seal, u16::from(leave_early));
         assert_eq!(totals.after_seal, u16::from(advisory));
         actual.push(json!({
@@ -1257,7 +1356,7 @@ fn c2_last_boat_replacement_never_changes_the_original_denominator() {
             "after_seal": (totals.after_seal),
             "prepaid_cost": (totals.prepaid.paid),
             "ordinary_cost": (totals.ordinary.paid),
-            "published_alternate_cost": (totals.alternate_paid),
+            "published_alternate_cost": (totals.alternates.map(|group| group.paid)),
             "refund": (refund.transfer.unwrap().amount),
         }));
         assert_eq!(s.escrow_balance(), Ok(0));
@@ -1271,6 +1370,75 @@ fn c2_last_boat_replacement_never_changes_the_original_denominator() {
         assert_eq!(restart(&s).participation_report_at(34), Ok(totals));
     }
     assert_eq!(Value::Array(actual), example["expect"]);
+}
+
+#[test]
+fn c2_alternate_publication_counts_actual_invitations_and_survives_purge() {
+    let mut policy = rules();
+    let terms = policy.experiment.as_mut().unwrap();
+    terms.invitations = 6;
+    terms.alternates = 4;
+    terms.cohort_floor = 3;
+    let mut s = CivicStateV1::new(policy).unwrap();
+    let funder = account(10);
+    accredit(&mut s, authorization(10));
+    let volunteers: Vec<_> = (20..30)
+        .map(|id| {
+            accredit(&mut s, authorization(id));
+            account(id)
+        })
+        .collect();
+    let tx = Act::Service;
+    s.apply(&funder, 2, tx(Service::Fund)).unwrap();
+    for member in &volunteers {
+        s.apply(member, 3, tx(Service::Enroll)).unwrap();
+    }
+    s.draw(&network(), 19, [9; 32], 19).unwrap();
+    let ordinary = volunteers
+        .iter()
+        .find(|id| s.service_invitation(id) == Some((false, false)))
+        .unwrap();
+    s.apply(ordinary, 19, tx(Service::Decline)).unwrap();
+    let first = volunteers
+        .iter()
+        .find(|id| s.service_invitation(id) == Some((false, true)))
+        .unwrap();
+    s.apply(first, 19, tx(Service::Decline)).unwrap();
+    let hidden = s.participation_report_at(32).unwrap();
+    assert_eq!((hidden.before_seal, hidden.alternates), (2, None));
+    let mut quiet = s.clone();
+    quiet.apply(&funder, 34, tx(Service::Purge)).unwrap();
+    assert_eq!(restart(&quiet).participation_report_at(34), Ok(hidden));
+
+    // The second alternate leaves a question open. The third never responds.
+    // The fourth remains on standby and never enters a published denominator.
+    let second = volunteers
+        .iter()
+        .find(|id| *id != first && s.service_invitation(id) == Some((false, true)))
+        .unwrap();
+    s.apply(second, 20, tx(Service::Available)).unwrap();
+    s.apply(second, 20, tx(Service::Leave(true))).unwrap();
+    let visible = s.participation_report_at(32).unwrap();
+    assert_eq!(visible.prepaid, hidden.prepaid);
+    assert_eq!(visible.ordinary, hidden.ordinary);
+    assert_eq!(
+        visible.alternates,
+        Some(CohortV1 {
+            invited: 3,
+            available: 1,
+            declined: 1,
+            departed: 1,
+            unanswered: 1,
+            ..Default::default()
+        })
+    );
+    s.apply(&funder, 34, tx(Service::Purge)).unwrap();
+    assert!(
+        volunteers
+            .iter()
+            .all(|id| s.service_invitation(id).is_none())
+    );
+    assert_eq!(restart(&s).participation_report_at(34), Ok(visible));
 }
 
 #[test]

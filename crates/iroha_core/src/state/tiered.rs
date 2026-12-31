@@ -6298,7 +6298,7 @@ mod tests {
     }
 
     fn wait_snapshot_worker_idle(worker: &super::super::TieredSnapshotWorker) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + crate::unit_test_support::HANG_LIMIT;
         let mut pending = worker.inner.pending.lock();
         while pending.payload.is_some() || pending.processing {
             assert!(
@@ -6347,7 +6347,7 @@ mod tests {
         let blocked_backend = backend.lock();
         assert!(worker.schedule(payload(&a, 1_u8)).is_ok());
         {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let deadline = std::time::Instant::now() + crate::unit_test_support::HANG_LIMIT;
             let mut pending = worker.inner.pending.lock();
             while !pending.processing {
                 assert!(
@@ -6372,7 +6372,7 @@ mod tests {
                 done_tx.send(()).unwrap();
             });
             entered_rx
-                .recv_timeout(std::time::Duration::from_secs(10))
+                .recv_timeout(crate::unit_test_support::HANG_LIMIT)
                 .unwrap();
             assert!(matches!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
             {
@@ -6388,7 +6388,7 @@ mod tests {
             }
             drop(blocked_backend);
             done_rx
-                .recv_timeout(std::time::Duration::from_secs(10))
+                .recv_timeout(crate::unit_test_support::HANG_LIMIT)
                 .unwrap();
         });
         wait_snapshot_worker_idle(&worker);

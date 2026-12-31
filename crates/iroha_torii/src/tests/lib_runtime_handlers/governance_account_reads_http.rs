@@ -1292,8 +1292,17 @@ mod governance_account_reads_http {
                         network,
                         height,
                         facility: subject,
+                        account: id(&civic.ann),
                         head: None,
+                        claimable: 0,
                     })
+                );
+                // A signer cannot request another account's income.
+                let invalid = format!("{uri}?account=another");
+                let headers = civic.sign_request(&invalid, &id(&civic.ann), &civic.ann);
+                assert_eq!(
+                    civic.send_headers(&invalid, headers).await.0,
+                    StatusCode::BAD_REQUEST
                 );
             } else if resource == "mandates" {
                 assert_eq!(

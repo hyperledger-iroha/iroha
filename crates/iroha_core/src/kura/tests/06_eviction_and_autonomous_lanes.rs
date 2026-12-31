@@ -84,6 +84,8 @@ fn deep_history_get_block_uses_cached_bytes() {
     let heights: Vec<_> = (1..=BLOCK_COUNT)
         .map(|height| NonZeroUsize::new(height).expect("nonzero height"))
         .collect();
+    // Every body older than the cache is decoded on each read, always with the store released.
+    let decodes_before = FRAME_DECODES_OUTSIDE_STORE_LOCK.get();
     for _ in 0..3 {
         for (idx, height) in heights.iter().enumerate() {
             let block = kura
@@ -93,6 +95,8 @@ fn deep_history_get_block_uses_cached_bytes() {
             assert_eq!(block.hash(), expected_hashes[idx]);
         }
     }
+    let decodes = FRAME_DECODES_OUTSIDE_STORE_LOCK.get() - decodes_before;
+    assert!(decodes >= 3 * (BLOCK_COUNT - 4), "{decodes} cold reads");
     let store_guard = kura.block_store.lock();
     let mirror = store_guard
         .data_mmap

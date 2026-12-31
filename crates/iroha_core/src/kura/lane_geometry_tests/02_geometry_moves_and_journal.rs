@@ -445,7 +445,7 @@ fn reference_publication_does_not_lock_canonical_block_store() {
         });
         let resume_guard =
             GeometryReferenceResumeGuard(&kura.geometry_reference_publication_paused);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::unit_test_support::HANG_LIMIT;
         while !kura
             .geometry_reference_publication_paused
             .load(std::sync::atomic::Ordering::Acquire)
@@ -511,7 +511,7 @@ fn lane_geometry_recovery_holds_sidecar_lock() {
             .spawn(|| kura.recover_lane_geometry_journal(&initial, &incarnations, &activations));
         let resume_guard =
             GeometryReferenceResumeGuard(&kura.geometry_reference_publication_paused);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::unit_test_support::HANG_LIMIT;
         while !kura
             .geometry_reference_publication_paused
             .load(std::sync::atomic::Ordering::Acquire)
@@ -849,7 +849,7 @@ fn journal_publication_forces_a_paused_usage_scan_to_retry_exactly() {
     );
     kura.resume_total_disk_usage_scan_for_tests();
     let refreshed = scan_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(crate::unit_test_support::HANG_LIMIT)
         .expect("paused usage scan must finish after release")
         .expect("retried usage scan succeeds");
     scan.join().expect("join paused usage scan");

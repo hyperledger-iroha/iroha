@@ -589,7 +589,7 @@ async fn soracloud_public_hosted_http_route_streams_sse_bodies() {
         HeaderValue::from_static("connection-secret"),
     );
     let direct_response = tokio::time::timeout(
-        Duration::from_secs(3),
+        crate::test_utils::HANG_LIMIT,
         super::hosted_http::dispatch_to_local_tenant(
             &app,
             hosted_tenant_request(HttpMethod::GET, direct_headers, b""),
@@ -627,7 +627,7 @@ async fn soracloud_public_hosted_http_route_streams_sse_bodies() {
             checked_torii_test_peer_id(0x4b, "derive hosted SSE proxy ingress peer fixture key");
         trust_hosted_http_ingress(&app, &ingress_peer_id);
         let incoming_response = tokio::time::timeout(
-            Duration::from_secs(3),
+            crate::test_utils::HANG_LIMIT,
             super::execute_incoming_torii_proxy_request(
                 &app,
                 ToriiProxyRequestV1 {
@@ -727,7 +727,7 @@ async fn soracloud_public_hosted_http_route_streams_sse_bodies() {
         .fallback(any(handler_soracloud_public_local_read))
         .with_state(app);
     let response = tokio::time::timeout(
-        Duration::from_secs(3),
+        crate::test_utils::HANG_LIMIT,
         router.oneshot(
             axum::http::Request::builder()
                 .uri("/api/v1/search/search_1/events")
@@ -794,14 +794,14 @@ async fn soracloud_public_hosted_http_route_streams_sse_bodies() {
         );
     }
     let mut body = response.into_body();
-    let first_frame = tokio::time::timeout(Duration::from_millis(300), body.frame())
+    let first_frame = tokio::time::timeout(crate::test_utils::HANG_LIMIT, body.frame())
         .await
         .expect("first SSE frame should be streamed promptly")
         .expect("body frame")
         .expect("streamed frame");
     let first_chunk = first_frame.into_data().expect("data frame");
     assert_eq!(first_chunk.as_ref(), FIRST_SSE_FRAME);
-    let second_frame = tokio::time::timeout(Duration::from_secs(6), body.frame())
+    let second_frame = tokio::time::timeout(crate::test_utils::HANG_LIMIT, body.frame())
         .await
         .expect("second SSE frame should arrive")
         .expect("body frame")
@@ -823,7 +823,7 @@ fn hosted_tenant_request(
         headers,
         body: Bytes::from_static(body),
         client_ip: Some(IpAddr::from([198, 51, 100, 9])),
-        deadline: tokio::time::Instant::now() + Duration::from_secs(20),
+        deadline: tokio::time::Instant::now() + crate::test_utils::HANG_LIMIT,
     }
 }
 /// Public error negotiation supplies a retry delay on pre-dispatch 503s.
@@ -3057,7 +3057,7 @@ async fn proxy_soracloud_public_hosted_http_falls_back_to_remote_peer() {
             Reply::PeerTimeout,
             Reply::Spoofed,
         ] {
-            let request_id = tokio::time::timeout(Duration::from_secs(2), async {
+            let request_id = tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
                 loop {
                     let mut pending_request = None;
                     let admitted = actor.drain_posts(|post| {

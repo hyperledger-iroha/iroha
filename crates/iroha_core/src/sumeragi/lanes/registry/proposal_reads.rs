@@ -350,7 +350,7 @@ impl AvailabilitySchedule for PausedFrameSchedule {
             let resumed = self
                 .resume
                 .lock()
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(crate::unit_test_support::HANG_LIMIT)
                 .is_ok();
             self.resumed.store(resumed, Ordering::SeqCst);
             return Err(io::Error::new(
@@ -419,7 +419,9 @@ fn cancelled_read_only_incoming_frame_is_released_when_original_inflight_owner_p
         // pending frame; it does not promote that different-height proposal interest.
         // This real public call borrows no proposal scope, so concurrent Drop is reachable.
         let reading = threads.spawn(|| reader.block(LANE, &INCARNATION, 2));
-        let entered = acquired.recv_timeout(Duration::from_secs(5)).is_ok();
+        let entered = acquired
+            .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+            .is_ok();
         let (done, completed) = std::sync::mpsc::sync_channel(1);
         let source = &reader;
         let cancelling = threads.spawn(move || {
@@ -427,7 +429,9 @@ fn cancelled_read_only_incoming_frame_is_released_when_original_inflight_owner_p
             source.release_cancelled_proposal_reads();
             let _ = done.send(());
         });
-        let returned = completed.recv_timeout(Duration::from_secs(5)).is_ok();
+        let returned = completed
+            .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+            .is_ok();
         let _ = resume.send(());
         let result = reading.join().unwrap();
         cancelling.join().unwrap();
@@ -470,7 +474,7 @@ impl SweepBoundary {
         }
         self.resumed
             .lock()
-            .recv_timeout(Duration::from_secs(30))
+            .recv_timeout(crate::unit_test_support::HOLD_LIMIT)
             .map_err(io::Error::other)
     }
 }
@@ -611,10 +615,14 @@ fn original_lane_sweep_does_not_wait_for_new_disjoint_opening() {
         std::thread::scope(|threads| {
             let stores = &fixture.stores;
             let cleanup = threads.spawn(|| stores.release_retired(&SumeragiLaneState::default()));
-            let retired_entered = retired_entered.recv_timeout(Duration::from_secs(5)).is_ok();
+            let retired_entered = retired_entered
+                .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+                .is_ok();
             let unlocked = stores.stores.try_lock().is_some();
             let new_runtime = threads.spawn(|| stores.runtime_store(inserted.0, &inserted.1));
-            let opened = opening_entered.recv_timeout(Duration::from_secs(5)).is_ok();
+            let opened = opening_entered
+                .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+                .is_ok();
             let registered = stores
                 .stores
                 .try_lock()
@@ -698,7 +706,9 @@ fn original_sweep_preserves_a_later_same_key_native_owner() {
         std::thread::scope(|threads| {
             let stores = &fixture.stores;
             let cleanup = threads.spawn(|| stores.release_retired(&SumeragiLaneState::default()));
-            let entered = retired_entered.recv_timeout(Duration::from_secs(5)).is_ok();
+            let entered = retired_entered
+                .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+                .is_ok();
             let unlocked = stores.stores.try_lock().is_some();
             stores.release(LANE, &INCARNATION);
             let original_retired = original.upgrade().is_none();

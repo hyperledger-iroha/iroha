@@ -118,7 +118,8 @@ fn persist_da_receipt_writes_and_is_idempotent() {
         .expect("persist receipt");
     let first_path = first_path.expect("receipt path");
     let bytes = fs::read(&first_path).expect("read receipt file");
-    let decoded = decode_from_bytes::<StoredDaReceipt>(&bytes).expect("decode stored receipt");
+    let decoded =
+        norito::decode_from_bytes::<StoredDaReceipt>(&bytes).expect("decode stored receipt");
     assert_eq!(
         bytes,
         norito::encode_canonical(&StoredDaReceipt {

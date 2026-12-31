@@ -140,6 +140,13 @@
 +pub(in crate::recursive) struct Record {
      packet: Packet,
      z: Pair,
+@@ -517,5 +531,5 @@
+             );
+         }
+-        let inner = v.encoded.digest(&v.salt);
++        let inner = v.inner();
+         for j in 0..8 {
+             let mut pads = v.pads;
 --- a/src/recursive/whole/measure.rs
 +++ b/src/recursive/whole/measure.rs
 @@ -22,6 +22,6 @@
@@ -318,18 +325,69 @@
 +mod route;
 --- a/src/recursive/whole/point.rs
 +++ b/src/recursive/whole/point.rs
-@@ -87,7 +87,8 @@
+@@ -14,4 +14,10 @@
+ const SIZE: usize = 1 << BITS;
+ const PADS: usize = 92;
++// One aligned, unweighted block. Its first five folds have zero public
++// weight, and only its folded extension word survives those folds.
++pub(super) const FREE: usize = SIZE - 64;
++pub(super) const FRESH: usize = 18;
++const _: () =
++    assert!(FREE % 32 == 0 && WORDS + PADS <= FREE && FRESH <= 32 && FREE + 32 <= SIZE - 16);
+ const COUNT: usize = 2 * BITS - 1;
+ const BYTES: usize = COUNT * 16;
+@@ -87,14 +93,19 @@
  }
  impl Encoded {
 -    pub(super) fn sample(words: &[F], rng: &mut ChaCha20Rng) -> Result<Self> {
 +    pub(super) fn sample(words: &[F]) -> Result<Self> {
          ensure!(words.len() == WORDS);
 -        let mut pads: [F; PADS] = from_fn(|_| F::sample(rng));
-+        let mut pads = [F::ZERO; PADS];
-+        sample_words(&mut pads)?;
-         let (x, locations) = scatter(words, &pads, F::ZERO)?;
+-        let (x, locations) = scatter(words, &pads, F::ZERO)?;
++        let mut randomness = Self(vec![F::ZERO; PADS + FRESH]);
++        sample_words(&mut randomness.0)?;
++        let (pads, fresh) = randomness
++            .0
++            .split_first_chunk::<PADS>()
++            .expect("fixed mask count");
++        let (x, locations) = scatter(words, pads, F::ZERO)?;
          let mut table = Self(x);
-@@ -522,8 +523,6 @@
+-        for (p, v) in positions().into_iter().zip(&mut pads) {
++        table.0[FREE..FREE + FRESH].copy_from_slice(fresh);
++        for (p, v) in positions().into_iter().zip(pads) {
+             if let Some(i) = p.anchor {
+                 table.0[locations[i]] -= *v;
+             }
+-            v.0.zeroize();
+         }
+         table.corresponds(words)?;
+@@ -116,5 +127,5 @@
+                 } else if j < WORDS {
+                     decoded[j - A] += v;
+-                } else {
++                } else if !(FREE..FREE + FRESH).contains(&i) {
+                     ensure!(v == F::ZERO, "canonical unused slot");
+                 }
+@@ -130,5 +141,5 @@
+     pub(super) fn digest(&self, salt: &[u8; 32]) -> [F; 8] {
+         let mut h = Sha384::new();
+-        h.update(b"KP/TERMINAL/STRIDED/1");
++        h.update(b"KP/TERMINAL/FRESH18/1");
+         h.update(b"KP/TERMINAL/ENCODED/1");
+         h.update(salt);
+@@ -165,5 +176,10 @@
+     );
+     let pads = positions().map(|p| p.anchor.map_or(E::ZERO, |a| q.weights[A + a]));
+-    scatter(&q.weights, &pads, E::ZERO)
++    let (table, anchors) = scatter(&q.weights, &pads, E::ZERO)?;
++    ensure!(
++        table[FREE..FREE + 32].iter().all(|&x| x == E::ZERO),
++        "nonzero masking block weight"
++    );
++    Ok((table, anchors))
+ }
+ #[derive(NoritoSchema, NoritoSerialize, NoritoDeserialize)]
+@@ -522,11 +538,23 @@
          assert_eq!(p.last().unwrap().index, SIZE - 1);
          let word = vec![F::TWO; WORDS];
 -        let mut rng =
@@ -339,7 +397,32 @@
 +        let mut x = Encoded::sample(&word)?;
 +        let y = Encoded::sample(&word)?;
          assert_ne!(x.digest(&[0; 32]), y.digest(&[0; 32]));
++        ensure!(x.0[FREE..FREE + FRESH] != y.0[FREE..FREE + FRESH]);
++        let labels = source_map()?;
++        ensure!(labels[FREE..FREE + 32].iter().all(|&i| i == WORDS));
++        let original = x.digest(&[0; 32]);
++        x.0[FREE + FRESH - 1] += F::ONE;
++        x.corresponds(&word)?;
++        ensure!(x.digest(&[0; 32]) != original);
          let (_, anchors) = scatter(&word, &[F::ZERO; PADS], F::ZERO)?;
+-        for j in [p[0].index, anchors[0], anchors[1], SIZE - 17] {
++        for j in [
++            p[0].index,
++            anchors[0],
++            anchors[1],
++            FREE - 1,
++            FREE + FRESH,
++            SIZE - 17,
++        ] {
+             x.0[j] += F::ONE;
+             assert!(x.corresponds(&word).is_err());
+@@ -554,2 +582,6 @@
+     Ok(scatter(&(0..WORDS).collect::<Vec<_>>(), &labels, WORDS)?.0)
+ }
++
++#[cfg(test)]
++#[path = "support.rs"]
++pub(super) mod support;
 --- a/src/recursive/whole/successor.rs
 +++ b/src/recursive/whole/successor.rs
 @@ -81,5 +81,5 @@
@@ -358,30 +441,36 @@
 +        types::{Field, PrimeField64},
      },
      gates::gate::GateRef,
-@@ -19,8 +19,4 @@
-     },
+@@ -20,8 +20,4 @@
      plonk::vars::EvaluationVars,
--};
+ };
 -use rand::{
 -    SeedableRng,
 -    rngs::{ChaCha20Rng, SysRng},
- };
+-};
  use rayon::prelude::*;
-@@ -62,5 +58,5 @@
+ use sha2::{Digest, Sha384};
+@@ -30,4 +26,5 @@
+ mod alignment;
+ mod gap;
++mod hiding;
+ mod point;
+ mod process;
+@@ -62,5 +59,5 @@
  const FIX: u32 = 1 << 31;
  const PUB: u32 = 1 << 30;
 -#[derive(Clone, Copy)]
 +#[derive(Clone, Copy, PartialEq, Eq)]
  struct Row {
      src: [u32; W],
-@@ -88,5 +84,5 @@
+@@ -88,5 +85,5 @@
              v.lookups.iter().all(|l| l.is_empty())
                  && v.gate_instances.len() < N
 -                && v.public_inputs.len() == P,
 +                && (v.public_inputs.len() == P || (cfg!(test) && v.public_inputs.len() == P + 28)),
              "unexpected monetary geometry"
          );
-@@ -143,5 +139,7 @@
+@@ -143,5 +140,7 @@
                              "ReducingExtensionGate {",
                              "RandomAccessGate {",
 -                            "BaseSumGate {"
@@ -390,7 +479,7 @@
 +                            "RouteShaLimbGate"
                          ]
                          .iter()
-@@ -213,5 +211,6 @@
+@@ -213,5 +212,6 @@
      fn validate(&self, public: &[F]) -> Result<()> {
          ensure!(
 -            public.len() == P
@@ -398,11 +487,9 @@
 +                && public.len() == self.public.len()
                  && self
                      .aliases
-@@ -222,4 +221,52 @@
-         Ok(())
-     }
-+}
-+
+@@ -224,8 +224,57 @@
+ }
+
 +// Uniform field words conditional on success for ideal independent input
 +// bytes. Rejected candidates never undergo a modular reduction. Fresh,
 +// disjoint calls supply the round masks, encoding pads, cubics and salts.
@@ -449,9 +536,20 @@
 +    ensure!(sample_words(&mut [F::ZERO; 2 * MASKS + 1]).is_err());
 +    sample_words(&mut [F::ZERO; 2 * MASKS])?;
 +    Ok(())
++}
++
+ struct Secret {
+     pads: [F; 8],
+     encoded: point::Encoded,
+     salt: Zeroizing<[u8; 32]>,
++    source_blind: hiding::Blind,
+     words: Vec<F>,
  }
-
-@@ -246,12 +293,10 @@
+@@ -243,15 +292,14 @@
+             encoded: point::Encoded(Vec::new()),
+             salt: Zeroizing::new([0; 32]),
++            source_blind: hiding::Blind::sample()?,
+             words: Vec::with_capacity(v.len() + 2 * MASKS),
          };
          getrandom::fill(&mut *secret.salt).map_err(|_| anyhow::anyhow!("salt entropy"))?;
 -        let mut rng =
@@ -469,7 +567,19 @@
 +        sample_words(&mut secret.pads)?;
          Ok(secret)
      }
-@@ -280,7 +325,15 @@
+@@ -260,6 +308,10 @@
+         QuadraticExtension([self.words[j], self.words[j + 1]])
+     }
++    fn inner(&self) -> [F; 8] {
++        self.source_blind
++            .seal(hiding::Role::Source, self.encoded.digest(&self.salt))
++    }
+     fn digest(&self) -> [F; 8] {
+-        gap::source(self.encoded.digest(&self.salt), &self.pads)
++        gap::source(self.inner(), &self.pads)
+     }
+ }
+@@ -280,7 +332,15 @@
  }
  fn start(p: &[F], digest: &[F; 8]) -> Result<(Fs, E, [E; R])> {
 -    ensure!(p.len() == P && digest.iter().all(|x| x.to_canonical_u64() < (1 << 48)));
@@ -487,7 +597,7 @@
 +    fs.observe_elements(&domain.map(F::from_canonical_u8));
      fs.observe_elements(p);
      fs.observe_elements(digest);
-@@ -464,5 +517,13 @@
+@@ -464,5 +524,13 @@
              // Each mask has zero beta-weighted endpoint average. Previous
              // rounds contribute a constant polynomial on this suffix.
 -            let masks: [E; D] = from_fn(|j| v.mask(i * D + j));
@@ -502,7 +612,7 @@
 +            }
              rounds[i] = from_fn(|j| q[j + 1] + masks[j]);
              let r = challenge(&mut fs, &rounds[i])?;
-@@ -497,5 +558,10 @@
+@@ -497,5 +565,10 @@
              let z = basis(r[i], beta[i]);
              y += dot(m, &z);
 -            for x in z {
@@ -514,7 +624,7 @@
 +            for x in weights_for_masks {
                  weights.extend([x, x * omega]);
              }
-@@ -666,5 +732,5 @@
+@@ -666,5 +739,5 @@
              fixed: vec![F::ZERO, F::TWO],
              aliases: vec![(1, PUB), (2, FIX | 1)],
 -            public: vec![],

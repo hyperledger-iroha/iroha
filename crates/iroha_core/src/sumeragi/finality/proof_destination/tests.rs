@@ -149,7 +149,7 @@ fn retained_proof_preparation_binds_original_source_and_refunds_partial_key_unwi
         let mut registration = ReleaseRegistration::from_reservation(&mut prepaid).unwrap();
         drop(prepaid);
         let pressure = pool.try_reserve_bytes(1).unwrap();
-        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = Instant::now() + crate::unit_test_support::HANG_LIMIT;
         let mut attempt = ProofPreparation::default();
         let error = attempt
             .complete(certified.block(), members, &pool, deadline)

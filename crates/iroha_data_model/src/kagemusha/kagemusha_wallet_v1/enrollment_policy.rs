@@ -76,6 +76,34 @@ pub enum KagemushaWalletAppIdentityV1 {
     },
 }
 
+/// Length of the team prefix Apple puts before the bundle ID in an App ID.
+const APPLE_TEAM_PREFIX_BYTES_V1: usize = 10;
+
+impl KagemushaWalletAppIdentityV1 {
+    /// Whether `client_app`, the app name in a bank's session token, names this app.
+    ///
+    /// Android has one name, the package. App Attest signs the Apple App ID, which is a
+    /// team prefix and a bundle ID, but a session issuer may know only the bundle ID, so
+    /// both name the app. An App ID without a well-formed team prefix has one name.
+    #[must_use]
+    pub fn is_named_by_client_app(&self, client_app: &str) -> bool {
+        match self {
+            Self::Android { package_name, .. } => client_app == package_name,
+            Self::Apple { app_id } => {
+                client_app == app_id
+                    || app_id.split_once('.').is_some_and(|(team, bundle)| {
+                        team.len() == APPLE_TEAM_PREFIX_BYTES_V1
+                            && team
+                                .bytes()
+                                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+                            && !bundle.is_empty()
+                            && client_app == bundle
+                    })
+            }
+        }
+    }
+}
+
 /// NEW `H("app-policy", transcript)` preimage. No approval or signature is implied.
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode, IntoSchema, norito::NoritoSchema)]
 #[norito_schema(

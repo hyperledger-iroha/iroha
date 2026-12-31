@@ -9356,25 +9356,33 @@ fn resolve_node_secrets_runtime_deps(
 ) -> ReportResult<IrohaRuntimeDeps, MainError> {
     Err(Report::new(MainError::Config).attach("data_dir node secrets require the daemon feature"))
 }
-/// Overlap immutable cache initialization with managed startup checks.
-/// The scope joins every helper even on refusal. When a helper cannot start,
-/// the ordinary caller computes the value and still owns any diagnostic.
-fn admit_with_managed_warmups<T>(
+/// Overlap immutable cache initialization with managed startup checks. If a helper
+/// cannot start, the ordinary caller still computes the value and owns its diagnostics.
+/// Join all helpers on refusal as well as success and preserve the first panic in input order.
+fn admit_with_managed_warmups<T, const N: usize>(
     managed: bool,
-    warmups: &[&(dyn Fn() + Sync)],
+    warmups: &[&(dyn Fn() + Sync); N],
     admit: impl FnOnce() -> T,
 ) -> T {
     if !managed {
         return admit();
     }
     std::thread::scope(|scope| {
-        for &warm in warmups {
-            let _warmup = std::thread::Builder::new()
+        let workers = warmups.map(|warm| {
+            std::thread::Builder::new()
                 .name("managed-catalogs".into())
                 .stack_size(iroha_config::parameters::defaults::concurrency::TOKIO_STACK_BYTES)
-                .spawn_scoped(scope, warm);
+                .spawn_scoped(scope, warm)
+                .ok()
+        });
+        let result = admit();
+        let joined = workers.map(|worker| worker.map(std::thread::ScopedJoinHandle::join));
+        for outcome in joined.into_iter().flatten() {
+            if let Err(payload) = outcome {
+                std::panic::resume_unwind(payload);
+            }
         }
-        admit()
+        result
     })
 }
 struct GenesisStaticInputs {

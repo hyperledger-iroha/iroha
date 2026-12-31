@@ -189,7 +189,7 @@ impl MetricsScrapes {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::mpsc, time::Duration};
+    use std::sync::mpsc;
 
     use super::*;
 
@@ -231,7 +231,7 @@ mod tests {
         let (release, blocked) = mpsc::channel();
         let mut first = std::pin::pin!(scrapes.render(move || {
             started.send(()).unwrap();
-            blocked.recv_timeout(Duration::from_secs(30)).unwrap();
+            blocked.recv_timeout(crate::test_utils::HANG_LIMIT).unwrap();
             Ok("held".into())
         }));
         assert!(futures::poll!(&mut first).is_pending());
@@ -250,7 +250,7 @@ mod tests {
         guard.send(()).unwrap();
         // Even if the first HTTP future is never polled again, a subscriber
         // must be able to observe the completed scrape independently.
-        let second = tokio::time::timeout(Duration::from_secs(30), second)
+        let second = tokio::time::timeout(crate::test_utils::HANG_LIMIT, second)
             .await
             .expect("subscriber waited for initializer")
             .expect("shared scrape");
@@ -273,7 +273,7 @@ mod tests {
             let (release, blocked) = mpsc::channel();
             let busy = panic_recovery::spawn_blocking_recoverable(move || {
                 occupied.send(()).unwrap();
-                blocked.recv_timeout(Duration::from_secs(30)).unwrap();
+                blocked.recv_timeout(crate::test_utils::HANG_LIMIT).unwrap();
             });
             running.await.unwrap();
 
@@ -309,7 +309,7 @@ mod tests {
         // Only publication can wake it. The second subscriber hasn't polled.
         waiting.await.unwrap();
         worker.unwrap().spawn();
-        let sample = tokio::time::timeout(Duration::from_secs(30), reader)
+        let sample = tokio::time::timeout(crate::test_utils::HANG_LIMIT, reader)
             .await
             .expect("subscriber missed the wake")
             .unwrap();
@@ -370,7 +370,7 @@ mod tests {
             let started = order.clone();
             let mut second = std::pin::pin!(scrapes.render(move || {
                 started.send("second").unwrap();
-                blocked.recv_timeout(Duration::from_secs(30)).unwrap();
+                blocked.recv_timeout(crate::test_utils::HANG_LIMIT).unwrap();
                 Ok("second".into())
             }));
             assert!(futures::poll!(&mut second).is_pending());
@@ -381,7 +381,7 @@ mod tests {
             release_first.send(()).unwrap();
             // Intentionally leave all HTTP futures unpolled until all three
             // jobs have started on the only blocking thread.
-            let observe = || seen.recv_timeout(Duration::from_secs(30)).unwrap();
+            let observe = || seen.recv_timeout(crate::test_utils::HANG_LIMIT).unwrap();
             assert_eq!(observe(), "second");
             let mut third = std::pin::pin!(scrapes.render(move || {
                 order.send("third").unwrap();
@@ -405,7 +405,7 @@ mod tests {
         let (release, blocked) = mpsc::channel();
         let mut first = Box::pin(scrapes.render(move || {
             started.send(()).unwrap();
-            blocked.recv_timeout(Duration::from_secs(30)).unwrap();
+            blocked.recv_timeout(crate::test_utils::HANG_LIMIT).unwrap();
             Ok("original".into())
         }));
         let mut second = std::pin::pin!(scrapes.render(|| Ok("collected twice".into())));
@@ -430,7 +430,7 @@ mod tests {
         let (release, blocked) = mpsc::channel();
         let mut first = std::pin::pin!(scrapes.render(move || {
             started.send(()).unwrap();
-            blocked.recv_timeout(Duration::from_secs(30)).unwrap();
+            blocked.recv_timeout(crate::test_utils::HANG_LIMIT).unwrap();
             Ok("first".into())
         }));
         assert!(futures::poll!(&mut first).is_pending());
@@ -468,7 +468,7 @@ mod tests {
         let (release, blocked) = mpsc::channel();
         let mut first = Box::pin(scrapes.render(move || {
             started.send(()).unwrap();
-            blocked.recv_timeout(Duration::from_secs(30)).unwrap();
+            blocked.recv_timeout(crate::test_utils::HANG_LIMIT).unwrap();
             Ok("cancelled".into())
         }));
         assert!(futures::poll!(&mut first).is_pending());
@@ -488,7 +488,7 @@ mod tests {
         let (release, blocked) = mpsc::channel();
         let mut first = std::pin::pin!(scrapes.render(move || {
             started.send(iroha_panic_hook::is_suppressed()).unwrap();
-            blocked.recv_timeout(Duration::from_secs(30)).unwrap();
+            blocked.recv_timeout(crate::test_utils::HANG_LIMIT).unwrap();
             panic!("collector failed")
         }));
         assert!(futures::poll!(&mut first).is_pending());

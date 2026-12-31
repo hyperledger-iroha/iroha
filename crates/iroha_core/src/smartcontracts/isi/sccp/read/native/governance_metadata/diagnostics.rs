@@ -59,6 +59,7 @@ pub(in crate::smartcontracts::isi::sccp::read) fn attempt_view(
                 }
                 Rejection::PublicFinding(failure) => failure.at.height,
                 Rejection::SortitionExhausted(failure) => failure.at.height,
+                Rejection::RequestLapsed(lapse) => lapse.at.height,
             })
         });
     let outcome = attempt.execution().map(|execution| execution.outcome);

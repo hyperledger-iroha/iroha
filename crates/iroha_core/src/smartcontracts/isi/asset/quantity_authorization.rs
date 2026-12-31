@@ -674,6 +674,7 @@ mod tests {
             P::GameSessionFunding,
             P::FxEscrowDeposit,
             P::NativeEscrowCustody,
+            P::EconomicCustody,
             P::NativeAmxFunding,
             P::NativeAmxSettlement,
             P::SorafsReserveCustody,
@@ -992,6 +993,24 @@ mod tests {
             }
         }
         assert!(plan.direct_frame(&ALICE_ID).unwrap().get().is_some());
+    }
+
+    #[test]
+    fn economic_custody_enforces_receiving_controls_at_transfer() {
+        // The payout planner can reserve a blocked payment. The eventual
+        // transfer must still enforce the recipient's current limits.
+        let authorization = NumericAssetMovementAuthorization::retained(
+            &ALICE_ID,
+            RetainedNumericAssetMovementPurpose::ProducerFinance(vec![0x31; 32]),
+        );
+        assert_eq!(
+            authorization.source_policy,
+            NumericAssetTransferSourcePolicy::EconomicCustody
+        );
+        assert_eq!(
+            authorization.control_policy,
+            NumericAssetTransferControlPolicy::Enforce
+        );
     }
 
     #[test]

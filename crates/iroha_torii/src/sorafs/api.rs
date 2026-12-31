@@ -22780,7 +22780,7 @@ fn moderation_screening_snapshot_json(
     let quarantines = read_view
         .quarantine_records
         .iter()
-        .map(moderation_quarantine_record_json)
+        .map(public_moderation_quarantine_record_json)
         .collect::<Vec<_>>();
     json_object(vec![
         json_entry(
@@ -22823,7 +22823,7 @@ fn moderation_quarantine_snapshot_json(
     let quarantines = read_view
         .quarantine_records
         .iter()
-        .map(moderation_quarantine_record_json)
+        .map(public_moderation_quarantine_record_json)
         .collect::<Vec<_>>();
     json_object(vec![
         json_entry("schema", &(Value::from("sorafs.moderation.quarantine.v1"))),
@@ -22882,6 +22882,22 @@ fn moderation_screening_record_json(record: &ModerationScreeningRecord) -> Value
                 .map_or(Value::Null, Value::from)),
         ),
     ])
+}
+/// A quarantine record as anybody may read it. Who reviewed or released the content and what
+/// they wrote is only for authenticated operators.
+fn public_moderation_quarantine_record_json(record: &ModerationQuarantineRecord) -> Value {
+    let mut value = moderation_quarantine_record_json(record);
+    if let Value::Object(fields) = &mut value {
+        for field in [
+            "reviewed_by",
+            "review_notes",
+            "release_authority",
+            "release_notes",
+        ] {
+            fields.remove(field);
+        }
+    }
+    value
 }
 fn moderation_quarantine_record_json(record: &ModerationQuarantineRecord) -> Value {
     json_object(vec![
@@ -35836,6 +35852,17 @@ mod advert_tests {
             quarantines[0].get("state").and_then(Value::as_str),
             Some("released")
         );
+        for reviewer_field in [
+            "reviewed_by",
+            "review_notes",
+            "release_authority",
+            "release_notes",
+        ] {
+            assert!(
+                quarantines[0].get(reviewer_field).is_none(),
+                "the public list must not name {reviewer_field}"
+            );
+        }
     }
     #[tokio::test]
     async fn moderation_quarantine_review_release_endpoints_require_operator_role() {
@@ -36918,7 +36945,7 @@ mod advert_tests {
             Some(REPUTATION_STREAM_CACHE_CONTROL)
         );
         let mut body = response.into_body();
-        let frame = tokio::time::timeout(std::time::Duration::from_secs(1), body.frame())
+        let frame = tokio::time::timeout(crate::test_utils::HANG_LIMIT, body.frame())
             .await
             .expect("SSE frame timeout")
             .expect("SSE body frame")
@@ -37041,7 +37068,7 @@ mod advert_tests {
         );
         let stream = reputation_event_sse_stream(Vec::new(), reader, 8);
         tokio::pin!(stream);
-        let event = tokio::time::timeout(Duration::from_secs(1), stream.next())
+        let event = tokio::time::timeout(crate::test_utils::HANG_LIMIT, stream.next())
             .await
             .expect("live invalid SSE event must not stall");
         assert!(
@@ -37088,7 +37115,7 @@ mod advert_tests {
             Arc::new(FailingReputationCommittedReaderV1);
         let stream = reputation_event_sse_stream(Vec::new(), reader, 0);
         tokio::pin!(stream);
-        let event = tokio::time::timeout(Duration::from_secs(1), stream.next())
+        let event = tokio::time::timeout(crate::test_utils::HANG_LIMIT, stream.next())
             .await
             .expect("failed committed SSE reader must not stall")
             .expect("failed committed SSE reader must emit one terminal error");
@@ -40184,7 +40211,7 @@ mod advert_tests {
             let guard = cache.read().await;
             guard.validation_policy()
         };
-        let _writer = tokio::time::timeout(Duration::from_millis(100), cache.write())
+        let _writer = tokio::time::timeout(crate::test_utils::HANG_LIMIT, cache.write())
             .await
             .expect("validation policy snapshot must release the cache read lock");
         let mut forged = fixture.advert.clone();

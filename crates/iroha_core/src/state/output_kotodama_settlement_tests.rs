@@ -385,3 +385,206 @@ fn stale_sponsor_revision_cannot_debit_the_signer_as_fallback() {
     let _guard = crate::status::operator_status_test_guard();
     settle("pay", Some(2), 1_000_000, Outcome::UnchargedRejection);
 }
+
+/// Both signed calls share the controller, payer and contract inventory. Each
+/// has its own signed fee limit. No intermediate credit or mint is available.
+#[inline(never)]
+fn charged_retry(first_selector: &str, shortfall: u64) {
+    use iroha_data_model::{
+        ValidationFail,
+        executor::fault::IvmFaultKindV1,
+        isi::error::{InstructionExecutionError, MathError},
+        nexus::FeeDebitSource,
+        transaction::error::TransactionRejectionReason,
+    };
+
+    // Each leg can be funded individually. Omitting either debit would
+    // make the rejected batch succeed. Together the legs cost one too much.
+    const INVENTORY: u64 = 102;
+    const WORK: u64 = 1_000_000;
+    let asset = AssetDefinitionId::parse_address_literal(
+        &iroha_config::parameters::defaults::nexus::fees::fee_asset_id(),
+    )
+    .unwrap();
+    let state = Box::new(fixture_with_fee_asset(65_536, None, Some(asset.clone())));
+    let (address, hash) = install(&state, &PAYMENT.replace("@XOR@", &asset.to_string()));
+    let receiver = AssetId::of(asset.clone(), ALICE_ID.clone());
+    let sender = AssetId::of(asset.clone(), address.subject_id());
+    let first_work = match (first_selector, shortfall) {
+        ("pay", 0..=2) => 1,
+        ("fail", 0) => WORK,
+        _ => panic!("unexpected retry fixture"),
+    };
+    let retry_limit = 1 + WORK;
+    let (first_limit, opening) = {
+        let (mut setup, _recording) = output_fixture_setup(&state);
+        let mut tx = setup.transaction_for_callback_testing();
+        let limit = price_gas(&mut tx, first_work);
+        // The exact first-use controller burn leaves one unused unit on
+        // out-of-gas. The artifact failure instead uses a full upper bound.
+        let opening = limit + retry_limit - shortfall;
+        let initial = tx.world.assets().get(&receiver).unwrap().0.clone();
+        assert_eq!(initial, Quantity::from(10_u32));
+        let top_up = Quantity::from(opening).checked_sub(&initial).unwrap();
+        Mint::asset_quantity(top_up, receiver.clone())
+            .execute(&ALICE_ID, &mut tx)
+            .unwrap();
+        Mint::asset_quantity(INVENTORY, sender.clone())
+            .execute(&ALICE_ID, &mut tx)
+            .unwrap();
+        tx.apply();
+        setup.commit_world_overlay_for_testing().unwrap();
+        (limit, opening)
+    };
+    let signed = |selector: &str, limit: u64, work: u64| {
+        let intent = FeePaymentIntent::authority(
+            vec![FeeChargeLimit::new(
+                FeeChargeKind::Nexus,
+                asset.clone(),
+                limit.into(),
+            )],
+            NonZeroU64::new(work),
+        );
+        let mut builder = TransactionBuilder::new(state.network_id, ALICE_ID.clone(), intent);
+        builder.set_creation_time(output_fixture_input_time(&state));
+        TransactionEntrypoint::External(
+            builder
+                .with_executable(Executable::ContractCall(invocation(
+                    &address, hash, selector,
+                )))
+                .sign(ALICE_KEYPAIR.private_key()),
+        )
+    };
+    let first = signed(first_selector, first_limit, first_work);
+    let retry = signed("pay", retry_limit, WORK);
+    assert_ne!(first.hash(), retry.hash());
+    let mut source = carrier(&state, vec![first, retry]);
+    let (mut block, _recording) = recorded_network_block(&state, &source);
+    let record = alice_controller_record_gas(&block.world);
+    assert_eq!(first_limit, 1 + first_work + record);
+    assert_eq!(
+        block.world.assets().get(&receiver).unwrap().0,
+        Quantity::from(opening)
+    );
+    let route = RoutingDecision::default();
+    block
+        .execute_and_seal_ordinary_outputs::<String>(&mut source, None, |block, source, routes| {
+            assert_eq!(routes.len(), 2);
+            for actual in routes {
+                assert_eq!(actual.lane_id, route.lane_id);
+                assert_eq!(actual.dataspace_id, route.dataspace_id);
+            }
+            Ok(crate::state::ExecutionOutputSealMetadata {
+                sccp_finality_header:
+                    iroha_data_model::sumeragi_finality::SccpFinalityHeaderV1::inactive(
+                        *block.network_id().as_bytes(),
+                        source.header().height().get(),
+                        source.header().creation_time_ms,
+                    )
+                    .expect("nonzero fixture height"),
+                committed_fragment_count: u64::try_from(block.committed_fragment_count()).unwrap(),
+            })
+        })
+        .unwrap();
+    block.verified_execution_output(&source).unwrap();
+
+    for index in 0..2 {
+        let (_, output) = source.network_execution_output_at(index).unwrap();
+        assert!(output.completions().is_empty());
+        let result = output.result();
+        assert!(result.batch_transfer_outcomes().is_empty());
+        if let Some(fee) = result.nexus_fee_receipt() {
+            fee.validate_for_network_input(
+                source.network_entrypoint_at(index as usize).unwrap(),
+                source.header().height().get(),
+            )
+            .unwrap();
+            assert_eq!(fee.lane_id, route.lane_id);
+            assert_eq!(fee.dataspace_id, route.dataspace_id);
+            assert_eq!(fee.fee_asset_id, asset);
+            assert_eq!(fee.debit_source, FeeDebitSource::Account(ALICE_ID.clone()));
+            assert_eq!(fee.schedule.base_fee, Quantity::one());
+            assert_eq!(fee.schedule.per_gas_unit_fee, Quantity::one());
+            assert!(fee.schedule.per_instruction_fee.is_zero());
+            assert!(fee.schedule.per_byte_fee.is_zero());
+            assert_eq!(fee.schedule.instruction_count, 0);
+            assert_eq!(fee.fee_amount, Quantity::from(1 + fee.schedule.gas_used));
+        }
+    }
+    let (_, rejected) = source.network_execution_output_at(0).unwrap();
+    let result = rejected.result();
+    assert!(result.is_err());
+    let receipt = result.nexus_fee_receipt().unwrap();
+    let first_gas = receipt.schedule.gas_used;
+    if first_work == 1 {
+        assert!(matches!(
+            result.baseline().unwrap().as_ref(),
+            Err(TransactionRejectionReason::Validation(ValidationFail::IvmFault(fault)))
+                if fault.kind == IvmFaultKindV1::OutOfGas
+        ));
+        assert_eq!(first_gas, record);
+    } else {
+        assert_eq!(
+            result.baseline().unwrap().as_ref().unwrap_err(),
+            &TransactionRejectionReason::Validation(ValidationFail::InstructionFailed(
+                InstructionExecutionError::Math(MathError::NotEnoughQuantity),
+            ))
+        );
+        assert!(first_gas > record && first_gas < record + first_work);
+    }
+    assert!(block.world.account_controller(&ALICE_ID).is_some());
+    let remaining = opening - (1 + first_gas);
+    let (_, second) = source.network_execution_output_at(1).unwrap();
+    let retry_result = second.result();
+    // A pre-meter refusal must not rely on principal from the pending credit.
+    let (paid, retry_gas, retry_fee) = if shortfall < 2 {
+        assert!(remaining >= retry_limit);
+        assert!(retry_result.is_ok(), "{retry_result:?}");
+        let gas = retry_result.nexus_fee_receipt().unwrap().schedule.gas_used;
+        assert!(gas > 0 && gas <= WORK);
+        (3, gas, 1 + gas)
+    } else {
+        assert_eq!(remaining + 1, retry_limit);
+        assert_eq!(
+            retry_result.baseline().unwrap().as_ref().unwrap_err(),
+            &TransactionRejectionReason::Validation(ValidationFail::NotPermitted(format!(
+                "fee balance `{receiver}` for authority `{}` is insufficient: requires {retry_limit}, available {remaining}",
+                *ALICE_ID
+            )))
+        );
+        assert!(retry_result.nexus_fee_receipt().is_none());
+        (0, 0, 0)
+    };
+    assert_eq!(block.gas_used_in_block, first_gas + retry_gas);
+    assert_eq!(
+        block.world.assets().get(&sender).unwrap().0,
+        Quantity::from(INVENTORY - paid)
+    );
+    assert_eq!(
+        block.world.assets().get(&receiver).unwrap().0,
+        Quantity::from(remaining + paid - retry_fee)
+    );
+    assert_eq!(
+        block
+            .world
+            .asset_definition(&asset)
+            .unwrap()
+            .total_quantity(),
+        &Quantity::from(INVENTORY + remaining - retry_fee)
+    );
+}
+
+#[test]
+fn charged_exhaustion_leaves_only_the_actual_fee_unavailable_for_retry() {
+    let _guard = crate::status::operator_status_test_guard();
+    // Two signed caps, then exactly the first burn plus the second cap, then one short.
+    for shortfall in 0..=2 {
+        charged_retry("pay", shortfall);
+    }
+}
+
+#[test]
+fn rejected_transfer_batch_and_retry_burn_twice_but_pay_once() {
+    let _guard = crate::status::operator_status_test_guard();
+    charged_retry("fail", 0);
+}

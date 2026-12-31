@@ -1820,14 +1820,14 @@ mod tests {
         let accept_task = tokio::spawn(async move {
             if let Ok((socket, _)) = listener.accept().await {
                 let _socket = socket;
-                tokio::time::sleep(Duration::from_secs(60)).await;
+                std::future::pending::<()>().await;
             }
         });
         let url: ToriiUrl = format!("http://{addr}").parse().expect("valid torii url");
         let (tx, _rx) = mpsc::channel(1);
         let shutdown = ShutdownSignal::new();
         let result = tokio::time::timeout(
-            GET_STATUS_INTERVAL + Duration::from_secs(2),
+            GET_STATUS_INTERVAL + crate::test_utils::HANG_LIMIT,
             get_metrics_periodic_timeout(
                 &peer_monitor_http_client(&PeerDialPolicy::default()).unwrap(),
                 &url,
@@ -1872,11 +1872,11 @@ mod tests {
         });
         // Begin the semantic assertion only after the real loopback response.
         // These safety bounds do not alter the monitor's request or retry timers.
-        tokio::time::timeout(Duration::from_secs(5), first_response)
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, first_response)
             .await
             .expect("first telemetry response timeout")
             .expect("server sends the original 503");
-        let update = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        let update = tokio::time::timeout(crate::test_utils::HANG_LIMIT, rx.recv())
             .await
             .expect("telemetry update timeout")
             .expect("telemetry update");

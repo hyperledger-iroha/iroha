@@ -100,7 +100,7 @@ pub(super) fn retain_parameter_graphs(
 
 /// Drain constructor/replacement generations before asserting exact live custody.
 pub(super) fn reclaim_to(budget: &AllocationBudget, expected: usize) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + crate::unit_test_support::HANG_LIMIT;
     while budget.reserved_bytes() != expected {
         assert!(
             budget.reserved_bytes() >= expected && std::time::Instant::now() < deadline,

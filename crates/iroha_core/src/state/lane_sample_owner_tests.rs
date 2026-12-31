@@ -86,7 +86,7 @@ fn sample_world_rollback_publication_and_readers_retain_original_pool() {
     assert!(pool.reserved_bytes() >= demand(3) + demand(2));
     drop(reader);
     drop(world);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + crate::unit_test_support::HANG_LIMIT;
     while pool.reserved_bytes() != 0 {
         assert!(
             std::time::Instant::now() < deadline,

@@ -206,6 +206,15 @@ pub trait BlockStore: BodyReader {
     fn retired_publication(self: Arc<Self>) -> Option<Arc<dyn RetiredPublication>>;
     /// Highest stored height (the genesis height when nothing is stored above it).
     fn height(&self) -> u64;
+    /// Lowest height whose complete body and certificate this store can hold.
+    ///
+    /// The chain has earlier blocks when the node started from a portable checkpoint or from an
+    /// archived predecessor. Reading them here is an error, because the local history is known to
+    /// lack them. A peer cannot know that, so its request is answered like one for any other
+    /// block that this node does not hold.
+    fn first_servable_height(&self) -> u64 {
+        1
+    }
     /// Take the fully authenticated body and certificate at this committed height.
     /// The implementation retains the original read/restoration owners on refusal.
     /// The returned body's independent source identifies the canonical block; callers

@@ -26,6 +26,7 @@ use iroha_data_model::{
             AnonymousClosePhaseEarlyV1, AnonymousPublicFindingResultV1, AnonymousRosterBindingV1,
             AnonymousSealedBodyV1, BodyDecisionModeV1,
         },
+        economics::roll::REQUEST_WINDOW_MS_V1,
         types::{
             AssignmentId, BodyInstanceId, DeliberationPhaseV1, GovernanceAttemptId,
             GovernanceStageV1, ParliamentBody, ParliamentPublicFindingCertificateBindingV1,
@@ -537,7 +538,8 @@ impl AnonymousParliamentAttemptStateV1 {
     }
 
     /// The longest offset any deadline of this attempt adds to an anchor: a lifecycle
-    /// window, the enactment delay, or a binding jury's notice or casting window.
+    /// window, the enactment delay, a binding jury's notice or casting window, or the wait
+    /// of an economic attempt for a draw request.
     fn longest_deadline_ms(&self) -> u64 {
         let lifecycle = &self.policy.lifecycle_policy;
         let mut longest = lifecycle
@@ -551,6 +553,9 @@ impl AnonymousParliamentAttemptStateV1 {
             longest = longest
                 .max(binding.vote_notice_ms)
                 .max(binding.casting_window_ms);
+        }
+        if self.economic_proposal().is_some() {
+            longest = longest.max(REQUEST_WINDOW_MS_V1);
         }
         longest
     }

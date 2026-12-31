@@ -258,7 +258,8 @@ pub struct CastingClockEstablishedV1 {
 }
 
 /// A positioned Parliament item of the block-start pass, with the occurrence it applied to
-/// (design §8.1). The variant order is the order of the pass.
+/// (design §8.1). The variant order is the order of the pass, except that `LapseRequest`
+/// belongs to G2a rank 1 and was appended.
 #[derive(
     Clone,
     Copy,
@@ -334,6 +335,13 @@ pub enum GovernanceLifecycleItemV1 {
     #[codec(index = 8)]
     OpenBallot {
         /// The jury.
+        body: ParliamentBody,
+    },
+    /// G2a rank 1: nobody made the draw request `body` waited for, and the economic attempt
+    /// ended.
+    #[codec(index = 9)]
+    LapseRequest {
+        /// The body whose draw nobody requested.
         body: ParliamentBody,
     },
 }
@@ -928,6 +936,7 @@ mod tests {
             },
             GovernanceLifecycleItemV1::CloseBallot { body },
             GovernanceLifecycleItemV1::OpenBallot { body },
+            GovernanceLifecycleItemV1::LapseRequest { body },
         ];
         for (index, item) in items.into_iter().enumerate() {
             assert_eq!(
@@ -951,7 +960,7 @@ mod tests {
     }
 
     #[test]
-    fn native_lifecycle_wire_has_exactly_nine_closed_items() {
+    fn native_lifecycle_wire_has_exactly_ten_closed_items() {
         let schema = GovernanceLifecycleItemV1::schema();
         let entry = schema
             .iter()
@@ -961,18 +970,26 @@ mod tests {
         let iroha_schema::Metadata::Enum(variants) = &entry.metadata else {
             panic!("actual native lifecycle enum");
         };
-        assert_eq!(variants.variants.len(), 9);
+        assert_eq!(variants.variants.len(), 10);
         assert_eq!(
             variants
                 .variants
                 .iter()
                 .map(|variant| variant.discriminant)
                 .collect::<Vec<_>>(),
-            (0..9).collect::<Vec<_>>()
+            (0..10).collect::<Vec<_>>()
         );
-        let mut reader = &9_u32.to_le_bytes()[..];
+        let mut encoded = GovernanceLifecycleItemV1::LapseRequest {
+            body: ParliamentBody::PolicyJury,
+        }
+        .encode();
         assert!(
-            <GovernanceLifecycleItemV1 as Decode>::decode(&mut reader).is_err(),
+            <GovernanceLifecycleItemV1 as Decode>::decode(&mut &encoded[..4]).is_err(),
+            "a lapse must name the body whose request expired"
+        );
+        encoded[..4].copy_from_slice(&10_u32.to_le_bytes());
+        assert!(
+            <GovernanceLifecycleItemV1 as Decode>::decode(&mut encoded.as_slice()).is_err(),
             "a native receipt must never accept a new G3 tag"
         );
     }

@@ -2083,9 +2083,35 @@ pub mod extractors {
     {
         type Rejection = Response;
         async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-            let ingress_limits = req.extensions().get::<VersionedIngressLimits>().copied();
+            let body = VersionedBody::read(req, state).await?;
+            match body.format {
+                super::TypedRequestContentFormat::Norito => body.decode_norito::<T, _>(
+                    <T as iroha_version::codec::DecodeVersioned>::decode_all_versioned,
+                ),
+                super::TypedRequestContentFormat::Json => body.decode_json(),
+            }
+            .map(JsonOrNoritoVersioned)
+        }
+    }
+    /// One complete versioned request body with the limits under which it may be decoded.
+    struct VersionedBody {
+        format: super::TypedRequestContentFormat,
+        limits: Option<VersionedIngressLimits>,
+        bytes: Bytes,
+    }
+    #[expect(
+        clippy::result_large_err,
+        reason = "HTTP rejections retain the complete Axum response at this transport boundary."
+    )]
+    impl VersionedBody {
+        async fn read<S>(req: Request, state: &S) -> Result<Self, Response>
+        where
+            Bytes: FromRequest<S, Rejection = axum::extract::rejection::BytesRejection>,
+            S: Send + Sync,
+        {
+            let limits = req.extensions().get::<VersionedIngressLimits>().copied();
             let format = super::typed_request_content_format(req.headers())?;
-            let body = match ingress_limits {
+            let bytes = match limits {
                 Some(limits) => axum::body::to_bytes(req.into_body(), limits.max_body_bytes)
                     .await
                     .map_err(|_| {
@@ -2102,22 +2128,60 @@ pub mod extractors {
                     .await
                     .map_err(typed_body_rejection)?,
             };
-            match format {
-                super::TypedRequestContentFormat::Norito => {
-                    let decode = || {
-                        <T as iroha_version::codec::DecodeVersioned>::decode_all_versioned(&body)
-                    };
-                    ingress_limits
-                        .map_or_else(decode, |limits| {
-                            norito::with_decode_limits_scope(limits.decode_limits, decode)
-                        })
-                        .map(JsonOrNoritoVersioned)
-                        .map_err(|value| versioned_decode_rejection::<T>(&value))
-                }
+            Ok(Self {
+                format,
+                limits,
+                bytes,
+            })
+        }
+        /// Decode a Norito body with `decode`, and report a failure as one of a `T`.
+        fn decode_norito<T: 'static, U>(
+            &self,
+            decode: impl FnOnce(&[u8]) -> iroha_version::error::Result<U>,
+        ) -> Result<U, Response> {
+            let decode = || decode(&self.bytes);
+            match self.limits {
+                Some(limits) => norito::with_decode_limits_scope(limits.decode_limits, decode),
+                None => decode(),
+            }
+            .map_err(|error| versioned_decode_rejection::<T>(&error))
+        }
+        fn decode_json<T: SupportsVersionedJsonDecode>(&self) -> Result<T, Response> {
+            let limits = self
+                .limits
+                .map(|limits| (limits.max_body_bytes, limits.json_decode_limits));
+            T::decode_versioned_json_body(&self.bytes, limits)
+        }
+    }
+    /// One caller-signed transaction on its way to admission.
+    #[derive(Debug)]
+    pub enum SubmittedTransaction {
+        /// Decoded from its canonical Norito bytes, which admission then need not rebuild.
+        Canonical(Box<iroha_core::tx::DecodedVersionedSignedTransaction>),
+        /// Known by value only, for example from a JSON body.
+        Value(Box<SignedTransaction>),
+    }
+    impl From<SignedTransaction> for SubmittedTransaction {
+        fn from(transaction: SignedTransaction) -> Self {
+            Self::Value(Box::new(transaction))
+        }
+    }
+    impl<S> FromRequest<S> for SubmittedTransaction
+    where
+        Bytes: FromRequest<S, Rejection = axum::extract::rejection::BytesRejection>,
+        S: Send + Sync,
+    {
+        type Rejection = Response;
+        async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+            let body = VersionedBody::read(req, state).await?;
+            match body.format {
+                super::TypedRequestContentFormat::Norito => body
+                    .decode_norito::<SignedTransaction, _>(
+                        iroha_core::tx::DecodedVersionedSignedTransaction::decode_versioned,
+                    )
+                    .map(|decoded| Self::Canonical(Box::new(decoded))),
                 super::TypedRequestContentFormat::Json => {
-                    let json_limits = ingress_limits
-                        .map(|limits| (limits.max_body_bytes, limits.json_decode_limits));
-                    T::decode_versioned_json_body(&body, json_limits).map(JsonOrNoritoVersioned)
+                    body.decode_json::<SignedTransaction>().map(Self::from)
                 }
             }
         }
@@ -3198,9 +3262,9 @@ pub mod extractors {
                 .header(CONTENT_TYPE, super::super::NORITO_MIME_TYPE)
                 .body(Body::from(Vec::<u8>::new()))
                 .expect("request");
-            let err = JsonOrNoritoVersioned::<SignedTransaction>::from_request(req, &())
+            let err = SubmittedTransaction::from_request(req, &())
                 .await
-                .expect_err("should fail");
+                .expect_err("a malformed transaction should fail");
             assert_eq!(err.status(), StatusCode::BAD_REQUEST);
             assert_eq!(
                 err.headers().get(CONTENT_TYPE),
@@ -3232,9 +3296,9 @@ pub mod extractors {
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(br#"{"version":1,"content":{}}"#.as_slice()))
                 .expect("request");
-            let err = JsonOrNoritoVersioned::<SignedTransaction>::from_request(req, &())
+            let err = SubmittedTransaction::from_request(req, &())
                 .await
-                .expect_err("malformed canonical JSON transaction should fail");
+                .expect_err("a malformed transaction should fail");
             assert_eq!(err.status(), StatusCode::BAD_REQUEST);
             assert_eq!(
                 err.headers()
@@ -4525,7 +4589,7 @@ pub mod extractors {
                 .body(Body::from_stream(stalled))
                 .expect("build stalled unsupported-media request");
             let rejection = tokio::time::timeout(
-                std::time::Duration::from_millis(100),
+                crate::test_utils::HANG_LIMIT,
                 JsonOnly::<Payload>::from_request(request, &()),
             )
             .await

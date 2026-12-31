@@ -212,6 +212,28 @@ fn managed_privacy_warmup_joins_and_preserves_static_admission() {
     }
 }
 #[test]
+fn managed_warmup_preserves_worker_panic_even_when_admission_refuses() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for admission in [Ok(()), Err("invalid genesis")] {
+        let completed = AtomicBool::new(false);
+        let payload = std::panic::catch_unwind(|| {
+            admit_with_managed_warmups(
+                true,
+                &[
+                    &|| std::panic::resume_unwind(Box::new(42_u32)),
+                    &|| completed.store(true, Ordering::Relaxed),
+                    &|| std::panic::resume_unwind(Box::new(99_u32)),
+                ],
+                || admission,
+            )
+        })
+        .expect_err("worker failure must reach the startup boundary");
+        assert!(completed.load(Ordering::Relaxed));
+        assert_eq!(payload.downcast_ref::<u32>(), Some(&42));
+    }
+}
+#[test]
 fn unmanaged_admission_leaves_privacy_catalog_to_preparation() {
     let admitted = admit_with_managed_warmups(
         false,

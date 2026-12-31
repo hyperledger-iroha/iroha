@@ -631,7 +631,7 @@ mod tests {
         let submitter = Arc::clone(&spooler);
         let submission = tokio::spawn(async move { submitter.submit(batch).await });
         started_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(crate::test_utils::HANG_LIMIT)
             .expect("spool batch must start");
 
         shutdown.send();

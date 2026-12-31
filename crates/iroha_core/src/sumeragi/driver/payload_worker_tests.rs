@@ -53,6 +53,7 @@ pub(super) struct Blocks {
     stored: Option<FileBodyStore>,
     budget: AllocationBudget,
     pending: std::sync::Mutex<Option<super::acquisition::StoredAcquisition>>,
+    pub(super) first: u64,
 }
 struct Absent(AvailabilitySource);
 impl BodyReadJob for Absent {
@@ -130,6 +131,9 @@ impl BlockStore for Blocks {
     fn height(&self) -> u64 {
         0
     }
+    fn first_servable_height(&self) -> u64 {
+        self.first
+    }
     fn entry(&self, _: u64) -> Result<Option<SyncEntry>, Attempt<io::Error>> {
         Ok(None)
     }
@@ -204,6 +208,7 @@ impl Fixture {
             stored: None,
             budget: budget.clone(),
             pending: std::sync::Mutex::new(None),
+            first: 1,
         };
         Self {
             body,
@@ -510,6 +515,26 @@ fn applied_body_pruned_during_read_reacquires_exact_committed_custody() {
     assert!(
         matches!(complete.events.as_slice(), [Event::BodyAvailable { block }] if block == &f.body)
     );
+}
+
+#[test]
+fn a_request_below_the_retained_history_is_not_looked_up() {
+    let mut f = Fixture::new();
+    f.bodies.put(&f.source.block_hash(), &f.body).unwrap();
+    f.blocks.first = f.source.height() + 1;
+    let mut w = f.worker();
+    let request = || PayloadWork::Serve {
+        to: f.signers[1].public_key().clone(),
+        height: f.source.height(),
+        block_hash: f.source.block_hash(),
+    };
+    let below = f.poll(&mut w, request());
+    assert!(!below.retry && below.sends.is_empty() && below.events.is_empty());
+    assert_eq!(f.blocks.calls.load(Ordering::SeqCst), 0);
+    f.blocks.first = f.source.height();
+    let retained = f.poll(&mut w, request());
+    let all = f.drain(&mut w, retained);
+    assert!(matches!(&all.sends[0].1, WireMessage::PayloadManifest(_)));
 }
 
 #[test]

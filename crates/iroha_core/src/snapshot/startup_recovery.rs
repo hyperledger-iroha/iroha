@@ -254,7 +254,7 @@ mod tests {
         let mut work = pin!(work);
         tokio::select! {
             () = &mut work => panic!("snapshot loop stopped before worker failure"),
-            observed = tokio::time::timeout(Duration::from_secs(5), observed_write) => {
+            observed = tokio::time::timeout(crate::unit_test_support::HANG_LIMIT, observed_write) => {
                 observed.expect("bounded first snapshot tick").expect("first write acknowledged");
             }
         }

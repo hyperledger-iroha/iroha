@@ -276,3 +276,106 @@ fn external_signature_finish_command_publishes_exact_checked_envelope() {
     );
     assert!(actual.len() < ENVELOPE_MAX);
 }
+
+#[test]
+fn session_rows_name_one_issuer_for_all_or_a_distinct_issuer_each() {
+    use p256::ecdsa::SigningKey;
+    const APPLE: &str = "AB12CD34EF.example.wallet";
+    let temp = tempfile::tempdir().unwrap();
+    let root = PrivateDirectory::open_or_create(temp.path().canonicalize().unwrap().join("public"))
+        .unwrap();
+    let key = |seed: u8| SigningKey::from_bytes((&[seed; 32]).into()).unwrap();
+    let public = |key: &SigningKey| {
+        let point = key.verifying_key().to_sec1_point(false);
+        KagemushaDevicePublicKeyV1::from_sec1_bytes(point.as_bytes()).unwrap()
+    };
+    let scheme = KagemushaWalletSchemeV1 {
+        version: 1,
+        network_id: [1; 32],
+        scheme_root_key: public(&key(7)),
+        relation_id: [2; 32],
+        provider_contract: kagemusha_wallet_provider_contract_v1(),
+    };
+    let original = |name: &str, bytes: &[u8]| {
+        publish(&root, name, bytes).unwrap();
+        norito::json!({"path":(root.path().join(name).to_str().unwrap()),"sha256":(hex::encode(BlobV1::of(bytes).sha256))})
+    };
+    let release = original("release", b"component release");
+    let issuer = |name: &str, seed: u8, role: KagemushaWalletSignerRoleV1| {
+        let certificate = certificate(&scheme, &key(7), public(&key(seed)), role).unwrap();
+        original(name, &certificate.to_canonical_bytes().unwrap())
+    };
+    let role = KagemushaWalletSignerRoleV1::Enrollment;
+    let (first, second) = (issuer("first", 8, role), issuer("second", 9, role));
+    let artifact = issuer("artifact", 10, KagemushaWalletSignerRoleV1::Artifact);
+    let (_, session_key) = {
+        let private = PrivateKey::from_bytes(Algorithm::Ed25519, &[41; 32]).unwrap();
+        let key = PublicKey::from_private_key(&private).unwrap();
+        let (algorithm, bytes) = key.to_bytes();
+        (algorithm, hex::encode(bytes))
+    };
+    // Requests are read as operators write them, so an omitted field stays omitted.
+    let session = |bank: &str, extra: &[(&str, Value)]| -> Authority {
+        let mut row = norito::json!({"issuer":(format!("{bank}-core")),"audience":(format!("{bank}.example")),
+            "request_origin":(format!("https://{bank}.example")),"verification_key_ed25519_hex":(session_key),
+            "release_original":(release.clone()),"enrollment_challenge_path":"/v1/enrollment/challenge",
+            "roles":["RETAIL_USER"],"required_role":"RETAIL_USER"});
+        for (name, value) in extra {
+            row.as_object_mut()
+                .unwrap()
+                .insert((*name).into(), value.clone());
+        }
+        json::from_slice(&canonical(&row, REQUEST_MAX).unwrap()).unwrap()
+    };
+    let rows = |sessions: &[Authority], shares_issuer: bool| {
+        session_rows(
+            sessions,
+            &scheme,
+            shares_issuer,
+            "example.wallet",
+            APPLE,
+            &mut Vec::new(),
+        )
+    };
+    let own = "enrollment_certificate";
+    let named = |bank: &str, certificate: &Value| session(bank, &[(own, certificate.clone())]);
+
+    let shared = rows(&[session("one", &[]), session("two", &[])], true).unwrap();
+    for row in &shared {
+        assert!(row.get("enrollmentCertificateOriginalBase64").is_none());
+        assert_eq!(row.get("appleClientApp").unwrap().as_str(), Some(APPLE));
+    }
+    let each = rows(&[named("one", &first), named("two", &second)], false).unwrap();
+    for (row, name) in each.iter().zip(["first", "second"]) {
+        let encoded = row.get("enrollmentCertificateOriginalBase64").unwrap();
+        assert_eq!(
+            STANDARD.decode(encoded.as_str().unwrap()).unwrap(),
+            std::fs::read(root.path().join(name)).unwrap()
+        );
+    }
+    for (sessions, shares_issuer) in [
+        (vec![named("one", &first), session("two", &[])], false),
+        (vec![named("one", &first), session("two", &[])], true),
+        (vec![session("one", &[])], false),
+        (vec![named("one", &first)], true),
+        (vec![named("one", &first), named("two", &first)], false),
+        (vec![named("one", &artifact)], false),
+        (vec![named("one", &first), named("one", &second)], false),
+    ] {
+        assert!(rows(&sessions, shares_issuer).is_err());
+    }
+
+    for (name, accepted) in [
+        (APPLE, true),
+        ("example.wallet", true),
+        ("ZZ12CD34EF.example.wallet", false),
+        ("wallet", false),
+    ] {
+        let row = session("one", &[("apple_client_app", Value::from(name))]);
+        let row = rows(&[row], true);
+        assert_eq!(row.is_ok(), accepted, "{name}");
+        if let Ok(row) = row {
+            assert_eq!(row[0].get("appleClientApp").unwrap().as_str(), Some(name));
+        }
+    }
+}

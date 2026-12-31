@@ -95,14 +95,58 @@ fn descending_global_authority_rechecks_original_sources_with_linear_frame_work(
     let maximum = 2 * (usize::try_from(TIP).unwrap() - 1);
     assert!(
         counts.frames.len() <= maximum,
-        "descending global authority must not restart at the tip for each original parent: {} frames exceed {maximum}",
-        counts.frames.len(),
+        "descending global authority must not restart at the tip for each original parent"
     );
     assert_eq!(
         chain.kura().canonical_query_reads_for_test().0,
         counts.frames.len(),
         "the relation count must include the actual original native frame reads",
     );
+}
+
+#[test]
+fn ascending_global_authority_does_not_restart_at_the_tip() {
+    // Longer than the distance below which a walk from the tip is cheap enough.
+    const TIP: u64 = 80;
+    let mut chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
+    for _ in 1..TIP {
+        chain.commit(Vec::new());
+    }
+    let provider = NativeGlobalAvailability::new(
+        chain.state().clone(),
+        chain.instance(),
+        Arc::new(BlsCrypto::new()),
+    )
+    .unwrap();
+    let read = |heights: std::ops::RangeInclusive<u64>| {
+        crate::sumeragi::certified_chain::relation_counts::measure(|| {
+            for height in heights {
+                let actual = provider.height_config(height).unwrap().unwrap();
+                assert!(actual.epoch.contains(height));
+            }
+        })
+        .1
+        .frames
+    };
+    let frames = read(2..=TIP);
+    for parent in 1..TIP {
+        assert!(
+            frames.contains(&parent),
+            "every original parent must be read"
+        );
+    }
+    let maximum = 2 * usize::try_from(TIP).unwrap();
+    assert!(
+        frames.len() <= maximum,
+        "a peer that asks for the chain in order must not cost a walk from the tip for each block"
+    );
+    chain.commit(Vec::new());
+    assert_eq!(
+        read(2..=2),
+        [TIP + 1, TIP, 1],
+        "a new tip proves that it descends from the previous one, then resumes",
+    );
+    assert_eq!(read(3..=3), [2]);
 }
 
 #[test]

@@ -674,7 +674,7 @@ fn isolated_state_configuration_preserves_live_pool_and_process_cache() {
         drop(state);
         // Original World/native-tip cells retire through their EBR owner. Keep
         // the explicit live reservation while collecting only those old cells.
-        let reclaim_deadline = Instant::now() + Duration::from_secs(5);
+        let reclaim_deadline = Instant::now() + crate::unit_test_support::HANG_LIMIT;
         while pool.reserved_bytes() != 128 {
             assert!(
                 Instant::now() < reclaim_deadline,

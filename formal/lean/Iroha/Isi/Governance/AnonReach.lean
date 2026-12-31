@@ -90,9 +90,10 @@ theorem reg_step {env w w'} (hi : Inv w.fam) (h : Reg env w w') : Inv w'.fam ∧
   | submit h =>
     obtain ⟨a, ha, hc, rfl⟩ := (Submit.ok_iff ..).1 h
     have hd := (dispatch_core (fun g hg => hc g (List.mem_append_right _ hg))).2
-    refine ⟨inv_store hi _ _, keep fun x hx => ?_⟩
-    rw [ha] at hx; cases hx
-    exact ⟨hd.id, hd.content, hd.sequence, hd.operator, hd.risk⟩
+    refine ⟨inv_congr (inv_store hi _ _) rfl rfl, fun id x hx => ?_⟩
+    exact keep (fun x hx => by
+      rw [ha] at hx; cases hx
+      exact ⟨hd.id, hd.content, hd.sequence, hd.operator, hd.risk⟩) id x hx
   | credential h =>
     obtain ⟨a, b, ha, _, _, rfl⟩ := (RegisterCredential.ok_iff ..).1 h
     refine ⟨inv_congr (inv_store hi _ _) rfl rfl, fun id x hx => ?_⟩

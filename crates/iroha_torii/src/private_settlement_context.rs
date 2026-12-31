@@ -898,9 +898,7 @@ mod tests {
                 let _ = release_rx.recv();
             })
         });
-        held_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
+        held_rx.recv_timeout(crate::test_utils::HANG_LIMIT).unwrap();
         let mut context = Box::pin(route.read(2));
         assert!(futures::poll!(context.as_mut()).is_pending());
         drop(release_tx);
@@ -1025,9 +1023,7 @@ mod tests {
                 let _ = release_rx.recv();
             })
         });
-        held_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
+        held_rx.recv_timeout(crate::test_utils::HANG_LIMIT).unwrap();
         let busy = call(headers.clone(), body.clone()).await.unwrap();
         drop(release_tx);
         holder.join().unwrap();

@@ -1579,8 +1579,8 @@ impl Execute for Unregister<Account> {
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
         let account_id = self.object().clone();
-        if crate::smartcontracts::isi::producer_finance::retained_account(
-            &state_transaction.world,
+        if crate::smartcontracts::isi::producer_finance::kept_account(
+            state_transaction,
             &account_id,
         ) {
             return Err(InstructionExecutionError::InvariantViolation(

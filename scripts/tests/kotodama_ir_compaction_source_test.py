@@ -455,6 +455,19 @@ class KotodamaIrCompactionMutationTest(unittest.TestCase):
         ):
             self.rejects(old, new, message)
 
+    def test_paired_spend_preserves_the_operand_and_stages_exactly_once(self) -> None:
+        operand = "let pair = lower_expr(ctx, &args[0], vars);"
+        stage = "ctx.current_instr(Instr::StageAnchoredPair { pair });"
+        self.assertEqual(self.source.count(operand), 1)
+        self.assertEqual(self.source.count(stage), 1)
+        for original, changed in (
+            (operand, operand.replace("args[0]", "args[1]")),
+            (stage, ""),
+            (stage, stage + "\n            " + stage),
+        ):
+            with self.subTest(change=changed):
+                self.rejects(original, changed, "IR inventory drift: source")
+
     def test_constructor_and_call_argument_drift(self) -> None:
         self.rejects("let table = emit_alloc(ctx, bytes);", "let table = emit_state_get(ctx, bytes);", "helpers")
         # get_or_insert is the sole fallback route: its third argument is the

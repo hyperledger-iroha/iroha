@@ -2600,6 +2600,12 @@ KEYED_RETIREMENT = (
     'letretired=publication.retired_keyed.take();'
     'ifpublication.published&&letSome((previous,Some(tip)))=retired{previous.notify_session_export(tip);}'
 )
+# Only a newly published block schedules local transaction history work.
+# Every writer and notice must already have retired. Return the original verdict.
+HISTORY_MERGE = (
+    'ifmatches!(result,StatePublicationOutcome::Published){'
+    'self.state_ref.transactions.schedule_history_merge();}'
+)
 
 
 def require_publication_kura_cleanup(publication: str) -> None:
@@ -2661,9 +2667,10 @@ def require_publication_kura_cleanup(publication: str) -> None:
                 'ifself.publication.as_ref().is_some_and(|publication|publication.published)'
                 '&&letSome(checkpoint)=self.publication.as_mut().expect("publication").runtime_checkpoint.take()'
                 '{checkpoint.publish();}'
-                + KEYED_RETIREMENT + '}' + notices + 'result}')
+                + KEYED_RETIREMENT + '}' + notices + HISTORY_MERGE + 'result}')
     if (engine.count(".retire_notices()") != 2 or engine.count(notices) != 2 or engine.count(unwind) != 1
             or source.count("notify_session_export(") != 1
+            or source.count("schedule_history_merge(") != 1
             or not engine.endswith(terminal) or attempt.count('.retire_notices()') != 0):
         raise RuntimeError(f"{path}: original Kura notices must follow complete State cleanup")
 
@@ -3360,7 +3367,8 @@ def require_parliament_commit_publication(state: str) -> None:
         "&&letSome(checkpoint)=self.publication.as_mut().expect(\"publication\").runtime_checkpoint.take()"
         "{checkpoint.publish();}"
         + KEYED_RETIREMENT + "}"
-        "self.publication.as_mut().expect(\"retainedoriginalpublication\").geometry_cleanup.retire_notices();result",
+        "self.publication.as_mut().expect(\"retainedoriginalpublication\").geometry_cleanup.retire_notices();"
+        + HISTORY_MERGE + "result",
         '#[cfg(feature="telemetry")]lettelemetry_origin=this.committed_telemetry_origin().map_err(|_|TransactionsBlockError::WorldCommitPreparation)?;',
     ))
     require_publication_kura_cleanup(publication)

@@ -958,12 +958,17 @@ async fn run_signed_socket_profile(
 fn bench_signed_query_verify(c: &mut Criterion) {
     let key_pair = deterministic_key_pair("signed-query-verify");
     let admission = benchmark_signed_query_admission();
+    let state = State::new_for_testing(
+        World::new(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
     c.bench_function("torii_signed_query_verify_find_parameters", |b| {
         b.iter_batched(
             || signed_find_parameters(&key_pair),
             |signed_query| {
                 let verified =
-                    verify_signed_query_request_for_bench(signed_query, admission.as_ref())
+                    verify_signed_query_request_for_bench(signed_query, admission.as_ref(), &state)
                         .expect("query verifies");
                 std::hint::black_box(verified);
             },

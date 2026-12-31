@@ -52,6 +52,32 @@ fn zk_attachment_global_count_must_not_exceed_quota_scan_ceiling() {
 }
 
 #[test]
+fn zk_attachment_bytes_must_fit_the_prover_read_limit() {
+    let maximum = defaults::torii::ZK_PROVER_ATTACHMENT_BODY_MAX_BYTES_V1;
+    let parse = |bytes: u64| {
+        let mut table = base_table();
+        table
+            .get_mut("torii")
+            .and_then(Value::as_table_mut)
+            .expect("torii table")
+            .insert(
+                "attachments_max_bytes".into(),
+                Value::Integer(i64::try_from(bytes).expect("attachment maximum fits TOML")),
+            );
+        actual::Root::from_toml_source(TomlSource::inline(table))
+    };
+    parse(maximum).expect("the prover reads a body at its own limit");
+    let report = format!(
+        "{:?}",
+        parse(maximum + 1).expect_err("a stored body the prover cannot read must fail closed")
+    );
+    assert!(
+        report.contains("attachments_max_bytes must not exceed"),
+        "{report}"
+    );
+}
+
+#[test]
 fn zk_attachment_global_bytes_must_fit_one_maximum_attachment() {
     let maximum_attachment = defaults::torii::ATTACHMENTS_MAX_BYTES;
     let mut table = base_table();

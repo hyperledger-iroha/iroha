@@ -26,8 +26,9 @@ use crate::{
     },
 };
 
-mod addresses;
-pub use addresses::{burn_record, checkpoint_record, inbound_record};
+pub mod addresses;
+mod wallet;
+pub use wallet::{SolanaOutcomeV1, SolanaTrialV1, transaction_id};
 
 /// Account of the clock (`SysvarC1ock11111111111111111111111111111111`).
 pub const CLOCK_ACCOUNT: [u8; 32] = [
@@ -100,6 +101,10 @@ impl SolanaClient {
             .and_then(clock_time)
             .ok_or_else(|| invalid_response("the endpoint returned no Solana clock"))
     }
+}
+
+fn base64_text(bytes: &[u8]) -> String {
+    STANDARD.encode(bytes)
 }
 
 fn account_answer(value: &Value) -> Result<Option<SolanaAccountV1>, RpcError> {
@@ -340,9 +345,15 @@ mod tests {
         time::Duration,
     };
 
-    use iroha_sccp::solana::record::{SolanaEventV1, SolanaRecordError, SolanaRecordV1};
+    use iroha_sccp::solana::{
+        record::{SolanaEventV1, SolanaRecordError, SolanaRecordV1},
+        route::SolanaRouteV1,
+    };
 
-    use super::*;
+    use super::{
+        addresses::{burn_record, checkpoint_record, inbound_record},
+        *,
+    };
     use crate::http::decode_json_rpc_response;
 
     const GENESIS: [u8; 32] = [9; 32];
@@ -595,6 +606,16 @@ mod tests {
             SolanaRecordV1::parse(&of_route.data),
             Err(SolanaRecordError::UnknownMagic)
         );
+        // The scenario ends with 31 keys and a second header of height 1201, which stopped the route.
+        let state = SolanaRouteV1::parse(&route, &of_route.data).expect("a route");
+        assert_eq!(addresses::route(&program, &state.params), Some(route));
+        assert_eq!(addresses::mint(&program, &route), Some(state.mint));
+        assert_eq!((state.revision, state.supply_cap), (1, 10_000_000_000));
+        assert_eq!(state.keys.len(), 31);
+        let committee = state.committee;
+        assert_eq!((committee.generation, committee.high), (7, 1_201));
+        assert!(committee.equivocated && committee.until_ms == 0);
+        assert_eq!((state.parliament_paused, state.control_nonce), (false, 2));
         // An answer is found only under the address that this crate derives for the record.
         let record = |found: Option<[u8; 32]>| {
             let account = account(found.expect("an address")).expect("a record");

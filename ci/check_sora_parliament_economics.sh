@@ -26,6 +26,7 @@ python3 -B pytests/test_parliament_economic_wire.py
 python3 -B pytests/test_parliament_pilot.py
 python3 -B pytests/test_parliament_funded_ledger.py
 python3 -B pytests/test_parliament_stress.py
+python3 -B pytests/test_parliament_economic_evidence.py
 # The SDKs consume these exact signed-read response frames, including the
 # deliberately mismatched subjects. Check the Rust projection before publishing.
 cargo run --locked -p iroha_data_model --example economic_read_vectors -- --check

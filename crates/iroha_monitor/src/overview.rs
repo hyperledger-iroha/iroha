@@ -320,7 +320,7 @@ pub(super) fn render_ui(frame: &mut Frame<'_>, app: &AppState) {
             };
             let short = report
                 .warning
-                .or(report.rounds_differ.then_some("Rounds differ"));
+                .or_else(|| report.rounds_differ.then_some("Rounds differ"));
             (format!("  Global · {}", report.text), short, color)
         })
     } else {
