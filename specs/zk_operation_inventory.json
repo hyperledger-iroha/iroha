@@ -6229,7 +6229,7 @@
     "evidence": [
      {"path": "crates/ivm_abi/src/syscalls.rs", "symbol": "pub const SYSCALL_AXT_STAGE_ANCHORED_SPEND: u32 = 0xB5;"},
      {"path": "crates/ivm_abi/src/syscalls.rs", "symbol": "pub const SYSCALL_AXT_STAGE_ANCHORED_PAIR: u32 = 0xB6;"},
-     {"path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "symbol": ".record_spend_pair(spends)?;"},
+     {"path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "symbol": ".record_spend_pair(spends)"},
      {
       "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
       "symbol": "fn handle_axt_stage_anchored_spend( &mut self, vm: &dyn ivm::host::SyscallContext, ) -> Result<u64, ivm::VMError> {"
