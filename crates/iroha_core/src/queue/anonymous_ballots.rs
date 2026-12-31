@@ -9,7 +9,8 @@
 //!    selection installs the entrypoint, and the carrier fits the global proposer's budget;
 //! 2. the cheap residence checks: the carrier is not already resident, and neither the queue
 //!    nor its ballot partition is full;
-//! 3. the seven ordered admission checks of the protocol crate
+//! 3. for separately selected application scopes, the bounded application checks
+//!    in `specs/application_polls.md`. For Parliament scopes, the protocol crate's checks
 //!    (`iroha_parliament_ballot::ballot::precheck_admission_v1`) against the board the
 //!    committed view keeps for the scope and the node's local clock: size, canonical frame
 //!    and network, a known scope whose window is open or locally due, the V1 profile, the
@@ -56,6 +57,7 @@ pub(super) use verifier::BallotVerifiers;
 
 use std::collections::BTreeMap;
 
+use crate::governance::application_poll;
 use iroha_data_model::{
     governance::anonymous_ballot::{
         BallotScopeV1, CanonicalAnonymousBallotEnvelopeV1, NullifierV1,
@@ -408,71 +410,135 @@ impl Queue {
         // 3. The seven ordered checks, against the committed board and the local clock.
         let now_ms = Self::duration_to_millis(self.time_source.get_unix_time());
         let network_id = *view.network_id();
-        let store = ScopeBoardV1::new(view.world().parliament_anonymous_boards());
-        let admitted = precheck_admission_v1(
-            envelope.as_bytes(),
-            &BoardsAtAdmissionV1::new(network_id, now_ms, &store, |scope, nullifier| {
-                self.pending_ballots.lock().holds(scope, nullifier)
-            }),
-        );
-        // A stored board that does not recompute answered "no board": not a verdict.
-        if store.refusal().is_some() {
+        let Ok(decoded) = envelope.envelope() else {
             return Err(refuse(unavailable(), tx));
-        }
-        let admitted = match admitted {
-            Ok(admitted) => admitted,
-            Err(AdmissionErrorV1::Rejected(rejected)) => {
-                return Err(refuse(rejection(&rejected), tx));
-            }
-            Err(AdmissionErrorV1::Unavailable(_)) => return Err(refuse(unavailable(), tx)),
         };
-
-        // 4. Share proof work only. Never retain the precheck or its State view.
-        let Some(verified) =
-            self.ballot_verifiers
-                .verify(admitted, envelope, &self.ballot_bounds, now_ms)
-        else {
-            return Err(refuse(Error::Full, tx));
-        };
-        let verified = match verified {
-            Ok(verified) => verified,
-            Err(
-                error @ (BallotProofErrorV1::Rejected | BallotProofErrorV1::ProofLength { .. }),
-            ) => {
-                return Err(refuse(
-                    Error::UnsupportedTransactionAdmission {
-                        reason: format!("anonymous_ballot_proof_rejected: {error}"),
-                    },
-                    tx,
-                ));
-            }
-            // The prechecks bound the ballot to this context; any other refusal is local.
-            Err(_) => return Err(refuse(unavailable(), tx)),
-        };
-
-        // 5. The state checks again, atomically with claiming the identity.
+        let (scope, nf) = decoded.ballot.identity();
+        // Only a registered, active application scope takes the application
+        // path. Preserve Parliament's ordered checks (including network and
+        // unknown-scope errors) for every other envelope.
+        let application = if view
+            .world()
+            .parliament_anonymous_boards()
+            .get(&scope)
+            .is_some()
         {
-            let mut pending = self.pending_ballots.lock();
-            let rechecked = verified.recheck(&BoardsAtAdmissionV1::new(
-                network_id,
-                Self::duration_to_millis(self.time_source.get_unix_time()),
-                &store,
-                |scope, nullifier| pending.holds(scope, nullifier),
-            ));
-            if let Err(rejected) = rechecked {
-                drop(pending);
-                return Err(refuse(rejection(&rejected), tx));
+            None
+        } else {
+            match application_poll::lookup(view.world(), &scope) {
+                Ok(poll) => poll,
+                Err(()) => return Err(refuse(unavailable(), tx)),
             }
-            if !Self::ballot_partition_has_room(&pending, &self.ballot_bounds, retained_cost) {
-                drop(pending);
-                return Err(refuse(Error::Full, tx));
+        };
+        if let Some(poll) = application {
+            use iroha_parliament_ballot::application::{Error as Verification, precheck};
+            let invalid = || Error::UnsupportedTransactionAdmission {
+                reason: "anonymous_ballot_proof_rejected: invalid application ballot".into(),
+            };
+            if !poll.open(now_ms) {
+                return Err(refuse(invalid(), tx));
             }
-            if !pending.claim(verified.identity(), hash, retained_cost) {
-                drop(pending);
+            let priority = match precheck(&network_id, &decoded) {
+                Ok(pair) => pair,
+                Err(Verification::Local(_)) => return Err(refuse(unavailable(), tx)),
+                Err(Verification::Invalid(_)) => return Err(refuse(invalid(), tx)),
+            };
+            // Avoid an HTTP oracle for accepted versus pending nullifiers. As
+            // with Parliament, check the work stamp before probing either set.
+            if poll.decided(&nf, now_ms) {
+                return Err(refuse(Error::InBlockchain, tx));
+            }
+            if self.pending_ballots.lock().holds(&scope, &nf) {
                 return Err(refuse(Error::IsInQueue, tx));
             }
-        }
+            match self.ballot_verifiers.with_application_slot(
+                &self.ballot_bounds,
+                now_ms,
+                envelope,
+                priority,
+                || poll.verify(&decoded),
+            ) {
+                None => return Err(refuse(Error::Full, tx)),
+                Some(Err(Verification::Local(_))) => return Err(refuse(unavailable(), tx)),
+                Some(Err(Verification::Invalid(_))) => return Err(refuse(invalid(), tx)),
+                Some(Ok(())) => {}
+            }
+            let mut pending = self.pending_ballots.lock();
+            if !poll.open(Self::duration_to_millis(self.time_source.get_unix_time())) {
+                return Err(refuse(invalid(), tx));
+            }
+            if !Self::ballot_partition_has_room(&pending, &self.ballot_bounds, retained_cost) {
+                return Err(refuse(Error::Full, tx));
+            }
+            if !pending.claim((scope, nf), hash, retained_cost) {
+                return Err(refuse(Error::IsInQueue, tx));
+            }
+        } else {
+            let store = ScopeBoardV1::new(view.world().parliament_anonymous_boards());
+            let admitted = precheck_admission_v1(
+                envelope.as_bytes(),
+                &BoardsAtAdmissionV1::new(network_id, now_ms, &store, |scope, nullifier| {
+                    self.pending_ballots.lock().holds(scope, nullifier)
+                }),
+            );
+            // A stored board that does not recompute answered "no board": not a verdict.
+            if store.refusal().is_some() {
+                return Err(refuse(unavailable(), tx));
+            }
+            let admitted = match admitted {
+                Ok(admitted) => admitted,
+                Err(AdmissionErrorV1::Rejected(rejected)) => {
+                    return Err(refuse(rejection(&rejected), tx));
+                }
+                Err(AdmissionErrorV1::Unavailable(_)) => return Err(refuse(unavailable(), tx)),
+            };
 
+            // 4. Share proof work only. Never retain the precheck or its State view.
+            let Some(verified) =
+                self.ballot_verifiers
+                    .verify(admitted, envelope, &self.ballot_bounds, now_ms)
+            else {
+                return Err(refuse(Error::Full, tx));
+            };
+            let verified = match verified {
+                Ok(verified) => verified,
+                Err(
+                    error @ (BallotProofErrorV1::Rejected | BallotProofErrorV1::ProofLength { .. }),
+                ) => {
+                    return Err(refuse(
+                        Error::UnsupportedTransactionAdmission {
+                            reason: format!("anonymous_ballot_proof_rejected: {error}"),
+                        },
+                        tx,
+                    ));
+                }
+                // The prechecks bound the ballot to this context; any other refusal is local.
+                Err(_) => return Err(refuse(unavailable(), tx)),
+            };
+
+            // 5. The state checks again, atomically with claiming the identity.
+            {
+                let mut pending = self.pending_ballots.lock();
+                let rechecked = verified.recheck(&BoardsAtAdmissionV1::new(
+                    network_id,
+                    Self::duration_to_millis(self.time_source.get_unix_time()),
+                    &store,
+                    |scope, nullifier| pending.holds(scope, nullifier),
+                ));
+                if let Err(rejected) = rechecked {
+                    drop(pending);
+                    return Err(refuse(rejection(&rejected), tx));
+                }
+                if !Self::ballot_partition_has_room(&pending, &self.ballot_bounds, retained_cost) {
+                    drop(pending);
+                    return Err(refuse(Error::Full, tx));
+                }
+                if !pending.claim(verified.identity(), hash, retained_cost) {
+                    drop(pending);
+                    return Err(refuse(Error::IsInQueue, tx));
+                }
+            }
+        }
         // 6. Residence. A ballot's carrier is in no committed replay membership, so the
         // committed-hash check never refuses it; its queue residence expires by the queue's
         // own time to live, like a sealed commitment's.
@@ -529,16 +595,23 @@ impl Queue {
         let Some((scope, nullifier)) = self.pending_ballots.lock().identity(carrier) else {
             return false;
         };
-        view.world()
-            .parliament_anonymous_boards()
-            .get(&scope)
-            .is_none_or(|board| {
-                board.closure.is_some()
-                    || board
-                        .entries
-                        .iter()
-                        .any(|entry| entry.nullifier == nullifier)
-            })
+        if let Some(board) = view.world().parliament_anonymous_boards().get(&scope) {
+            board.closure.is_some()
+                || board
+                    .entries
+                    .iter()
+                    .any(|entry| entry.nullifier == nullifier)
+        } else {
+            application_poll::lookup(view.world(), &scope)
+                .ok()
+                .flatten()
+                .is_none_or(|poll| {
+                    poll.decided(
+                        &nullifier,
+                        view.authenticated_query_ledger_time_ms().unwrap_or(0),
+                    )
+                })
+        }
     }
 
     /// Whether the resident ballot `envelope` (carrier `carrier`) is offered to a block built
@@ -557,19 +630,30 @@ impl Queue {
         };
         let world = view.world();
         let boards = world.parliament_anonymous_boards();
-        let Some(board) = boards.get(&scope) else {
+        let bytes = if let Some(board) = boards.get(&scope) {
+            let open = board.opening.is_some()
+                && board.closure.is_none()
+                && closing_ms(board).is_none_or(|closing| offer.now_ms < closing)
+                && !board
+                    .entries
+                    .iter()
+                    .any(|entry| entry.nullifier == nullifier);
+            if !open {
+                return false;
+            }
+            verifier_input_bytes(|scope| boards.get(scope), envelope).ok()
+        } else if let Ok(Some(poll)) = application_poll::lookup(world, &scope) {
+            if !poll.open(offer.now_ms) || poll.decided(&nullifier, offer.now_ms) {
+                return false;
+            }
+            Some(
+                u64::try_from(envelope.as_bytes().len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(application_poll::CONTEXT_BYTES),
+            )
+        } else {
             return false;
         };
-        let open = board.opening.is_some()
-            && board.closure.is_none()
-            && closing_ms(board).is_none_or(|closing| offer.now_ms < closing)
-            && !board
-                .entries
-                .iter()
-                .any(|entry| entry.nullifier == nullifier);
-        if !open {
-            return false;
-        }
         if matches!(offer.budget, OfferBudgetV1::Unread) {
             offer.budget = BallotBlockBudgetV1::of(world.parameters())
                 .map(BallotBlockBudgetV1::for_proposal)
@@ -578,8 +662,7 @@ impl Queue {
         let OfferBudgetV1::Remaining(budget) = &mut offer.budget else {
             return false;
         };
-        verifier_input_bytes(|scope| boards.get(scope), envelope)
-            .is_ok_and(|bytes| budget.charge(bytes).is_ok())
+        bytes.is_some_and(|bytes| budget.charge(bytes).is_ok())
     }
 }
 
