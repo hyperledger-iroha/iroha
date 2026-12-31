@@ -123,7 +123,7 @@ fn terms(
             format!("{kind:?} at most {most} of {asset}"),
         ));
     }
-    let or_none = |value: Option<u64>| value.map_or_else(|| "none".to_owned(), |n| n.to_string());
+    let or_none = |value: Option<u64>| value.map_or("none".to_owned(), |n| n.to_string());
     lines.extend([
         field("  gas limit", or_none(fees.gas_limit().map(Into::into))),
         field("  nonce", or_none(nonce.map(Into::into))),

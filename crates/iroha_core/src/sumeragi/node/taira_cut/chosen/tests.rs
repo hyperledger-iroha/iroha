@@ -473,20 +473,18 @@ fn a_certificate_does_not_help_a_block_that_no_choices_name() {
     let carries = |transactions: &[&SignedTransaction]| {
         body(&chain, transactions.iter().copied().cloned().collect())
     };
-    let cases: &[(u64, &[&SignedTransaction])] = &[
-        (3, &[&unknown]),
+    for (archived, body) in [
+        (3, carries(&[&unknown])),
         // Of the other height.
-        (3, &[&old_two]),
-        (2, &[&old]),
+        (3, carries(&[&old_two])),
+        (2, carries(&[&old])),
         // Not alone.
-        (3, &[&old, &one]),
-        (3, &[&old, &old_two]),
+        (3, carries(&[&old, &one])),
+        (3, carries(&[&old, &old_two])),
         // Above A+2, and at A.
-        (1, &[&old]),
-        (4, &[&old]),
-    ];
-    for &(archived, transactions) in cases {
-        let body = carries(transactions);
+        (1, carries(&[&old])),
+        (4, carries(&[&old])),
+    ] {
         let mut guard = guard_after(&[[&old, &old_two]], archived, [&one, &two]);
         assert_invalid(&mut guard, &body);
         let hash = body.source().block_hash();
@@ -712,6 +710,6 @@ fn the_start_gives_the_driver_the_guarded_executor() {
     // It is the queue from which the executor builds.
     assert!(start.contains(".attach_queue(Arc::clone(&queue))"));
     let (_, driver) = source.split_once("type CutDriver<N> = Driver<").unwrap();
-    let (parameters, _) = driver.split_once(';').unwrap();
+    let (parameters, _) = driver.split_once(";").unwrap();
     assert!(parameters.contains("ChosenBlocks<StateExecutor>,"));
 }
