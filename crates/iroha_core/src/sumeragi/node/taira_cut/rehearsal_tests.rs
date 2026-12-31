@@ -39,14 +39,22 @@ const SHORT: Duration = Duration::from_secs(10);
 const LONG: Duration = Duration::from_mins(1);
 
 /// Run `scenario` in a child process that runs only the test `name`.
-fn alone(name: &str, scenario: impl FnOnce()) {
+fn alone(name: &str, scenario: fn()) {
     static ONE_AT_A_TIME: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
     let _turn = ONE_AT_A_TIME.lock();
     let (_, module) = module_path!().split_once("::").unwrap();
     if !crate::unit_test_support::run_in_isolated_harness(&format!("{module}::{name}")) {
         in_time(SCENARIO_LIMIT, name.to_owned(), || {
-            start_process();
-            scenario();
+            // The multi-copy restart and catch-up scenarios exceed libtest's default
+            // stack in debug builds. Use the same stack budget as the consensus workers.
+            crate::sumeragi::threads::sumeragi_thread_builder(name)
+                .spawn(move || {
+                    start_process();
+                    scenario();
+                })
+                .unwrap()
+                .join()
+                .unwrap();
         });
     }
 }

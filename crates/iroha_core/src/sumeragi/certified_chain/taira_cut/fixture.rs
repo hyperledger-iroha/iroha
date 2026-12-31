@@ -27,7 +27,7 @@ use crate::{
         test_chain::{CertifiedTestChain, PreparedTestChainConfig, TestChainConfig, fixture_keys},
     },
 };
-use iroha_crypto::{Algorithm, KeyPair, PublicKey};
+use iroha_crypto::{Algorithm, HashOf, KeyPair, PublicKey};
 use iroha_data_model::{
     account::{Account, AccountId, address::ChainDiscriminantGuard},
     asset::{AssetBalancePolicy, AssetDefinition},
@@ -37,6 +37,7 @@ use iroha_data_model::{
         Parameter, SumeragiParameter,
         system::{SumeragiConsensusMode, SumeragiNposParameters},
     },
+    prelude::TransactionEntrypoint,
     sumeragi_finality::{
         SumeragiFinalityProof,
         pq::TAIRA_CHAIN_ID_V1,
@@ -47,7 +48,10 @@ use iroha_data_model::{
 use iroha_fs::{OwnerDirectory, PrivateDirectory, PublishMode};
 use iroha_primitives::numeric::NumericSpec;
 use iroha_sumeragi::message::Qc;
-use std::num::NonZeroU64;
+use std::{
+    collections::BTreeSet,
+    num::{NonZeroU64, NonZeroUsize},
+};
 
 /// Fixture epoch length. Every cut fixture uses the same one: the test committee is registered
 /// under the hash of A, which all of them share.
@@ -244,10 +248,10 @@ impl CutStore {
             Startup::Complete,
         );
         hashes.extend(blocks.iter().map(|block| block.block.hash()));
-        let world = if cut.rehearsal {
+        let (world, mut entries) = if cut.rehearsal {
             rehearsal_world()
         } else {
-            World::default()
+            (World::default(), BTreeSet::new())
         };
         let mut state = State::new_with_chain_and_network_id_for_testing(
             world,
@@ -262,8 +266,19 @@ impl CutStore {
             .collect::<Vec<SignedBlock>>();
         store_adopted_journal(&kura, &hashes, &frames, &current);
         let height = frames.len() + cut.committed;
-        for hash in &hashes[..height] {
+        for (index, hash) in hashes[..height].iter().enumerate() {
             state.push_block_hash_for_testing(*hash);
+            if cut.rehearsal {
+                // Only the signed test genesis executed in this World. Advance the
+                // membership frontier alongside the hashes through the empty heights
+                // so that A+1 extends the same cut in both tables.
+                let mut block = state.transactions.block();
+                block.insert_block(
+                    std::mem::take(&mut entries),
+                    NonZeroUsize::new(index + 1).unwrap(),
+                );
+                block.commit().unwrap();
+            }
         }
         let record = |height: usize| match height.checked_sub(frames.len()) {
             None => archived_record(kura.taira_cut_predecessor().unwrap()),
@@ -354,7 +369,7 @@ pub(crate) fn rehearsal_signer() -> KeyPair {
 ///
 /// The genesis belongs to the default test chain, never to the chain of the archive. Every call
 /// gives the same World.
-fn rehearsal_world() -> World {
+fn rehearsal_world() -> (World, BTreeSet<HashOf<TransactionEntrypoint>>) {
     let mut world = World::new();
     runtime::activate_additions_for_testing(
         &world,
@@ -408,9 +423,16 @@ fn rehearsal_world() -> World {
         None,
     )
     .unwrap();
-    Arc::into_inner(state)
+    let entries = genesis
+        .block()
+        .external_entrypoints_slice()
+        .iter()
+        .map(TransactionEntrypoint::hash)
+        .collect();
+    let world = Arc::into_inner(state)
         .expect("nothing else holds the State of the genesis")
-        .world
+        .world;
+    (world, entries)
 }
 
 /// What the opening of a converted State does after its tables are complete: the lane manifests,
@@ -420,6 +442,10 @@ fn allow_execution(state: &State, header: BlockHeader) {
     let manifests = LaneManifestRegistry::empty().rebind(&nexus.lane_catalog, &nexus.governance);
     state.install_lane_manifests_for_testing(&Arc::new(manifests));
     state.update_latest_block_header_cache(header);
+    assert_eq!(
+        state.transactions_latest_height_for_testing(),
+        usize::try_from(header.height().get()).unwrap()
+    );
     state.publish_taira_source(header).unwrap();
 }
 

@@ -2913,8 +2913,17 @@ async fn prepare_dynamic_counter_call(
     ))
 }
 
-#[tokio::test]
-async fn dynamic_and_helper_hidden_contract_writes_serialize_on_four_peers() -> Result<()> {
+#[test]
+fn dynamic_and_helper_hidden_contract_writes_serialize_on_four_peers() -> Result<()> {
+    let context = stringify!(dynamic_and_helper_hidden_contract_writes_serialize_on_four_peers);
+    iroha_test_network::run_on_network_test_stack(
+        context,
+        &mut tokio::runtime::Builder::new_current_thread(),
+        move || run_dynamic_contract_writes(context),
+    )
+}
+
+async fn run_dynamic_contract_writes(context: &'static str) -> Result<()> {
     use futures_util::future::{join_all, try_join_all};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -2955,7 +2964,6 @@ async fn dynamic_and_helper_hidden_contract_writes_serialize_on_four_peers() -> 
             bob_enact_permission,
             iroha_test_samples::BOB_ID.clone(),
         ));
-    let context = stringify!(dynamic_and_helper_hidden_contract_writes_serialize_on_four_peers);
     let network = sandbox::start_network_async_or_skip(builder, context).await?;
     let Some(network) = sandbox::enforce_network_start_requirement(network, context)? else {
         return Ok(());
