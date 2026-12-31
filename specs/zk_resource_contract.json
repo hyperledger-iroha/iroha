@@ -18450,7 +18450,7 @@
           "MAX_WIRE_ENCRYPTED_FRAME_BYTES"
         ],
         "exprs": {
-          "P2P_ENCRYPTION_OVERHEAD_BYTES": "core::mem::size_of::<Nonce<ChaCha20Poly1305>>() + core::mem::size_of::<Tag<ChaCha20Poly1305>>()",
+          "P2P_ENCRYPTION_OVERHEAD_BYTES": "core::mem::size_of::<Nonce<Aes256Gcm>>() + core::mem::size_of::<Tag<Aes256Gcm>>()",
           "MAX_WIRE_ENCRYPTED_FRAME_BYTES": "u32::MAX as usize"
         }
       },
@@ -22609,7 +22609,7 @@
         ]
       },
       {
-        "reason": "The import scan reaches other public ROUNDS constants by name when resolving the RAM-LFE projection counts. These constants govern the respective permutations, fold claims, Keccak and SHA-256 rounds. They do not change the six rounds per affine prime.",
+        "reason": "Terms of excluded limits, matched by name only: the import scan reaches other public ROUNDS constants when resolving the RAM-LFE projection counts. These constants govern the respective permutations, fold claims, Keccak and SHA-256 rounds. They do not change the six rounds per affine prime.",
         "files": [
           {
             "path": "crates/fastpq_prover/src/state_commitment_prototypes/poseidon2.rs",
@@ -22624,16 +22624,16 @@
               "ROUNDS": "FULL_ROUNDS + PARTIAL_ROUNDS"
             },
             "term_of": {
-              "ROUNDS": [
-                "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs: EQUATIONS",
-                "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs: ROWS",
-                "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs: EQUATIONS"
-              ],
               "FULL_ROUNDS": [
                 "crates/fastpq_prover/src/state_commitment_prototypes/poseidon2.rs: ROUNDS"
               ],
               "PARTIAL_ROUNDS": [
                 "crates/fastpq_prover/src/state_commitment_prototypes/poseidon2.rs: ROUNDS"
+              ],
+              "ROUNDS": [
+                "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs: EQUATIONS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs: ROWS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs: EQUATIONS"
               ]
             }
           },
@@ -22698,16 +22698,16 @@
               "ROUNDS": "FULL_ROUNDS + PARTIAL_ROUNDS"
             },
             "term_of": {
-              "ROUNDS": [
-                "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs: EQUATIONS",
-                "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs: ROWS",
-                "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs: EQUATIONS"
-              ],
               "FULL_ROUNDS": [
                 "crates/iroha_pasta/src/poseidon/mod.rs: ROUNDS"
               ],
               "PARTIAL_ROUNDS": [
                 "crates/iroha_pasta/src/poseidon/mod.rs: ROUNDS"
+              ],
+              "ROUNDS": [
+                "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs: EQUATIONS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs: ROWS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs: EQUATIONS"
               ]
             }
           },
@@ -22731,21 +22731,12 @@
       },
       {
         "path": "crates/iroha_core_zk/src/ram_lfe_proof/batch.rs",
-        "reason": "The RAM-LFE worker prepares at most four jobs per local Rayon batch. Callers process the full block sequence in successive windows, including the final partial window. All projection chains use six rounds per prime.",
+        "reason": "The RAM-LFE worker prepares at most four jobs per local Rayon batch. Callers process the full block sequence in successive windows, including the final partial window. The check limits concurrent staging independently of the number of blocks in the proof.",
         "symbols": [
-          "WINDOW",
-          "ROUNDS"
+          "WINDOW"
         ],
         "exprs": {
-          "WINDOW": "4",
-          "ROUNDS": "6"
-        },
-        "term_of": {
-          "ROUNDS": [
-            "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs: EQUATIONS",
-            "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs: ROWS",
-            "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs: EQUATIONS"
-          ]
+          "WINDOW": "4"
         }
       },
       {
@@ -22787,6 +22778,16 @@
         ]
       },
       {
+        "path": "crates/iroha_config/src/parameters/defaults.rs",
+        "reason": "Matched by name only: the offline safety-record conversion (crates/iroha_core/src/sumeragi/records/before_exclusion.rs) compares file sizes with iroha_sumeragi::safety::MAX_RECORD_BYTES, which has its own entry, and the import scan also reaches the public constant of that name in the node configuration defaults. That one is the largest canonical ILS1 record of the Bootle/Lantern issuer. parameters/user.rs uses it only while parsing a node configuration, to size the issuer's local store. It bounds no safety record, transaction or block.",
+        "symbols": [
+          "MAX_RECORD_BYTES"
+        ],
+        "exprs": {
+          "MAX_RECORD_BYTES": "3_310"
+        }
+      },
+      {
         "path": "crates/iroha_parliament_ballot_proof/src/proving.rs",
         "reason": "The import scan reaches the ballot proof pad under the same name as the RAM-LFE backend pad. This declaration fixes the local ballot record layout and grants no additional attachment space.",
         "symbols": [
@@ -22810,7 +22811,6 @@
             "symbols": [
               "N",
               "MAIN",
-              "LIMBS",
               "WIDTH",
               "ROWS",
               "BLOCKS"
@@ -22818,15 +22818,9 @@
             "exprs": {
               "N": "32_768",
               "MAIN": "6",
-              "LIMBS": "MAIN + 2",
               "WIDTH": "32",
               "ROWS": "LIMBS * ROUNDS",
               "BLOCKS": "N / WIDTH"
-            },
-            "term_of": {
-              "LIMBS": [
-                "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs: ROWS"
-              ]
             }
           },
           {
@@ -22867,20 +22861,12 @@
           {
             "path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs",
             "symbols": [
-              "EQUATIONS",
               "N",
               "BLOCKS"
             ],
             "exprs": {
-              "EQUATIONS": "2 * ROUNDS",
               "N": "32_768",
               "BLOCKS": "N / WIDTH"
-            },
-            "term_of": {
-              "EQUATIONS": [
-                "crates/iroha_core_zk/src/ram_lfe_proof/decryption/relation.rs: ROWS",
-                "crates/iroha_core_zk/src/ram_lfe_proof/input/relation.rs: ROWS"
-              ]
             }
           },
           {
@@ -22907,23 +22893,80 @@
       },
       {
         "path": "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs",
-        "reason": "The shared transition trait requires each implementation to declare its row and block counts. The six-prime EQUATIONS count is for client input. Decryption and key registration supply their own row counts.",
+        "reason": "The shared transition trait requires each implementation to declare its row and block counts. Client input, decryption and key registration supply their own.",
         "symbols": [
-          "EQUATIONS",
           "ROWS",
           "BLOCKS"
         ],
         "exprs": {
-          "EQUATIONS": "6 * ROUNDS",
           "ROWS": "",
           "BLOCKS": ""
-        },
-        "term_of": {
-          "EQUATIONS": [
-            "crates/iroha_core_zk/src/ram_lfe_proof/decryption/relation.rs: ROWS",
-            "crates/iroha_core_zk/src/ram_lfe_proof/input/relation.rs: ROWS"
-          ]
         }
+      },
+      {
+        "reason": "Terms of excluded limits: the counts that make up the RAM-LFE proof rows classified above. Every projection chain uses six rounds per prime. Key registration covers the six main primes and both special primes. Client input has one equation per round for six primes, and decryption for two. The source scan attributes both EQUATIONS constants to both referencing modules by name. These are fixed proof dimensions, not independent ceilings.",
+        "files": [
+          {
+            "path": "crates/iroha_core_zk/src/ram_lfe_proof/batch.rs",
+            "symbols": [
+              "ROUNDS"
+            ],
+            "exprs": {
+              "ROUNDS": "6"
+            },
+            "term_of": {
+              "ROUNDS": [
+                "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs: EQUATIONS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs: ROWS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs: EQUATIONS"
+              ]
+            }
+          },
+          {
+            "path": "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs",
+            "symbols": [
+              "LIMBS"
+            ],
+            "exprs": {
+              "LIMBS": "MAIN + 2"
+            },
+            "term_of": {
+              "LIMBS": [
+                "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs: ROWS"
+              ]
+            }
+          },
+          {
+            "path": "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs",
+            "symbols": [
+              "EQUATIONS"
+            ],
+            "exprs": {
+              "EQUATIONS": "2 * ROUNDS"
+            },
+            "term_of": {
+              "EQUATIONS": [
+                "crates/iroha_core_zk/src/ram_lfe_proof/decryption/relation.rs: ROWS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/input/relation.rs: ROWS"
+              ]
+            }
+          },
+          {
+            "path": "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs",
+            "symbols": [
+              "EQUATIONS"
+            ],
+            "exprs": {
+              "EQUATIONS": "6 * ROUNDS"
+            },
+            "term_of": {
+              "EQUATIONS": [
+                "crates/iroha_core_zk/src/ram_lfe_proof/decryption/relation.rs: ROWS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/input/relation.rs: ROWS"
+              ]
+            }
+          }
+        ]
       },
       {
         "path": "crates/iroha_core_zk/src/ram_lfe_proof/execution/frames.rs",
@@ -31531,6 +31574,16 @@
         "exprs": {
           "ROW_LIMIT": "4 * 1024 * 1024"
         }
+      },
+      {
+        "path": "crates/iroha_core/src/runtime/catalog/build_memo.rs",
+        "reason": "The release catalog build memo samples sixteen identities of a longer compiled access list to choose a hash bucket. Full equality decides every hit, and the sample never enters a definition identity. It limits no input and changes no verdict.",
+        "symbols": [
+          "SAMPLES"
+        ],
+        "exprs": {
+          "SAMPLES": "16"
+        }
       }
     ],
     "literals": {
@@ -36999,7 +37052,7 @@
           ]
         },
         {
-          "reason": "One producer-finance order admits up to sixteen customer advances, one to sixteen milestones and two to eight independent providers. These counts constrain the terms of that order and set no transaction envelope or proof budget.",
+          "reason": "One producer-finance order admits up to sixteen customer advances, one to sixteen milestones and two to eight independent providers. The order status read refuses more settlements, contested claims or unresolved external claims than those sixteen milestones. These counts constrain the terms of that order and set no transaction envelope or proof budget.",
           "files": [
             {
               "path": "crates/iroha_data_model/src/governance/economics/order.rs",
@@ -37007,6 +37060,14 @@
                 "self.deposits.len() > 16": 1,
                 "(1..=16).contains(&self.schedule.len())": 1,
                 "(2..=8).contains(&self.providers.len())": 1
+              }
+            },
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/reads.rs",
+              "sites": {
+                "settlements > 16": 1,
+                "s.contested_claims > 16": 1,
+                "s.unresolved_external_claims > 16": 1
               }
             }
           ]
@@ -37065,6 +37126,17 @@
               "path": "crates/iroha_core/src/sumeragi/driver/ingress.rs",
               "sites": {
                 "self.since_proposal.saturating_add(1) >= 9": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Kura warns the operator when a write takes a storage limit past 70, 85 or 95 percent, and at every 256th sequence number while use is at or above 70 percent. The percentage only selects when a log warning is written. The three calls, one for canonical blocks and two for FASTPQ artifacts, sit beside refusals that compare exact counts and bytes with the configured limits.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/kura.rs",
+              "sites": {
+                "after >= 70": 1
               }
             }
           ]

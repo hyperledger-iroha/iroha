@@ -981,7 +981,7 @@
     "crates/iroha_core/src/kura/canonical_cache_and_outbox.rs::fn remove<K: Ord>(": "347547ea2bdaac33e8e5f7aee4ad6981c4ad5bf75def8215f04f2e0aed76d8fe",
     "crates/iroha_core/src/kura/canonical_wire_identity.rs::fn canonical_block_wire_identity(": "7762da51bd434f0cd3f1760123f8331e902520103f5d5a818a5bafff42a5d52a",
     "crates/iroha_core/src/kura/durable_block_and_atomic_sidecar_io.rs::fn acquire_for_append<G>(": "1705c426f2709bfec0b3064726042a1f715114165325a8fe2a20b26804647d8e",
-    "crates/iroha_core/src/kura/durable_block_and_atomic_sidecar_io.rs::fn persist_block_at_height_while_locked(": "5dda6d01e06b8a2ef8271f9bac5aa081fafcbe7581c5a3ef45e233c9386d953c",
+    "crates/iroha_core/src/kura/durable_block_and_atomic_sidecar_io.rs::fn persist_block_at_height_while_locked(": "16b5c2bbe83913e39954a21e66c850f8ba35804696623ce7a2b00aa313f6b2f7",
     "crates/iroha_core/src/kura/durable_block_and_atomic_sidecar_io.rs::fn store_block_durable(": "9a1669a761ecd58802cb78c0ab79673b2db054544e8231dae01c62227b7810d5",
     "crates/iroha_core/src/kura/file_error_support.rs::fn sync_dir(": "e8757d0003b8ab388758c2ff1a2b5814b21f653e583735bbbea03852308ab9f1",
     "crates/iroha_core/src/runtime/lifecycle_support.rs::fn c10_for_selection(": "bf74c614e81a15f7e70a93014ec852e920604d643265020f3cb2ecfbaa9ebe4c",

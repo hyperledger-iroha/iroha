@@ -61,7 +61,7 @@
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn ensure_resolved_numeric_asset_transfer_policies(": "7f60383e800b528b89b763e8b4e85273609ed487d3046d539e742b36da3f612b",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn execute_verified_amx_movement(": "6824c61fac2ff33cfe6f76eb267affb90c7851c4f3fb3706180198518b02121a",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn precheck_numeric_asset_transfer_delta_exact_with_control_policy(": "acd07a9e2c42de0dc14e1521f3a85487c8af04716e0f8d94ee6d228696eb70da",
-    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn retained(": "a4af3a972c7f76cee31c96e56e9e0ca059f2a77c88af43da72b7f5a3ebc3b7aa",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn retained(": "72cfdc0957a3babe86cadb595335c79b5cd88158c36cfe0336d0a41ec392a398",
     "crates/iroha_core/src/sumeragi/amx/native.rs::fn execute_settle_original(": "8e846ba483e8b02c723327691fbfea5018ef6f8c1995022b17a8c44a168d4581",
     "crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn observe(": "085f1332c4fcfd95cd856becc8a078bd5ea444bfa1607dfc6396b666c3834bfc",
     "crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn settle<E: AmxEscrow>(": "f2cca5aca14bc15ab8e0c6e2b0d32e842580d4ac62b21a9c787ab288cec11972",
