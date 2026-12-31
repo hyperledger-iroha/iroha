@@ -119,10 +119,10 @@ mod tests {
                     let budget = AllocationBudget::new(usize::MAX);
                     let read = || ChargedMerkleTree::<()>::decode_payload(&bytes, &budget);
                     // Both decoders charge the scheme and the complete framed sequence,
-                    // then each leaf payload, span and nominal destination slot.
+                    // then one metadata byte, payload, span and destination slot per leaf.
                     let (_, field, _) = MerkleTree::<()>::serialized_fields(&bytes).unwrap();
                     let per_leaf =
-                        Hash::LENGTH + size_of::<SequenceSpan>() + size_of::<HashOf<()>>();
+                        1 + Hash::LENGTH + size_of::<SequenceSpan>() + size_of::<HashOf<()>>();
                     let logical = size_of::<u8>() + field.len() + usize::from(len) * per_leaf;
                     let limits = |storage| {
                         DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, storage, 32)
