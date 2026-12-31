@@ -7757,7 +7757,7 @@
    "zk-proof-tags": {"class": "validity_gate", "entry": "feature.zk_halo2_family", "cfg_sites": 0},
    "zk-tests": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
    "kagemusha-simulator": {"class": "development_or_test", "reason": "Explicit nonshipping software-key wallet simulator for genuine-proof merchant acceptance; not a node release feature."},
-   "taira-cut": {"class": "availability_gate", "entry": "feature.taira_cut", "cfg_sites": 46}
+   "taira-cut": {"class": "availability_gate", "entry": "feature.taira_cut", "cfg_sites": 45}
   },
   "iroha_core_privacy": {
    "default": {"class": "packaging", "reason": "The default feature set of the crate."},
@@ -7937,7 +7937,7 @@
  },
  "summary": {
   "entries": 255,
-  "sites": 1702,
+  "sites": 1700,
   "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 133, "open": 40, "out_of_plan": 21, "unsupported": 18},
   "by_owner": {"-": 154, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 31, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
  }

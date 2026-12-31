@@ -30740,6 +30740,20 @@
         }
       },
       {
+        "reason": "At startup the node verifies a separately pinned adoption certificate. These limits bound its complete predecessor ledger, the Core header window ending at the checkpoint and the canonical certificate bytes. Exceeding a limit refuses the import before live transaction admission or proof verification.",
+        "path": "crates/iroha_data_model/src/runtime/adoption/certificate.rs",
+        "symbols": [
+          "MAX_ADOPTION_LEDGER_HEADERS",
+          "MAX_ADOPTION_CORE_HEADERS",
+          "MAX_ADOPTION_CERTIFICATE_BYTES"
+        ],
+        "exprs": {
+          "MAX_ADOPTION_LEDGER_HEADERS": "65_536",
+          "MAX_ADOPTION_CORE_HEADERS": "4_096",
+          "MAX_ADOPTION_CERTIFICATE_BYTES": "64 * 1024 * 1024"
+        }
+      },
+      {
         "reason": "The Taira monetary migration certificate carries the independently reproduced plan and four signatures between validators. Its encoding limit applies only to that certificate.",
         "path": "crates/iroha_data_model/src/sumeragi_finality/taira_history/migration.rs",
         "symbols": [
@@ -32841,12 +32855,6 @@
               "path": "crates/iroha_data_model/src/sorafs/stream_token_gateway.rs",
               "sites": {
                 "self.lease_ttl_ms > 300_000": 1
-              }
-            },
-            {
-              "path": "crates/iroha_torii/src/routing.rs",
-              "sites": {
-                "ttl_ms > 86_400_000": 1
               }
             },
             {
@@ -36846,6 +36854,18 @@
               "path": "crates/iroha_core/src/snapshot.rs",
               "sites": {
                 "usize::BITS > 32": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Genesis has no Core header or CommitQC. The adoption checkpoint and the first height of its Core header window must therefore both be at least 2.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/runtime/adoption/certificate.rs",
+              "sites": {
+                "record.height < 2": 1,
+                "*first >= 2": 1
               }
             }
           ]

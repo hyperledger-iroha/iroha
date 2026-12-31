@@ -745,7 +745,22 @@ mod tests {
         let primitive = include_str!("../../../../../fastpq_isi/src/poseidon_digest384.rs");
         assert!(primitive.contains("const FULL_ROUNDS_HALF_V1: usize = 4;"));
         assert!(primitive.contains("const PARTIAL_ROUNDS_V1: usize = 57;"));
-        assert!(primitive.contains("multiply_v1(multiply_v1(fourth, square), value)"));
-        assert!(primitive.contains(".fold(0_u64, |sum, (column, value)|"));
+        let body = |function: &str| {
+            primitive
+                .split_once(function)
+                .and_then(|(_, rest)| rest.split_once("\n}"))
+                .expect("shared scalar function")
+                .0
+        };
+        let pow7 = body("fn pow7_lazy_v1(");
+        assert_eq!(pow7.matches("multiply_lazy_v1(").count(), 4);
+        assert!(pow7.contains("multiply_lazy_v1(multiply_lazy_v1(fourth, square), value)"));
+        // Each row accumulates one product per column from zero before reduction.
+        let row = body("fn mds_row_lazy_v1(");
+        assert!(row.contains("let mut sum = 0_u128;"));
+        assert!(row.contains("for (coefficient, word) in row.iter().zip(state)"));
+        assert!(row.contains("sum.overflowing_add(u128::from(*coefficient) * u128::from(*word))"));
+        let permutation = body("fn permute_v1(");
+        assert_eq!(permutation.matches("mds_row_lazy_v1(").count(), 3);
     }
 }

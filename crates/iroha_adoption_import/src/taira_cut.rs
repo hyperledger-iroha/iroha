@@ -35,16 +35,11 @@ use thiserror::Error;
 use replaced::{Earlier, Programs};
 pub use text::{readable_address, readable_name, statement_lines};
 
-/// The lanes that continue after the cut.
 pub mod lanes;
-/// The descriptor of the approved release.
 pub mod release;
-/// Choices that replace earlier choices for the same last old block.
 pub mod replaced;
-/// The two approvals beside the cut: the change of the runtime, and a later release.
 pub mod requests;
 mod text;
-/// The two transactions of the first two new blocks.
 #[cfg(feature = "native-successor")]
 pub mod transactions;
 
