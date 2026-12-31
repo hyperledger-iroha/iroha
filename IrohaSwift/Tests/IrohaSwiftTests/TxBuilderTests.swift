@@ -137,7 +137,7 @@ private final class PipelineURLProtocol: URLProtocol {
         return (202, Data())
     }
 
-    private static func makeStatusBody(hash: String, kind: String, resolvedFrom: String) -> Data {
+    fileprivate static func makeStatusBody(hash: String, kind: String, resolvedFrom: String) -> Data {
         var status: [String: Any] = [
             "kind": kind
         ]
@@ -176,7 +176,7 @@ private final class PipelineURLProtocol: URLProtocol {
         path.hasSuffix("/v1/node/capabilities")
     }
 
-    private static var nodeCapabilitiesBody: Data {
+    fileprivate static var nodeCapabilitiesBody: Data {
         let body: [String: Any] = [
             "abi_version": 1,
             "data_model_version": ToriiNodeCapabilities.expectedDataModelVersion,
@@ -2571,9 +2571,173 @@ final class TxBuilderTests: XCTestCase {
     }
 
     @available(iOS 15.0, macOS 12.0, *)
-    private func makePipelineSDK() throws -> IrohaSDK {
+    func testLostAcknowledgementAndReadTimeoutNeverReplayPayment() async throws {
+        let sdk = try makePipelineSDK(protocolClass: StubURLProtocol.self)
+        let envelope = try makeSubmitEnvelope(sdk)
+        let hash = envelope.hashHex
+        var posts = 0
+        var reads = 0
+        defer { StubURLProtocol.handler = nil }
+        StubURLProtocol.handler = { request in
+            let url = try XCTUnwrap(request.url)
+            func response(_ code: Int, _ data: Data) throws -> (HTTPURLResponse, Data?) {
+                (try XCTUnwrap(HTTPURLResponse(url: url, statusCode: code, httpVersion: nil,
+                                               headerFields: ["Content-Type": "application/json"])), data)
+            }
+            switch url.path {
+            case "/v1/node/capabilities":
+                return try response(200, PipelineURLProtocol.nodeCapabilitiesBody)
+            case "/v1/pipeline/transactions":
+                XCTAssertEqual(request.httpMethod, "POST")
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Idempotency-Key"), hash)
+                posts += 1
+                throw URLError(.timedOut)
+            case "/v1/pipeline/transactions/status":
+                XCTAssertEqual(request.httpMethod, "GET")
+                let query = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
+                XCTAssertEqual(query.first { $0.name == "hash" }?.value, hash)
+                XCTAssertEqual(query.first { $0.name == "scope" }?.value, "global")
+                reads += 1
+                if reads == 1 { throw URLError(.networkConnectionLost) }
+                if reads == 2 {
+                    let code = "pipeline_transaction_status_not_found"
+                    return try response(404, JSONSerialization.data(withJSONObject: [
+                        "code": code, "message": "Not found", "details": [code: ["hash": hash, "scope": "global"]]
+                    ]))
+                }
+                return try response(200, PipelineURLProtocol.makeStatusBody(
+                    hash: hash, kind: "Applied", resolvedFrom: reads == 3 ? "cache" : "state"
+                ))
+            default:
+                XCTFail("Unexpected request")
+                throw URLError(.unsupportedURL)
+            }
+        }
+        let options = PipelineStatusPollOptions(pollInterval: 0, timeout: 5, maxAttempts: 3)
+        let first = try await sdk.submitAndReconcile(envelope: envelope, pollOptions: options)
+        guard case let .unresolved(savedHash, attempts) = first else {
+            return XCTFail("A cache observation cannot settle the payment")
+        }
+        XCTAssertEqual(savedHash, hash)
+        XCTAssertEqual(attempts, 3)
+        XCTAssertEqual(posts, 1)
+        XCTAssertEqual(reads, 3)
+
+        // Restart with the persisted hash alone, without credentials or signed wire.
         let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [PipelineURLProtocol.self]
+        config.protocolClasses = [StubURLProtocol.self]
+        let restored = IrohaSDK(baseURL: sdk.baseURL, session: URLSession(configuration: config))
+        let result = try await restored.reconcileTransaction(hashHex: savedHash, pollOptions: options)
+        guard case .applied(let status) = result else { return XCTFail("Expected global Applied") }
+        XCTAssertEqual(status.hash, hash)
+        XCTAssertEqual(status.status.blockHeight, 7)
+        XCTAssertEqual(posts, 1)
+        XCTAssertEqual(reads, 4)
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testReconciliationAfterAcknowledgementOrGatewayTimeout() async throws {
+        for code in [202, 504] {
+            PipelineURLProtocol.reset()
+            PipelineURLProtocol.configureSubmissions(responses: [(code, nil)])
+            PipelineURLProtocol.configure(statuses: ["Approved", "Applied"])
+            let sdk = try makePipelineSDK()
+            let envelope = try makeSubmitEnvelope(sdk)
+            let result = try await sdk.submitAndReconcile(
+                envelope: envelope, pollOptions: .init(pollInterval: 0, timeout: 5, maxAttempts: 2)
+            )
+            guard case .applied(let status) = result else { return XCTFail("Expected Applied") }
+            XCTAssertEqual(status.hash, envelope.hashHex)
+            XCTAssertEqual(PipelineURLProtocol.drainObservedIdempotencyKeys(), [envelope.hashHex])
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testReconciliationDoesNotHideInvalidAcknowledgement() async throws {
+        PipelineURLProtocol.reset()
+        PipelineURLProtocol.configureSubmissions(responses: [(202, Data("{}".utf8))])
+        PipelineURLProtocol.configure(statuses: ["Applied"])
+        let sdk = try makePipelineSDK()
+        let envelope = try makeSubmitEnvelope(sdk)
+        do {
+            _ = try await sdk.submitAndReconcile(envelope: envelope)
+            XCTFail("An invalid receipt must fail closed")
+        } catch is ToriiClientError {
+            XCTAssertEqual(PipelineURLProtocol.drainObservedIdempotencyKeys(), [envelope.hashHex])
+            XCTAssertFalse(PipelineURLProtocol.drainObservedPaths().contains("/v1/pipeline/transactions/status"))
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testReconciliationRequiresStateForFailure() async throws {
+        let sdk = try makePipelineSDK()
+        for kind in ["Rejected", "Expired"] {
+            PipelineURLProtocol.reset()
+            PipelineURLProtocol.configure(observations: [(kind, "cache"), ("Committed", "state"), (kind, "state")])
+            let result = try await sdk.reconcileTransaction(
+                hashHex: Self.pipelineHash, pollOptions: .init(pollInterval: 0, timeout: 5, maxAttempts: 3)
+            )
+            guard case .failed(let status) = result else { return XCTFail("Expected terminal failure") }
+            XCTAssertEqual(status.hash, Self.pipelineHash)
+            XCTAssertEqual(status.status.kind, kind)
+            XCTAssertEqual(status.resolvedFrom, "state")
+            XCTAssertEqual(PipelineURLProtocol.drainObservedPaths(),
+                           Array(repeating: "/v1/pipeline/transactions/status", count: 3))
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testReconciliationRejectsUnrelatedHashAndInvalidInput() async throws {
+        let sdk = try makePipelineSDK(protocolClass: StubURLProtocol.self)
+        var requests = 0
+        defer { StubURLProtocol.handler = nil }
+        StubURLProtocol.handler = { request in
+            requests += 1
+            XCTAssertEqual(request.httpMethod, "GET")
+            let url = try XCTUnwrap(request.url)
+            return (try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+                                                 headerFields: ["Content-Type": "application/json"])),
+                    PipelineURLProtocol.makeStatusBody(hash: String(repeating: "d", count: 64),
+                                                       kind: "Applied", resolvedFrom: "state"))
+        }
+        for hash in ["invalid", Self.pipelineHash] {
+            do {
+                _ = try await sdk.reconcileTransaction(hashHex: hash)
+                XCTFail("Accepted an invalid or unrelated hash")
+            } catch ToriiClientError.invalidPayload {}
+        }
+        XCTAssertEqual(requests, 1)
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testReconciliationPreflightTimeoutDoesNotPollOrSubmit() async throws {
+        let sdk = try makePipelineSDK(protocolClass: StubURLProtocol.self)
+        let envelope = try makeSubmitEnvelope(sdk)
+        var requests = 0
+        defer { StubURLProtocol.handler = nil }
+        StubURLProtocol.handler = { request in
+            requests += 1
+            XCTAssertEqual(request.url?.path, "/v1/node/capabilities")
+            throw URLError(.timedOut)
+        }
+        do {
+            _ = try await sdk.submitAndReconcile(envelope: envelope, pollOptions: .init(maxAttempts: 0))
+            XCTFail("Expected invalid options")
+        } catch ToriiClientError.invalidPayload {}
+        XCTAssertEqual(requests, 0)
+        do {
+            _ = try await sdk.submitAndReconcile(envelope: envelope, pollOptions: .init(maxAttempts: 1))
+            XCTFail("Expected a preflight error")
+        } catch ToriiClientError.transport(let error) {
+            XCTAssertEqual((error as? URLError)?.code, .timedOut)
+        }
+        XCTAssertEqual(requests, 1)
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    private func makePipelineSDK(protocolClass: URLProtocol.Type = PipelineURLProtocol.self) throws -> IrohaSDK {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [protocolClass]
         let session = URLSession(configuration: config)
         let keypair = try makeFixtureKeypair()
         return IrohaSDK(

@@ -780,6 +780,28 @@ public enum PipelineStatusError: Error, LocalizedError {
     }
 }
 
+/// The result of checking one transaction against global ledger state.
+public enum TransactionFinality: Sendable {
+    case applied(ToriiPipelineTransactionStatus)
+    /// An authoritative Rejected or Expired observation.
+    case failed(ToriiPipelineTransactionStatus)
+    /// The polling budget ended without a decision. Keep this hash for read-only recovery.
+    case unresolved(hashHex: String, attempts: Int)
+}
+
+extension ToriiClientError {
+    var isPipelineInterruption: Bool {
+        switch self {
+        case .transport(let error as URLError):
+            return error.code == .timedOut || error.code == .networkConnectionLost
+        case .api(let error):
+            return error.status == 408 || error.status == 504
+        default:
+            return false
+        }
+    }
+}
+
 public final class IrohaSDK: @unchecked Sendable {
     public let baseURL: URL
     public let defaultSigningAlgorithm: SigningAlgorithm
@@ -1543,6 +1565,48 @@ public final class IrohaSDK: @unchecked Sendable {
         try await submit(envelope: envelope)
         return try await toriiRestClient.waitForTransactionStatus(hashHex: envelope.hashHex,
                                                                   pollOptions: options)
+    }
+
+    /// Persist the envelope hash before calling this once. If the acknowledgement times
+    /// out or the connection drops, only poll the original hash. Never replay the POST.
+    /// After cancellation or restart, use reconcileTransaction(hashHex:pollOptions:) instead.
+    @available(iOS 15.0, macOS 12.0, *)
+    public func submitAndReconcile(
+        envelope: SignedTransactionEnvelope,
+        pollOptions: PipelineStatusPollOptions? = nil
+    ) async throws -> TransactionFinality {
+        let options = pollOptions ?? pipelinePollOptions
+        try options.validate()
+        let client = try collections
+        try Task.checkCancellation()
+        try envelope.validateSubmissionHash()
+        // A capabilities timeout precedes dispatch. Keep it outside the recovery path.
+        try await client.validateTransactionSubmissionCompatibility()
+        do {
+            try await submit(envelope: envelope)
+        } catch let error as ToriiClientError where error.isPipelineInterruption {
+            try Task.checkCancellation()
+        }
+        return try await reconcileTransaction(hashHex: envelope.hashHex, pollOptions: options)
+    }
+
+    /// Resume by exact hash, without a signing key or a transaction submission.
+    /// Missing status, cache hints and interrupted reads cannot establish failure.
+    @available(iOS 15.0, macOS 12.0, *)
+    public func reconcileTransaction(
+        hashHex: String,
+        pollOptions: PipelineStatusPollOptions? = nil
+    ) async throws -> TransactionFinality {
+        do {
+            let status = try await collections.waitForTransactionStatus(
+                hashHex: hashHex, pollOptions: pollOptions ?? pipelinePollOptions, retryReadTimeouts: true
+            )
+            return .applied(status)
+        } catch PipelineStatusError.failure(_, _, let status) {
+            return .failed(status)
+        } catch PipelineStatusError.timeout(let hash, let attempts) {
+            return .unresolved(hashHex: hash, attempts: attempts)
+        }
     }
 
     @available(iOS 15.0, macOS 12.0, *)

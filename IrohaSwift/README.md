@@ -1975,6 +1975,38 @@ if #available(iOS 15, macOS 12, *) {
 }
 ```
 
+### Recovering a signed transaction after a timeout
+
+Persist the transaction hash and network with the payment intent **before** dispatch.
+Call `submitAndReconcile` once for that intent. If the submission response times out
+or the connection drops, the SDK polls the original hash. Status reads share one
+polling budget, including interrupted attempts. The budget starts after submission.
+
+```swift
+let options = PipelineStatusPollOptions(pollInterval: 1, timeout: 20, maxAttempts: 10)
+let outcome = try await sdk.submitAndReconcile(envelope: envelope, pollOptions: options)
+switch outcome {
+case .applied(let status):
+    print("Applied", status.hash)
+case .failed(let status):
+    print(status.status.kind, status.hash) // Rejected or Expired in global state
+case .unresolved(let hash, let attempts):
+    print("Still awaiting confirmation", hash, attempts)
+}
+```
+
+After a restart, cancellation or unresolved result, restore the original network
+and use only the saved hash. This call never signs or submits a transaction.
+
+```swift
+let outcomeAfterRestart = try await sdk.reconcileTransaction(hashHex: savedHash, pollOptions: options)
+```
+
+Keep the record until a definitive result is available. A missing status or a
+cache hint does not prove that a payment failed. Cancellation, invalid receipts,
+mismatched hashes and other validation errors still throw. An error after dispatch
+is not permission to submit again. Existing `submitAndWait` behavior is unchanged.
+
 ### Recovering a Nexus transfer
 
 Nexus transfer drafts use the current Unix time in milliseconds when

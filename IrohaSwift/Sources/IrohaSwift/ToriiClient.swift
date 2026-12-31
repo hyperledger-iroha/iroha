@@ -20636,6 +20636,14 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
 
     public func waitForTransactionStatus(hashHex: String,
                                          pollOptions: PipelineStatusPollOptions = .default) async throws -> ToriiPipelineTransactionStatus {
+        try await waitForTransactionStatus(hashHex: hashHex, pollOptions: pollOptions, retryReadTimeouts: false)
+    }
+
+    func waitForTransactionStatus(
+        hashHex: String,
+        pollOptions: PipelineStatusPollOptions,
+        retryReadTimeouts: Bool
+    ) async throws -> ToriiPipelineTransactionStatus {
         try pollOptions.validate()
         let expectedHash = try ToriiRequestValidation.exactTransactionHashHex(
             hashHex,
@@ -20652,17 +20660,27 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
             return deadline.uptimeNanoseconds - now
         }
 
+        // A lost status response consumes one attempt and never resets the deadline.
+        @Sendable func readStatus() async throws -> ToriiPipelineTransactionStatus? {
+            do {
+                return try await self.getTransactionStatus(hashHex: expectedHash)
+            } catch let error as ToriiClientError where retryReadTimeouts && error.isPipelineInterruption {
+                try Task.checkCancellation()
+                return nil
+            }
+        }
+
         var attempts = 0
         while true {
             _ = try remainingTime(attempts: attempts)
             attempts += 1
             let observation: ToriiPipelineTransactionStatus?
             if deadline == .distantFuture {
-                observation = try await getTransactionStatus(hashHex: expectedHash)
+                observation = try await readStatus()
             } else {
                 // Cancel the URLSession read if it outlives the total polling budget.
                 observation = try await withThrowingTaskGroup(of: ToriiPipelineTransactionStatus?.self) { group in
-                    group.addTask { try await self.getTransactionStatus(hashHex: expectedHash) }
+                    group.addTask { try await readStatus() }
                     group.addTask { [attempts] in
                         try await Task.sleep(nanoseconds: remainingTime(attempts: attempts))
                         throw PipelineStatusError.timeout(hash: expectedHash, attempts: attempts)
