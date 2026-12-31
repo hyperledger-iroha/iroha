@@ -32,6 +32,39 @@ fn kura_transaction_history_has_one_finite_file_configured_limit() {
 }
 
 #[test]
+fn kura_resident_blocks_have_one_finite_file_configured_limit() {
+    assert_eq!(
+        load_root(base_table()).kura.resident_block_bytes.get(),
+        defaults::kura::RESIDENT_BLOCK_BYTES.get()
+    );
+    for bytes in [0, 1, 16 * 1024 * 1024] {
+        let mut table = base_table();
+        table
+            .entry("kura")
+            .or_insert_with(|| Value::Table(Table::new()))
+            .as_table_mut()
+            .expect("kura table")
+            .insert("resident_block_bytes".into(), Value::Integer(bytes));
+        let result = actual::Root::from_toml_source(TomlSource::inline(table));
+        if bytes == 0 {
+            assert!(
+                format!("{:?}", result.expect_err("zero is not unlimited"))
+                    .contains("kura.resident_block_bytes must be nonzero")
+            );
+        } else {
+            assert_eq!(
+                result
+                    .expect("positive finite policy")
+                    .kura
+                    .resident_block_bytes
+                    .get(),
+                u64::try_from(bytes).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
 fn kura_hash_history_has_one_finite_file_configured_limit() {
     assert_eq!(
         load_root(base_table()).kura.block_hash_history_bytes.get(),

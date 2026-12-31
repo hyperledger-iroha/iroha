@@ -20,9 +20,11 @@ pub use parent_service_copy::{
 use parent_service_qc::ParentServiceQcPreparation;
 mod parent_service_context;
 mod parent_service_inputs;
+mod parent_service_relation;
 mod taira_parent;
 pub use taira_parent::ArchivedTairaParent;
 mod parent_service_signers;
+use crate::block::ahead::EarlyEquations;
 use parent_service_context::{
     ParentServiceBlock, parent_service_authority, verify_service_boundary,
 };
@@ -1858,26 +1860,7 @@ impl ParentServicePreparation {
         parent: &SignedBlock,
     ) -> Result<(), ParentServiceError> {
         self.require_complete(view, parent.header().height().get())?;
-        let (predecessor, _, authority, config, context) = self.service_inputs();
-        let original = self.native_current()?;
-        let descriptor = self
-            .completed_parent()
-            .map(|(_, measured)| ParentCertificateSource { original, measured });
-        context
-            .prepare_certificate_source_with_admission(
-                descriptor.as_ref().map_or(
-                    CertificateSource::Original(original),
-                    CertificateSource::Parent,
-                ),
-                authority,
-                Some(config),
-                None,
-                &mut query_scratch_admission,
-                None,
-            )
-            .map_err(parent_verification_source)?;
-        verify_service_boundary(original, predecessor, authority).map_err(parent_source_failure)?;
-        check_parent_service_original(parent, original)
+        self.check_producer_relation(parent)
     }
     /// Prepare the original QC and complete paid signer graph before a disposable overlay.
     ///
@@ -1932,13 +1915,18 @@ impl ParentServicePreparation {
     /// prefix and so hash inputs the block's gate refused (`specs/account_id_commitment.md`
     /// section 9.4, D2). A locally expanded block carries them and is prepared through
     /// [`Self::prepare_proposal_qc`].
+    ///
+    /// With `evidence`, a proposal whose every input the gate covers also starts its Ed25519
+    /// equations on `workers`. They answer nothing here: validation reads them where it reads
+    /// every signature verdict, and any refusal on the way there cancels them.
     pub(crate) fn prepare_original_proposal_qc(
         &mut self,
         view: &(impl StateReadOnly + ?Sized),
         proposal: &SignedBlock,
         inputs: Option<&crate::tx::BlockInputsChecked<'_>>,
         workers: Option<&rayon::ThreadPool>,
-    ) -> Result<(), ParentServiceError> {
+        evidence: Option<&crate::tx::Ed25519EvidenceContext<'_>>,
+    ) -> Result<Option<EarlyEquations>, ParentServiceError> {
         if proposal
             .lane_merge()
             .is_some_and(|section| section.merged_count != 0)
@@ -1947,19 +1935,32 @@ impl ParentServicePreparation {
                 "a proposal carries merged entrypoints".into(),
             ));
         }
-        if let (Some(gate), Some(pool)) = (inputs, workers) {
-            parent_service_inputs::prepare_identities(proposal, gate, pool);
-        }
-        self.prepare_proposal_qc(view, proposal, inputs)
+        let equations = inputs.zip(workers).and_then(|(gate, pool)| {
+            let inputs = parent_service_inputs::prepare_identities(proposal, gate, pool, evidence)?;
+            EarlyEquations::equations(pool, inputs)
+        });
+        self.prepare_proposal_qc(view, proposal, inputs)?;
+        Ok(equations)
     }
-    /// Reauthenticate offered bytes against the same retained native cut and exact proposal.
-    pub(crate) fn authenticate(
+    /// Repeat the proposal comparisons on the execution owner's live input.
+    pub(crate) fn authenticate_output(
         &self,
         view: &(impl StateReadOnly + ?Sized),
-        proposal: &SignedBlock,
+        owner: &iroha_data_model::block::OutputProposal<'_>,
     ) -> Result<Option<VerifiedParentService>, ParentServiceError> {
+        self.authenticate(view, owner.commitments())
+    }
+
+    /// Reauthenticate offered bytes against the same retained native cut and exact proposal.
+    pub(crate) fn authenticate<'a>(
+        &self,
+        view: &(impl StateReadOnly + ?Sized),
+        input: impl Into<iroha_data_model::block::ProposalCommitments<'a>>,
+    ) -> Result<Option<VerifiedParentService>, ParentServiceError> {
+        let input = input.into();
+        let proposal = input.block();
         proposal
-            .validate_proposal_commitments()
+            .validate_proposal_commitments_with(input)
             .map_err(|error| ParentServiceError::Invalid(error.clone()))?;
         let parent_height = proposal
             .header()

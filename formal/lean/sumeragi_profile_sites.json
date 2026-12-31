@@ -176,7 +176,7 @@
   "author-table": {
    "class": "syntactic-read",
    "lean": [],
-   "note": "PayloadAuthoring::prepare's table arithmetic (author.rs:147, 175-176, 182, 184: the table capacity, the digest prefix length, the signatures already written, position - 1 and the row-hash range). Its only reader is the sign-site translator, which takes from prepare the signing call, its signer parameter and the provenance of the signed bytes (a frozen array built by statement); it emits a site table and no program over prepare's blocks, and no Lean hypothesis cites that table. The release build's MIR differs at these sites only by the assert terminators, which add or remove no call or write, so the table is the same in both builds. --check fails if another translator starts reading prepare (PREMISES)."
+   "note": "PayloadAuthoring::prepare's table arithmetic (author.rs:146, 174-175, 181, 183: the table capacity, the digest prefix length, the signatures already written, position - 1 and the row-hash range). Its only reader is the sign-site translator, which takes from prepare the signing call, its signer parameter and the provenance of the signed bytes (a frozen array built by statement); it emits a site table and no program over prepare's blocks, and no Lean hypothesis cites that table. The release build's MIR differs at these sites only by the assert terminators, which add or remove no call or write, so the table is the same in both builds. --check fails if another translator starts reading prepare (PREMISES)."
   },
   "replay-footprint": {
    "class": "unreachable",

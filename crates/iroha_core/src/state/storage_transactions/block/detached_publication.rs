@@ -168,7 +168,7 @@ impl<'storage, Installation> DetachedTransactionsPublicationSlot<'storage, Insta
             next_identity,
         )));
         // The complete original block is back in the caller-owned phase before
-        // the native tree acquires any physical publication lock.
+        // the history cell acquires any physical publication lock.
         let Some(Phase::Prepared(prepared)) = self.phase.as_mut() else {
             unreachable!()
         };

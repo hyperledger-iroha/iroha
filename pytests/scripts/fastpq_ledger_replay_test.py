@@ -27,6 +27,7 @@ def test_copied_items(ledger):
 
 @pytest.mark.parametrize("old,new", [
     ("height < latest .height", "height != latest .height"),
+    ("history .get(key) .filter", "history .get(key) .copied() .filter"),
     ("!undo_latest", "undo_latest"),
     ("visit(carrier, alias)", "visit(alias, carrier)"),
     ("Some(carrier)", "Some(new_name)"),
@@ -61,6 +62,9 @@ def test_source_fragments_compile_in_correct_shell(ledger):
     pub = ledger.body(ledger.STORAGE, "admit_publication")
     assert pub[pub.index("let previous_height ="):] in shell
     assert "sorted[unique] = sorted[index];" in shell
+    # Both vectors come from one lookup of all keys, answered in input order.
+    assert shell.count("transactions.get_each(&keys, pool)") == 1
+    assert shell.count("fn get_each(&self, keys: &[Key], _pool: Option<&()>)") == 1
 
 
 def test_projections_match(ledger):

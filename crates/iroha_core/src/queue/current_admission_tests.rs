@@ -800,6 +800,26 @@ fn native_lane_candidates_preserve_complete_sealed_reveal_and_pending_identity()
             .is_empty()
         );
     }
+
+    // Another carrier commits the signed execution. The hash of this reveal stays
+    // absent, so only its second replay identity can refuse it.
+    let (_, lease) = lane
+        .candidates(4, original_bytes.len(), &BTreeSet::new(), &budget)
+        .unwrap();
+    assert!(lane.lease_is_current(&lease, &budget).unwrap());
+    let mut membership = state.transactions.block();
+    membership.insert_block_with_single_tx(signed_hash, nonzero!(4_usize));
+    membership
+        .commit()
+        .expect("commit only the signed identity");
+    assert!(!lane.lease_is_current(&lease, &budget).unwrap());
+    assert!(
+        queue
+            .bounded_pending_snapshot(&state.view(), nonzero!(1_usize))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!((queue.active_len(), queue.queued_len()), (1, 1));
 }
 
 #[test]

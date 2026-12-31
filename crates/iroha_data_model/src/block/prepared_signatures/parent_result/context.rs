@@ -14,7 +14,7 @@ use norito::core::{self, DecodeFlagsGuard, header_flags::COMPACT_LEN};
 const MIN_ENTRIES_BYTES: usize = 128 * 1024;
 const MIN_CONTEXT_BYTES: usize = 32 * 1024;
 
-fn eligible_profile() -> bool {
+pub(super) fn eligible_profile() -> bool {
     core::effective_decode_flags() == Some(COMPACT_LEN)
         && core::default_encode_flags() == COMPACT_LEN
         && core::at_encode_value_root()

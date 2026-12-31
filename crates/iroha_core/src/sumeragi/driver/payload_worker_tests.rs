@@ -15,7 +15,7 @@ use iroha_sumeragi::{
     api::Event,
     availability::{AvailabilitySource, AvailableBody},
     crypto::Signer,
-    message::{Qc, SyncEntry, WireMessage},
+    message::{PayloadChunk, Qc, SyncEntry, WireMessage},
     types::Hash32,
 };
 use std::{
@@ -47,6 +47,8 @@ impl super::traits::Net for Capture {
 pub(super) struct Blocks {
     source: AvailabilitySource,
     unavailable: AtomicBool,
+    /// Report that every committed body must be decoded from storage.
+    evicted: AtomicBool,
     calls: AtomicUsize,
     stored: Option<FileBodyStore>,
     budget: AllocationBudget,
@@ -122,6 +124,9 @@ impl BlockStore for Blocks {
             Err(error) => Err(io::Error::other(format!("{error:?}")).into()),
         }
     }
+    fn body_is_in_memory(&self, _: u64) -> bool {
+        !self.evicted.load(Ordering::SeqCst)
+    }
     fn height(&self) -> u64 {
         0
     }
@@ -194,6 +199,7 @@ impl Fixture {
         let blocks = Blocks {
             source: source.clone(),
             unavailable: AtomicBool::new(false),
+            evicted: AtomicBool::new(false),
             calls: AtomicUsize::new(0),
             stored: None,
             budget: budget.clone(),
@@ -534,6 +540,329 @@ fn unknown_committed_hash_cancels_only_that_lookup_and_valid_serving_continues()
         matches!(&valid.sends[0].1, WireMessage::PayloadManifest(manifest)
         if manifest.header == *f.body.header() && manifest.availability == *f.body.availability())
     );
+}
+
+/// The second signer asks for `block_hash` at the committed height.
+fn ask(f: &Fixture, block_hash: Hash32) -> PayloadWork {
+    PayloadWork::Serve {
+        to: f.signers[1].public_key().clone(),
+        height: f.source.height(),
+        block_hash,
+    }
+}
+
+/// Run one turn, and return whether more work waits and what the second signer pays.
+fn charge(
+    f: &Fixture,
+    worker: &mut PayloadWorker,
+    net: &Capture,
+    work: PayloadWork,
+) -> (bool, u64) {
+    let progress = worker.step(work, &f.bodies, &f.blocks, net).unwrap();
+    let peer = f.signers[1].public_key();
+    assert!(progress.charges.iter().all(|(charged, _)| charged == peer));
+    let bytes = progress.charges.iter().map(|(_, bytes)| *bytes).sum();
+    (progress.retry, bytes)
+}
+
+fn frame_bytes(net: &Capture) -> u64 {
+    let frames = net.0.lock().unwrap();
+    frames
+        .iter()
+        .map(|(_, frame)| frame.bytes.len() as u64)
+        .sum()
+}
+
+/// Serve the committed body until its first frame, the signed manifest, was sent.
+fn serve_manifest(f: &Fixture, worker: &mut PayloadWorker, net: &Capture) {
+    let mut charged = charge(f, worker, net, ask(f, f.source.block_hash())).1;
+    while net.0.lock().unwrap().is_empty() {
+        let (more, bytes) = charge(f, worker, net, PayloadWork::Poll);
+        assert!(more, "the response starts");
+        charged += bytes;
+    }
+    assert_eq!(charged, frame_bytes(net));
+}
+
+#[test]
+fn a_replaced_response_costs_the_unsent_part_of_a_body_from_storage() {
+    let mut f = Fixture::with_payload_size(64 * 1024);
+    f.install_committed_body();
+    f.blocks.evicted.store(true, Ordering::SeqCst);
+    let length = u64::from(f.body.header().payload_len);
+    let net = Capture::default();
+    let mut worker = f.worker();
+    serve_manifest(&f, &mut worker, &net);
+
+    // The same request again keeps the response and sends its next frame.
+    let before = frame_bytes(&net);
+    let (_, bytes) = charge(&f, &mut worker, &net, ask(&f, f.source.block_hash()));
+    let sent = frame_bytes(&net);
+    assert!(before < sent && sent < length);
+    assert_eq!(bytes, sent - before);
+
+    // Another request ends it, and the peer has then paid for the whole body.
+    let other = Hash32([0x91; 32]);
+    let (more, bytes) = charge(&f, &mut worker, &net, ask(&f, other));
+    assert!(more);
+    assert_eq!(bytes, length - sent);
+    // Nobody holds the block it names, but looking costs a decode of the committed one.
+    let (more, bytes) = charge(&f, &mut worker, &net, PayloadWork::Poll);
+    assert_eq!((more, bytes), (false, length));
+    assert_eq!(frame_bytes(&net), sent);
+}
+
+#[test]
+fn a_replaced_response_costs_nothing_more_without_a_decode() {
+    let other = Hash32([0x91; 32]);
+    for from_body_store in [false, true] {
+        let mut f = Fixture::with_payload_size(64 * 1024);
+        if from_body_store {
+            // This store verifies a file and decodes no block, whatever Kura holds.
+            f.bodies.put(&f.source.block_hash(), &f.body).unwrap();
+            f.blocks.evicted.store(true, Ordering::SeqCst);
+        } else {
+            f.install_committed_body();
+        }
+        let net = Capture::default();
+        let mut worker = f.worker();
+        serve_manifest(&f, &mut worker, &net);
+        let sent = frame_bytes(&net);
+        let mut turn = charge(&f, &mut worker, &net, ask(&f, other));
+        assert_eq!(turn.1, 0);
+        while turn.0 {
+            turn = charge(&f, &mut worker, &net, PayloadWork::Poll);
+            assert_eq!(turn.1, 0);
+        }
+        assert_eq!(frame_bytes(&net), sent);
+    }
+}
+
+#[test]
+fn a_complete_response_from_storage_costs_its_frames() {
+    let mut f = Fixture::with_payload_size(64 * 1024);
+    f.install_committed_body();
+    f.blocks.evicted.store(true, Ordering::SeqCst);
+    let net = Capture::default();
+    let mut worker = f.worker();
+    let mut turn = charge(&f, &mut worker, &net, ask(&f, f.source.block_hash()));
+    let mut charged = turn.1;
+    while turn.0 {
+        turn = charge(&f, &mut worker, &net, PayloadWork::Poll);
+        charged += turn.1;
+    }
+    assert!(charged > u64::from(f.body.header().payload_len));
+    assert_eq!(charged, frame_bytes(&net));
+    // The next request follows a finished response and abandons nothing.
+    let (_, bytes) = charge(&f, &mut worker, &net, ask(&f, Hash32([0x91; 32])));
+    assert_eq!(bytes, 0);
+}
+
+/// One stripe of six rows, with the body in the store that serves an unapplied height.
+fn streamed() -> Fixture {
+    let f = Fixture::with_payload_size(64 * 1024);
+    f.bodies.put(&f.source.block_hash(), &f.body).unwrap();
+    f
+}
+
+/// The validator at `index` asks for the block of the fixture.
+fn want(f: &Fixture, index: usize) -> PayloadWork {
+    PayloadWork::Serve {
+        to: f.signers[index].public_key().clone(),
+        height: f.source.height(),
+        block_hash: f.source.block_hash(),
+    }
+}
+
+/// The rows sent to the validator at `index`, in the order of sending.
+fn rows_to<'a>(f: &Fixture, sent: &'a ObservedProgress, index: usize) -> Vec<&'a PayloadChunk> {
+    let to = std::slice::from_ref(f.signers[index].public_key());
+    sent.sends
+        .iter()
+        .filter(|(peers, _)| peers.as_slice() == to)
+        .filter_map(|(_, message)| match message {
+            WireMessage::PayloadChunk(row) => Some(row),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What a new validator reports when it receives these messages of the author.
+fn received(f: &Fixture, messages: impl IntoIterator<Item = WireMessage>) -> Vec<Event> {
+    let mut receiver = f.worker();
+    let mut events = Vec::new();
+    for message in messages {
+        let work = match message {
+            WireMessage::PayloadManifest(manifest) => PayloadWork::Acquire {
+                source: f.source.clone(),
+                manifest,
+            },
+            WireMessage::PayloadChunk(chunk) => PayloadWork::Chunk {
+                from: f.signers[0].public_key().clone(),
+                chunk,
+            },
+            _ => panic!("unexpected availability output"),
+        };
+        events.extend(f.poll(&mut receiver, work).events);
+    }
+    events
+}
+
+#[test]
+fn the_author_sends_each_row_once_to_a_validator_that_asks_early_or_late() {
+    let f = streamed();
+    let mut worker = f.worker();
+    let peers = (1..4)
+        .map(|index| f.signers[index].public_key().clone())
+        .collect();
+    let mut sent = f.poll(
+        &mut worker,
+        PayloadWork::Disseminate {
+            peers,
+            body: f.body.clone(),
+        },
+    );
+    // Two validators ask while their rows are on the way, and one after its last row.
+    for index in 1..4 {
+        if index == 3 {
+            sent = f.drain(&mut worker, sent);
+        }
+        let turn = f.poll(&mut worker, want(&f, index));
+        sent.sends.extend(turn.sends);
+        sent.retry = turn.retry;
+    }
+    let sent = f.drain(&mut worker, sent);
+    for index in 1..4 {
+        let rows: Vec<_> = rows_to(&f, &sent, index)
+            .iter()
+            .map(|row| row.index)
+            .collect();
+        assert_eq!(
+            rows,
+            [0, 1, 2, 3, 4, 5],
+            "each row must reach each validator once"
+        );
+    }
+    assert_eq!(sent.sends.len(), 3 * 7);
+    assert_eq!(
+        f.blocks.calls.load(Ordering::SeqCst),
+        0,
+        "the author must not read its block again"
+    );
+}
+
+#[test]
+fn a_second_request_repairs_lost_rows_during_and_after_the_stream() {
+    for ended in [false, true] {
+        let f = streamed();
+        let mut worker = f.worker();
+        let mut sent = f.poll(&mut worker, f.disseminate());
+        if ended {
+            sent = f.drain(&mut worker, sent);
+        }
+        for _ in 0..2 {
+            let turn = f.poll(&mut worker, want(&f, 1));
+            sent.sends.extend(turn.sends);
+            sent.retry = turn.retry;
+        }
+        let sent = f.drain(&mut worker, sent);
+        assert_eq!(
+            rows_to(&f, &sent, 1).len(),
+            12,
+            "a second request must bring every row again"
+        );
+        // Three lost rows leave three, and a stripe needs four.
+        let mut lost = 3;
+        let arrived = sent.sends.into_iter().map(|(_, message)| message);
+        let arrived = arrived.filter(|message| match message {
+            WireMessage::PayloadChunk(row) if row.index < 3 && lost > 0 => {
+                lost -= 1;
+                false
+            }
+            _ => true,
+        });
+        let events = received(&f, arrived);
+        assert!(matches!(events.as_slice(), [Event::BodyAvailable { block }] if block == &f.body));
+    }
+}
+
+#[test]
+fn a_repeated_proposal_does_not_renew_the_first_request() {
+    let f = streamed();
+    let mut worker = f.worker();
+    let peers = (1..4)
+        .map(|index| f.signers[index].public_key().clone())
+        .collect();
+    let mut sent = f.poll(
+        &mut worker,
+        PayloadWork::Disseminate {
+            peers,
+            body: f.body.clone(),
+        },
+    );
+    // Another recipient list opens a second stream, which is ahead of the first one when the
+    // validator asks again.
+    for work in [want(&f, 1), f.disseminate(), want(&f, 1)] {
+        let turn = f.poll(&mut worker, work);
+        sent.sends.extend(turn.sends);
+        sent.retry = turn.retry;
+    }
+    let sent = f.drain(&mut worker, sent);
+    assert_eq!(
+        rows_to(&f, &sent, 1).len(),
+        3 * 6,
+        "a second stream must not leave another request unanswered"
+    );
+}
+
+#[test]
+fn a_first_request_is_served_when_the_author_stopped_after_some_rows() {
+    for restarted in [false, true] {
+        let f = streamed();
+        let mut worker = f.worker();
+        let mut sent = f.poll(&mut worker, f.disseminate());
+        for _ in 0..2 {
+            let turn = f.poll(&mut worker, PayloadWork::Poll);
+            sent.sends.extend(turn.sends);
+        }
+        assert_eq!(rows_to(&f, &sent, 1).len(), 2);
+        if restarted {
+            worker = f.worker();
+        } else {
+            let applied = f.poll(&mut worker, PayloadWork::Applied(f.source.height()));
+            assert!(!applied.retry && applied.sends.is_empty());
+        }
+        let turn = f.poll(&mut worker, want(&f, 1));
+        sent.sends.extend(f.drain(&mut worker, turn).sends);
+        assert_eq!(rows_to(&f, &sent, 1).len(), 2 + 6);
+        let events = received(&f, sent.sends.into_iter().map(|(_, message)| message));
+        assert!(matches!(events.as_slice(), [Event::BodyAvailable { block }] if block == &f.body));
+    }
+}
+
+#[test]
+fn a_first_request_is_served_for_a_block_of_another_author() {
+    let f = streamed();
+    let mut worker = PayloadWorker::new(
+        f.source.instance(),
+        f.budget.clone(),
+        f.crypto.clone(),
+        vec![f.signers[1].clone()],
+        4,
+        0,
+    );
+    let mut sent = f.poll(
+        &mut worker,
+        PayloadWork::Disseminate {
+            peers: vec![f.signers[2].public_key().clone()],
+            body: f.body.clone(),
+        },
+    );
+    let turn = f.poll(&mut worker, want(&f, 2));
+    sent.sends.extend(turn.sends);
+    sent.retry = turn.retry;
+    let sent = f.drain(&mut worker, sent);
+    assert_eq!(rows_to(&f, &sent, 2).len(), 12);
 }
 
 #[test]

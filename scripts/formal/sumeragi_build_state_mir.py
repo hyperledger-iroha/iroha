@@ -451,18 +451,18 @@ bb18: return;""",
 bb0: _5 = &(*_1); _4 = propose::<impl Core>::leader_eligible(move _5) => bb1;
 bb1: _3 = &_4; _2 = @Option::<Me>::is_none(move _3) => bb2;
 bb2: switchInt(move _2) -> [0: bb3, otherwise: bb4];
-bb3: _8 = &Core.pm; _9 = copy ((Core.cfg.2: types::ChainParams).2: u64); _7 = Pacemaker::exec_budget(move _8, move _9) => bb5;
+bb3: _8 = &mut Core.pm; _9 = copy Core.now; _10 = copy ((Core.cfg.2: types::ChainParams).2: u64); _7 = Pacemaker::begin_build(move _8, move _9, move _10) => bb5;
 bb4: _6 = Build::Idle; Core.build = move _6; goto -> bb13;
-bb5: _10 = copy Core.next_req; _12 = copy Core.next_req; _11 = core::num::<impl u64>::saturating_add(move _12, const 1_u64) => bb6;
-bb6: Core.next_req = move _11; _16 = copy Core.height; _17 = copy Core.view; _36 = no_retag copy (Core.cfg.0: std::boxed::Box<types::EpochConfig>); _37 = copy (_36.0: std::ptr::Unique<types::EpochConfig>) as *const types::EpochConfig (BoxDerefTransmute); _38 = copy _37 as *const () (PtrToPtr); _39 = copy _38 as usize (Transmute); _40 = Sub(const <types::EpochConfig as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); _41 = BitAnd(copy _39, copy _40); _42 = Eq(copy _41, const 0_usize); assert(copy _42, "misaligned", const <types::EpochConfig as std::mem::SizedTypeProperties>::ALIGN, copy _39) success bb14;
-bb7: Core.fresh_build = move _13; _25 = &mut Core.out; _27 = copy Core.height; _28 = copy Core.view; _29 = copy ((Core.cfg.2: types::ChainParams).4: u32); _31 = <u32 as TryFrom<u64>>::try_from(copy _7) => bb9;
-bb9: _30 = std::result::Result::<u32, TryFromIntError>::unwrap_or(move _31, const core::num::<impl u32>::MAX) => bb10;
-bb10: _26 = Action::BuildPayload { req: copy _10, height: move _27, view: move _28, max_bytes: move _29, exec_budget_ms: move _30 }; _24 = @Vec::<Action>::push(move _25, move _26) => bb11;
-bb11: _34 = copy Core.now; _35 = copy (Core.local.6: u64); _33 = core::num::<impl u64>::saturating_add(move _34, move _35) => bb12;
-bb12: _32 = Build::Requested { req: copy _10, deadline: move _33, ready: const @requestReady }; Core.build = move _32; goto -> bb13;
+bb5: _11 = copy Core.next_req; _13 = copy Core.next_req; _12 = core::num::<impl u64>::saturating_add(move _13, const 1_u64) => bb6;
+bb6: Core.next_req = move _12; _17 = copy Core.height; _18 = copy Core.view; _37 = no_retag copy (Core.cfg.0: std::boxed::Box<types::EpochConfig>); _38 = copy (_37.0: std::ptr::Unique<types::EpochConfig>) as *const types::EpochConfig (BoxDerefTransmute); _39 = copy _38 as *const () (PtrToPtr); _40 = copy _39 as usize (Transmute); _41 = Sub(const <types::EpochConfig as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); _42 = BitAnd(copy _40, copy _41); _43 = Eq(copy _42, const 0_usize); assert(copy _43, "misaligned", const <types::EpochConfig as std::mem::SizedTypeProperties>::ALIGN, copy _40) success bb14;
+bb7: Core.fresh_build = move _14; _26 = &mut Core.out; _28 = copy Core.height; _29 = copy Core.view; _30 = copy ((Core.cfg.2: types::ChainParams).4: u32); _32 = <u32 as TryFrom<u64>>::try_from(copy _7) => bb9;
+bb9: _31 = std::result::Result::<u32, TryFromIntError>::unwrap_or(move _32, const core::num::<impl u32>::MAX) => bb10;
+bb10: _27 = Action::BuildPayload { req: copy _11, height: move _28, view: move _29, max_bytes: move _30, exec_budget_ms: move _31 }; _25 = @Vec::<Action>::push(move _26, move _27) => bb11;
+bb11: _35 = copy Core.now; _36 = copy (Core.local.6: u64); _34 = core::num::<impl u64>::saturating_add(move _35, move _36) => bb12;
+bb12: _33 = Build::Requested { req: copy _11, deadline: move _34, ready: const @requestReady }; Core.build = move _33; goto -> bb13;
 bb13: return;
-bb14: _43 = copy _37 as *const () (PtrToPtr); _44 = copy _43 as usize (Transmute); _45 = Ne(const <types::EpochConfig as std::mem::SizedTypeProperties>::SIZE, const 0_usize); _46 = Eq(copy _44, const 0_usize); _47 = BitAnd(copy _46, copy _45); _48 = Not(copy _47); assert(copy _48, "null pointer dereference occurred") success bb15;
-bb15: _18 = copy ((*_37).1: types::EpochId); _19 = copy (Core.tip.1: types::Hash32); _20 = copy (Core.tip.2: types::Hash32); _15 = ControlWitnessContext { height: move _16, view: move _17, epoch: move _18, parent_hash: move _19, parent_result: move _20 }; _21 = @Option::<ByteSequence<SharedBytes<PayloadDomain>>>::None; _22 = @Option::<ProposalAdmission>::None; _23 = @Option::<(BlockHeader, @Option<TimeoutCert>)>::None; _14 = FreshBuild { context: move _15, payload: move _21, admission: move _22, authoring: move _23 }; _13 = @Option::<FreshBuild>::Some(move _14); drop(Core.fresh_build) => bb7;""",
+bb14: _44 = copy _38 as *const () (PtrToPtr); _45 = copy _44 as usize (Transmute); _46 = Ne(const <types::EpochConfig as std::mem::SizedTypeProperties>::SIZE, const 0_usize); _47 = Eq(copy _45, const 0_usize); _48 = BitAnd(copy _47, copy _46); _49 = Not(copy _48); assert(copy _49, "null pointer dereference occurred") success bb15;
+bb15: _19 = copy ((*_38).1: types::EpochId); _20 = copy (Core.tip.1: types::Hash32); _21 = copy (Core.tip.2: types::Hash32); _16 = ControlWitnessContext { height: move _17, view: move _18, epoch: move _19, parent_hash: move _20, parent_result: move _21 }; _22 = @Option::<ByteSequence<SharedBytes<PayloadDomain>>>::None; _23 = @Option::<ProposalAdmission>::None; _24 = @Option::<(BlockHeader, @Option<TimeoutCert>)>::None; _15 = FreshBuild { context: move _16, payload: move _22, admission: move _23, authoring: move _24 }; _14 = @Option::<FreshBuild>::Some(move _15); drop(Core.fresh_build) => bb7;""",
     'buildTick': """()
 bb0: _2 = discriminant(Core.build); switchInt(move _2) -> [1: bb3, 2: bb2, 3: bb1, 0: bb8, otherwise: bb9];
 bb1: _21 = &((Core.build as IdleWait).1: u64); _23 = copy Core.now; _24 = copy (*_21); _22 = @tickIdle(move _23, move _24); switchInt(move _22) -> [0: bb8, otherwise: bb7];
@@ -483,7 +483,7 @@ bb5: _9 = copy Core.now; _10 = copy ((Core.cfg.2: types::ChainParams).1: u64); _
 bb6: _7 = Build::IdleWait { req: copy _2, until: move _8 }; Core.build = move _7; goto -> bb7;
 bb7: return;""",
     'built': """()
-bb0: _48 = const false; _47 = const false; _46 = const false; _45 = const false; _45 = const true; _46 = const true; _4 = copy Core.awaiting; switchInt(move _4) -> [0: bb1, otherwise: bb37];
+bb0: _50 = const false; _49 = const false; _48 = const false; _47 = const false; _47 = const true; _48 = const true; _4 = copy Core.awaiting; switchInt(move _4) -> [0: bb1, otherwise: bb37];
 bb1: _7 = discriminant(Core.build); switchInt(move _7) -> [2: bb2, otherwise: bb37];
 bb2: _5 = copy ((Core.build as Requested).0: u64); _6 = copy ((Core.build as Requested).2: bool); _10 = &Core.fresh_build; _9 = @Option::<FreshBuild>::as_ref(move _10) => bb3;
 bb3: _11 = discriminant(_9); switchInt(move _11) -> [1: bb4, 0: bb37, otherwise: bb47];
@@ -492,30 +492,30 @@ bb5: _14 = &FreshBuild.payload; _13 = @Option::<ByteSequence<SharedBytes<Payload
 bb6: switchInt(move _13) -> [0: bb7, otherwise: bb37];
 bb7: _16 = &FreshBuild.authoring; _15 = @Option::<(BlockHeader, @Option<TimeoutCert>)>::is_some(move _16) => bb8;
 bb8: switchInt(move _15) -> [0: bb9, otherwise: bb37];
-bb9: _20 = discriminant(_3); switchInt(move _20) -> [1: bb11, 0: bb10, otherwise: bb47];
-bb10: _17 = propose::<impl Core>::wait_for_work(copy _1, copy _2, copy _6, const @builtNone) => bb48;
-bb11: _46 = const false; _48 = const true; _18 = move (((_3 as Some).0: proposal_admission::BuiltPayload).0: bytes::ByteSequence<bytes::shared::SharedBytes<availability::artifact::PayloadDomain>>); _45 = const false; _47 = const true; _19 = move (((_3 as Some).0: proposal_admission::BuiltPayload).1: proposal_admission::ProposalAdmission); _25 = &_18; _24 = ByteSequence::<SharedBytes<PayloadDomain>>::as_slice(move _25) => bb12;
-bb12: _23 = PtrMetadata(copy _24); _22 = <u32 as TryFrom<usize>>::try_from(move _23) => bb13;
-bb13: _27 = &((Core.cfg.2: types::ChainParams).4: u32); _26 = {closure on_payload_built::{closure#0}} { self: move _27 }; _21 = std::result::Result::<u32, TryFromIntError>::map_or::<bool, {closure on_payload_built::{closure#0}}>(move _22, const true, move _26) => bb14;
-bb14: _29 = &_18; _30 = &Core.body_budget; _28 = bytes::shared::<impl ByteSequence<SharedBytes<PayloadDomain>>>::admitted_to(move _29, copy _30) => bb15;
-bb15: switchInt(move _28) -> [0: bb26, otherwise: bb16];
-bb16: switchInt(copy _21) -> [0: bb18, otherwise: bb17];
-bb17: _31 = propose::<impl Core>::wait_for_work(copy _1, copy _2, copy _6, copy _21) => bb49;
-bb18: _34 = &mut Core.fresh_build; _33 = @Option::<FreshBuild>::as_mut(move _34) => bb19;
-bb19: _35 = const "original fresh build retained"; _32 = @Option::<&mut FreshBuild>::expect(move _33, move _35) => bb20;
-bb20: _48 = const false; _37 = move _18; _36 = @Option::<ByteSequence<SharedBytes<PayloadDomain>>>::Some(move _37); drop(FreshBuild.payload) => bb21;
-bb21: FreshBuild.payload = move _36; _47 = const false; _39 = move _19; _38 = @Option::<ProposalAdmission>::Some(move _39); drop(FreshBuild.admission) => bb23;
-bb23: FreshBuild.admission = move _38; _40 = copy FreshBuild.context; _41 = Build::Requested { req: copy _2, deadline: const core::num::<impl u64>::MAX, ready: copy _6 }; Core.build = move _41; _43 = &mut Core.out; _44 = Action::BuildControlWitness { req: copy _2, context: copy _40 }; _42 = @Vec::<Action>::push(move _43, move _44) => bb25;
-bb25: _47 = const false; _48 = const false; _49 = discriminant(_3); switchInt(move _49) -> [1: bb29, 0: bb29, otherwise: bb47];
-bb26: drop(_19) => bb27;
-bb27: _47 = const false; drop(_18) => bb28;
-bb28: _48 = const false; goto -> bb37;
+bb9: _21 = discriminant(_3); switchInt(move _21) -> [1: bb11, 0: bb10, otherwise: bb47];
+bb10: _17 = @Option::<u64>::None; (Core.pm.10: @Option<u64>) = move _17; _18 = propose::<impl Core>::wait_for_work(copy _1, copy _2, copy _6, const @builtNone) => bb48;
+bb11: _48 = const false; _50 = const true; _19 = move (((_3 as Some).0: proposal_admission::BuiltPayload).0: bytes::ByteSequence<bytes::shared::SharedBytes<availability::artifact::PayloadDomain>>); _47 = const false; _49 = const true; _20 = move (((_3 as Some).0: proposal_admission::BuiltPayload).1: proposal_admission::ProposalAdmission); _26 = &_19; _25 = ByteSequence::<SharedBytes<PayloadDomain>>::as_slice(move _26) => bb12;
+bb12: _24 = PtrMetadata(copy _25); _23 = <u32 as TryFrom<usize>>::try_from(move _24) => bb13;
+bb13: _28 = &((Core.cfg.2: types::ChainParams).4: u32); _27 = {closure on_payload_built::{closure#0}} { self: move _28 }; _22 = std::result::Result::<u32, TryFromIntError>::map_or::<bool, {closure on_payload_built::{closure#0}}>(move _23, const true, move _27) => bb14;
+bb14: _30 = &_19; _31 = &Core.body_budget; _29 = bytes::shared::<impl ByteSequence<SharedBytes<PayloadDomain>>>::admitted_to(move _30, copy _31) => bb15;
+bb15: switchInt(move _29) -> [0: bb26, otherwise: bb16];
+bb16: switchInt(copy _22) -> [0: bb18, otherwise: bb17];
+bb17: _32 = @Option::<u64>::None; (Core.pm.10: @Option<u64>) = move _32; _33 = propose::<impl Core>::wait_for_work(copy _1, copy _2, copy _6, copy _22) => bb49;
+bb18: _36 = &mut Core.fresh_build; _35 = @Option::<FreshBuild>::as_mut(move _36) => bb19;
+bb19: _37 = const "original fresh build retained"; _34 = @Option::<&mut FreshBuild>::expect(move _35, move _37) => bb20;
+bb20: _50 = const false; _39 = move _19; _38 = @Option::<ByteSequence<SharedBytes<PayloadDomain>>>::Some(move _39); drop(FreshBuild.payload) => bb21;
+bb21: FreshBuild.payload = move _38; _49 = const false; _41 = move _20; _40 = @Option::<ProposalAdmission>::Some(move _41); drop(FreshBuild.admission) => bb23;
+bb23: FreshBuild.admission = move _40; _42 = copy FreshBuild.context; _43 = Build::Requested { req: copy _2, deadline: const core::num::<impl u64>::MAX, ready: copy _6 }; Core.build = move _43; _45 = &mut Core.out; _46 = Action::BuildControlWitness { req: copy _2, context: copy _42 }; _44 = @Vec::<Action>::push(move _45, move _46) => bb25;
+bb25: _49 = const false; _50 = const false; _51 = discriminant(_3); switchInt(move _51) -> [1: bb29, 0: bb29, otherwise: bb47];
+bb26: drop(_20) => bb27;
+bb27: _49 = const false; drop(_19) => bb28;
+bb28: _50 = const false; goto -> bb37;
 bb29: return;
-bb31: switchInt(copy _46) -> [0: bb34, otherwise: bb36];
-bb34: switchInt(copy _45) -> [0: bb29, otherwise: bb35];
+bb31: switchInt(copy _48) -> [0: bb34, otherwise: bb36];
+bb34: switchInt(copy _47) -> [0: bb29, otherwise: bb35];
 bb35: drop((((_3 as Some).0: proposal_admission::BuiltPayload).1: proposal_admission::ProposalAdmission)) => bb29;
 bb36: drop((((_3 as Some).0: proposal_admission::BuiltPayload).0: bytes::ByteSequence<bytes::shared::SharedBytes<availability::artifact::PayloadDomain>>)) => bb34;
-bb37: _50 = discriminant(_3); switchInt(move _50) -> [1: bb31, 0: bb29, otherwise: bb47];
+bb37: _52 = discriminant(_3); switchInt(move _52) -> [1: bb31, 0: bb29, otherwise: bb47];
 bb47: unreachable;
 bb48: goto -> bb37;
 bb49: goto -> bb26;""",

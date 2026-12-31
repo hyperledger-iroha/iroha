@@ -71,7 +71,7 @@ async fn handler_post_transactions_batch(
     admit_transaction_api_token_preauth(&app.tx_preauth_rate_limiter, token, transactions.len())
         .await?;
     let worker_app = app.clone();
-    let (prepared, permit) = run_transaction_ingress_compute_job(
+    let (mut prepared, permit) = run_transaction_ingress_compute_job(
         permit,
         "transaction_batch_admission_worker_failed",
         move || {
@@ -129,6 +129,10 @@ async fn handler_post_transactions_batch(
         },
     )
     .await?;
+    let origin = client_submission_origin(&headers);
+    for (_, entry) in &mut prepared {
+        entry.origin = origin;
+    }
     let outcomes = dispatch_prepared_transaction_batch(
         &app,
         prepared,
@@ -399,6 +403,7 @@ async fn dispatch_prepared_transaction_batch(
         if let Some((hash, prepared, reservation)) = dispatched.remote {
             let entrypoint_hash = prepared.transaction.hash_as_entrypoint();
             let PreparedFreshTransactionIngress {
+                origin,
                 transaction,
                 routing_plan,
                 ..
@@ -406,6 +411,7 @@ async fn dispatch_prepared_transaction_batch(
             let response = tokio::time::timeout_at(deadline, async {
                 let response = execute_torii_transaction_via_proxy(
                     app,
+                    origin,
                     transaction,
                     routing_plan,
                     true,

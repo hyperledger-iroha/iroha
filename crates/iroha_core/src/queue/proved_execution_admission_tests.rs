@@ -73,10 +73,12 @@ fn gossip_admission_refuses_ivm_proved_with_the_same_typed_error() {
     let fixture = view_counting_gossip_fixture();
     let tx = accepted_ivm_proved(&fixture.time_source, Vec::new());
     let hash = tx.hash_as_entrypoint();
-    let admitted =
-        fixture
-            .queue
-            .admit_gossip_with_state(tx, &fixture.state, &single_default_plan());
+    let admitted = fixture.queue.admit_gossip_with_state(
+        tx,
+        &fixture.state,
+        &single_default_plan(),
+        SubmissionOrigin::Unattributed,
+    );
     assert!(
         matches!(
             &admitted,

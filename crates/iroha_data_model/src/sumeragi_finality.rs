@@ -493,11 +493,12 @@ pub fn verify_payload_availability_with_admission<E>(
     crypto: &dyn Crypto,
     mut admit: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<(), PayloadAvailabilityError<E>> {
-    let verified = iroha_sumeragi::availability::verify_availability(
+    let (verified, payload) = iroha_sumeragi::availability::verify_availability_with_payload(
         instance,
         config,
         header,
         availability.as_slice(),
+        payload,
         crypto,
     )
     .map_err(|error| FinalityError(format!("signed availability: {error:?}")))?;
@@ -533,7 +534,7 @@ pub fn verify_payload_availability_with_admission<E>(
         })?;
     workspace.resize(shape.workspace_words(), 0);
     verified
-        .verify_payload(payload, &mut codeword, &mut workspace, crypto)
+        .verify_hashed_payload(&payload, &mut codeword, &mut workspace, crypto)
         .map_err(|error| FinalityError(format!("availability payload: {error:?}")).into())
 }
 

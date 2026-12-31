@@ -414,6 +414,8 @@ pub use output_capacity::{
     TairaKeyedStateRehearsalReport, TairaKeyedStateStepReport,
 };
 mod output_publication;
+#[cfg(test)]
+pub(crate) use output_capacity::payments_in_runs;
 pub(crate) use output_capacity::{
     ExecutionOutputAttemptError, ExecutionOutputSealError, ExecutionOutputSealMetadata,
     VerifiedExecutionOutput,
@@ -1943,6 +1945,7 @@ macro_rules! with_world_overlay_fields {
         }
     };
 }
+mod payment_child;
 use crate::publication_lock::{PublicationGuard, PublicationMutex};
 use crate::publication_rwlock::PublicationRwLock;
 mod effect_publication;
@@ -31983,6 +31986,7 @@ impl State {
                 iroha_config::parameters::defaults::kura::BLOCK_HASH_HISTORY_BYTES,
             transaction_history_bytes:
                 iroha_config::parameters::defaults::kura::TRANSACTION_HISTORY_BYTES,
+            resident_block_bytes: iroha_config::parameters::defaults::kura::RESIDENT_BLOCK_BYTES,
             membership_storage: iroha_config::parameters::defaults::kura::MEMBERSHIP_STORAGE_POLICY,
             fastpq_artifacts: iroha_config::parameters::defaults::kura::FASTPQ_ARTIFACT_POLICY,
             debug_output_new_blocks: false,
@@ -32329,9 +32333,14 @@ impl State {
             .map_err(StateBlockStartError::ExecutionDeferred)?;
         let mut ordinary_source = carrier
             .map(|source| {
-                carrier_source_admission::PrepaidOrdinaryCarrierMembership::reserve(
-                    source,
-                    &self.kura.transaction_history_budget(),
+                self.transactions.admit_before_merge(
+                    || {
+                        carrier_source_admission::PrepaidOrdinaryCarrierMembership::reserve(
+                            source,
+                            &self.kura.transaction_history_budget(),
+                        )
+                    },
+                    storage_transactions::is_pool_full,
                 )
             })
             .transpose()
@@ -33187,9 +33196,14 @@ impl State {
             .map_err(StateBlockStartError::ExecutionDeferred)?;
         let mut ordinary_source = carrier
             .map(|source| {
-                carrier_source_admission::PrepaidOrdinaryCarrierMembership::reserve(
-                    source,
-                    &self.kura.transaction_history_budget(),
+                self.transactions.admit_before_merge(
+                    || {
+                        carrier_source_admission::PrepaidOrdinaryCarrierMembership::reserve(
+                            source,
+                            &self.kura.transaction_history_budget(),
+                        )
+                    },
+                    storage_transactions::is_pool_full,
                 )
             })
             .transpose()
@@ -39287,8 +39301,10 @@ pub(crate) fn sumeragi_npos_parameters_from_parameters(
         })
     })
 }
-/// Read the per-block gas limit from on-chain parameters, falling back to defaults on errors.
-pub(crate) fn gas_limit_from_parameters(params: &Parameters) -> u64 {
+/// Read the per-block gas limit from on-chain parameters, falling back to defaults on errors
+/// and for zero.
+#[must_use]
+pub fn gas_limit_from_parameters(params: &Parameters) -> u64 {
     use core::str::FromStr;
     // The literal and its NFC profile are fixed. The selected value can change
     // between parameter snapshots, including across a replacement block.
@@ -41898,6 +41914,7 @@ impl<'state> StateBlock<'state> {
     /// work, or mismatched ordinary transcript contents and unexpected prepared batches.
     /// Content failures remain latched and invalidate every cached witness-derived output.
     pub fn capture_exec_witness_attempt(&mut self) -> Result<(), WitnessCaptureError> {
+        let staged_events = self.take_publication_events();
         self.observe_quantity_block_journals();
         self.verify_sumeragi_lane_state_seal()?;
         let source_inventory = match self.verified_fastpq_source_inventory_for_capture() {
@@ -41994,45 +42011,51 @@ impl<'state> StateBlock<'state> {
                 // backing before any witness/result owner can outlive this State.
                 // The immutable event buffer is independent of witness retention.
                 // Keep recorder access and every fallible ownership step on State.
-                let pool = state
-                    .execution_output_plan
-                    .as_ref()
-                    .and_then(|_| state.state_ref.pipeline_parallelism().pool());
-                let (witness, prepared_events) =
-                    output_publication::ExternalEventSeal::prepare_during(
-                        &state.world.external_event_buf,
-                        pool.as_deref(),
-                        || state.retain_quantity_source_witness(drained),
-                    );
-                let witness = witness?;
-                let entry_dsid_bytes: BTreeMap<Hash, [u8; 16]> = state
-                    .fastpq_entry_dataspaces
-                    .iter()
-                    .map(|(hash, dsid)| (*hash, crate::fastpq::dataspace_id_bytes(*dsid)))
-                    .collect();
-                // Checked ordinary capture owns transcript bundles only. Prepared batches
-                // are derived later by the background prover lane from this retained context.
-                let has_fastpq = !witness.fastpq_transcripts.is_empty();
-                // The inventory seals the block execution owner's canonical wire commitment;
-                // verified_fastpq_source_inventory_for_capture checked the cache still matches.
-                // Transcript identities cannot reconstruct this commitment.
-                let tx_set_hash = has_fastpq.then(|| source_inventory.tx_set_hash());
-                let perm_root = has_fastpq
-                    .then(|| crate::fastpq::permission_table_root(state.world.roles.iter()));
-                let public_inputs = perm_root.map(|perm_root| {
-                    crate::fastpq::public_inputs_template_from_block(
-                        &state._curr_block,
-                        &witness,
-                        perm_root,
-                    )
-                });
-                let context = has_fastpq.then_some(crate::fastpq::FastpqWitnessContext {
-                    public_inputs,
-                    tx_set_hash,
-                    entry_dataspaces: entry_dsid_bytes,
-                    _source_inventory: Some(source_inventory),
-                });
-                state.bind_captured_execution_output_witness(&witness, prepared_events)?;
+                let workers = state.state_ref.pipeline_parallelism().pool();
+                let (witness, prepared_events) = output_publication::StagedEvents::at_capture(
+                    staged_events,
+                    &state.world.external_event_buf,
+                    workers
+                        .as_deref()
+                        .filter(|_| state.execution_output_plan.is_some()),
+                    || state.assemble_quantity_source_witness(drained),
+                );
+                // The context and the surface read this overlay and the assembled wire,
+                // never the wire's hash. State prepares both while a worker hashes. The
+                // binder compares the hash before anything here is published.
+                let prepare = |witness: &ExecWitness| {
+                    let entry_dsid_bytes: BTreeMap<Hash, [u8; 16]> = state
+                        .fastpq_entry_dataspaces
+                        .iter()
+                        .map(|(hash, dsid)| (*hash, crate::fastpq::dataspace_id_bytes(*dsid)))
+                        .collect();
+                    // Checked ordinary capture owns transcript bundles only. Prepared batches
+                    // are derived later by the background prover lane from this retained context.
+                    let has_fastpq = !witness.fastpq_transcripts.is_empty();
+                    // The inventory seals the block execution owner's canonical wire commitment;
+                    // verified_fastpq_source_inventory_for_capture checked the cache still matches.
+                    // Transcript identities cannot reconstruct this commitment.
+                    let tx_set_hash = has_fastpq.then(|| source_inventory.tx_set_hash());
+                    let perm_root = has_fastpq
+                        .then(|| crate::fastpq::permission_table_root(state.world.roles.iter()));
+                    let public_inputs = perm_root.map(|perm_root| {
+                        crate::fastpq::public_inputs_template_from_block(
+                            &state._curr_block,
+                            witness,
+                            perm_root,
+                        )
+                    });
+                    let context = has_fastpq.then_some(crate::fastpq::FastpqWitnessContext {
+                        public_inputs,
+                        tx_set_hash,
+                        entry_dataspaces: entry_dsid_bytes,
+                        _source_inventory: Some(source_inventory),
+                    });
+                    (context, state.capture_witness_surface(prepared_events))
+                };
+                let (witness, (context, surface)) =
+                    witness?.finish_during(workers.as_deref(), prepare)?;
+                state.bind_captured_execution_output_witness(&witness, surface?)?;
                 // Publish only after every fallible preparation and binding check.
                 state
                     .fields
@@ -42668,12 +42691,17 @@ impl<'state> StateBlock<'state> {
         mut ordinary_entrypoints: Vec<HashOf<TransactionEntrypoint>>,
         block_height: NonZeroUsize,
     ) -> Result<(), MergeLedgerCommitError> {
-        self.stage_canonical_carrier_membership_from_slice(&mut ordinary_entrypoints, block_height)
+        self.stage_canonical_carrier_membership_from_slice(
+            &mut ordinary_entrypoints,
+            block_height,
+            None,
+        )
     }
     fn stage_canonical_carrier_membership_from_slice(
         &mut self,
         ordinary_entrypoints: &mut [HashOf<TransactionEntrypoint>],
         block_height: NonZeroUsize,
+        prepaid: Option<&mut storage_transactions::PrepaidTip>,
     ) -> Result<(), MergeLedgerCommitError> {
         self.assert_execution_mutable();
         let fields = self.fields.as_mut().expect("original executing State");
@@ -42683,6 +42711,7 @@ impl<'state> StateBlock<'state> {
                 ordinary_entrypoints,
                 &BTreeSet::new(),
                 block_height,
+                prepaid,
             )
             .map_err(|error| match error {
                 storage_transactions::TipStageError::Admission(error) => {

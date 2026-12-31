@@ -102,12 +102,114 @@ fn kernel_refuses_unfunded_waiter_before_constructing_consensus() {
     assert_eq!(budget.reserved_bytes(), 0);
 }
 
+/// When the kernel first asks its executor for a payload, every other operation done at once.
+fn first_build(kernel: &mut Kernel) -> Millis {
+    for now in 0..10_000 {
+        loop {
+            while let Some(event) = kernel.next_input(now) {
+                kernel.handle(now, event);
+            }
+            let ops = kernel.poll(now);
+            if ops.is_empty() {
+                break;
+            }
+            for op in ops {
+                match op {
+                    Op::Persist { seq, .. } => kernel.complete(
+                        now,
+                        Completion::Persisted {
+                            seq,
+                            result: Ok(()),
+                        },
+                    ),
+                    Op::Exec(ExecOp::Build { .. }) => return now,
+                    Op::Exec(op) => complete_exec(kernel, now, &op),
+                    Op::Send { .. } | Op::Serve(_) | Op::Report(_) => {}
+                }
+            }
+        }
+    }
+    panic!("the leader never built");
+}
+
+/// §9.1: the clock floor of the next block reaches the core of its leader and moves its first
+/// build; a floor of another height does not.
+#[test]
+fn a_proposal_floor_aims_the_build_of_its_height() {
+    let leader = start_kernel(0).0.core().status().leader.unwrap();
+    let first = |floor: Option<(u64, Millis)>| {
+        let (mut start, vals) = kernel_start(0, super::test_budget());
+        let index = (0..4).find(|index| vals.key(*index) == leader).unwrap();
+        let record = SafetyRecord::fresh(
+            INSTANCE,
+            iroha_sumeragi::testing::TEST_EPOCH.id,
+            leader.clone(),
+            0,
+            None,
+        )
+        .encode(&vals.crypto)
+        .unwrap();
+        start.init.records = vec![(leader.clone(), RecordState::Present(record), false)];
+        start.signers = vec![Arc::new(vals.signer(index).clone())];
+        let (mut kernel, _) = Kernel::start(start).unwrap();
+        if let Some((height, at)) = floor {
+            kernel.complete(0, Completion::ProposalFloor { height, at });
+        }
+        first_build(&mut kernel)
+    };
+    let unaimed = first(None);
+    assert_eq!(first(Some((2, 400))), unaimed);
+    // Without an observed build the leader allows itself the whole cadence before the floor.
+    assert_eq!(first(Some((1, unaimed + 400))), 400);
+}
+
 fn request(height: u64) -> WireMessage {
     WireMessage::PayloadRequest(PayloadRequest {
         instance: INSTANCE,
         height,
         block_hash: Hash32::ZERO,
     })
+}
+
+/// O6: a loop that reads nothing while one peer sends every row of a full payload loses none of
+/// them. Only a second copy of the block could bring a lost row back.
+#[test]
+fn rows_of_a_full_payload_wait_for_a_busy_loop() {
+    let layout = iroha_sumeragi::availability::recommended_data_availability_layout();
+    let shape = layout.shape(layout.max_payload_size_bytes).unwrap();
+    assert_eq!(shape.chunk_count(), 96);
+    let (mut kernel, vals) = start_kernel(0);
+    let sent: Vec<u32> = (0..u32::try_from(shape.chunk_count()).unwrap()).collect();
+    for index in &sent {
+        kernel.receive(
+            vals.key(1),
+            WireMessage::PayloadChunk(iroha_sumeragi::message::PayloadChunk {
+                instance: INSTANCE,
+                height: 1,
+                block_hash: Hash32([7; 32]),
+                index: *index,
+                bytes: iroha_sumeragi::availability::RowBytes::from_untrusted(vec![1; 2]).unwrap(),
+            }),
+            TrafficClass::Bulk,
+        );
+    }
+    assert_eq!(
+        kernel.backlog().ingress_dropped,
+        0,
+        "a busy loop must not lose rows"
+    );
+    let mut read = Vec::new();
+    while let Some(event) = kernel.next_input(0) {
+        if let Event::Message {
+            msg: WireMessage::PayloadChunk(chunk),
+            ..
+        } = &event
+        {
+            read.push(chunk.index);
+        }
+        kernel.handle(0, event);
+    }
+    assert_eq!(read, sent, "every row reaches the core, in order");
 }
 
 /// O5: a due `Tick` comes before any queued input however many are queued (Tick lateness is

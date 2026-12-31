@@ -349,7 +349,10 @@ fn ordered_paid_windows_short_blocks_match_at_both_worker_boundaries() {
 }
 
 fn assert_paid_window_replay(count: usize, prefix: usize, log: usize, rejection: usize) {
-    use crate::state::fastpq_quantity_capture::ordered::HITS;
+    use crate::state::{
+        fastpq_quantity_capture::ordered::HITS,
+        output_capacity::producer::network::payment_run_probe::RUNS,
+    };
     use iroha_data_model::isi::{Mint, Transfer};
     use iroha_test_samples::BOB_ID;
     use norito::codec::Encode as _;
@@ -436,6 +439,7 @@ fn assert_paid_window_replay(count: usize, prefix: usize, log: usize, rejection:
     receipts.swap(log, rejection);
     let replay = |checks| {
         HITS.set([0; 2]);
+        RUNS.set(0);
         let (mut block, _recording) = recorded_network_block(&state, &source);
         block.retain_network_signatures(checks);
         execute(&mut block, &source).unwrap();
@@ -480,7 +484,9 @@ fn assert_paid_window_replay(count: usize, prefix: usize, log: usize, rejection:
     );
     assert_eq!(HITS.get(), [0; 2]);
     let parallel = replay(receipts);
-    assert_eq!(HITS.get(), [count - prefix - 2; 2]);
+    // Each payment after the prefix uses a prepared step or belongs to a run.
+    let runs = RUNS.get();
+    assert_eq!(HITS.get().map(|hits| hits + runs), [count - prefix - 2; 2]);
     assert_eq!(parallel.0.len(), scalar.0.len());
     for (index, (actual, expected)) in parallel.0.iter().zip(&scalar.0).enumerate() {
         assert_eq!(actual, expected, "output {index}");
@@ -488,3 +494,6 @@ fn assert_paid_window_replay(count: usize, prefix: usize, log: usize, rejection:
     assert_eq!(parallel.1, scalar.1);
     assert_eq!(parallel.2, scalar.2);
 }
+
+#[path = "output_payment_run_tests.rs"]
+mod payment_runs;

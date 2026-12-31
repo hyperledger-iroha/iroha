@@ -138,7 +138,11 @@ impl Worker<'_> {
             }
             return completed.acknowledge(block, qc, &budget, &mut encode);
         }
-        match self.prepare_with_origin(block, qc, CommitTelemetryOrigin::HistoricalReplay)? {
+        // Startup already owns the durable frame. Even a deferred replay
+        // has no subsequent append at which to consume a retained result.
+        let prepared = self.prepare_with_origin(block, qc, CommitTelemetryOrigin::HistoricalReplay);
+        self.retire_append_result();
+        match prepared? {
             Some(result) if result == qc.result => {}
             Some(_) => {
                 return Err(PublicationError::Retryable(

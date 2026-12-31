@@ -14,9 +14,11 @@ use sumeragi_wake::SumeragiQueueReservation;
 use sumeragi_wake::SumeragiQueueWake;
 mod forgery_ingress;
 pub use forgery_ingress::ForgeryIngressError;
-use forgery_ingress::SubmissionOrigin;
 mod ingress_admission;
 pub use ingress_admission::{IngressAdmission, IngressAdmissionUnavailable};
+mod proof_ingress;
+use proof_ingress::ProofCharge;
+pub use proof_ingress::SubmissionOrigin;
 mod resident_owner;
 pub(crate) use resident_owner::QueuedTransaction;
 use resident_owner::{QueueResidentLedger, ResidentCounters, ResidentPartition};
@@ -123,6 +125,7 @@ pub use router::{
 };
 #[cfg(test)]
 use std::sync::mpsc;
+use std::time::Instant;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
@@ -141,8 +144,8 @@ use tokio::{
 pub(crate) mod policy_route;
 type EntrypointHash = HashOf<TransactionEntrypoint>;
 use crate::smartcontracts::isi::sccp::admission::{
-    SccpAdmissionKeysV1, SccpExemptBlockBudgetV1, SccpExemptClassV1, SccpPendingClaimErrorV1,
-    SccpPendingIndexV1,
+    SccpAdmissionKeysV1, SccpAdmissionRejectV1, SccpAdmissionStepV1, SccpExemptBlockBudgetV1,
+    SccpExemptClassV1, SccpPendingClaimErrorV1, SccpPendingIndexV1,
 };
 #[cfg(test)]
 fn queue_test_network_id() -> iroha_data_model::NetworkId {
@@ -491,6 +494,10 @@ pub struct Queue {
     /// Node-wide SCCP forgery repeat cache (pairings in flight and refused signatures) and
     /// pairing bucket, shared by every ingress handle.
     forgery_ingress: parking_lot::Mutex<Option<forgery_ingress::ForgeryIngressState>>,
+    /// Allowance of fee-exempt SCCP proof checks of each recent submission source.
+    sccp_proof_ingress: parking_lot::Mutex<proof_ingress::ProofIngress>,
+    /// Node-local pacing of those checks (`[queue.sccp_proofs]`).
+    sccp_proof_bounds: iroha_config::parameters::actual::QueueSccpProofs,
     /// Authoritative cached routing plan per entrypoint hash.
     routing_plans: DashMap<EntrypointHash, RoutingPlan>,
     /// Cached encoded length per queued transaction hash.
@@ -608,6 +615,22 @@ impl fmt::Debug for Queue {
 /// and decisions about consuming another chunk run after its release.
 pub(crate) const SELECTION_FENCE_CHUNK: usize = 256;
 
+/// Whether the view holds each entrypoint, in the order of `hashes`. One ordered pass
+/// over history answers all of them; a pool only divides that pass.
+fn committed_entrypoints(
+    view: &StateView<'_>,
+    hashes: &[EntrypointHash],
+    pool: Option<&rayon::ThreadPool>,
+) -> Vec<bool> {
+    use crate::state::TransactionsReadOnly as _;
+
+    view.transactions
+        .get_each(hashes, pool)
+        .into_iter()
+        .map(|height| height.is_some())
+        .collect()
+}
+
 /// Only this exact external signed shape is independent of ballots, SCCP quotas,
 /// forgery evidence and whole-window keepalive selection. This is a property of
 /// the immutable admission, never a prediction from its current eligibility.
@@ -639,6 +662,9 @@ pub(crate) struct PendingInputWindow<'q, 'state> {
     view: &'q StateView<'state>,
     ready: VecDeque<QueuedTransaction>,
     remaining: std::vec::IntoIter<(u64, EntrypointHash)>,
+    /// Whether the view holds each of the first carriers of `remaining`, at most
+    /// one fence chunk ahead.
+    committed: std::vec::IntoIter<bool>,
     sccp_budget: SccpExemptBlockBudgetV1,
     ballots: anonymous_ballots::BallotOfferV1,
     candidates: usize,
@@ -659,12 +685,26 @@ impl PendingInputWindow<'_, '_> {
         self.candidates
     }
 
+    /// Look up the next `count` carriers together, at most one fence chunk. The view
+    /// never changes, so the answers are the same before and under the Queue fence.
+    fn read_ahead(&mut self, count: usize) {
+        let count = count.min(SELECTION_FENCE_CHUNK).min(self.remaining.len());
+        if self.committed.len() < count {
+            let next: Vec<EntrypointHash> = self.remaining.as_slice()[..count]
+                .iter()
+                .map(|(_, hash)| *hash)
+                .collect();
+            self.committed = committed_entrypoints(self.view, &next, None).into_iter();
+        }
+    }
+
     /// Continue the same FIFO snapshot on a skip, never a newly acquired window.
     pub(crate) fn next_candidate(
         &mut self,
     ) -> Result<Option<QueuedTransaction>, SelectionWithdrawn> {
         while self.ready.is_empty() && self.remaining.len() != 0 {
             let queue = self.queue;
+            self.read_ahead(SELECTION_FENCE_CHUNK);
             let guard = queue.resume_selection().ok_or(SelectionWithdrawn)?;
             queue
                 .collect_pending_inputs(guard, self, SELECTION_FENCE_CHUNK)
@@ -1519,6 +1559,8 @@ trait QueueAdmissionStateAccess {
     /// Verification gas schedule of the committed ZK validity policy the admission view holds.
     /// It prices the proposal gas of proof-bearing native instructions.
     fn verification_gas(&mut self) -> ConfidentialGas;
+    /// The committed block gas limit.
+    fn block_gas_limit(&self) -> u64;
     /// Whether a proposer of the committed chain can include `transaction` on its route
     /// (`sumeragi::payload::check_includable_transaction`).
     fn check_includable_transaction(
@@ -1575,8 +1617,8 @@ struct EagerAdmissionStateAccess<'view, 'state> {
     local_manifest: Option<ManifestEligibility>,
     next_block_height: u64,
     ledger_time_ms: u64,
-    /// Who submits the transaction; only the SCCP forgery ingress reads it.
-    origin: SubmissionOrigin,
+    /// Who submits the transaction and the fee-exempt proof work done for it so far.
+    proof_charge: ProofCharge,
 }
 impl EagerAdmissionStateAccess<'_, '_> {
     const fn new<'view, 'state>(
@@ -1591,11 +1633,11 @@ impl EagerAdmissionStateAccess<'_, '_> {
             local_manifest: None,
             next_block_height,
             ledger_time_ms,
-            origin: SubmissionOrigin::Remote,
+            proof_charge: ProofCharge::new(SubmissionOrigin::Unattributed),
         }
     }
     const fn with_origin(mut self, origin: SubmissionOrigin) -> Self {
-        self.origin = origin;
+        self.proof_charge = ProofCharge::new(origin);
         self
     }
 }
@@ -1707,6 +1749,9 @@ impl QueueAdmissionStateAccess for EagerAdmissionStateAccess<'_, '_> {
     }
     fn verification_gas(&mut self) -> ConfidentialGas {
         self.view.zk.gas
+    }
+    fn block_gas_limit(&self) -> u64 {
+        crate::state::gas_limit_from_parameters(self.view.world().parameters())
     }
     fn check_includable_transaction(
         &mut self,
@@ -1841,21 +1886,55 @@ impl QueueAdmissionStateAccess for EagerAdmissionStateAccess<'_, '_> {
             Some(SccpExemptClassV1::ForgeryEvidence)
         ) {
             return queue
-                .admit_forgery(self.view, transaction, self.origin)
+                .admit_forgery(self.view, transaction, self.proof_charge.origin())
                 .map(Some);
         }
+        let charge = &mut self.proof_charge;
+        let mut pending = None;
         crate::smartcontracts::isi::sccp::admission::classify(
             self.view.world(),
             self.view,
             self.next_block_height,
             transaction,
-        )
-        .map_err(|reject| match reject.deferred {
-            Some(original) => Error::Deferred(original),
-            None => Error::NexusFeeAdmissionRejected {
-                code: FeeRejectionCode::OperationNotAllowed,
-                reason: reject.to_string(),
+            &mut |step| match step {
+                // Enqueueing checks these limits again under its own lock. Here they spare
+                // the proof checks of another copy of a pending claim or advance, and the
+                // peer that passes it on is not charged for it.
+                SccpAdmissionStepV1::Keys(keys) => queue
+                    .pending_sccp_exempt
+                    .lock()
+                    .validate_claim(&transaction.hash_as_entrypoint(), keys)
+                    .map_err(|error| {
+                        let reject = SccpAdmissionRejectV1::new(error.to_string());
+                        pending = Some(error);
+                        reject
+                    }),
+                SccpAdmissionStepV1::Work(work) => {
+                    queue.charge_sccp_proof(charge, work, Instant::now())
+                }
             },
+        )
+        .map_err(|reject| {
+            if let Some(error) = pending {
+                return Queue::sccp_pending_claim_error(error);
+            }
+            match reject.deferred {
+                Some(original) => {
+                    // A local shortage is no fault of the source, which will try again.
+                    queue.refund_sccp_proof(charge, Instant::now());
+                    Error::Deferred(original)
+                }
+                // As for a spent ballot verification rate: retry the same bytes later.
+                None if charge.is_refused() => {
+                    let origin = charge.origin();
+                    iroha_logger::debug!(?origin, %reject, "SCCP proof checks paced");
+                    Error::Full
+                }
+                None => Error::NexusFeeAdmissionRejected {
+                    code: FeeRejectionCode::OperationNotAllowed,
+                    reason: reject.to_string(),
+                },
+            }
         })
     }
     fn manifest_authority_eligible_lanes(
@@ -2360,7 +2439,7 @@ impl Queue {
                                 retired,
                                 reads: &mut reads,
                             },
-                            SubmissionOrigin::Remote,
+                            SubmissionOrigin::Unattributed,
                             TeuBacklogPublication::AfterAdmission,
                         )?;
                         accepted += 1;
@@ -3501,6 +3580,7 @@ impl Queue {
             expired_cull_interval,
             expired_cull_batch,
             anonymous_ballots,
+            sccp_proofs,
         }: Config,
         events_sender: EventsSender,
         router: Arc<dyn LaneRouter>,
@@ -3516,6 +3596,7 @@ impl Queue {
                 expired_cull_interval,
                 expired_cull_batch,
                 anonymous_ballots,
+                sccp_proofs,
             },
             events_sender,
             router,
@@ -3535,6 +3616,7 @@ impl Queue {
             expired_cull_interval,
             expired_cull_batch,
             anonymous_ballots,
+            sccp_proofs,
         }: Config,
         events_sender: EventsSender,
         router: Arc<dyn LaneRouter>,
@@ -3552,6 +3634,7 @@ impl Queue {
                 expired_cull_interval,
                 expired_cull_batch,
                 anonymous_ballots,
+                sccp_proofs,
             },
             events_sender,
             router,
@@ -3571,6 +3654,7 @@ impl Queue {
             expired_cull_interval,
             expired_cull_batch,
             anonymous_ballots,
+            sccp_proofs,
         }: Config,
         events_sender: EventsSender,
         router: Arc<dyn LaneRouter>,
@@ -3605,6 +3689,8 @@ impl Queue {
                 ballot_verifiers: anonymous_ballots::BallotVerifiers::default(),
                 ballot_bounds: anonymous_ballots,
                 forgery_ingress: parking_lot::Mutex::new(None),
+                sccp_proof_ingress: parking_lot::Mutex::default(),
+                sccp_proof_bounds: sccp_proofs,
                 txs_per_user: DashMap::new(),
                 routing_plans: DashMap::new(),
                 tx_encoded_len: DashMap::new(),
@@ -4327,6 +4413,7 @@ impl Queue {
             view: state_view,
             ready: VecDeque::with_capacity(capacity),
             remaining: window.into_iter(),
+            committed: Default::default(),
             sccp_budget: SccpExemptBlockBudgetV1::new(state_view.world()),
             ballots: anonymous_ballots::BallotOfferV1::at(Self::duration_to_millis(
                 self.time_source.get_unix_time(),
@@ -4357,18 +4444,29 @@ impl Queue {
     ) -> Option<()> {
         let state_view = pending.view;
         let mut sccp_committed_time_ms = None;
-        for (index, (incarnation, hash)) in pending.remaining.by_ref().take(count).enumerate() {
+        let count = count.min(pending.remaining.len());
+        // Only the first chunk of a new window is looked up under the fence: its
+        // identities are not known before.
+        pending.read_ahead(count);
+        for index in 0..count {
             if index != 0 && index % SELECTION_FENCE_CHUNK == 0 {
                 // Removals and readmissions fail the original incarnation check.
                 // Later admissions are outside the captured window.
                 drop(queue_guard);
+                pending.read_ahead(count - index);
                 queue_guard = self.resume_selection()?;
             }
+            let ((incarnation, hash), committed) = pending
+                .remaining
+                .next()
+                .zip(pending.committed.next())
+                .expect("each identity of the chunk has its answer");
             let Some(tx) = self.txs.get(&hash) else {
                 continue;
             };
             if tx.incarnation() != incarnation
-                || tx.is_in_blockchain(state_view)
+                || committed
+                || tx.has_committed_replay_alias(state_view)
                 || self.is_expired(tx.as_accepted())
             {
                 continue;
@@ -4882,6 +4980,7 @@ impl Queue {
         tx: AcceptedTransaction<'static>,
         state: &State,
         advertised: &RoutingPlan,
+        origin: SubmissionOrigin,
     ) -> GossipAdmission {
         let mut alignment = QueuePrivacyRetirements::default();
         let mut retired = QueuePrivacyRetirements::default();
@@ -4902,7 +5001,7 @@ impl Queue {
                             retired: &mut retired,
                             reads: &mut AdmissionReads::default(),
                         },
-                        SubmissionOrigin::Remote,
+                        origin,
                         TeuBacklogPublication::AfterBatch,
                     )))
                 })
@@ -5132,7 +5231,7 @@ impl Queue {
                 retired: &mut retired,
                 reads: &mut AdmissionReads::default(),
             },
-            SubmissionOrigin::Remote,
+            SubmissionOrigin::Unattributed,
             TeuBacklogPublication::AfterAdmission,
         )
     }
@@ -5283,8 +5382,18 @@ impl Queue {
         let telemetry = Some(view.telemetry);
         #[cfg(not(feature = "telemetry"))]
         let telemetry = None;
+        let self_claim = prepared
+            .sccp_exempt
+            .as_ref()
+            .is_some_and(|keys| keys.class == SccpExemptClassV1::SelfClaim);
         let notification =
             self.enqueue_prepared_admission(prepared, telemetry, &view.execution_budget())?;
+        // A peer passes on the claims of everyone who submits to it. Each queued self-claim
+        // proves a different paid transfer, so it does not count against that peer. Anyone can
+        // sign another copy of one valid keeper advance, so an advance always counts.
+        if self_claim && matches!(origin, SubmissionOrigin::Peer(_)) {
+            self.refund_sccp_proof(&access.proof_charge, Instant::now());
+        }
         self.publish_admission_notification(notification, telemetry, teu_backlog);
         Ok(route)
     }
@@ -5762,6 +5871,25 @@ impl Queue {
                     ));
                 }
             };
+        // Metered gas is exact, so native work above the block limit fails in every block. A
+        // signed limit above it is only a bound, which execution cuts down.
+        let block_gas_limit = state_access.block_gas_limit();
+        let bounded_by_its_signer = checked
+            .as_accepted()
+            .external()
+            .is_some_and(|signed| signed.instructions().requires_transaction_gas_limit());
+        if proposal_gas_cost > block_gas_limit && !bounded_by_its_signer {
+            return Err(Self::refused(
+                Error::NexusFeeAdmissionRejected {
+                    code: FeeRejectionCode::InvalidGasLimit,
+                    reason: format!(
+                        "the transaction needs {proposal_gas_cost} gas and a block holds \
+                         {block_gas_limit}"
+                    ),
+                },
+                checked,
+            ));
+        }
         let enqueued_at_ms = self.validation_timestamp_ms(checked.as_accepted());
         let expires_at = self
             .expiry_deadline_with_enqueue_timestamp(checked.as_accepted(), Some(enqueued_at_ms));
@@ -6031,16 +6159,33 @@ impl Queue {
             tx,
             state,
             None,
-            SubmissionOrigin::Remote,
+            SubmissionOrigin::Unattributed,
         )
+    }
+    /// Push a transaction that `origin` submitted, with its routing plan if it is resolved.
+    ///
+    /// Admission is identical to [`Self::push_with_lane_with_state`], which serves the
+    /// transactions this node's own runtimes build. The proof checks of a fee-exempt SCCP
+    /// transaction count against `origin` (`specs/sccp.md` §4.19).
+    ///
+    /// # Errors
+    /// See [`enum@Error`]
+    pub fn push_from(
+        &self,
+        origin: SubmissionOrigin,
+        tx: AcceptedTransaction<'static>,
+        state: &State,
+        routing_plan: Option<RoutingPlan>,
+    ) -> Result<RoutingDecision, Failure> {
+        self.push_with_lane_internal_with_state_and_routing(tx, state, routing_plan, origin)
     }
     /// Push a transaction that this node's own SCCP keeper built and signed.
     ///
-    /// Admission is identical to [`Self::push_with_lane_with_state`] with one exception
-    /// (`specs/sccp.md` §4.9 ingress): forgery evidence skips the repeat cache and the
-    /// node-wide pairing bucket, which remote floods share, but still runs every other
-    /// check and the full pairing. Only the in-node keeper calls this; Torii, P2P gossip
-    /// and every other remote source use the throttled entrypoints.
+    /// Admission is identical to [`Self::push_with_lane_with_state`] with two exceptions
+    /// (`specs/sccp.md` §4.9 ingress and §4.19): forgery evidence skips the repeat cache and
+    /// the node-wide pairing bucket, which remote floods share, and proof checks are not
+    /// paced. Every other check and the full verification stay. Only the in-node keeper calls
+    /// this; Torii, P2P gossip and every other remote source use the throttled entrypoints.
     ///
     /// # Errors
     /// See [`enum@Error`]
@@ -6070,7 +6215,7 @@ impl Queue {
             tx,
             state,
             Some(routing_plan),
-            SubmissionOrigin::Remote,
+            SubmissionOrigin::Unattributed,
         )
     }
     /// Pushes an accepted transaction into the queue, routing it to the lane resolved from the
@@ -6520,10 +6665,13 @@ impl Queue {
         &self,
         hash: &EntrypointHash,
     ) -> Result<u64, crate::execution_attempt::ExecutionDeferred> {
-        self.tx_gas_cost
-            .get(hash)
-            .map(|cost| *cost)
+        self.admitted_gas(hash)
             .ok_or_else(|| ivm::error::ExecutionDeferral::LocalInvariantViolation.into())
+    }
+    /// The gas at which the queue admitted a transaction ([`Self::compute_proposal_gas_cost`]),
+    /// or `None` once the transaction has left the queue.
+    pub(crate) fn admitted_gas(&self, hash: &EntrypointHash) -> Option<u64> {
+        self.tx_gas_cost.get(hash).map(|cost| *cost)
     }
     #[cfg(feature = "telemetry")]
     fn record_teu_enqueue_locked(&self, hash: EntrypointHash, info: TxTeuInfo) {
@@ -7538,6 +7686,7 @@ pub mod tests {
                 iroha_config::parameters::defaults::kura::BLOCK_HASH_HISTORY_BYTES,
             transaction_history_bytes:
                 iroha_config::parameters::defaults::kura::TRANSACTION_HISTORY_BYTES,
+            resident_block_bytes: iroha_config::parameters::defaults::kura::RESIDENT_BLOCK_BYTES,
             membership_storage: iroha_config::parameters::defaults::kura::MEMBERSHIP_STORAGE_POLICY,
             fastpq_artifacts: iroha_config::parameters::defaults::kura::FASTPQ_ARTIFACT_POLICY,
         };

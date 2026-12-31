@@ -28,6 +28,7 @@
 
 pub mod bsc;
 pub mod ethereum;
+pub mod frame_work;
 mod initial;
 pub mod prepared;
 pub mod profile;
@@ -1039,20 +1040,7 @@ pub fn advance_work(
     ensure_supported(network)?;
     let decoded = SccpLcAdvanceV1::from_frame(advance.as_bytes())?;
     decoded.expect_network(network)?;
-    Ok(match &decoded {
-        SccpLcAdvanceV1::Ethereum(advance) => ethereum::advance_work(advance),
-        SccpLcAdvanceV1::Bsc(advance) => bsc::advance_work(advance),
-        SccpLcAdvanceV1::Ton(advance) | SccpLcAdvanceV1::TonTestnet(advance) => {
-            ton::advance_work(advance)
-        }
-        SccpLcAdvanceV1::Backfill {
-            segment: SccpLcSegmentV1::Ethereum(segment),
-        } => ethereum::segment_work(segment),
-        SccpLcAdvanceV1::Backfill {
-            segment: SccpLcSegmentV1::Bsc(segment),
-        } => bsc::segment_work(segment),
-    }
-    .with_frame_bytes(advance.len()))
+    Ok(decoded.work(advance.len()))
 }
 
 /// Work estimate of a source event proof of `route`, from its frame alone.
@@ -1068,14 +1056,7 @@ pub fn proof_work(
     ensure_supported(network)?;
     let decoded = SccpSourceProofV1::from_frame(proof.as_bytes())?;
     decoded.expect_network(network)?;
-    Ok(match &decoded {
-        SccpSourceProofV1::Ethereum(proof) => ethereum::proof_work(proof),
-        SccpSourceProofV1::Bsc(proof) => bsc::proof_work(proof),
-        SccpSourceProofV1::Ton(proof) | SccpSourceProofV1::TonTestnet(proof) => {
-            ton::proof_work(proof)
-        }
-    }
-    .with_frame_bytes(proof.len()))
+    Ok(decoded.work(proof.len()))
 }
 
 /// Work estimate of equivocation evidence, from its frames alone.
@@ -1093,17 +1074,55 @@ pub fn evidence_work(
     for evidence in [a, b] {
         let decoded = SccpLcEvidenceV1::from_frame(evidence.as_bytes())?;
         decoded.expect_network(network)?;
-        let work = match &decoded {
-            SccpLcEvidenceV1::Ethereum(record) => ethereum::evidence_work(record),
-            SccpLcEvidenceV1::Bsc(record) => bsc::evidence_work(record),
-            SccpLcEvidenceV1::Ton(record) | SccpLcEvidenceV1::TonTestnet(record) => {
-                ton::evidence_work(record)
-            }
-        }
-        .with_frame_bytes(evidence.len());
+        let work = decoded.work(evidence.len());
         total = total.checked_add(&work).unwrap_or(total);
     }
     Ok(total)
+}
+
+impl SccpLcAdvanceV1 {
+    /// The work of verifying this advance, whose frame has `frame_len` bytes.
+    #[must_use]
+    pub fn work(&self, frame_len: usize) -> SccpVerifierWorkV1 {
+        match self {
+            Self::Ethereum(advance) => ethereum::advance_work(advance),
+            Self::Bsc(advance) => bsc::advance_work(advance),
+            Self::Ton(advance) | Self::TonTestnet(advance) => ton::advance_work(advance),
+            Self::Backfill {
+                segment: SccpLcSegmentV1::Ethereum(segment),
+            } => ethereum::segment_work(segment),
+            Self::Backfill {
+                segment: SccpLcSegmentV1::Bsc(segment),
+            } => bsc::segment_work(segment),
+        }
+        .with_frame_bytes(frame_len)
+    }
+}
+
+impl SccpSourceProofV1 {
+    /// The work of verifying this proof, whose frame has `frame_len` bytes.
+    #[must_use]
+    pub fn work(&self, frame_len: usize) -> SccpVerifierWorkV1 {
+        match self {
+            Self::Ethereum(proof) => ethereum::proof_work(proof),
+            Self::Bsc(proof) => bsc::proof_work(proof),
+            Self::Ton(proof) | Self::TonTestnet(proof) => ton::proof_work(proof),
+        }
+        .with_frame_bytes(frame_len)
+    }
+}
+
+impl SccpLcEvidenceV1 {
+    /// The work of verifying this record, whose frame has `frame_len` bytes.
+    #[must_use]
+    pub fn work(&self, frame_len: usize) -> SccpVerifierWorkV1 {
+        match self {
+            Self::Ethereum(record) => ethereum::evidence_work(record),
+            Self::Bsc(record) => bsc::evidence_work(record),
+            Self::Ton(record) | Self::TonTestnet(record) => ton::evidence_work(record),
+        }
+        .with_frame_bytes(frame_len)
+    }
 }
 
 impl SccpVerifierWorkV1 {

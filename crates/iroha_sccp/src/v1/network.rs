@@ -80,6 +80,26 @@ pub const fn asset_id(network: SccpNetworkV1) -> Option<&'static str> {
     iroha_data_model::sccp::escrow::sccp_route_asset_id_text(network)
 }
 
+/// What a holder of an external profile's wrapped token must know (§4.18): the one Taira network
+/// that redeems it, because a Taira reset strands the supply. `None` for Taira.
+///
+/// The destination contracts publish the same text as the token's description.
+#[must_use]
+pub fn token_description(network: SccpNetworkV1, taira_network_id: &[u8; 32]) -> Option<String> {
+    let token = match network {
+        SccpNetworkV1::SoraTaira => return None,
+        SccpNetworkV1::EthereumMainnet
+        | SccpNetworkV1::BscMainnet
+        | SccpNetworkV1::TonMainnet
+        | SccpNetworkV1::TonTestnet => "Taira test XOR",
+        SccpNetworkV1::TonTestnetKusd => "Taira test KUSD",
+    };
+    let digits = taira_network_id.map(|byte| format!("{byte:02X}")).concat();
+    Some(format!(
+        "{token}; redeemable only on Taira network {digits}"
+    ))
+}
+
 /// Account codec of an external profile's own accounts (§3.1, §3.2); `None` for Taira.
 ///
 /// This is the recipient codec of Taira → X and the sender codec of X → Taira.
@@ -214,6 +234,23 @@ mod tests {
             EXTERNAL_NETWORKS.map(|network| asset_id(network).expect("external route")),
             ["xor", "xor", "xor", "xor", "kusd"]
         );
+    }
+
+    #[test]
+    fn token_descriptions_name_the_redeeming_network() {
+        let mut id = [0_u8; 32];
+        id[0] = 0x4a;
+        id[31] = 0xbf;
+        let digits = format!("4A{}BF", "00".repeat(30));
+        for network in ALL_NETWORKS {
+            let expected = match network {
+                SccpNetworkV1::SoraTaira => None,
+                SccpNetworkV1::TonTestnetKusd => Some("Taira test KUSD"),
+                _ => Some("Taira test XOR"),
+            }
+            .map(|token| format!("{token}; redeemable only on Taira network {digits}"));
+            assert_eq!(token_description(network, &id), expected, "{network:?}");
+        }
     }
 
     #[test]

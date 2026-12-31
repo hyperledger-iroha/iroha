@@ -886,8 +886,13 @@ input. Native verifier work limits are the `sccp` section of the committed
 bound into the consensus policy hash. Each category has a per-transaction
 and a per-block limit: proofs, proof bytes (plus a per-frame bound), native
 headers and header bytes, Ethereum light-client updates, BSC vote
-attestations and Ed25519 signature checks (TON). Defaults admit one full
-advance of every chain in a transaction and four in a block.
+attestations and Ed25519 signature checks (TON). Defaults admit at least one
+full advance of every chain in a transaction and four in a block, and four
+source proofs in a block. Each limit is a ceiling on one category. Block gas
+prices the same work, so a network with much bridge traffic can raise a ceiling
+in its genesis without letting a block cost more to check: Taira's genesis
+admits sixteen source proofs in a block. A proposer paces both (§4.12.1 step 5,
+§4.19).
 
 ### 4.2 Committee generations and consensus anchors
 
@@ -1747,7 +1752,8 @@ SCCP_LC_SLACK_MS)`; at execution they run against the parent state with
   certificate of the same `(g, m, signers)`, and neither a rate refusal nor a
   local failure can deny a later genuine retry: the forgers themselves must
   not be able to suppress the evidence of their forgery. Refused submissions
-  never reach the queue. Per-peer rate limits stay.
+  never reach the queue. The per-source allowance of §4.19 does not count
+  evidence, which has the bucket above.
 - **The node's own keeper is not throttled.** The LRU and the bucket are
   shared by every remote submitter, so a distributed flood of fabricated
   evidence that passes the cheap checks could keep the bucket empty and delay
@@ -2210,7 +2216,8 @@ Validation:
    age out of its window. A block limit below twice the transaction limit keeps
    only what lies above the transaction limit. Work that exceeds a limit on its
    own is not held back: it fails for its own reason. This selection is local
-   packing policy and no part of block validity.
+   packing policy and no part of block validity. Block gas is paced beside it
+   (§4.19).
 
 Effect: insert `sccp_inbound_messages[message_id] = SccpInboundRecordV1 {
 network, revision, payload, source_locator, proven_at_height, fee_due, status:
@@ -2351,7 +2358,10 @@ Only an exempt self-claim makes the self-claim fee due. Execution sets `fee_due
 the `fee_due` of the `Pending` record it settles to that value. The fee is
 charged once, at release (§4.12.3), in the route's asset: the escrow pays it to
 the fee sink with the release, and it buys no XOR. A recipient that pays the ordinary fee is
-not charged the self-claim fee as well. The existing
+not charged the self-claim fee as well. The claim and the advances before it are
+one transaction, so together they must fit the block gas limit: a wallet checks
+that before it signs, and a recipient whose light client is further behind waits
+for keeper advances or sends them separately. The existing
 `allows_unregistered_authority` rule already admits `Register<Account>(self)`
 from an absent authority. A multisig recipient cannot self-claim, but any
 funded account can claim for it.
@@ -4400,8 +4410,76 @@ are per exempt kind, never across kinds: one keepalive per authority (the queue
 also drops keepalives that a newer tip makes not due), forgery evidence
 deduplicated by `(g, m, signers)` and against recorded offences (§4.9), one
 keeper advance per authority and network, and one self-claim per authority and
-per `message_id` (§4.12.4). Ingress MUST rate-limit unverifiable advances per
-peer connection. Every SCCP instruction routes to the universal data space.
+per `message_id` (§4.12.4). Every SCCP instruction routes to the universal
+data space.
+
+**Ingress pacing.** Admission verifies an exempt advance or self-claim before
+it queues it, and a refused one pays nothing. Each node MUST therefore bound the
+source-proof work that one submission source can cause at its own ingress:
+
+- An exempt advance whose own frame claims no progress over the stored head is
+  refused before any signature check. The full check would refuse it as well: an
+  exempt advance must move the head. The one exception is a BSC step that only
+  learns a skipped validator set below the finalized head. No later block needs
+  that set, so the step is not progress and pays its fee. Paid advances and
+  `Backfill`s are not affected.
+- Every other exempt frame is charged to its source before it is checked. A
+  source is an API client address (an IPv6 `/64`), an authenticated peer, or
+  the one shared allowance of submissions without either. A node that forwards
+  or gossips the requests of others is the source its neighbour charges, so a
+  node charges its own source, a client or a peer, for the exempt proofs of a
+  transaction that it forwards to another node without queueing it. It charges
+  four times their work, so that one source cannot use up the allowance that all
+  of them share at the next node. A source with credit left may start one
+  transaction of any size, whose whole work is then subtracted, below zero if
+  need be, so a catch-up claim is never refused half-way. `[queue.sccp_proofs]` sets the refill rate, the burst and
+  how many sources are remembered; the least recently used one is forgotten
+  first.
+- A source without credit gets the retryable answer of a full queue, before its
+  proof is checked. Work that a local refusal interrupted is refunded, and so
+  is the work of a peer whose self-claim was genuine.
+- The pending limits of an exempt advance or self-claim are checked before its
+  proofs. Another copy of one that is already queued costs neither a proof check
+  nor any allowance.
+
+Pacing is queue policy of one node. It never decides whether a proof, a
+transaction or a block is valid. It does not apply to a transaction that pays
+the ordinary fee or to the node's own keeper (§4.13.4). The bound holds per
+source: a sender with many addresses gets as many allowances, and the class
+quotas and block gas still bound what any of them can put into a block.
+
+**Gas.** Gas prices an SCCP proof by its length, whether or not the transaction
+is exempt. Beside the base cost of the instruction, a frame costs 250 000 plus 1
+per 8 bytes, and payload bytes cost 1 each. The price does not follow how many
+signatures a frame asks a validator to check: the limits of §4.1, the class
+quotas and the pacing above bound that work. A full advance of any chain and a
+claim that needs it fit one block of the shipped gas limit of 1 680 000. A
+running network changes these prices only through a governed selection
+(`specs/live_runtime_upgrades.md`), because replay charges every old block again.
+
+**Block gas.** Execution refuses a transaction that would take the block over
+its gas limit, and the refused transaction is still committed as a failure. Only
+a refused keepalive or refused eligible forgery evidence makes its block
+`Invalid` instead (K2, R-EX). Two rules of the queue and the proposer keep those
+two and genuine claims from failing that way. Neither rule is a part of block
+validity.
+
+- Admission refuses a transaction of native instructions whose metered gas
+  exceeds the committed block gas limit. No block could execute it.
+- A proposer adds up the metered gas of the native transactions it selects and
+  leaves one that no longer fits for the next block. A keepalive, forgery
+  evidence and a transaction that verifies source-chain data also need room
+  beside the whole signed limits of the selected contract calls, less one
+  thirty-second of the block for new account records and triggers. A paid advance
+  or a proof also leaves a quarter of the block to exempt keeper advances, unless
+  it is the only one of its kind. Contract calls never wait: execution cuts their
+  signed limit to what the block has left.
+
+Other native work, an outbound `RecordSccpMessage` included, waits only behind
+other native work. A proposer cannot know how much of its signed limit a
+contract call will use. If the calls selected earlier use most of the block, a
+native transaction after them is still committed as a failure. It pays its fee
+and changes nothing else, and its sender can submit a new one.
 
 The only SCCP permission token is `CanProposeSccpRouteGovernance`, which only
 allows proposing. Its grant and revoke rule is `OnlyGenesis`
@@ -5004,7 +5082,11 @@ including the chain check. This is the one row of `control_v1.json`
 
 Unchanged views: `transferNonces(address)` (`0xf6f0e8a6`), `tairaNetworkId()`
 (`0x6b91d731`), `routeRevision()` (`0x1818891a`) and `maxWrappedSupply()`
-(`0xd8bc4dcd`), plus the standard ERC-20 surface (`name`, `symbol`, `decimals`,
+(`0xd8bc4dcd`). `contractURI()` (`0xe8a3d485`, ERC-7572) returns the token
+metadata as a `data:application/json;utf8,` URI. Its `description` is the §4.18
+statement: `Taira test XOR; redeemable only on Taira network ` and the
+`NetworkId` in the 64 uppercase hexadecimal digits of its literal. The
+contract also has the standard ERC-20 surface (`name`, `symbol`, `decimals`,
 `totalSupply`, `balanceOf`, `transfer`, `transferFrom`, `approve`, `allowance`,
 `Transfer`, `Approval`). Calldata is the standard Solidity ABI encoding of
 these signatures. Selectors are the first four bytes of Keccak-256 over the
@@ -5196,7 +5278,15 @@ key_chunk#_ keys:(k × bits384) next:(Maybe ^KeyChunk) = KeyChunk;              
 - `get_jetton_data` builds the TEP-64 content at run time from the profile's
   constants, so no content cell is stored: name `Taira XOR` and symbol `tXOR`,
   or name `Taira KUSD` and symbol `tKUSD` for `ton-testnet-kusd`, with decimals
-  `9`. All TON profiles deploy the same code.
+  `9`. `description` is the §4.18 statement: `Taira test XOR` or `Taira test
+  KUSD`, then `; redeemable only on Taira network ` and the `NetworkId` in the 64
+  uppercase hexadecimal digits of its literal. All TON profiles deploy the same
+  code.
+- **A client release serves only routes with its own contract code.** Core
+  compares a route with `ton_cell::locked_code_refs()` once, at
+  `RegisterRoute`. The CLI makes the same comparison whenever it verifies a
+  registered minter or reads its state, so it refuses a route deployed with the
+  contracts of another release; use the CLI of that release for it.
 - **State size is constant.** There is no tenure dictionary. A rotation
   replaces the `KeyChunk` chain (at most 16 cells), or keeps it at a heartbeat;
   recovery custody has a fixed capacity of 512 operations and no evictable history.
@@ -5267,7 +5357,7 @@ shown otherwise):
 | `0x53435633` | `sccp_void_frozen first_nonce:uint64 count:uint16` | anyone; value ≥ `void_frozen_required_value(first_nonce)` |
 | `0x53434d31` / `0x53434d32` | `sccp_apply_control cert:^TairaCert control:^ControlProof` / `sccp_apply_control_checkpoint ref:^CheckpointRef control:^ControlProof` | anyone (§5.1.6); value ≥ `apply_control_required_value()` |
 | `0x53434431` | `sccp_deploy_buckets count:uint8` | anyone; value ≥ `deploy_buckets_required_value(count)` |
-| `0x53435931` | `sccp_retry operation_id:uint64` | anyone; value ≥ `retry_required_value()`; throws `NothingToRetry` (431) when no operation is retained |
+| `0x53435931` | `sccp_retry operation_id:uint64` | anyone; throws `NothingToRetry` (431) when no operation is retained under the id and `BadRecovery` when it is queued; then value ≥ `retry_required_value(operation_id)` |
 | `0x7bdd97de` | `burn_notification query_id:uint64 amount:Coins sender:MsgAddress response_destination:MsgAddress sccp:^SccpBurnToTaira` | own wallet |
 | `0xd372158c` | `top_up query_id:uint64` | anyone |
 | standard | `provide_wallet_address` / TEP-89 | anyone |
@@ -5416,9 +5506,10 @@ and bounces the inbound message, so no step completes without its event.
    StateInit is inactive and cannot replay a formerly consumed nonce.
 3. **Destination effect.** Authenticate the minter and the exact operation,
    stage and attempt. Before a new effect, require receipt capacity and the
-   funded maximum-state floor. Atomically apply the effect and retain its
-   result receipt. A consumed bit produces `rejected`, without changing the
-   bit. An identical already-receipted dispatch only repeats its ACK.
+   funded floor of the state with one more receipt (§5.3.5). Atomically apply
+   the effect and retain its result receipt. A consumed bit produces
+   `rejected`, without changing the bit. An identical already-receipted
+   dispatch only repeats its ACK.
 4. **Receipt completion.** The minter authenticates the canonical destination
    and exact operation/stage/attempt. An applied/rejected ACK changes its row
    from `WAIT` to `DROP`, retaining the result, and sends receipt deletion.
@@ -5550,6 +5641,9 @@ value returns to `response`.
   floor and wallet storage). There is no fixed TON constant. A price increase
   between asynchronous steps can fail a delivery; retained custody permits a
   newly funded retry without repeating an effect whose outcome is unknown.
+- **Retry value.** A retry pays for what its operation has left: its stage, the
+  delivery behind it, and the bucket activations from its own to the end of its
+  chain. An operation past its activations pays for none.
 - **Minter floor.** `MINTER_FLOOR` = `GETSTORAGEFEE` for the minter's maximal
   cells and bits over 100 years. Every entry requires `msg_value ≥ step +
   max(0, MINTER_FLOOR − stored)`, where `stored` is the balance before the
@@ -5583,6 +5677,10 @@ value returns to `response`.
   `response`. The minter bounces a genuine ACK only when the ACK's value cannot
   pay the step it advances, as after a price increase. A funded retry then
   completes the operation.
+- **Transfers to the minter.** The minter can neither spend nor burn tokens, so
+  a wallet refuses a TEP-74 `transfer` whose recipient is its minter with
+  `BadRecipient` before it debits. Finalization to the minter and, on EVM,
+  transfers and mints to the token contract are refused as well.
 - **Refused burns and transfers.** A wallet forwards the whole value of a burn
   or transfer. When the minter or the peer wallet refuses, the wallet returns
   the bounce's value to its owner, above the greater of its prior balance and
@@ -5639,15 +5737,24 @@ value returns to `response`.
   other minter transactions collect between the quote and the send; beyond it,
   the call fails `NotEnoughValue` before any signature and bounces. Every
   unused nanoton returns to `response`. Clients add a margin on top.
-- **Child custody floors.** Before dispatch, attached value covers 100 years
-  of each destination's maximum 512-receipt state at current prices; activation,
-  consume and minted-wallet delivery require and reserve that floor. Ordinary
-  peer wallet deployment retains the separate five-year minimum. The maximum
-  minter (512 operations) is bounded by 2,380 cells/790,000 bits; each bucket
-  by 1,080 cells/83,000 bits and wallet by 1,080 cells/86,000 bits. Native maximum
-  fixtures cover those graphs with at most 5% headroom. No eviction discards
-  recovery. Repeated lost responses consume capacity until funded recovery
-  completes; full capacity rejects before another irreversible dispatch.
+- **Child custody floors.** A bucket or wallet reserves rent for the receipts
+  it holds, not for its capacity of 512. `BUCKET_FLOOR(r)` is 100 years, and
+  `WALLET_FLOOR(r)` five years (the TEP-74 reference), of the state with `r`
+  receipts: a bucket is 28 cells/10,400 bits and a wallet 40 cells/13,400 bits,
+  and each receipt adds at most 2 cells/154 bits, whatever the keys. A dispatch
+  carries the floor of one receipt. The destination that already holds `r`
+  receipts requires `FLOOR(r + 1)` plus its gas, from its balance and the
+  dispatch together, before the effect, and reserves the floor of the state it
+  leaves before it answers. Each receipt was funded by its own dispatch, so any
+  number in flight at one destination stays funded. A bucket keeps the long
+  period because its flags prevent replay. A wallet does not need it: the minter
+  never repeats a mint whose receipt is missing (§5.3.4), so a wallet deleted
+  for rent cannot be credited twice. A minted wallet and one that a transfer
+  deploys therefore keep the same reserve. The maximum minter (512 operations)
+  is bounded by 2,380 cells/790,000 bits. Native fixtures check the bounds from
+  one receipt to the capacity. No eviction discards recovery. Repeated lost
+  responses consume capacity until funded recovery completes; full capacity
+  rejects before another irreversible dispatch.
 - **Buckets are never reset.** A bucket deleted for unpaid rent (practically
   excluded by the floor) makes its nonces unfinalizable and unvoidable until
   someone unfreezes it with its exact public state. Anyone can redeploy its
@@ -5681,7 +5788,8 @@ value returns to `response`.
   `finalize_required_value(nonce)`, `void_required_value(nonce)`,
   `void_frozen_required_value(first_nonce)` (the nonce selects how many buckets
   the call activates), `deploy_buckets_required_value(count)`,
-  `apply_control_required_value()` and `retry_required_value()`;
+  `apply_control_required_value()` and `retry_required_value(operation_id)`, which
+  throws `NothingToRetry` when the id retains no operation;
   `minter_floor()` returns `MINTER_FLOOR` at current prices;
   `get_sccp_recovery(operation_id)` returns the retained operation cell or null;
   `get_sccp_recovery_state()` returns `(count, next_id, activated_buckets)`.
@@ -5720,7 +5828,7 @@ baseline or from the run fails too.
 
 **EVM (locked EDR runtime).** The table reports whole-transaction gas
 for the Ethereum profile under Prague / Osaka, with one value where both
-agree. In these tests the BSC profile differs by at most 67 gas because of
+agree. In these tests the BSC profile differs by at most 150 gas because of
 calldata bytes. The certificate core is hash-to-G2 (54 036 / 55 236), the
 pairing (103 124) and one `G1ADD` per signer (591 each with its call
 overhead), plus encoding checks, parsing, hashing and memory. The `MODEXP`
@@ -5729,34 +5837,34 @@ hash-to-G2 from 200 to 500 gas, so every full-path certificate costs exactly
 1 200 gas more under Osaka in these measurements. The `submitCheckpoints`
 calldata of one certificate is 1 316 bytes at `n = 4` (35 096 intrinsic gas)
 and 3 492 bytes at `n = 31` (69 696). At `n = 31`, the EIP-7623 floor sets
-the gas cost of both a cached heartbeat (145 800) and a cached inline mint
-(155 110).
+the gas cost of both a cached heartbeat (145 770) and a cached inline mint
+(155 020).
 
 | Operation | n = 4 | n = 31 |
 |---|---|---|
 | `submitCheckpoints`, 1 certificate (checkpoint SSTORE, `high`) | 253 265 / 254 465 | 316 706 / 317 906 |
 | … with heartbeat (slot B) | 256 928 / 258 128 | 320 357 / 321 557 |
 | … with key change (root and slot B) | 259 680 / 260 880 | 323 169 / 324 369 |
-| … with a cached heartbeat (slot B) | 65 756 | 145 800 |
+| … with a cached heartbeat (slot B) | 65 780 | 145 770 |
 | … each extra certificate | 221 999 / 223 199 (16 = 3 583 256 / 3 602 456) | 285 735 / 286 935 (16 = 4 602 731 / 4 621 931, below the EIP-7825 cap of 2^24) |
 | `finalizeFromCheckpoint` / `voidExpiredFromCheckpoint` / `applyControlFromCheckpoint` | 71 421–148 888 / 58 395–118 687 / 51 217–94 410 | same |
-| `finalizeFromTaira` inline | 288 863–356 153 / 290 063–357 353, cheap path 92 587 | 352 317–419 679 / 353 517–420 879, cheap path 155 110 |
-| `applyControl` inline | 267 553 / 268 753 | 330 995 / 332 195 |
+| `finalizeFromTaira` inline | 288 887–356 213 / 290 087–357 413, cheap path 92 599 | 352 293–419 667 / 353 493–420 867, cheap path 155 020 |
+| `applyControl` inline | 267 553 / 268 753 | 331 007 / 332 207 |
 | `voidFrozen`, 256 nonces | 450 227 in one bitmap word, 472 857 across two (54 479 for 1 nonce, ≈ 1.55k per further nonce) | same |
 | `transferToTaira` | 51 520–75 791 | same |
 
 - The `*FromCheckpoint` range runs from a 1-leaf block to a 512-leaf block
   proved through a 32-sibling history path. The low end for finalization
   assumes an existing balance and a used bitmap word. The first operation
-  costs 139 773 because it also initializes the balance, bitmap word and
+  costs 139 809 because it also initializes the balance, bitmap word and
   slot C. Inline `finalizeFromTaira` ranges from an existing balance and a
   used bitmap word up to the first operation. The `transferToTaira` range
   runs from a later burn with a 34-byte recipient (68 608 for a sender's
   first burn) to a 1 024-byte recipient.
-- An inline `voidExpired` costs 274 739 / 275 939 at `n = 4` and 338 205 /
-  339 405 at `n = 31`. Sixteen key-changing rotations in one call cost
+- An inline `voidExpired` costs 274 717 / 275 917 at `n = 4` and 338 159 /
+  339 359 at `n = 31`. Sixteen key-changing rotations in one call cost
   3 641 552 / 3 660 752 at `n = 4` and 4 661 015 / 4 680 215 at `n = 31`.
-  Deployment through `SCCP_EVM_DEPLOYER` costs 3 826 018.
+  Deployment through `SCCP_EVM_DEPLOYER` costs 3 927 431.
 - One checkpoint serves every proof at or below its height while the
   destination is `Live` and the checkpoint is usable (§5.1.3, U1 and U2).
   After a rotation, the handoff that installed the current generation serves
@@ -5850,6 +5958,125 @@ certificate cells and adds one forward fee.
   `fixtures/sccp/ton_stateinit_v1.json` locks the code cell hashes and depths
   and records both versions; `scripts/sccp_ton_contract_build.sh` fails on any
   drift. `acton simulator` provides local end-to-end emulation.
+
+### 5.6 Solana (`contracts/solana/sccp`)
+
+The Solana program is a complete destination for the Taira→Solana direction.
+Taira has no profile for it yet: `SccpNetworkV1` has no Solana entry, Core reads
+no Solana event, and no route can be registered (§13, "Solana as a source
+chain").
+
+**Profile.** `solana-mainnet`: tag `0x47`, domain 8, identity word the genesis
+hash `45296998…b08c7ef0` (base58 `5eykt4Us…w2N9d`), route id `taira_sol_xor`,
+asset id `xor`. Account codec 8 is a 32-byte address that is not zero. SPL
+amounts are `u64`, so a payload amount is below `2^64`.
+
+**Accounts.** All are program addresses found with the highest valid bump.
+
+| Account | Seeds | Contents |
+|---|---|---|
+| Route | `route`, `keccak256("SCCP/SOLANA/ROUTE/V1" ‖ parameters)` | parameters, committee with keys, pause state, counters |
+| Checkpoint | `checkpoint`, route, `u64 height` | event record |
+| Mint | `mint`, route | SPL Token mint, 9 decimals, no freeze authority; the route is the mint authority |
+| Mint or void | `inbound`, route, `u64 nonce` | event record |
+| Burn | `burn`, route, owner, `u64 nonce` | event record |
+| Buffer | `buffer`, authority, `u8` | an instruction too large for one transaction |
+
+The parameters are 132 bytes: Taira network id, consensus instance, `u32`
+revision, `u64` supply cap, `u64` generation, committee root, `u64` start
+height, `u64` deadline. The route's address is the destination word, so it
+commits to the program and to every parameter, as the CREATE2 address does on
+EVM. `init` refuses while the program's upgrade authority is set: whoever could
+replace the code could mint. For the same reason the token is an SPL Token mint
+and no Token-2022 mint: on mainnet the token, associated token and metadata
+programs have no upgrade authority and Token-2022 has one (read 2026-12-31).
+
+**Event records.** The program writes a record once and never changes or closes
+it, and no other account it owns starts with one of these magics. A record is
+the complete data of its account, so whoever attests an event signs these bytes.
+Integers are big-endian. `time` is `now_ms` of the instruction.
+
+| Record | Data |
+|---|---|
+| Checkpoint | `"SCCPCKP1" ‖ route[32] ‖ u64 time ‖ u64 height ‖ keccak256(X) ‖ u64 generation ‖ u64 untilMs ‖ next root[32]`; the last three are the committee that a rotation installed, and zeros without a rotation |
+| Mint | `"SCCPMNT1" ‖ route[32] ‖ u64 time ‖ u64 nonce ‖ message id[32]` |
+| Void | `"SCCPVOD1" ‖ route[32] ‖ u64 time ‖ u64 nonce ‖ message id[32]`; the id is zero for `void_frozen` |
+| Burn | `"SCCPBRN1" ‖ route[32] ‖ u64 time ‖ message id[32] ‖ payload` |
+
+A mint and a void of one nonce have the same address. The consumed set of §5.1.1
+is therefore the set of these accounts, and a nonce ends in exactly one of the
+two. A certificate that stops the route leaves no record: the watcher that
+compares checkpoints reads it from the ledger.
+
+**Semantics.** §5.1 applies with these choices:
+
+- The committee keys are stored, as on TON, and a key-changing rotation carries
+  the successor's keys. Every checkpoint is kept, as on EVM, so no later
+  certificate can take away the one a pending transfer needs.
+- Only `submit` reads a certificate. `finalize`, `apply_control` and
+  `void_expired` name a stored checkpoint, so there is no `LatchRequired`.
+- One instruction applies one certificate. A payload is checked after `X`, the
+  pause and the block reference, as on EVM. `void_expired` takes the nonce from
+  the payload and has no separate argument.
+- `void_frozen` voids one nonce.
+- Each owner chooses the nonce of a burn, below `2^64 − 1`, and uses it once; a
+  used one is `BadNonce`. A nonce shared by all owners would let anyone make
+  the burns of others fail. The message id commits to the owner through the
+  payload's sender, so Taira must identify a burn by its message id and not by
+  its nonce. Only the owner itself can burn, not a delegate.
+- Tokens burned directly through the token program lower the supply and create
+  no record, like tokens sent to an address without a key.
+- `now_ms` is the Clock sysvar's `unix_timestamp × 1000`. After a halt of the
+  chain it may lag, which postpones deadlines and never brings them forward.
+- `submit` and buffer writes are refused as calls from another program
+  (`NotTopLevel`). A watcher therefore finds every certificate in the
+  instructions of the transactions that name the route or a checkpoint. It
+  must not rely on logs, which validators truncate.
+- A signature does not cover the bytes of a buffer. Only the buffer's authority
+  may therefore sign for the instruction it holds, so an owner who pays for
+  nothing else burns through a buffer of their own.
+- A program cannot read the genesis hash, so it cannot tell which Solana network
+  it runs on. Whoever reads its accounts checks the endpoint's genesis hash.
+
+**Certificate check.** The BLS12-381 syscalls (SIMD-0388) decompress and add
+points and compute the pairing. Decompression checks each signer key's
+encoding, curve and subgroup; the program refuses an identity key, an identity
+aggregate and the identity signature. No syscall hashes to G2, so the program
+implements RFC 9380 itself. The caller supplies four field elements, 384 bytes
+in all, that replace the inversions and square roots:
+
+1. `1 / (d_0·d_1)`, where `d_i = Z²u_i⁴ + Zu_i²`, or one where that sum is zero;
+2. a square root of `g(x1)` or, if that is no square, of `g(x2)`, for `u_0`;
+3. the same for `u_1`;
+4. `1 / (e_0·e_1)`, where `e_i` is the product of the isogeny denominators.
+
+Each is checked by multiplication and a wrong one is `BadHint`. A square root
+has two values and `sgn0` selects one, so no hint can change the point. The
+cofactor is cleared as in RFC 9380 Appendix G.3 with point additions, because
+the scalar multiplication syscall refuses points outside the subgroup.
+
+A certificate needs 818 bytes of instruction data for a committee of any size
+and fits a 1,232-byte transaction. A key-changing rotation needs a buffer.
+
+**Compute cost.** A transaction may use 1.4 million units. The whole scenario of
+`contracts/solana/sccp/local_validator.py` ran on Agave 4.4.2 on 2026-12-31:
+
+| Transaction | Units |
+|---|---|
+| `init` with 4 keys | 60,753 |
+| `submit`, 4 validators | 602,182 to 622,033 |
+| `submit`, 7 validators, installing 31 keys | 634,797 |
+| `submit`, 31 validators | 653,966 and 688,450 |
+| `finalize`, creating the token account | 37,915 |
+| `void_expired`, `transfer_to_taira`, `apply_control` | 13,367, 12,716, 3,942 |
+
+The search for an address costs more for some routes and heights, so these
+numbers vary a little between runs.
+
+**Program version.** The program is SBPF v3 and does not compile for another
+version. Mainnet refuses to deploy or finalize an older program since slot
+479,952,000 (feature `disable_sbpf_v0_v1_v2_deployment`, read 2026-12-31), and
+`init` needs a final program.
 
 ## 6. Torii read API (served by every Taira peer from state)
 
@@ -6205,7 +6432,13 @@ deadline.
 6. `GET /v1/sccp/messages/{id}/proof?at=record` (or `latest`, or a height whose
    checkpoint the destination stores and may still use, §5.1.3: a header of
    the current generation, or the handoff that installed it). Verify locally
-   against the destination's live `committeeState()`.
+   against the destination's live `committeeState()`. A node reads the whole
+   certified block to serve its certificate. If the message's own block is
+   larger than the node's `torii.query_fanout_max_working_set_bytes` allows,
+   `at=record` keeps answering `503 sccp_capacity`: select a later height. A
+   handoff has no such alternative, so `sccp.finality` and the rotations route
+   read a block of any legal size, under
+   `torii.finality_max_working_set_bytes` when the ordinary grant is too small.
 7. Submit before `deadline_ms`: EVM `eth_sendRawTransaction` (EIP-1559 type 2)
    of `finalizeFromCheckpoint` when a usable covering checkpoint is stored
    (a stored checkpoint of a retired generation answers
@@ -7794,6 +8027,7 @@ still missing is named separately from external authority and audit gates.
 | Wallet and CLI flows (§7) | Implemented durable signed submissions, authenticated native/EVM/TON terminal proofs, retained source-trust preimages, bounded confirmation and locked-step recovery/deployment. Tests cover recovery and concurrent journal selection. Live monetary flows require external ballot-authorized routes and deployment evidence. |
 | EVM contract (§5.1–§5.2) | Implemented native EIP-2537 CommitQC verification, committee handoff/checkpoints, exact calldata, consumed bitmap, supply cap and CREATE2 deployment. Prague/Osaka fixtures and native-certificate replay tools exist. External gates: EIP-2537 glue audit, Ethereum/BSC mainnet deployments and value canaries. |
 | TON contracts (§5.3) | Implemented minter, wallet and consumed buckets with bounded 512-entry recovery, authenticated acknowledgements and finalized-event behavior. Acton tests cover recovery, gas and the 790,000-bit/2,380-cell minter bound; Rust/Python/Tolk fixtures cover messages and StateInit. External gates: Tolk-binding audit and deployment and value canaries on TON testnet and mainnet. |
+| Solana program (§5.6) | Implemented for the Taira→Solana direction with stored committee keys, mint, voids, controls, burns and permanent event records. Its tests replay independent Python vectors on the state machine and on whole instructions with a stand-in for the Solana runtime. Every instruction ran on a local Agave 4.4.2 validator; the costliest certificate used 688,450 of 1,400,000 units. Open: the Taira side (§13 item 21), an independent audit, and a run on a public Solana network. |
 | Consensus signing API and `DST_SIG` (§3.8) | Implemented IETF POP-suite signing only for allowlisted Sumeragi votes and RS16 statements, with cross-suite, malformed-input and allowlist tests. Other contexts retain their own signing transcripts. External gate: consensus-transcript audit. |
 | Finality header, certified result `R` and every reader (§3.6, §4.6) | Implemented native production and verification of the 221-byte `X` bound into `R`, with exact `q = n - f` CommitQC verification and original genesis/scope custody. Core/private-scope/publication tests and native replay tools cover the boundary; the maximal 31-seat body has a golden test (§13 item 5). External gate: X-producer audit. |
 | `iroha_sccp::v1` reference and cross-language fixtures (§8, §11) | Implemented reference models, generators, drift checks and applicable Rust/Python/Solidity/Tolk consumers, including governance, fast-pause, forgery and liability fixtures, all tree/history paths and native ETH/BSC/TON event replay. The 98 pinned upstream Ethereum BLS v0.1.2 rows are imported byte-for-byte, independently reproduced in Python and replayed through applicable Rust, EVM and TON operations with explicit destination outcomes and skip ledgers. |
@@ -7834,7 +8068,10 @@ bank outside disposable World transactions. It owns one admitted raw path/row
 capture, both decoder controls and the fixed account commitment. Account key
 hashes stream canonical I105 text directly into the digest on cache misses. Every retry compares the current State row
 and canonical key before returning the fixed UID. Completed and partial read
-occurrences survive rollback. Unfinished metadata appends and exact empty
+occurrences survive rollback. A group of payments without bindings executes
+in one World child and passes over one transaction occurrence for each
+payment. It defers if a retained positive occurrence lies in that range.
+Unfinished metadata appends and exact empty
 path/row backing are retained before the next World acquisition; empty backing
 is filled only by a matching authoritative read. A fully captured decoder can
 advance before that acquisition, without granting a UID or rejection before the
@@ -8021,6 +8258,17 @@ version, since no backward compatibility is required).
     before a rotation survive it (§5.1.2 property 3). A progress attestation
     therefore asserts the installing handoff and the absence of forged
     effects, and not the generation alone (§4.10).
+21. **Solana as a source chain (blocks the Solana route).** Taira must learn
+   that a burn or a void succeeded on Solana. A finality certificate of Solana
+   proves that a transaction is in a block, not that it succeeded, and the
+   accounts hash (SIMD-0215) supports no inclusion proof. No proof exists that
+   needs neither a trusted setup nor a prover service. The owner decided on
+   2026-12-31 that Taira's validators attest: each reads a finalized event record
+   (§5.6) from its own Solana endpoints, and the event counts once `q = n − f`
+   members of the current committee signed its bytes. That trusts a quorum and
+   its endpoints, which no other lane does, so §1.1 and §10.3 change with it.
+   Refunds (§4.16) and the liability clock (§4.8) need the same evidence. The
+   Taira side is not implemented.
 
 ## 14. Decisions (binding)
 

@@ -55,6 +55,7 @@ pub use soranet_pq::{
 mod multihash;
 /// Canonical native commitment framing and its frozen semantic profile.
 pub mod native_commitment;
+mod parallel;
 /// Lane privacy commitment registry (NX-10).
 pub mod privacy;
 mod public_ip;
@@ -147,7 +148,7 @@ pub mod bls {
 pub use self::signature::bls::{
     BlsNormal, BlsNormalPrivateKey, BlsNormalPublicKey, BlsSmall, BlsSmallPrivateKey,
     BlsSmallPublicKey, ETHEREUM_BLS_POP_DST, ethereum_bls_pop_fast_aggregate_verify,
-    ethereum_bls_pop_validate_public_key,
+    ethereum_bls_pop_validate_public_keys, ethereum_bls_pop_verify_committee,
 };
 #[cfg(all(feature = "bls", feature = "pqc"))]
 /// ML-DSA-65 consensus signatures of the hybrid post-quantum Sumeragi suite
@@ -171,7 +172,8 @@ use core::{fmt, str::FromStr};
 pub use public_key_allocation::{ChargedPublicKey, PublicKeyAllocationError};
 pub use public_key_input::PublicKeyEnvelopeError;
 pub use signature::admission::{
-    SignatureVerificationError, verify_ed25519_signature_borrowed, verify_signature_borrowed,
+    SignatureVerificationError, verify_ed25519_signature_borrowed,
+    verify_ed25519_signatures_borrowed, verify_signature_borrowed,
 };
 #[cfg(feature = "bls")]
 pub use signature::admission::{

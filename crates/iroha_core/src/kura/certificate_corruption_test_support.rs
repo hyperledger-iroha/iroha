@@ -125,6 +125,8 @@ impl Kura {
         store.write_block_index(u64::try_from(index)?, start, u64::try_from(wire.len())?)?;
         store.flush_pending_fsync(true)?;
         slot.1 = None;
+        // A metadata read must meet the changed bytes and not the original certificate.
+        self.certified_heights.lock().forget(height.get());
         Ok(())
     }
 }

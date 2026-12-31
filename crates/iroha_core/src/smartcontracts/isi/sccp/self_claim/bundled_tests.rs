@@ -32,15 +32,17 @@ use iroha_sccp::{
 const NETWORK: SccpNetworkV1 = SccpNetworkV1::EthereumMainnet;
 const PERIOD: u64 = 1_868;
 
-struct Fixture {
-    chain: CertifiedTestChain,
-    key: KeyPair,
-    advance: AdvanceSccpLightClientV1,
-    submit: SubmitSccpInboundMessageV1,
-    now: u64,
+/// A chain whose Ethereum light client is one period behind, and a self-claim that proves a
+/// transfer to `key` after the advance that catches the client up.
+pub(crate) struct Fixture {
+    pub(crate) chain: CertifiedTestChain,
+    pub(crate) key: KeyPair,
+    pub(crate) advance: AdvanceSccpLightClientV1,
+    pub(crate) submit: SubmitSccpInboundMessageV1,
+    pub(crate) now: u64,
 }
 
-fn fixture() -> Fixture {
+pub(crate) fn fixture() -> Fixture {
     let source = SyntheticBeaconChainV1::mainnet();
     let slot = (PERIOD + 1) * 8_192;
     let now = source.slot_unix_ms(slot + 300);
@@ -147,7 +149,7 @@ fn signed_bundle_uses_original_overlay_and_checks_each_advance_cas() {
     let before = *store::light_clients::get(view.world(), &NETWORK).unwrap();
     let classify = |instructions| {
         let tx = fixture.chain.sign(&fixture.key, instructions, fixture.now);
-        super::super::admission::classify(view.world(), &view, 2, &tx)
+        super::super::admission::classify(view.world(), &view, 2, &tx, &mut |_| Ok(()))
     };
     assert!(
         classify(vec![fixture.submit.clone().into()]).is_err(),
@@ -163,6 +165,54 @@ fn signed_bundle_uses_original_overlay_and_checks_each_advance_cas() {
         .class,
         SccpExemptClassV1::SelfClaim
     );
+    // The gate sees the advance and the proof in turn, each before its signatures are checked.
+    let bundle = fixture.chain.sign(
+        &fixture.key,
+        [
+            fixture.advance.clone().into(),
+            fixture.submit.clone().into(),
+        ],
+        fixture.now,
+    );
+    let gated = |allowed: usize| {
+        let mut seen = Vec::new();
+        let mut limits = None;
+        let result =
+            super::super::admission::classify(view.world(), &view, 2, &bundle, &mut |step| {
+                let work = match step {
+                    SccpAdmissionStepV1::Work(work) => work,
+                    SccpAdmissionStepV1::Keys(keys) => {
+                        assert!(seen.is_empty(), "pending limits come before any proof work");
+                        assert!(limits.replace(keys.clone()).is_none());
+                        return Ok(());
+                    }
+                };
+                if seen.len() == allowed {
+                    return Err(reject("no allowance"));
+                }
+                seen.push(*work);
+                Ok(())
+            });
+        if let Ok(admitted) = &result {
+            assert_eq!(*admitted, limits, "the same limits that the gate saw");
+        }
+        (seen, result)
+    };
+    let (seen, result) = gated(2);
+    assert!(result.is_ok());
+    assert_eq!(
+        seen.iter().map(|work| work.proofs).collect::<Vec<_>>(),
+        [0, 1]
+    );
+    assert!(
+        seen.iter()
+            .all(|work| work.ethereum_light_client_updates > 0)
+    );
+    for allowed in [0, 1] {
+        let (seen, result) = gated(allowed);
+        assert_eq!(seen.len(), allowed);
+        assert_eq!(result.unwrap_err().reason, "no allowance");
+    }
     let mut stale = fixture.advance.clone();
     stale.expected_state_hash = Some([0xff; 32]);
     let stale_result = classify(vec![stale.into(), fixture.submit.clone().into()]);
@@ -209,7 +259,8 @@ fn exhausted_bundle_admission_preserves_original_deferral_and_retry() {
     let occupied = budget
         .try_reserve_bytes(budget.limit_bytes() - baseline)
         .unwrap();
-    let classify = || super::super::admission::classify(view.world(), &view, 2, &tx);
+    let classify =
+        || super::super::admission::classify(view.world(), &view, 2, &tx, &mut |_| Ok(()));
     let error = classify().unwrap_err();
     assert!(
         error.deferred.is_some(),

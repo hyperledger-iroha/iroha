@@ -339,7 +339,8 @@ fn ingress_gossip_admission_matches_separate_gossip_admission() {
                 separate.queue.admit_gossip_with_state(
                     accept_ingress_input(tx, &separate.time_source),
                     &separate.state,
-                    plan
+                    plan,
+                    SubmissionOrigin::Unattributed,
                 )
             )
         })
@@ -449,6 +450,87 @@ fn bounded_selection_releases_the_mutation_fence_between_candidate_chunks() {
     );
     assert!(queue.contains_entrypoint_hash(late_hash));
     assert_eq!(queue.active_len(), window + 1);
+}
+
+#[test]
+fn selection_and_leases_skip_committed_carriers_of_every_fence_chunk() {
+    let state = State::new(
+        world_with_test_domains(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    let (_clock, time) = TimeSource::new_mock(Duration::default());
+    let queue = Arc::new(Queue::test(
+        Config {
+            capacity: 1024.try_into().unwrap(),
+            ..config_factory()
+        },
+        &time,
+    ));
+    let window = SELECTION_FENCE_CHUNK + 3;
+    let mut hashes = Vec::with_capacity(window);
+    for _ in 0..window {
+        let tx = accepted_tx_by_someone(&time);
+        hashes.push(tx.hash_as_entrypoint());
+        queue.push(tx, state.view()).unwrap();
+    }
+    let scan = NonZeroUsize::new(window).unwrap();
+    let select = |view: &StateView<'_>| queue.bounded_pending_inputs(view, scan).unwrap();
+    let budget = state.ivm_execution_budget();
+    let capture = |view: &StateView<'_>, inputs: &[QueuedTransaction]| {
+        let selection = queue
+            .begin_pending_payload_selection(&state, state.state_view_generation())
+            .unwrap();
+        queue
+            .capture_pending_payload_lease(&state, selection, view, inputs, &budget)
+            .unwrap()
+    };
+    let before = state.view();
+    let all = select(&before);
+    assert_eq!(all.len(), window);
+    let lease = capture(&before, &all).expect("nothing is committed yet");
+
+    // Publish only the membership. World, its generation and the queue stay the same.
+    let committed = [
+        0,
+        7,
+        SELECTION_FENCE_CHUNK - 1,
+        SELECTION_FENCE_CHUNK,
+        window - 1,
+    ];
+    let mut membership = state.transactions.block();
+    membership.insert_block(
+        committed.iter().map(|index| hashes[*index]).collect(),
+        nonzero!(1_usize),
+    );
+    membership.commit().expect("commit some carriers");
+    let after = state.view();
+
+    let left: Vec<_> = (0..window)
+        .filter(|index| !committed.contains(index))
+        .map(|index| hashes[index])
+        .collect();
+    let selected = select(&after);
+    assert_eq!(
+        selected
+            .iter()
+            .map(|tx| tx.hash_as_entrypoint())
+            .collect::<Vec<_>>(),
+        left
+    );
+    assert_eq!(select(&before).len(), window, "an older view keeps its cut");
+    assert!(capture(&after, &all).is_none());
+    assert!(capture(&after, &selected).is_some());
+    for (index, input) in all.iter().enumerate() {
+        assert_eq!(
+            capture(&after, std::slice::from_ref(input)).is_none(),
+            committed.contains(&index)
+        );
+    }
+    assert!(queue.pending_payload_lease_is_current(&state, &before, &lease));
+    assert!(!queue.pending_payload_lease_is_current(&state, &after, &lease));
+    let lease = capture(&after, &selected).unwrap();
+    assert!(queue.pending_payload_lease_is_current(&state, &after, &lease));
 }
 
 #[test]

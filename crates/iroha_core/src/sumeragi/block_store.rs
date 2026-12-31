@@ -9,6 +9,8 @@
 //! or regenerating RS16 rows. They return evidence, never available-payload custody. Body reads
 //! still verify the complete re-encoded codeword before granting that custody. Both projections
 //! retain the original read owner on refusal, including when callers switch projections.
+//! Once the decoded body of a recent append has left memory, its certificate answers metadata
+//! reads instead (`certificate_entry.rs`), so that serving a peer decodes no block.
 
 use super::{
     availability_schedule::{AvailabilitySchedule, resolve_source},
@@ -34,6 +36,8 @@ use parking_lot::Mutex;
 use std::{io, num::NonZeroUsize, sync::Arc};
 #[path = "block_store/body_read.rs"]
 mod body_read;
+#[path = "block_store/certificate_entry.rs"]
+mod certificate_entry;
 #[path = "block_store/certificate_read.rs"]
 pub(super) mod certificate_read;
 #[path = "block_store/committed_read.rs"]
@@ -460,6 +464,10 @@ impl KuraBlockStore {
         serve::entries(self, from_height, max_count, max_bytes)
     }
 }
+/// The Kura height of a consensus height, unless this host cannot index it.
+fn kura_height(height: u64) -> Option<NonZeroUsize> {
+    usize::try_from(height).ok().and_then(NonZeroUsize::new)
+}
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
@@ -499,11 +507,17 @@ impl BlockStore for KuraBlockStore {
     ) -> Option<std::sync::Arc<dyn crate::sumeragi::driver::traits::RetiredPublication>> {
         None
     }
+    // TODO: Keep the signed payloads of recent blocks too, so that a peer far behind gets
+    // its bodies without a decode. A payload takes about a quarter of the decoded size
+    // (estimate). Today every body of an evicted height decodes its whole block.
     fn committed_body(
         &self,
         height: u64,
     ) -> Result<Option<(AvailableBody, Qc)>, Attempt<io::Error>> {
         Self::committed_body(self, height)
+    }
+    fn body_is_in_memory(&self, height: u64) -> bool {
+        kura_height(height).is_none_or(|height| !self.kura.body_left_memory(height))
     }
     fn height(&self) -> u64 {
         u64::try_from(self.kura.blocks_count())
@@ -521,7 +535,13 @@ impl BlockStore for KuraBlockStore {
         resolve_source(&*self.schedule, self.schedule.instance(), height, hash)
     }
     fn entry(&self, height: u64) -> Result<Option<SyncEntry>, Attempt<io::Error>> {
+        if let Some(entry) = self.certificate_entry(height)? {
+            return Ok(Some(entry));
+        }
         self.read_committed(height, CommittedRead::poll_metadata)
+    }
+    fn entry_decode_bytes(&self, height: u64) -> u64 {
+        kura_height(height).map_or(0, |height| self.kura.metadata_decode_bytes(height))
     }
     fn startup_headers(
         &self,

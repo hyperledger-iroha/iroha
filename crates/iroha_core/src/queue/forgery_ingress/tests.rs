@@ -7,7 +7,7 @@ use iroha_primitives::time::TimeSource;
 use mv::storage::StorageReadOnly;
 use std::{alloc::Layout, sync::Arc, time::Duration};
 
-const REMOTE: SubmissionOrigin = SubmissionOrigin::Remote;
+const REMOTE: SubmissionOrigin = SubmissionOrigin::Unattributed;
 
 fn triple(index: u64) -> IngressKey {
     let mut message = [0; 32];
@@ -382,7 +382,8 @@ fn plain_world_classify_cannot_bypass_original_native_queue_owner() {
             view.world(),
             &view,
             chain.height() + 1,
-            &transaction
+            &transaction,
+            &mut |_| Ok(()),
         )
         .is_err()
     );

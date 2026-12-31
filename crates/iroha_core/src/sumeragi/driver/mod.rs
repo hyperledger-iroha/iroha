@@ -225,6 +225,14 @@ pub enum Completion {
     },
     /// The executor answered its operation.
     Exec(ExecDone),
+    /// The block at `height`, whose parent was just applied, may be created from the local
+    /// time `at` on (§9.1). Sent before the answer of that apply.
+    ProposalFloor {
+        /// Height of the next block.
+        height: u64,
+        /// Local time, never earlier than the floor on the wall clock.
+        at: Millis,
+    },
     /// The serve thread finished its request.
     Served(Served),
 }
@@ -781,6 +789,10 @@ impl Kernel {
                     );
                 }
             }
+            Completion::ProposalFloor { height, at } => {
+                self.exec.aim_build(height, at);
+                self.core.aim_proposal(now, height, at);
+            }
             Completion::Served(served) => {
                 self.local.extend(self.serve.done(now, served));
             }
@@ -816,6 +828,11 @@ impl Kernel {
             ops.push(Op::Persist { seq, write });
         }
         if let Some(op) = self.exec.next(now) {
+            if let ExecOp::Build { height, .. } = &op
+                && let Some(waited) = self.exec.end_build_pause(now, *height)
+            {
+                self.core.exclude_build_wait(*height, waited);
+            }
             ops.push(Op::Exec(op));
         }
         if let Some(request) = self.serve.next(now) {
@@ -1136,6 +1153,10 @@ pub type SharedCrypto = Arc<dyn Crypto + Send + Sync>;
 struct CryptoRef(SharedCrypto);
 
 impl Crypto for CryptoRef {
+    fn hash_payload(&self, payload: &iroha_sumeragi::availability::PayloadBytes) -> Hash32 {
+        self.0.hash_payload(payload)
+    }
+
     fn hash_chunks(&self, chunks: &[&[u8]]) -> Hash32 {
         self.0.hash_chunks(chunks)
     }
@@ -2065,6 +2086,26 @@ pub(crate) fn run_original_append_for_test<E: Executor, K: BlockStore + ?Sized>(
     commit: Arc<exec::Commit>,
 ) -> ExecDone {
     run_exec(executor, blocks, ExecOp::Append(commit))
+}
+
+/// The clock floor of the block after `applied`, just applied by `executor`, on the local
+/// clock. A missing or panicked answer only leaves the next build without this hint.
+fn proposal_floor<E: Executor>(
+    executor: &mut E,
+    clock: &dyn Clock,
+    applied: u64,
+) -> Option<Completion> {
+    let wait = catch_unwind(AssertUnwindSafe(|| executor.time_to_next_block()))
+        .ok()
+        .flatten()?;
+    // The local clock is read after the wall clock. One more millisecond each for the cut
+    // fractions of the wait and of the local clock never names a time before the floor.
+    let margin = if wait.is_zero() { 0 } else { 2 };
+    let wait = u64::try_from(wait.as_millis()).unwrap_or(Millis::MAX);
+    Some(Completion::ProposalFloor {
+        height: applied.saturating_add(1),
+        at: clock.now().saturating_add(wait).saturating_add(margin),
+    })
 }
 
 /// Run one executor operation (the executor thread); a panic of the executor or of the block

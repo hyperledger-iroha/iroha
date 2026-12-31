@@ -10,6 +10,7 @@
 // leaves), so every helper here deploys the minter and then places it at that
 // address in the emulator (`deployPinned`).
 
+import "@stdlib/strings"
 import "@acton/build"
 import "@acton/io"
 import "@acton/emulation/config"
@@ -1171,6 +1172,31 @@ fun sendRetry(env: Env, operationId: int, value: coins): SendResultList {
     return env
         .minter
         .sendSccpRetry(env.deployer, 12, env.deployer, operationId, { value, bounce: true });
+}
+
+/// The §4.18 statement of a token on the Taira network `networkId`. The digits
+/// come from one table lookup each, unlike the minter's arithmetic.
+fun expectedDescription(token: string, networkId: uint256): string {
+    val alphabet = "0123456789ABCDEF".literalSlice();
+    var digits = beginCell();
+    var bytes = beginCell().storeUint(networkId, 256).endCell().beginParse();
+    repeat (64) {
+        var at = alphabet;
+        at.skipBits(8 * bytes.loadUint(4));
+        digits.storeUint(at.loadUint(8), 8);
+    }
+    return StringBuilder
+        .create()
+        .append(token)
+        .append("; redeemable only on Taira network ")
+        .append(digits.endCell() as unknown as string)
+        .build();
+}
+
+/// Sends `sccp_retry` with exactly the value the minter quotes for the
+/// retained operation `operationId`.
+fun sendQuotedRetry(env: Env, operationId: int): SendResultList {
+    return sendRetry(env, operationId, env.minter.retryRequiredValue(operationId));
 }
 
 // ---------------------------------------------------------------------------

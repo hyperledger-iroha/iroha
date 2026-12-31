@@ -644,7 +644,8 @@ impl TonDestination {
     pub(super) fn prepare_retry(&self, wallet: &TonWallet, operation_id: u64) -> Result<Vec<u8>> {
         let body =
             iroha_sccp_wallet::pure::ton::retry_body(operation_id, operation_id, wallet.address())?;
-        let value = self.quoted_value("retry_required_value", &[])?;
+        // The minter prices what this operation has left and refuses an id it does not retain.
+        let value = self.quoted_value("retry_required_value", &[operation_id])?;
         let message =
             iroha_sccp_wallet::pure::ton::internal_message(&self.minter, value, true, body, None)?;
         wallet.prepare(

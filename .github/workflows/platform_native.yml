@@ -254,6 +254,8 @@ jobs:
           set -euo pipefail
           cargo test --locked -p iroha_fhe --lib accel::tests::required_avx2_execution -- --ignored --exact --nocapture 2>&1 | tee target/platform-native/avx2.log
           grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' target/platform-native/avx2.log
+          cargo test --locked -p iroha_crypto --lib hash::lane_tests::required_avx2_execution -- --ignored --exact --nocapture 2>&1 | tee target/platform-native/avx2-blake2.log
+          grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' target/platform-native/avx2-blake2.log
           cargo test --locked -p iroha_fhe --lib --test canonical_vectors --test clearing --test rns_chain_vectors 2>&1 | tee target/platform-native/simd.log
           cargo test --locked -p iroha_fhe --no-default-features --lib --test canonical_vectors --test clearing --test rns_chain_vectors 2>&1 | tee target/platform-native/scalar.log
       - name: Require actual IVM SHA-NI production execution

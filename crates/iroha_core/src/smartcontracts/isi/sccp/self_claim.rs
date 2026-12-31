@@ -13,7 +13,10 @@
 //! State pool; the overlay never writes committed state.
 
 use super::{
-    admission::{SccpAdmissionKeysV1, SccpAdmissionRejectV1, SccpAdmissionView, SccpExemptClassV1},
+    admission::{
+        SccpAdmissionKeysV1, SccpAdmissionRejectV1, SccpAdmissionStepV1, SccpAdmissionView,
+        SccpExemptClassV1,
+    },
     light_clients::{WorldLightClientView, admission_profiles},
     store,
 };
@@ -226,11 +229,12 @@ pub(super) fn eligible_from(
 /// A settle needs a `Pending` record. A proof needs a revision that accepts proofs, a message
 /// that is not yet proven, a proof that verifies against the light client at `view`'s
 /// committed time under the profiles active at `next_block_height`, and an event that binds
-/// the payload.
+/// the payload. `gate` sees the work of each frame before its signatures are checked.
 ///
 /// # Errors
 ///
-/// Rejects a transaction that is not a self-claim or whose claim is invalid.
+/// Rejects a transaction that is not a self-claim or whose claim is invalid, and one whose
+/// work `gate` refuses.
 #[expect(
     clippy::result_large_err,
     reason = "SCCP refusal retains the original execution or validation owner without allocating during rejection"
@@ -241,6 +245,7 @@ pub fn preverify(
     next_block_height: u64,
     authority: &AccountId,
     transaction: &SignedTransaction,
+    gate: &mut super::admission::SccpProofGateV1<'_>,
 ) -> Result<SccpAdmissionKeysV1, SccpAdmissionRejectV1> {
     let claim = claim_of(&transaction.payload().instructions, authority)
         .ok_or_else(|| reject("not a self-claim"))?;
@@ -295,6 +300,8 @@ pub fn preverify(
     if total_bytes > limits.max_proof_bytes_per_transaction.get() {
         return Err(reject("self-claim exceeds max_proof_bytes_per_transaction"));
     }
+    let keys = keys(authority, &message_id);
+    gate(SccpAdmissionStepV1::Keys(&keys))?;
     let mut deltas =
         iroha_allocation::ChargedBuffer::<SccpLcAdmittedDeltaV1>::new(advances.len(), &budget)
             .map_err(|error| SccpAdmissionRejectV1::from_attempt(error.into()))?;
@@ -315,7 +322,7 @@ pub fn preverify(
             ) {
                 return Err(reject(format!("self-claim exceeds zk.sccp.{limit}")));
             }
-            Ok(())
+            gate(SccpAdmissionStepV1::Work(&work))
         };
     for instruction in advances {
         let advance = instruction
@@ -381,7 +388,7 @@ pub fn preverify(
             && *payload_hash == expected_payload_hash => {}
         _ => return Err(reject("the proven event does not match the payload")),
     }
-    Ok(keys(authority, &message_id))
+    Ok(keys)
 }
 
 #[cfg(test)]
@@ -412,6 +419,7 @@ mod tests {
             1,
             &authority(1),
             &sample_signed_transaction(),
+            &mut |_| Ok(()),
         )
         .expect_err("not a self-claim");
         assert!(!reject.reason.is_empty());
@@ -545,4 +553,4 @@ mod tests {
 }
 
 #[cfg(test)]
-mod bundled_tests;
+pub(crate) mod bundled_tests;

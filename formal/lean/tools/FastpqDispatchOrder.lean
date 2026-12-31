@@ -3,15 +3,20 @@ import FastpqDispatchNetwork
 /-! Network source visits on the non-genesis path. Digest workers fill
 private predictions. The State thread alone consumes admissions. The
 projection records its calls to execute_network_source, including the
-failing call. It omits scratch writes, joins and installations, which
+failing call, and the inputs that a payment run completes in place of
+such calls. It omits scratch writes, joins and installations, which
 do not themselves execute a source.
 
 The inputs describe the frozen order, the number of packed rows, and
 observations from the payment scans. They need not predict any payment
-correctly. TODO: derive the scans and pool outcomes from the loaded
+correctly. A payment run reports how many leading inputs it completed.
+That it applies exactly those inputs, in order, with the outcome of
+ordinary execution is a separate obligation, compared by native tests.
+TODO: derive the scans and pool outcomes from the loaded
 implementation, including thread creation, resource limits and unwind. -/
 
--- Rust: crates/iroha_core/src/state/output_network.rs::fn execution_runs(
+-- Rust: crates/iroha_core/src/state/output_network.rs::fn execution_runs<'a>(
+-- Rust: crates/iroha_core/src/state/output_network.rs::impl ExecutionRuns {
 -- Rust: crates/iroha_core/src/state/output_network.rs::fn execute_ordered_network(
 -- Rust: crates/iroha_core/src/state/output_network.rs::fn execute_payment_windows(
 -- Rust: crates/iroha_core/src/state/output_network.rs::fn execute_payment_pass(
@@ -47,13 +52,20 @@ structure Config where
   workers : Nat
   packed : Nat
   scan : Pass → List Nat → Scan
+  /-- The sampled payments repeat and their observation is funded. -/
+  repeated : Bool
+  /-- Inputs that a payment run completes at the head of this remainder. -/
+  run : List Nat → Nat
+  /-- The ordinary share after a declined run, before the window limit. -/
+  share : List Nat → Nat
 
 def runs (cfg : Config) (order : List Nat) : Nat × Nat :=
   let count := order.length
   if count < 8 ∨ order ≠ List.range count then (count,count)
   else
     let front := min (count / 2) 128
-    let lead := if 64 ≤ count ∧ cfg.unmetered = true then
+    let lead := if cfg.repeated = true then front
+      else if 64 ≤ count ∧ cfg.unmetered = true then
         front + count / (6 * window) * window
       else count
     (front,lead)
@@ -64,7 +76,9 @@ theorem cuts (cfg : Config) (order : List Nat) :
   dsimp only
   split
   · exact ⟨Nat.le_refl _,Nat.le_refl _⟩
-  · split <;> dsimp only <;> omega
+  · split
+    · dsimp only; omega
+    · split <;> dsimp only <;> omega
 
 def resumeAt (pass : Pass) (prepared count : Nat) (remaining : List Bool) : Option Nat :=
   if pass = .resume ∨ count ≤ prepared then none
@@ -207,29 +221,39 @@ theorem chunk_order (cfg : Config) (workers : Nat) (chunk : List Nat) :
     simp only [pass_order,resumed,Option.getD_some,Option.getD_none,List.take_length,
       List.take_append_drop]
 
+/-- A run that completes nothing leaves a share of at least one input to
+the ordinary executor. The loop always advances. -/
 def windows (cfg : Config) (workers : Nat) (xs : List Nat) : List Nat :=
   if _empty : xs = [] then []
   else
-    paymentChunk cfg workers (xs.take window) ++ windows cfg workers (xs.drop window)
+    let done := min (cfg.run xs) xs.length
+    if _ran : 0 < done then
+      xs.take done ++ windows cfg workers (xs.drop done)
+    else
+      let share := max 1 (min (cfg.share xs) window)
+      paymentChunk cfg workers (xs.take share) ++ windows cfg workers (xs.drop share)
 termination_by xs.length
 decreasing_by
-  have pos : 0 < xs.length := List.length_pos_iff.mpr _empty
-  rw [List.length_drop]
-  unfold window
-  omega
+  all_goals
+    have pos : 0 < xs.length := List.length_pos_iff.mpr _empty
+    rw [List.length_drop]
+    omega
 
 theorem windows_order (cfg : Config) (workers : Nat) (xs : List Nat) :
     windows cfg workers xs = xs := by
   rw [windows]
   split
   · exact Eq.symm (by assumption)
-  · rw [chunk_order,windows_order cfg workers (xs.drop window),List.take_append_drop]
+  · dsimp only
+    split
+    · rw [windows_order cfg workers (xs.drop _),List.take_append_drop]
+    · rw [chunk_order,windows_order cfg workers (xs.drop _),List.take_append_drop]
 termination_by xs.length
 decreasing_by
-  have pos : 0 < xs.length := List.length_pos_iff.mpr (by assumption)
-  rw [List.length_drop]
-  unfold window
-  omega
+  all_goals
+    have pos : 0 < xs.length := List.length_pos_iff.mpr (by assumption)
+    rw [List.length_drop]
+    omega
 
 /-- A packed suffix can only exist after the first buffer has filled.
 With that suffix pending the lead windows run without the pool. -/

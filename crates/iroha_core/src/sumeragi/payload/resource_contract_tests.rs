@@ -789,15 +789,25 @@ fn populated_queue(
     count: usize,
     config: iroha_config::parameters::actual::Queue,
 ) -> Arc<Queue> {
+    let messages = (0..count).map(|index| format!("network input {index}"));
+    let queue = queue_of_logs(chain, clock, messages, config);
+    assert_eq!(queue.queued_len(), count);
+    queue
+}
+
+/// A queue that admitted one transaction with one `Log` for each of `messages`.
+fn queue_of_logs(
+    chain: &CertifiedTestChain,
+    clock: &KeyPair,
+    messages: impl IntoIterator<Item = String>,
+    config: iroha_config::parameters::actual::Queue,
+) -> Arc<Queue> {
     let (_, time) = TimeSource::new_mock(Duration::from_millis(1_501));
     let queue = Arc::new(Queue::test(config, &time));
-    for index in 0..count {
+    for message in messages {
         let transaction = chain.sign(
             clock,
-            [InstructionBox::from(Log::new(
-                Level::DEBUG,
-                format!("network input {index}"),
-            ))],
+            [InstructionBox::from(Log::new(Level::DEBUG, message))],
             1_500,
         );
         let accepted = AcceptedTransaction::accept_with_time_source(
@@ -817,8 +827,100 @@ fn populated_queue(
             .push(accepted, chain.state().view())
             .expect("a small transaction is admitted");
     }
-    assert_eq!(queue.queued_len(), count);
     queue
+}
+
+/// A transaction that would find too little gas left waits for the next block. Selecting it
+/// would commit it as a failure, which the last assertion shows.
+#[test]
+fn a_transaction_beyond_the_block_gas_waits_instead_of_failing() {
+    use iroha_data_model::parameter::{CustomParameter, CustomParameterId};
+    let messages = ["a", "b", "c"].map(|message| message.repeat(20_000));
+    let gas = crate::gas::meter_instruction(
+        &Log::new(Level::DEBUG, messages[0].clone()).into(),
+        &crate::gas::DEFAULT_ZK_GAS,
+    )
+    .expect("a log is priced from its bytes");
+    let limit = 2 * gas + gas / 2;
+    let mut config = bounded_config(INCLUDABLE);
+    config
+        .genesis_parameters
+        .push(Parameter::Custom(CustomParameter::new(
+            CustomParameterId::new("ivm_gas_limit_per_block".parse().unwrap()),
+            iroha_primitives::json::Json::new(limit),
+        )));
+    let prepared = CertifiedTestChain::prepare(config).unwrap();
+    let clock = prepared.clock.clone();
+    let mut chain = CertifiedTestChain::from_prepared(prepared).unwrap();
+    assert_eq!(
+        crate::state::gas_limit_from_parameters(chain.state().view().world().parameters()),
+        limit
+    );
+    let queue = queue_of_logs(&chain, &clock, messages, Default::default());
+    let signed =
+        |transaction: &AcceptedTransaction<'_>| transaction.external().expect("signed").clone();
+    let all: Vec<_> = queue
+        .bounded_pending_inputs(&chain.state().view(), NonZeroUsize::new(3).unwrap())
+        .unwrap()
+        .iter()
+        .map(|transaction| signed(transaction.as_accepted()))
+        .collect();
+    let selected: Vec<_> = select(
+        &chain.state().view(),
+        &queue,
+        usize::try_from(INCLUDABLE).unwrap(),
+        &MergeProposal::default(),
+        iroha_primitives::time::TimeSource::new_system().now(),
+    )
+    .unwrap()
+    .iter()
+    .map(signed)
+    .collect();
+    assert_eq!(selected, all[..2]);
+    assert_eq!(chain.commit(all), [true, true, false]);
+}
+
+/// Native work that not even an empty block could hold is refused, not queued until it expires.
+#[test]
+fn a_transaction_above_the_block_gas_is_not_admitted() {
+    use iroha_data_model::parameter::{CustomParameter, CustomParameterId};
+    let mut config = bounded_config(INCLUDABLE);
+    config
+        .genesis_parameters
+        .push(Parameter::Custom(CustomParameter::new(
+            CustomParameterId::new("ivm_gas_limit_per_block".parse().unwrap()),
+            iroha_primitives::json::Json::new(20_000_u64),
+        )));
+    let prepared = CertifiedTestChain::prepare(config).unwrap();
+    let clock = prepared.clock.clone();
+    let chain = CertifiedTestChain::from_prepared(prepared).unwrap();
+    let (_, time) = TimeSource::new_mock(Duration::from_millis(1_501));
+    let queue = Arc::new(Queue::test(Default::default(), &time));
+    for (bytes, admitted) in [(10_000, true), (30_000, false)] {
+        let transaction = AcceptedTransaction::new_unchecked(std::borrow::Cow::Owned(chain.sign(
+            &clock,
+            [InstructionBox::from(Log::new(
+                Level::DEBUG,
+                "x".repeat(bytes),
+            ))],
+            1_500,
+        )));
+        let outcome = queue.push(transaction, chain.state().view());
+        assert_eq!(outcome.is_ok(), admitted, "{bytes}: {outcome:?}");
+        if let Err(refused) = outcome {
+            assert!(
+                matches!(
+                    &refused.err,
+                    crate::queue::Error::NexusFeeAdmissionRejected {
+                        code: iroha_data_model::nexus::FeeRejectionCode::InvalidGasLimit,
+                        reason,
+                    } if reason.contains("a block holds 20000")
+                ),
+                "{:?}",
+                refused.err
+            );
+        }
+    }
 }
 
 /// A funded payer and a single admission window. Its first chunk is one millisecond

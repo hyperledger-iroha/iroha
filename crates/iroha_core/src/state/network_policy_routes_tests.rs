@@ -533,6 +533,11 @@ fn sealed_reveal_policy_uses_inner_fields_but_retains_outer_source_binding() {
                 .for_signed(&signed, &tx, RoutingDecision::default())
                 .is_err()
         );
+        // The borrowed form accepts exactly the source and route returned here.
+        let route = token.for_signed(&signed, &tx, native).unwrap();
+        assert!(token.grants(&signed, native, route));
+        assert!(!token.grants(&foreign, native, route));
+        assert!(!token.grants(&signed, RoutingDecision::default(), route));
     });
 }
 
@@ -655,6 +660,44 @@ fn missing_governed_and_private_physical_manifests_cannot_use_native_number_coll
                 Err(TransactionRejectionReason::Validation(_))
             ));
             assert_eq!(tx.current_lane_id, Some(native.lane_id));
+        });
+    }
+}
+
+#[test]
+fn full_history_pool_after_block_start_cannot_refuse_the_carrier_tip() {
+    for replacement in [false, true] {
+        let state = state();
+        let budget = state.kura.transaction_history_budget();
+        let baseline = budget.reserved_bytes();
+        let source = carrier(vec![
+            input(&state, "first paid tip"),
+            input(&state, "second paid tip"),
+        ]);
+        let hash_bytes = size_of::<HashOf<TransactionEntrypoint>>();
+        before_effects(&state, &source, replacement, |block| {
+            assert!(
+                budget.reserved_bytes()
+                    >= baseline + StateBlock::carrier_membership_bytes_for_test(&source)
+            );
+            let held = budget
+                .try_reserve_bytes(budget.limit_bytes() - budget.reserved_bytes())
+                .unwrap();
+            for _ in 0..2 {
+                block
+                    .stage_prepaid_ordinary_carrier_membership(&source, nonzero!(4_usize))
+                    .expect("block start paid for the tip");
+                // Neither input is a reveal, so half of the tip's places return once.
+                assert_eq!(
+                    budget.reserved_bytes(),
+                    budget.limit_bytes() - 2 * hash_bytes
+                );
+            }
+            assert!(block.transactions.has_exact_staged_block(
+                nonzero!(4_usize),
+                &source.network_input_hashes().collect()
+            ));
+            drop(held);
         });
     }
 }

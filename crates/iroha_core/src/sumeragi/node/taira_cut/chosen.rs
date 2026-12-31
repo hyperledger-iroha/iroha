@@ -297,4 +297,8 @@ impl<E: Executor> Executor for ChosenBlocks<E> {
     fn reject(&mut self, height: u64, view: u64, block_hash: &Hash32) {
         self.inner.reject(height, view, block_hash);
     }
+
+    fn time_to_next_block(&mut self) -> Option<std::time::Duration> {
+        self.inner.time_to_next_block()
+    }
 }

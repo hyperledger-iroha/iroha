@@ -348,6 +348,12 @@ pub trait Host {
     fn held(&self) -> Vec<Action>;
     /// Messages dropped by the ingress bounds (O6).
     fn ingress_drops(&self) -> u64;
+    /// The parent of the block at `height` was applied at local time `now`; its child may be
+    /// created from the local time `floor` on ([`Core::aim_proposal`]). Default: ignored.
+    fn proposal_floor(&mut self, _now: Millis, _height: u64, _floor: Millis) {}
+    /// The finished build of `height` only waited `waited` ms for that floor
+    /// ([`Core::exclude_build_wait`]). Default: ignored.
+    fn build_waited(&mut self, _height: u64, _waited: Millis) {}
     /// Whether the host schedules its own persistence, execution, apply and building over the
     /// world's devices: the world then performs only its [`Op`]s and never calls
     /// [`Host::persisting`], [`Host::gate`] or [`Host::durable`]. Default: `false`.
@@ -473,6 +479,18 @@ impl Host for FakeHost {
 
     fn ingress_drops(&self) -> u64 {
         self.lanes.dropped
+    }
+
+    fn proposal_floor(&mut self, now: Millis, height: u64, floor: Millis) {
+        if let Some(core) = &mut self.core {
+            core.aim_proposal(now, height, floor);
+        }
+    }
+
+    fn build_waited(&mut self, height: u64, waited: Millis) {
+        if let Some(core) = &mut self.core {
+            core.exclude_build_wait(height, waited);
+        }
     }
 }
 

@@ -25,9 +25,9 @@ import "sccp-constants"
 import "sccp-errors"
 import "sccp-recovery"
 
-/// 100 years (§5.3.5 minter and bucket floors).
+/// 100 years (§5.3.5 minter and bucket floors: bridge custody).
 const SCCP_FLOOR_SECONDS = 3153600000
-/// 5 years: TEP-74 reference wallet minimum storage.
+/// 5 years: TEP-74 reference wallet minimum storage (§5.3.5 wallet floor).
 const SCCP_WALLET_MIN_STORAGE_SECONDS = 157680000
 /// 7 days: storage grace added to every minter quote (§5.3.5). It covers the
 /// storage that other minter transactions collect between a quote and the
@@ -65,22 +65,27 @@ const SCCP_GAS_WALLET_BOUNCE = 6000
 
 // Account state sizes including code, data and the account's own cell.
 // The maximum minter includes 31 keys, all checkpoints and 512 operation rows
-// with distinct immutable tails; each destination includes 512 receipts.
-// Native fixtures measure their full DAGs and require at most 5% headroom.
-// Capacity admission before dispatch makes these enforceable storage bounds.
-// Rust TON_MINTER_STATE_BITS / CELLS must match these priced bounds.
-const SCCP_BUCKET_STATE_BITS = 83000
-const SCCP_BUCKET_STATE_CELLS = 1080
-const SCCP_WALLET_STATE_BITS = 86000
-const SCCP_WALLET_STATE_CELLS = 1080
+// with distinct immutable tails. Native fixtures measure its full DAG and
+// require at most 5% headroom. Capacity admission before dispatch makes this
+// an enforceable storage bound. Rust TON_MINTER_STATE_BITS / CELLS must match.
 const SCCP_MINTER_STATE_BITS = 790000
 const SCCP_MINTER_STATE_CELLS = 2380
 
 // StateInit sizes attached to deployments (code + data + root), upper bounds.
-const SCCP_BUCKET_STATE_INIT_BITS = 9600
+// They are also the account state of a bucket or wallet that holds no receipt.
+const SCCP_BUCKET_STATE_INIT_BITS = 10400
 const SCCP_BUCKET_STATE_INIT_CELLS = 28
 const SCCP_WALLET_STATE_INIT_BITS = 13400
 const SCCP_WALLET_STATE_INIT_CELLS = 40
+
+// What one recovery receipt adds to the state of the bucket or wallet that
+// holds it, upper bounds for every number of receipts and every key: `n` rows
+// are `n` leaves and `n − 1` forks. A leaf stores the 66-bit receipt. The edge
+// labels hold at most the `n` keys of 72 bits less the two bits that each fork
+// spells, and each of the `2n − 1` edges spends at most 9 bits on its label's
+// form and length: 66n + 72n − 2(n − 1) + 9(2n − 1) < 154n.
+const SCCP_RECEIPT_BITS = 154
+const SCCP_RECEIPT_CELLS = 2
 
 // Message sizes (header and body cells), upper bounds.
 const SCCP_MSG_CONSUME_BITS = 1800
@@ -112,13 +117,15 @@ fun sccpForwardFee(bits: int, cells: int): coins {
     return calculateForwardFee(SCCP_WORKCHAIN, bits, cells);
 }
 
-/// `BUCKET_FLOOR`: 100 years of a bucket's storage at current prices.
-fun sccpBucketFloor(): coins {
+/// `BUCKET_FLOOR`: 100 years of the storage of a bucket that holds `receipts`
+/// recovery receipts, at current prices. A receipt is held for a few blocks,
+/// so a bucket reserves for the ones it holds, not for its capacity.
+fun sccpBucketFloor(receipts: int): coins {
     return calculateStorageFee(
         SCCP_WORKCHAIN,
         SCCP_FLOOR_SECONDS,
-        SCCP_BUCKET_STATE_BITS,
-        SCCP_BUCKET_STATE_CELLS,
+        SCCP_BUCKET_STATE_INIT_BITS + receipts * SCCP_RECEIPT_BITS,
+        SCCP_BUCKET_STATE_INIT_CELLS + receipts * SCCP_RECEIPT_CELLS,
     );
 }
 
@@ -132,24 +139,17 @@ fun sccpMinterFloor(): coins {
     );
 }
 
-/// Storage a freshly deployed wallet keeps (TEP-74 reference: 5 years).
-fun sccpWalletMinStorage(): coins {
+/// `WALLET_FLOOR`: five years (TEP-74 reference) of the storage of a wallet
+/// that holds `receipts` recovery receipts, at current prices. A mint and a
+/// transfer leave a new wallet the same reserve. A wallet that is ever deleted
+/// for rent cannot cause a second mint: the minter never repeats a mint whose
+/// receipt is absent (`handleRecoveryAck`).
+fun sccpWalletFloor(receipts: int): coins {
     return calculateStorageFee(
         SCCP_WORKCHAIN,
         SCCP_WALLET_MIN_STORAGE_SECONDS,
-        SCCP_WALLET_STATE_INIT_BITS,
-        SCCP_WALLET_STATE_INIT_CELLS,
-    );
-}
-
-/// A wallet holding bridge receipts prepays the same 100-year custody horizon
-/// as the minter and buckets, before it credits any minted tokens.
-fun sccpWalletRecoveryFloor(): coins {
-    return calculateStorageFee(
-        SCCP_WORKCHAIN,
-        SCCP_FLOOR_SECONDS,
-        SCCP_WALLET_STATE_BITS,
-        SCCP_WALLET_STATE_CELLS,
+        SCCP_WALLET_STATE_INIT_BITS + receipts * SCCP_RECEIPT_BITS,
+        SCCP_WALLET_STATE_INIT_CELLS + receipts * SCCP_RECEIPT_CELLS,
     );
 }
 
@@ -161,9 +161,10 @@ fun sccpRecoveryRoundTrip(): coins {
             sccpForwardFee(SCCP_MSG_CONSUME_BITS, SCCP_MSG_CONSUME_CELLS));
 }
 
-/// Value attached to an activation dispatch: the bucket's gas and its floor.
+/// Value attached to an activation dispatch: the bucket's gas and its floor
+/// with the activation's receipt.
 fun sccpBucketActivationValue(): coins {
-    return sccpGasFee(SCCP_GAS_RECOVERY) + sccpBucketFloor();
+    return sccpGasFee(SCCP_GAS_RECOVERY) + sccpBucketFloor(1);
 }
 
 /// Cost of one bucket activation sent by the minter (value plus forwarding
@@ -178,12 +179,28 @@ fun sccpBucketActivationCost(): coins {
 
 /// Bucket round trip of one consume (a consume dispatch never carries a
 /// StateInit): forwarding there and back, bucket gas and the bucket floor
-/// top-up.
+/// with this receipt. A bucket that already holds receipts was funded for them
+/// by their own dispatches, so the line covers any number in flight.
 fun sccpConsumeRoundTrip(): coins {
     return sccpRecoveryRoundTrip() + sccpForwardFee(SCCP_MSG_CONSUME_BITS, SCCP_MSG_CONSUME_CELLS) +
         sccpGasFee(SCCP_GAS_RECOVERY) +
-        sccpBucketFloor() +
+        sccpBucketFloor(1) +
         sccpForwardFee(SCCP_MSG_CONSUME_BITS, SCCP_MSG_CONSUME_CELLS);
+}
+
+/// Everything after the minter's entry step of a mint whose bucket is active:
+/// the consume, the wallet mint with a new wallet and its floor, the
+/// `sccp_finalized` event and the excess return.
+fun sccpMintDeliveryValue(): coins {
+    return sccpConsumeRoundTrip() + sccpGasFee(SCCP_GAS_RECOVERY) + sccpEventForwardFee() +
+        sccpForwardFee(
+            SCCP_MSG_INTERNAL_TRANSFER_BITS + SCCP_WALLET_STATE_INIT_BITS,
+            SCCP_MSG_INTERNAL_TRANSFER_CELLS + SCCP_WALLET_STATE_INIT_CELLS,
+        ) +
+        sccpGasFee(SCCP_GAS_WALLET_RECEIVE) +
+        sccpWalletFloor(1) +
+        sccpRecoveryRoundTrip() +
+        sccpExcessForwardFee();
 }
 
 /// Excess return to `response`.
@@ -222,17 +239,7 @@ fun sccpCheckpointRequiredValue(): coins {
 /// nonce's bucket is active).
 fun sccpFinalizeRequiredValue(deployCount: int): coins {
     return sccpGasFee(SCCP_GAS_MINTER_FINALIZE) + sccpInlineCertificateFees() +
-        sccpConsumeRoundTrip() +
-        sccpGasFee(SCCP_GAS_RECOVERY) +
-        sccpEventForwardFee() +
-        sccpForwardFee(
-            SCCP_MSG_INTERNAL_TRANSFER_BITS + SCCP_WALLET_STATE_INIT_BITS,
-            SCCP_MSG_INTERNAL_TRANSFER_CELLS + SCCP_WALLET_STATE_INIT_CELLS,
-        ) +
-        sccpGasFee(SCCP_GAS_WALLET_RECEIVE) +
-        sccpWalletRecoveryFloor() +
-        sccpRecoveryRoundTrip() +
-        sccpExcessForwardFee() +
+        sccpMintDeliveryValue() +
         deployCount * sccpBucketActivationCost();
 }
 
@@ -248,7 +255,7 @@ fun sccpVoidRequiredValue(deployCount: int): coins {
 /// Value the minter attaches to `sccp_consume_range`: bucket gas and floor,
 /// the reply and the minter's handling of it.
 fun sccpRangeConsumeValue(): coins {
-    return sccpRecoveryRoundTrip() + sccpGasFee(SCCP_GAS_RECOVERY) + sccpBucketFloor() +
+    return sccpRecoveryRoundTrip() + sccpGasFee(SCCP_GAS_RECOVERY) + sccpBucketFloor(1) +
         sccpForwardFee(SCCP_MSG_SMALL_BITS, SCCP_MSG_SMALL_CELLS) +
         sccpGasFee(SCCP_GAS_RECOVERY) +
         sccpEventForwardFee();
@@ -277,12 +284,22 @@ fun sccpApplyControlRequiredValue(): coins {
         sccpExcessForwardFee();
 }
 
-/// Step value of `sccp_retry`: the minter step, the costlier of the two
-/// retried messages and the excess return.
-fun sccpRetryRequiredValue(): coins {
-    // Any recovery stage can finish its receipt handshake and then dispatch
-    // the next stage. A complete maximum activation batch is a safe bound.
-    return sccpFinalizeRequiredValue(SCCP_MAX_DEPLOY_BUCKETS_PER_CALL);
+/// Step value of `sccp_retry` for an operation with `activations` bucket
+/// activations left, itself included ([sccpActivationsLeft]). A retry can
+/// finish its receipt handshake and then run every later stage of its chain:
+/// the remaining activations, the consume and the wallet mint. A mint is the
+/// costliest end of a chain, so its delivery bounds a void and a range too.
+fun sccpRetryRequiredValue(activations: int): coins {
+    return sccpGasFee(SCCP_GAS_MINTER_RETRY) + sccpMintDeliveryValue() +
+        activations * sccpBucketActivationCost();
+}
+
+/// Bucket activations left in the chain of `operation`, itself included. Only
+/// one activation chain exists at a time, and `deployedBuckets` already counts
+/// its last bucket (`requireActiveOrNewBucket`). Every other stage has none.
+@pure
+fun sccpActivationsLeft(operation: RecoveryOperation, deployedBuckets: int): int {
+    return operation.stage == SCCP_RECOVERY_ACTIVATE ? deployedBuckets - operation.nonce : 0;
 }
 
 /// The part of an SCCP burn that reaches the minter: the minter step, the
@@ -333,7 +350,7 @@ fun sccpTransferRequiredValue(forwardTonAmount: int, fwdFee: int): coins {
         ) +
         sccpGasFee(SCCP_GAS_WALLET_TRANSFER) +
         sccpGasFee(SCCP_GAS_WALLET_RECEIVE) +
-        sccpWalletMinStorage();
+        sccpWalletFloor(0);
 }
 
 /// Reserves `max(floor, balance before this message)` (mode 2): the account

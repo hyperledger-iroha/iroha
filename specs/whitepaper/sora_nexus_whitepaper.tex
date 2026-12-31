@@ -5711,17 +5711,16 @@ Replay checks use $e$ with a Norito length. At both arm64 \texttt{pow58}
 call sites, Lean checks all 130 words and 22 nested calls for any contents of the 512-byte stack region.
 
 \textbf{Checking the signature.}
-Lean uses 24 Mach-O commands to read 10,304 instruction words and 2,016 bytes of literals.
-The 501-word test matches the point decoder for every 32-byte key $A$.
-The 11 Dalek routines use at most 1,840 stack bytes.
-The adapter rejects five key errors and an identity $R$ before passing a
-96-byte key. Lean checks 32 relocated words and traces six \texttt{memcpy} calls
-and one \texttt{bzero} call to their slots.
+The fixed adapter serves a TON transcript. On the unprepared single-key path,
+Lean starts with the raw digest, sets the marker and copies $m$.
+The modeled verifier preserves the result pointer in X27. On success,
+the wrapper reads its stack slot and writes a byte at its caller's SP$+160$.
+Live input construction and batch verification remain open.
 
-Lean links six projected MIR services to mapped code for 32-byte messages.
+Lean relinks 5,822 verifier words using nine recovered addresses.
 For $B$ of order $\ell$, the model rejects $S\geq\ell$ and reduces the little-endian SHA-512 digest of
-\mbox{$R\parallel A\parallel m$} modulo $\ell$ to $k$. Lean relinks 5,822 archive words using nine recovered addresses.
-The model accepts iff the encoding of \mbox{$[k](-A)+[S]B$} matches $R$ at the restored pointer.
+\mbox{$R\parallel A\parallel m$} modulo $\ell$ to $k$.
+For admissible $A$ and nonidentity $R$, it accepts iff the encoding of \mbox{$[k](-A)+[S]B$} matches $R$.
 
 The 64-byte signature uses offsets $14+2i$ for $0\le i<64$. The final 32 bytes hold $A$.
 In the 607-byte transfer, the \mbox{411-byte} payload starts at offset 143.
@@ -5750,7 +5749,7 @@ Lean checks the signer's opening grants.
 Both changes use the exact decimal from the signed payload. Columns 269--284 hold the old and new
 leaf digests at row 0 for the debit and row 32,768 for the credit.
 
-\texttt{RegisteredPower} binds the modeled check to the signed entry. For the loaded AIR
+\texttt{RegisteredOrdinary} binds the check to the signed entry. For the loaded AIR
 and $2^{40}$ queries, the probability of successful replay and acceptance without
 a matching witness is $<2^{-157}$ classically and $\le 2^{-114}$ for quantum queries.
 

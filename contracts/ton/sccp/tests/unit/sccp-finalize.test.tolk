@@ -2774,7 +2774,7 @@ get fun `test failed mint retains a prepaid unconsume and the message finalizes 
     expect(pending.stage).toEqual(SCCP_RECOVERY_UNCONSUME);
     expect(pending.phase).toEqual(SCCP_RECOVERY_FAILED);
     expect(isConsumedAt(env, 0)).toBeTrue();
-    val retry = sendRetry(env, transfer.operationId, env.minter.retryRequiredValue());
+    val retry = sendQuotedRetry(env, transfer.operationId);
     expect(retry).toHaveAllSuccessfulTxs();
     expectEvents(retry, []);
     expect(recoveryStageCount(retry, SCCP_RECOVERY_UNCONSUME)).toEqual(1);
@@ -2809,7 +2809,7 @@ get fun `test bounced consumed acknowledgement retains its effect and recovers w
     expect(bounced.outMessages.size()).toEqual(0);
     expect(env.minter.getSccpState().pendingSupply).toEqual(50);
     expect(
-        sendRetry(env, ack.operationId, env.minter.retryRequiredValue()),
+        sendQuotedRetry(env, ack.operationId),
     ).toHaveAllSuccessfulTxs();
     expect(env.minter.getSccpState().pendingSupply).toEqual(0);
     expect(env.minter.getSccpState().totalSupply).toEqual(50);

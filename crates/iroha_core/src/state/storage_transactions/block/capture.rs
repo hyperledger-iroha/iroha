@@ -162,7 +162,7 @@ impl<'storage> TransactionsCaptureSlot<'storage> {
         Ok(())
     }
 
-    /// Acquire physical tree publication authority before any visible component
+    /// Acquire physical history publication authority before any visible component
     /// publishes. Refusal retains the exact original work in this caller slot.
     pub(crate) fn try_prepare_physical(&mut self) -> Result<(), TransactionsBlockError> {
         assert!(!self.released, "original membership capture is live");
@@ -369,7 +369,7 @@ pub struct TransactionsBlockField<'storage> {
     pub(super) slot: TransactionsCaptureSlot<'storage>,
     // Exact original family only; frozen reads reopen its retained predecessor,
     // never its current root or a replacement live view.
-    original_history: &'storage history::Map,
+    original_history: &'storage run_cell::Runs,
 }
 
 #[expect(
@@ -491,8 +491,8 @@ impl<'storage> TransactionsBlockField<'storage> {
         self.slot.try_prepare_physical()
     }
 
-    /// Return temporary tree publication locks to this exact original field after
-    /// normal Busy. The admitted identity, staged set and charged cursor stay here.
+    /// Return temporary history publication locks to this exact original field after
+    /// normal Busy. The admitted identity, staged set and charged successor stay here.
     #[cfg_attr(
         not(test),
         expect(

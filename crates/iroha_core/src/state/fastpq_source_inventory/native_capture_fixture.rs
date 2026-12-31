@@ -708,9 +708,10 @@ pub fn with_native_capture_dataspace_source<T>(
     )
 }
 
-/// Signed root and funded Alice transfer source for actual native publication controls.
-pub fn native_publication_chain() -> (crate::sumeragi::test_chain::CertifiedTestChain, AssetId) {
-    use crate::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
+/// Funded transfer world before signing genesis and freezing the source capacity.
+pub(super) fn native_publication_config() -> (crate::sumeragi::test_chain::TestChainConfig, AssetId)
+{
+    use crate::sumeragi::test_chain::TestChainConfig;
     let (component, alice, _) = component_fixture();
     let nexus = component.nexus_snapshot();
     let mut config = TestChainConfig::new(component.world, 0);
@@ -718,6 +719,13 @@ pub fn native_publication_chain() -> (crate::sumeragi::test_chain::CertifiedTest
     config.pipeline = component.pipeline;
     config.governance = Some(component.gov);
     config.nexus = Some(nexus);
+    (config, alice)
+}
+
+/// Signed root and funded Alice transfer source for actual native publication controls.
+pub fn native_publication_chain() -> (crate::sumeragi::test_chain::CertifiedTestChain, AssetId) {
+    use crate::sumeragi::test_chain::CertifiedTestChain;
+    let (config, alice) = native_publication_config();
     (
         CertifiedTestChain::start(config).expect("genuine native source publication chain"),
         alice,

@@ -20850,9 +20850,26 @@ fn normalize_proxied_transaction_submission_response(
 }
 mod ordinary_transaction_ingress;
 
+/// Charge `origin` for the fee-exempt proofs of a transaction that this node passes on. The
+/// receiver charges this node for them, not the client or the peer behind it.
+#[cfg(feature = "connect")]
+fn charge_forwarded_proofs(
+    app: &SharedAppState,
+    origin: iroha_core::queue::SubmissionOrigin,
+    transaction: &iroha_core::tx::AcceptedTransaction<'_>,
+) -> Result<(), Error> {
+    app.queue
+        .charge_forwarded_proofs(origin, transaction, app.state.as_ref())
+        .map_err(|error| Error::PushIntoQueue {
+            source: Box::new(error),
+            backpressure: current_torii_backpressure(app.as_ref()),
+        })
+}
+
 #[cfg(feature = "connect")]
 async fn execute_torii_transaction_via_proxy(
     app: &SharedAppState,
+    origin: iroha_core::queue::SubmissionOrigin,
     accepted_transaction: iroha_core::tx::AcceptedTransaction<'static>,
     routing_plan: RoutingPlan,
     minimal_response: bool,
@@ -20862,12 +20879,16 @@ async fn execute_torii_transaction_via_proxy(
     if should_execute_route_locally(app, route) {
         return ordinary_transaction_ingress::submit(
             app.clone(),
+            origin,
             accepted_transaction,
             routing_plan,
             minimal_response,
             format,
         )
         .await;
+    }
+    if let Err(refused) = charge_forwarded_proofs(app, origin, &accepted_transaction) {
+        return refused.into_response();
     }
     let transaction = accepted_transaction.entrypoint().clone();
     let hash = transaction.hash();
@@ -22936,7 +22957,15 @@ async fn execute_incoming_torii_proxy_request_with_admission_inner(
                 );
             }
             let route = plan.coordinator_route();
+            // This node knows only the peer that forwarded the request.
+            let origin = immediate_sender_peer_id.as_ref().map_or(
+                iroha_core::queue::SubmissionOrigin::Unattributed,
+                iroha_core::queue::SubmissionOrigin::peer,
+            );
             if !should_execute_route_locally(app, route) {
+                if let Err(refused) = charge_forwarded_proofs(app, origin, &accepted) {
+                    return refused.into_response();
+                }
                 let forwarded =
                     request_head.with_request(ToriiProxyRequestKindV1::SubmitTransaction {
                         transaction: accepted.entrypoint().clone(),
@@ -22953,6 +22982,7 @@ async fn execute_incoming_torii_proxy_request_with_admission_inner(
             }
             ordinary_transaction_ingress::submit(
                 app.clone(),
+                origin,
                 accepted,
                 plan,
                 true,
@@ -30044,7 +30074,7 @@ async fn admit_signed_transaction_for_ingress(
     let state = app.state.clone();
     let telemetry = app.telemetry.clone();
     let worker_app = app.clone();
-    let (prepared, compute_permit) = run_transaction_ingress_compute_job(
+    let (mut prepared, compute_permit) = run_transaction_ingress_compute_job(
         compute_permit,
         "transaction_admission_worker_failed",
         move || {
@@ -30080,6 +30110,7 @@ async fn admit_signed_transaction_for_ingress(
     )
     .await?;
     drop(compute_permit);
+    prepared.origin = client_submission_origin(&headers);
     submit_prepared_transaction_ingress(
         &app,
         prepared,
@@ -30089,8 +30120,17 @@ async fn admit_signed_transaction_for_ingress(
     .await
 }
 
+/// The origin of a transaction that a client submitted with `headers`.
+fn client_submission_origin(
+    headers: &axum::http::HeaderMap,
+) -> iroha_core::queue::SubmissionOrigin {
+    iroha_core::queue::SubmissionOrigin::client(limits::effective_remote_ip(headers, None))
+}
+
 /// Exact accepted transaction and its resolved route, shared by single and batch ingress.
 struct PreparedFreshTransactionIngress {
+    /// Who submitted the transaction, as far as this node can tell.
+    origin: iroha_core::queue::SubmissionOrigin,
     transaction: iroha_core::tx::AcceptedTransaction<'static>,
     routing_plan: RoutingPlan,
     /// Established against an immutable original State history cut in the physical worker.
@@ -30141,6 +30181,7 @@ fn finish_fresh_transaction_preflight(
         )?;
     }
     Ok(PreparedFreshTransactionIngress {
+        origin: iroha_core::queue::SubmissionOrigin::Unattributed,
         transaction,
         routing_plan,
         committed_replay,
@@ -30155,6 +30196,7 @@ async fn submit_prepared_transaction_ingress(
     format: ResponseFormat,
 ) -> Result<Response, Error> {
     let PreparedFreshTransactionIngress {
+        origin,
         transaction,
         routing_plan,
         committed_replay,
@@ -30190,6 +30232,7 @@ async fn submit_prepared_transaction_ingress(
     #[cfg(feature = "connect")]
     let response = execute_torii_transaction_via_proxy(
         app,
+        origin,
         transaction,
         routing_plan,
         minimal_response,
@@ -30199,6 +30242,7 @@ async fn submit_prepared_transaction_ingress(
     #[cfg(not(feature = "connect"))]
     let response = ordinary_transaction_ingress::submit(
         app.clone(),
+        origin,
         transaction,
         routing_plan,
         minimal_response,
@@ -30238,6 +30282,7 @@ fn submit_prepared_transaction_in_admission(
     prepared: PreparedFreshTransactionIngress,
 ) -> SharedTransactionDispatch {
     let PreparedFreshTransactionIngress {
+        origin,
         transaction,
         routing_plan,
         committed_replay,
@@ -30273,6 +30318,7 @@ fn submit_prepared_transaction_in_admission(
     {
         return SharedTransactionDispatch::Remote(
             PreparedFreshTransactionIngress {
+                origin,
                 transaction,
                 routing_plan,
                 committed_replay,
@@ -30280,8 +30326,13 @@ fn submit_prepared_transaction_in_admission(
             reservation,
         );
     }
-    let result =
-        ordinary_transaction_ingress::admit_in_admission(app, admission, transaction, routing_plan);
+    let result = ordinary_transaction_ingress::admit_in_admission(
+        app,
+        admission,
+        origin,
+        transaction,
+        routing_plan,
+    );
     SharedTransactionDispatch::Complete(BatchEntryStatus::local(result), Some(reservation))
 }
 async fn handler_post_transaction_entrypoint(
@@ -30315,7 +30366,7 @@ async fn handler_post_transaction_entrypoint(
     let state = app.state.clone();
     let telemetry = app.telemetry.clone();
     let worker_app = app.clone();
-    let (prepared, compute_permit) = run_transaction_ingress_compute_job(
+    let (mut prepared, compute_permit) = run_transaction_ingress_compute_job(
         compute_permit,
         "transaction_entrypoint_admission_worker_failed",
         move || {
@@ -30325,6 +30376,7 @@ async fn handler_post_transaction_entrypoint(
     )
     .await?;
     drop(compute_permit);
+    prepared.origin = client_submission_origin(&headers);
     submit_prepared_transaction_ingress(
         &app,
         prepared,

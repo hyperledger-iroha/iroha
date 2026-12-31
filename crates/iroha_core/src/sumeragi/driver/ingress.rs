@@ -1,7 +1,9 @@
 //! Bounded ingress of network messages (`specs/sumeragi.md` §12.3 O5, O6, O8): one queue per
 //! `(peer, class)` that drops its oldest message when full, a latest-`Status` slot per peer,
 //! round-robin service within a class, and priority for control with reserved service for
-//! proposals and bulk so a control backlog cannot separate manifests from their rows.
+//! proposals and bulk so a control backlog cannot separate manifests from their rows. Payload
+//! rows share bulk slots, so the rows of one full payload wait for a busy loop instead of
+//! displacing each other.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -16,7 +18,8 @@ use iroha_sumeragi::{
 /// Ingress bounds and the bulk share (§12.3 O6, O8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IngressLimits {
-    /// Messages kept per peer in the control, proposal and bulk classes.
+    /// Messages kept per peer in the control, proposal and bulk classes. In the bulk class this
+    /// counts slots: one sync response, or up to [`ROWS_PER_SLOT`] payload rows.
     pub per_peer: [usize; 3],
     /// While bulk messages wait, at least one pop in every `bulk_every` serves bulk (10: a
     /// 10 % share).
@@ -32,6 +35,14 @@ impl Default for IngressLimits {
     }
 }
 
+/// Payload rows that share one bulk slot of a peer (O6).
+///
+/// A row holds at most 256 KiB, so the rows of a slot hold at most 4 MiB. Every frame limit a
+/// driver accepts is larger (O10), so sharing never lets a peer occupy more bytes than whole
+/// frames in the same slots could. The default eight slots keep 128 rows; a full payload has 96
+/// in the recommended layout.
+pub const ROWS_PER_SLOT: usize = 16;
+
 /// Priority index of a class: control 0, proposal 1, bulk 2.
 pub fn lane(class: TrafficClass) -> usize {
     match class {
@@ -43,6 +54,14 @@ pub fn lane(class: TrafficClass) -> usize {
 
 fn is_status(msg: &WireMessage) -> bool {
     matches!(msg, WireMessage::Status(_))
+}
+
+/// Whether `msg` is a payload row, which shares its bulk slot with other rows.
+fn shares_slot(msg: &WireMessage) -> bool {
+    // SPEC: §13.4 HC1119 — a row that takes a whole slot displaces the rows a busy loop has not
+    // read yet.
+    matches!(msg, WireMessage::PayloadChunk(_))
+        && !cfg!(all(test, sumeragi_core_mutation = "HC1119"))
 }
 
 /// One class: a bounded queue per peer, served round-robin.
@@ -77,6 +96,41 @@ impl Lane {
         };
         queue.push_back(msg);
         self.len += 1;
+        dropped
+    }
+
+    /// Drop the oldest messages of `from` until `msg` fits into its `slots` as well; returns how
+    /// many were dropped.
+    fn make_room(&mut self, from: &PublicKey, msg: &WireMessage, slots: usize) -> u64 {
+        let Some(queue) = self.peers.get_mut(from) else {
+            return 0;
+        };
+        let mut rows = queue.iter().filter(|m| shares_slot(m)).count();
+        let mut whole = queue.len() - rows;
+        if shares_slot(msg) {
+            rows += 1;
+        } else {
+            whole += 1;
+        }
+        // SPEC: §13.4 HC1115 — one slot for any number of rows leaves a peer's queue unbounded.
+        let per_slot = if cfg!(all(test, sumeragi_core_mutation = "HC1115")) {
+            usize::MAX
+        } else {
+            ROWS_PER_SLOT
+        };
+        let mut dropped = 0;
+        while whole + rows.div_ceil(per_slot) > slots.max(1) {
+            let Some(oldest) = queue.pop_front() else {
+                break;
+            };
+            if shares_slot(&oldest) {
+                rows -= 1;
+            } else {
+                whole -= 1;
+            }
+            self.len -= 1;
+            dropped += 1;
+        }
         dropped
     }
 
@@ -139,10 +193,15 @@ impl Ingress {
     }
 
     /// Queue a message of class `class` from the authenticated peer `from` (O6: the oldest
-    /// message of that peer and class is dropped when its queue is full).
+    /// messages of that peer and class are dropped when its queue is full).
     pub fn push(&mut self, from: PublicKey, msg: WireMessage, class: TrafficClass) {
         let lane = lane(class);
-        let cap = self.limits.per_peer[lane];
+        let mut cap = self.limits.per_peer[lane];
+        if class == TrafficClass::Bulk {
+            // Bulk is bounded by slots, not by messages: the room made here is the whole bound.
+            self.dropped += self.lanes[lane].make_room(&from, &msg, cap);
+            cap = usize::MAX;
+        }
         if self.lanes[lane].push(from, msg, cap) {
             self.dropped += 1;
         }
@@ -201,7 +260,8 @@ impl Ingress {
 #[cfg(test)]
 mod tests {
     use iroha_sumeragi::{
-        message::{PayloadRequest, Status, SyncResponse},
+        availability::{MAX_DA_CHUNK_SIZE_BYTES, MAX_DA_ENCODED_PAYLOAD_BYTES, RowBytes},
+        message::{PayloadChunk, PayloadRequest, Status, SyncResponse},
         types::Hash32,
     };
 
@@ -239,6 +299,26 @@ mod tests {
             instance: Hash32::ZERO,
             blocks: Vec::new(),
         })
+    }
+
+    fn row(index: u32) -> WireMessage {
+        WireMessage::PayloadChunk(PayloadChunk {
+            instance: Hash32::ZERO,
+            height: 1,
+            block_hash: Hash32::ZERO,
+            index,
+            bytes: RowBytes::from_untrusted(vec![7; 2]).unwrap(),
+        })
+    }
+
+    /// The row indices queued from a peer in service order; `None` is a sync response.
+    fn drain_bulk(ingress: &mut Ingress) -> Vec<Option<u32>> {
+        std::iter::from_fn(|| ingress.pop())
+            .map(|(_, msg)| match msg {
+                WireMessage::PayloadChunk(chunk) => Some(chunk.index),
+                _ => None,
+            })
+            .collect()
     }
 
     fn height_of(msg: &WireMessage) -> u64 {
@@ -295,6 +375,72 @@ mod tests {
             vec![2, 18, 19],
             "the latest Status survived at its place"
         );
+    }
+
+    /// O6: sixteen rows share a bulk slot, so a row flood keeps the peer's newest 128 rows and
+    /// no more bytes than one maximum codeword. Another peer's rows are untouched.
+    #[test]
+    fn a_row_flood_stays_within_the_slots_of_its_peer() {
+        let limits = IngressLimits::default();
+        let kept = limits.per_peer[2] * ROWS_PER_SLOT;
+        assert!(kept as u64 * u64::from(MAX_DA_CHUNK_SIZE_BYTES) <= MAX_DA_ENCODED_PAYLOAD_BYTES);
+        let mut ingress = Ingress::new(limits);
+        ingress.push(peer(2), row(9_999), TrafficClass::Bulk);
+        for index in 0..300 {
+            ingress.push(peer(1), row(index), TrafficClass::Bulk);
+            assert!(
+                ingress.len() <= kept + 1,
+                "a row flood must stay within the slots of its peer"
+            );
+        }
+        assert_eq!(ingress.dropped(), 300 - kept as u64);
+        let mut rows = drain_bulk(&mut ingress);
+        assert_eq!(
+            rows.remove(1),
+            Some(9_999),
+            "round-robin serves the other peer"
+        );
+        let newest: Vec<Option<u32>> = (300 - u32::try_from(kept).unwrap()..300)
+            .map(Some)
+            .collect();
+        assert_eq!(rows, newest, "the oldest rows were dropped");
+        assert!(ingress.is_empty());
+    }
+
+    /// O6: a sync response takes a whole bulk slot. It displaces the sixteen oldest rows of a
+    /// full queue, and eight responses leave room for no row without dropping one of them.
+    #[test]
+    fn a_sync_response_takes_a_whole_bulk_slot() {
+        let mut ingress = Ingress::new(IngressLimits::default());
+        for index in 0..128 {
+            ingress.push(peer(1), row(index), TrafficClass::Bulk);
+        }
+        assert_eq!((ingress.len(), ingress.dropped()), (128, 0));
+        ingress.push(peer(1), bulk(), TrafficClass::Bulk);
+        assert_eq!((ingress.len(), ingress.dropped()), (113, 16));
+        for _ in 1..8 {
+            ingress.push(peer(1), bulk(), TrafficClass::Bulk);
+        }
+        assert_eq!((ingress.len(), ingress.dropped()), (8, 128));
+        ingress.push(peer(1), row(200), TrafficClass::Bulk);
+        assert_eq!((ingress.len(), ingress.dropped()), (8, 129));
+        let mut expected = vec![None; 7];
+        expected.push(Some(200));
+        assert_eq!(drain_bulk(&mut ingress), expected);
+    }
+
+    /// A zero limit still keeps the newest message, as in the other classes.
+    #[test]
+    fn a_zero_bulk_limit_keeps_the_newest_slot() {
+        let mut ingress = Ingress::new(IngressLimits {
+            per_peer: [0; 3],
+            ..IngressLimits::default()
+        });
+        ingress.push(peer(1), bulk(), TrafficClass::Bulk);
+        ingress.push(peer(1), row(1), TrafficClass::Bulk);
+        ingress.push(peer(1), row(2), TrafficClass::Bulk);
+        assert_eq!(ingress.dropped(), 1);
+        assert_eq!(drain_bulk(&mut ingress), vec![Some(1), Some(2)]);
     }
 
     /// Within a class, peers are served round-robin: a flooding peer does not starve another.

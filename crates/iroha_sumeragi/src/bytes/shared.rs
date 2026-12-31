@@ -1,11 +1,16 @@
 //! One original-pool byte owner shared by bounded semantic domains.
 
 use super::{ByteDomain, ByteSequence, ByteStorage};
+use crate::types::Hash32;
 use iroha_allocation::{
     AllocationBudget, AllocationRefusal, ChargedBuffer, ChargedBufferError, ChargedShared,
     PrepaidSharedError,
 };
-use std::{fmt, marker::PhantomData, sync::Arc};
+use std::{
+    fmt,
+    marker::PhantomData,
+    sync::{Arc, OnceLock},
+};
 
 /// Static limits of one shared canonical byte domain.
 pub trait SharedDomain: ByteDomain {
@@ -17,16 +22,22 @@ pub trait SharedDomain: ByteDomain {
 
 /// Private original backing and semantic identity, without a mutable or naked Vec escape.
 pub struct SharedBytes<D> {
-    owner: Owner,
+    owner: Owner<DIGEST_SLOTS>,
     domain: PhantomData<D>,
 }
 
-enum Owner {
+/// Compare the complete enum layouts, including discriminant and padding.
+/// On targets without spare room retain the original independent calculation.
+const DIGEST_SLOTS: usize = (size_of::<Owner<1>>() == size_of::<Owner<0>>()
+    && align_of::<Owner<1>>() == align_of::<Owner<0>>()) as usize;
+
+/// Only an admitted, immutable byte owner may retain its own native digest.
+enum Owner<const SLOTS: usize> {
     Untrusted {
         source: Arc<Vec<u8>>,
         pending: Option<ChargedBuffer<u8>>,
     },
-    Admitted(ChargedShared<ChargedBuffer<u8>>),
+    Admitted(ChargedShared<ChargedBuffer<u8>>, [OnceLock<Hash32>; SLOTS]),
 }
 
 /// Resource refusal shared by all byte domains; it never grants cryptographic authority.
@@ -115,7 +126,7 @@ impl<D: SharedDomain> ByteSequence<SharedBytes<D>> {
         match ChargedShared::from_reservation(bytes, &mut reservation) {
             Ok(bytes) => Ok(Self {
                 storage: SharedBytes {
-                    owner: Owner::Admitted(bytes),
+                    owner: Owner::Admitted(bytes, [const { OnceLock::new() }; DIGEST_SLOTS]),
                     domain: PhantomData,
                 },
             }),
@@ -124,7 +135,7 @@ impl<D: SharedDomain> ByteSequence<SharedBytes<D>> {
     }
     /// Admit in place; partial backing/control refusal retains the same original allocation.
     pub fn admit(&mut self, budget: &AllocationBudget) -> Result<(), ByteAdmissionError> {
-        if let Owner::Admitted(bytes) = &self.storage.owner {
+        if let Owner::Admitted(bytes, _) = &self.storage.owner {
             return bytes
                 .belongs_to(budget)
                 .then_some(())
@@ -158,7 +169,7 @@ impl<D: SharedDomain> ByteSequence<SharedBytes<D>> {
     /// Returns `None` for untrusted storage or another original operation pool.
     pub fn charged_source(&self, budget: &AllocationBudget) -> Option<&ChargedBuffer<u8>> {
         match &self.storage.owner {
-            Owner::Admitted(bytes) if bytes.belongs_to(budget) => Some(bytes),
+            Owner::Admitted(bytes, _) if bytes.belongs_to(budget) => Some(bytes),
             _ => None,
         }
     }
@@ -166,10 +177,43 @@ impl<D: SharedDomain> ByteSequence<SharedBytes<D>> {
     pub fn admitted_to(&self, budget: &AllocationBudget) -> bool {
         match &self.storage.owner {
             Owner::Untrusted { .. } => false,
-            Owner::Admitted(bytes) => bytes.belongs_to(budget),
+            Owner::Admitted(bytes, _) => bytes.belongs_to(budget),
         }
     }
 }
+impl crate::availability::PayloadBytes {
+    /// Compute the native §3.2 digest of these exact immutable bytes.
+    /// Only the fixed Iroha hash can initialize this memo. No header, supplied
+    /// digest, alternate crypto implementation or equal allocation can fill it.
+    /// Detached mutation and decoding always rebuild untrusted storage.
+    #[must_use]
+    pub fn native_payload_hash(&self) -> Hash32 {
+        let compute = || {
+            Hash32(
+                iroha_crypto::Hash::new_from_chunks(&[crate::preimage::TAG_PAY, self.as_slice()])
+                    .into(),
+            )
+        };
+        if let Owner::Admitted(_, slots) = &self.storage.owner
+            && let Some(slot) = slots.first()
+        {
+            return *slot.get_or_init(compute);
+        }
+        compute()
+    }
+
+    /// Preserve the independent preimage check for supplied payloads and every
+    /// cold owner. A warm owner still uses the worker's actual crypto scheme.
+    pub(crate) fn authoring_hash(&self, crypto: &dyn crate::crypto::Crypto) -> Hash32 {
+        if let Owner::Admitted(_, slots) = &self.storage.owner
+            && slots.first().and_then(OnceLock::get).is_some()
+        {
+            return crypto.hash_payload(self);
+        }
+        crate::preimage::payload_hash(crypto, self.as_slice())
+    }
+}
+
 impl<D> Clone for SharedBytes<D> {
     fn clone(&self) -> Self {
         let owner = match &self.owner {
@@ -177,7 +221,7 @@ impl<D> Clone for SharedBytes<D> {
                 source: Arc::clone(source),
                 pending: None,
             },
-            Owner::Admitted(bytes) => Owner::Admitted(bytes.clone()),
+            Owner::Admitted(bytes, digest) => Owner::Admitted(bytes.clone(), digest.clone()),
         };
         Self {
             owner,
@@ -204,7 +248,7 @@ impl<D: SharedDomain> ByteStorage for SharedBytes<D> {
             Owner::Untrusted { source, pending } => pending
                 .as_ref()
                 .map_or_else(|| source.as_slice(), |bytes| bytes.as_slice()),
-            Owner::Admitted(bytes) => bytes.as_slice(),
+            Owner::Admitted(bytes, _) => bytes.as_slice(),
         }
     }
 }

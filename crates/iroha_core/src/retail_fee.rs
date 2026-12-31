@@ -751,6 +751,18 @@ fn queue_collection_transcript(
     ));
     Ok(())
 }
+/// Whether retail pricing can neither charge nor observe any of these balances.
+/// Without a registry and an enrolled account every balance hook returns early.
+pub(crate) fn never_observes<const N: usize>(
+    world: &WorldTransaction<'_, '_>,
+    balances: [&AssetId; N],
+) -> bool {
+    matches!(registry(world), Ok(None))
+        && balances
+            .into_iter()
+            .all(|id| matches!(account_state(world, id.account()), Ok(None)))
+}
+
 /// Materialize every elapsed boundary before a source or destination changes balance.
 pub(crate) fn settle_balance(
     world: &mut WorldTransaction<'_, '_>,

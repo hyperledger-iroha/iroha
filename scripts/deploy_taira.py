@@ -306,16 +306,22 @@ def record_archive(attempt, operation, decision, network, archive, source=None):
 
 
 def approved_replacement(args, commit):
-    """Accept only the owner's recorded exception, named in full together with its bridge operator."""
+    """Accept only the owner's recorded exception, named in full together with the keys its genesis seats."""
     if args.replace_network is None:
         need(args.sccp_operator_public_key is None, "--sccp-operator-public-key requires --replace-network")
+        need(args.fhe_governor_public_key is None, "--fhe-governor-public-key requires --replace-network")
         return None
     need(not args.preserve_ledger, "--preserve-ledger cannot replace a Taira network")
     need(constants.canonical_network_id(args.replace_network) == host.guest.REPLACEABLE_TAIRA,
          "the owner approved an empty genesis for one other Taira network only")
     need(re.fullmatch("ed0120[0-9A-F]{64}", args.sccp_operator_public_key or ""),
          "--replace-network requires the Ed25519 --sccp-operator-public-key of an account the owner controls")
-    return dict(network_id=args.replace_network, sccp_operator=args.sccp_operator_public_key, commit=commit)
+    replacement = dict(network_id=args.replace_network, sccp_operator=args.sccp_operator_public_key, commit=commit)
+    if args.fhe_governor_public_key is not None:
+        need(re.fullmatch("ed0120[0-9A-F]{64}", args.fhe_governor_public_key),
+             "--fhe-governor-public-key requires the Ed25519 key of an account the owner controls")
+        replacement["fhe_governor"] = args.fhe_governor_public_key
+    return replacement
 
 
 def completed_network(result, commit, *evidence):
@@ -483,6 +489,8 @@ def parser():
                         help="replace the one network covered by the owner's recorded exception with an empty genesis")
     result.add_argument("--sccp-operator-public-key", metavar="PUBLIC_KEY",
                         help="with --replace-network, the owner-held key that administers test bridge routes")
+    result.add_argument("--fhe-governor-public-key", metavar="PUBLIC_KEY",
+                        help="with --replace-network, the owner-held key that governs the Taira FHE test policy")
     result.add_argument("--plan-only", action="store_true", help="print the local release scope without SSH or builds")
     return result
 
@@ -502,6 +510,8 @@ def main():
         elif replacement is not None:
             print(f"Replace {args.replace_network} with an empty genesis and archive its four ledgers.")
             print(f"Bridge operator {args.sccp_operator_public_key}. Keep the original BPNG network running.")
+            if "fhe_governor" in replacement:
+                print(f"FHE test policy governor {replacement['fhe_governor']}.")
             return
         else:
             print("Keep compatible history. Initialize vacant seats only. Stop on incompatible history.")

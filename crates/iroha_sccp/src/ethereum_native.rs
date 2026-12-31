@@ -13,7 +13,7 @@
 //! Stored sets, freshness, fork bounds and checkpoints are applied by
 //! [`crate::light_client::ethereum`], which composes these checks.
 use core::fmt;
-use iroha_crypto::{ethereum_bls_pop_fast_aggregate_verify, ethereum_bls_pop_validate_public_key};
+use iroha_crypto::{ethereum_bls_pop_validate_public_keys, ethereum_bls_pop_verify_committee};
 use sha2::{Digest as _, Sha256};
 /// A 32-byte Ethereum SSZ root.
 pub type Root = [u8; 32];
@@ -700,11 +700,9 @@ impl SyncCommittee {
     ///
     /// Returns the first invalid position, or the aggregate-key error.
     pub fn validate(&self) -> Result<(), EthereumLightClientError> {
-        for (position, public_key) in self.pubkeys.iter().enumerate() {
-            ethereum_bls_pop_validate_public_key(&public_key.0)
-                .map_err(|_| EthereumLightClientError::InvalidCommitteePublicKey(position))?;
-        }
-        ethereum_bls_pop_validate_public_key(&self.aggregate_pubkey.0)
+        ethereum_bls_pop_validate_public_keys(&self.pubkeys.map(BlsPublicKey::to_bytes))
+            .map_err(EthereumLightClientError::InvalidCommitteePublicKey)?;
+        ethereum_bls_pop_validate_public_keys(&[self.aggregate_pubkey.0])
             .map_err(|_| EthereumLightClientError::InvalidCommitteeAggregatePublicKey)
     }
 }
@@ -922,7 +920,8 @@ impl LightClientUpdate {
         }
         Ok(())
     }
-    /// Verify the aggregate signature against the committee of `period(signature_slot)`.
+    /// Verify the aggregate signature against the committee of `period(signature_slot)`, which
+    /// must come from verified state.
     ///
     /// # Errors
     ///
@@ -933,18 +932,16 @@ impl LightClientUpdate {
         committee: &SyncCommittee,
         schedule: &ForkSchedule,
     ) -> Result<(), EthereumLightClientError> {
-        #[expect(
-            clippy::large_stack_arrays,
-            reason = "The protocol fixes 512 keys; bounded stack scratch avoids unadmitted verifier allocations"
-        )]
-        let mut selected = [[0; 48]; SYNC_COMMITTEE_SIZE];
-        let count =
-            selected_participant_public_keys(committee, self.sync_aggregate.bits(), &mut selected);
         let signing_root =
             sync_committee_signing_root(&self.attested_header, self.signature_slot, schedule)?;
         let signature = self.sync_aggregate.signature().to_bytes();
-        ethereum_bls_pop_fast_aggregate_verify(&selected[..count], &signing_root, &signature)
-            .map_err(|_| EthereumLightClientError::InvalidSyncCommitteeSignature)
+        ethereum_bls_pop_verify_committee(
+            &committee.pubkeys.map(BlsPublicKey::to_bytes),
+            self.sync_aggregate.bits(),
+            &signing_root,
+            &signature,
+        )
+        .map_err(|_| EthereumLightClientError::InvalidSyncCommitteeSignature)
     }
 }
 /// Compute the native Ethereum `DOMAIN_SYNC_COMMITTEE` signing root.
@@ -985,21 +982,6 @@ pub fn compute_domain(
     domain[..4].copy_from_slice(&domain_type);
     domain[4..].copy_from_slice(&fork_data_root[..28]);
     domain
-}
-fn selected_participant_public_keys(
-    committee: &SyncCommittee,
-    bits: &[u8; SYNC_COMMITTEE_BITS_BYTES],
-    selected: &mut [[u8; 48]; SYNC_COMMITTEE_SIZE],
-) -> usize {
-    let mut count = 0;
-    for (position, public_key) in committee.pubkeys.iter().enumerate() {
-        let mask = 1_u8 << (position % 8);
-        if bits[position / 8] & mask != 0 {
-            selected[count] = public_key.to_bytes();
-            count += 1;
-        }
-    }
-    count
 }
 /// SSZ node hash: `sha256(left ‖ right)`.
 pub fn hash_nodes(left: &Root, right: &Root) -> Root {

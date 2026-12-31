@@ -1315,3 +1315,268 @@ fn parent_service_original_changes_complete_proposal_commitment() {
     assert_checked_comparison_matches_wire(&left, &right);
     assert_ne!(left.checked_raw_resultless_payload_len().unwrap(), 0);
 }
+
+/// Exercise out-of-order completion without depending on the host's worker count.
+struct ReverseRanges;
+impl ProposalWorkers for ReverseRanges {
+    fn for_each(&self, count: usize, visit: &(dyn Fn(usize) + Sync)) {
+        (0..count).rev().for_each(visit);
+    }
+}
+
+/// Vary signed contents, nonce and TTL presence, amount widths, and routing
+/// independently while keeping the ordinary paid transfer as the common case.
+fn range_proposal(count: usize, routes: bool) -> SignedBlock {
+    use crate::{
+        AccountId, AssetId, NetworkId,
+        asset::AssetDefinitionId,
+        isi::Transfer,
+        transaction::{FeeChargeKind, FeeChargeLimit, FeePaymentIntent, TransactionBuilder},
+    };
+    use iroha_model_base::topology::{DataSpaceId, LaneId};
+    use std::num::NonZeroU32;
+
+    let key = KeyPair::from_seed(vec![13; 32], Algorithm::Ed25519);
+    let authority = AccountId::new(key.public_key().clone());
+    let network = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
+        b"measured proposal",
+    )));
+    let asset: AssetDefinitionId = "66owaQmAQMuHxPzxUN3bqZ6FJfDa".parse().unwrap();
+    let samples = [1_u64, 2, 127, 128, 32767, 32768, u64::MAX]
+        .into_iter()
+        .enumerate()
+        .map(|(index, amount)| {
+            let fee = FeePaymentIntent::authority(
+                vec![FeeChargeLimit::new(
+                    FeeChargeKind::Nexus,
+                    asset.clone(),
+                    (u64::MAX - amount + 1).into(),
+                )],
+                None,
+            );
+            let mut builder = TransactionBuilder::new(network, authority.clone(), fee)
+                .with_instructions([Transfer::asset_quantity(
+                    AssetId::of(asset.clone(), authority.clone()),
+                    amount,
+                    authority.clone(),
+                )]);
+            builder.set_creation_time(Duration::from_millis(500 + index as u64));
+            if index % 2 == 0 {
+                builder.set_nonce(NonZeroU32::MIN);
+            }
+            if index % 3 == 0 {
+                builder.set_ttl(Duration::from_secs(60));
+            }
+            builder.sign(key.private_key())
+        })
+        .collect::<Vec<_>>();
+    let mut block = builder::BlockBuilder::new(BlockHeader::new(
+        NonZeroU64::new(2).unwrap(),
+        None,
+        None,
+        1_000,
+        0,
+    ));
+    let mut rows = Vec::new();
+    for tx in samples.iter().cycle().take(count) {
+        block.push_transaction(tx.clone());
+        if routes {
+            rows.push(ExternalExecutionContext::new(
+                tx.hash_as_entrypoint(),
+                LaneId::new(7),
+                DataSpaceId::new(2),
+            ));
+        }
+    }
+    if routes {
+        block.set_execution_context(Some(BlockExecutionContextBundle::new(rows)));
+    }
+    block.build(BlockSignatures::default())
+}
+
+/// The unprojected canonical block writer independently checks the schema, CRC,
+/// counts, signed contents, route suffix and both absent trailing options.
+#[test]
+fn transfer_range_wire_matches_ordinary_frame_and_checked_decoder() {
+    for (count, routes) in [(255, false), (256, false), (259, true), (513, true)] {
+        let mut block = range_proposal(count, routes);
+        if count == 513 {
+            let extra = complete_comparison_proposal();
+            block.signatures = extra.signatures;
+            block.payload.da_commitments = extra.payload.da_commitments;
+            block.payload.da_pin_intents = extra.payload.da_pin_intents;
+            block.payload.npos_consensus_effects = extra.payload.npos_consensus_effects;
+            block.payload.execution_context.as_mut().unwrap().external[128].routing_plan_digest =
+                Hash::new(b"distinct supplied digest");
+        }
+        let expected = block.encode_wire().unwrap();
+        let plan = block.transfer_proposal_wire_plan(&ReverseRanges);
+        if count == 255 {
+            assert!(plan.is_none());
+            continue;
+        }
+        let plan = plan.expect("ordinary compact paid transfers split");
+        assert_eq!(
+            plan.wire_len(),
+            block.resultless_proposal_wire_len().unwrap()
+        );
+        assert_eq!(plan.wire_len(), expected.len());
+        let mut bytes = vec![0xa5; expected.len() + 1];
+        for n in [0, 1, expected.len() - 1, expected.len() + 1] {
+            assert!(!plan.try_write(&block, &mut bytes[..n], &ReverseRanges));
+        }
+        let wire = &mut bytes[..expected.len()];
+        assert!(plan.try_write(&block, wire, &ReverseRanges));
+        assert_eq!(wire, expected.as_slice());
+        if count == 259 {
+            let decoded = decode_framed_signed_block(wire).unwrap();
+            assert_eq!(decoded.encode_wire().unwrap(), expected);
+            wire[1 + norito::core::Header::SIZE + 50] ^= 1;
+            assert!(decode_framed_signed_block(wire).is_err());
+        }
+    }
+}
+
+/// A plan supplies lengths only. Check a same-size replacement, a changed
+/// extent, incomplete visits and an unsupported entry in the last range.
+#[test]
+fn proposal_range_plan_never_supplies_source_or_content_authority() {
+    /// Intentionally skip the last job or deliver one twice.
+    struct Incomplete(bool);
+    impl ProposalWorkers for Incomplete {
+        fn for_each(&self, count: usize, visit: &(dyn Fn(usize) + Sync)) {
+            (0..count - 1).for_each(visit);
+            if self.0 {
+                visit(0);
+                visit(count - 1);
+            }
+        }
+    }
+
+    let mut block = range_proposal(257, false);
+    let original = block.encode_wire().unwrap();
+    let plan = block.transfer_proposal_wire_plan(&ReverseRanges).unwrap();
+    let mut scratch = vec![0; original.len()];
+    for worker in [Incomplete(false), Incomplete(true)] {
+        assert!(block.transfer_proposal_wire_plan(&worker).is_none());
+        assert!(!plan.try_write(&block, &mut scratch, &worker));
+        assert!(block.try_write_resultless_proposal_wire_into(&mut scratch));
+        assert_eq!(scratch, original);
+    }
+    block.payload.external_entrypoints.swap(0, 1);
+    let changed = block.encode_wire().unwrap();
+    assert_ne!(original, changed);
+    assert!(plan.try_write(&block, &mut scratch, &ReverseRanges));
+    assert_eq!(scratch, changed);
+    #[cfg(feature = "transparent_api")]
+    {
+        // The identity memo is independent of authorization bytes.
+        let TransactionEntrypoint::External(tx) = &mut block.payload.external_entrypoints[0] else {
+            unreachable!()
+        };
+        let identity = tx.hash_as_entrypoint();
+        let key = KeyPair::from_seed(vec![17; 32], Algorithm::Ed25519);
+        tx.set_signature(comparison_transaction(&key).signature().clone());
+        assert_eq!(tx.hash_as_entrypoint(), identity);
+        let resigned = block.encode_wire().unwrap();
+        assert_ne!(resigned, changed);
+        assert!(plan.try_write(&block, &mut scratch, &ReverseRanges));
+        assert_eq!(scratch, resigned);
+    }
+    let entries = &mut block.payload.external_entrypoints;
+    let width = norito::core::encoded_payload_len(&entries[0]).unwrap();
+    let different = entries
+        .iter()
+        .find(|entry| norito::core::encoded_payload_len(*entry).unwrap() != width)
+        .expect("varied entry widths")
+        .clone();
+    entries[0] = different;
+    assert!(!plan.try_write(&block, &mut scratch, &ReverseRanges));
+    let other = complete_comparison_proposal();
+    block.payload.external_entrypoints[256] = other.payload.external_entrypoints[0].clone();
+    assert!(block.transfer_proposal_wire_plan(&ReverseRanges).is_none());
+    assert!(!plan.try_write(&block, &mut scratch, &ReverseRanges));
+    block.payload.execution_context = other.payload.execution_context;
+    block
+        .payload
+        .execution_context
+        .as_mut()
+        .unwrap()
+        .lane_merge
+        .as_mut()
+        .unwrap()
+        .merged_count = 258;
+    assert!(block.transfer_proposal_wire_plan(&ReverseRanges).is_none());
+    let error = block.resultless_proposal_wire_len().unwrap_err();
+    let mut bytes = Vec::new();
+    assert_eq!(
+        block
+            .write_resultless_proposal_wire(&mut bytes)
+            .unwrap_err()
+            .to_string(),
+        error.to_string()
+    );
+    assert!(bytes.is_empty());
+}
+
+/// A failed probe consumes no operations, byte visits, decode credit or output.
+#[test]
+fn proposal_ranges_preserve_metered_count_and_refusal() {
+    use norito::core::{
+        EncodeWorkBudget, EncodeWorkLimits, with_bounded_encode_work, with_cumulative_encode_work,
+    };
+    let block = range_proposal(257, true);
+    let expected = block.encode_wire().unwrap();
+    let plan = block.transfer_proposal_wire_plan(&ReverseRanges).unwrap();
+    let run = |probe: bool, operations| {
+        let mut scratch = vec![0xa5; expected.len()];
+        let mut budget = EncodeWorkBudget::new(usize::MAX, operations);
+        let result = with_cumulative_encode_work(&mut budget, || {
+            with_bounded_encode_work(
+                EncodeWorkLimits {
+                    max_frame_bytes: 1 << 20,
+                    max_byte_visits: usize::MAX,
+                    max_operations: operations,
+                    max_depth: 256,
+                },
+                || {
+                    if probe {
+                        assert!(block.transfer_proposal_wire_plan(&ReverseRanges).is_none());
+                        assert!(!plan.try_write(&block, &mut scratch, &ReverseRanges));
+                    }
+                    block.resultless_proposal_wire_len()
+                },
+            )
+        })
+        .unwrap();
+        assert!(scratch.iter().all(|&byte| byte == 0xa5));
+        (
+            format!("{result:?}"),
+            budget.remaining_byte_visits(),
+            budget.remaining_operations(),
+        )
+    };
+    for limit in [1, 127, 16384, usize::MAX] {
+        assert_eq!(run(true, limit), run(false, limit));
+    }
+    let decline = || {
+        assert!(block.transfer_proposal_wire_plan(&ReverseRanges).is_none());
+        let mut scratch = vec![0; expected.len()];
+        assert!(!plan.try_write(&block, &mut scratch, &ReverseRanges));
+    };
+    norito::with_decode_limits_scope(norito::DecodeLimits::new(1, 1, 1, 1, 1), decline);
+    {
+        let _ambient = norito::core::DecodeFlagsGuard::enter(0);
+        decline();
+    }
+    {
+        use crate::account::address::{ChainDiscriminantGuard, chain_discriminant};
+        let _different = ChainDiscriminantGuard::enter(chain_discriminant().wrapping_add(1));
+        assert!(!plan.is_current());
+        let mut scratch = vec![0xa5; expected.len()];
+        assert!(!plan.try_write(&block, &mut scratch, &ReverseRanges));
+        assert!(scratch.iter().all(|&byte| byte == 0xa5));
+    }
+    let _nested = norito::core::EncodeValueDepthGuard::enter().unwrap();
+    decline();
+}

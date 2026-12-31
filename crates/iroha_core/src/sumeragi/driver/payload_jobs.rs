@@ -379,6 +379,198 @@ mod indexed_tests {
     };
     use std::cell::Cell;
 
+    /// Both native handles must agree with the independent preimage. Neither a
+    /// changed header nor a different equal-length owner may use the original hash.
+    #[test]
+    fn authoring_hash_binds_only_the_original_funded_bytes() {
+        use crate::sumeragi::driver::CryptoRef;
+        use std::sync::Arc;
+
+        let f = Fixture::new();
+        let crypto = BlsCrypto::new();
+        let driver = CryptoRef(Arc::new(BlsCrypto::new()));
+        let original = f.body.payload();
+        let expected = iroha_sumeragi::preimage::payload_hash(&crypto, original.as_slice());
+        let held = f.budget.reserved_bytes();
+        assert_eq!(driver.hash_payload(original), expected);
+        assert_eq!(crypto.hash_payload(&original.clone()), expected);
+        assert_eq!(f.budget.reserved_bytes(), held);
+        let mut header = f.body.header().clone();
+        header.availability_digest = Hash32::ZERO;
+        let poll = |header, payload, budget: &AllocationBudget| {
+            let mut job = AuthorJob::new(1, f.source.config().clone(), header, payload);
+            job.poll(budget, &crypto, &*f.signers[0])
+        };
+        let mut wrong = header.clone();
+        wrong.payload_hash.0[0] ^= 1;
+        assert!(matches!(
+            poll(wrong.clone(), original.clone(), &AllocationBudget::new(0)),
+            Err(AuthoringError::Invalid(AvailabilityError::ForeignBudget))
+        ));
+        assert!(matches!(
+            poll(wrong, original.clone(), &f.budget),
+            Err(AuthoringError::Invalid(AvailabilityError::Digest))
+        ));
+        let mut changed = original.as_slice().to_vec();
+        changed[0] ^= 1;
+        let mut other = PayloadBytes::from_untrusted(changed).unwrap();
+        assert!(matches!(
+            poll(header.clone(), other.clone(), &f.budget),
+            Err(AuthoringError::Invalid(AvailabilityError::ForeignBudget))
+        ));
+        other.admit(&f.budget).unwrap();
+        assert!(matches!(
+            poll(header.clone(), other, &f.budget),
+            Err(AuthoringError::Invalid(AvailabilityError::Digest))
+        ));
+        assert_eq!(f.budget.reserved_bytes(), held);
+        let authored = poll(header, original.clone(), &f.budget).unwrap();
+        assert_eq!(
+            authored.body.payload().as_slice().as_ptr(),
+            original.as_slice().as_ptr()
+        );
+        assert_eq!(
+            authored.body.availability().as_slice(),
+            f.body.availability().as_slice()
+        );
+        drop(authored);
+        assert_eq!(f.budget.reserved_bytes(), held);
+    }
+
+    /// A validator that lacks one data row per stripe rebuilds the author's body, and the
+    /// codeword is long enough here for the pool to check its rows. A signed wrong payload
+    /// digest and a signed wrong commitment of a missing row keep their own errors.
+    #[test]
+    fn pooled_reconstruction_matches_serial_bodies_and_refusals() {
+        use iroha_crypto::{Algorithm, KeyPair, bls_normal_pop_prove};
+        use iroha_sumeragi::availability::{AvailabilityFrame, content_digest};
+        use std::sync::Arc;
+
+        let f = Fixture::with_payload_size(16 * 4 * 4096 + 21);
+        let mut config = f.source.config().clone();
+        config.epoch.da_layout.chunk_size_bytes = 4096;
+        config.epoch.da_layout.max_payload_size_bytes = 1 << 20;
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(3)
+                .build()
+                .unwrap(),
+        );
+        let serial = BlsCrypto::with_availability_pool(None);
+        let parallel = BlsCrypto::with_availability_pool(Some(pool));
+        for seed in 1..=4 {
+            let pair = KeyPair::from_seed(vec![seed; 32], Algorithm::BlsNormal);
+            for crypto in [&serial, &parallel] {
+                crypto
+                    .admit(
+                        pair.public_key(),
+                        &bls_normal_pop_prove(pair.private_key()).unwrap(),
+                    )
+                    .unwrap();
+            }
+        }
+        let before = f.budget.reserved_bytes();
+        {
+            let mut header = f.body.header().clone();
+            header.availability_digest = Hash32::ZERO;
+            let authored = AuthorJob::new(1, config.clone(), header, f.body.payload().clone())
+                .poll(&f.budget, &serial, &*f.signers[0])
+                .unwrap();
+            let shape = authored.codeword.shape();
+            let rows = shape.chunk_count();
+            assert_eq!(rows, 102);
+            let acquire = |header: &BlockHeader, frame: &AvailabilityFrame, crypto: &BlsCrypto| {
+                let source = AvailabilitySource::new(
+                    header.instance,
+                    header.height,
+                    header.hash(crypto),
+                    config.clone(),
+                )
+                .unwrap();
+                let block_hash = source.block_hash();
+                let mut job = PayloadAcquisition::new(
+                    source,
+                    PayloadManifest {
+                        header: header.clone(),
+                        availability: frame.clone(),
+                    },
+                );
+                for index in (0..rows).filter(|index| index % 6 != 1) {
+                    let row = &authored.codeword.codeword()[shape.chunk_range(index).unwrap()];
+                    let chunk = PayloadChunk {
+                        instance: header.instance,
+                        height: header.height,
+                        block_hash,
+                        index: u32::try_from(index).unwrap(),
+                        bytes: RowBytes::from_untrusted(row.to_vec()).unwrap(),
+                    };
+                    assert!(
+                        job.push(chunk, &f.budget, crypto)
+                            .unwrap_or_else(|(_, error)| panic!("signed row: {error:?}"))
+                    );
+                }
+                job.complete(&f.budget, crypto).map_err(|(_, error)| error)
+            };
+            for crypto in [&serial, &parallel] {
+                let body = acquire(authored.body.header(), authored.body.availability(), crypto);
+                assert_eq!(body.unwrap(), authored.body);
+            }
+
+            // Sign the changed header and row commitments as their author would.
+            let resign = |header: &mut BlockHeader, mut table: Vec<u8>| {
+                header.availability_digest = content_digest(&serial, &table);
+                let block_hash = header.hash(&serial);
+                let sign = |row: Option<usize>| {
+                    let mut bytes = b"sumeragi/availability/sign".to_vec();
+                    bytes.push(u8::from(row.is_some()));
+                    bytes.extend_from_slice(header.instance.as_bytes());
+                    bytes.extend_from_slice(&header.epoch.epoch.to_be_bytes());
+                    bytes.extend_from_slice(header.epoch.context.as_bytes());
+                    bytes.extend_from_slice(&header.height.to_be_bytes());
+                    bytes.extend_from_slice(&header.origin_view.to_be_bytes());
+                    bytes.extend_from_slice(block_hash.as_bytes());
+                    bytes.extend_from_slice(header.availability_digest.as_bytes());
+                    if let Some(index) = row {
+                        let length = shape.chunk_range(index).unwrap().len();
+                        bytes.extend_from_slice(&u32::try_from(index).unwrap().to_be_bytes());
+                        bytes.extend_from_slice(&u32::try_from(length).unwrap().to_be_bytes());
+                        bytes.extend_from_slice(&table[4 + index * 32..][..32]);
+                    }
+                    f.signers[0].sign(&bytes).unwrap()
+                };
+                let signatures: Vec<_> = std::iter::once(None)
+                    .chain((0..rows).map(Some))
+                    .map(sign)
+                    .collect();
+                for signature in &signatures {
+                    table.extend_from_slice(signature.as_bytes());
+                }
+                AvailabilityFrame::from_untrusted(table).unwrap()
+            };
+            let content = &authored.body.availability().as_slice()[..4 + rows * 32];
+            let mut wrong_payload = authored.body.header().clone();
+            wrong_payload.payload_hash.0[0] ^= 1;
+            let payload_table = resign(&mut wrong_payload, content.to_vec());
+            let mut wrong_row = authored.body.header().clone();
+            let mut commitments = content.to_vec();
+            commitments[4 + (rows - 5) * 32] ^= 1;
+            let row_table = resign(&mut wrong_row, commitments);
+            for crypto in [&serial, &parallel] {
+                assert!(matches!(
+                    acquire(&wrong_payload, &payload_table, crypto),
+                    Err(AcquisitionError::Manifest(AvailabilityError::Digest))
+                ));
+                assert!(matches!(
+                    acquire(&wrong_row, &row_table, crypto),
+                    Err(AcquisitionError::Codec(CodecAllocationError::Codec(_)))
+                ));
+            }
+        }
+        assert_eq!(f.budget.reserved_bytes(), before);
+    }
+
+    /// Compare the pooled and serial BLS tables across a full drain, its
+    /// partial successor, refusal at table admission and final parity damage.
     #[test]
     fn pooled_availability_matches_serial_signatures_restoration_and_refusals() {
         use iroha_crypto::{Algorithm, KeyPair, bls_normal_pop_prove};
@@ -386,11 +578,10 @@ mod indexed_tests {
         use iroha_sumeragi::types::SIGNATURE_LEN;
         use std::sync::Arc;
 
-        // Five complete stripes plus a compact, padded terminal stripe cross the
-        // 32-row window. Use the same real BLS proposer and original payload twice.
-        let f = Fixture::with_payload_size(5 * 4 * 16_384 + 21);
+        // Sixteen complete stripes and one compact, padded terminal stripe.
+        let f = Fixture::with_payload_size(16 * 4 * 4096 + 21);
         let mut config = f.source.config().clone();
-        config.epoch.da_layout.chunk_size_bytes = 16_384;
+        config.epoch.da_layout.chunk_size_bytes = 4096;
         config.epoch.da_layout.max_payload_size_bytes = 1 << 20;
         let pool = Arc::new(
             rayon::ThreadPoolBuilder::new()
@@ -421,18 +612,38 @@ mod indexed_tests {
         let payload = f.body.payload();
         let before = f.budget.reserved_bytes();
         {
-            let author = |crypto: &dyn Crypto| {
+            let request = || {
                 let mut header = f.body.header().clone();
                 header.availability_digest = Hash32::ZERO;
                 AuthorJob::new(1, config.clone(), header, payload.clone())
-                    .poll(&f.budget, crypto, &*f.signers[0])
-                    .unwrap()
             };
-            let reference = author(&serial);
-            let pooled = author(&parallel);
+            let reference = request().poll(&f.budget, &serial, &*f.signers[0]).unwrap();
+            // Fund the codeword and the table exactly. The first poll must
+            // retain both when the original pool refuses the shared control.
+            let available = reference.codeword.codeword().len()
+                + reference.body.availability().as_slice().len();
+            let pressure = f
+                .budget
+                .try_reserve_bytes(f.budget.limit_bytes() - f.budget.reserved_bytes() - available)
+                .unwrap();
+            let mut job = request();
+            assert!(matches!(
+                job.poll(&f.budget, &parallel, &*f.signers[0]),
+                Err(AuthoringError::Bytes(ByteAdmissionError::ControlAdmission(
+                    _
+                )))
+            ));
+            assert_eq!(f.budget.reserved_bytes(), f.budget.limit_bytes());
+            drop(pressure);
+            let pooled = job.poll(&f.budget, &parallel, &*f.signers[0]).unwrap();
             assert_eq!(reference.body, pooled.body);
+            assert_eq!(
+                reference.body.availability().as_slice(),
+                pooled.body.availability().as_slice()
+            );
             assert_eq!(reference.codeword.codeword(), pooled.codeword.codeword());
-            assert_eq!(pooled.codeword.shape().chunk_count(), 36);
+            let rows = pooled.codeword.shape().chunk_count();
+            assert_eq!(rows, 102);
             assert!(pooled.codeword.belongs_to(&f.budget));
             assert_eq!(
                 pooled.body.payload().as_slice().as_ptr(),
@@ -490,9 +701,9 @@ mod indexed_tests {
             ));
 
             // Manifest, first row, either side of the window and final parity row.
-            for position in [0, 1, 32, 33, 36] {
+            for position in [0, 1, 32, 33, 96, 97, rows] {
                 let mut corrupted = frame.as_slice().to_vec();
-                corrupted[4 + 36 * 32 + position * SIGNATURE_LEN] ^= 1;
+                corrupted[4 + rows * 32 + position * SIGNATURE_LEN] ^= 1;
                 for crypto in [&serial, &parallel] {
                     assert!(matches!(
                         verify_availability(header.instance, &config, header, &corrupted, crypto),

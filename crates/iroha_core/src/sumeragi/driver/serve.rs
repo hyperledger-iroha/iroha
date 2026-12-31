@@ -17,6 +17,14 @@ use std::{
     io,
 };
 const ENTRY_FRAMING: usize = 16;
+/// Stored bytes that one metadata response may decode, after an entry of any size.
+///
+/// A block that left memory together with its certificate costs a decode of the whole
+/// block for a small answer, on the thread that also sends a leader's payload. The peer
+/// asks for the next heights again, so a short response only costs a round trip. Small
+/// blocks still answer in batches: this many stored bytes decode in about 16 ms (estimate,
+/// from blocks of 20,000 paid transfers).
+const METADATA_DECODE_BYTES: u64 = 1 << 20;
 
 /// One bounded worker turn selected by the instance scheduler.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,6 +73,10 @@ impl ServeRequest {
 }
 
 /// Per-peer response limits and finite retained job/command count.
+///
+/// The credit pays for the bytes sent and for work the peer made the server throw away:
+/// a stored body that was decoded for a response the peer then replaced
+/// ([`PayloadWorker::step`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ServeLimits {
     /// Response bytes permitted per second.
@@ -384,6 +396,10 @@ impl ServeSched {
 /// Consecutive metadata entries, including an oversized first entry as the protocol permits.
 /// Read errors are propagated; they never produce an empty successful response.
 ///
+/// The response ends early when a further entry would decode stored blocks beyond
+/// `METADATA_DECODE_BYTES`. The first entry may always decode, so every request makes
+/// progress, and entries that need no decode are not limited by it.
+///
 /// # Errors
 ///
 /// Propagates the original block-store rejection or resource deferral while
@@ -394,11 +410,17 @@ pub fn entries(
     max_count: u16,
     max_bytes: u32,
 ) -> Result<Vec<SyncEntry>, Attempt<io::Error>> {
-    let (mut out, mut bytes) = (Vec::new(), 0usize);
+    let (mut out, mut bytes, mut decoded) = (Vec::new(), 0usize, 0u64);
     for offset in 0..u64::from(max_count) {
         let Some(height) = from_height.checked_add(offset) else {
             break;
         };
+        let decode = blocks.entry_decode_bytes(height);
+        if !out.is_empty() && decode != 0 && decoded.saturating_add(decode) > METADATA_DECODE_BYTES
+        {
+            break;
+        }
+        decoded = decoded.saturating_add(decode);
         let Some(entry) = blocks.entry(height)? else {
             break;
         };
@@ -436,7 +458,8 @@ pub struct Served {
     pub deferred: Option<crate::execution_attempt::ExecutionDeferred>,
     /// Verified events in order.
     pub events: Vec<Event>,
-    /// Actual bytes sent per requesting peer, including continued rows from later turns.
+    /// Actual bytes sent per requesting peer, including continued rows from later turns,
+    /// and the unsent part of a stored body that the peer abandoned.
     pub charges: Vec<(PublicKey, u64)>,
     /// Another retained phase can make progress.
     pub retry: bool,

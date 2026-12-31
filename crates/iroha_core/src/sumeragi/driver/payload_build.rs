@@ -3,8 +3,72 @@
 use std::io::{self, Write};
 
 use iroha_allocation::{AllocationBudget, ChargedBuffer};
-use iroha_data_model::block::SignedBlock;
+use iroha_data_model::block::{ProposalWirePlan, ProposalWorkers, SignedBlock};
 use iroha_sumeragi::{availability::PayloadBytes, message::ByteAdmissionError};
+
+/// Borrow the same bounded pipeline workers as signed availability.
+struct Workers(std::sync::Arc<rayon::ThreadPool>);
+
+impl ProposalWorkers for Workers {
+    fn for_each(&self, count: usize, visit: &(dyn Fn(usize) + Sync)) {
+        use rayon::prelude::*;
+        self.0
+            .install(|| (0..count).into_par_iter().for_each(visit));
+    }
+}
+
+/// First-call measurement of a single freshly assembled source. Never retained
+/// with a refused job. Preparation can only change signature storage.
+pub(in crate::sumeragi) struct ProposalCount {
+    /// Same complete wire extent used by selection and admission.
+    pub(in crate::sumeragi) length: usize,
+    /// Optional ranges and the original State pool for the synchronous writer.
+    ranges: Option<(ProposalWirePlan, Workers)>,
+}
+
+impl From<usize> for ProposalCount {
+    fn from(length: usize) -> Self {
+        Self {
+            length,
+            ranges: None,
+        }
+    }
+}
+
+impl ProposalCount {
+    /// Whether the measured transfers can write into the admitted allocation.
+    #[cfg(any(test, feature = "iroha-core-tests"))]
+    pub(in crate::sumeragi) fn has_ranges(&self) -> bool {
+        self.ranges.is_some()
+    }
+
+    /// Complete only when the original plan writes every range into this scratch.
+    pub(in crate::sumeragi) fn try_write(&self, block: &SignedBlock, bytes: &mut [u8]) -> bool {
+        self.ranges
+            .as_ref()
+            .is_some_and(|(plan, workers)| plan.try_write(block, bytes, workers))
+    }
+
+    /// Count the original block, keeping nested Rayon jobs on the ordinary path.
+    pub(in crate::sumeragi) fn measure(
+        block: &SignedBlock,
+        pool: Option<std::sync::Arc<rayon::ThreadPool>>,
+    ) -> Result<Self, norito::Error> {
+        if let Some(pool) = pool
+            && pool.current_num_threads() > 1
+            && rayon::current_thread_index().is_none()
+        {
+            let workers = Workers(pool);
+            if let Some(plan) = block.transfer_proposal_wire_plan(&workers) {
+                return Ok(Self {
+                    length: plan.wire_len(),
+                    ranges: Some((plan, workers)),
+                });
+            }
+        }
+        block.resultless_proposal_wire_len().map(Self::from)
+    }
+}
 
 /// A local resource refusal preserves the original source and completed encoding.
 #[derive(Debug)]
@@ -125,10 +189,10 @@ impl<T> PayloadBuild<T> {
     )]
     pub(in crate::sumeragi) fn finish_proposal(
         mut self,
-        fresh_wire_len: Option<usize>,
+        fresh_count: Option<ProposalCount>,
         block: impl Fn(&T) -> &SignedBlock,
     ) -> Result<(T, PayloadBytes), (Self, PayloadBuildError)> {
-        match self.finish_retained_proposal(fresh_wire_len, block) {
+        match self.finish_retained_proposal(fresh_count, block) {
             Ok(payload) => Ok((self.source, payload)),
             Err(error) => Err((self, error)),
         }
@@ -138,23 +202,27 @@ impl<T> PayloadBuild<T> {
     /// its bytes. The same first-call count rule applies to both kinds of job.
     pub(in crate::sumeragi) fn finish_retained_proposal(
         &mut self,
-        fresh_wire_len: Option<usize>,
+        fresh_count: Option<ProposalCount>,
         block: impl Fn(&T) -> &SignedBlock,
     ) -> Result<PayloadBytes, PayloadBuildError> {
         self.finish_with_backing(
             |source| {
                 // The archive cap can change independently of the block limit.
                 // Recount on a cap miss for the original error before admission.
-                if let Some(length) = fresh_wire_len
+                if let Some(count) = fresh_count.as_ref()
                     && norito::core::unmetered_encode_root()
-                    && let Some(payload) = length.checked_sub(1 + norito::core::Header::SIZE)
+                    && count
+                        .ranges
+                        .as_ref()
+                        .is_none_or(|(plan, _)| plan.is_current())
+                    && let Some(payload) = count.length.checked_sub(1 + norito::core::Header::SIZE)
                     && payload as u64 <= norito::core::max_archive_len()
                 {
-                    return Ok(length);
+                    return Ok(count.length);
                 }
                 block(source).resultless_proposal_wire_len()
             },
-            |source, writer| writer.write_proposal(block(source)),
+            |source, writer| writer.write_proposal(block(source), fresh_count.as_ref()),
         )
     }
 
@@ -258,7 +326,12 @@ impl<T> PayloadBuild<T> {
 struct FixedWriter<'a>(&'a mut ChargedBuffer<u8>);
 
 impl FixedWriter<'_> {
-    fn write_proposal(&mut self, block: &SignedBlock) -> Result<(), norito::Error> {
+    /// Every miss discards the complete scratch image before the ordinary writer.
+    fn write_proposal(
+        &mut self,
+        block: &SignedBlock,
+        count: Option<&ProposalCount>,
+    ) -> Result<(), norito::Error> {
         // Scratch requires initialized bytes. Fill the already paid allocation
         // in bounded chunks, retaining its exact owner and logical capacity.
         const ZEROES: &[u8] = &[0; 4096];
@@ -267,6 +340,9 @@ impl FixedWriter<'_> {
             let n = remaining.min(ZEROES.len());
             self.0.append(&ZEROES[..n])?;
             remaining -= n;
+        }
+        if count.is_some_and(|count| count.try_write(block, self.0.as_mut_slice())) {
+            return Ok(());
         }
         if block.try_write_resultless_proposal_wire_into(self.0.as_mut_slice()) {
             return Ok(());

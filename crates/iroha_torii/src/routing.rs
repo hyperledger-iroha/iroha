@@ -3579,6 +3579,8 @@ impl MaybeTelemetry {
                     iroha_config::parameters::defaults::kura::BLOCK_HASH_HISTORY_BYTES,
                 transaction_history_bytes:
                     iroha_config::parameters::defaults::kura::TRANSACTION_HISTORY_BYTES,
+                resident_block_bytes:
+                    iroha_config::parameters::defaults::kura::RESIDENT_BLOCK_BYTES,
                 membership_storage:
                     iroha_config::parameters::defaults::kura::MEMBERSHIP_STORAGE_POLICY,
                 fastpq_artifacts: iroha_config::parameters::defaults::kura::FASTPQ_ARTIFACT_POLICY,
@@ -10343,7 +10345,25 @@ pub fn push_accepted_transaction_for_ingress_with_routing_plan(
     accepted_tx: iroha_core::tx::AcceptedTransaction<'static>,
     routing_plan: Option<RoutingPlan>,
 ) -> Result<RoutingDecision> {
+    push_accepted_transaction_from(
+        queue::SubmissionOrigin::Unattributed,
+        queue,
+        state,
+        accepted_tx,
+        routing_plan,
+    )
+}
+/// [`push_accepted_transaction_for_ingress_with_routing_plan`] for a transaction that `origin`
+/// submitted.
+pub(crate) fn push_accepted_transaction_from(
+    origin: queue::SubmissionOrigin,
+    queue: &Arc<Queue>,
+    state: &Arc<CoreState>,
+    accepted_tx: iroha_core::tx::AcceptedTransaction<'static>,
+    routing_plan: Option<RoutingPlan>,
+) -> Result<RoutingDecision> {
     push_accepted_transaction_for_ingress_with_routing(
+        origin,
         queue,
         state,
         accepted_tx,
@@ -10368,6 +10388,7 @@ impl IngressRouting {
     }
 }
 fn push_accepted_transaction_for_ingress_with_routing(
+    origin: queue::SubmissionOrigin,
     queue: &Arc<Queue>,
     state: &Arc<CoreState>,
     accepted_tx: iroha_core::tx::AcceptedTransaction<'static>,
@@ -10390,8 +10411,8 @@ fn push_accepted_transaction_for_ingress_with_routing(
     note_ingress_queue_pressure(queue, state, &accepted_tx);
     let result = routing.dispatch(
         accepted_tx,
-        |tx| queue.push_with_lane_with_state(tx, state.as_ref()),
-        |tx, plan| queue.push_with_lane_with_state_and_routing_plan(tx, state.as_ref(), plan),
+        |tx| queue.push_from(origin, tx, state.as_ref(), None),
+        |tx, plan| queue.push_from(origin, tx, state.as_ref(), Some(plan)),
     );
     ingress_push_outcome(queue, result)
 }

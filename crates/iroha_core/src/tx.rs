@@ -1359,17 +1359,36 @@ impl PreparedSigned<'_> {
 /// Refusals in signed-input order on the original proposal, before lane expansion.
 /// A refusal can only remove coverage. No permission to hash moves with the block.
 #[derive(Debug, Default)]
-pub(crate) struct HeldBlockInputs(Vec<(usize, AcceptTransactionFail)>);
+pub(crate) struct HeldBlockInputs {
+    refusals: Vec<(usize, AcceptTransactionFail)>,
+    /// The equations started on the same inputs. Only evidence comes of them, so losing them
+    /// anywhere on the way, as every refusal does, costs time and changes no verdict.
+    equations: Option<crate::block::ahead::EarlyEquations>,
+}
 
 impl HeldBlockInputs {
     /// A nonempty set keeps the original proposal intact through lane validation.
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.refusals.is_empty()
     }
 
     /// The original signed prefix must still contain every refusal in this attempt.
     pub(crate) fn fits(&self, count: usize) -> bool {
-        self.0.last().is_none_or(|(index, _)| *index < count)
+        self.refusals.last().is_none_or(|(index, _)| *index < count)
+    }
+
+    /// Carry equations started on the inputs of this gate to their verdicts.
+    pub(crate) fn with_equations(
+        mut self,
+        equations: Option<crate::block::ahead::EarlyEquations>,
+    ) -> Self {
+        self.equations = equations;
+        self
+    }
+
+    /// Take the refusals of a later gate over the same proposal and keep its equations.
+    pub(crate) fn regate(&mut self, later: BlockInputsChecked<'_>) {
+        self.refusals = later.into_refusals().refusals;
     }
 }
 
@@ -1381,7 +1400,8 @@ impl HeldBlockInputs {
 /// It borrows the inputs it gated and is neither `Clone` nor `Copy`. Only [`Self::gate`], the
 /// genesis constructor (which authenticates the borrowed block itself) and tests make one. An input that passed
 /// is covered: block validation reads its identities only through its owner and this proof
-/// ([`PreparedSigned::block_input_identities`]). An input that did not pass is never hashed, and
+/// ([`PreparedSigned::block_input_identities`] or [`Self::installed_alignment`]).
+/// An input that did not pass is never hashed, and
 /// its refusal is held until its own admission position ([`Self::take_refusal`]), so a check
 /// that reads no input keeps its place before it.
 #[derive(Debug)]
@@ -1389,6 +1409,8 @@ pub(crate) struct BlockInputsChecked<'b> {
     inputs: Vec<GatedInput<'b>>,
     /// Addresses of the covered inputs, ascending, for [`Self::covers`].
     covered: Vec<usize>,
+    /// Equations a driver's earlier gate over the same proposal started.
+    equations: Option<crate::block::ahead::EarlyEquations>,
 }
 /// One gated block input: the framed length step L measured if it passed, or its held refusal.
 #[derive(Debug)]
@@ -1404,8 +1426,44 @@ impl<'b> BlockInputsChecked<'b> {
             .map(|input| core::ptr::from_ref(input.tx) as usize)
             .collect();
         covered.sort_unstable();
-        Self { inputs, covered }
+        Self {
+            inputs,
+            covered,
+            equations: None,
+        }
     }
+    /// Take the equations started ahead for these inputs. Their proofs still match against
+    /// each input's own key, message and signature.
+    pub(crate) fn take_equations(&mut self) -> Option<crate::block::ahead::EarlyEquations> {
+        self.equations.take()
+    }
+    /// Each passing verdict contributed exactly one address, without deduplication.
+    /// Check completeness before any identity read, then check the exact owners
+    /// while comparing. Even a mismatch is provisional until the last memo hits.
+    pub(crate) fn installed_alignment(
+        &self,
+        entries: &[TransactionEntrypoint],
+        rows: &[iroha_data_model::block::ExternalExecutionContext],
+    ) -> Option<Result<(), usize>> {
+        if self.covered.len() != self.inputs.len()
+            || self.inputs.len() != entries.len()
+            || rows.len() != entries.len()
+        {
+            return None;
+        }
+        let mut result = Ok(());
+        for (index, ((input, entry), row)) in self.inputs.iter().zip(entries).zip(rows).enumerate()
+        {
+            if !matches!(entry, TransactionEntrypoint::External(tx) if std::ptr::eq(tx, input.tx)) {
+                return None;
+            }
+            if input.tx.installed_entrypoint_hash()? != row.entrypoint_hash && result.is_ok() {
+                result = Err(index);
+            }
+        }
+        Some(result)
+    }
+
     /// Run the checks before step S over `inputs`, in block order, at `now`, reading the
     /// framed length each one's step L measures.
     ///
@@ -1481,15 +1539,17 @@ impl<'b> BlockInputsChecked<'b> {
 
     /// Move only the original refusals across a consuming proposal handoff.
     pub(crate) fn into_refusals(self) -> HeldBlockInputs {
-        HeldBlockInputs(
-            self.inputs
+        HeldBlockInputs {
+            refusals: self
+                .inputs
                 .into_iter()
                 .enumerate()
                 .filter_map(|(index, input)| {
                     input.verdict.err().flatten().map(|error| (index, error))
                 })
                 .collect(),
-        )
+            equations: None,
+        }
     }
 
     /// Run the gate without retrying any input already refused during this attempt.
@@ -1509,7 +1569,7 @@ impl<'b> BlockInputsChecked<'b> {
         held: HeldBlockInputs,
     ) -> Option<Self> {
         if held.is_empty() {
-            return Some(Self::gate(
+            let mut checked = Self::gate(
                 inputs,
                 expected_network_id,
                 max_clock_drift,
@@ -1517,9 +1577,11 @@ impl<'b> BlockInputsChecked<'b> {
                 admission_policy,
                 now,
                 pool,
-            ));
+            );
+            checked.equations = held.equations;
+            return Some(checked);
         }
-        let mut held = held.0.into_iter().peekable();
+        let mut held = held.refusals.into_iter().peekable();
         let gated = inputs
             .into_iter()
             .enumerate()
@@ -2959,15 +3021,30 @@ impl<'tx> AcceptedTransaction<'tx> {
         &self,
         state: &impl StateReadOnlyWithTransactions,
     ) -> bool {
-        state.has_entrypoint(self.hash_as_entrypoint())
-            || match self.entrypoint() {
-                TransactionEntrypoint::SealedReveal(reveal) => {
-                    state.has_entrypoint(reveal.signed_transaction().hash_as_entrypoint())
-                }
-                TransactionEntrypoint::External(_)
-                | TransactionEntrypoint::SealedCommitment(_)
-                | TransactionEntrypoint::AnonymousBallot(_) => false,
+        state.has_entrypoint(self.hash_as_entrypoint()) || self.has_committed_replay_alias(state)
+    }
+    /// The second replay identity of this input: the signed execution inside a sealed
+    /// reveal. Every other input is identified by its carrier hash alone.
+    #[must_use]
+    pub(crate) fn replay_alias(&self) -> Option<HashOf<TransactionEntrypoint>> {
+        match self.entrypoint() {
+            TransactionEntrypoint::SealedReveal(reveal) => {
+                Some(reveal.signed_transaction().hash_as_entrypoint())
             }
+            TransactionEntrypoint::External(_)
+            | TransactionEntrypoint::SealedCommitment(_)
+            | TransactionEntrypoint::AnonymousBallot(_) => None,
+        }
+    }
+    /// The part of [`Self::has_committed_replay_identity`] that a lookup of the carrier hash
+    /// does not answer.
+    #[must_use]
+    pub(crate) fn has_committed_replay_alias(
+        &self,
+        state: &impl StateReadOnlyWithTransactions,
+    ) -> bool {
+        self.replay_alias()
+            .is_some_and(|signed| state.has_entrypoint(signed))
     }
     fn from_external_with_cached_bytes(
         tx: SignedTransaction,
@@ -4433,6 +4510,12 @@ impl<'tx> AcceptedTransaction<'tx> {
 pub(crate) struct AdmittedEntrypoint<'tx>(&'tx TransactionEntrypoint);
 
 impl<'tx> AdmittedEntrypoint<'tx> {
+    /// Lend the completed check to an attempt that can never apply. The slot
+    /// keeps its own admission for the one execution of the input.
+    pub(crate) fn lend(&self) -> Self {
+        Self(self.0)
+    }
+
     /// Run the same explicit-time check as full borrowed transaction admission.
     pub(crate) fn validate(
         tx: &'tx TransactionEntrypoint,
@@ -7611,6 +7694,92 @@ pub mod tests {
         .expect("this stateless transaction fixture explicitly selects its two algorithms")
     }
     use crate::block::valid::VerifiedSignature;
+    /// A held verdict blocks even memo hits. A cold tail must discard the
+    /// provisional mismatch without warming any memo or reading past the miss.
+    #[test]
+    fn installed_alignment_requires_complete_coverage_and_warm_owners() {
+        use iroha_data_model::block::ExternalExecutionContext;
+        use norito::codec::{DecodeAll, Encode};
+
+        let (authority, keys) = gen_ed25519_account();
+        let signed = TransactionBuilder::new(
+            test_network_id(),
+            authority.clone(),
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "alignment".into())])
+        .sign(keys.private_key());
+        let row = ExternalExecutionContext::new(
+            signed.hash_as_entrypoint(),
+            TestLaneId::SINGLE,
+            DataSpaceId::UNIVERSAL,
+        );
+        let mut rows = vec![row; 3];
+        let bytes = Encode::encode(&signed);
+        let entries = (0..3)
+            .map(|_| {
+                TransactionEntrypoint::External(
+                    SignedTransaction::decode_all(&mut bytes.as_slice()).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let gate = |held| {
+            BlockInputsChecked::from_inputs(
+                entries
+                    .iter()
+                    .enumerate()
+                    .map(|(index, entry)| {
+                        let TransactionEntrypoint::External(tx) = entry else {
+                            unreachable!()
+                        };
+                        GatedInput {
+                            tx,
+                            verdict: if Some(index) == held {
+                                Err(None)
+                            } else {
+                                Ok(1)
+                            },
+                        }
+                    })
+                    .collect(),
+            )
+        };
+        let observe = |held, rows: &[ExternalExecutionContext], calls| {
+            let watch = identity_probe::Watch::new(&authority);
+            let result = gate(held).installed_alignment(&entries, rows);
+            assert_eq!((watch.hashes(), watch.computations()), (calls, 0));
+            result
+        };
+        let _ = entries[0].hash();
+        let mut wrong = rows.clone();
+        wrong[0].entrypoint_hash = HashOf::from_untyped_unchecked(Hash::new(b"other"));
+        assert_eq!(observe(None, &wrong, 2), None);
+        for entry in &entries[1..] {
+            let _ = entry.hash();
+        }
+        assert_eq!(observe(Some(2), &rows, 0), None);
+        assert_eq!(observe(None, &rows, 3), Some(Ok(())));
+        let foreign = entries.clone();
+        {
+            let watch = identity_probe::Watch::new(&authority);
+            assert_eq!(gate(None).installed_alignment(&foreign, &rows), None);
+            assert_eq!(watch.hashes(), 0);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    assert_eq!(
+                        gate(None).installed_alignment(&entries, &rows),
+                        Some(Ok(()))
+                    );
+                });
+            });
+            assert_eq!((watch.hashes(), watch.computations()), (3, 0));
+        }
+        rows[1] = wrong[0].clone();
+        assert_eq!(observe(None, &rows, 3), Some(Err(1)));
+        wrong[2] = rows[1].clone();
+        assert_eq!(observe(None, &wrong, 3), Some(Err(0)));
+    }
+
     /// An unrelated real receipt for exercising checks that precede step S.
     pub(crate) fn independent_receipt() -> VerifiedSignature {
         let (authority, keys) = gen_ed25519_account();
@@ -10515,6 +10684,12 @@ pub mod tests {
             second_salt,
         ));
         let accepted = AcceptedTransaction::new_unchecked_entrypoint(Cow::Owned(second.clone()));
+        assert_eq!(accepted.replay_alias(), Some(signed.hash_as_entrypoint()));
+        assert_eq!(
+            AcceptedTransaction::new_unchecked(Cow::Owned(signed.clone())).replay_alias(),
+            None,
+            "an external input has only its carrier identity"
+        );
         let state = State::new_for_testing(
             World::default(),
             Kura::blank_kura_for_testing(),
@@ -10531,6 +10706,7 @@ pub mod tests {
             .into_checked(&state.view())
             .expect("a different carrier remains pending while the signed alias is uncommitted");
         assert!(!pending_checked.is_in_blockchain(&state.view()));
+        assert!(!pending_checked.has_committed_replay_alias(&state.view()));
 
         let mut second_membership = state.transactions.block();
         second_membership
@@ -10540,6 +10716,7 @@ pub mod tests {
             .expect("commit authenticated signed replay alias");
 
         assert!(pending_checked.is_in_blockchain(&state.view()));
+        assert!(pending_checked.has_committed_replay_alias(&state.view()));
         assert!(matches!(
             accepted.into_checked(&state.view()),
             Err((_, TransactionAlreadyCommitted))

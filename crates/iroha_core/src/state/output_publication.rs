@@ -53,6 +53,10 @@ fn slash_observability_hash(
 std::thread_local! {
     /// Canonical event-buffer encodings performed by surface captures on this thread.
     static EXTERNAL_EVENT_DIGESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Worker-local injection for the scoped event preparation unwind test.
+    static PANIC_AFTER_RETENTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// First publication surfaces that actually consumed the early digest.
+    pub(in crate::state) static STAGED_EVENT_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Borrow the actual event sequence for its World value hash. The V1 vector
@@ -110,6 +114,114 @@ pub(in crate::state) struct ExternalEventSeal {
 struct RetainedEventPayloads {
     archive_limit: u64,
     payloads: Vec<RetainedEvent>,
+    /// An early vector retains its own scratch until after its last handle
+    /// drops, including when it moves into the final publication surface.
+    _early_credit: Option<iroha_allocation::AllocationCharge>,
+}
+
+/// The producer may lend its complete event cut only during source inventory.
+/// That code visits the World journals but cannot emit or consume events.
+/// Restore the very same allocation before event evidence, even on unwind.
+struct InventoryEvents<'a, 'state> {
+    /// The original producer, still in its sealing phase.
+    state: &'a mut StateBlock<'state>,
+    /// Actual pending vector, never a copy of the World.
+    events: Vec<EventBox>,
+}
+
+impl Drop for InventoryEvents<'_, '_> {
+    fn drop(&mut self) {
+        // An inventory error may already have poisoned the carrier. Restore
+        // the borrowed field directly, without reopening mutable execution.
+        self.state
+            .fields
+            .as_mut()
+            .expect("original inventory owner")
+            .world
+            .external_event_buf = std::mem::take(&mut self.events);
+    }
+}
+
+/// One provisional digest and all the immutable payloads it actually hashed.
+/// Neither a wire identity nor an event count suffices to consume it.
+pub(in crate::state) struct StagedEvents {
+    /// Address serialization profile of the worker.
+    chain: u16,
+    /// Moves straight into the existing first publication comparison.
+    seal: ExternalEventSeal,
+}
+
+impl StagedEvents {
+    /// Start the existing worker at the first complete event cut. Borrow
+    /// only the payment run scratch, after the last run has retired. This
+    /// cannot spend execution, event evidence, result or witness credit.
+    pub(in crate::state) fn during_inventory<'state, T, E>(
+        state: &mut StateBlock<'state>,
+        pool: Option<&rayon::ThreadPool>,
+        inventory: impl FnOnce(&mut StateBlock<'state>) -> Result<T, E>,
+    ) -> Result<(T, Option<Self>), E> {
+        use super::fastpq_quantity_capture::ordered::run::RunLedger;
+
+        let (result, events) = Self::with_credit(state, pool, RunLedger::fund, inventory);
+        Ok((result?, events))
+    }
+
+    /// Reserve the full backing before a worker may retain the first handle.
+    /// A miss runs the original inventory and leaves hashing at first capture.
+    fn with_credit<'state, T>(
+        state: &mut StateBlock<'state>,
+        pool: Option<&rayon::ThreadPool>,
+        fund: impl FnOnce(usize) -> Option<iroha_allocation::AllocationReservation>,
+        inventory: impl FnOnce(&mut StateBlock<'state>) -> T,
+    ) -> (T, Option<Self>) {
+        let count = state.world.external_event_buf.len();
+        let Some(pool) = pool
+            .filter(|pool| ExternalEventSeal::can_prepare(&state.world.external_event_buf, pool))
+        else {
+            return (inventory(state), None);
+        };
+        let Some(credit) = std::alloc::Layout::array::<RetainedEvent>(count)
+            .ok()
+            .and_then(|layout| fund(layout.size())?.try_split(layout).ok())
+        else {
+            return (inventory(state), None);
+        };
+        let chain = iroha_data_model::account::address::chain_discriminant();
+        let mut cut = InventoryEvents {
+            events: state.world.take_external_events(),
+            state,
+        };
+        let InventoryEvents { state, events } = &mut cut;
+        let (result, prepared) =
+            ExternalEventSeal::prepare_during(events, Some(pool), || inventory(state));
+        let staged = prepared.and_then(|mut seal| {
+            seal.retained.as_mut()?._early_credit = Some(credit);
+            Some(Self { chain, seal })
+        });
+        (result, staged)
+    }
+
+    /// Forward only a candidate to the binder, exactly as the ordinary
+    /// worker does. The binder alone compares all ordered payloads and
+    /// recomputes the digest on any difference before it can use the hash.
+    pub(in crate::state) fn at_capture<T>(
+        staged: Option<Self>,
+        events: &[EventBox],
+        pool: Option<&rayon::ThreadPool>,
+        work: impl FnOnce() -> T,
+    ) -> (T, Option<ExternalEventSeal>) {
+        if let Some(staged) = staged
+            && staged.chain == iroha_data_model::account::address::chain_discriminant()
+            && ExternalEventSeal::unscoped()
+            && staged.seal.retained.as_ref().is_some_and(|retained| {
+                retained.archive_limit == norito::core::max_archive_len()
+                    && retained.payloads.len() == events.len()
+            })
+        {
+            return (work(), Some(staged.seal));
+        }
+        ExternalEventSeal::prepare_during(events, pool, work)
+    }
 }
 
 /// One retained element: data by physical payload, time by value.
@@ -147,6 +259,18 @@ impl PartialEq for ExternalEventSeal {
 }
 
 impl ExternalEventSeal {
+    /// Neither worker dispatch nor acceptance may cross a caller's codec scope.
+    fn unscoped() -> bool {
+        norito::core::unmetered_encode_root()
+            && norito::core::effective_decode_flags().is_none()
+            && !norito::core::prepaid_validation_active()
+    }
+
+    /// Both scheduling points require the ordinary event worker's eligibility.
+    fn can_prepare(events: &[EventBox], pool: &rayon::ThreadPool) -> bool {
+        events.len() >= 256 && pool.current_num_threads() > 1 && Self::unscoped()
+    }
+
     /// Compute the ordered event digest alongside independent work on the State
     /// thread. Only immutable events cross threads. A worker miss is advisory:
     /// capture still reports the original first error at its ordinary position.
@@ -157,11 +281,7 @@ impl ExternalEventSeal {
     ) -> (T, Option<Self>) {
         use iroha_data_model::account::address::{ChainDiscriminantGuard, chain_discriminant};
 
-        let Some(pool) = pool.filter(|pool| {
-            events.len() >= 256
-                && pool.current_num_threads() > 1
-                && norito::core::unmetered_encode_root()
-        }) else {
+        let Some(pool) = pool.filter(|pool| Self::can_prepare(events, pool)) else {
             return (work(), None);
         };
         let profile = chain_discriminant();
@@ -170,7 +290,7 @@ impl ExternalEventSeal {
             let destination = &mut prepared;
             scope.spawn(move |_| {
                 let _profile = ChainDiscriminantGuard::enter(profile);
-                if norito::core::unmetered_encode_root()
+                if Self::unscoped()
                     && let Some(retained) = RetainedEventPayloads::retain(events)
                     && let Ok(digest) = hash_value(&PublicationEvents(events))
                 {
@@ -232,9 +352,14 @@ impl RetainedEventPayloads {
         for event in events {
             payloads.push(RetainedEvent::of(event)?);
         }
+        #[cfg(test)]
+        if PANIC_AFTER_RETENTION.get() {
+            std::panic::panic_any(193_u32);
+        }
         Some(Self {
             archive_limit: norito::core::max_archive_len(),
             payloads,
+            _early_credit: None,
         })
     }
 }
@@ -242,51 +367,59 @@ impl RetainedEventPayloads {
 /// Move-only comparison surface for one actual execution carrier.
 #[derive(Debug, PartialEq)]
 pub(in crate::state) struct FinalizedPublicationSurface {
+    /// Recomputed in order, including every fallible hash and journal check.
+    checks: PublicationChecks,
     chain_id: iroha_model_base::chain::ChainId,
+    runtime: SnapshotNexusRuntime,
+    runtime_preimage: Option<SnapshotNexusRuntime>,
+    world_dataspaces: DataSpaceCatalog,
+    previous_topology: Vec<PeerId>,
+    next_topology: Vec<PeerId>,
+    lane_catalog: LaneCatalog,
+    dataspaces: DataSpaceCatalog,
+    lane_config: iroha_config::parameters::actual::LaneConfig,
+    routing: LaneRoutingPolicy,
+    lane_incarnations: BTreeMap<LaneId, Hash>,
+    lane_lineage: BTreeMap<LaneId, LaneIncarnationLineage>,
+    lane_activation_heights: BTreeMap<LaneId, u64>,
+    sample_history: VecDeque<AutoscaleSampleRecord>,
+    axt_transitions: BTreeSet<DataSpaceId>,
+    fee_receipt_sources: BTreeSet<[u8; 32]>,
+}
+
+/// Values that need projection on each verification. Large ordinary value
+/// fields stay in the owning seal and are compared directly with the overlay.
+#[derive(Debug, PartialEq)]
+struct PublicationChecks {
     network_id: iroha_data_model::NetworkId,
     transactions: storage_transactions::TransactionsPublicationSurface,
     block_hashes: BlockHashSurface,
-    runtime: SnapshotNexusRuntime,
     native_execution_tip: Option<NativeExecutionTip>,
     #[expect(
         clippy::option_option,
         reason = "MV stores an optional native tip with an independent optional undo; unchanged, genesis absence, and a prior tip must remain distinct."
     )]
     native_execution_tip_preimage: Option<Option<NativeExecutionTip>>,
-    runtime_preimage: Option<SnapshotNexusRuntime>,
     state_journals: [mv::BlockPublicationIdentity; 4],
     state_preimages: [Option<Hash>; 2],
     lane_state: Hash,
     lane_state_seal: Option<Hash>,
     world: WorldPublicationDelta,
     world_journals: Vec<mv::BlockPublicationIdentity>,
-    world_dataspaces: DataSpaceCatalog,
     external_events: ExternalEventSeal,
     header: BlockHeader,
-    previous_topology: Vec<PeerId>,
-    next_topology: Vec<PeerId>,
     execution_policy: [u8; 32],
-    lane_catalog: LaneCatalog,
-    dataspaces: DataSpaceCatalog,
-    lane_config: iroha_config::parameters::actual::LaneConfig,
-    routing: LaneRoutingPolicy,
     last_autoscale_transition: u64,
-    lane_incarnations: BTreeMap<LaneId, Hash>,
-    lane_lineage: BTreeMap<LaneId, LaneIncarnationLineage>,
-    lane_activation_heights: BTreeMap<LaneId, u64>,
     manifests: [u8; 32],
     privacy: PrivacyOwnerIdentity,
     da_commitments: Option<(u64, Hash)>,
     da_pins: Option<(u64, Hash, Hash)>,
     lifecycle: Option<LifecycleSurface>,
-    sample_history: VecDeque<AutoscaleSampleRecord>,
     sample_history_dirty: bool,
     evaluated_fragment_count: Option<u64>,
     lifecycle_evaluated: bool,
     axt_counters: Hash,
-    axt_transitions: BTreeSet<DataSpaceId>,
     axt_ratchets_finalized: bool,
-    fee_receipt_sources: BTreeSet<[u8; 32]>,
     slash_observability: Hash,
     #[cfg(feature = "telemetry")]
     parliament_observability: Hash,
@@ -457,6 +590,89 @@ impl FinalizedPublicationSurface {
         reference: Option<&ExternalEventSeal>,
         prepared: Option<ExternalEventSeal>,
     ) -> Result<Self, String> {
+        Ok(Self {
+            checks: PublicationChecks::capture(block, reference, prepared)?,
+            chain_id: block.chain_id.clone(),
+            runtime: block.canonical_runtime.get().clone(),
+            runtime_preimage: block
+                .canonical_runtime
+                .touched_value()
+                .map(|value| value.before.clone()),
+            world_dataspaces: block.world.dataspace_catalog.clone(),
+            previous_topology: block.prev_commit_topology.get().clone(),
+            next_topology: block.commit_topology.get().clone(),
+            lane_catalog: block.nexus.lane_catalog.clone(),
+            dataspaces: block.nexus.dataspace_catalog.clone(),
+            lane_config: block.nexus.lane_config.clone(),
+            routing: block.nexus.routing_policy.clone(),
+            lane_incarnations: block.lane_incarnations.clone(),
+            lane_lineage: block.lane_incarnation_lineage.clone(),
+            lane_activation_heights: block.lane_incarnation_activation_heights.clone(),
+            sample_history: block.autoscale_sample_history.clone(),
+            axt_transitions: block.axt_authorization_transitioned.clone(),
+            fee_receipt_sources: block.pending_nexus_fee_receipt_source_ids.clone(),
+        })
+    }
+
+    /// Verify against this borrow of the live overlay. Complete every fallible
+    /// projection before reporting a difference, as in a second owned capture.
+    /// Exhaustive destructuring keeps a newly retained field from being omitted.
+    pub(in crate::state) fn verify(&self, block: &StateBlock<'_>) -> Result<(), String> {
+        let Self {
+            checks,
+            chain_id,
+            runtime,
+            runtime_preimage,
+            world_dataspaces,
+            previous_topology,
+            next_topology,
+            lane_catalog,
+            dataspaces,
+            lane_config,
+            routing,
+            lane_incarnations,
+            lane_lineage,
+            lane_activation_heights,
+            sample_history,
+            axt_transitions,
+            fee_receipt_sources,
+        } = self;
+        let live = PublicationChecks::capture(block, Some(&checks.external_events), None)?;
+        if checks == &live
+            && chain_id == &block.chain_id
+            && runtime == block.canonical_runtime.get()
+            && runtime_preimage.as_ref()
+                == block
+                    .canonical_runtime
+                    .touched_value()
+                    .map(|value| value.before)
+            && world_dataspaces == &block.world.dataspace_catalog
+            && previous_topology == block.prev_commit_topology.get()
+            && next_topology == block.commit_topology.get()
+            && lane_catalog == &block.nexus.lane_catalog
+            && dataspaces == &block.nexus.dataspace_catalog
+            && lane_config == &block.nexus.lane_config
+            && routing == &block.nexus.routing_policy
+            && lane_incarnations == &block.lane_incarnations
+            && lane_lineage == &block.lane_incarnation_lineage
+            && lane_activation_heights == &block.lane_incarnation_activation_heights
+            && sample_history == &block.autoscale_sample_history
+            && axt_transitions == &block.axt_authorization_transitioned
+            && fee_receipt_sources == &block.pending_nexus_fee_receipt_source_ids
+        {
+            return Ok(());
+        }
+        Err("finalized execution publication surface changed".into())
+    }
+}
+
+impl PublicationChecks {
+    /// Preserve the journal ownership checks, traversal and codec error order.
+    fn capture(
+        block: &StateBlock<'_>,
+        reference: Option<&ExternalEventSeal>,
+        prepared: Option<ExternalEventSeal>,
+    ) -> Result<Self, String> {
         let expected = block.state_ref;
         let mode = block.block_hashes.mode;
         if !block.transactions.belongs_to(&expected.transactions)
@@ -511,20 +727,14 @@ impl FinalizedPublicationSurface {
             })
             .transpose()?;
         Ok(Self {
-            chain_id: block.chain_id.clone(),
             network_id: block.network_id,
             transactions: block.transactions.publication_surface(),
             block_hashes: BlockHashSurface::capture(&block.block_hashes, &expected.block_hashes)?,
-            runtime: block.canonical_runtime.get().clone(),
             native_execution_tip: *block.native_execution_tip.get(),
             native_execution_tip_preimage: block
                 .native_execution_tip
                 .touched_value()
                 .map(|value| *value.before),
-            runtime_preimage: block
-                .canonical_runtime
-                .touched_value()
-                .map(|value| value.before.clone()),
             state_journals,
             state_preimages: [
                 block
@@ -548,20 +758,21 @@ impl FinalizedPublicationSurface {
             lane_state_seal: block.sumeragi_lane_state_seal,
             world: block.world.publication_state_delta()?,
             world_journals,
-            world_dataspaces: block.world.dataspace_catalog.clone(),
             external_events: match prepared {
                 Some(seal)
                     if reference.is_none()
-                        && norito::core::unmetered_encode_root()
+                        && ExternalEventSeal::unscoped()
                         && seal.hashed_same_payloads(&block.world.external_event_buf) =>
                 {
+                    #[cfg(test)]
+                    if seal.retained.as_ref().unwrap()._early_credit.is_some() {
+                        STAGED_EVENT_HITS.set(STAGED_EVENT_HITS.get() + 1);
+                    }
                     seal
                 }
                 _ => ExternalEventSeal::capture(block, reference)?,
             },
             header: block._curr_block,
-            previous_topology: block.prev_commit_topology.get().clone(),
-            next_topology: block.commit_topology.get().clone(),
             execution_policy: compute_execution_policy_digest_v1(
                 &block.chain_id,
                 &block.pipeline,
@@ -577,14 +788,7 @@ impl FinalizedPublicationSurface {
                 &block.settlement,
             )
             .map_err(|error| error.to_string())?,
-            lane_catalog: block.nexus.lane_catalog.clone(),
-            dataspaces: block.nexus.dataspace_catalog.clone(),
-            lane_config: block.nexus.lane_config.clone(),
-            routing: block.nexus.routing_policy.clone(),
             last_autoscale_transition: block.nexus.autoscale.last_transition_height,
-            lane_incarnations: block.lane_incarnations.clone(),
-            lane_lineage: block.lane_incarnation_lineage.clone(),
-            lane_activation_heights: block.lane_incarnation_activation_heights.clone(),
             manifests: block.lane_manifests.consensus_policy_digest(),
             privacy: PrivacyOwnerIdentity(block.lane_privacy_registry.clone()),
             da_commitments,
@@ -594,28 +798,17 @@ impl FinalizedPublicationSurface {
                 .as_ref()
                 .map(LifecycleSurface::capture)
                 .transpose()?,
-            sample_history: block.autoscale_sample_history.clone(),
             sample_history_dirty: block.autoscale_sample_history_dirty,
             evaluated_fragment_count: block.autoscale_evaluated_committed_fragment_count,
             lifecycle_evaluated: block.autoscale_lifecycle_evaluated,
             axt_counters: hash_value(&block.axt_next_handle_counters)?,
-            axt_transitions: block.axt_authorization_transitioned.clone(),
             axt_ratchets_finalized: block.axt_policy_transition_ratchets_finalized,
-            fee_receipt_sources: block.pending_nexus_fee_receipt_source_ids.clone(),
             slash_observability: slash_observability_hash(
                 &block.pending_public_lane_slash_observability,
             )?,
             #[cfg(feature = "telemetry")]
             parliament_observability: hash_value(&block.pending_parliament_telemetry_events)?,
         })
-    }
-
-    /// Reject any change to the original prepared journals or deferred effects.
-    pub(in crate::state) fn verify(&self, block: &StateBlock<'_>) -> Result<(), String> {
-        if *self != Self::capture_against(block, Some(&self.external_events), None)? {
-            return Err("finalized execution publication surface changed".into());
-        }
-        Ok(())
     }
 }
 
@@ -711,6 +904,60 @@ mod tests {
 
     fn header() -> BlockHeader {
         BlockHeader::new(std::num::NonZeroU64::MIN, None, None, 1, 0)
+    }
+
+    /// Compare the borrowed recheck with an independently owned recapture,
+    /// including a same-count key replacement and a new runtime undo.
+    #[test]
+    fn publication_recheck_borrows_live_collections_and_matches_owned_capture() {
+        let state = state();
+        let mut block = state.block(header());
+        for n in 0_u64..4096 {
+            let mut key = [0; 32];
+            key[..8].copy_from_slice(&n.to_le_bytes());
+            block.pending_nexus_fee_receipt_source_ids.insert(key);
+        }
+        let surface = FinalizedPublicationSurface::capture(&block).unwrap();
+        let owned = |block: &StateBlock<'_>| -> Result<(), String> {
+            let live = FinalizedPublicationSurface::capture_against(
+                block,
+                Some(&surface.checks.external_events),
+                None,
+            )?;
+            if live == surface {
+                Ok(())
+            } else {
+                Err("finalized execution publication surface changed".to_owned())
+            }
+        };
+        surface.verify(&block).unwrap();
+        owned(&block).unwrap();
+        let borrowed_count = crate::test_allocations::allocations_during(|| {
+            surface.verify(&block).unwrap();
+        });
+        let owned_count = crate::test_allocations::allocations_during(|| {
+            owned(&block).unwrap();
+        });
+        assert!(borrowed_count < owned_count);
+        assert!(block.pending_nexus_fee_receipt_source_ids.remove(&[0; 32]));
+        assert!(
+            block
+                .pending_nexus_fee_receipt_source_ids
+                .insert([0xff; 32])
+        );
+        assert_eq!(surface.verify(&block), owned(&block));
+        assert!(surface.verify(&block).is_err());
+        assert!(
+            block
+                .pending_nexus_fee_receipt_source_ids
+                .remove(&[0xff; 32])
+        );
+        assert!(block.pending_nexus_fee_receipt_source_ids.insert([0; 32]));
+        surface.verify(&block).unwrap();
+        let _ = block.canonical_runtime.get_mut();
+        assert_eq!(surface.verify(&block), owned(&block));
+        assert!(surface.verify(&block).is_err());
+        block.pending_nexus_fee_receipt_source_ids.clear();
     }
 
     #[test]
@@ -846,6 +1093,216 @@ mod tests {
         EXTERNAL_EVENT_DIGESTS.with(std::cell::Cell::get) - before
     }
 
+    /// A staged miss must not launch another worker outside the layout.
+    /// A seal prepared before entering that layout must also miss at the binder.
+    #[test]
+    fn guarded_event_capture_hashes_once_on_the_caller() {
+        use norito::core::{WireLayout, WireLayoutGuard};
+
+        let state = state();
+        let mut block = state.block(header());
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        block.world.external_event_buf = vec![data_event("guarded"); 256];
+        let scratch = iroha_allocation::AllocationBudget::new(256 * size_of::<RetainedEvent>());
+        for layout in [WireLayout::Compact, WireLayout::Dense] {
+            let (_, staged) = StagedEvents::with_credit(
+                &mut block,
+                Some(&pool),
+                |size| scratch.try_reserve_bytes(size).ok(),
+                |_| (),
+            );
+            assert!(staged.is_some());
+            let events = &block.world.external_event_buf;
+            let (_, earlier) = ExternalEventSeal::prepare_during(events, Some(&pool), || ());
+            assert!(earlier.is_some());
+            let expected = hash_value(events).unwrap();
+            let _layout = WireLayoutGuard::enter(layout);
+            assert!(norito::core::unmetered_encode_root());
+            let (_, prepared) = StagedEvents::at_capture(staged, events, Some(&pool), || ());
+            assert!(prepared.is_none());
+            assert_eq!(scratch.reserved_bytes(), 0);
+            for candidate in [prepared, earlier] {
+                assert_eq!(
+                    event_digests_during(|| {
+                        let surface =
+                            FinalizedPublicationSurface::capture_against(&block, None, candidate)
+                                .unwrap();
+                        assert_eq!(surface.checks.external_events.digest, expected);
+                    }),
+                    1
+                );
+            }
+        }
+    }
+
+    /// Compare the early cut with the original worker, including its physical
+    /// retention, a scratch refusal and same-value payload substitution.
+    #[test]
+    fn inventory_events_preserve_original_cut_charge_and_capture_fallback() {
+        let state = state();
+        let mut block = state.block(header());
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let mut events = vec![data_event("initial"); 257];
+        events[13] = time_event(19);
+        block.world.external_event_buf = events.clone();
+        let pointer = block.world.external_event_buf.as_ptr();
+        let bytes = events.len() * size_of::<RetainedEvent>();
+        let scratch = iroha_allocation::AllocationBudget::new(bytes);
+        let fund = |n| scratch.try_reserve_bytes(n).ok();
+        let expected = hash_value(&events).unwrap();
+        let (_, absent) = StagedEvents::with_credit(
+            &mut block,
+            None,
+            |_| panic!("no pool must not reserve"),
+            |state| assert_eq!(state.world.external_event_buf.as_ptr(), pointer),
+        );
+        assert!(absent.is_none());
+        let held = scratch.try_reserve_bytes(1).unwrap();
+        let (seen, early) = StagedEvents::with_credit(&mut block, Some(&pool), fund, |state| {
+            state.world.pending_external_events().as_ptr()
+        });
+        assert_eq!(seen, pointer);
+        assert!(early.is_none());
+        assert_eq!(scratch.reserved_bytes(), 1);
+        drop(held);
+        for replace in [false, true] {
+            let (result, early) =
+                StagedEvents::with_credit(&mut block, Some(&pool), fund, |state| {
+                    assert!(state.world.pending_external_events().is_empty());
+                    assert_eq!(scratch.reserved_bytes(), bytes);
+                    37
+                });
+            assert_eq!(result, 37);
+            assert!(early.is_some());
+            assert_eq!(block.world.external_event_buf.as_ptr(), pointer);
+            assert_eq!(scratch.reserved_bytes(), bytes);
+            if replace {
+                block.world.external_event_buf[0] = data_event("initial");
+            }
+            let before = STAGED_EVENT_HITS.get();
+            let (result, seal) = StagedEvents::at_capture(
+                early,
+                block.world.pending_external_events(),
+                Some(&pool),
+                || 41,
+            );
+            assert_eq!(result, 41);
+            assert_eq!(seal.as_ref().unwrap().digest, expected);
+            let encodings = EXTERNAL_EVENT_DIGESTS.get();
+            let surface = FinalizedPublicationSurface::capture_against(&block, None, seal).unwrap();
+            assert_eq!(STAGED_EVENT_HITS.get() - before, usize::from(!replace));
+            assert_eq!(
+                EXTERNAL_EVENT_DIGESTS.get() - encodings,
+                usize::from(replace)
+            );
+            assert_eq!(
+                surface,
+                FinalizedPublicationSurface::capture(&block).unwrap()
+            );
+            assert_eq!(scratch.reserved_bytes(), if replace { 0 } else { bytes });
+            drop(surface);
+            assert_eq!(scratch.reserved_bytes(), 0);
+        }
+        let (_, early) = StagedEvents::with_credit(&mut block, Some(&pool), fund, |_| ());
+        assert!(early.is_some());
+        block.world.external_event_buf[13] = time_event(20);
+        let (_, seal) = StagedEvents::at_capture(
+            early,
+            block.world.pending_external_events(),
+            Some(&pool),
+            || (),
+        );
+        let before = STAGED_EVENT_HITS.get();
+        let surface = FinalizedPublicationSurface::capture_against(&block, None, seal).unwrap();
+        assert_eq!(STAGED_EVENT_HITS.get(), before);
+        let digest = surface.checks.external_events.digest;
+        assert_ne!(digest, expected);
+        assert_eq!(digest, hash_value(&block.world.external_event_buf).unwrap());
+        assert_eq!(scratch.reserved_bytes(), 0);
+    }
+
+    /// The real inventory rejection latches its owner before returning.
+    /// Restoring the cut must leave that latch and the first error intact.
+    #[test]
+    fn poisoned_inventory_keeps_its_original_events_and_error() {
+        use crate::state::output_capacity::ExecutionOutputPlanState;
+
+        let state = state();
+        let mut block = state.block(header());
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        block.world.external_event_buf = vec![data_event("poison"); 256];
+        let original = block.world.external_event_buf.as_ptr();
+        let result = StagedEvents::during_inventory(&mut block, Some(&pool), |state| {
+            assert!(state.world.pending_external_events().is_empty());
+            state.execution_output_plan = Some(ExecutionOutputPlanState::Poisoned);
+            Err::<(), _>("original inventory error")
+        });
+        assert!(matches!(result, Err("original inventory error")));
+        assert!(matches!(
+            block.execution_output_plan,
+            Some(ExecutionOutputPlanState::Poisoned)
+        ));
+        assert_eq!(block.world.pending_external_events().as_ptr(), original);
+        assert_eq!(block.world.pending_external_events().len(), 256);
+    }
+
+    /// A refused or interrupted inventory cannot strand events or provisional
+    /// credit. The worker and caller must propagate the original panic payload.
+    #[test]
+    fn inventory_events_restore_on_refusal_and_both_unwinds_then_retry() {
+        let state = state();
+        let mut block = state.block(header());
+        block.world.external_event_buf = vec![data_event("retry"); 256];
+        let original = block.world.external_event_buf.as_ptr();
+        let expected = hash_value(&block.world.external_event_buf).unwrap();
+        let scratch = iroha_allocation::AllocationBudget::new(256 * size_of::<RetainedEvent>());
+        for fault in [193_u32, 194, 195, 0] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .start_handler(move |_| PANIC_AFTER_RETENTION.set(fault == 193))
+                .build()
+                .unwrap();
+            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let (result, early) = StagedEvents::with_credit(
+                    &mut block,
+                    Some(&pool),
+                    |n| scratch.try_reserve_bytes(n).ok(),
+                    |_| {
+                        if fault == 194 {
+                            std::panic::panic_any(fault);
+                        }
+                        if fault == 195 { Err(fault) } else { Ok(()) }
+                    },
+                );
+                result?;
+                Ok::<_, u32>(early.unwrap().seal.digest)
+            }));
+            match attempt {
+                Err(payload) => {
+                    assert!(matches!(fault, 193 | 194));
+                    assert_eq!(payload.downcast_ref::<u32>(), Some(&fault));
+                }
+                Ok(Err(error)) => assert_eq!((fault, error), (195, 195)),
+                Ok(Ok(hash)) => assert_eq!((fault, hash), (0, expected)),
+            }
+            assert_eq!(scratch.reserved_bytes(), 0);
+            assert_eq!(block.world.external_event_buf.as_ptr(), original);
+            assert_eq!(
+                hash_value(&block.world.external_event_buf).unwrap(),
+                expected
+            );
+        }
+    }
+
     #[test]
     fn event_hashes_preserve_bare_leaves_and_framed_elements_across_scratch_misses() {
         use crate::sumeragi::commitment::{event_commitment, small_event_bytes};
@@ -891,6 +1348,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Exercise the independent World root and the publication digest on the
+    /// same borrowed events. A retained buffer must detect even an equal
+    /// replacement, and the Merkle projection must preserve the odd right edge.
+    #[test]
+    fn concurrent_event_root_and_publication_require_the_same_ordered_payloads() {
+        use crate::sumeragi::commitment::{event_commitment, event_commitment_on_pool};
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let mut events = vec![data_event("first"); 2049];
+        events[1] = time_event(7);
+        events[2048] = data_event("last");
+        let (root, prepared) = ExternalEventSeal::prepare_during(&events, Some(&pool), || {
+            event_commitment_on_pool(&events, Some(&pool)).unwrap()
+        });
+        let prepared = prepared.unwrap();
+        assert!(prepared.hashed_same_payloads(&events));
+        assert_eq!(prepared.digest, hash_value(&events).unwrap());
+        assert_eq!(root, event_commitment(&events).unwrap());
+        norito::core::with_decode_limits_scope(norito::canonical_decode_limits(1 << 24), || {
+            assert!(!prepared.hashed_same_payloads(&events));
+        });
+        let original = events[0].clone();
+        events[0] = data_event("first");
+        assert!(!prepared.hashed_same_payloads(&events));
+        assert_eq!(root, event_commitment(&events).unwrap());
+        events[0] = original;
+        events.swap(1, 2048);
+        assert!(!prepared.hashed_same_payloads(&events));
+        assert_ne!(root, event_commitment(&events).unwrap());
     }
 
     #[test]
@@ -993,7 +1483,7 @@ mod tests {
         let original = block.world.external_event_buf.clone();
         let surface = FinalizedPublicationSurface::capture(&block).unwrap();
         assert_eq!(
-            surface.external_events.digest,
+            surface.checks.external_events.digest,
             hash_value(&block.world.external_event_buf).unwrap(),
             "the retained seal keeps the original digest"
         );
@@ -1056,11 +1546,11 @@ mod tests {
         // A comparison capture never becomes a reference seal.
         let comparison = FinalizedPublicationSurface::capture_against(
             &block,
-            Some(&surface.external_events),
+            Some(&surface.checks.external_events),
             None,
         )
         .unwrap();
-        assert!(comparison.external_events.retained.is_none());
+        assert!(comparison.checks.external_events.retained.is_none());
         assert_eq!(comparison, surface);
     }
 
@@ -1077,7 +1567,7 @@ mod tests {
             .into(),
         ];
         let surface = FinalizedPublicationSurface::capture(&block).unwrap();
-        assert!(surface.external_events.retained.is_none());
+        assert!(surface.checks.external_events.retained.is_none());
         assert_eq!(event_digests_during(|| surface.verify(&block).unwrap()), 1);
         // Empty buffers retain an empty identity and compare without encoding.
         block.world.external_event_buf.clear();

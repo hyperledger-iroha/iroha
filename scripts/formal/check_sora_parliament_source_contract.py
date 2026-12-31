@@ -3272,7 +3272,7 @@ def require_parliament_commit_publication(state: str) -> None:
     require_all(replay_path, replay, (
         "require_body_admission(block,&budget)?;",
         "returncompleted.acknowledge(block,qc,&budget,&mutencode);",
-        "matchself.prepare_with_origin(block,qc,CommitTelemetryOrigin::HistoricalReplay)?{Some(result)ifresult==qc.result=>{}",
+        "letprepared=self.prepare_with_origin(block,qc,CommitTelemetryOrigin::HistoricalReplay);self.retire_append_result();matchprepared?{Some(result)ifresult==qc.result=>{}",
         "self.commit(block,qc)?;",
         "ifletErr(error)=self.retire_completed_replay(block,qc){"
         "ifletPublicationError::RecoveryRequired(reason)=&error{"
@@ -6175,6 +6175,23 @@ def require_queue_signed_proposal_gas(executable: str, queue: str) -> None:
                     ));
                 }
             };
+        let block_gas_limit = state_access.block_gas_limit();
+        let bounded_by_its_signer = checked
+            .as_accepted()
+            .external()
+            .is_some_and(|signed| signed.instructions().requires_transaction_gas_limit());
+        if proposal_gas_cost > block_gas_limit && !bounded_by_its_signer {
+            return Err(Self::refused(
+                Error::NexusFeeAdmissionRejected {
+                    code: FeeRejectionCode::InvalidGasLimit,
+                    reason: format!(
+                        "the transaction needs {proposal_gas_cost} gas and a block holds \\
+                         {block_gas_limit}"
+                    ),
+                },
+                checked,
+            ));
+        }
         let enqueued_at_ms = self.validation_timestamp_ms(checked.as_accepted());
         let expires_at = self
             .expiry_deadline_with_enqueue_timestamp(checked.as_accepted(), Some(enqueued_at_ms));

@@ -222,6 +222,74 @@ fn sim_is_deterministic() {
     assert_eq!(tips(&a), tips(&b));
 }
 
+/// The intervals between first commits of heights 14 to 25, after three complete rotations.
+fn settled_intervals(world: &World) -> Vec<Millis> {
+    let chain = &world.oracle.refs[0];
+    let leaders: std::collections::BTreeSet<_> = (14_u64..=25)
+        .map(|height| chain[&height].header.proposer)
+        .collect();
+    assert_eq!(leaders.len(), 4);
+    (14_u64..=25)
+        .map(|height| chain[&height].at - chain[&(height - 1)].at)
+        .collect()
+}
+
+/// Signed block times in commit order, with their heights.
+fn signed_times(world: &World) -> Vec<(u64, u64)> {
+    let guard = world.clock_guard.as_ref().unwrap();
+    guard
+        .certified
+        .iter()
+        .map(|time| (time.height, time.t))
+        .collect()
+}
+
+/// Without a clock floor the rotating leaders charge their build time once (ML45). Members
+/// commit up to a few network delays apart, so the interval is near the cadence, not exact.
+#[test]
+fn det_l45_rotating_leaders_charge_build_time_once() {
+    let world =
+        run(scenarios::steady_cadence("L45", 45, (120, 120))).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        settled_intervals(&world)
+            .iter()
+            .all(|gap| (980..=1_020).contains(gap)),
+        "rotating leaders must charge their build time once"
+    );
+}
+
+/// F41 (§9.1): builds that differ by less than the guard of 1/32 of the cadence always wait
+/// finished at their clock floor. Signed times step by exactly the cadence and so do first
+/// commits. Every parent is applied long before its child's floor, so even a leader without
+/// observations signs exactly the floor.
+#[test]
+fn f41_early_builds_keep_the_exact_cadence() {
+    sweep("F41", scenarios::f41, |world| {
+        assert_eq!(settled_intervals(world), vec![1_000; 12]);
+        let times = signed_times(world);
+        assert!(times.len() > 25);
+        for pair in times.windows(2) {
+            assert_eq!(pair[1], (pair[0].0 + 1, pair[0].1 + 1_000));
+        }
+    });
+}
+
+/// Builds that vary far more than the guard may leave late, but the selection still precedes
+/// the floor, so they never move a signed time.
+#[test]
+fn early_builds_sign_every_floor_under_heavy_build_noise() {
+    for seed in seed_iter(default_seeds()) {
+        let mut scenario = scenarios::steady_cadence("heavy build noise", seed, (40, 400));
+        scenario.clock_guard = scenarios::f41(seed).clock_guard;
+        let world = run(scenario).unwrap_or_else(|e| panic!("{e}"));
+        let times = signed_times(&world);
+        assert!(times.len() > 14, "too few committed heights");
+        for pair in times.windows(2).skip(12) {
+            assert_eq!(pair[1], (pair[0].0 + 1, pair[0].1 + 1_000), "seed {seed}");
+        }
+    }
+}
+
 macro_rules! scenario_test {
     ($test:ident, $name:literal, $builder:path) => {
         #[test]

@@ -49,7 +49,7 @@ fn expected(bytes: &[u8]) -> Option<SccpNetworkV1> {
         }
     })
 }
-fn frame(payload: &[u8]) -> Vec<u8> {
+pub(in crate::light_client) fn frame(payload: &[u8]) -> Vec<u8> {
     {
         let mut bytes = norito::encode_canonical(&RawPayload(payload)).unwrap();
         // Raw copying emits no field-length operations, so supply the known compact layout.
@@ -61,7 +61,7 @@ fn assert_parity(bytes: &[u8]) {
     assert_eq!(keeper_network(bytes), expected(bytes));
 }
 
-fn fixtures() -> Vec<SccpLcAdvanceV1> {
+pub(in crate::light_client) fn fixtures() -> Vec<SccpLcAdvanceV1> {
     let capella = EthereumNativeCapellaExecutionHeaderV1 {
         parent_hash: [1; 32],
         fee_recipient: vec![2; 20],

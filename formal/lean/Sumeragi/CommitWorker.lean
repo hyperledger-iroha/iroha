@@ -113,6 +113,92 @@ theorem delivered_eq (jobs : List Turn) :
   | cons turn jobs ih =>
     cases openGate : turn.gateOpen <;> cases sent : turn.sent <;> simp [delivered,openGate,sent,ih]
 
+/-- What the executor thread puts on the driver's queue. The clock floor of the
+next block is a scheduling hint (specs/sumeragi.md §9.1) beside the replies. -/
+inductive Message where
+  | floor (height time : UInt64)
+  | completion (reply : Reply)
+  deriving DecidableEq, Repr
+
+def Message.reply? : Message → Option Reply
+  | .floor .. => none
+  | .completion reply => some reply
+
+/-- One pass of the worker loop. `floor` is the answer of `proposal_floor`, which
+has returned: none covers a missing or panicked answer. -/
+structure Pass extends Turn where
+  floor : Option UInt64
+  floorSent : Bool
+
+/-- `u64::saturating_add(1)`. -/
+def following (height : UInt64) : UInt64 := .ofNat (min (2^64-1) (height.toNat + 1))
+
+/-- Only a successful publication asks for the floor, for the height after its head. -/
+def Pass.hint (p : Pass) : Option Message :=
+  match p.op, p.toTurn.reply with
+  | .publish, .published _ => p.floor.map (.floor (following p.head.height))
+  | _, _ => none
+
+/-- The floor precedes the reply of the same pass. Either refused send ends the loop. -/
+def messages : List Pass → List Message
+  | [] => []
+  | pass :: rest =>
+    if pass.gateOpen then
+      let answer := if pass.sent then .completion pass.toTurn.reply :: messages rest else []
+      match pass.hint with
+      | none => answer
+      | some hint => if pass.floorSent then hint :: answer else []
+    else []
+
+/-- The hints change neither the replies nor their order. A closed queue refuses
+every later send, so a refused floor implies a refused reply (`closed`). -/
+theorem messages_replies (passes : List Pass)
+    (closed : ∀ p ∈ passes, p.floorSent = false → p.sent = false) :
+    (messages passes).filterMap Message.reply? = delivered (passes.map Pass.toTurn) := by
+  induction passes with
+  | nil => rfl
+  | cons pass rest ih =>
+    have later := ih fun p held => closed p (List.mem_cons_of_mem _ held)
+    have here := closed pass List.mem_cons_self
+    have silent : ∀ m, pass.hint = some m → m.reply? = none := by
+      intro m hint
+      unfold Pass.hint at hint
+      split at hint
+      · obtain ⟨_, _, rfl⟩ := Option.map_eq_some_iff.mp hint
+        rfl
+      · cases hint
+    simp only [messages, List.map_cons, delivered]
+    cases hint : pass.hint with
+    | none => cases pass.gateOpen <;> cases pass.sent <;> simp [Message.reply?, later]
+    | some m =>
+      have quiet := silent m hint
+      cases m with
+      | completion reply => cases quiet
+      | floor =>
+        revert here
+        cases pass.gateOpen <;> cases pass.sent <;> cases pass.floorSent <;>
+          simp [Message.reply?, later]
+
+/-- A floor is sent only after its own publication, for the following height. -/
+theorem hint_iff (p : Pass) (height time : UInt64) :
+    p.hint = some (.floor height time) ↔
+      p.op = .publish ∧ (∃ cfg, p.backend.publish p.head = .ok cfg) ∧
+      p.floor = some time ∧ height = following p.head.height := by
+  unfold Pass.hint
+  constructor
+  · intro sent
+    split at sent
+    · rename_i cfg op reply
+      obtain ⟨_, floor, same⟩ := Option.map_eq_some_iff.mp sent
+      injection same with high due
+      rw [Turn.reply, op] at reply
+      exact ⟨op, ⟨cfg, (published_iff ..).mp reply⟩, due ▸ floor, high.symm⟩
+    · cases sent
+  · rintro ⟨op, ⟨cfg, ok⟩, floor, rfl⟩
+    have reply : p.toTurn.reply = .published cfg := by
+      rw [Turn.reply, op]; exact (published_iff ..).mpr ok
+    simp [op, reply, floor]
+
 private theorem failedAppend {first : Backend} {h : Head} (failed : first.append h ≠ .stored) :
     ∃ refusal, run first h .append = .appended false refusal := by
   cases outcome : first.append h <;> simp_all [run]
@@ -190,8 +276,57 @@ private def retryControl : Prop :=
 
 example : retryControl := by unfold retryControl; decide +kernel
 
+/-- A floor follows the append reply and precedes the reply of its publication. An
+unanswered floor or a refused publication sends none, and a closed queue ends the loop. -/
+private def floorControl : Prop :=
+  let qc : VotePool.QC := ⟨⟨.commit,3,8,9,2,⟨41,52⟩⟩,[0,2,3],71⟩
+  let h : Head := ⟨9,101,202,qc⟩
+  let ready : Backend := ⟨fun _ => .ok (some 52),fun _ => .stored,fun _ => .ok 3⟩
+  let busy := {ready with publish := fun _ => .retryable}
+  let pass := fun backend op floor sent => (⟨⟨h,op,true,sent,backend⟩,floor,sent⟩ : Pass)
+  messages [pass ready .append (some 77) true,pass ready .publish (some 77) true] =
+    [.completion (.appended true none),.floor 10 77,.completion (.published 3)] ∧
+  messages [pass ready .publish none true] = [.completion (.published 3)] ∧
+  messages [pass busy .publish (some 77) true] = [.completion (.retry .publish none)] ∧
+  messages [pass ready .publish (some 77) false,pass ready .prepare none true] = []
+
+example : floorControl := by unfold floorControl; decide +kernel
+
+/-- The poll moves every operation unchanged to the worker. Its branch for a build
+only corrects the pacing estimate, and no operation of a FIFO head is a build. The
+kernel keeps a floor for the next build and changes no head, phase or cursor. -/
 def rustRules : List (String × String) := [
-  ("commitWorkerPoll", "if let Some(op) = self.exec.next(now) { ops.push(Op::Exec(op)); }"),
+  ("commitWorkerPoll", "if let Some(op) = self.exec.next(now) {
+    if let ExecOp::Build { height, .. } = &op
+    && let Some(waited) = self.exec.end_build_pause(now, *height)
+    {
+    self.core.exclude_build_wait(*height, waited);
+    }
+    ops.push(Op::Exec(op));
+    }"),
+  ("commitWorkerFloor", "Completion::ProposalFloor { height, at } => {
+    self.exec.aim_build(height, at);
+    self.core.aim_proposal(now, height, at);
+    }"),
+  ("commitWorkerAim", "pub fn aim_build(&mut self, height: u64, floor: Millis) {
+    self.proposal_floor = Some((height, floor));
+    self.build_pause = None;
+    }"),
+  ("commitWorkerHint", "fn proposal_floor<E: Executor>(
+    executor: &mut E,
+    clock: &dyn Clock,
+    applied: u64,
+    ) -> Option<Completion> {
+    let wait = catch_unwind(AssertUnwindSafe(|| executor.time_to_next_block()))
+    .ok()
+    .flatten()?;
+    let margin = if wait.is_zero() { 0 } else { 2 };
+    let wait = u64::try_from(wait.as_millis()).unwrap_or(Millis::MAX);
+    Some(Completion::ProposalFloor {
+    height: applied.saturating_add(1),
+    at: clock.now().saturating_add(wait).saturating_add(margin),
+    })
+    }"),
   ("commitWorkerSend", "Op::Exec(op) => self.exec.send(op).map_err(|_| Worker::Exec)?,"),
   ("commitWorkerCollect", "self.collect();"),
   ("commitWorkerPrepare", "ExecOp::Prepare(commit) => ExecDone::Prepared(
@@ -251,7 +386,19 @@ def rustRules : List (String × String) := [
     let Some(_operation) = gate.enter() else {
     break;
     };
+    let applies = match &op {
+    ExecOp::Commit(commit) => Some(commit.block.header().height),
+    _ => None,
+    };
     let done = run_exec(&mut executor, &*blocks, op);
+    if let Some(height) = applies
+    && matches!(done, ExecDone::Committed(Ok(_)))
+    && let Some(floor) =
+    proposal_floor(&mut executor, &*clock, height)
+    && tx.send(Input::Done(floor)).is_err()
+    {
+    break;
+    }
     if tx.send(Input::Done(Completion::Exec(done))).is_err() {
     break;
     }

@@ -213,6 +213,8 @@ pub struct Replica {
     build_source: Option<crate::api::ControlWitnessContext>,
     /// Completed original payload retained while a regressed wall clock catches up.
     completed_build: Option<(u64, crate::availability::PayloadBytes)>,
+    /// Payload finished ahead of its clock floor, reused by every request of the same source.
+    held_build: Option<clock_guard::HeldBuild>,
     /// Original fresh authored body withheld immediately before proposal signing.
     authored_clock: Option<(u64, AvailableBody)>,
 }
@@ -239,6 +241,13 @@ enum Ev {
         r: usize,
         epoch: u64,
         req: u64,
+        floor: u64,
+    },
+    /// The application learned the wall time from which `height` may be created.
+    ProposalFloor {
+        r: usize,
+        epoch: u64,
+        height: u64,
         floor: u64,
     },
     Arrive {
@@ -591,6 +600,7 @@ impl World {
                     build_request: None,
                     build_source: None,
                     completed_build: None,
+                    held_build: None,
                     authored_clock: None,
                 };
                 machine.replicas[i] = Some(replicas.len());
@@ -835,6 +845,16 @@ impl World {
             } => {
                 if self.alive(r, epoch) {
                     self.clock_payload_ready(r, req, floor);
+                }
+            }
+            Ev::ProposalFloor {
+                r,
+                epoch,
+                height,
+                floor,
+            } => {
+                if self.alive(r, epoch) {
+                    self.proposal_floor_known(r, height, floor);
                 }
             }
             Ev::Arrive { r, from, msg } => self.arrive(r, from, &msg),
@@ -1826,6 +1846,7 @@ impl World {
             rep.txs.remove(&id);
         }
         let config = self.instances[inst].applied_config(height);
+        self.schedule_proposal_floor(r, block, at);
         self.schedule(
             at,
             Ev::Local {
@@ -2022,12 +2043,18 @@ impl World {
         self.replicas[r].completed_build = None;
         self.replicas[r].authored_clock = None;
         self.replicas[r].clock_ready = None;
+        if self.reuse_held_build(r, req, at) {
+            return;
+        }
+        let early = self.builds_early(r);
         let floor = self.builder_clock_floor(r, height, &payload);
         let wait = !payload.is_empty()
             && self.clock_guard.is_some()
             && !self.machines[m].byz
             && !cfg!(sumeragi_mutation = "MS68")
-            && floor.is_none_or(|floor| self.wall_ms(m) < i64::try_from(floor).unwrap_or(i64::MAX));
+            && floor.is_none_or(|floor| {
+                !early && self.wall_ms(m) < i64::try_from(floor).unwrap_or(i64::MAX)
+            });
         if wait {
             let floor = floor.unwrap_or_else(|| {
                 u64::try_from(self.wall_ms(m))
@@ -2496,6 +2523,7 @@ impl World {
             rep.build_request = None;
             rep.build_source = None;
             rep.completed_build = None;
+            rep.held_build = None;
             rep.authored_clock = None;
             self.ready[r] = Millis::MAX;
         }
@@ -2617,6 +2645,7 @@ impl World {
                     rep.build_request = None;
                     rep.build_source = None;
                     rep.completed_build = None;
+                    rep.held_build = None;
                     rep.authored_clock = None;
                     rep.applied = rep.store.last().map_or_else(
                         || {

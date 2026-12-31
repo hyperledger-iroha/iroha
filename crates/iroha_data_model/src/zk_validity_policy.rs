@@ -1171,9 +1171,9 @@ mod tests {
 
     #[test]
     fn taira_genesis_template_carries_a_valid_policy() {
-        // The tracked Taira deployment sets its two non-default confidential
-        // limits as chain policy in its genesis template, not in node
-        // configuration.
+        // The tracked Taira deployment sets its non-default limits as chain
+        // policy in its genesis template, not in node configuration: two
+        // confidential ones, and more bridge proofs in a block.
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../configs/soranexus/taira/genesis.template.json");
         let text = std::fs::read_to_string(&path).expect("the Taira genesis template is tracked");
@@ -1195,9 +1195,11 @@ mod tests {
             .expect("the template policy is a valid V1 policy");
         assert_eq!(policy.confidential.max_proof_size_bytes, 8 * 1024 * 1024);
         assert_eq!(policy.confidential.max_proof_bytes_block, 16 * 1024 * 1024);
+        assert_eq!(policy.sccp.max_proofs_per_block, 16);
         assert_eq!(
             policy.differing_fields(&ZkValidityPolicyV1::protocol_default()),
             [
+                "sccp.max_proofs_per_block",
                 "confidential.max_proof_size_bytes",
                 "confidential.max_proof_bytes_block"
             ],

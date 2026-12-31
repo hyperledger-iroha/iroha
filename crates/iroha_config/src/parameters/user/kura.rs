@@ -26,6 +26,12 @@ pub struct Kura {
         default = "defaults::kura::BLOCKS_IN_MEMORY"
     )]
     pub blocks_in_memory: NonZeroUsize,
+    /// Total bytes charged for the decoded blocks that Kura keeps in memory.
+    /// The oldest persisted blocks leave first once this or the count is exceeded.
+    /// This limit never evicts genesis or the two newest blocks. Zero is invalid,
+    /// and there is no environment override.
+    #[config(default = "defaults::kura::RESIDENT_BLOCK_BYTES")]
+    pub resident_block_bytes: Bytes,
     /// Total fixed native checkpoint slots in a separate node-cache allocation pool.
     /// This optional off-chain cache cannot borrow query or consensus memory.
     #[config(default = "defaults::kura::HISTORY_CHECKPOINT_CACHE_CAPACITY")]
@@ -34,7 +40,8 @@ pub struct Kura {
     /// Zero is invalid; this policy has no environment override.
     #[config(default = "defaults::kura::BLOCK_HASH_HISTORY_BYTES")]
     pub block_hash_history_bytes: Bytes,
-    /// Finite requested-allocation limit for State's transaction-membership generations.
+    /// Finite requested-allocation limit for State's transaction-membership history, which
+    /// keeps 32 to 36 bytes for each committed hash. A block that no longer fits is deferred.
     /// Zero is invalid; this policy has no environment override.
     #[config(default = "defaults::kura::TRANSACTION_HISTORY_BYTES")]
     pub transaction_history_bytes: Bytes,
@@ -65,6 +72,7 @@ impl Kura {
             max_disk_usage_bytes,
             native_context_archive_max_bytes,
             blocks_in_memory,
+            resident_block_bytes,
             history_checkpoint_cache_capacity,
             block_hash_history_bytes,
             transaction_history_bytes,
@@ -83,6 +91,12 @@ impl Kura {
             emitter.emit(Report::new(ParseError::InvalidKuraConfig).attach(
                 "kura.history_checkpoint_cache_capacity must not exceed 65536 native slots",
             ));
+        }
+        if resident_block_bytes.get() == 0 || usize::try_from(resident_block_bytes.get()).is_err() {
+            emitter
+                .emit(Report::new(ParseError::InvalidKuraConfig).attach(
+                    "kura.resident_block_bytes must be nonzero and representable as usize",
+                ));
         }
         if block_hash_history_bytes.get() == 0
             || usize::try_from(block_hash_history_bytes.get()).is_err()
@@ -112,6 +126,7 @@ impl Kura {
             max_disk_usage_bytes,
             native_context_archive_max_bytes,
             blocks_in_memory,
+            resident_block_bytes,
             history_checkpoint_cache_capacity,
             block_hash_history_bytes,
             transaction_history_bytes,

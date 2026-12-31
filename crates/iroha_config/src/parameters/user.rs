@@ -8234,6 +8234,32 @@ pub struct Queue {
     /// Node-local bounds of the partition of signerless anonymous ballots.
     #[config(nested)]
     pub anonymous_ballots: QueueAnonymousBallots,
+    /// Node-local pacing of fee-exempt SCCP proof checks.
+    #[config(nested)]
+    pub sccp_proofs: QueueSccpProofs,
+}
+/// User-level pacing of the proof checks that fee-exempt SCCP transactions cause at admission.
+#[derive(Debug, Clone, Copy, ReadConfig)]
+pub struct QueueSccpProofs {
+    /// Most submission sources tracked at once.
+    #[config(default = "defaults::queue::SCCP_PROOF_TRACKED_SOURCES")]
+    pub tracked_sources: NonZeroUsize,
+    /// Work one source may cause per second, in Ethereum light-client updates.
+    #[config(default = "defaults::queue::SCCP_PROOF_VERIFICATION_RATE_PER_SEC")]
+    pub verification_rate_per_sec: NonZeroU32,
+    /// Work an idle source may cause at once, in Ethereum light-client updates.
+    #[config(default = "defaults::queue::SCCP_PROOF_VERIFICATION_BURST")]
+    pub verification_burst: NonZeroU32,
+}
+impl QueueSccpProofs {
+    /// Convert this user configuration into the runtime representation.
+    pub fn parse(self) -> actual::QueueSccpProofs {
+        actual::QueueSccpProofs {
+            tracked_sources: self.tracked_sources,
+            verification_rate_per_sec: self.verification_rate_per_sec,
+            verification_burst: self.verification_burst,
+        }
+    }
 }
 /// User-level bounds of the queue's partition of signerless anonymous ballots.
 #[derive(Debug, Clone, Copy, ReadConfig)]
@@ -8278,6 +8304,7 @@ impl Queue {
             expired_cull_interval_ms: expired_cull_interval,
             expired_cull_batch,
             anonymous_ballots,
+            sccp_proofs,
         } = self;
         actual::Queue {
             capacity,
@@ -8287,6 +8314,7 @@ impl Queue {
             expired_cull_interval: expired_cull_interval.0,
             expired_cull_batch,
             anonymous_ballots: anonymous_ballots.parse(),
+            sccp_proofs: sccp_proofs.parse(),
         }
     }
 }

@@ -107,6 +107,56 @@ fn seed_current_capture_outside_stale_overlay(seed: u8) {
     witness.fastpq_transcripts.extend(transcripts);
 }
 
+/// A run of transcripts leaves the same witness as single appends. It keeps the
+/// overlay plain, while any read, write or replacement does not.
+#[test]
+fn transcript_runs_match_single_appends_and_keep_the_overlay_plain() {
+    let _guard = exec_witness_guard();
+    // One key repeats, so the order inside its bundle is visible.
+    let rows: Vec<_> = [5, 6, 5, 7].into_iter().map(transcript).collect();
+    let captured = [false, true].map(|run| {
+        start_block();
+        let overlay = begin_exec_witness_overlay();
+        assert!(overlay.holds_only_transcripts());
+        if run {
+            record_fastpq_transcripts(rows.clone());
+        } else {
+            rows.iter().for_each(record_fastpq_transcript);
+        }
+        assert!(overlay.holds_only_transcripts());
+        overlay.commit();
+        drain_exec_witness_checked(|_| Ok(())).unwrap()
+    });
+    assert_eq!(captured[0], captured[1]);
+    assert_eq!(captured[1].fastpq_transcripts.len(), 3);
+
+    start_block();
+    let outer = begin_exec_witness_overlay();
+    let edits: [fn(); 4] = [
+        || {
+            with_active_slot(|witness| {
+                witness.reads.insert(vec![1], vec![1]);
+            })
+        },
+        || {
+            with_active_slot(|witness| {
+                witness.writes.insert(vec![1], vec![1]);
+            })
+        },
+        || synchronize_fastpq_transcripts(&transcript_map(1)),
+        || synchronize_fastpq_transcripts(&BTreeMap::new()),
+    ];
+    for edit in edits {
+        let inner = begin_exec_witness_overlay();
+        // Only the innermost overlay can answer for its own frame.
+        assert!(!outer.holds_only_transcripts());
+        edit();
+        assert!(!inner.holds_only_transcripts());
+        drop(inner);
+        assert!(outer.holds_only_transcripts());
+    }
+}
+
 #[test]
 fn stale_overlay_cannot_append_replace_or_clear_restarted_capture() {
     let _guard = exec_witness_guard();

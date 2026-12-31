@@ -80,6 +80,18 @@ structure ResultCommitment where
   identity : ExecutedIdentity
   deriving DecidableEq, Repr
 
+/-- Verdicts for the ordered entrypoint root and the routing bundle on the
+actual payload. Only unmerged external entries have stable inputs for reuse. -/
+structure InputChecks where
+  rootOk : Bool
+  contextOk : Bool
+  unmerged : Bool
+  externalOnly : Bool
+  deriving DecidableEq, Repr
+
+/-- Both header fields must match, including absent fields. -/
+def InputChecks.ok (i : InputChecks) : Bool := i.rootOk && i.contextOk
+
 /-- `wire` is the complete canonical stored frame. The executed-wire identity in
 the result commitment and the original proposal are separate projections.
 The validation inputs summarize proposal validation, output structure, the
@@ -95,7 +107,8 @@ structure Frame where
   pool : Option Nat
   hasResults : Bool
   cert : Option Certificate
-  proposalCommitmentsOk : Bool
+  inputs : InputChecks
+  auxiliaryOk : Bool
   outputStructureOk : Bool
   outputNodesOk : Bool
   timestampMs : Nat
@@ -106,8 +119,115 @@ structure Frame where
   fastComparison : Bool
   deriving DecidableEq, Repr
 
+/-- The full proposal verdict includes DA, pins, policies, NPoS and beacon. -/
+def Frame.proposalCommitmentsOk (f : Frame) : Bool := f.inputs.ok && f.auxiliaryOk
+
+/-- The two header claims checked against the entrypoints and routing bundle, and the
+values a full traversal of that payload computes. `none` is an absent field or bundle. -/
+structure InputReaders where
+  headerRoot : Frame → Option Nat
+  headerContext : Frame → Option Nat
+  root : Frame → Option Nat
+  context : Frame → Option Nat
+
+/-- The original comparison in `validate_proposal_commitments`. -/
+def InputReaders.ok (r : InputReaders) (f : Frame) : Bool :=
+  r.headerRoot f == r.root f && r.headerContext f == r.context f
+
+/-- The private cells of an exclusive proposal owner. Each keeps the first result of the
+original traversal of the borrowed graph. That graph cannot change before the
+installation consumes its owner, so a filled cell still has the value of `owner`. -/
+structure Computed (r : InputReaders) where
+  owner : Frame
+  root : Option (Option Nat)
+  context : Option Nat
+  rootExact : ∀ x, root = some x → x = r.root owner
+  contextExact : ∀ x, context = some x → r.context owner = some x
+
+/-- `validate_proposal_commitments_with`. Only two filled cells of this same borrow count,
+and each read asks for a root compact codec. Every other call traverses the payload. -/
+def inputVerdict (r : InputReaders) (f : Frame) (cells : Option (Computed r))
+    (reusable : Bool) : Bool :=
+  let active := cells.filter fun c =>
+    (c.context.isSome && c.root.isSome) && c.owner == f && reusable
+  let root := (active.bind Computed.root).getD (r.root f)
+  let context := (r.context f).map ((active.bind Computed.context).getD ·)
+  r.headerRoot f == root && r.headerContext f == context
+
+/-- Reuse cannot change the verdict. In particular `validate_proposal_commitments` offers
+no cells, and both setters keep the comparison that `checkedInstall` requires. -/
+theorem inputVerdict_exact (r : InputReaders) (f : Frame) (cells : Option (Computed r))
+    (reusable : Bool) : inputVerdict r f cells reusable = r.ok f := by
+  unfold inputVerdict InputReaders.ok
+  cases cells with
+  | none => cases r.context f <;> simp
+  | some c =>
+    by_cases hit : ((c.context.isSome && c.root.isSome) && c.owner == f && reusable) = true
+    · simp only [Bool.and_eq_true, beq_iff_eq, Option.isSome_iff_exists] at hit
+      obtain ⟨⟨⟨⟨context, held⟩, ⟨root, filled⟩⟩, rfl⟩, rfl⟩ := hit
+      simp [Option.filter, held, filled, c.rootExact _ filled, c.contextExact _ held]
+    · cases r.context f <;> simp [Option.filter, hit]
+
 /-- The complete output verdict checks actual row structure and all cached output nodes. -/
 def Frame.outputMerkleOk (f : Frame) : Bool := f.outputStructureOk && f.outputNodesOk
+
+namespace SealBound
+
+/-- `ValidBlock::measured_execution_wire` applies the current cap and both codec
+meters. A missing measurement always goes through the original verifier. -/
+def fromValid (cap : Nat) (metered : Bool) (saved : Option (Nat × Nat)) : Option (Nat × Nat) :=
+  saved.bind fun x => if x.1 ≤ cap ∧ metered = false then some x else none
+
+end SealBound
+
+/-- The exclusive ValidBlock owner before certification. The optional field is
+the attachment from State, distinct from the identity returned by verification.
+The proof records the two checks performed before either setter can attach. -/
+structure Attachment (f : Frame) where
+  saved : Option (Nat × Nat)
+  checked : ∀ x, saved = some x → f.inputs.ok = true
+
+/-- Both the ordinary and staged setters call OutputProposal.checked before
+installation. The caller supplies the result of the remaining setter checks
+and the optional retained measurement (SealBound.retainWire). -/
+def checkedInstall (f : Frame) (accepted : Bool) (saved : Option (Nat × Nat)) :
+    Option (Attachment f) :=
+  if h : f.proposalCommitmentsOk = true then
+    have both : f.inputs.ok = true ∧ f.auxiliaryOk = true := by
+      simpa only [Frame.proposalCommitmentsOk, Bool.and_eq_true] using h
+    if accepted then some ⟨saved, fun _ _ => both.1⟩ else none
+  else none
+
+/-- Neither a staged hit nor a typed retry can publish an unchecked attachment. -/
+theorem checkedInstall_iff (f : Frame) (accepted : Bool) (saved : Option (Nat × Nat)) :
+    (checkedInstall f accepted saved).isSome = true ↔
+      f.proposalCommitmentsOk = true ∧ accepted = true := by
+  unfold checkedInstall
+  split <;> cases accepted <;> simp_all
+
+/-- Clone, mutable access (including a rolled-back write) and receipt of
+another graph start with no attachment, even when all wire bytes agree. -/
+def invalidated (f : Frame) : Attachment f := ⟨none, by simp⟩
+
+/-- The second lookup at certification must still return the witness value. -/
+def Attachment.original {f : Frame} (a : Attachment f) (cap : Nat) (metered : Bool)
+    (value : Nat × Nat) : Bool :=
+  (SealBound.fromValid cap metered a.saved).any (· == value)
+
+theorem Attachment.original_iff {f : Frame} (a : Attachment f) (cap : Nat) (metered : Bool)
+    (value : Nat × Nat) :
+    a.original cap metered value = true ↔
+      a.saved = some value ∧ value.1 ≤ cap ∧ metered = false := by
+  cases e : a.saved with
+  | none => simp [original, SealBound.fromValid, e]
+  | some x =>
+    by_cases bound : x.1 ≤ cap ∧ metered = false
+    · simp [original, SealBound.fromValid, e, bound] <;> grind
+    · simp [original, SealBound.fromValid, e, bound] <;> grind
+
+/-- A successful remeasurement cannot restore lost input evidence. -/
+@[simp] theorem invalidated_original (f : Frame) (cap : Nat) (metered : Bool) (value : Nat × Nat) :
+    (invalidated f).original cap metered value = false := rfl
 
 /-- A measurement obtained during successful witness verification, by the complete
 validation or the seal-bound route (`SealBound.verifyWitness_nodes` supplies `nodes`).
@@ -118,6 +238,8 @@ structure PreparedIdentity where
   measured : Nat × Nat
   exact : owner.wireIdentity = some measured
   nodes : owner.outputNodesOk = true
+  originalInputs : Bool
+  checkedInputs : originalInputs = true → owner.inputs.ok = true
 
 /-- Attaching only the certificate preserves the certificate-free projection
 and the checked output tree. -/
@@ -126,12 +248,91 @@ def PreparedIdentity.afterCertificate (before certified : Frame) (value : Nat ×
     (preserved : certified.wireIdentity = before.wireIdentity)
     (nodes : before.outputNodesOk = true)
     (nodesPreserved : certified.outputNodesOk = before.outputNodesOk) : PreparedIdentity :=
-  ⟨certified, value, preserved.trans measured, nodesPreserved.trans nodes⟩
+  ⟨certified, value, preserved.trans measured, nodesPreserved.trans nodes, false, by simp⟩
+
+/-- Certificate-only move into the reserved shared allocation. The stored
+frame changes, while the payload, executed projection and nodes stay put. -/
+def Frame.freeze (before : Frame) (id : Nat) (wire : Bytes) (cert : Certificate) : Frame :=
+  {before with id, wire, cert := some cert}
+
+/-- Snapshot the attachment before the certificate write clears it. Only
+that snapshot can supplement the verifier's measurement and node proof. -/
+def certify (before : Frame) (a : Attachment before) (cap : Nat) (metered : Bool)
+    (value : Nat × Nat) (measured : before.wireIdentity = some value)
+    (nodes : before.outputNodesOk = true) (id : Nat) (wire : Bytes) (cert : Certificate) :
+    PreparedIdentity :=
+  let base := PreparedIdentity.afterCertificate before (before.freeze id wire cert)
+    value measured rfl nodes rfl
+  {base with
+    originalInputs := a.original cap metered value
+    checkedInputs := fun h => a.checked value ((a.original_iff ..).mp h).1}
+
+/-- Remeasuring a clone or a mutated owner still supplies the independently
+checked measurement, and never the stronger original-input bit. -/
+theorem certify_invalidated (before : Frame) (cap : Nat) (metered : Bool)
+    (value : Nat × Nat) (measured : before.wireIdentity = some value)
+    (nodes : before.outputNodesOk = true) (id : Nat) (wire : Bytes) (cert : Certificate) :
+    let p := certify before (invalidated before) cap metered value measured nodes id wire cert
+    p.measured = value ∧ p.originalInputs = false := ⟨rfl, rfl⟩
 
 /-- Eligibility requires inactive codec meters and sufficient archive space.
 Frame equality includes the immutable shared allocation identity. -/
 private def usePrepared (f : Frame) (p : PreparedIdentity) (eligible : Bool) : Bool :=
   eligible && p.owner == f
+
+/-- Additional codec conditions for the partial structural validator. The
+wire check already guards the current archive cap and the two work meters. -/
+structure InputScope where
+  atRoot : Bool := true
+  layoutGuard : Bool := false
+  prepaid : Bool := false
+
+/-- PreparedWireIdentity.for_append followed by the data model's own guard. -/
+def skipInputs (f : Frame) (prepared : Option PreparedIdentity) (eligible : Bool)
+    (scope : InputScope) : Bool :=
+  prepared.any (fun p => usePrepared f p eligible && p.originalInputs) &&
+    scope.atRoot && !scope.layoutGuard && !scope.prepaid &&
+    f.inputs.unmerged && f.inputs.externalOnly
+
+/-- Characterize every hit independently of whether the full checks succeed. -/
+theorem skipInputs_iff (f : Frame) (prepared : Option PreparedIdentity) (eligible : Bool)
+    (scope : InputScope) :
+    skipInputs f prepared eligible scope = true ↔
+      (∃ p, prepared = some p ∧ p.owner = f ∧ p.originalInputs = true) ∧
+      eligible = true ∧ scope.atRoot = true ∧ scope.layoutGuard = false ∧
+      scope.prepaid = false ∧ f.inputs.unmerged = true ∧ f.inputs.externalOnly = true := by
+  cases prepared <;> simp [skipInputs, usePrepared, and_assoc, and_left_comm, and_comm]
+
+/-- From the exclusive attachment through both lookups. In particular a
+different shared allocation, invalidation, a stale value, or a meter at
+either lookup forces the input traversal even if the witness succeeded. -/
+theorem certify_skipInputs_iff (before current : Frame) (a : Attachment before)
+    (cap : Nat) (metered : Bool) (value : Nat × Nat)
+    (measured : before.wireIdentity = some value) (nodes : before.outputNodesOk = true)
+    (id : Nat) (wire : Bytes) (cert : Certificate) (eligible : Bool) (scope : InputScope) :
+    skipInputs current (some (certify before a cap metered value measured nodes id wire cert))
+      eligible scope = true ↔
+      (before.freeze id wire cert = current ∧ a.saved = some value ∧ value.1 ≤ cap ∧
+        metered = false) ∧ eligible = true ∧ scope.atRoot = true ∧
+      scope.layoutGuard = false ∧ scope.prepaid = false ∧ current.inputs.unmerged = true ∧
+      current.inputs.externalOnly = true := by
+  simp [skipInputs_iff, certify, PreparedIdentity.afterCertificate, Attachment.original_iff]
+
+/-- The auxiliary commitments are always live, including for retained inputs. -/
+def appendCommitments (f : Frame) (prepared : Option PreparedIdentity) (eligible : Bool)
+    (scope : InputScope) : Bool :=
+  if skipInputs f prepared eligible scope then f.auxiliaryOk else f.proposalCommitmentsOk
+
+@[simp] theorem appendCommitments_exact (f : Frame) (prepared : Option PreparedIdentity)
+    (eligible : Bool) (scope : InputScope) :
+    appendCommitments f prepared eligible scope = f.proposalCommitmentsOk := by
+  unfold appendCommitments
+  split
+  · rename_i hit
+    obtain ⟨⟨p, _, same, original⟩, _⟩ := (skipInputs_iff ..).mp hit
+    subst f
+    simp [Frame.proposalCommitmentsOk, p.checkedInputs original]
+  · rfl
 
 def appendIdentity (f : Frame) (prepared : Option PreparedIdentity) (eligible : Bool) :=
   match prepared with
@@ -180,6 +381,8 @@ def appendOutputMerkle (f : Frame) (prepared : Option PreparedIdentity) (eligibl
 
 /-- The index borrows the staged graph and its preparation through one store call.
 Only a successful append validation in this call can supply the structure check.
+The proposal comparison behind it is either made in this call or was made when
+these outputs were installed on this same graph, with the same pinned payload slice.
 A public store or reload supplies no witness. -/
 structure IndexWitness where
   staged : Frame
@@ -238,6 +441,9 @@ structure Env where
   store : Frame → Bool
   preparedIdentity : Option PreparedIdentity := none
   reuseEligible : Bool := false
+  inputScope : InputScope := {}
+  /-- A changed archive ceiling can affect the later wire lookup independently. -/
+  wireEligible : Option Bool := none
 
 private def require (p : Prop) [Decidable p] : Attempt Unit :=
   if p then .ok () else .error invalid
@@ -311,7 +517,9 @@ theorem matchesProposal_iff (fast wire chunks) :
 /-- The compared field can be supplied to Kura only when the comparison and
 writer refer to the same graph and codec scope. For a closed proposal without
 a merged suffix, the second field of the canonical proposal is the ordinary bare
-payload. The typed writer keeps every other input, including the certificate.
+payload. The result field can come from the image kept since installation
+(`storeWithResult`). Every other input stays live, including the signatures and
+certificate.
 The result type can include a codec error and the subsequent length verdict. -/
 def storeWithComparison {α : Type} (current owner : Frame) (eligible : Bool)
     (wire : Bytes) (field : Bytes → Option Bytes) (bare : Frame → Bytes)
@@ -333,6 +541,119 @@ theorem storeWithComparison_exact {α : Type} (current owner : Frame) (eligible 
     | false => rfl
     | true => simp [storeWithComparison, layout rfl]
   · simp [storeWithComparison, same]
+
+/-- The append can also take the result field from the image encoded when these
+outputs were installed. The signatures and certificate stay live. A withdrawn,
+foreign or out-of-scope image leaves the typed encoding. -/
+def storeWithResult {α : Type} (current owner : Frame) (eligible : Bool)
+    (image : Option Bytes) (bareResult : Frame → Bytes) (writeFrame : Frame → Bytes → α) : α :=
+  writeFrame current
+    ((if eligible && current == owner then image else none).getD (bareResult current))
+
+/-- `sealed` is the native codec obligation: `RetainedFields` and `Fields` give the
+bytes of the typed result encoder, and those bytes entered the certified identity. -/
+theorem storeWithResult_exact {α : Type} (current owner : Frame) (eligible : Bool)
+    (image : Option Bytes) (bareResult : Frame → Bytes) (writeFrame : Frame → Bytes → α)
+    (sealed : ∀ b, image = some b → b = bareResult owner) :
+    storeWithResult current owner eligible image bareResult writeFrame =
+      writeFrame current (bareResult current) := by
+  unfold storeWithResult
+  split
+  · rename_i h
+    have same : current = owner := by simpa using ((Bool.and_eq_true _ _).mp h).2
+    subst same
+    cases image with
+    | none => rfl
+    | some b => simp [sealed b rfl]
+  · rfl
+
+/-- The complete comparison made when the outputs were installed. `slice` is the
+identity of the pinned immutable payload, never an equality of contents. -/
+structure SealedProposal (f : Frame) where
+  slice : Nat
+  bytes : Bytes
+  matched : ∃ chunks, f.proposalChunks = some chunks ∧
+    matchesProposal f.fastComparison bytes chunks = true
+
+def proposalVerdict (f : Frame) (payload : Bytes) (slice : Nat)
+    (sealed : Option (SealedProposal f)) (current : Bool) : Bool :=
+  if sealed.any (fun s => current && s.slice == slice) then true
+  else f.proposalChunks.any (fun c => matchesProposal f.fastComparison payload c)
+
+/-- `pinned` holds because the pin keeps that allocation alive and immutable. -/
+theorem proposalVerdict_exact (f : Frame) (payload : Bytes) (slice : Nat)
+    (sealed : Option (SealedProposal f)) (current : Bool)
+    (pinned : ∀ s, sealed = some s → s.slice = slice → s.bytes = payload) :
+    proposalVerdict f payload slice sealed current =
+      f.proposalChunks.any (fun c => matchesProposal f.fastComparison payload c) := by
+  unfold proposalVerdict
+  split
+  · rename_i h
+    cases sealed with
+    | none => simp at h
+    | some s =>
+      simp only [Option.any_some, Bool.and_eq_true, beq_iff_eq] at h
+      obtain ⟨chunks, found, ok⟩ := s.matched
+      rw [← pinned s rfl h.2, found]
+      simp [ok]
+  · rfl
+
+namespace StoredTranscript
+
+/-- The spans of a supported compact singleton, in wire order. The two
+accounts and three hashes have fixed bare widths. Asset and witness spans
+include their field prefixes. Quantities are five consecutive, individually
+framed typed writes. The map key is outside this value. -/
+structure Spans where
+  batch : {b : Bytes // b.length = 32}
+  source : {b : Bytes // b.length = 50}
+  destination : {b : Bytes // b.length = 50}
+  asset : Bytes
+  quantities : Bytes
+  witnesses : Bytes
+  authority : {b : Bytes // b.length = 32}
+  poseidon : {b : Bytes // b.length = 32}
+
+/-- Compact prefix writer and fixed sequence counts from the canonical codec. -/
+structure Layout where
+  length : Nat → Bytes
+  one : Bytes
+  accountCount : Bytes
+
+/-- Bare delta with the indicated static fields and actual replacements. -/
+def delta (l : Layout) (sample row : Spans) : Bytes :=
+  let account := l.length (l.accountCount.length + 50) ++ l.accountCount
+  account ++ row.source.val ++ account ++ row.destination.val ++ sample.asset ++
+    row.quantities ++ sample.witnesses
+
+/-- Four enclosing field lengths come from the original sample. The inner
+digest field and both account prefixes have fixed lengths. -/
+def render (l : Layout) (sample row : Spans) : Bytes :=
+  let d := (delta l sample sample).length
+  let ds := l.one.length + (l.length d).length + d
+  let digest := l.length 32
+  let opt := 1 + digest.length + 32
+  let entry := digest.length + 32 + (l.length ds).length + ds +
+    digest.length + 32 + (l.length opt).length + opt
+  let value := l.one.length + (l.length entry).length + entry
+  l.length value ++ l.one ++ l.length entry ++ digest ++ row.batch.val ++
+    l.length ds ++ l.one ++ l.length d ++ delta l sample row ++
+    digest ++ row.authority.val ++ l.length opt ++ [1] ++ digest ++ row.poseidon.val
+
+/-- Reusing the sample's enclosing lengths emits the ordinary row's bytes.
+Individual quantities, account identities and all hashes may differ. The
+ordinary typed encoder supplies each span and the checked scratch offsets. -/
+theorem render_exact (l : Layout) (sample row : Spans)
+    (asset : sample.asset = row.asset) (paths : sample.witnesses = row.witnesses)
+    (width : sample.quantities.length = row.quantities.length) :
+    render l sample row = render l row row := by
+  have same : (delta l sample sample).length = (delta l row row).length := by
+    simp only [delta, List.length_append, sample.source.property, row.source.property,
+      sample.destination.property, row.destination.property, asset, paths, width]
+  have actual : delta l sample row = delta l row row := by simp [delta, asset, paths]
+  simp only [render, same, actual]
+
+end StoredTranscript
 
 inductive Part where | header | qc | availability
 private def parts : List Part := [.header,.qc,.availability]
@@ -357,13 +678,19 @@ of the very same executed block that is passed to Kura. -/
 def validate (env : Env) (f : Frame) : Attempt Unit := do
   let cert ← get f.cert
   require (f.hasResults = true)
-  require (f.proposalCommitmentsOk = true)
+  require (appendCommitments f env.preparedIdentity env.reuseEligible env.inputScope = true)
   require (appendOutputMerkle f env.preparedIdentity env.reuseEligible = true)
   let r ← env.decodeResult env.rootScope cert.resultPreimage
   require (f.timestampMs < 2^64)
   require (r.headerHeight = f.height ∧ r.timestamp.toNat = f.timestampMs)
-  let (len,hash) ← get (appendIdentity f env.preparedIdentity env.reuseEligible)
+  let (len,hash) ← get (appendIdentity f env.preparedIdentity (env.wireEligible.getD env.reuseEligible))
   require (r.height = f.height ∧ r.identity = ⟨len,hash,f.inputRoot,f.outputRoot⟩)
+
+/-- Reuse preserves the entire validation result, including any earlier
+rejection and the original refusal from the scoped preimage decoder. -/
+theorem validate_without_preparation (env : Env) (f : Frame) :
+    validate env f = validate {env with preparedIdentity := none} f := by
+  simp only [validate, appendCommitments_exact, appendOutputMerkle_exact, appendIdentity_exact]
 
 def checkFrame (env : Env) (b : Body) (qc : QC) (f : Frame) : Attempt Unit := do
   require (f.pool = some env.pool)
@@ -606,7 +933,8 @@ private def publicationControls : Prop :=
   let b : Body := ⟨⟨⟨3,9,41,config⟩,hdr,[12],[1,8,9,10]⟩,202,some 1,some 1⟩
   let c : Certificate := ⟨some 1,[2],[3],[4],[5]⟩
   let f : Frame :=
-    ⟨34,9,57,[6,7],some 1,true,some c,true,true,true,40,some (9,18),25,50,some [[8],[],[9,10]],false⟩
+    ⟨34,9,57,[6,7],some 1,true,some c,⟨true,true,true,true⟩,true,true,true,
+      40,some (9,18),25,50,some [[8],[],[9,10]],false⟩
   let commitment : ResultCommitment := ⟨9,40,9,⟨9,18,25,50⟩⟩
   let env : Env := {
     pool := 1, instanceId := 3, rootScope := 24, tip := 8, config := fun _ => .ok (some config),
@@ -616,10 +944,13 @@ private def publicationControls : Prop :=
     decodeResult := fun scope bytes => if scope = 24 ∧ bytes = [5] then .ok commitment else .error invalid,
     store := fun frame => frame == f }
   let old := {env with tip := 9, staging := none, read := fun _ => .ok (some (b.toBodyValue,qc)), store := fun _ => false}
-  let prepared : PreparedIdentity := ⟨f,(9,18),rfl,rfl⟩
+  let before := {f with cert := none}
+  let attachment := (checkedInstall before true (some (9,18))).getD (invalidated before)
+  let prepared := certify before attachment 9 false (9,18) rfl rfl f.id f.wire c
+  let remeasured := certify before (invalidated before) 9 false (9,18) rfl rfl f.id f.wire c
   let badTree := {f with id := 35, outputNodesOk := false}
   let badStructure := {f with outputStructureOk := false}
-  let structurePrepared : PreparedIdentity := ⟨badStructure,(9,18),rfl,rfl⟩
+  let structurePrepared : PreparedIdentity := ⟨badStructure,(9,18),rfl,rfl,true,fun _ => rfl⟩
   let rejected := CommitWorker.AppendResult.rejected none
   let refusal : CommitApply.Refusal := ⟨16,some 27⟩
   write env b qc = .ok (.appended f) ∧ write old b qc = .ok .alreadyStored ∧
@@ -634,6 +965,11 @@ private def publicationControls : Prop :=
     result (write {old with read := fun _ => .error (.deferred refusal)} b qc) = .deferred refusal ∧
     write {env with preparedIdentity := some prepared, reuseEligible := true} b qc =
       .ok (.appended f) ∧
+    skipInputs f (some prepared) true {} = true ∧
+    skipInputs f (some remeasured) true {} = false ∧
+    skipInputs f none true {} = false ∧
+    skipInputs {f with id := 99} (some prepared) true {} = false ∧
+    skipInputs f (some prepared) true {prepaid := true} = false ∧
     appendOutputMerkle badTree (some prepared) true = false ∧
     indexOutputsValid f (some ⟨f,prepared,true,fun _ => rfl⟩) true true = true ∧
     indexOutputsValid badTree (some ⟨f,prepared,true,fun _ => rfl⟩) true true = false ∧
@@ -643,7 +979,7 @@ private def publicationControls : Prop :=
       badStructure = .error invalid
 
 example : publicationControls := by
-  exact ⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩
+  repeat' first | rfl | apply And.intro
 
 private def Part.rustCheck : Part → String
   | .header => "norito::verify_exact_canonical_frame(body.header(), certificate.consensus_header())
@@ -653,6 +989,7 @@ private def Part.rustCheck : Part → String
             .map_err(codec)?;"
 
 private def writeRust := "pub(super) fn write(&self, body: &AvailableBody, qc: &Qc) -> Result<(), Attempt<io::Error>> {
+        let mut retire = RetireOnRefusal(Some((&self.staging, &qc.block_hash)));
         if !body.admitted_to(&self.execution_budget) {
             return Err(invalid(\"publication uses another allocation pool\").into());
         }
@@ -678,7 +1015,11 @@ private def writeRust := "pub(super) fn write(&self, body: &AvailableBody, qc: &
             .staging
             .get_for_append(&qc.block_hash)
             .ok_or_else(|| invalid(\"no original executed frame staged for commit\"))?;
+        retire.0 = None;
         let executed = &staged.executed;
+        let result = prepared
+            .as_ref()
+            .and_then(|p| WithdrawnResult::take(p, executed));
         if !executed.belongs_to(&self.execution_budget) {
             return Err(invalid(\"staged block control uses another allocation pool\").into());
         }
@@ -696,20 +1037,45 @@ private def writeRust := "pub(super) fn write(&self, body: &AvailableBody, qc: &
             return Err(invalid(\"staged result preimage differs from the certified result\").into());
         }
         let same_scope = ComparedProposal::validation_scope();
-        let identity =
+        let validation =
             super::execution::validate_for_append(executed, self.root_scope, prepared.as_ref())?;
-        let Some(proposal) = matches_payload(executed, body.payload().as_slice())? else {
-            return Err(invalid(\"staged proposal differs from the original signed payload\").into());
+        let wire = body.payload().as_slice();
+        let sealed = result
+            .as_ref()
+            .and_then(|result| {
+                result.checked_source(prepared.as_ref()?, executed, &validation, wire)
+            })
+            .filter(|_| same_scope());
+        // Keep this pin in the caller through every Kura return and unwind.
+        // The comparison itself borrows the exact body slice for the call.
+        let (result, payload_pin) = match result.and_then(WithdrawnResult::into_writer) {
+            Some((image, pin)) => (Some(image), pin),
+            None => (None, None),
         };
+        let sealed = sealed.filter(|_| payload_pin.is_some());
+        let proposal = if sealed.is_some() {
+            None
+        } else {
+            Some(matches_payload(executed, wire)?.ok_or_else(|| {
+                invalid(\"staged proposal differs from the original signed payload\")
+            })?)
+        };
+        let identity = validation.identity;
         let witness = prepared.as_ref().map(|prepared| PreparedIndexWitness {
             block: executed,
             prepared,
-            checked: same_scope().then_some(CheckedStructure(&proposal)),
-            proposal: Some(&proposal),
+            checked: (sealed.is_some() || same_scope()).then_some(CheckedStructure {
+                proposal: proposal.as_ref(),
+                sealed: sealed.as_ref().map(|source| (executed, source)),
+                result,
+                validation,
+            }),
+            proposal: proposal.as_ref(),
         });
         self.kura
             .store_block_with_index_witness(executed.clone(), witness)
             .map_err(io::Error::other)?;
+        drop(payload_pin);
         self.staging.record_append(&staged, identity);
         Ok(())
     }"
@@ -731,16 +1097,18 @@ discharged in Rust:
   signed source again before installation. A refusal at either site returns
   before a seal is minted. `sealAfterAttach_exact` starts with the measured
   attachment and makes no claim about membership admission.
-* `Seal` is minted by `attach_execution_outputs` after `OutputProposal::install`
-  accepts the value under the frozen write-once limits. The exclusive owner lends
+* `Seal` is minted by `attach_execution_outputs` after `install_source_outputs`
+  accepts the value under the frozen write-once limits. Both `OutputProposal::install`
+  and `install_staged_result` call `checked` before attaching a result. The exclusive owner lends
   only a shared proposal through the last commitment check. Reuse requires only
   External entries with memoized intents and an unmetered root without ambient
   decode flags on that same borrow. In particular the registry-sensitive outer hash
   of a sealed reveal is always checked again. The consuming install
   validates the actual rows, structure, policy and frame limit. Its optional scheduler
   can only run the supplied job. Each indexed leaf uses its original row, and each
-  parent reads the same ordered pair after both children have joined. Declined jobs
-  rebuild serially. The identity is measured before any other change.
+  parent reads the same ordered pair after both children have joined. A missing
+  slot precludes projection. A staging miss returns to the typed setter before
+  attachment. The identity is measured before any other change.
   A worker may compare the entire original proposal frame during execution of
   plain transfers. Both the immutable wire slice and the exclusive proposal
   borrow remain live through installation. Reuse requires the same slice
@@ -824,7 +1192,8 @@ def Model.Measures (m : Model P L) (cap : Nat) (p : P) (x : Nat × Nat) : Prop :
   x = m.identity p ∧ m.encodes p = true ∧ m.parentsOk p = true ∧ m.payloadLen p ≤ cap
 
 /-- A locally minted seal under the frozen limits `lim`. `minted` is the ghost
-value that `set_execution_outputs` accepted just before the measurement. -/
+value accepted by the ordinary or staged checked output installation that
+supplied the certificate-free measurement. -/
 structure Seal (m : Model P L) (lim : L) where
   minted : P
   proposal : Nat
@@ -1023,10 +1392,20 @@ measurement for the original validation owner. -/
 def retainWire (c : Call m lim) (p : P) (x : Nat × Nat) (certified : Bool) : Option (Nat × Nat) :=
   if (boundSeal c p x).isSome && !certified then some x else none
 
-/-- `ValidBlock::measured_execution_wire` applies the current cap and both codec
-meters. A missing measurement always goes through the original verifier. -/
-def fromValid (cap : Nat) (metered : Bool) (saved : Option (Nat × Nat)) : Option (Nat × Nat) :=
-  saved.bind fun x => if x.1 ≤ cap ∧ metered = false then some x else none
+/-- The complete test for original evidence on an untouched installation.
+The verifier's later measurement cannot replace a missing retained value. -/
+theorem original_from_install (c : Call m lim) (p : P) (x : Nat × Nat)
+    (certified : Bool) (f : Frame) (accepted : Bool) (cap : Nat) (metered : Bool)
+    (value : Nat × Nat) :
+    (checkedInstall f accepted (retainWire c p x certified)).any
+      (fun a => a.original cap metered value) = true ↔
+      f.proposalCommitmentsOk = true ∧ accepted = true ∧ (boundSeal c p x).isSome = true ∧
+      certified = false ∧ x = value ∧ value.1 ≤ cap ∧ metered = false := by
+  unfold checkedInstall
+  split
+  · rename_i ok
+    cases accepted <;> simp [Attachment.original_iff, retainWire, and_assoc, ok]
+  · simp_all
 
 /-- On the unchanged graph, the retained measurement satisfies `Call.measure_sound`
 even if the archive cap has changed since execution. The seal, World and witness
@@ -1203,19 +1582,16 @@ def rustRules : List (String × String) := [
   ("kuraIndexStructure", r#"pub(crate) fn covers_structure(&self, indexed: &SignedBlock) -> bool {
         std::ptr::eq(self.block.as_ref(), indexed)
             && self.prepared.for_block(self.block).is_some()
-            && self
-                .checked
-                .as_ref()
-                .is_some_and(|checked| checked.0.covers_stored_wire(indexed))
+            && self.compared(indexed)
     }"#),
-  ("kuraIndexValidationScope", r#"pub fn validation_scope() -> impl FnOnce() -> bool {
+  ("kuraIndexValidationScope", r#"pub fn validation_scope() -> impl Fn() -> bool {
         let scope = (core::unmetered_encode_root() && core::effective_decode_flags().is_none())
             .then(|| (parent::Registry::capture(), core::max_archive_len()));
         move || {
-            scope.is_some_and(|(registry, limit)| {
+            scope.as_ref().is_some_and(|(registry, limit)| {
                 core::unmetered_encode_root()
                     && core::effective_decode_flags().is_none()
-                    && core::max_archive_len() == limit
+                    && core::max_archive_len() == *limit
                     && registry.current()
             })
         }
@@ -1297,12 +1673,15 @@ def rustRules : List (String × String) := [
     AvailabilitySource::new(instance, height, qc.block_hash, config)
         .map_err(|error| invalid(format!(\"invalid committed source: {error:?}\")).into())
 }"),
-  ("kuraMatchesPayload", "pub(super) fn matches_payload<'a>(
+  ("kuraMatchesPayload", r#"pub(super) fn matches_payload<'a>(
     block: &'a SignedBlock,
     payload: &'a [u8],
 ) -> io::Result<Option<ComparedProposal<'a>>> {
+    #[cfg(test)]
+    crate::kura::tests::APPEND_PROPOSAL_COMPARISONS
+        .set(crate::kura::tests::APPEND_PROPOSAL_COMPARISONS.get() + 1);
     ComparedProposal::compare(block, payload).map_err(codec)
-}"),
+}"#),
   ("kuraOriginalProposal", "pub fn matches_original_proposal_wire(&self, wire: &[u8]) -> Result<bool, NoritoFrameError> {
         let proposal = proposal::Proposal::new(self)?;
         Self::matches_proposal_wire(&proposal, wire, || proposal.checked_payload_len())
@@ -1407,7 +1786,14 @@ def rustRules : List (String × String) := [
         let PublicationPhase::Executed { valid, .. } = phase else {
             unreachable!("original executed phase")
         };
-        let identity = overlay.verify_valid_execution_witness(valid, witness)?;
+        // Certificate allocation can retry later in a different codec scope.
+        // A remeasurement here must never acquire the old result on retry.
+        let measured = valid.measured_execution_wire().is_some();
+        let identity = overlay.verify_valid_execution_witness(valid, witness);
+        if !measured || identity.is_err() {
+            drop(valid.take_sealed_result());
+        }
+        let identity = identity?;
         let PublicationPhase::Executed { valid, preimage } =
             std::mem::replace(phase, PublicationPhase::Consuming)
         else {
@@ -1416,11 +1802,21 @@ def rustRules : List (String × String) := [
         Ok((Self { valid, identity }, preimage))
     }"#),
   ("kuraCertifyFrame", r#"pub(super) fn certify(
-        self,
+        mut self,
         certificate: CommitCertificate,
         shell: ReservedSharedSignedBlock,
         events: &mut Vec<EventBox>,
     ) -> (CommittedBlock, PreparedWireIdentity) {
+        // A remeasurement can bind the certificate-free bytes to the State
+        // seal without retaining the original validated input graph. Only
+        // ValidBlock's mutation-invalidated attachment proves that stronger fact.
+        let original_inputs = self
+            .valid
+            .measured_execution_wire()
+            .is_some_and(|(_, identity)| identity == self.identity);
+        // No candidate block or detached identity can enter here. Move the
+        // attachment out of this very ValidBlock, then freeze that graph.
+        let result = self.valid.take_sealed_result().filter(|_| original_inputs);
         let committed = self
             .valid
             .with_commit_certificate(certificate)
@@ -1429,8 +1825,17 @@ def rustRules : List (String × String) := [
         let prepared = PreparedWireIdentity {
             block: committed.shared().clone(),
             identity: self.identity,
+            original_inputs,
+            result,
         };
         (committed, prepared)
+    }"#),
+  ("kuraAppendEvidence", r#"pub(in crate::sumeragi) fn for_append(
+        &self,
+        block: &SharedSignedBlock,
+    ) -> Option<((u64, Hash), bool)> {
+        self.for_block(block)
+            .map(|identity| (identity, self.original_inputs))
     }"#),
   ("kuraWireEligible", r#"pub(crate) fn can_reuse_publication_wire(
     measured: &SharedSignedBlock,
@@ -1541,22 +1946,110 @@ def rustRules : List (String × String) := [
     }"#),
   ("kuraValidateOutputStructure", r#"pub fn validate_execution_result_structure(&self) -> Result<(), String> {
         self.validate_proposal_commitments()?;
+        self.validate_result_rows_and_policy()
+    }"#),
+  ("kuraValidateAfterInputs", r#"pub fn validate_execution_result_after_checked_inputs(&self) -> Result<(), String> {
+        if !norito::core::unmetered_encode_root()
+            || norito::core::effective_decode_flags().is_some()
+            || norito::core::prepaid_validation_active()
+            || self.lane_merge().is_some()
+            || !self
+                .external_entrypoints_slice()
+                .iter()
+                .all(|entry| matches!(entry, TransactionEntrypoint::External(_)))
+        {
+            return self.validate_execution_result_structure();
+        }
+        self.validate_auxiliary_commitments()?;
+        self.validate_result_rows_and_policy()
+    }"#),
+  ("kuraRowsAndPolicy", r#"fn validate_result_rows_and_policy(&self) -> Result<(), String> {
         let result = self
             .result
             .as_ref()
             .ok_or("block has no execution outputs")?;
         self.validate_attached_result_structure(result)
     }"#),
+  ("kuraAttachedStructure", r#"pub(super) fn validate_attached_result_structure(
+        &self,
+        result: &BlockResult,
+    ) -> Result<(), String> {
+        result
+            .axt_policy_snapshot
+            .validate()
+            .map_err(|error| error.to_string())?;
+        self.validate_output_rows(&result.outputs, &result.fastpq_transcripts)
+    }"#),
+  ("kuraValidateRows", r#"pub(super) fn validate_output_rows(
+        &self,
+        outputs: &[ExecutionOutputV1],
+        transcripts: &BTreeMap<Hash, Vec<TransferTranscript>>,
+    ) -> Result<(), String> {
+        validate_execution_outputs_v1(outputs, self.hash(), self.header().height().get(), self)?;
+        if transcripts
+            .iter()
+            .any(|(owner, rows)| rows.is_empty() || rows.iter().any(|row| row.batch_hash != *owner))
+        {
+            return Err("FASTPQ vector is empty or differs from its actual call key".into());
+        }
+        // Extra protocol/nested keys remain structural, not authenticated, here.
+        // Core's actual source inventory and exact global executed wire authenticate them.
+        Ok(())
+    }"#),
   ("kuraValidateProposalCommitments", r#"pub fn validate_proposal_commitments(&self) -> Result<(), String> {
+        self.validate_proposal_commitments_with(self.into())
+    }"#),
+  ("kuraValidateProposalWith", r#"pub fn validate_proposal_commitments_with(
+        &self,
+        inputs: ProposalCommitments<'_>,
+    ) -> Result<(), String> {
+        let complete = inputs
+            .1
+            .filter(|c| c.context.get().is_some() && c.root.get().is_some());
+        let inputs = ProposalCommitments(self, complete.filter(|_| std::ptr::eq(self, inputs.0)));
         let header = self.header();
-        let external = MerkleTree::root_from_typed_leaves(
-            self.external_entrypoints_slice()
-                .iter()
-                .map(TransactionEntrypoint::hash),
-        );
-        if header.merkle_root() != external
-            || header.execution_context_hash() != self.execution_context().map(HashOf::new)
-            || header.da_proof_policies_hash() != self.da_proof_policies().map(HashOf::new)
+        if header.merkle_root() != inputs.input_root()
+            || header.execution_context_hash() != inputs.context_hash()
+        {
+            return Err("proposal header commitments differ from their actual payload".into());
+        }
+        self.validate_auxiliary_commitments()
+    }"#),
+  ("kuraInputsUnbound", r#"fn from(block: &'a SignedBlock) -> Self {
+        Self(block, None)
+    }"#),
+  ("kuraInputsReusable", r#"pub fn reusable(self) -> bool {
+        self.1.is_some()
+            && norito::core::unmetered_encode_root()
+            && norito::core::effective_decode_flags().is_none()
+            && !norito::core::prepaid_validation_active()
+            && norito::core::default_encode_flags() == norito::core::header_flags::COMPACT_LEN
+    }"#),
+  ("kuraInputsContext", r#"pub fn context_hash(self) -> Option<HashOf<super::BlockExecutionContextBundle>> {
+        let bundle = self.0.execution_context()?;
+        let local = std::cell::OnceCell::new();
+        let active = self.1.filter(|_| self.reusable());
+        let cell = active.map_or(&local, |c| &c.context);
+        #[cfg(any(test, feature = "identity-probe"))]
+        note_commitment(usize::from(cell.get().is_some()));
+        Some(*cell.get_or_init(|| HashOf::new(bundle)))
+    }"#),
+  ("kuraInputsRoot", r#"pub fn input_root(self) -> Option<HashOf<MerkleTree<TransactionEntrypoint>>> {
+        let local = std::cell::OnceCell::new();
+        let active = self.1.filter(|_| self.reusable());
+        let cell = active.map_or(&local, |c| &c.root);
+        #[cfg(any(test, feature = "identity-probe"))]
+        note_commitment(2 + usize::from(cell.get().is_some()));
+        *cell.get_or_init(|| {
+            #[cfg(any(test, feature = "identity-probe"))]
+            INPUT_TRAVERSALS.set(INPUT_TRAVERSALS.get() + 1);
+            let entries = self.0.network_entrypoints();
+            MerkleTree::root_from_typed_leaves(entries.map(TransactionEntrypoint::hash))
+        })
+    }"#),
+  ("kuraAuxiliaryCommitments", r#"fn validate_auxiliary_commitments(&self) -> Result<(), String> {
+        let header = self.header();
+        if header.da_proof_policies_hash() != self.da_proof_policies().map(HashOf::new)
             || header.da_commitments_hash()
                 != self
                     .da_commitments()
@@ -1576,22 +2069,22 @@ def rustRules : List (String × String) := [
     block: &SignedBlock,
     root_scope: iroha_data_model::block::consensus::SumeragiRootScope,
 ) -> Result<(u64, iroha_crypto::Hash), Attempt<io::Error>> {
-    validate_with(block, root_scope, || None)
+    validate_with(block, root_scope, || None).map(|validated| validated.identity)
 }"#),
   ("kuraValidateAppend", r#"pub(super) fn validate_for_append(
     block: &iroha_data_model::block::SharedSignedBlock,
     root_scope: iroha_data_model::block::consensus::SumeragiRootScope,
     prepared: Option<&super::PreparedWireIdentity>,
-) -> Result<(u64, iroha_crypto::Hash), Attempt<io::Error>> {
+) -> Result<AppendValidation, Attempt<io::Error>> {
     validate_with(block, root_scope, || {
-        prepared.and_then(|owner| owner.for_block(block))
+        prepared.and_then(|owner| owner.for_append(block))
     })
 }"#),
   ("kuraValidateIdentity", r#"fn validate_with(
     block: &SignedBlock,
     root_scope: iroha_data_model::block::consensus::SumeragiRootScope,
-    prepared_identity: impl Fn() -> Option<(u64, Hash)>,
-) -> Result<(u64, iroha_crypto::Hash), Attempt<io::Error>> {
+    prepared_identity: impl Fn() -> Option<((u64, Hash), bool)>,
+) -> Result<AppendValidation, Attempt<io::Error>> {
     let invalid = |message: &'static str| io::Error::new(io::ErrorKind::InvalidData, message);
     let certificate = block
         .commit_certificate()
@@ -1599,20 +2092,22 @@ def rustRules : List (String × String) := [
     if !block.has_results() {
         return Err(invalid("certified block has no execution results").into());
     }
-    let checked_inputs = if prepared_identity().is_some() {
-        // The witness checked every output leaf and internal node before its sole
-        // certificate-only move. Recheck the proposal and all row/policy/fee
-        // structure, including their original fallible codecs. On this exact
-        // graph the proposal commitments are unchanged, so a structural error
-        // has the same InvalidLayout owner as validate_attached_output_merkle.
-        block
-            .validate_execution_result_structure()
-            .map_err(|reason| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    MerkleError::InvalidLayout(reason),
-                )
-            })?;
+    let structure_source = prepared_identity();
+    let checked_inputs = if let Some((_, original_inputs)) = structure_source {
+        // Only the still-attached original had its input root and routing
+        // hash checked by OutputProposal::install on this exact graph.
+        // Always recheck the other commitments, every row, fee and policy.
+        let structure = if original_inputs {
+            block.validate_execution_result_after_checked_inputs()
+        } else {
+            block.validate_execution_result_structure()
+        };
+        structure.map_err(|reason| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                MerkleError::InvalidLayout(reason),
+            )
+        })?;
         None
     } else {
         Some(
@@ -1658,8 +2153,9 @@ def rustRules : List (String × String) := [
         .check_block(block.header().height().get(), timestamp_ms)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let result = result.commitment();
-    let (len, hash) = match prepared_identity() {
-        Some(identity) => identity,
+    let wire_source = prepared_identity();
+    let (len, hash) = match wire_source {
+        Some((identity, _)) => identity,
         None => block
             .executed_block_wire_identity()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
@@ -1668,7 +2164,7 @@ def rustRules : List (String × String) := [
         if let Some(read) = checked_inputs {
             return read();
         }
-        // The structural check above recomputed this header root from all actual inputs.
+        // The original seal or the structural check recomputed this exact header root.
         let count = NonZeroU64::new(u64::try_from(block.network_entrypoint_count()).ok()?)?;
         Some(MerkleTreeCommitment::new(
             block.header().merkle_root()?,
@@ -1683,7 +2179,11 @@ def rustRules : List (String × String) := [
     {
         return Err(invalid("executed block differs from its certified result commitment").into());
     }
-    Ok((len, hash))
+    let identity = (len, hash);
+    Ok(AppendValidation {
+        identity,
+        original: structure_source == Some((identity, true)) && wire_source == structure_source,
+    })
 }"#)
 ]
 

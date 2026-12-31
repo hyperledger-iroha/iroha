@@ -215,6 +215,20 @@ impl CapturedNetworkPolicyRoute {
         route.map_err(|error| error.map_rejection(|error| policy_rejection(error.to_string())))
     }
 
+    /// Whether this capability grants exactly `route` to one signed successor source.
+    /// It is the conjunction of every condition under which `for_signed` returns `route`.
+    pub(super) fn grants(
+        &self,
+        tx: &SignedTransaction,
+        native: RoutingDecision,
+        route: PhysicalExecutionPolicyRoute,
+    ) -> bool {
+        self.native == native
+            && self.signed_hash == Some(tx.hash())
+            && self.candidate_testing.is_none()
+            && matches!(self.projection, PolicyProjection::Signed(Ok(actual)) if actual == route)
+    }
+
     /// Preflight fraud classification uses the same frozen physical lane as stateful admission.
     pub(super) fn physical(self) -> Option<PhysicalExecutionPolicyRoute> {
         match self.projection {
@@ -377,7 +391,15 @@ impl CapturedNetworkPolicyRoutes {
             (None, None) if genesis || source.network_entrypoint_count() == 0 => None,
             (Some(expected), Some(context))
                 if context.has_current_version()
-                    && HashOf::new(context) == expected
+                    && {
+                        let computed = HashOf::new(context);
+                        #[cfg(test)]
+                        crate::block::valid::commitment_probe::note(
+                            crate::block::valid::commitment_probe::Site::Pristine,
+                            [1, 0, 0, 0],
+                        );
+                        computed == expected
+                    }
                     && context.external.len() == source.network_entrypoint_count() =>
             {
                 Some(context)

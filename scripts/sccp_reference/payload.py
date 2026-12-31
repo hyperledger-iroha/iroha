@@ -31,7 +31,8 @@ BSC = Profile("bsc-mainnet", 0x42, 2, "taira_bsc_xor", 2)
 TON = Profile("ton-mainnet", 0x44, 4, "taira_ton_xor", 7)
 TON_TESTNET = Profile("ton-testnet", 0x45, 6, "taira_ton_testnet_xor", 7)
 TON_TESTNET_KUSD = Profile("ton-testnet-kusd", 0x46, 7, "taira_ton_testnet_kusd", 7, "kusd")
-PROFILES = (TAIRA, ETHEREUM, BSC, TON, TON_TESTNET, TON_TESTNET_KUSD)
+SOLANA = Profile("solana-mainnet", 0x47, 8, "taira_sol_xor", 8)
+PROFILES = (TAIRA, ETHEREUM, BSC, TON, TON_TESTNET, TON_TESTNET_KUSD, SOLANA)
 EXTERNAL = (ETHEREUM, BSC, TON, TON_TESTNET, TON_TESTNET_KUSD)
 # The TON profiles with the `GLOBALID` each minter's profile tag fixes (§2.1, §5.3.1).
 TON_GLOBAL_IDS = {TON: -239, TON_TESTNET: -3, TON_TESTNET_KUSD: -3}
@@ -42,6 +43,9 @@ CODEC_CANONICAL_TEXT = 1
 CODEC_EVM_ADDRESS20 = 2
 CODEC_TAIRA_ACCOUNT = 3
 CODEC_TON_ACCOUNT36 = 7
+CODEC_SOLANA_ACCOUNT32 = 8
+# Genesis hash of Solana mainnet, 5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d.
+SOLANA_GENESIS = bytes.fromhex("45296998a6f8e2a784db5d9f95e18fc23f70441a1039446801089879b08c7ef0")
 
 
 def identity_word(profile: Profile, taira_network_id: bytes) -> bytes:
@@ -57,6 +61,8 @@ def identity_word(profile: Profile, taira_network_id: bytes) -> bytes:
     if profile in TON_GLOBAL_IDS:
         # two's-complement int256 of the TON global id
         return ((1 << 256) + TON_GLOBAL_IDS[profile]).to_bytes(32, "big")
+    if profile is SOLANA:
+        return SOLANA_GENESIS
     raise ValueError(profile)
 
 
@@ -90,6 +96,16 @@ class Payload:
     asset_id: str = "xor"
 
 
+_ACCOUNT_LENGTHS = {CODEC_EVM_ADDRESS20: 20, CODEC_TON_ACCOUNT36: 36, CODEC_SOLANA_ACCOUNT32: 32}
+
+
+def _amount_bits(source: Profile, dest: Profile) -> int:
+    """Width of a token amount on the external chain: SPL `u64`, TEP-74 `VarUInteger 16` or `u128`."""
+    if SOLANA in (source, dest):
+        return 64
+    return 96 if source in TON_GLOBAL_IDS or dest in TON_GLOBAL_IDS else 128
+
+
 def _codec_for(source: Profile, dest: Profile) -> tuple[int, int]:
     if source is TAIRA:
         return CODEC_TAIRA_ACCOUNT, dest.account_codec
@@ -106,6 +122,8 @@ def validate_account(codec: int, data: bytes) -> None:
         ok = 1 <= len(data) <= MAX_TAIRA_ACCOUNT_BYTES
     elif codec == CODEC_TON_ACCOUNT36:
         ok = len(data) == 36 and data[:4] == bytes(4) and any(data[4:])
+    elif codec == CODEC_SOLANA_ACCOUNT32:
+        ok = len(data) == 32 and any(data)
     else:
         ok = False
     if not ok:
@@ -198,14 +216,14 @@ def decode_payload(data: bytes, *, check_recipient: bool = True) -> Payload:
         raise fail("zero revision")
     if (deadline_ms != 0) != (source is TAIRA):
         raise fail("deadline rule")
-    if amount == 0 or ((source in TON_GLOBAL_IDS or dest in TON_GLOBAL_IDS) and amount >= 1 << 96):
+    if amount == 0 or amount >> _amount_bits(source, dest):
         raise fail("amount")
     if (sender_codec, recipient_codec) != _codec_for(source, dest):
         raise fail("codecs")
     validate_account(sender_codec, sender)
     if check_recipient:
         validate_account(recipient_codec, recipient)
-    elif len(recipient) != {CODEC_EVM_ADDRESS20: 20, CODEC_TON_ACCOUNT36: 36}.get(recipient_codec, len(recipient)) or not (
+    elif len(recipient) != _ACCOUNT_LENGTHS.get(recipient_codec, len(recipient)) or not (
         1 <= len(recipient) <= MAX_TAIRA_ACCOUNT_BYTES
     ):
         raise fail("recipient length")

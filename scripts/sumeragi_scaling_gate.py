@@ -111,6 +111,7 @@ sys.path.insert(0, str(SCRIPT_DIR))
 sys.path.insert(0, str(NEXUS_DIR))
 
 import resource_evidence_budget as budget  # noqa: E402
+import resource_probe as probe  # noqa: E402
 import sumeragi_soak as soak  # noqa: E402
 import sumeragi_soak_logs as soak_logs  # noqa: E402
 import sumeragi_transfer_phases as phases  # noqa: E402
@@ -347,6 +348,7 @@ class Options:
     base_api_port: int
     base_p2p_port: int
     storage_budget_mb: int
+    validator_workers: int
     preparation_lookahead: int
     preparation_concurrency: int
     preparation_ahead_ms: int
@@ -408,6 +410,8 @@ def run_order(pairs: int) -> list[tuple[int, str]]:
 
 def validate_options(options: Options) -> None:
     """Reject a plan the collector, the probe or the evidence ledger would refuse."""
+    if type(options.validator_workers) is not int or not 1 <= options.validator_workers <= 8:
+        raise ValueError("invalid local validator worker count")
     if not 1 <= options.pairs <= PAIRS:
         raise ValueError(f"--pairs must be in 1..={PAIRS}")
     if options.accounts % 4 or not 4 <= options.accounts <= MAX_ACCOUNTS:
@@ -1372,13 +1376,20 @@ def account_network_context(text: str) -> str:
 class GateNetwork(soak.Localnet):
     """A soak localnet (fresh four-validator ``kagami localnet``) with gate helpers."""
 
-    def patch_configs(self, proxy_ports: Optional[dict[int, int]], storage_budget_bytes: int) -> None:
-        """Limit listeners to the loopback endpoints checked before launching the gate."""
-        super().patch_configs(proxy_ports, storage_budget_bytes)
+    def configure_validators(self, options: Options) -> None:
+        """Share host workers across the committee and bind the probed loopback endpoints."""
+        super().patch_configs(None, options.storage_budget_mb * MIB)
+        workers = str(options.validator_workers)
         # Bind after generation so Kagami keeps the normal handshake puzzle parameters.
         for index in range(self.validators):
             path = self.config(index)
             text = path.read_text()
+            text = soak.set_toml_keys(text, "concurrency", {
+                "scheduler_min_threads": workers,
+                "scheduler_max_threads": workers,
+                "rayon_global_threads": workers,
+            })
+            text = soak.set_toml_keys(text, "pipeline", {"workers": workers})
             for section, port in (("network", self.p2p_port(index)), ("torii", self.api_port(index))):
                 address = soak.toml_string(soak.addr_literal("127.0.0.1", port))
                 text = soak.set_toml_keys(text, section, {"address": address})
@@ -1590,6 +1601,40 @@ class GateNetwork(soak.Localnet):
             self.node(index): self.consensus_read(index, "status", 3.0)
             for index in range(self.validators)
         }
+
+    def wait_for_input_slots(self, options: Options, startup_deadline: float) -> None:
+        """Prime lazy export gauges during startup. Only the collector's own preflight counts."""
+        remaining = startup_deadline - time.monotonic()
+        if remaining <= 0 or self.validators != VALIDATORS:
+            raise GateError("cannot check all validators' input slots within startup")
+        policy = budget.CapturePolicy(options.status_body_bytes, options.metrics_body_bytes)
+        # Torii returns the current snapshot and schedules the export refresh. The
+        # first scrape can therefore show an uninitialized zero even at genesis.
+        # All setup scrapes share one absolute deadline and one wire budget.
+        try:
+            deadline = probe._Deadline(min(remaining, probe.MAX_TIMEOUT_SECONDS))
+            for attempt in range(probe.MAX_METRICS_ATTEMPTS):
+                values = set()
+                for index in range(self.validators):
+                    endpoint = probe.Endpoint.parse(f"http://127.0.0.1:{self.api_port(index)}")
+                    raw = probe._fetch(endpoint, "/metrics", deadline, policy)[0]
+                    value = metric_value(raw.decode("utf-8"), INPUT_SLOTS_METRIC)
+                    del raw
+                    if value is None:
+                        raise GateError("missing or malformed input slots at startup")
+                    values.add(value)
+                deadline.remaining()
+                if time.monotonic() >= startup_deadline:
+                    break
+                if len(values - {0}) > 1:
+                    raise GateError("validators disagree on positive input slots at startup")
+                if 0 not in values:
+                    return
+                if attempt + 1 < probe.MAX_METRICS_ATTEMPTS:
+                    time.sleep(min(0.1 * 2**attempt, deadline.remaining()))
+        except (probe.ProbeError, UnicodeError) as error:
+            raise GateError("cannot read input slots during startup") from error
+        raise GateError("validators did not publish positive input slots during startup")
 
     def advance_global_chain(self, message: str, timeout_s: float) -> None:
         """Commit one global block: an operator ping transaction, waiting for its commit."""
@@ -1835,6 +1880,7 @@ def run_one(
         "pair_index": pair,
         "variant": variant,
         "lanes_configured": lanes,
+        "validator_workers": options.validator_workers,
         "load_profile": options.load_profile,
         "offered_load_tps": decimal_text(options.rate_for(variant)),
         "seed": seed,
@@ -1855,10 +1901,12 @@ def run_one(
         if busy:
             raise GateError(f"ports already in use: {busy}")
         net.generate()
-        net.patch_configs(None, options.storage_budget_mb * MIB)
+        net.configure_validators(options)
         for index in range(VALIDATORS):
             net.start(index)
+        startup_deadline = time.monotonic() + 300
         soak.wait_for_torii(net, timeout_s=300, max_restarts=0)
+        net.wait_for_input_slots(options, startup_deadline)
         accounts = net.load_accounts(options.accounts, pair_secret)
         record["funding"] = net.register_and_fund(accounts, options.fund)
         record["accounts"] = [
@@ -2088,6 +2136,8 @@ def judge(out: Path) -> int:
         if run.get("status") != "complete" or not trace_path.exists():
             continue
         try:
+            if type(run.get("validator_workers")) is not int or run["validator_workers"] != options.validator_workers:
+                raise TraceError("validator worker count differs from plan")
             seed = pair_seed(options.seed_namespace, pair)
             if (run.get("schema"), run.get("pair_index"), run.get("variant"), run.get("seed")) != (
                 RUN_SCHEMA, pair, variant, seed
@@ -2233,6 +2283,9 @@ def resolve_options(args: argparse.Namespace) -> Options:
         base_api_port=args.base_api_port,
         base_p2p_port=args.base_p2p_port,
         storage_budget_mb=args.storage_budget_mb,
+        # Match iroha_deploy::localnet::config::managed_workers_per_peer.
+        # Snapshot once for both variants, including on asymmetric hosts.
+        validator_workers=max(1, min(8, (os.cpu_count() or 1) // VALIDATORS)),
         preparation_lookahead=args.preparation_lookahead,
         preparation_concurrency=args.preparation_concurrency,
         preparation_ahead_ms=args.preparation_ahead_ms,

@@ -501,6 +501,12 @@ fn funded_parent_workers_borrow_exact_committee_and_join_before_return() {
     let workers = funded.availability_workers().unwrap();
     let verifier: &dyn Crypto = &funded;
     assert!(std::ptr::addr_eq(verifier, workers));
+    let mut payload =
+        iroha_sumeragi::availability::PayloadBytes::from_untrusted(vec![9; 257]).unwrap();
+    payload.admit(&AllocationBudget::new(4096)).unwrap();
+    let digest = iroha_sumeragi::preimage::payload_hash(verifier, payload.as_slice());
+    assert_eq!(funded.hash_payload(&payload), digest);
+    assert_eq!(workers.hash_payload(&payload), digest);
     let seen = [const { AtomicUsize::new(0) }; 65];
     workers.for_each_row(seen.len(), &|index| {
         assert!(pool.current_thread_index().is_some());
@@ -511,6 +517,39 @@ fn funded_parent_workers_borrow_exact_committee_and_join_before_return() {
         seen[index].fetch_add(1, Ordering::Relaxed);
     });
     assert!(seen.iter().all(|count| count.load(Ordering::Relaxed) == 1));
+    // The calling thread runs its own work while the pool visits the rows, and both are
+    // finished on return. The receive below would time out if one waited for the other.
+    let caller = std::thread::current().id();
+    let (visited, first) = std::sync::mpsc::channel();
+    let mut beside = 0;
+    workers.for_each_row_beside(
+        seen.len(),
+        &|index| {
+            assert!(pool.current_thread_index().is_some());
+            seen[index].fetch_add(1, Ordering::Relaxed);
+            visited.send(()).unwrap();
+        },
+        &mut || {
+            assert_eq!(std::thread::current().id(), caller);
+            first
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .unwrap();
+            beside += 1;
+        },
+    );
+    assert_eq!(beside, 1);
+    assert!(seen.iter().all(|count| count.load(Ordering::Relaxed) == 2));
+    // A caller that is itself a pool worker submits nothing and does both in turn.
+    assert!(pool.install(|| {
+        let worker = std::thread::current().id();
+        let mut ran = false;
+        workers.for_each_row_beside(
+            3,
+            &|_| assert_eq!(std::thread::current().id(), worker),
+            &mut || ran = true,
+        );
+        ran
+    }));
     assert_eq!(budget.reserved_bytes(), demand);
     assert!(funded.belongs_to(&budget));
     assert_eq!(

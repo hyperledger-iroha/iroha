@@ -629,6 +629,14 @@ pub mod queue {
     pub const ANONYMOUS_BALLOT_VERIFICATION_RATE_PER_SEC: NonZeroU32 = nonzero!(8_u32);
     /// Ballot proof verifications the queue starts in one burst.
     pub const ANONYMOUS_BALLOT_VERIFICATION_BURST: NonZeroU32 = nonzero!(16_u32);
+    /// Most submission sources whose fee-exempt SCCP proof checks the queue paces at once.
+    pub const SCCP_PROOF_TRACKED_SOURCES: NonZeroUsize = nonzero!(4_096_usize);
+    /// Fee-exempt SCCP proof work one source may cause per second, in Ethereum light-client
+    /// updates.
+    pub const SCCP_PROOF_VERIFICATION_RATE_PER_SEC: NonZeroU32 = nonzero!(8_u32);
+    /// Fee-exempt SCCP proof work an idle source may cause at once, in Ethereum light-client
+    /// updates.
+    pub const SCCP_PROOF_VERIFICATION_BURST: NonZeroU32 = nonzero!(32_u32);
 }
 /// Transaction admission defaults enforced at pipeline ingress.
 pub mod transaction {
@@ -1060,14 +1068,26 @@ pub mod kura {
     pub const NATIVE_CONTEXT_ARCHIVE_MAX_BYTES: NonZeroUsize = nonzero!(16_usize * 1024 * 1024);
     /// Number of blocks cached in memory to accelerate lookups.
     pub const BLOCKS_IN_MEMORY: NonZeroUsize = nonzero!(1024_usize);
+    /// Bytes charged for decoded blocks kept in memory (2 GiB), beside the count above.
+    pub const RESIDENT_BLOCK_BYTES: Bytes = Bytes(2 * 1024 * 1024 * 1024);
     /// Total fixed native checkpoint slots, split between recent and sparse recency caches.
     pub const HISTORY_CHECKPOINT_CACHE_CAPACITY: NonZeroUsize = nonzero!(8192_usize);
     /// Maximum explicitly configured node-local native checkpoint slots.
     pub const MAX_HISTORY_CHECKPOINT_CACHE_CAPACITY: usize = 65_536;
     /// Requested allocation bytes retained by State's block-hash generations.
     pub const BLOCK_HASH_HISTORY_BYTES: Bytes = Bytes(256 * 1024 * 1024);
-    /// Requested allocation bytes retained by State's transaction-membership generations.
+    /// Requested allocation bytes retained by State's transaction-membership history: about
+    /// seven million committed hashes at 36 bytes each.
     pub const TRANSACTION_HISTORY_BYTES: Bytes = Bytes(256 * 1024 * 1024);
+    /// Transaction-history allowance of the 20k transfer benchmark: 9.9 million payments, or 495
+    /// full one-second blocks, at the measured 217 bytes for each committed transaction.
+    ///
+    /// Nothing is ever released from this pool, so any finite value also bounds the lifetime of
+    /// the benchmark network. TODO: remove with the durable membership history.
+    pub const TRANSFER_BENCHMARK_HISTORY_BYTES: u32 = 2 * 1024 * 1024 * 1024;
+    /// Decoded blocks that the 20k transfer benchmark keeps in memory. A full block takes about
+    /// 62 MiB, so the default of 1,024 would grow to 62 GiB for each validator.
+    pub const TRANSFER_BENCHMARK_BLOCKS_IN_MEMORY: u32 = 64;
     /// Finite extent retained by the initial membership segment (256 MiB).
     pub const MEMBERSHIP_STORAGE_MAX_BYTES: NonZeroU64 = nonzero!(256_u64 * 1024 * 1024);
     /// Membership controls and original append workspaces (64 MiB).

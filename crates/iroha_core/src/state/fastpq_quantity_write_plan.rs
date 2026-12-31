@@ -450,6 +450,67 @@ impl QuantityWritePlan<QuantityWriteKey, Quantity> {
         )
     }
 
+    /// Prepare one permit per distinct key for the net change of a checked run.
+    ///
+    /// The run's own projection proves every intermediate value. These permits
+    /// bind only the applied value before it and the value after it. A key or
+    /// quantity with separate backing is refused, so the rows need no nested
+    /// charge.
+    pub(super) fn from_net_writes(
+        rows: impl ExactSizeIterator<Item = ExpectedQuantityWrite<QuantityWriteKey, Quantity>>,
+        budget: &AllocationBudget,
+    ) -> Result<Self, QuantityWritePlanError> {
+        let refused = |error: iroha_allocation::ChargedBufferError| match error {
+            iroha_allocation::ChargedBufferError::Admission(refusal) => {
+                QuantityWritePlanError::Deferred(refusal.into())
+            }
+            iroha_allocation::ChargedBufferError::Allocator { .. } => {
+                QuantityWritePlanError::Deferred(
+                    ivm::error::ExecutionDeferral::AllocationUnavailable.into(),
+                )
+            }
+        };
+        let count = rows.len();
+        let mut writes = ChargedBuffer::new(count, budget).map_err(refused)?;
+        let mut key_order = ChargedBuffer::new(count, budget).map_err(refused)?;
+        for row in rows {
+            let mut inline = quantity_clone_is_inline(&row.before)
+                && quantity_clone_is_inline(&row.after)
+                && !matches!(row.key, QuantityWriteKey::Retire(_));
+            if let QuantityWriteKey::Balance(id) = &row.key {
+                let visited = id
+                    .account()
+                    .for_each_admission_clone_layout(|_| inline = false);
+                inline &= visited.is_ok();
+            }
+            if !inline || writes.as_slice().len() == count {
+                return Err(QuantityWritePlanError::Capacity);
+            }
+            key_order.push_reserved(writes.as_slice().len());
+            writes.push_reserved(row);
+        }
+        let ordered = writes.as_slice();
+        key_order
+            .as_mut_slice()
+            .sort_unstable_by(|left, right| ordered[*left].key.cmp(&ordered[*right].key));
+        if key_order
+            .as_slice()
+            .windows(2)
+            .any(|pair| ordered[pair[0]].key == ordered[pair[1]].key)
+        {
+            return Err(QuantityWritePlanError::Mismatch);
+        }
+        Ok(Self {
+            writes: PortRows::Many(writes),
+            key_order: PortRows::Many(key_order),
+            lifecycles: None,
+            _inline: None,
+            _nested_charges: None,
+            consumed: 0,
+            failed: false,
+        })
+    }
+
     /// Prepare the same original write permits directly from borrowed business facts.
     /// No complete proof-tape allocation is required for mutation coverage.
     pub(super) fn from_inputs<'a, I>(
@@ -923,6 +984,58 @@ mod tests {
         )
         .unwrap();
         (plan, id)
+    }
+
+    #[test]
+    fn net_writes_need_one_inline_row_per_key_and_hold_credit_until_finish() {
+        let (_, bob) = removal_plan(1);
+        let budget = AllocationBudget::new(1 << 20);
+        let row = |key: QuantityWriteKey, before: u64, after: u64| ExpectedQuantityWrite {
+            key,
+            before: Quantity::from(before),
+            after: Quantity::from(after),
+        };
+        let balance = || QuantityWriteKey::Balance(bob.clone());
+        let supply = || QuantityWriteKey::Supply(bob.definition().clone());
+        let mut plan = QuantityWritePlan::from_net_writes(
+            vec![row(balance(), 5, 9), row(supply(), 50, 44)].into_iter(),
+            &budget,
+        )
+        .unwrap();
+        assert!(budget.reserved_bytes() > 0);
+        plan.consume(&balance(), &Quantity::from(5_u32), &Quantity::from(9_u32))
+            .unwrap()
+            .applied();
+        plan.consume(&supply(), &Quantity::from(50_u32), &Quantity::from(44_u32))
+            .unwrap()
+            .applied();
+        assert!(plan.finish().is_ok());
+        assert_eq!(budget.reserved_bytes(), 0);
+        // Two net changes of one key can never both be true.
+        assert!(matches!(
+            QuantityWritePlan::from_net_writes(
+                vec![row(balance(), 5, 9), row(balance(), 9, 10)].into_iter(),
+                &budget,
+            ),
+            Err(QuantityWritePlanError::Mismatch)
+        ));
+        // A quantity with its own backing has no charge in this plan.
+        let mut wide = row(supply(), 1, 2);
+        wide.after = Quantity::from(u128::MAX);
+        if !quantity_clone_is_inline(&wide.after) {
+            assert!(matches!(
+                QuantityWritePlan::from_net_writes(core::iter::once(wide), &budget),
+                Err(QuantityWritePlanError::Capacity)
+            ));
+        }
+        assert!(matches!(
+            QuantityWritePlan::from_net_writes(
+                core::iter::once(row(balance(), 5, 9)),
+                &AllocationBudget::new(1),
+            ),
+            Err(QuantityWritePlanError::Deferred(_))
+        ));
+        assert_eq!(budget.reserved_bytes(), 0);
     }
 
     #[test]

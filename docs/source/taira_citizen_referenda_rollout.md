@@ -341,13 +341,13 @@ passed, the new network stays. The old ledger remains only as an archive.
 
 Described here, not made. Both need the owner first.
 
-**Deployment options.** Three scripts carry the operator key as one of exactly three
-fields. Each needs the two new values:
+**Deployment options.** Three scripts carry the operator key as one of three fields, with
+the FHE governor as an optional fourth. Each needs the two new values:
 
 | File | Change |
 | --- | --- |
 | `scripts/deploy_taira.py` | `parser` and `approved_replacement`: accept `--citizen-referenda` and `--escrow-court-public-key` only with `--replace-network`, check the key as the operator key is checked, add both to the replacement record, and name both in the `--plan-only` text |
-| `scripts/taira_deploy_host.py` | `initialize`: the exact field set becomes five fields, checked again on the host, and both go to `prepare_genesis`. The signed decision and the later comparison copy the whole record, so they follow |
+| `scripts/taira_deploy_host.py` | `initialize`: the field set also accepts both values, checked again on the host, and both go to `prepare_genesis`. The signed decision and the later comparison copy the whole record, so they follow |
 | `scripts/taira_deploy_genesis.py` | `prepare_genesis` and `_generate`: pass the options to `iroha … taira seat-parliament`, and compare the `founding_recipe` and `escrow_court` of its report with the request before signing |
 | `scripts/tests/deploy_taira_test.py`, `scripts/tests/taira_deploy_genesis_test.py` | the three-field records, and one refused combination for each new option |
 

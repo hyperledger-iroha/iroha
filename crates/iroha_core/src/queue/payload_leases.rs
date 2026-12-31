@@ -43,6 +43,32 @@ impl PendingPayloadLease {
     }
 }
 
+/// Whether the view holds a replay identity of each input, in input order. A sealed
+/// reveal has two of them; one ordered pass over history answers all.
+fn committed_inputs(
+    view: &StateView<'_>,
+    inputs: &[QueuedTransaction],
+    pool: Option<&rayon::ThreadPool>,
+) -> Vec<bool> {
+    let mut identities = Vec::with_capacity(inputs.len());
+    let mut owners = Vec::with_capacity(inputs.len());
+    for (owner, input) in inputs.iter().enumerate() {
+        let input = input.as_accepted();
+        for identity in std::iter::once(input.hash_as_entrypoint()).chain(input.replay_alias()) {
+            identities.push(identity);
+            owners.push(owner);
+        }
+    }
+    let mut committed = vec![false; inputs.len()];
+    for (owner, found) in owners
+        .into_iter()
+        .zip(committed_entrypoints(view, &identities, pool))
+    {
+        committed[owner] |= found;
+    }
+    committed
+}
+
 impl Queue {
     /// Nonblocking final check after asynchronous authoring. A busy writer cannot
     /// lend custody, and equal signed bytes cannot revive a retired incarnation.
@@ -167,6 +193,13 @@ impl Queue {
                 Err(ChargedBufferError::Admission(_)) => return Ok(None),
                 Err(error) => return Err(error),
             };
+            // The view and the handles never change, so their replay identities are looked
+            // up before the fence. The fence then only binds them to the live residents.
+            let committed = committed_inputs(
+                view,
+                selected,
+                state.pipeline_parallelism().pool().as_deref(),
+            );
             let guard = self.push_remove_lock.lock();
             if self.admission_faulted()
                 || selection.queue_address != std::ptr::from_ref(self).addr()
@@ -180,7 +213,7 @@ impl Queue {
             }
             let now = self.time_source.get_unix_time();
             let mut expires_at = None::<Duration>;
-            for handle in selected {
+            for (handle, committed) in selected.iter().zip(committed) {
                 let original = handle.as_accepted();
                 let hash = original.hash_as_entrypoint();
                 let Some(tracked) = self.txs.get(&hash) else {
@@ -190,7 +223,7 @@ impl Queue {
                     && tracked.incarnation() > selection.admission_high_water)
                     || (!cfg!(all(test, sumeragi_core_mutation = "HC872"))
                         && !QueuedTransaction::ptr_eq(tracked.value(), handle))
-                    || tracked.is_in_blockchain(view)
+                    || committed
                     || self.anonymous_ballot_decided(&hash, view)
                     || self.is_expired_at(tracked.as_accepted(), now)
                 {
@@ -263,6 +296,18 @@ impl Queue {
         view: &StateView<'_>,
         lease: &PendingPayloadLease,
     ) -> Result<Option<Duration>, iroha_allocation::release::ReleaseWait> {
+        // The view never changes, so the carriers are looked up before the fence.
+        let carriers: Vec<EntrypointHash> = lease
+            .admissions
+            .as_slice()
+            .iter()
+            .map(|admission| admission.hash)
+            .collect();
+        let committed = committed_entrypoints(
+            view,
+            &carriers,
+            state.pipeline_parallelism().pool().as_deref(),
+        );
         // Observe without acquiring a State lock, before probing under the Queue fence.
         let publication_release = state.view_publication_release();
         let _guard = self.push_remove_lock.lock();
@@ -293,14 +338,21 @@ impl Queue {
         {
             return Ok(None);
         }
-        let live = lease.admissions.as_slice().iter().all(|admission| {
-            self.txs.get(&admission.hash).is_some_and(|tracked| {
-                tracked.incarnation() == admission.incarnation
-                    && !tracked.is_in_blockchain(view)
-                    && (cfg!(all(test, sumeragi_core_mutation = "HC143"))
-                        || !self.is_expired_at(tracked.as_accepted(), now))
-            })
-        });
+        let live =
+            lease
+                .admissions
+                .as_slice()
+                .iter()
+                .zip(committed)
+                .all(|(admission, committed)| {
+                    self.txs.get(&admission.hash).is_some_and(|tracked| {
+                        tracked.incarnation() == admission.incarnation
+                            && !committed
+                            && !tracked.has_committed_replay_alias(view)
+                            && (cfg!(all(test, sumeragi_core_mutation = "HC143"))
+                                || !self.is_expired_at(tracked.as_accepted(), now))
+                    })
+                });
         let after = state.state_view_generation();
         if !after.is_multiple_of(2) {
             return Err(publication_release);

@@ -129,6 +129,54 @@ fn native_header_source_binds_complete_original_wire_and_header_context() {
     }
 }
 
+/// A worker may hash the payload, but it never changes the comparison or the
+/// digest, for a match, a changed wire or a payload of any size.
+#[test]
+fn payload_hash_beside_the_comparison_matches_the_serial_pair() {
+    use iroha_data_model::{isi::Log, transaction::TransactionBuilder};
+
+    let proposal = |bytes: usize| {
+        let key = KeyPair::from_seed(vec![0x37; 32], iroha_crypto::Algorithm::Ed25519);
+        let mut builder = TransactionBuilder::new(
+            crate::unit_test_support::synthetic_network_id("payload-hash"),
+            AccountId::new(key.public_key().clone()),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        );
+        builder.set_creation_time(std::time::Duration::from_millis(5));
+        let transaction = builder
+            .with_instructions([Log::new(iroha_logger::Level::INFO, "x".repeat(bytes))])
+            .sign(key.private_key());
+        crate::block::BlockBuilder::new(vec![crate::tx::AcceptedTransaction::new_unchecked(
+            std::borrow::Cow::Owned(transaction),
+        )])
+        .chain(0, None)
+        .into_unsigned_proposal()
+    };
+    let pools = [1, 3].map(|threads| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+    });
+    for bytes in [1, 2 * MIN_PAYLOAD_OVERLAP_BYTES] {
+        let block = proposal(bytes);
+        let wire = block.encode_wire().unwrap();
+        assert_eq!(bytes > 1, wire.len() >= MIN_PAYLOAD_OVERLAP_BYTES);
+        let mut changed = wire.clone();
+        *changed.last_mut().unwrap() ^= 1;
+        let mut trailing = wire.clone();
+        trailing.push(0);
+        for (payload, expected) in [(&wire, true), (&changed, false), (&trailing, false)] {
+            let digest =
+                Hash::new([iroha_sumeragi::preimage::TAG_PAY, payload.as_slice()].concat());
+            for pool in [None, Some(&pools[0]), Some(&pools[1])] {
+                let (matches, hash) = compare_and_hash_payload(&block, payload, pool);
+                assert_eq!((matches.unwrap(), hash), (expected, digest));
+            }
+        }
+    }
+}
+
 #[test]
 fn native_rejection_after_original_source_publication_is_a_local_refusal() {
     let mut producer =

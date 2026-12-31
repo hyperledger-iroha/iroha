@@ -1202,6 +1202,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha:fastpq:original-retirement:v1\0",
             r"iroha:fastpq:quantity-authorization:v1\0",
             r"iroha:fastpq:source-execution-entries:v1\0",
+            r"iroha:fastpq:source-inventory:public-transcript-range:v1\0",
             r"iroha:fastpq:source-inventory:public-transcripts:v1\0",
             r"iroha:fastpq:supply-authorization:v1",
             r"iroha:fastpq:unanchored-transfer-diagnostic:v1|",

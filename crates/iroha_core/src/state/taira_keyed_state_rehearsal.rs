@@ -222,7 +222,7 @@ fn capture(block: &mut StateBlock<'_>) -> Result<TairaKeyedStateCaptureReport, S
         .and_then(NonZeroUsize::new)
         .ok_or("overlay height exceeds host capacity")?;
     block
-        .stage_canonical_carrier_membership_from_slice(&mut [], height)
+        .stage_canonical_carrier_membership_from_slice(&mut [], height, None)
         .map_err(|error| format!("membership staging refused: {error:?}"))?;
     let block = &*block;
     let schema = crate::state::keyed_state::schema_for(block.world.runtime_selection())?;

@@ -762,9 +762,28 @@ fn check_transfer_capacity(profile: LocalnetPerfProfile, poll_ms: u64, resend_ti
     for index in 0..opts.peers.get() {
         let peer = out_dir.join(format!("peer{index}.toml"));
         let parsed = config::parse_peer_config(&fs::read_to_string(&peer).unwrap(), &peer).unwrap();
-        assert_eq!(parsed.queue.capacity.get(), 32_768);
+        let (capacity, retained, storage): (usize, u64, u64) =
+            if profile == LocalnetPerfProfile::Transfer20kOneSecond {
+                (493_000, 4_038_656_000, 43_253_760_000)
+            } else {
+                (32_768, 256 * 1024 * 1024, 1024 * 1024 * 1024)
+            };
+        assert_eq!(parsed.queue.capacity.get(), capacity);
         assert_eq!(parsed.queue.capacity_per_user.get(), 32_768);
-        assert_eq!(parsed.queue.max_retained_bytes.get(), 256 * 1024 * 1024);
+        assert_eq!(parsed.queue.max_retained_bytes.get(), retained);
+        assert_eq!(
+            parsed.kura.transaction_history_bytes.get(),
+            2 * 1024 * 1024 * 1024
+        );
+        assert_eq!(parsed.kura.blocks_in_memory.get(), 64);
+        assert_eq!(
+            parsed.nexus.storage.local_budget_bytes.unwrap().get(),
+            storage
+        );
+        assert_eq!(
+            parsed.torii.max_content_len.get(),
+            iroha_config::parameters::defaults::torii::MAX_CONTENT_LEN.get()
+        );
         let gossip = parsed.transaction_gossiper;
         assert_eq!(
             gossip.gossip_period,

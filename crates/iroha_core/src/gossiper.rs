@@ -6,7 +6,7 @@ use crate::retained_gossip::RetainedGossip;
 use crate::{
     IrohaNetwork, NetworkMessage,
     queue::{
-        GossipAdmission, GossipBatchEntry, Queue, RoutingDecision, RoutingPlan,
+        GossipAdmission, GossipBatchEntry, Queue, RoutingDecision, RoutingPlan, SubmissionOrigin,
         resolve_routing_decision, resolve_routing_plan_against_catalogs,
     },
     state::{State, StateReadOnly, StatelessValidationContext, TransactionsReadOnly},
@@ -1662,10 +1662,14 @@ impl TransactionGossiper {
         message: &RetainedGossip<Arc<TransactionGossip>>,
     ) -> Result<(), ExecutionDeferred> {
         let mut large_frames = Vec::new();
-        let result = self.admit_transaction_gossip(message.payload(), &mut large_frames);
         // The immediate sender supplied these bytes, even when it forwarded another
         // peer's message. Only remember a full frame the local queue actually retains.
         let peer = message.authenticated_via();
+        let result = self.admit_transaction_gossip(
+            message.payload(),
+            SubmissionOrigin::peer(peer),
+            &mut large_frames,
+        );
         for (frame, bytes) in large_frames {
             if let Some(hash) = self.queue.resident_hash_for_frame(&frame) {
                 let key = PeerRecentSendKey::new(hash);
@@ -1684,7 +1688,7 @@ impl TransactionGossiper {
     /// One completed admission attempt using a synthetic payload.
     #[cfg(test)]
     fn handle_transaction_gossip(&self, gossip: Arc<TransactionGossip>) {
-        self.admit_transaction_gossip(&gossip, &mut Vec::new())
+        self.admit_transaction_gossip(&gossip, SubmissionOrigin::Unattributed, &mut Vec::new())
             .expect("fixture gossip attempt must complete");
     }
     fn reject_oversized_incoming_batch(
@@ -1750,10 +1754,12 @@ impl TransactionGossiper {
     fn admit_transaction_gossip(
         &self,
         gossip: &TransactionGossip,
+        origin: SubmissionOrigin,
         large_frames: &mut Vec<(Hash, usize)>,
     ) -> Result<(), ExecutionDeferred> {
         let mut enqueued = 0_usize;
-        let admitted = self.admit_transaction_gossip_entries(gossip, &mut enqueued, large_frames);
+        let admitted =
+            self.admit_transaction_gossip_entries(gossip, origin, &mut enqueued, large_frames);
         if enqueued > 0 {
             self.queue.publish_teu_backlog_with_state(&self.state);
         }
@@ -1764,6 +1770,7 @@ impl TransactionGossiper {
     fn admit_transaction_gossip_entries(
         &self,
         gossip: &TransactionGossip,
+        origin: SubmissionOrigin,
         enqueued: &mut usize,
         large_frames: &mut Vec<(Hash, usize)>,
     ) -> Result<(), ExecutionDeferred> {
@@ -2333,7 +2340,7 @@ impl TransactionGossiper {
             let outcomes = if chunk.is_empty() {
                 Vec::new()
             } else {
-                self.admit_gossip_chunk(state, chunk)
+                self.admit_gossip_chunk(state, origin, chunk)
             };
             for (input, admission) in outcomes {
                 let AcceptedGossipInput {
@@ -2513,6 +2520,7 @@ impl TransactionGossiper {
     fn admit_gossip_chunk<'a>(
         &self,
         state: &State,
+        origin: SubmissionOrigin,
         chunk: Vec<(AcceptedTransaction<'static>, AcceptedGossipInput<'a>)>,
     ) -> Vec<(AcceptedGossipInput<'a>, GossipAdmission)> {
         fn deferred(admission: &GossipAdmission) -> bool {
@@ -2533,6 +2541,7 @@ impl TransactionGossiper {
         let shared =
             self.queue
                 .with_unpublished_ingress_admission(state, operations, |admission| {
+                    admission.set_origin(origin);
                     for (tx, input) in pending.by_ref() {
                         let outcome =
                             admission.admit_gossip(tx, input.advertised_plan, Some(&input.frame));
@@ -2545,9 +2554,9 @@ impl TransactionGossiper {
                 });
         if shared.is_err() && !stopped {
             for (tx, input) in pending {
-                let outcome = self
-                    .queue
-                    .admit_gossip_with_state(tx, state, input.advertised_plan);
+                let outcome =
+                    self.queue
+                        .admit_gossip_with_state(tx, state, input.advertised_plan, origin);
                 let stop = deferred(&outcome);
                 outcomes.push((input, outcome));
                 if stop {
@@ -3771,6 +3780,7 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
                 iroha_config::parameters::defaults::kura::BLOCK_HASH_HISTORY_BYTES,
             transaction_history_bytes:
                 iroha_config::parameters::defaults::kura::TRANSACTION_HISTORY_BYTES,
+            resident_block_bytes: iroha_config::parameters::defaults::kura::RESIDENT_BLOCK_BYTES,
             membership_storage: iroha_config::parameters::defaults::kura::MEMBERSHIP_STORAGE_POLICY,
             fastpq_artifacts: iroha_config::parameters::defaults::kura::FASTPQ_ARTIFACT_POLICY,
             debug_output_new_blocks: false,
@@ -4309,6 +4319,7 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
                 iroha_config::parameters::defaults::kura::BLOCK_HASH_HISTORY_BYTES,
             transaction_history_bytes:
                 iroha_config::parameters::defaults::kura::TRANSACTION_HISTORY_BYTES,
+            resident_block_bytes: iroha_config::parameters::defaults::kura::RESIDENT_BLOCK_BYTES,
             membership_storage: iroha_config::parameters::defaults::kura::MEMBERSHIP_STORAGE_POLICY,
             fastpq_artifacts: iroha_config::parameters::defaults::kura::FASTPQ_ARTIFACT_POLICY,
             debug_output_new_blocks: false,
@@ -4388,6 +4399,7 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
                 iroha_config::parameters::defaults::kura::BLOCK_HASH_HISTORY_BYTES,
             transaction_history_bytes:
                 iroha_config::parameters::defaults::kura::TRANSACTION_HISTORY_BYTES,
+            resident_block_bytes: iroha_config::parameters::defaults::kura::RESIDENT_BLOCK_BYTES,
             membership_storage: iroha_config::parameters::defaults::kura::MEMBERSHIP_STORAGE_POLICY,
             fastpq_artifacts: iroha_config::parameters::defaults::kura::FASTPQ_ARTIFACT_POLICY,
             debug_output_new_blocks: false,
@@ -4612,6 +4624,7 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
                 iroha_config::parameters::defaults::kura::BLOCK_HASH_HISTORY_BYTES,
             transaction_history_bytes:
                 iroha_config::parameters::defaults::kura::TRANSACTION_HISTORY_BYTES,
+            resident_block_bytes: iroha_config::parameters::defaults::kura::RESIDENT_BLOCK_BYTES,
             membership_storage: iroha_config::parameters::defaults::kura::MEMBERSHIP_STORAGE_POLICY,
             fastpq_artifacts: iroha_config::parameters::defaults::kura::FASTPQ_ARTIFACT_POLICY,
             debug_output_new_blocks: false,
@@ -5188,6 +5201,7 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
                 iroha_config::parameters::defaults::kura::BLOCK_HASH_HISTORY_BYTES,
             transaction_history_bytes:
                 iroha_config::parameters::defaults::kura::TRANSACTION_HISTORY_BYTES,
+            resident_block_bytes: iroha_config::parameters::defaults::kura::RESIDENT_BLOCK_BYTES,
             membership_storage: iroha_config::parameters::defaults::kura::MEMBERSHIP_STORAGE_POLICY,
             fastpq_artifacts: iroha_config::parameters::defaults::kura::FASTPQ_ARTIFACT_POLICY,
             debug_output_new_blocks: false,
@@ -6419,6 +6433,7 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
                 iroha_config::parameters::defaults::kura::BLOCK_HASH_HISTORY_BYTES,
             transaction_history_bytes:
                 iroha_config::parameters::defaults::kura::TRANSACTION_HISTORY_BYTES,
+            resident_block_bytes: iroha_config::parameters::defaults::kura::RESIDENT_BLOCK_BYTES,
             membership_storage: iroha_config::parameters::defaults::kura::MEMBERSHIP_STORAGE_POLICY,
             fastpq_artifacts: iroha_config::parameters::defaults::kura::FASTPQ_ARTIFACT_POLICY,
             debug_output_new_blocks: false,

@@ -397,6 +397,61 @@ fn execution_output_preserves_sealed_outer_source_and_inner_call_identity() {
     );
 }
 
+/// Every sequence of up to four owners of two hashes, against the first-owner rule: a later
+/// owner of a hash is allowed only if it and the first owner are anonymous Network inputs.
+#[test]
+fn repeated_calls_are_allowed_between_anonymous_network_inputs_only() {
+    let hashes = [Hash::new(b"first call"), Hash::new(b"second call")];
+    let mut refused = 0;
+    for length in 0..=4_u32 {
+        for sequence in 0..4_usize.pow(length) {
+            let mut calls: Vec<_> = (0..length)
+                .map(|position| sequence / 4_usize.pow(position) % 4)
+                .map(|owner| (hashes[owner / 2], owner % 2 == 1))
+                .collect();
+            let mut first = std::collections::BTreeMap::new();
+            let mut expected = false;
+            for (call, anonymous) in calls.iter().copied() {
+                expected |= first
+                    .insert(call, anonymous)
+                    .is_some_and(|earlier| !(earlier && anonymous));
+            }
+            assert_eq!(repeats_ordinary_call(&mut calls), expected, "{calls:?}");
+            refused += usize::from(expected);
+        }
+    }
+    assert!(refused > 0);
+}
+
+/// A repeated call and another error are reported in row order.
+#[test]
+fn a_repeated_call_keeps_its_place_among_the_other_row_errors() {
+    let row = |input_index| {
+        let mut row = network();
+        if let ExecutionOutputV1::Network(output) = &mut row {
+            output.input_index = input_index;
+        }
+        row
+    };
+    let repeated = "multiple outputs claim one execution call";
+    let unordered = "network outputs are missing, duplicated or unordered";
+    let omitted = "execution outputs omit a network source";
+    for (inputs, rows, expected) in [
+        (2, vec![0, 1], repeated),
+        (2, vec![0, 1, 1], repeated),
+        (3, vec![0, 1], repeated),
+        (3, vec![0, 2, 1], unordered),
+        (2, vec![0], omitted),
+    ] {
+        let inputs = vec![input(); inputs];
+        let rows: Vec<_> = rows.into_iter().map(row).collect();
+        assert_eq!(
+            validate_execution_outputs_v1(&rows, proposal(), 8, &inputs).unwrap_err(),
+            expected
+        );
+    }
+}
+
 #[test]
 fn execution_output_rejects_foreign_sources_phases_and_duplicate_candidates() {
     let inputs = vec![input()];

@@ -7641,10 +7641,25 @@ def native_parent_sources():
         "immutable": (model / "block/prepared_signatures/immutable.rs").read_text(),
         "scheduler": (model / "block/prepared_signatures/parent_result.rs").read_text(),
         "context": (model / "block/prepared_signatures/parent_result/context.rs").read_text(),
+        "entries": (model / "block/prepared_signatures/parent_result/entries.rs").read_text(),
         "block": (model / "block/mod.rs").read_text(),
         "comparison": (model / "block/prepared_signatures/payload_comparison.rs").read_text(),
         "availability": (ROOT / "crates/iroha_core/src/sumeragi/certified_chain.rs").read_text(),
+        "publisher": (ROOT / "crates/iroha_core/src/sumeragi/executor.rs").read_text(),
     }
+
+
+@lru_cache(maxsize=16)
+def compact_code(source):
+    """Executable text without whitespace, comments or literal contents."""
+    return re.sub(r"\s+", "", rust_index.mask(source))
+
+
+def assert_declared_once(source, *items):
+    """Match whole constants, statics and types, which belong to no function body."""
+    for item in items:
+        found = compact_code(source).count(re.sub(r"\s+", "", item))
+        assert found == 1, f"expected one declaration, found {found}: {item.strip()}"
 
 
 def assert_original_native_decoder(acquisition):
@@ -7758,8 +7773,8 @@ def assert_original_native_decoder(acquisition):
     assert_native_parent_witness(**native_parent_sources())
 
 
-def assert_native_parent_witness(wire, parent, signatures, immutable, scheduler, block, comparison, availability,
-                                 context):
+def assert_native_parent_witness(wire, parent, signatures, immutable, scheduler, entries, block, comparison,
+                                 availability, context, publisher):
     """Only exact bytes, original custody and the same registry authorize reuse."""
     checked = decoder_controls(wire)
     cache = decoder_controls(parent)
@@ -7790,7 +7805,7 @@ def assert_native_parent_witness(wire, parent, signatures, immutable, scheduler,
     cache("eligible", "MeasuredBlockWire::projectable(block) && closed_transfer_body(block)")
     cache("checked_for_overlap", """
         if !eligible_context(wire.len()) { return None; }
-        let slot = self.0[(height & 1) as usize].try_lock().ok()?;
+        let slot = self.slots.witness(height).try_lock().ok()?;
         let old = slot.as_ref()?;
         if !old.ordinary || !old.image.registry.same_installation(registry) { return None; }
         let image = old.image.clone();
@@ -7868,25 +7883,37 @@ def assert_native_parent_witness(wire, parent, signatures, immutable, scheduler,
                     && effects.parent_service_commit_qc.as_ref().is_none_or(|qc| qc.admitted_to(pool))
             })
     """)
+    # A waiting reader makes every check itself afterwards. Only the allocation whose own
+    # encoding is the image omits the second encoding. All other bodies are compared in full.
     cache("reuse", """
+        {
         if !resident.belongs_to(pool) || !eligible_context(wire.len())
             || (prepared && !prepared_children(&resident, pool)) { return None; }
+        self.slots.settle(&resident, prepared);
         let registry = Registry::capture();
-        let (identities, image) = {
+        let (identities, image, published) = {
             let slot = self.slot(&resident).try_lock().ok()?;
             let old = slot.as_ref()?;
             let accepted = if prepared { old.prepared } else { old.ordinary };
             if !accepted || !old.image.registry.same_installation(&registry) {
                 return None;
             }
-            (old.identities.clone(), old.image.clone())
+            let published = old.published.as_ref()
+                .is_some_and(|block| SharedSignedBlock::ptr_eq(block, &resident));
+            (old.identities.clone(), old.image.clone(), published)
         };
-        if image.wire.as_slice() != wire || !eligible(&resident) { return None; }
-        let frame = wire.strip_prefix(&[SignedBlock::WIRE_VERSION])?;
-        crate::block::verify_ordinary_frame(resident.as_ref(), frame).ok()?;
+        if image.wire.as_slice() != wire { return None; }
+        if !published {
+            if !eligible(&resident) { return None; }
+            let frame = wire.strip_prefix(&[SignedBlock::WIRE_VERSION])?;
+            crate::block::verify_ordinary_frame(resident.as_ref(), frame).ok()?;
+        }
+        #[cfg(all(test, feature = ""))]
+        PUBLISHED_HITS.set(PUBLISHED_HITS.get() + usize::from(published));
         registry.current().then_some(MeasuredBlockWire {
             block: resident, identities: Some(identities), parent_image: Some(image),
         })
+        }
     """)
     cache("into_measured_parent", """
         match self.prepared_registry.take() {
@@ -7936,17 +7963,11 @@ def assert_native_parent_witness(wire, parent, signatures, immutable, scheduler,
         if let Some(old) = slot.as_mut() && old.merge(wire, &registry, prepared, None) {
             return Some(old.image.clone());
         }
-        static BUDGET: OnceLock<AllocationBudget> = OnceLock::new();
-        let pool = BUDGET.get_or_init(|| AllocationBudget::new(64 * 1024 * 1024));
         *slot = None;
-        let mut control = pool.try_reserve(Image::allocation_layout()).ok()?;
-        let mut saved = ChargedBuffer::new(wire.len(), pool).ok()?;
-        saved.append(wire).ok()?;
-        let image = Image::from_reservation(
-            ParentImage { wire: saved, registry, }, &mut control,
-        ).ok()?;
+        let image = save_image(wire, registry, image_pool())?;
         *slot = Some(Witness {
             image: image.clone(), identities: ids.clone(), source_digest, ordinary: !prepared, prepared,
+            published: None,
         });
         Some(image)
     """)
@@ -7970,6 +7991,472 @@ def assert_native_parent_witness(wire, parent, signatures, immutable, scheduler,
     assert_native_parent_context(prepared, decoder_controls(context))
     assert_native_shared_decode(decoder_controls(immutable))
     assert_native_parent_proposal(cache, decoder_controls(availability))
+    assert_native_parent_budgets(parent, scheduler, entries, comparison)
+    assert_native_published_parent(parent)
+    assert_native_publication_order(publisher)
+    assert_native_split_entries(entries)
+    assert_native_split_proposal(decoder_controls(comparison), decoder_controls(block))
+
+
+def assert_native_parent_budgets(parent, scheduler, entries, comparison):
+    """Saved frames, second graphs, helper counters and their vectors keep separate fixed ceilings."""
+    assert_declared_once(
+        parent,
+        "pub(super) const MIN_OVERLAP_BYTES: usize = 1024 * 1024;",
+        "const MIN_PUBLISHED_ENTRIES: usize = 1024;",
+        "const CHECK_STACK_BYTES: usize = 16 * 1024 * 1024;",
+        "const MAX_IMAGE_BYTES: usize = 128 * 1024 * 1024;",
+        "const GRAPH_BYTES_PER_WIRE_BYTE: usize = 2;",
+        "const MAX_GRAPH_BYTES: usize = 64 * 1024 * 1024;",
+    )
+    cache = decoder_controls(parent)
+    cache("image_pool", """
+        {
+            static BUDGET: OnceLock<AllocationBudget> = OnceLock::new();
+            BUDGET.get_or_init(|| AllocationBudget::new(MAX_IMAGE_BYTES))
+        }
+    """)
+    cache("graph_pool", """
+        {
+            static BUDGET: OnceLock<AllocationBudget> = OnceLock::new();
+            BUDGET.get_or_init(|| AllocationBudget::new(MAX_GRAPH_BYTES))
+        }
+    """)
+    # Every saved frame is charged before its bytes are copied, also the published one.
+    cache("save_image", """
+        {
+            let mut control = pool.try_reserve(Image::allocation_layout()).ok()?;
+            let mut saved = ChargedBuffer::new(wire.len(), pool).ok()?;
+            saved.append(wire).ok()?;
+            Image::from_reservation(ParentImage { wire: saved, registry, }, &mut control,).ok()
+        }
+    """)
+    assert_declared_once(
+        parent,
+        "pub(super) type Image = ChargedShared<ParentImage>;",
+        "pub(super) struct ParentImage { wire: ChargedBuffer<u8>, registry: Registry, }",
+    )
+    assert compact_code(parent).count("ParentImage{wire:saved,registry,}") == 1
+    assert_declared_once(scheduler, """
+        static WORKERS: LazyLock<AllocationBudget> =
+            LazyLock::new(|| AllocationBudget::new(4 * DecodeBudgetContext::allocation_layout().size()));
+    """)
+    assert_declared_once(comparison, "const HELPERS: usize = 7;", """
+        static WORKERS: LazyLock<AllocationBudget> = LazyLock::new(|| {
+            AllocationBudget::new(2 * HELPERS * DecodeBudgetContext::allocation_layout().size())
+        });
+    """)
+    assert_declared_once(
+        entries,
+        "const HELPERS: usize = 7;",
+        "const MAX_READERS: usize = 3;",
+        "const MIN_SPLIT_BYTES: usize = 1024 * 1024;",
+        "const MAX_SCRATCH_BYTES: usize = 64 * 1024 * 1024;",
+        """
+        static WORKERS: LazyLock<AllocationBudget> = LazyLock::new(|| {
+            AllocationBudget::new(MAX_READERS * HELPERS * DecodeBudgetContext::allocation_layout().size())
+        });
+        """,
+        """
+        static SCRATCH: LazyLock<AllocationBudget> =
+            LazyLock::new(|| AllocationBudget::new(MAX_SCRATCH_BYTES));
+        """,
+    )
+
+
+def assert_native_published_parent(parent):
+    """A worker marks one image of one allocation, and each mode only after its own strict decoder."""
+    cache = decoder_controls(parent)
+    assert_declared_once(
+        parent,
+        "pub struct ParentWireCache { slots: Arc<Slots>, worker: Mutex<Option<JoinHandle<()>>>, }",
+        """
+        struct Slots {
+            witnesses: [Mutex<Option<Witness>>; 2], checking: Mutex<Option<Checking>>, settled: Condvar,
+        }
+        """,
+        "struct Checking { block: SharedSignedBlock, ordinary: bool, }",
+        """
+        struct Witness {
+            image: Image, identities: Identities, source_digest: Option<Hash>, ordinary: bool, prepared: bool,
+            published: Option<SharedSignedBlock>,
+        }
+        """,
+        "struct PublishedCheck { slots: Arc<Slots>, block: SharedSignedBlock, }",
+        "struct Unaccepted<'a>(Option<&'a PublishedCheck>);",
+    )
+    cache("Slots::witness", "{ &self.witnesses[(height & 1) as usize] }")
+    cache("ParentWireCache::slot", "{ self.slots.witness(block.header().height().get()) }")
+    cache("Slots::retire", """
+        {
+            let slot = self.witness(block.header().height().get());
+            let retired = slot.lock().ok().and_then(|mut slot| slot.take());
+            drop(retired);
+        }
+    """)
+    cache("Slots::checking", "{ self.checking.lock().unwrap_or_else(PoisonError::into_inner) }")
+    # Waiting is scheduling only: it answers nothing, and only for this allocation and mode.
+    cache("Slots::settle", """
+        {
+            let running = |checking: &mut Option<Checking>| {
+                checking.as_ref().is_some_and(|check| {
+                    SharedSignedBlock::ptr_eq(&check.block, resident) && (prepared || !check.ordinary)
+                })
+            };
+            drop(self.settled.wait_while(self.checking(), running));
+        }
+    """)
+    cache("ParentWireCache::publish", """
+        {
+            if block.network_entrypoint_count() < MIN_PUBLISHED_ENTRIES || !self.start(block, image_pool()) {
+                self.slots.retire(block);
+            }
+        }
+    """)
+    cache("ParentWireCache::start", """
+        {
+            if !eligible_context(0) { return false; }
+            let Ok(mut worker) = self.worker.try_lock() else { return false; };
+            if worker.as_ref().is_some_and(|job| !job.is_finished()) { return false; }
+            if let Some(finished) = worker.take() { let _ = finished.join(); }
+            let registry = Registry::capture();
+            let discriminant = chain_discriminant();
+            let images = images.clone();
+            let check = PublishedCheck::begin(&self.slots, block);
+            *worker = std::thread::Builder::new().name("".to_owned()).stack_size(CHECK_STACK_BYTES)
+                .spawn(move || {
+                    let _chain = ChainDiscriminantGuard::enter(discriminant);
+                    let _ = check.run(registry, &images, graph_pool());
+                })
+                .ok();
+            worker.is_some()
+        }
+    """)
+    cache("PublishedCheck::begin", """
+        {
+            *slots.checking() = Some(Checking { block: block.clone(), ordinary: false, });
+            Self { slots: Arc::clone(slots), block: block.clone(), }
+        }
+    """)
+    cache("PublishedCheck::settle_ordinary", """
+        {
+            if let Some(check) = self.slots.checking().as_mut() { check.ordinary = true; }
+            self.slots.settled.notify_all();
+        }
+    """)
+    cache("PublishedCheck::finish", """
+        {
+            let finished = self.slots.checking().take();
+            self.slots.settled.notify_all();
+            drop(finished);
+        }
+    """)
+    # The image is the canonical encoding of this allocation, saved under the captured registry.
+    cache("PublishedCheck::run", """
+        {
+            let block = &self.block;
+            self.slots.retire(block);
+            if !registry.current() || !eligible(block) { return None; }
+            let encoded = block.encode_wire().ok()?;
+            if !eligible_context(encoded.len()) { return None; }
+            let image = save_image(&encoded, registry, images)?;
+            drop(encoded);
+            self.check(&image, images, graphs)
+        }
+    """)
+    cache("PublishedCheck::check", """
+        {
+            let length = image.wire.as_slice().len();
+            let credit = (length >= MIN_OVERLAP_BYTES)
+                .then(|| length.checked_mul(GRAPH_BYTES_PER_WIRE_BYTE))
+                .flatten()
+                .and_then(|bytes| graphs.try_reserve_bytes(bytes).ok());
+            let (overlap, beside) = if credit.is_some() {
+                let (overlap, beside) = decode_beside(image, images, || self.check_ordinary(image));
+                (overlap?, beside)
+            } else {
+                (self.check_ordinary(image)?, None)
+            };
+            #[cfg(all(test, feature = ""))]
+            CHECKED_BESIDE.set(CHECKED_BESIDE.get() + usize::from(beside.is_some()));
+            let credit = credit.filter(|_| beside.is_some());
+            let prepared = match beside {
+                Some(block) => block,
+                None => decode_saved(image, images, overlap)?,
+            };
+            if !image.registry.current() { return None; }
+            let slot = self.slots.witness(self.block.header().height().get());
+            if let Some(witness) = slot.lock().ok()?.as_mut() && Image::ptr_eq(&witness.image, image) {
+                witness.prepared = true;
+            }
+            self.finish();
+            drop((prepared, credit));
+            Some(())
+        }
+    """)
+    cache("PublishedCheck::check_ordinary", """
+        {
+            let mut unaccepted = Unaccepted(Some(self));
+            let block = &self.block;
+            let wire = image.wire.as_slice();
+            let (decoded, projections) = project_during(wire, true, || {
+                crate::block::decode_parent_candidate(wire, Some(block))
+            });
+            let decoded = decoded.ok()?;
+            let (identities, source_digest) = match projections {
+                Some(projections) => projections,
+                None => (MeasuredBlockWire::identities(wire)?, None),
+            };
+            if !image.registry.current() { return None; }
+            let slot = self.slots.witness(block.header().height().get());
+            *slot.lock().ok()? = Some(Witness {
+                image: image.clone(), identities, source_digest, ordinary: true, prepared: false,
+                published: Some(block.clone()),
+            });
+            self.settle_ordinary();
+            unaccepted.0 = None;
+            drop(decoded);
+            Some(ResultOverlap::Checked(wire, source_digest))
+        }
+    """)
+    # Only the worker's ordinary mark can bind an allocation to an image.
+    assert compact_code(parent).count("published:Some(") == 1
+    cache("decode_saved", """
+        {
+            let mut decoder = PreparedSignedBlockSignaturesDecode::new(images).ok()?;
+            let checked = CheckedWire::decode_prepared_inner(&mut decoder, &image.wire, overlap).ok()?;
+            Some(checked.into_block())
+        }
+    """)
+    # The second decoder precedes the ordinary verdict, so it reads no result ahead.
+    cache("decode_beside", """
+        {
+            let discriminant = chain_discriminant();
+            #[cfg(all(test, feature = ""))]
+            let (before_ordinary, after_prepared) = BESIDE_HOOKS.take().unzip();
+            std::thread::scope(|scope| {
+                let prepared = std::thread::Builder::new().name("".to_owned()).stack_size(CHECK_STACK_BYTES)
+                    .spawn_scoped(scope, || {
+                        #[cfg(all(test, feature = ""))]
+                        let _after = published_tests::AfterDecode(after_prepared);
+                        let _chain = ChainDiscriminantGuard::enter(discriminant);
+                        decode_saved(image, images, ResultOverlap::Serial)
+                    })
+                    .ok();
+                #[cfg(all(test, feature = ""))]
+                if let Some(run) = before_ordinary { run(); }
+                let result = ordinary();
+                let prepared = prepared.and_then(|job| job.join().ok()).flatten();
+                (result, prepared)
+            })
+        }
+    """)
+    # Every early end releases the waiting readers, and no worker outlives its store.
+    cache("Unaccepted::drop", "{ if let Some(check) = self.0 { check.finish(); } }")
+    cache("PublishedCheck::drop", "{ self.finish(); }")
+    cache("ParentWireCache::drop", """
+        {
+            let worker = self.worker.get_mut().unwrap_or_else(PoisonError::into_inner);
+            if let Some(worker) = worker.take() { let _ = worker.join(); }
+        }
+    """)
+
+
+def assert_native_publication_order(publisher):
+    """Offer the certified allocation that staging retains, and only in forward execution."""
+    decoder_controls(publisher)("prepare_inner", """
+        let (committed, prepared_wire) = valid.certify(certificate, shell, &mut live.events);
+        let staged = StagedBlock { block_hash, executed: committed.shared().clone(), };
+        live.phase = PublicationPhase::Prepared {
+            hashes, committed, staged: staged.clone(), prepared_wire: prepared_wire.clone(), qc, state_events: None,
+        };
+        if origin == CommitTelemetryOrigin::Forward {
+            self.state.kura().parent_frames.publish(&staged.executed);
+        }
+        self.context.staging.stage_prepared(staged, &prepared_wire);
+        Ok(Some(live.result))
+    """)
+    assert compact_code(publisher).count("parent_frames.publish(") == 1
+
+
+def assert_native_split_entries(entries):
+    """Helpers decode only planned spans of the borrowed field under private counters."""
+    split = decoder_controls(entries)
+    split("Part::decode", """
+        {
+            let _chain = ChainDiscriminantGuard::enter(discriminant);
+            let _flags = DecodeFlagsGuard::enter(COMPACT_LEN);
+            if !same_registry(registry) { return None; }
+            let backing = spans.len().checked_mul(size_of::<TransactionEntrypoint>())?;
+            let scratch = scratch.try_reserve_bytes(backing).ok()?;
+            let mut entries = Vec::new();
+            entries.try_reserve_exact(spans.len()).ok()?;
+            credit.charges.with(|| decode_entries(&mut entries, bytes, spans)).ok()?;
+            same_registry(registry).then_some(Self { entries, _scratch: scratch, credit, })
+        }
+    """)
+    split("Part::admit", """
+        {
+            if !same_registry(registry) || self.credit.admit().is_none() { return false; }
+            entries.append(&mut self.entries);
+            true
+        }
+    """)
+    split("decode_entries", """
+        {
+            for span in spans {
+                let entry = span.get(bytes)?;
+                let (value, used) = core::decode_field_canonical::<TransactionEntrypoint>(entry)?;
+                if used != entry.len() { return Err(norito::Error::LengthMismatch); }
+                entries.push(value);
+            }
+            Ok(())
+        }
+    """)
+    split("eligible", """
+        { len >= MIN_SPLIT_BYTES && eligible_profile() && !lifecycle_instruction_validation_active() }
+    """)
+    split("decode", """
+        {
+            if !eligible(field.bytes().len()) { return field.decode_owned(); }
+            #[cfg(test)]
+            if let Some(workers) = OWN_WORKERS.take() { return decode_with(field, &workers, &SCRATCH); }
+            decode_with(field, &WORKERS, &SCRATCH)
+        }
+    """, field="Vec<TransactionEntrypoint>")
+    split("decode_with", """
+        {
+            field.with_payload(|bytes| -> Result<_, DecodeIntoError<Infallible>> {
+                Ok(decode_parts(bytes, workers, scratch)?)
+            })
+            .map_err(DecodeIntoError::into_codec)
+        }
+    """)
+    split("decode_parts", """
+        {
+            let plan = core::plan_binary_sequence(bytes, COMPACT_LEN)?;
+            let count = plan.spans.len();
+            let storage = count.checked_mul(size_of::<TransactionEntrypoint>())
+                .ok_or(norito::Error::LengthMismatch)?;
+            core::reserve_decode_allocation(storage)?;
+            let mut entries = Vec::new();
+            entries.try_reserve(count).map_err(|_| norito::Error::AllocationFailed {
+                bytes: u64::try_from(storage).unwrap_or(u64::MAX),
+            })?;
+            let mut parts = plan.spans.chunks(count.div_ceil(HELPERS + 1).max(1));
+            let first = parts.next().unwrap_or_default();
+            let discriminant = chain_discriminant();
+            let registry = &installed_instruction_registry();
+            std::thread::scope(|scope| {
+                let mut jobs = Vec::with_capacity(HELPERS);
+                for spans in parts {
+                    let length = spans.iter().map(SequenceSpan::len).sum::<usize>();
+                    let job = core::active_decode_limits_remaining()
+                        .and_then(|limits| ResultCredit::reserve(length, limits, workers))
+                        .and_then(|credit| {
+                            std::thread::Builder::new().stack_size(16 * 1024 * 1024)
+                                .spawn_scoped(scope, move || {
+                                    Part::decode(bytes, spans, credit, scratch, discriminant, registry)
+                                })
+                                .ok()
+                        });
+                    jobs.push((spans, job));
+                }
+                let decoded = decode_entries(&mut entries, bytes, first);
+                let mut helped = Vec::with_capacity(jobs.len());
+                for (spans, job) in jobs {
+                    helped.push((spans, job.and_then(|job| job.join().ok()).flatten()));
+                }
+                decoded?;
+                for (spans, part) in helped {
+                    if part.is_some_and(|part| part.admit(registry, &mut entries)) {
+                        #[cfg(test)]
+                        ADMISSIONS.set(ADMISSIONS.get() + 1);
+                    } else {
+                        decode_entries(&mut entries, bytes, spans)?;
+                    }
+                }
+                Ok::<_, norito::Error>(())
+            })?;
+            if plan.used != bytes.len() { return Err(norito::Error::LengthMismatch); }
+            Ok(entries)
+        }
+    """)
+    # The ordinary payload walk is the generated one. Every other field keeps its owning decoder.
+    split("Owned::decode_field", "{ Ok(decode(field)?) }", field="Vec<TransactionEntrypoint>")
+    split("decode_field", "{ Ok(field.decode_owned()?) }", field="$field")
+    assert_declared_once(entries, """
+        impl DecodeField<$index, $field> for Owned {
+            type Value = $field;
+            fn decode_field(
+                &mut self, field: CanonicalField<'_, $field>,
+            ) -> Result<Self::Value, DecodeIntoError<Self::Error>> {
+    """, "struct Owned; impl FieldDestination for Owned { type Error = Infallible; }", """
+        owned_fields! {
+            0 => BlockHeader,
+            2 => Option<DaCommitmentBundle>,
+            3 => Option<DaProofPolicyBundle>,
+            4 => Option<DaPinIntentBundle>,
+            5 => Option<NposConsensusEffects>,
+            6 => Option<FinalizedGlobalThresholdBeaconPulseV1>,
+            7 => Option<BlockExecutionContextBundle>,
+        }
+    """)
+    split("decode_payload", """
+        {
+            if !eligible(field.bytes().len()) { return field.decode_owned(); }
+            field.with_payload(|bytes| -> Result<_, DecodeIntoError<Infallible>> {
+                let ((header, external_entrypoints, da_commitments, da_proof_policies, da_pin_intents,
+                    npos_consensus_effects, global_beacon_pulse, execution_context,), used,) =
+                    BlockPayload::decode_fields(bytes, &mut Owned)?;
+                if used != bytes.len() { return Err(norito::Error::LengthMismatch.into()); }
+                Ok(BlockPayload {
+                    header, external_entrypoints, da_commitments, da_proof_policies, da_pin_intents,
+                    npos_consensus_effects, global_beacon_pulse, execution_context,
+                })
+            })
+            .map_err(DecodeIntoError::into_codec)
+        }
+    """, field="BlockPayload")
+
+
+def assert_native_split_proposal(compare, block):
+    """The split proposal match keeps the whole-frame comparator and the original refusals."""
+    compare("split_resultless_match", """
+        {
+            let frame = wire.strip_prefix(&[Self::WIRE_VERSION])?;
+            let (payload, _) = frame_probe(&self.payload, frame)?;
+            let proposal = SignedBlockOutputCandidate {
+                signatures: OutputFieldRef(&self.signatures), payload: OutputFieldRef(&payload),
+                result: None, commit_certificate: None,
+            };
+            Some(Self::matches_proposal_wire(&proposal, wire, || { self.checked_raw_resultless_payload_len() }))
+        }
+    """)
+    block("is_resultless_proposal", "{ self.result.is_none() && self.commit_certificate.is_none() }")
+    block("matches_resultless_proposal_wire", """
+        {
+            if !self.is_resultless_proposal() || wire.first() != Some(&Self::WIRE_VERSION) { return Ok(false); }
+            if let Some(result) = self.split_resultless_match(wire) { return result; }
+            let proposal = SignedBlockOutputCandidate {
+                signatures: OutputFieldRef(&self.signatures), payload: OutputFieldRef(&self.payload),
+                result: None, commit_certificate: None,
+            };
+            Self::matches_proposal_wire(&proposal, wire, || { self.checked_raw_resultless_payload_len() })
+        }
+    """)
+    block("matches_proposal_wire", """
+        let version_matches = wire.first() == Some(&Self::WIRE_VERSION);
+        let expected = wire.get(1..).unwrap_or_default();
+        let compare_exact = version_matches && !norito::core::decode_limits_active()
+            && !norito::core::encode_work_accounting_active();
+        let exact = compare_exact.then(|| norito::verify_exact_canonical_frame(proposal, expected));
+        if let Some(Ok(())) = exact {
+            let len = norito::core::Header::read(expected)?.length;
+            enforce_payload_len_limit(usize::try_from(len).map_err(|_| NoritoFrameError::LengthMismatch)?,)?;
+            return Ok(true);
+        }
+    """)
 
 
 def assert_native_parent_comparison(compare):
@@ -8010,41 +8497,105 @@ def assert_native_parent_comparison(compare):
     compare("projected", "!source.external_entrypoints.iter().all(closed_transfer)",
             "external_entrypoints: Entries { values: external_entrypoints, bytes, }")
     compare("same_registry", "(Some(original), Some(current)) => Arc::ptr_eq(original, &current), _ => false,")
+    compare("Entries::serialize", """
+        {
+            #[cfg(test)]
+            if let Some(pool) = FRAME_WORKER.take() { return self.compare(writer, &pool); }
+            self.compare(writer, &WORKERS)
+        }
+    """)
+    compare("Elements::serialize", "{ for entry in self.0 { core::write_len_prefixed(writer, entry)?; } Ok(()) }")
+    compare("Entries::ranges", """
+        {
+            let (count, width) = core::inspect_raw_seq_len_slice(self.bytes).ok()?;
+            if count != self.values.len() { return None; }
+            let mut rest = self.bytes.get(width..)?;
+            let share = count.div_ceil(HELPERS + 1).max(1);
+            let mut ranges = Vec::with_capacity(HELPERS + 1);
+            for values in self.values.chunks(share) {
+                let mut after = rest;
+                for _ in values {
+                    let (len, prefix) = core::inspect_raw_len_from_slice_with_flags(
+                        after, core::header_flags::COMPACT_LEN,
+                    ).ok()?;
+                    after = after.get(prefix.checked_add(len)?..)?;
+                }
+                ranges.push((values, &rest[..rest.len() - after.len()]));
+                rest = after;
+            }
+            Some(ranges)
+        }
+    """)
+    # Each range holds its own credit, is compared in full and is admitted at its serial position.
     compare("Entries::compare", """
-        let (first, last) = self.values.split_at(self.values.len() / 2);
-        if core::encode_work_accounting_active()
-            || core::effective_decode_flags() != Some(core::header_flags::COMPACT_LEN)
-        { return self.values.serialize(writer); }
-        let Some(bytes) = self.suffix(first.len()) else { return self.values.serialize(writer); };
-        let (charges, _slot) = if let Some(limits) = core::active_decode_limits_remaining() {
-            let Ok(charges) = DecodeBudgetContext::try_new_owned(limits, pool) else {
+        {
+            if core::encode_work_accounting_active()
+                || core::effective_decode_flags() != Some(core::header_flags::COMPACT_LEN)
+            { return self.values.serialize(writer); }
+            let Some(ranges) = self.ranges() else { return self.values.serialize(writer); };
+            let Some(((first, _), later)) = ranges.split_first() else {
                 return self.values.serialize(writer);
             };
-            (Some(charges), None)
-        } else {
-            let Ok(slot) = pool.try_reserve(DecodeBudgetContext::allocation_layout()) else {
+            let limits = core::active_decode_limits_remaining();
+            let jobs: Vec<_> = later.iter().map(|(values, bytes)| {
+                let credit = match limits {
+                    Some(limits) => DecodeBudgetContext::try_new_owned(limits, pool).ok()
+                        .map(|charges| (Some(charges), None)),
+                    None => pool.try_reserve(DecodeBudgetContext::allocation_layout()).ok()
+                        .map(|slot| (None, Some(slot))),
+                };
+                (*values, *bytes, credit)
+            }).collect();
+            if jobs.iter().all(|(_, _, credit)| credit.is_none()) {
                 return self.values.serialize(writer);
-            };
-            (None, Some(slot))
-        };
-    """, """
-        let _chain = ChainDiscriminantGuard::enter(chain);
-        let compare = || {
-            let _wire = EncodeValueDepthGuard::enter()?;
-            let _payload = EncodeValueDepthGuard::enter()?;
-            norito::codec::verify_exact_payload(&Elements(last), bytes)
-        };
-        same_registry(&registry)
-            && match &charges { Some(charges) => charges.with(compare), None => compare(), }.is_ok()
-            && same_registry(&registry)
-    """, """
-        Elements(first).serialize(writer)
-        })();
-        let matched = job.join().unwrap_or(false);
-        prefix?;
-        if matched && same_registry(&registry)
-            && charges.as_ref().is_none_or(|c| c.charge_to_active().is_ok())
-    """, "writer.write_all(bytes)?; Ok(()) } else { Elements(last).serialize(writer) }")
+            }
+            let chain = chain_discriminant();
+            let registry = &installed_instruction_registry();
+            std::thread::scope(|scope| {
+                let mut running = Vec::with_capacity(jobs.len());
+                for (values, bytes, credit) in &jobs {
+                    let job = credit.as_ref().and_then(|(charges, _)| {
+                        std::thread::Builder::new().stack_size(16 * 1024 * 1024)
+                            .spawn_scoped(scope, move || {
+                                let _chain = ChainDiscriminantGuard::enter(chain);
+                                let compare = || {
+                                    let _wire = EncodeValueDepthGuard::enter()?;
+                                    let _payload = EncodeValueDepthGuard::enter()?;
+                                    norito::codec::verify_exact_payload(&Elements(values), bytes)
+                                };
+                                same_registry(registry)
+                                    && match charges {
+                                        Some(charges) => charges.with(compare), None => compare(),
+                                    }.is_ok()
+                                    && same_registry(registry)
+                            })
+                            .ok()
+                    });
+                    running.push(job);
+                }
+                let prefix = (|| {
+                    core::write_seq_len(
+                        writer, u64::try_from(self.values.len()).map_err(|_| norito::Error::LengthMismatch)?,
+                    )?;
+                    Elements(first).serialize(writer)
+                })();
+                let matched: Vec<_> = running.into_iter()
+                    .map(|job| job.is_some_and(|job| job.join().unwrap_or(false))).collect();
+                prefix?;
+                for ((values, bytes, credit), matched) in jobs.iter().zip(matched) {
+                    if matched && same_registry(registry)
+                        && credit.as_ref().and_then(|(charges, _)| charges.as_ref())
+                            .is_none_or(|charges| charges.charge_to_active().is_ok())
+                    {
+                        #[cfg(test)]
+                        EXACT_RANGES.set(EXACT_RANGES.get() + 1);
+                        writer.write_all(bytes)?;
+                    } else { Elements(values).serialize(writer)?; }
+                }
+                Ok(())
+            })
+        }
+    """)
 
 
 def assert_native_parent_proposal(cache, availability):
@@ -8132,8 +8683,10 @@ def assert_native_parent_context(prepared, context):
     """, "let (_, used) = BlockPayload::decode_fields(bytes, &mut payload)?;")
     prepared("PayloadFields::decode_field", """
         let tail = context::after_entries(self.context_input, bytes);
+        let split = self.context_input.is_some();
         let (entries, context) = context::alongside_entries(tail, || match self.tables.as_deref_mut() {
             Some(tables) => tables.entries(field),
+            None if split => entries::decode(field).map_err(DecodeIntoError::Codec),
             None => field.decode_owned().map_err(DecodeIntoError::Codec),
         });
         self.external_entrypoints = DecodedField::Decoded(entries?);
@@ -8248,6 +8801,19 @@ def assert_native_parent_scheduler(checked, cache, scheduler, block):
         "exact.unwrap_or_else(compare)?; Ok(block)")
     scheduler("decode_ordinary", "view.decode_exact_with::<SignedBlock, _, _>(|bytes|",
               "SignedBlock::decode_fields(bytes, &mut destination)")
+    scheduler("Ordinary::decode_field", """
+        {
+            let Some(tail) = after_payload(self.bytes, field.bytes()) else {
+                return Ok(entries::decode_payload(field)?);
+            };
+            let (payload, result) = alongside_payload(tail, ResultOverlap::Compare(self.resident), || {
+                entries::decode_payload(field)
+            });
+            let payload = payload?;
+            self.result = result;
+            Ok(payload)
+        }
+    """, field="BlockPayload")
     scheduler("schedule", """
         with_credit(tail.len(), workers, payload, |credit, discriminant| {
             Candidate::decode(tail, credit, discriminant, overlap)
@@ -8443,7 +9009,9 @@ def test_original_native_decoder_rejects_broken_handoffs(link):
     ("parent", "old.image.registry.same_installation(&registry)"),
     ("parent", "old.image.wire.as_slice() != wire"),
     ("parent", "crate::block::verify_ordinary_frame(resident.as_ref(), frame)"),
-    ("parent", "image.wire.as_slice() != wire || !eligible(&resident)"),
+    ("parent", "if image.wire.as_slice() != wire {"),
+    ("parent", "if !eligible(&resident) {"),
+    ("parent", "if !published {"),
     ("parent", "cache.measure_checked(self, shell, registry, true, None)"),
     ("parent", "checked.provisional.as_ref()"),
     ("parent", "Some(ParentProjection::Computed(ids)) => Some((ids, None))"),
@@ -8455,8 +9023,11 @@ def test_original_native_decoder_rejects_broken_handoffs(link):
     ("parent", "ChargedBuffer::new(wire.len(), pool).ok()?"),
     ("parent", "saved.append(wire).ok()?"),
     ("parent", "Image::from_reservation("),
+    ("parent", "wire: saved,"),
+    ("parent", "save_image(wire, registry, image_pool())?"),
+    ("parent", "published: None,"),
     ("parent", "image: image.clone()"),
-    ("parent", "(old.identities.clone(), old.image.clone())"),
+    ("parent", "(old.identities.clone(), old.image.clone(), published)"),
     ("parent", "self.image.registry.same_installation(registry)"),
     ("parent", "let compared = prepared"),
     ("parent", "std::ptr::eq(*source, wire)"),
@@ -8483,16 +9054,24 @@ def test_original_native_decoder_rejects_broken_handoffs(link):
     ("comparison", "commit_certificate: OutputFieldRef(commit_certificate)"),
     ("comparison", "norito::verify_exact_canonical_frame(&stored, frame)"),
     ("comparison", "DecodeBudgetContext::try_new_owned(limits, pool)"),
-    ("comparison", "pool.try_reserve(DecodeBudgetContext::allocation_layout())"),
-    ("comparison", "norito::codec::verify_exact_payload(&Elements(last), bytes)"),
+    ("comparison", ".try_reserve(DecodeBudgetContext::allocation_layout())"),
+    ("comparison", "norito::codec::verify_exact_payload(&Elements(values), bytes)"),
     ("comparison", "source.external_entrypoints.iter().all(closed_transfer)"),
     ("comparison", "Arc::ptr_eq(original, &current)"),
     ("comparison", "Elements(first).serialize(writer)"),
     ("comparison", "charges.with(compare)"),
     ("comparison", "job.join().unwrap_or(false)"),
-    ("comparison", "same_registry(&registry)"),
-    ("comparison", "c.charge_to_active().is_ok()"),
-    ("comparison", "Elements(last).serialize(writer)"),
+    ("comparison", "count != self.values.len()"),
+    ("comparison", "&rest[..rest.len() - after.len()]"),
+    ("comparison", "self.values.chunks(share)"),
+    ("comparison", "jobs.iter().all(|(_, _, credit)| credit.is_none())"),
+    ("comparison", "let job = credit.as_ref()"),
+    ("comparison", "ChainDiscriminantGuard::enter(chain)"),
+    ("comparison", "if matched"),
+    ("comparison", "self.compare(writer, &WORKERS)"),
+    ("comparison", "same_registry(registry)"),
+    ("comparison", "charges.charge_to_active().is_ok()"),
+    ("comparison", "Elements(values).serialize(writer)?"),
     ("parent", "SharedSignedBlock::ptr_eq(&self.block, block)"),
     ("parent", "image.registry.current()"),
     ("parent", "len != bytes.len()"),
@@ -8523,7 +9102,10 @@ def test_original_native_decoder_rejects_broken_handoffs(link):
     ("signatures", "Some(tables) => Decoded::Shared(tables.seal(block))"),
     ("signatures", "self.overlap_context.then_some(bytes)"),
     ("signatures", "context::after_entries(self.context_input, bytes)"),
+    ("signatures", "context::alongside_entries(tail, || match self.tables.as_deref_mut()"),
+    ("signatures", "let split = self.context_input.is_some()"),
     ("signatures", "Some(tables) => tables.entries(field)"),
+    ("signatures", "None if split => entries::decode(field).map_err(DecodeIntoError::Codec)"),
     ("signatures", "None => field.decode_owned().map_err(DecodeIntoError::Codec)"),
     ("immutable", "!shell.belongs_to(&self.budget)"),
     ("immutable", "!input.belongs_to(&self.budget)"),
@@ -8551,6 +9133,113 @@ def test_original_native_decoder_rejects_broken_handoffs(link):
     ("scheduler", "self.credit.admit()?"),
     ("scheduler", "Some((self.value, self.bytes))"),
     ("scheduler", "self.charges.charge_to_active()"),
+    ("parent", "&self.witnesses[(height & 1) as usize]"),
+    ("parent", "self.slots.witness(height).try_lock().ok()?"),
+    ("parent", "self.slots.witness(block.header().height().get())"),
+    ("parent", "SharedSignedBlock::ptr_eq(block, &resident)"),
+    ("parent", "published: Option<SharedSignedBlock>,"),
+    ("parent", "published: Some(block.clone()),"),
+    ("parent", "self.slots.settle(&resident, prepared);"),
+    ("parent", "SharedSignedBlock::ptr_eq(&check.block, resident)"),
+    ("parent", "(prepared || !check.ordinary)"),
+    ("parent", "self.settled.wait_while(self.checking(), running)"),
+    ("parent", "check.ordinary = true;"),
+    ("parent", "let finished = self.slots.checking().take();"),
+    ("parent", "self.slots.settled.notify_all();"),
+    ("parent", "if let Some(check) = self.0 {"),
+    ("parent", "let mut unaccepted = Unaccepted(Some(self));"),
+    ("parent", "let _ = worker.join();"),
+    ("parent", "block.network_entrypoint_count() < MIN_PUBLISHED_ENTRIES"),
+    ("parent", "!self.start(block, image_pool())"),
+    ("parent", "self.slots.retire(block);"),
+    ("parent", "slot.lock().ok().and_then(|mut slot| slot.take())"),
+    ("parent", "if !eligible_context(0) {"),
+    ("parent", "self.worker.try_lock()"),
+    ("parent", "!job.is_finished()"),
+    ("parent", "PublishedCheck::begin(&self.slots, block)"),
+    ("parent", "ChainDiscriminantGuard::enter(discriminant)"),
+    ("parent", "check.run(registry, &images, graph_pool())"),
+    ("parent", "if !registry.current() || !eligible(block) {"),
+    ("parent", "block.encode_wire().ok()?"),
+    ("parent", "if !eligible_context(encoded.len()) {"),
+    ("parent", "save_image(&encoded, registry, images)?"),
+    ("parent", "const MAX_IMAGE_BYTES: usize = 128 * 1024 * 1024;"),
+    ("parent", "AllocationBudget::new(MAX_IMAGE_BYTES)"),
+    ("parent", "const MAX_GRAPH_BYTES: usize = 64 * 1024 * 1024;"),
+    ("parent", "AllocationBudget::new(MAX_GRAPH_BYTES)"),
+    ("parent", "const GRAPH_BYTES_PER_WIRE_BYTE: usize = 2;"),
+    ("parent", "length.checked_mul(GRAPH_BYTES_PER_WIRE_BYTE)"),
+    ("parent", "graphs.try_reserve_bytes(bytes).ok()"),
+    ("parent", "if credit.is_some() {"),
+    ("parent", "decode_beside(image, images, || self.check_ordinary(image))"),
+    ("parent", "(overlap?, beside)"),
+    ("parent", "(self.check_ordinary(image)?, None)"),
+    ("parent", "credit.filter(|_| beside.is_some())"),
+    ("parent", "decode_saved(image, images, overlap)?"),
+    ("parent", "decode_saved(image, images, ResultOverlap::Serial)"),
+    ("parent", "CheckedWire::decode_prepared_inner(&mut decoder, &image.wire, overlap)"),
+    ("parent", "PreparedSignedBlockSignaturesDecode::new(images)"),
+    ("parent", "if !image.registry.current() {"),
+    ("parent", "Image::ptr_eq(&witness.image, image)"),
+    ("parent", "witness.prepared = true;"),
+    ("parent", "drop((prepared, credit));"),
+    ("parent", "crate::block::decode_parent_candidate(wire, Some(block))"),
+    ("parent", "let decoded = decoded.ok()?;"),
+    ("parent", "ordinary: true,"),
+    ("parent", "prepared: false,"),
+    ("parent", "ResultOverlap::Checked(wire, source_digest)"),
+    ("parent", "prepared.and_then(|job| job.join().ok()).flatten()"),
+    ("publisher", "valid.certify(certificate, shell, &mut live.events)"),
+    ("publisher", "executed: committed.shared().clone(),"),
+    ("publisher", "if origin == CommitTelemetryOrigin::Forward {"),
+    ("publisher", "self.state.kura().parent_frames.publish(&staged.executed);"),
+    ("publisher", "self.context.staging.stage_prepared(staged, &prepared_wire);"),
+    ("entries", "const HELPERS: usize = 7;"),
+    ("entries", "const MAX_READERS: usize = 3;"),
+    ("entries", "const MAX_SCRATCH_BYTES: usize = 64 * 1024 * 1024;"),
+    ("entries", "AllocationBudget::new(MAX_SCRATCH_BYTES)"),
+    ("entries", "MAX_READERS * HELPERS * DecodeBudgetContext::allocation_layout().size()"),
+    ("entries", "len >= MIN_SPLIT_BYTES"),
+    ("entries", "eligible_profile()"),
+    ("entries", "!lifecycle_instruction_validation_active()"),
+    ("entries", "ChainDiscriminantGuard::enter(discriminant)"),
+    ("entries", "DecodeFlagsGuard::enter(COMPACT_LEN)"),
+    ("entries", "!same_registry(registry)"),
+    ("entries", "scratch.try_reserve_bytes(backing).ok()?"),
+    ("entries", ".with(|| decode_entries(&mut entries, bytes, spans))"),
+    ("entries", "same_registry(registry).then_some(Self {"),
+    ("entries", "self.credit.admit().is_none()"),
+    ("entries", "span.get(bytes)?"),
+    ("entries", "core::decode_field_canonical::<TransactionEntrypoint>(entry)?"),
+    ("entries", "used != entry.len()"),
+    ("entries", "decode_with(field, &WORKERS, &SCRATCH)"),
+    ("entries", "core::plan_binary_sequence(bytes, COMPACT_LEN)?"),
+    ("entries", "core::reserve_decode_allocation(storage)?"),
+    ("entries", "ResultCredit::reserve(length, limits, workers)"),
+    ("entries", "decode_entries(&mut entries, bytes, first)"),
+    ("entries", "job.and_then(|job| job.join().ok()).flatten()"),
+    ("entries", "decoded?;"),
+    ("entries", "part.admit(registry, &mut entries)"),
+    ("entries", "decode_entries(&mut entries, bytes, spans)?"),
+    ("entries", "plan.used != bytes.len()"),
+    ("entries", "Ok(decode(field)?)"),
+    ("entries", "Ok(field.decode_owned()?)"),
+    ("entries", "7 => Option<BlockExecutionContextBundle>,"),
+    ("entries", "BlockPayload::decode_fields(bytes, &mut Owned)?"),
+    ("entries", "if used != bytes.len() {"),
+    ("scheduler", "after_payload(self.bytes, field.bytes())"),
+    ("scheduler", "entries::decode_payload(field)"),
+    ("scheduler", "ResultOverlap::Compare(self.resident)"),
+    ("scheduler", "AllocationBudget::new(4 * DecodeBudgetContext::allocation_layout().size())"),
+    ("comparison", "AllocationBudget::new(2 * HELPERS * DecodeBudgetContext::allocation_layout().size())"),
+    ("comparison", "wire.strip_prefix(&[Self::WIRE_VERSION])?"),
+    ("comparison", "frame_probe(&self.payload, frame)?"),
+    ("comparison", "Self::matches_proposal_wire(&proposal, wire, || {"),
+    ("comparison", "self.checked_raw_resultless_payload_len()"),
+    ("block", "!self.is_resultless_proposal()"),
+    ("block", "self.split_resultless_match(wire)"),
+    ("block", "self.result.is_none() && self.commit_certificate.is_none()"),
+    ("block", "norito::verify_exact_canonical_frame(proposal, expected)"),
 ])
 def test_original_native_decoder_rejects_substituted_parent_witness(owner, link):
     sources = native_parent_sources()
@@ -9580,6 +10269,33 @@ def test_uninstalled_parliament_dispatch_fails_at_the_pass_marker_before_due_wor
     for text in (cause, later, causal_rule("HC804").causes[0].cause):
         panic = dict(thread=name, source=source, message=f"assertion `left == right` failed: {text}")
         assert gate.expected_test_failure(name, expected, [panic]) == (text == cause)
+
+
+def test_empty_offer_requires_the_lane_worker_assertion_and_its_fixture_join():
+    rule = causal_rule("HC1040")
+    name, = rule.tests
+    expected, = rule.causes
+    child = "crates/iroha_core/src/sumeragi/executor/payload_owner.rs"
+    join = "crates/iroha_core/src/sumeragi/lanes/merge_tests.rs"
+    worker = "sumeragi-original-lane-merge-test"
+    cause = "an empty response must release its sampled demand"
+    body = named_rust_function((ROOT / child).read_text(), name.rsplit("::", 1)[-1])
+    assert "with_original_lane_merge_fixture" in body and cause in body
+    fixture = named_rust_function((ROOT / join).read_text(), "with_original_lane_merge_fixture")
+    assert worker in fixture and 'expect("original lane fixture")' in fixture
+    output = (
+        f"---- {name} stdout ----\n\n"
+        f"thread '{worker}' (12) panicked at {child}:2462:21:\n"
+        f"assertion `left == right` failed: {cause}\n  left: Some(0)\n right: Some(1)\n\n"
+        f"thread '{name}' (11) panicked at {join}:648:10:\noriginal lane fixture: Any {{ .. }}\n"
+    )
+    panics, valid = gate.captured_test_panics(output)
+    assert valid and gate.expected_test_failure(name, expected, panics[name])
+    first, second = panics[name]
+    for wrong in ([first], [second], [second, first], [dict(first, thread=name), second],
+                  [dict(first, message="unrelated assertion"), second],
+                  [first, dict(second, source=child)], [first, dict(second, thread=worker)]):
+        assert not gate.expected_test_failure(name, expected, wrong)
 
 
 def test_original_evidence_lend_requires_the_publication_worker_and_fixture_join():
@@ -14273,7 +14989,7 @@ def test_parent_service_signer_rules_bind_original_custody_and_exact_native_caus
     original = named_rust_function(relation, "prepare_original_proposal_qc")
     assert (
         original.index("section.merged_count != 0")
-        < original.index("parent_service_inputs::prepare_identities(proposal, gate, pool)")
+        < original.index("parent_service_inputs::prepare_identities(proposal, gate, pool, evidence)")
         < original.index("self.prepare_proposal_qc(view, proposal, inputs)")
     )
     for name in ("verify_parent_service_at", "authenticate"):
@@ -14299,31 +15015,54 @@ def native_parent_input_sources():
         "gate": (core / "tx.rs").read_text(),
         "scope": (model / "sumeragi_finality/checked_wire/publication.rs").read_text(),
         "signed": (model / "transaction/signed.rs").read_text(),
+        "relation": (certificate / "parent_service_relation.rs").read_text(),
+        "attempt": (certificate / "parent_service_attempt.rs").read_text(),
+        "ahead": (core / "block/ahead.rs").read_text(),
+        "validation": (core / "block.rs").read_text(),
+        "evidence": (ROOT / "crates/iroha_crypto/src/signature/ed25519/equation_evidence.rs").read_text(),
+        "batch": (ROOT / "crates/iroha_crypto/src/lib.rs").read_text(),
+        "commitments": (model / "block/native_results.rs").read_text(),
+        "output": (model / "block/output_proposal.rs").read_text(),
     }
 
 
-def assert_original_parent_service_inputs(worker, certificate, preparation, gate, scope, signed):
+def assert_original_parent_service_inputs(worker, certificate, preparation, gate, scope, signed, relation, attempt,
+                                          ahead, validation, evidence, batch, commitments, output):
     """Only the full gate can authorize preparation. Workers never install identities."""
+    assert_parent_relation_verdict(relation, attempt, certificate)
+    assert_early_equations(ahead, validation, evidence, batch, gate)
+    assert_installed_commitments(commitments, output, gate, validation, signed)
     decoder_controls(worker)("run_attempt_with_finisher", """
         let pool = self.state.pipeline_parallelism().pool();
         let attempt = self.signature_decode.as_mut().expect("");
         let proposal = attempt.decoded.as_ref().expect("");
         let inputs = ValidBlock::gate_inputs_before_validation(proposal, &original_view, pool.as_deref(),);
-        match attempt.parent_service.prepare_original_proposal_qc(
-            &original_view, proposal, inputs.as_ref(), pool.as_deref(),
-        )
-    """, "if let Some(inputs) = inputs { held_inputs = inputs.into_refusals(); }")
-    relation = decoder_controls(certificate)
-    relation("prepare_original_proposal_qc", """
+        let evidence = ValidBlock::equations_ahead(proposal, self.state, &original_view);
+        let equations = match attempt.parent_service.prepare_original_proposal_qc(
+            &original_view, proposal, inputs.as_ref(), pool.as_deref(), evidence.as_ref(),
+        ) {
+            Ok(equations) => equations,
+            Err(super::certified_chain::ParentServiceError::Invalid(reason)) => {
+                return { invalid_attempt(height, &reason); Ok(None) };
+            }
+            Err(error) => return Err(parent_service_preparation_error(error)),
+        };
+        if let Some(inputs) = inputs { held_inputs = inputs.into_refusals().with_equations(equations); }
+        attempt.successor_context.adopt_parent(&attempt.parent_service);
+    """)
+    service = decoder_controls(certificate)
+    service("prepare_original_proposal_qc", """
         if proposal.lane_merge().is_some_and(|section| section.merged_count != 0) {
             return Err(ParentServiceError::Invalid("".into(),));
         }
-        if let (Some(gate), Some(pool)) = (inputs, workers) {
-            parent_service_inputs::prepare_identities(proposal, gate, pool);
-        }
-        self.prepare_proposal_qc(view, proposal, inputs)
+        let equations = inputs.zip(workers).and_then(|(gate, pool)| {
+            let inputs = parent_service_inputs::prepare_identities(proposal, gate, pool, evidence)?;
+            EarlyEquations::equations(pool, inputs)
+        });
+        self.prepare_proposal_qc(view, proposal, inputs)?;
+        Ok(equations)
     """)
-    relation("prepare_proposal_qc", """
+    service("prepare_proposal_qc", """
         crate::block::ValidBlock::validate_proposal_commitments_after_gate(proposal, inputs)
             .map_err(ParentServiceError::Invalid)?;
     """)
@@ -14332,10 +15071,15 @@ def assert_original_parent_service_inputs(worker, certificate, preparation, gate
         let mut covered: Vec<usize> = inputs.iter().filter(|input| input.verdict.is_ok())
             .map(|input| core::ptr::from_ref(input.tx) as usize).collect();
         covered.sort_unstable();
-        Self { inputs, covered }
+        Self { inputs, covered, equations: None, }
     """)
     covered("covers", "self.covered.binary_search(&(core::ptr::from_ref(tx) as usize)).is_ok()")
-    decoder_controls(preparation)("prepare_identities", """
+    assert_declared_once(
+        preparation, "const WINDOW: usize = 512;", "const BATCH: usize = 8 * WINDOW;", "const PART: usize = 16;",
+    )
+    prepare = decoder_controls(preparation)
+    prepare("prepare_identities", """
+        {
         let entries = proposal.external_entrypoints_slice();
         if entries.len() < MIN_INPUTS || pool.current_num_threads() < 2
             || !norito::core::unmetered_encode_root() || norito::core::effective_decode_flags().is_some()
@@ -14350,36 +15094,78 @@ def assert_original_parent_service_inputs(worker, certificate, preparation, gate
                 instruction.is::<TransferAsset>()
                     || matches!(instruction.downcast_ref::<TransferBox>(), Some(TransferBox::Asset(_)))
             })
-        { return; }
+        { return None; }
         let profile = chain_discriminant();
-        let mut prepared = [None; WINDOW];
-        for window in entries.chunks(WINDOW) {
+        let mut prepared = [None; BATCH];
+        let mut terms = evidence.and_then(|_| EquationInputs::new(entries.len()));
+        for (number, batch) in entries.chunks(BATCH).enumerate() {
             let unchanged = ComparedProposal::validation_scope();
-            let slots = &mut prepared[..window.len()];
-            let complete = pool.install(|| {
-                window.par_chunks(16).zip(slots.par_chunks_mut(16)).all(|(chunk, out)| {
-                    if !norito::core::unmetered_encode_root()
-                        || norito::core::effective_decode_flags().is_some() { return false; }
-                    let _profile = ChainDiscriminantGuard::enter(profile);
-                    for (entry, slot) in chunk.iter().zip(out) {
-                        let TransactionEntrypoint::External(tx) = entry else { return false; };
-                        let Ok(identity) = tx.prepare_entrypoint_identity() else { return false; };
-                        *slot = Some(identity);
-                    }
-                    true
-                })
+            let slots = &mut prepared[..batch.len()];
+            #[cfg(test)]
+            SUBMISSIONS.set(SUBMISSIONS.get() + 1);
+            let first = number * BATCH;
+            pool.install(|| {
+                let chunks = batch.par_chunks(PART).zip(slots.par_chunks_mut(PART)).enumerate();
+                if let Some((terms, known)) = terms.as_mut().zip(evidence) {
+                    let terms = &mut terms.slots_mut()[first..first + batch.len()];
+                    chunks.zip(terms.par_chunks_mut(PART)).for_each(|((part, (chunk, out)), terms)| {
+                        let _profile = ChainDiscriminantGuard::enter(profile);
+                        prepare_part(first + part * PART, chunk, out, Some((terms, known)));
+                    });
+                } else {
+                    chunks.for_each(|(part, (chunk, out))| {
+                        let _profile = ChainDiscriminantGuard::enter(profile);
+                        prepare_part(first + part * PART, chunk, out, None);
+                    });
+                }
             });
-            if !complete || !unchanged() || chain_discriminant() != profile { return; }
-            for slot in slots { slot.take().expect("").install(); }
+            if !install_windows(slots, || unchanged() && chain_discriminant() == profile) { return None; }
+        }
+        terms
+        }
+    """)
+    # A worker fills only its own slots, in order, and stops at the first input it cannot prepare.
+    prepare("prepare_part", """
+        {
+            if !norito::core::unmetered_encode_root() || norito::core::effective_decode_flags().is_some() {
+                return;
+            }
+            let (terms, known) = equations.unzip();
+            let mut terms = terms.into_iter().flatten();
+            for (index, (entry, slot)) in (first..).zip(chunk.iter().zip(out)) {
+                let TransactionEntrypoint::External(tx) = entry else { return; };
+                let term = terms.next().filter(|_| known.is_some_and(|known| !known.holds_signature(tx)));
+                let prepared = if let Some(term) = term {
+                    tx.prepare_signed_intent().map(|(identity, message)| {
+                        *term = EquationInput::of(tx, index, &message);
+                        identity
+                    })
+                } else {
+                    tx.prepare_entrypoint_identity()
+                };
+                let Ok(identity) = prepared else { return; };
+                *slot = Some(identity);
+            }
+        }
+    """)
+    # Only the caller installs, one complete window at a time, after repeating its scope check.
+    prepare("install_windows", """
+        {
+            for window in slots.chunks_mut(WINDOW) {
+                if window.iter().any(Option::is_none) || !unchanged() { return false; }
+                for slot in window { slot.take().expect("").install(); }
+            }
+            true
         }
     """, diagnostics=("completed input window",))
+    assert compact_code(preparation).split("modtests{", 1)[0].count(".install();") == 1
     decoder_controls(scope)("validation_scope", """
         let scope = (core::unmetered_encode_root() && core::effective_decode_flags().is_none())
             .then(|| (parent::Registry::capture(), core::max_archive_len()));
         move || {
-            scope.is_some_and(|(registry, limit)| {
+            scope.as_ref().is_some_and(|(registry, limit)| {
                 core::unmetered_encode_root() && core::effective_decode_flags().is_none()
-                    && core::max_archive_len() == limit && registry.current()
+                    && core::max_archive_len() == *limit && registry.current()
             })
         }
     """)
@@ -14390,7 +15176,368 @@ def assert_original_parent_service_inputs(worker, certificate, preparation, gate
         };
         Ok(PreparedEntrypointIdentity { transaction: self, hash, })
     """)
+    identity("prepare_signed_intent", """
+        let payload = norito::codec::encode_bare_with_layout(&self.payload, norito::core::WireLayout::Compact,)?;
+        let intent = self.intent_of_encoded(&payload)?;
+        Ok((intent, HashOf::from_untyped_unchecked(Hash::new(&payload))))
+    """)
+    identity("intent_of_encoded", """
+        {
+            let hash = match self.entrypoint_hash.0.get() {
+                Some(hash) => *hash,
+                None => {
+                    let intent = HashOf::try_new(&EncodedExternalEntrypoint(payload))?;
+                    HashOf::from_untyped_unchecked(Hash::from(intent))
+                }
+            };
+            Ok(PreparedEntrypointIdentity { transaction: self, hash, })
+        }
+    """)
     identity("PreparedEntrypointIdentity::install", "self.transaction.entrypoint_hash.0.set(self.hash)")
+
+
+def assert_parent_relation_verdict(relation, attempt, certificate):
+    """A proved parent relation answers for its two allocations, instance and scope alone."""
+    assert_declared_once(
+        relation,
+        "pub(super) struct ParentServiceAuthority { graph: FundedAuthorityGraph, proved: Option<ProvedParent>, }",
+        """
+        struct ProvedParent {
+            predecessor: SharedSignedBlock, parent: SharedSignedBlock, instance: Hash32,
+            root_scope: SumeragiRootScope,
+        }
+        """,
+    )
+    verdict = decoder_controls(relation)
+    verdict("ParentServiceAuthority::from", "{ Self { graph, proved: None, } }")
+    verdict("ParentServiceAuthority::prove", """
+        {
+            if !norito::core::unmetered_encode_root() || self.has_proved(context, predecessor, parent) {
+                return Ok(());
+            }
+            let schedule::ScheduledSlot::Ready(scheduled) = &predecessor.commitment().schedule.next
+            else { unreachable!("") };
+            verify_native_relation(
+                context, predecessor, parent, measured, self.projection(&scheduled.epoch), self.config(),
+            )?;
+            self.proved = Some(ProvedParent {
+                predecessor: predecessor.block().clone(), parent: parent.block().clone(),
+                instance: context.instance, root_scope: context.root_scope,
+            });
+            Ok(())
+        }
+    """)
+    assert compact_code(relation).count("self.proved=") == 1
+    verdict("ParentServiceAuthority::has_proved", """
+        {
+            norito::core::unmetered_encode_root()
+                && self.proved.as_ref().is_some_and(|proved| {
+                    cfg!(all(test, sumeragi_core_mutation = ""))
+                        || (SharedSignedBlock::ptr_eq(&proved.predecessor, predecessor.block())
+                            && SharedSignedBlock::ptr_eq(&proved.parent, parent.block())
+                            && proved.instance == context.instance
+                            && proved.root_scope == context.root_scope)
+                })
+        }
+    """)
+    verdict("verify_native_relation", """
+        {
+            let descriptor = measured.map(|measured| ParentCertificateSource { original: current, measured, });
+            context.prepare_certificate_source_with_admission(
+                descriptor.as_ref().map_or(CertificateSource::Original(current), CertificateSource::Parent,),
+                authority, Some(config), None, &mut query_scratch_admission, None,
+            )
+            .map_err(parent_verification_source)?;
+            verify_service_boundary(current, predecessor, authority).map_err(parent_source_failure)
+        }
+    """)
+    receipts = decoder_controls(attempt)
+    receipts("native_receipts", """
+        {
+            if original?.archived_predecessor.is_some() { return None; }
+            let predecessor = predecessor.filter(|read| read.complete)?;
+            let parent = parent.filter(|read| read.complete)?;
+            Some((predecessor.frame.committed(), parent.frame.committed(), parent.carrier.body.as_ref(),))
+        }
+    """)
+    receipts("prove_native_relation", """
+        {
+            if self.portable.is_some() { return Ok(()); }
+            let Some((predecessor, parent, measured)) = Self::native_receipts(
+                self.original.as_ref(), self.predecessor.as_ref(), self.parent.as_ref(),
+            ) else { return Ok(()); };
+            let (instance, root_scope) = self.authenticated.expect("");
+            self.authority.as_mut().expect("")
+                .prove(PrefixVerifierContext { instance, root_scope, }, predecessor, parent, measured,)
+        }
+    """)
+    receipts("check_producer_relation", """
+        {
+            let (predecessor, _, authority, config, context) = self.service_inputs();
+            let original = self.native_current()?;
+            let proved = self.portable.is_none()
+                && Self::native_receipts(
+                    self.original.as_ref(), self.predecessor.as_ref(), self.parent.as_ref(),
+                )
+                .zip(self.authority.as_ref())
+                .is_some_and(|((predecessor, parent, _), authority)| {
+                    authority.has_proved(context, predecessor, parent)
+                });
+            if !proved {
+                verify_native_relation(
+                    context, predecessor, original, self.completed_parent().map(|(_, measured)| measured),
+                    authority, config,
+                )?;
+            }
+            check_parent_service_original(parent, original)
+        }
+    """)
+    receipts("prepare_producer_copy", """
+        {
+        if let Some(authority) = &mut self.authority { authority.set_availability_pool(workers); }
+        #[cfg(feature = "")]
+        if self.cut.is_some() { return self.prepare_producer_copy_at_cut(view, parent); }
+        self.require_complete(view, parent.header().height().get())?;
+        self.prove_native_relation()?;
+        self.check_producer_relation(parent)?;
+        let original = self.parent.as_ref().expect("").frame.committed();
+        self.producer_copy.prepare(original.block(), &view.execution_budget())
+        }
+    """)
+    lend = decoder_controls(certificate)
+    lend("proposal_original", """
+        {
+        #[cfg(feature = "")]
+        if self.is_at_cut() { return self.proposal_original_at_cut(view, parent); }
+        self.require_producer_relation(view, parent)?;
+        let original = self.native_current()?;
+        self.producer_copy.get(original.block(), &view.execution_budget())
+        }
+    """)
+    lend("authenticate_output", "{ self.authenticate(view, owner.commitments()) }")
+    lend("ParentServicePreparation::authenticate", """
+        {
+            let input = input.into();
+            let proposal = input.block();
+            proposal.validate_proposal_commitments_with(input)
+                .map_err(|error| ParentServiceError::Invalid(error.clone()))?;
+    """, """
+        self.require_complete(view, parent_height)?;
+        let (parent, current, authority, _, context) = self.service_inputs();
+        if proposal.header().prev_block_hash() != Some(current.block_hash()) {
+            return Err(ParentServiceError::Invalid("".into(),));
+        }
+        let qc = self.offered_qc.get(proposal, &view.execution_budget())?;
+        verify_parent_service_relation(parent, current, qc, authority, context)?;
+        Ok(Some(verified_parent_service(
+            proposal, current, self.signers.get(view, proposal, parent, current, qc)?,
+        )?))
+        }
+    """)
+    # Every lend repeats the State cut, source slots and assembly parent. Only the arithmetic is kept.
+    lend("require_producer_relation", """
+        {
+            self.require_complete(view, parent.header().height().get())?;
+            self.check_producer_relation(parent)
+        }
+    """)
+
+
+def assert_early_equations(ahead, validation, evidence, batch, gate):
+    """Early equations are evidence only. Every group matches key, message and signature again."""
+    early = decoder_controls(ahead)
+    early("EquationInput::of", """
+        {
+            let AuthorizingKeys::Single { algorithm: Algorithm::Ed25519, key, } =
+                tx.bound_authority_witness().and_then(|bound| bound.authorizing_keys()).ok()?
+            else { return None; };
+            Some(Self {
+                index, key: key.try_into().ok()?, message: *message.as_ref(),
+                signature: tx.signature().payload().payload().try_into().ok()?,
+            })
+        }
+    """)
+    early("EquationInputs::within", """
+        {
+            let proofs = count.checked_mul(size_of::<Option<Ed25519EquationEvidence>>())?;
+            let batches = count.div_ceil(EQUATIONS).checked_mul(size_of::<EquationBatch>())?;
+            let results = budget.try_reserve_bytes(proofs.checked_add(batches)?).ok()?;
+            let mut slots = ChargedBuffer::new(count, budget).ok()?;
+            for _ in 0..count { slots.push_reserved(None); }
+            Some(Self { slots, results })
+        }
+    """)
+    early("Equations::run", """
+        {
+        #[cfg(test)]
+        if let Some(hook) = &self.hook { hook(batch); }
+        let batch = &self.batches[batch];
+        let inputs = &self.inputs.as_slice()[batch.range.clone()];
+        let mut proofs = Vec::new();
+        if proofs.try_reserve_exact(inputs.len()).is_err() { return; }
+        proofs.resize(inputs.len(), None);
+        let mut rest = proofs.as_mut_slice();
+        for run in inputs.chunk_by(|a, b| slot_key(a) == slot_key(b)) {
+            let (slots, later) = std::mem::take(&mut rest).split_at_mut(run.len());
+            rest = later;
+            let Some(Ok(key)) = slot_key(&run[0]).map(|key| iroha_crypto::ed25519_parse_public_key(key))
+            else { continue; };
+            key.verify_equations_for_evidence(run.iter().zip(slots).map(|(input, slot)| {
+                let input = input.as_ref().expect("");
+                (input.message.as_slice(), input.signature.as_slice(), slot)
+            }));
+        }
+        let _ = batch.proofs.set(proofs);
+        }
+    """)
+    early("Ahead::into_proofs", """
+        {
+            let work = self.into_finished();
+            for batch in &work.batches {
+                let proofs = batch.proofs.get().into_iter().flatten();
+                let inputs = &work.inputs.as_slice()[batch.range.clone()];
+                for (input, proof) in inputs.iter().flatten().zip(proofs) {
+                    if let Some(proof) = proof { visit(input.index, *proof); }
+                }
+            }
+        }
+    """)
+    held = decoder_controls(gate)
+    held("HeldBlockInputs::with_equations", "{ self.equations = equations; self }")
+    held("HeldBlockInputs::regate", "{ self.refusals = later.into_refusals().refusals; }")
+    held("BlockInputsChecked::take_equations", "{ self.equations.take() }")
+    held("BlockInputsChecked::into_refusals", """
+        {
+            HeldBlockInputs {
+                refusals: self.inputs.into_iter().enumerate()
+                    .filter_map(|(index, input)| { input.verdict.err().flatten().map(|error| (index, error)) })
+                    .collect(),
+                equations: None,
+            }
+        }
+    """)
+    decoder_controls(validation)("verify_ed25519_groups_with_overlap", """
+        ahead.into_proofs(|index, proof| {
+            let at = if items.get(index).is_some_and(|item| item.idx == index) { Ok(index) } else {
+                items.binary_search_by_key(&index, |item| item.idx)
+            };
+            if let Ok(at) = at { let slot = &mut equations[at]; *slot = slot.or(Some(proof)); }
+        });
+    """, """
+        let verified = iroha_crypto::ed25519_verify_batch_with_equation_evidence(
+            messages, signatures, public_keys, &equations[range_start..range_end], &mut scratch,
+        );
+    """)
+    decoder_controls(evidence)("Ed25519EquationEvidence::matches", """
+        { self.key == *key.as_bytes() && self.message == message && self.signature == signature }
+    """)
+    decoder_controls(batch)("ed25519_verify_batch_with_equation_evidence", """
+        {
+            let all_proven = evidence.len() == messages.len()
+                && evidence.iter().zip(messages).zip(signatures).zip(public_keys)
+                    .all(|(((proof, message), signature), key)| {
+                        proof.as_ref().is_some_and(|p| p.matches(message, signature, key))
+                    });
+            ed25519_verify_batch_inner(messages, signatures, public_keys, scratch, all_proven)
+        }
+    """)
+
+
+def assert_installed_commitments(commitments, output, gate, validation, signed):
+    """Installed identities and commitments answer only for the same borrow after complete coverage."""
+    reuse = decoder_controls(commitments)
+    assert_declared_once(
+        commitments, "pub struct ProposalCommitments<'a>(&'a SignedBlock, Option<&'a Computed>);",
+    )
+    reuse("ProposalCommitments::from", "{ Self(block, None) }")
+    reuse("ProposalCommitments::bound", "{ let (block, computed) = owner.inputs(); Self(block, computed) }")
+    reuse("ProposalCommitments::reusable", """
+        {
+            self.1.is_some() && norito::core::unmetered_encode_root()
+                && norito::core::effective_decode_flags().is_none()
+                && !norito::core::prepaid_validation_active()
+                && norito::core::default_encode_flags() == norito::core::header_flags::COMPACT_LEN
+        }
+    """)
+    reuse("validate_proposal_commitments", "{ self.validate_proposal_commitments_with(self.into()) }")
+    reuse("validate_proposal_commitments_with", """
+        {
+            let complete = inputs.1.filter(|c| c.context.get().is_some() && c.root.get().is_some());
+            let inputs = ProposalCommitments(self, complete.filter(|_| std::ptr::eq(self, inputs.0)));
+            let header = self.header();
+            if header.merkle_root() != inputs.input_root()
+                || header.execution_context_hash() != inputs.context_hash()
+            { return Err("".into()); }
+            self.validate_auxiliary_commitments()
+        }
+    """)
+    reuse("ProposalCommitments::context_hash", """
+        {
+            let bundle = self.0.execution_context()?;
+            let local = std::cell::OnceCell::new();
+            let active = self.1.filter(|_| self.reusable());
+            let cell = active.map_or(&local, |c| &c.context);
+            #[cfg(any(test, feature = ""))]
+            note_commitment(usize::from(cell.get().is_some()));
+            Some(*cell.get_or_init(|| HashOf::new(bundle)))
+        }
+    """)
+    reuse("ProposalCommitments::input_root", """
+        {
+            let local = std::cell::OnceCell::new();
+            let active = self.1.filter(|_| self.reusable());
+            let cell = active.map_or(&local, |c| &c.root);
+            #[cfg(any(test, feature = ""))]
+            note_commitment(2 + usize::from(cell.get().is_some()));
+            *cell.get_or_init(|| {
+                #[cfg(any(test, feature = ""))]
+                INPUT_TRAVERSALS.set(INPUT_TRAVERSALS.get() + 1);
+                let entries = self.0.network_entrypoints();
+                MerkleTree::root_from_typed_leaves(entries.map(TransactionEntrypoint::hash))
+            })
+        }
+    """)
+    owner = decoder_controls(output)
+    owner("for_validation", """
+        {
+            let mut owner = Self::new(block);
+            let input = &*owner.block;
+            if pooled && !input.header().is_genesis() && input.lane_merge().is_none()
+                && input.network_entrypoint_count() >= 256
+                && input.network_entrypoints().all(|e| matches!(e, TransactionEntrypoint::External(_)))
+            { owner.computed = Some(native_results::Computed::default()); }
+            owner
+        }
+    """)
+    owner("OutputProposal::commitments", "{ ProposalCommitments::bound(self) }")
+    owner("OutputProposal::inputs", "{ (self.block, self.computed.as_ref()) }")
+    decoder_controls(gate)("installed_alignment", """
+        {
+            if self.covered.len() != self.inputs.len() || self.inputs.len() != entries.len()
+                || rows.len() != entries.len()
+            { return None; }
+            let mut result = Ok(());
+            for (index, ((input, entry), row)) in self.inputs.iter().zip(entries).zip(rows).enumerate() {
+                if !matches!(entry, TransactionEntrypoint::External(tx) if std::ptr::eq(tx, input.tx)) {
+                    return None;
+                }
+                if input.tx.installed_entrypoint_hash()? != row.entrypoint_hash && result.is_ok() {
+                    result = Err(index);
+                }
+            }
+            Some(result)
+        }
+    """)
+    decoder_controls(signed)("installed_entrypoint_hash", "self.entrypoint_hash.0.get().copied() }")
+    decoder_controls(validation)("validate_execution_context_alignment", """
+        let inputs = proposal.into();
+        let block = inputs.block();
+        Self::validate_execution_context_length(block, bundle)?;
+        if inputs.reusable()
+            && let Some(result) = inputs_checked
+                .installed_alignment(block.external_entrypoints_slice(), &bundle.external)
+        {
+    """)
 
 
 def test_original_parent_service_inputs():
@@ -14400,15 +15547,30 @@ def test_original_parent_service_inputs():
 @pytest.mark.parametrize("owner,link", [
     ("worker", "ValidBlock::gate_inputs_before_validation("),
     ("worker", "attempt.parent_service.prepare_original_proposal_qc("),
-    ("worker", "held_inputs = inputs.into_refusals()"),
+    ("worker", "held_inputs = inputs.into_refusals().with_equations(equations)"),
+    ("worker", "ValidBlock::equations_ahead(proposal, self.state, &original_view)"),
+    ("worker", "invalid_attempt(height, &reason);"),
+    ("worker", "Err(error) => return Err(parent_service_preparation_error(error)),"),
     ("certificate", "section.merged_count != 0"),
-    ("certificate", "(Some(gate), Some(pool)) = (inputs, workers)"),
-    ("certificate", "parent_service_inputs::prepare_identities(proposal, gate, pool)"),
+    ("certificate", "inputs.zip(workers).and_then(|(gate, pool)| {"),
+    ("certificate", "EarlyEquations::equations(pool, inputs)"),
+    ("certificate", "self.require_producer_relation(view, parent)?;"),
+    ("certificate", "self.require_complete(view, parent.header().height().get())?;"),
+    ("certificate", "self.check_producer_relation(parent)"),
+    ("certificate", "parent_service_inputs::prepare_identities(proposal, gate, pool, evidence)"),
     ("certificate", "self.prepare_proposal_qc(view, proposal, inputs)"),
     ("certificate", "validate_proposal_commitments_after_gate(proposal, inputs)"),
     ("gate", "input.verdict.is_ok()"),
     ("gate", "core::ptr::from_ref(input.tx)"),
     ("gate", "core::ptr::from_ref(tx)"),
+    ("gate", "self.refusals = later.into_refusals().refusals;"),
+    ("gate", "self.equations.take()"),
+    ("gate", "self.covered.len() != self.inputs.len()"),
+    ("gate", "self.inputs.len() != entries.len()"),
+    ("gate", "rows.len() != entries.len()"),
+    ("gate", "std::ptr::eq(tx, input.tx)"),
+    ("gate", "input.tx.installed_entrypoint_hash()? != row.entrypoint_hash"),
+    ("gate", "result = Err(index);"),
     ("preparation", "entries.iter().all("),
     ("preparation", "gate.covers(tx)"),
     ("preparation", "tx.attachments().is_some()"),
@@ -14420,14 +15582,90 @@ def test_original_parent_service_inputs():
     ("preparation", "ChainDiscriminantGuard::enter(profile)"),
     ("preparation", "tx.prepare_entrypoint_identity()"),
     ("preparation", "*slot = Some(identity)"),
-    ("preparation", "!complete"),
+    ("preparation", "window.iter().any(Option::is_none)"),
+    ("preparation", "slots.chunks_mut(WINDOW)"),
+    ("preparation", "install_windows(slots, || unchanged() && chain_discriminant() == profile)"),
+    ("preparation", "const WINDOW: usize = 512;"),
+    ("preparation", "const BATCH: usize = 8 * WINDOW;"),
+    ("preparation", "[first..first + batch.len()]"),
+    ("preparation", "prepare_part(first + part * PART, chunk, out, Some((terms, known)))"),
+    ("preparation", "prepare_part(first + part * PART, chunk, out, None)"),
+    ("preparation", "!known.holds_signature(tx)"),
+    ("preparation", "tx.prepare_signed_intent()"),
+    ("preparation", "EquationInput::of(tx, index, &message)"),
+    ("preparation", "let Ok(identity) = prepared else {"),
     ("preparation", "!unchanged()"),
-    ("preparation", "chain_discriminant() != profile"),
+    ("preparation", "chain_discriminant() == profile"),
     ("preparation", 'slot.take().expect("completed input window").install()'),
-    ("scope", "core::max_archive_len() == limit"),
+    ("scope", "core::max_archive_len() == *limit"),
     ("scope", "registry.current()"),
     ("signed", "None => self.compute_entrypoint_hash()?"),
     ("signed", "self.transaction.entrypoint_hash.0.set(self.hash)"),
+    ("signed", "self.intent_of_encoded(&payload)?;"),
+    ("signed", "HashOf::try_new(&EncodedExternalEntrypoint(payload))?"),
+    ("signed", "HashOf::from_untyped_unchecked(Hash::new(&payload))"),
+    ("signed", "self.entrypoint_hash.0.get().copied()"),
+    ("relation", "self.has_proved(context, predecessor, parent)"),
+    ("relation", "SharedSignedBlock::ptr_eq(&proved.predecessor, predecessor.block())"),
+    ("relation", "SharedSignedBlock::ptr_eq(&proved.parent, parent.block())"),
+    ("relation", "proved.instance == context.instance"),
+    ("relation", "proved.root_scope == context.root_scope"),
+    ("relation", "norito::core::unmetered_encode_root()"),
+    ("relation", "self.proved.as_ref()"),
+    ("relation", "proved: None,"),
+    ("relation", "predecessor: predecessor.block().clone(),"),
+    ("relation", "parent: parent.block().clone(),"),
+    ("relation", "self.projection(&scheduled.epoch),"),
+    ("relation", "&mut query_scratch_admission,"),
+    ("relation", "verify_service_boundary(current, predecessor, authority)"),
+    ("attempt", "original?.archived_predecessor.is_some()"),
+    ("attempt", "predecessor.filter(|read| read.complete)?"),
+    ("attempt", "parent.filter(|read| read.complete)?"),
+    ("attempt", "self.portable.is_none()"),
+    ("attempt", "authority.has_proved(context, predecessor, parent)"),
+    ("attempt", "if !proved {"),
+    ("attempt", "self.completed_parent().map(|(_, measured)| measured)"),
+    ("attempt", "check_parent_service_original(parent, original)"),
+    ("attempt", "self.prove_native_relation()?;"),
+    ("attempt", "self.check_producer_relation(parent)?;"),
+    ("ahead", "algorithm: Algorithm::Ed25519,"),
+    ("ahead", "tx.signature().payload().payload().try_into().ok()?"),
+    ("ahead", ".try_reserve_bytes(proofs.checked_add(batches)?)"),
+    ("ahead", "iroha_crypto::ed25519_parse_public_key(key)"),
+    ("ahead", "key.verify_equations_for_evidence("),
+    ("ahead", "visit(input.index, *proof);"),
+    ("validation", "items.binary_search_by_key(&index, |item| item.idx)"),
+    ("validation", "*slot = slot.or(Some(proof));"),
+    ("validation", "iroha_crypto::ed25519_verify_batch_with_equation_evidence("),
+    ("validation", "&equations[range_start..range_end],"),
+    ("evidence", "self.key == *key.as_bytes()"),
+    ("evidence", "self.message == message"),
+    ("evidence", "self.signature == signature"),
+    ("batch", "evidence.len() == messages.len()"),
+    ("batch", ".is_some_and(|p| p.matches(message, signature, key))"),
+    ("certificate", "self.authenticate(view, owner.commitments())"),
+    ("certificate", ".validate_proposal_commitments_with(input)"),
+    ("certificate", "proposal.header().prev_block_hash() != Some(current.block_hash())"),
+    ("certificate", "verify_parent_service_relation(parent, current, qc, authority, context)?;"),
+    ("certificate", "self.signers.get(view, proposal, parent, current, qc)?,"),
+    ("commitments", "Self(block, None)"),
+    ("commitments", "self.1.is_some()"),
+    ("commitments", "norito::core::unmetered_encode_root()"),
+    ("commitments", "norito::core::effective_decode_flags().is_none()"),
+    ("commitments", "!norito::core::prepaid_validation_active()"),
+    ("commitments", "c.context.get().is_some() && c.root.get().is_some()"),
+    ("commitments", "std::ptr::eq(self, inputs.0)"),
+    ("commitments", "header.merkle_root() != inputs.input_root()"),
+    ("commitments", "header.execution_context_hash() != inputs.context_hash()"),
+    ("commitments", "self.1.filter(|_| self.reusable())"),
+    ("commitments", "HashOf::new(bundle)"),
+    ("commitments", "entries.map(TransactionEntrypoint::hash)"),
+    ("output", "ProposalCommitments::bound(self)"),
+    ("output", "(self.block, self.computed.as_ref())"),
+    ("output", "input.lane_merge().is_none()"),
+    ("output", ".all(|e| matches!(e, TransactionEntrypoint::External(_)))"),
+    ("validation", "if inputs.reusable()"),
+    ("validation", ".installed_alignment(block.external_entrypoints_slice(), &bundle.external)"),
 ])
 def test_original_parent_service_inputs_reject_substitution(owner, link):
     sources = native_parent_input_sources()

@@ -14,6 +14,7 @@ use iroha_data_model::{
         TransferSmtWitness, TransferTranscript,
     },
     isi::Log,
+    parameter::{ExecutionOutputPolicyV1, FastpqSourcePolicyV1},
     transaction::{FeePaymentIntent, TransactionBuilder},
 };
 use iroha_logger::Level;
@@ -156,6 +157,7 @@ fn canonical_transcript_bytes(transcripts: &BTreeMap<Hash, Vec<TransferTranscrip
         .sum()
 }
 
+/// Compare real signed dense and sparse archives with the general quota check.
 #[test]
 fn owned_inventory_reuses_only_complete_call_sets_and_preserves_execution_order() {
     use super::native_capture_fixture::{seal_native_source, with_native_capture_sources};
@@ -174,6 +176,15 @@ fn owned_inventory_reuses_only_complete_call_sets_and_preserves_execution_order(
                 .unwrap();
             assert!(original.entries().iter().map(|e| e.entry_hash).eq(calls));
             assert_eq!(original.transcript_entry_hashes(), &keys);
+            let quota = block.inventory_source_quota().unwrap();
+            let transcripts = source.fastpq_transcripts();
+            quota.reconcile(original.entries(), transcripts).unwrap();
+            assert_eq!(
+                quota
+                    .try_retain_dense_calls(&keys, transcripts, None)
+                    .is_some(),
+                counts.iter().all(|&count| count != 0)
+            );
             let captures = &block.fastpq_source_captures;
             assert!(captures.sealed_sources().unwrap().keys().eq(keys.iter()));
             let spaces = &block.fastpq_entry_dataspaces;
@@ -207,6 +218,127 @@ fn owned_inventory_reuses_only_complete_call_sets_and_preserves_execution_order(
     }
 }
 
+/// Only a complete set of matched calls may skip the later repeat of the
+/// census. The recorder copies a small map itself.
+#[test]
+fn owned_census_reports_dense_sources_and_leaves_small_maps_to_their_thread() {
+    use super::native_capture_fixture::with_native_capture_sources;
+
+    for counts in [[1, 2], [1, 0]] {
+        with_native_capture_sources(&counts, |_, mut block, _recording, source, _| {
+            let tx_set = cache_canonical_test_transaction_set(
+                &mut block,
+                source.external_entrypoints_slice(),
+            );
+            block
+                .inspect_owned_execution_sources_for_test(&source, |block, sources| {
+                    let (_, census) = block.build_owned_fastpq_source_inventory(sources, tx_set)?;
+                    assert_eq!(census.dense, counts.iter().all(|&count| count != 0));
+                    assert!(census.recorded.is_none());
+                    Ok(())
+                })
+                .unwrap();
+        });
+    }
+}
+
+/// Workers return the copy and the total that their own thread would make, or
+/// nothing. An irregular bundle in any part leaves the whole measurement.
+#[test]
+fn workers_reproduce_the_copy_and_the_total_of_their_thread() {
+    let meter = PreparedSourceQuota::new(
+        FastpqSourcePolicyV1::bootstrap(),
+        ExecutionOutputPolicyV1::bootstrap(),
+        3,
+        Hash::new(b"worker meter"),
+        1,
+    )
+    .unwrap()
+    .final_meter()
+    .unwrap();
+    let pools = [1, 3].map(|threads| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+    });
+    let owner = std::thread::current().id();
+    let mut map = TranscriptMap::new();
+    for index in 0..=2 * PART_KEYS {
+        let hash = Hash::new(index.to_le_bytes());
+        let transcript = TransferTranscript {
+            batch_hash: hash,
+            authority_digest: Hash::new(b"authority"),
+            // Only an occurrence with one delta carries the digest.
+            poseidon_preimage_digest: index.is_multiple_of(2).then(|| Hash::new(b"digest")),
+            deltas: vec![delta(); 1 + index % 2],
+        };
+        map.insert(hash, vec![transcript; 1 + index % 3]);
+        if ![PART_KEYS - 1, PART_KEYS, PART_KEYS + 1, 2 * PART_KEYS + 1].contains(&map.len()) {
+            continue;
+        }
+        let total = meter.total(&map).unwrap();
+        for pool in [None, Some(&pools[0]), Some(&pools[1])] {
+            let shared =
+                map.len() >= PART_KEYS && pool.is_some_and(|pool| pool.current_num_threads() > 1);
+            let (thread, copied, measured) = read_beside(&map, pool, true, Some(meter), || {
+                std::thread::current().id()
+            });
+            assert_eq!(thread, owner);
+            assert_eq!(copied, shared.then(|| map.clone()));
+            assert_eq!(measured, shared.then_some(total));
+        }
+    }
+    let pool = Some(&pools[1]);
+    let ((), copied, measured) = read_beside(&map, pool, false, None, || ());
+    assert!(copied.is_none() && measured.is_none());
+    let limits =
+        norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 256);
+    let ((), copied, measured) = norito::core::with_decode_limits_scope(limits, || {
+        read_beside(&map, pool, true, Some(meter), || ())
+    });
+    assert!(copied.is_none() && measured.is_none());
+    map.last_entry().unwrap().get_mut().clear();
+    let ((), copied, measured) = read_beside(&map, pool, true, Some(meter), || ());
+    assert_eq!(copied, Some(map));
+    assert!(measured.is_none());
+}
+
+/// Two malformed bundles must report the first execution call's refusal,
+/// whichever direction the signed hashes sort.
+#[test]
+fn owned_inventory_retries_quota_refusals_in_execution_order() {
+    use super::native_capture_fixture::with_native_capture_sources;
+
+    with_native_capture_sources(&[2, 2], |_, mut block, _recording, source, calls| {
+        let tx_set =
+            cache_canonical_test_transaction_set(&mut block, source.external_entrypoints_slice());
+        block
+            .inspect_owned_execution_sources_for_test(&source, |block, sources| {
+                let ((inventory, _), _) =
+                    block.build_owned_fastpq_source_inventory(sources, tx_set)?;
+                // Inject at the quota boundary. The outer finalizer also checks
+                // transcript shape before dispatching either seal.
+                block.fastpq_transcripts.get_mut(&calls[0]).unwrap()[0].batch_hash = calls[1];
+                block.fastpq_transcripts.get_mut(&calls[1]).unwrap()[0]
+                    .deltas
+                    .clear();
+                let quota = block.inventory_source_quota()?;
+                let expected = quota
+                    .reconcile(inventory.entries(), &block.fastpq_transcripts)
+                    .unwrap_err();
+                assert_eq!(
+                    expected,
+                    "source transcript belongs to a different logical entry"
+                );
+                let refusal = block.build_owned_fastpq_source_inventory(sources, tx_set);
+                assert_eq!(refusal.unwrap_err(), expected);
+                Ok(())
+            })
+            .unwrap();
+    });
+}
+
 #[test]
 fn sealed_projection_rechecks_mutable_bindings_and_foreign_inventory_in_order() {
     use crate::fastpq::FastpqSourceCaptureAccumulator;
@@ -237,13 +369,20 @@ fn sealed_projection_rechecks_mutable_bindings_and_foreign_inventory_in_order() 
         {
             captures.record(Ok(*entry));
         }
+        let open = captures.clone();
+        open.latch_projection(&inventory);
         captures.seal().unwrap();
+        let unread = captures.clone();
         let spaces = &block.fastpq_entry_dataspaces;
         let tx_set = Some(inventory.tx_set_hash());
         captures
             .verify_projection(&inventory, tx_set, spaces)
             .unwrap();
         assert_eq!(Arc::weak_count(&inventory), usize::from(dense));
+        // The census may latch the same agreement before any read. It covers
+        // only a dense inventory, and no mutable binding.
+        unread.latch_projection(&inventory);
+        assert_eq!(Arc::weak_count(&inventory), 2 * usize::from(dense));
         assert_eq!(Arc::strong_count(&inventory), 1);
         for mutation in 0..5 {
             let mut current = spaces.clone();
@@ -263,11 +402,14 @@ fn sealed_projection_rechecks_mutable_bindings_and_foreign_inventory_in_order() 
             let fresh = Arc::new(original.clone());
             let reference = captures.verify_projection(&fresh, tx, &current);
             assert_eq!(reference.is_ok(), mutation == 0);
-            assert_eq!(
-                captures.verify_projection(&inventory, tx, &current),
-                reference
-            );
+            for captures in [&captures, &unread] {
+                assert_eq!(
+                    captures.verify_projection(&inventory, tx, &current),
+                    reference
+                );
+            }
         }
+        drop(unread);
         let mut other = original.clone();
         other.entries[0].route = match other.entries[0].route {
             FastpqSourceRouteV1::Unrouted => {

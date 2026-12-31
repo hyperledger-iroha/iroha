@@ -20,7 +20,7 @@ mod recovery;
 
 use super::{
     Error,
-    admission::{SccpAdmissionKeysV1, SccpAdmissionRejectV1},
+    admission::{SccpAdmissionKeysV1, SccpAdmissionRejectV1, SccpAdmissionStepV1},
     store,
 };
 use crate::runtime::catalog::sccp as verifier;
@@ -963,7 +963,9 @@ pub fn keeper_advance_eligible(instruction: &AdvanceSccpLightClientV1) -> bool {
 /// admission keys (one pending exempt advance per authority and network, §4.13.4).
 ///
 /// An eligible advance must verify and move the head against committed state, verified under
-/// the light-client profiles active at `next_block_height`.
+/// the light-client profiles active at `next_block_height`. One whose own contents are no
+/// newer than the head could not pass, so it is refused before any signature check, and so is
+/// one that `gate` refuses.
 ///
 /// # Errors
 ///
@@ -980,7 +982,9 @@ pub fn preverify_keeper_advance(
     next_block_height: u64,
     instruction: &AdvanceSccpLightClientV1,
     authority: &AccountId,
+    gate: &mut super::admission::SccpProofGateV1<'_>,
 ) -> Result<SccpAdmissionKeysV1, SccpAdmissionRejectV1> {
+    const NO_PROGRESS: &str = "the advance does not move the head";
     let network = instruction.network;
     let current = store::light_clients::get(world, &network)
         .ok_or_else(|| SccpAdmissionRejectV1::new("the light client is not installed"))?;
@@ -1005,6 +1009,12 @@ pub fn preverify_keeper_advance(
             "advance exceeds zk.sccp.{limit}"
         )));
     }
+    if !prepared.claims_progress(&profiles, &current.head) {
+        return Err(SccpAdmissionRejectV1::new(NO_PROGRESS));
+    }
+    let keys = keeper_advance_keys(authority, network);
+    gate(SccpAdmissionStepV1::Keys(&keys))?;
+    gate(SccpAdmissionStepV1::Work(&work))?;
     let delta = prepared
         .verify_advance(
             &profiles,
@@ -1014,11 +1024,9 @@ pub fn preverify_keeper_advance(
         )
         .map_err(SccpAdmissionRejectV1::from_attempt)?;
     if iroha_sccp::light_client::state::admitted::SccpLcDeltaReadV1::head(&delta).is_none() {
-        return Err(SccpAdmissionRejectV1::new(
-            "the advance does not move the head",
-        ));
+        return Err(SccpAdmissionRejectV1::new(NO_PROGRESS));
     }
-    Ok(keeper_advance_keys(authority, network))
+    Ok(keys)
 }
 
 /// Return the admission keys of an exempt keeper advance of `network` from `authority`: at
@@ -1240,6 +1248,7 @@ mod tests {
             1,
             &SampleInstructions::advance(),
             &authority(1),
+            &mut |_| Ok(()),
         )
         .expect_err("not installed");
         assert!(reject.reason.contains("not installed"), "{reject}");
@@ -1322,12 +1331,20 @@ mod tests {
         for unregistered in [authority(7), authority(8)] {
             let mut stale_advance = advance.clone();
             stale_advance.expected_state_hash = Some([0xee; 32]);
-            let reject =
-                preverify_keeper_advance(&*stx.world, &stx, 3, &stale_advance, &unregistered)
-                    .expect_err("stale guard");
+            let reject = preverify_keeper_advance(
+                &*stx.world,
+                &stx,
+                3,
+                &stale_advance,
+                &unregistered,
+                &mut |_| unreachable!("a cheap refusal takes no proof allowance"),
+            )
+            .expect_err("stale guard");
             assert!(reject.reason.contains("stale"), "{reject}");
-            preverify_keeper_advance(&*stx.world, &stx, 3, &advance, &unregistered)
-                .expect_err("an advance that proves nothing is rejected at admission");
+            preverify_keeper_advance(&*stx.world, &stx, 3, &advance, &unregistered, &mut |_| {
+                unreachable!("an advance that claims nothing is not verified")
+            })
+            .expect_err("an advance that proves nothing is rejected at admission");
         }
     }
 

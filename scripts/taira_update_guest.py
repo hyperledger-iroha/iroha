@@ -3,12 +3,12 @@
 
 Python reads public units/status and metadata only. Retained file metadata binds
 private configuration; the native daemon alone consumes config/key contents.
-Native alone retires zk.halo2 and the shipped soracloud_runtime.egress defaults
-and migrates the exact non-provider storage profile. Before migration the guest
-checks room for the Kura increase on each retained canonical filesystem.
-Python never reads or rewrites config/key contents. No ledger removal, reset,
-or Python signing. Retired epoch
-worker services and state are rejected without process or journal mutation.
+Native alone retires zk.halo2 and the shipped soracloud_runtime.egress defaults,
+migrates the exact non-provider storage profile and selects the operator's
+RAM-LFE programs. Before migration the guest checks room for the Kura increase
+on each retained canonical filesystem. Python never reads or rewrites config/key
+contents. No ledger removal, reset, or Python signing. Retired epoch worker
+services and state are rejected without process or journal mutation.
 Startup replay may expose a lower prefix; success still requires each retained
 checkpoint and a fresh anchored quorum. A publication at the stopped tip has
 no successor yet. Record the lower authenticated snapshot separately and require
@@ -333,10 +333,10 @@ def storage_capacity(plan, capacity_source, phase, *, replay=None):
             (plan['deployment']['state_root'], 'retained validator state', 0, 0, 0),
         ]
         if plan['schema'].endswith('.v2'):
-            # Native bounds each of four configs at 1 MiB, with original, staged
-            # and restore publications. No private contents are read for sizing.
+            # Native bounds each of four configs at 1 MiB, with original, staged, restore
+            # and RAM-LFE input publications. No private contents are read for sizing.
             requirements.append((plan['deployment']['config_root'],
-                                 'native config retirement and rollback', 12 * 1024**2, 12, 0))
+                                 'native config retirement and rollback', 16 * 1024**2, 16, 0))
     allocations, observations = [], {}
     for path, label, size, files, directories in requirements:
         if path not in observations:

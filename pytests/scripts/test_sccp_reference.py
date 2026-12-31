@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from sccp_reference import bls12_381 as bls  # noqa: E402
-from sccp_reference import generate  # noqa: E402
+from sccp_reference import generate, solana, solana_hash  # noqa: E402
 from sccp_reference.bls_sig import (  # noqa: E402
     aggregate,
     aggregate_verify,
@@ -128,6 +128,8 @@ from sccp_reference.payload import (  # noqa: E402
     BSC,
     BY_DOMAIN,
     ETHEREUM,
+    EXTERNAL,
+    SOLANA,
     TAIRA,
     TON,
     TON_TESTNET,
@@ -2606,3 +2608,31 @@ def test_core_fixture_coverage_is_explicit(name, sections):
         assert doc["record"]["expected"]["offence_height"] == doc["record"]["input"]["start_height"]
         assert doc["record"]["expected"]["self_contained"] is True
         assert all(row["matches_original_g6"] for row in doc["record"]["expected"]["offenders"])
+
+
+# -- the Solana destination (`contracts/solana/sccp`, specs/sccp.md §5.6) -----------------
+
+
+def test_solana_profile_is_known_only_to_the_reference():
+    # Taira has no Solana profile yet, so no fixture of an external network may contain it.
+    genesis = "45296998a6f8e2a784db5d9f95e18fc23f70441a1039446801089879b08c7ef0"
+    assert identity_word(SOLANA, rep(0x11)).hex() == genesis
+    assert (SOLANA.tag, SOLANA.domain, SOLANA.route_id, SOLANA.account_codec) == (0x47, 8, "taira_sol_xor", 8)
+    assert BY_DOMAIN[8] is SOLANA and SOLANA not in EXTERNAL
+
+
+def test_solana_generated_files_match_the_reference():
+    for path, content in solana.rendered().items():
+        assert path.read_text(encoding="utf-8") == content, path.name
+
+
+def test_solana_hash_accepts_only_its_own_hints():
+    message = hashlib.sha256(b"iroha/sccp/solana-hints").digest()
+    hints = solana_hash.hints(message)
+    expected = solana_hash.hash_with_hints(message, hints)
+    assert len(hints) == 384 and expected == hash_to_g2(message, DST_SIG)
+    for index in range(4):
+        altered = bytearray(hints)
+        altered[96 * index + 95] ^= 1
+        with pytest.raises(SccpError):
+            solana_hash.hash_with_hints(message, bytes(altered))

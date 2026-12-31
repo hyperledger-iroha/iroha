@@ -92,19 +92,30 @@ const TON: Shape = Fields(&[Sequence(&Fields(&[
 ]))]);
 
 /// A cursor cannot allocate, recurse on wire-selected types, or read outside its source slice.
-struct Cursor<'a> {
+pub(super) struct Cursor<'a> {
     rest: &'a [u8],
 }
 impl<'a> Cursor<'a> {
-    fn take(&mut self, length: usize) -> Option<&'a [u8]> {
+    pub(super) const fn new(bytes: &'a [u8]) -> Self {
+        Self { rest: bytes }
+    }
+    pub(super) fn take(&mut self, length: usize) -> Option<&'a [u8]> {
         let bytes = self.rest.get(..length)?;
         self.rest = self.rest.get(length..)?;
         Some(bytes)
     }
-    fn count(&mut self) -> Option<usize> {
+    pub(super) fn count(&mut self) -> Option<usize> {
         usize::try_from(u64::from_le_bytes(self.take(8)?.try_into().ok()?)).ok()
     }
-    fn field(&mut self) -> Option<&'a [u8]> {
+    /// The number of elements that follow. Each has at least one prefix byte, even when its
+    /// payload is empty, so a count beyond the remaining bytes is refused before any loop.
+    pub(super) fn elements(&mut self) -> Option<usize> {
+        self.count().filter(|count| *count <= self.rest.len())
+    }
+    pub(super) fn tag(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+    pub(super) fn field(&mut self) -> Option<&'a [u8]> {
         let mut length = 0_u64;
         for index in 0..10 {
             let byte = self.take(1)?[0];
@@ -121,13 +132,13 @@ impl<'a> Cursor<'a> {
         }
         None
     }
-    fn done(&self) -> Option<()> {
+    pub(super) fn done(&self) -> Option<()> {
         self.rest.is_empty().then_some(())
     }
 }
 
 fn validate(shape: &Shape, bytes: &[u8]) -> Option<()> {
-    let mut cursor = Cursor { rest: bytes };
+    let mut cursor = Cursor::new(bytes);
     match shape {
         Scalar(width) => {
             cursor.take(*width)?;
@@ -144,12 +155,7 @@ fn validate(shape: &Shape, bytes: &[u8]) -> Option<()> {
             cursor.take(count)?;
         }
         Sequence(element) => {
-            let count = cursor.count()?;
-            // Every element has at least one prefix byte, even when its payload is empty.
-            if count > cursor.rest.len() {
-                return None;
-            }
-            for _ in 0..count {
+            for _ in 0..cursor.elements()? {
                 validate(element, cursor.field()?)?;
             }
         }
@@ -164,7 +170,7 @@ fn validate(shape: &Shape, bytes: &[u8]) -> Option<()> {
             _ => return None,
         },
         Enum(variants) => {
-            let tag = usize::try_from(u32::from_le_bytes(cursor.take(4)?.try_into().ok()?)).ok()?;
+            let tag = usize::try_from(cursor.tag()?).ok()?;
             if let Some(value) = variants.get(tag)? {
                 validate(value, cursor.field()?)?;
             }
@@ -173,15 +179,20 @@ fn validate(shape: &Shape, bytes: &[u8]) -> Option<()> {
     cursor.done()
 }
 
-pub(super) fn keeper_network(bytes: &[u8]) -> Option<SccpNetworkV1> {
-    let payload = norito::canonical_frame_payload::<SccpLcAdvanceV1>(
-        bytes,
+/// The payload of the canonical frame of a `T`. The archive limit of this node's configuration
+/// does not apply: fees and gas depend on the answer, so every node must give the same one.
+pub(super) fn frame_payload<T: norito::NoritoSerialize>(frame: &[u8]) -> Option<&[u8]> {
+    norito::canonical_frame_payload_with_archive_limit::<T>(
+        frame,
         norito::core::default_encode_flags(),
+        u64::try_from(frame.len()).ok()?,
     )
-    .ok()?;
-    let mut cursor = Cursor { rest: payload };
-    let tag = u32::from_le_bytes(cursor.take(4)?.try_into().ok()?);
-    let (shape, network) = match tag {
+    .ok()
+}
+
+pub(super) fn keeper_network(bytes: &[u8]) -> Option<SccpNetworkV1> {
+    let mut cursor = Cursor::new(frame_payload::<SccpLcAdvanceV1>(bytes)?);
+    let (shape, network) = match cursor.tag()? {
         0 => (&ETHEREUM, SccpNetworkV1::EthereumMainnet),
         1 => (&BSC, SccpNetworkV1::BscMainnet),
         2 => (&TON, SccpNetworkV1::TonMainnet),
@@ -195,4 +206,4 @@ pub(super) fn keeper_network(bytes: &[u8]) -> Option<SccpNetworkV1> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

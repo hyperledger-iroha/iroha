@@ -61,6 +61,9 @@ max_external_committee_peers = 0
 telemetry_profile = "extended"
 
 [policy.kura]
+# Decoded blocks in memory: a quarter of `host.systemd_memory_max`. Kept certificates may take
+# 1/16 more. The 2 GiB default does not fit this service.
+resident_block_bytes = 536870912
 fsync_mode = "batched"
 
 [policy.logger]

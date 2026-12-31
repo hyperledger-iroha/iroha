@@ -7,6 +7,7 @@ use iroha_data_model::{
         Register,
         sccp::{AdvanceSccpLightClientV1, SubmitSccpInboundMessageV1},
     },
+    parameter::Parameters,
     sccp::light_client::SccpLcAdvanceBytesV1,
 };
 use iroha_sccp::{light_client::proof::SccpNormalizedEventV1, v1::payload::SccpTransferPayloadV1};
@@ -226,6 +227,25 @@ pub(super) fn instructions(
         .into(),
     );
     Ok(instructions)
+}
+
+/// Refuse a bundle that no block can hold, before anything is signed.
+pub(super) fn require_block_room(
+    instructions: &[InstructionBox],
+    parameters: &Parameters,
+) -> Result<()> {
+    let limit = iroha_core::state::gas_limit_from_parameters(parameters);
+    let schedule = iroha_core::zk_validity_policy::committed_gas(parameters)
+        .map_err(|error| eyre!("the committed gas schedule is unreadable: {error}"))?;
+    let gas = iroha_core::gas::meter_instructions(instructions, &schedule)
+        .map_err(|error| eyre!("cannot price the claim: {error}"))?;
+    eyre::ensure!(
+        gas <= limit,
+        "the claim and the light-client advances before it need {gas} gas and a block holds \
+         {limit}; run `iroha sccp light-client advance` until the light client is current, then \
+         claim again"
+    );
+    Ok(())
 }
 
 /// Bind independently discovered bytes to the event authenticated by the native verifier.

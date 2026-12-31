@@ -231,12 +231,14 @@ pub fn authenticate_lifecycle_certificate(
 pub(crate) fn admit_in_admission(
     app: &SharedAppState,
     admission: &mut iroha_core::queue::IngressAdmission<'_, '_>,
+    origin: iroha_core::queue::SubmissionOrigin,
     accepted: iroha_core::tx::AcceptedTransaction<'static>,
     routing_plan: RoutingPlan,
 ) -> Result<RoutingDecision, Error> {
     require_current_transaction_route(&routing_plan)?;
     authenticate_lifecycle_certificate(app, accepted.entrypoint(), &routing_plan)
         .map_err(|message| Error::Query(iroha_data_model::ValidationFail::NotPermitted(message)))?;
+    admission.set_origin(origin);
     routing::push_accepted_transaction_in_admission(
         &app.queue,
         &app.state,
@@ -248,6 +250,7 @@ pub(crate) fn admit_in_admission(
 
 pub async fn submit(
     app: SharedAppState,
+    origin: iroha_core::queue::SubmissionOrigin,
     accepted: iroha_core::tx::AcceptedTransaction<'static>,
     routing_plan: RoutingPlan,
     minimal_response: bool,
@@ -275,7 +278,8 @@ pub async fn submit(
             {
                 return validate_retry_route(&worker_app, &accepted, &routing_plan);
             }
-            routing::push_accepted_transaction_for_ingress_with_routing_plan(
+            routing::push_accepted_transaction_from(
+                origin,
                 &(worker_app.queue),
                 &(worker_app.state),
                 accepted,

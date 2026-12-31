@@ -370,6 +370,11 @@ impl<'state> StateBlock<'state> {
             .expect("retained original publication")
             .geometry_cleanup
             .retire_notices();
+        if matches!(result, StatePublicationOutcome::Published) {
+            // Every fence of the published block is free. Merging its history is
+            // local upkeep: no result here can defer this block or the next one.
+            self.state_ref.transactions.schedule_history_merge();
+        }
         result
     }
 

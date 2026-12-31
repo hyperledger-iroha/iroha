@@ -51,15 +51,18 @@ use iroha_core::{
 use iroha_crypto::{Algorithm, Hash, KeyPair};
 use iroha_data_model::{
     account::{Account, AccountAdmissionPolicy, AccountId},
-    asset::{AssetBalancePolicy, AssetDefinition, AssetDefinitionId, AssetId},
+    asset::{
+        AssetBalancePolicy, AssetDefinition, AssetDefinitionId, AssetId,
+        instructions::TransferAsset,
+    },
     block::consensus::NexusFeeSettlementV1,
     domain::Domain,
-    isi::{InstructionBox, Mint, Register, Transfer},
+    isi::{InstructionBox, Mint, Register, Transfer, TransferBox},
     nexus::FeeDebitSource,
     parameter::{Parameter, system::BlockParameters},
     transaction::{
-        FeeChargeKind, FeeChargeLimit, FeePaymentIntent, SignedTransaction, TransactionBuilder,
-        TransactionEntrypoint,
+        Executable, FeeChargeKind, FeeChargeLimit, FeePaymentIntent, SignedTransaction,
+        TransactionBuilder, TransactionEntrypoint,
     },
 };
 use iroha_model_base::domain::DomainId;
@@ -90,15 +93,25 @@ const ONE_SECOND: BlockProfile = BlockProfile {
 const GENESIS_MS: u64 = 10_000;
 /// Principal and fee units minted to every payer at genesis.
 const PAYER_FUNDS: u32 = 1_000_000_000;
-/// Per-transfer budget at 20,000 transfers/s for one serial validator (µs).
-const BUDGET_US_PER_TRANSFER: f64 = 50.0;
+
+impl BlockProfile {
+    /// Hypothetical serial CPU cost if execution used exactly the per-transfer
+    /// budget. The one-second target gives execution 500 ms for 20,000 inputs.
+    /// The short profile keeps its existing 50 µs serial projection.
+    fn execution_budget_ms(self, inputs: usize) -> f64 {
+        let micros = if self == ONE_SECOND { 25.0 } else { 50.0 };
+        inputs as f64 * micros / 1e3
+    }
+}
+
 /// Major faults (page-ins) per block from which a block is flagged as `PAGING`: its CPU times
 /// may be inflated by swap-in work.
 const MAJOR_FAULT_FLAG: u64 = 100;
 
 /// Phases in execution order. `qc_probe`, `prepare_repeat`, `async_tail` and `readback` are
 /// measurement aids (see the specification section); the others are pipeline work.
-const PHASES: [&str; 11] = [
+/// `publish_ack` is the prefix of `publish` through State acknowledgement, before readback.
+const PHASES: [&str; 12] = [
     "qc_probe",
     "admission",
     "assemble",
@@ -110,6 +123,7 @@ const PHASES: [&str; 11] = [
     "publish",
     "async_tail",
     "readback",
+    "publish_ack",
 ];
 
 /// Derived quantities (process CPU and wall, same units as phases).
@@ -126,6 +140,8 @@ const DERIVED: [&str; 6] = [
 enum Workload {
     Disjoint,
     Shared,
+    /// Payers, recipients and amounts that follow no order.
+    Mixed,
 }
 
 impl Workload {
@@ -133,6 +149,30 @@ impl Workload {
         match self {
             Self::Disjoint => "disjoint",
             Self::Shared => "shared",
+            Self::Mixed => "mixed",
+        }
+    }
+
+    /// Payer pair, recipient pair and amount of the payment with this serial number.
+    fn payment(self, serial: u64, pairs: usize) -> (usize, usize, u64) {
+        let count = pairs as u64;
+        let index = |value: u64| usize::try_from(value % count).expect("pair index");
+        let payer = index(serial);
+        match self {
+            Self::Disjoint => (payer, payer, 1),
+            Self::Shared => (payer, 0, 1),
+            Self::Mixed => {
+                // SplitMix64 of the serial number: the same payments on every build and run.
+                let mut word = serial.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                word = (word ^ (word >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                word = (word ^ (word >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                word ^= word >> 31;
+                (
+                    index(word & 0xFFFF_FFFF),
+                    index(word >> 32),
+                    1 + (word >> 16) % 5_000,
+                )
+            }
         }
     }
 }
@@ -179,7 +219,7 @@ transfer_pipeline_bench: in-process per-phase CPU of one validator on paid-trans
 OPTIONS
   --one-second          sign genesis for 20000 inputs at 1000 ms instead of 2048 at 100 ms
   --sizes LIST          block sizes (signed transfers), default 1,64,512,2048 or 20000 with --one-second
-  --workloads LIST      disjoint,shared (default both)
+  --workloads LIST      disjoint, shared and mixed (default disjoint,shared)
   --reps N              measured blocks per (size, workload), default 3
   --warmup N            unmeasured warm-up block size per workload, default 512 (0: none)
   --payers N            funded payers, default 128 (qualification shape)
@@ -249,6 +289,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Options {
                     .map(|s| match s.trim() {
                         "disjoint" => Workload::Disjoint,
                         "shared" => Workload::Shared,
+                        "mixed" => Workload::Mixed,
                         other => panic!("unknown workload {other}"),
                     })
                     .collect();
@@ -544,6 +585,7 @@ mod clocks {
 }
 
 /// Clock readings at a phase boundary.
+#[derive(Clone)]
 struct Mark {
     wall: Instant,
     thread_ns: u64,
@@ -872,6 +914,24 @@ fn genesis_config(pairs: &[Pair], profile: BlockProfile) -> TestChainConfig {
     config
 }
 
+/// Recipient and amount of the sole transfer that a benchmark input signs.
+fn transferred(signed: &SignedTransaction) -> (AccountId, Quantity) {
+    let Executable::Instructions(list) = signed.instructions() else {
+        panic!("benchmark input has no instruction list");
+    };
+    let [instruction] = list.as_ref() else {
+        panic!("benchmark input has {} instructions", list.len());
+    };
+    let any = instruction.as_any();
+    let transfer = match any.downcast_ref::<TransferBox>() {
+        Some(TransferBox::Asset(transfer)) => transfer,
+        _ => any
+            .downcast_ref::<TransferAsset>()
+            .expect("benchmark input is an asset transfer"),
+    };
+    (transfer.destination.clone(), transfer.object.clone())
+}
+
 /// Expected State, updated from every verified block.
 struct Ledger {
     balances: HashMap<AssetId, Quantity>,
@@ -900,6 +960,16 @@ struct BlockRecord {
 }
 
 impl BlockRecord {
+    /// Count each page fault once. The acknowledgement is a prefix of publication.
+    fn faults(&self) -> (u64, u64) {
+        self.phases
+            .iter()
+            .filter(|(name, _)| *name != "publish_ack")
+            .fold((0, 0), |(major, minor), (_, phase)| {
+                (major + phase.major_faults, minor + phase.minor_faults)
+            })
+    }
+
     fn get(&self, name: &str) -> &PhaseSample {
         &self
             .phases
@@ -919,7 +989,7 @@ impl BlockRecord {
         let sub = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0, a.1 - b.1);
         match name {
             "prepare_net" => sub(p("prepare"), p("qc_probe")),
-            "publish_worker" => sub(p("publish"), p("readback")),
+            "publish_worker" => p("publish_ack"),
             "V_build_to_certificate" => add(
                 add(p("assemble"), p("availability")),
                 add(p("execute"), p("qc_probe")),
@@ -1039,17 +1109,15 @@ impl Bench {
         let principal = principal();
         (0..n)
             .map(|_| {
-                let pair = &self.pairs[self.next_payer % self.pairs.len()];
+                let (payer, payee, amount) =
+                    workload.payment(self.next_payer as u64, self.pairs.len());
+                let (pair, payee) = (&self.pairs[payer], &self.pairs[payee].payee);
                 self.next_payer += 1;
                 self.nonce += 1;
-                let payee = match workload {
-                    Workload::Disjoint => &pair.payee,
-                    Workload::Shared => &self.pairs[0].payee,
-                };
                 let mut tx = TransactionBuilder::new(network_id, pair.payer.clone(), fee.clone())
                     .with_instructions([Transfer::asset_quantity(
                         AssetId::of(principal.clone(), pair.payer.clone()),
-                        1_u32,
+                        amount,
                         payee.clone(),
                     )]);
                 tx.set_nonce(NonZeroU32::new(self.nonce).expect("nonce"));
@@ -1128,7 +1196,7 @@ impl Bench {
         };
         settle(settle_max);
 
-        let mut marks: Vec<Mark> = Vec::with_capacity(PHASES.len() + 1);
+        let mut marks: Vec<Mark> = Vec::with_capacity(2 * PHASES.len());
         // qc_probe: the fixture's three BLS Commit signatures and aggregation for this height,
         // over placeholder hashes; `prepare` repeats this work for the real certificate.
         let s = begin(self, "qc_probe");
@@ -1261,11 +1329,16 @@ impl Bench {
         // publish: State publication on the worker, then the fixture's receipt readback.
         let s = begin2("publish");
         let m = mark(threads);
+        pending
+            .publish_state(Signers::Quorum)
+            .unwrap_or_else(|error| panic!("benchmark block {height} publication: {error}"));
+        let acknowledged = mark(threads);
         let committed = pending
             .publish(Signers::Quorum)
-            .unwrap_or_else(|error| panic!("benchmark block {height} publication: {error}"));
+            .unwrap_or_else(|error| panic!("benchmark block {height} receipt: {error}"));
         let m2 = mark(threads);
         end(s);
+        let publication = marks.len();
         marks.push(m);
         marks.push(m2);
         drop(pending);
@@ -1283,6 +1356,8 @@ impl Bench {
         end(s);
         marks.push(m);
         marks.push(m2);
+        marks.push(marks[publication].clone());
+        marks.push(acknowledged);
 
         let phases: Vec<(&'static str, PhaseSample)> = PHASES
             .iter()
@@ -1297,8 +1372,8 @@ impl Bench {
             })
             .collect();
         drop(marks);
-        let (wire_bytes, wire_hash) =
-            self.verify_block(&txs, &committed, &readback, height, workload);
+        let (wire_bytes, wire_hash, proof_bytes) =
+            self.verify_block(&txs, &committed, &readback, height);
         // The signed proposal limit applies before the results and certificate are attached.
         let proposal_bytes = committed
             .block()
@@ -1328,6 +1403,7 @@ impl Bench {
             height,
             wire_bytes,
             wire_hash,
+            proof_bytes,
             proposal_bytes,
             quiet,
         );
@@ -1341,8 +1417,7 @@ impl Bench {
         committed: &iroha_core::sumeragi::certified_chain::CommittedBlock,
         readback: &iroha_core::sumeragi::certified_chain::CommittedBlock,
         height: u64,
-        workload: Workload,
-    ) -> (usize, Hash) {
+    ) -> (usize, Hash, usize) {
         let block = committed.block();
         assert_eq!(committed.height(), height);
         assert_eq!(block.network_entrypoint_count(), txs.len(), "block inputs");
@@ -1388,27 +1463,25 @@ impl Bench {
                 "unexpected fee outcome for {hash}: {fee:?}"
             );
             let payer = signed.authority().clone();
-            let payee = match workload {
-                Workload::Disjoint => self
-                    .pairs
-                    .iter()
-                    .find(|pair| pair.payer == payer)
-                    .expect("known payer")
-                    .payee
-                    .clone(),
-                Workload::Shared => self.pairs[0].payee.clone(),
-            };
+            // The block must carry the exact original signature, so its own
+            // instruction states the recipient and amount this ledger expects.
+            assert_eq!(signed, &txs[offer], "input {hash} differs from its offer");
+            let (payee, amount) = transferred(signed);
             let ledger = &mut self.ledger;
-            for (asset, credit) in [
-                (AssetId::of(principal(), payer.clone()), false),
-                (AssetId::of(fee_def.clone(), payer.clone()), false),
-                (AssetId::of(principal(), payee), true),
+            for (asset, quantity, credit) in [
+                (AssetId::of(principal(), payer.clone()), &amount, false),
+                (
+                    AssetId::of(fee_def.clone(), payer.clone()),
+                    &Quantity::one(),
+                    false,
+                ),
+                (AssetId::of(principal(), payee), &amount, true),
             ] {
                 let balance = ledger.balances.get_mut(&asset).expect("tracked balance");
                 *balance = if credit {
-                    balance.checked_add(&Quantity::one()).expect("credit")
+                    balance.checked_add(quantity).expect("credit")
                 } else {
-                    balance.checked_sub(&Quantity::one()).expect("debit")
+                    balance.checked_sub(quantity).expect("debit")
                 };
             }
             ledger.fee_supply = ledger
@@ -1431,7 +1504,11 @@ impl Bench {
         assert_eq!(readback.result(), committed.result());
         self.verify_ledger();
         // Compare the complete certificate and results across builds outside the timed path.
-        (wire.len(), Hash::new(&wire))
+        (
+            wire.len(),
+            Hash::new(&wire),
+            finality_response_bytes(committed, wire),
+        )
     }
 
     fn verify_ledger(&self) {
@@ -1462,12 +1539,14 @@ impl Bench {
         );
     }
 
+    /// Report disjoint page-fault totals and both canonical sizes beside each phase.
     fn emit(
         &mut self,
         record: &BlockRecord,
         height: u64,
         wire_bytes: usize,
         wire_hash: Hash,
+        proof_bytes: usize,
         proposal_bytes: usize,
         quiet: bool,
     ) {
@@ -1475,12 +1554,10 @@ impl Bench {
         let swap_mib = clocks::swap_used_mib();
         let memory_free = clocks::memory_free_percent();
         let n = record.n as f64;
-        let (major, minor) = record.phases.iter().fold((0, 0), |(a, b), (_, s)| {
-            (a + s.major_faults, b + s.minor_faults)
-        });
+        let (major, minor) = record.faults();
         let paging = major >= MAJOR_FAULT_FLAG;
         println!(
-            "block workload={} n={} rep={} height={height} measured={} proposal_bytes={proposal_bytes} wire_bytes={wire_bytes} load1={:.1} swap_used_mib={swap_mib:.0} memory_free_pct={memory_free:.0} major_faults={major}{} settled={quiet}",
+            "block workload={} n={} rep={} height={height} measured={} proposal_bytes={proposal_bytes} wire_bytes={wire_bytes} proof_response_bytes={proof_bytes} load1={:.1} swap_used_mib={swap_mib:.0} memory_free_pct={memory_free:.0} major_faults={major}{} settled={quiet}",
             record.workload.label(),
             record.n,
             record.rep,
@@ -1523,6 +1600,7 @@ impl Bench {
         object.insert("measured".into(), Value::from(record.measured));
         object.insert("height".into(), Value::from(height));
         object.insert("wire_bytes".into(), Value::from(wire_bytes));
+        object.insert("proof_response_bytes".into(), Value::from(proof_bytes));
         object.insert("wire_hash".into(), Value::from(wire_hash.to_string()));
         object.insert("proposal_bytes".into(), Value::from(proposal_bytes));
         object.insert("settled".into(), Value::from(quiet));
@@ -1663,7 +1741,7 @@ impl Bench {
             };
             let (block_path, block_wall) = at("block_path");
             let (execute, execute_wall) = at("execute");
-            let budget_execute = largest as f64 * BUDGET_US_PER_TRANSFER / 1e3;
+            let budget_execute = self.options.profile.execution_budget_ms(largest);
             let ceiling = largest as f64 / (block_path / 1e3);
             let with_budget = largest as f64 / ((block_path - execute + budget_execute) / 1e3);
             let (v, _) = at("V_build_to_certificate");
@@ -1677,13 +1755,14 @@ impl Bench {
             );
             println!(
                 "[{}] n={largest}: block_path CPU {block_path:.1} ms -> serial ceiling {ceiling:.0} transfers/s; \
-                 with execute at budget ({budget_execute:.1} ms) {with_budget:.0} transfers/s; \
+                 assuming execute CPU of {budget_execute:.1} ms, {with_budget:.0} transfers/s; \
                  V={v:.1} ms D={d:.1} ms CPU (one validator, no network hops)",
                 workload.label()
             );
             let mut ceilings = Map::new();
             ceilings.insert("n".into(), Value::from(largest));
             ceilings.insert("block_path_cpu_ms".into(), Value::from(block_path));
+            ceilings.insert("assumed_execute_cpu_ms".into(), Value::from(budget_execute));
             ceilings.insert("serial_ceiling_tps".into(), Value::from(ceiling));
             ceilings.insert(
                 "serial_ceiling_tps_execute_at_budget".into(),
@@ -1708,9 +1787,7 @@ impl Bench {
         );
         let paging = measured
             .iter()
-            .filter(|r| {
-                r.phases.iter().map(|(_, s)| s.major_faults).sum::<u64>() >= MAJOR_FAULT_FLAG
-            })
+            .filter(|r| r.faults().0 >= MAJOR_FAULT_FLAG)
             .count();
         summary.insert("paging_blocks".into(), Value::from(paging));
         println!(
@@ -1719,6 +1796,33 @@ impl Bench {
         );
         self.write_json(&Value::Object(summary));
     }
+}
+
+/// Count the complete canonical singleton response from the already checked receipt.
+/// Use the committed epoch's original voter keys and proofs, as Core's proof reader does.
+/// This sizing pass runs after timing and supplies no additional finality authority.
+fn finality_response_bytes(
+    committed: &iroha_core::sumeragi::certified_chain::CommittedBlock,
+    wire: Vec<u8>,
+) -> usize {
+    use iroha_data_model::sumeragi_finality::{FinalityValidator, SumeragiFinalityProof};
+
+    let proof = SumeragiFinalityProof {
+        block_header: committed.block().header(),
+        block_wire: wire,
+        committee: committed
+            .commitment()
+            .schedule
+            .current
+            .committee
+            .iter()
+            .map(|member| FinalityValidator {
+                public_key: member.validator.public_key().clone(),
+                proof_of_possession: member.proof_of_possession.clone(),
+            })
+            .collect(),
+    };
+    norito::canonical_frame_len(&proof).expect("canonical finality response length")
 }
 
 /// Ordinary least squares `y = a + b x`; returns `(a, b)`.
@@ -1896,6 +2000,8 @@ mod tests {
         let full = args(&["--one-second"]);
         assert_eq!(full.sizes, vec![20_000]);
         assert_eq!(full.sample_size, 20_000);
+        assert_eq!(full.profile.execution_budget_ms(20_000), 500.0);
+        assert_eq!(DEFAULT_PROFILE.execution_budget_ms(2_048), 102.4);
         for kind in ["block", "summary"] {
             let header = full.json_header(kind);
             assert_eq!(header["kind"], Value::from(kind));
@@ -1942,6 +2048,28 @@ mod tests {
     fn workload_labels_are_stable() {
         assert_eq!(Workload::Disjoint.label(), "disjoint");
         assert_eq!(Workload::Shared.label(), "shared");
+        assert_eq!(Workload::Mixed.label(), "mixed");
+    }
+
+    #[test]
+    fn workload_payments_are_stable_and_mixed_ones_vary() {
+        assert_eq!(Workload::Disjoint.payment(130, 128), (2, 2, 1));
+        assert_eq!(Workload::Shared.payment(130, 128), (2, 0, 1));
+        let mixed: Vec<_> = (0..20_000)
+            .map(|serial| Workload::Mixed.payment(serial, 128))
+            .collect();
+        assert!(mixed.iter().all(|&(payer, payee, amount)| {
+            payer < 128 && payee < 128 && (1..=5_000).contains(&amount)
+        }));
+        let distinct = |values: Vec<u64>| {
+            values
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+        };
+        assert_eq!(distinct(mixed.iter().map(|p| p.0 as u64).collect()), 128);
+        assert_eq!(distinct(mixed.iter().map(|p| p.1 as u64).collect()), 128);
+        assert!(distinct(mixed.iter().map(|p| p.2).collect()) > 4_000);
     }
 
     #[test]
@@ -2121,7 +2249,7 @@ mod tests {
             .enumerate()
             .map(|(i, name)| (*name, sample((i + 1) as f64, 10.0 * (i + 1) as f64)))
             .collect();
-        let record = BlockRecord {
+        let mut record = BlockRecord {
             workload: Workload::Disjoint,
             n: 1,
             rep: 0,
@@ -2129,15 +2257,23 @@ mod tests {
             phases,
         };
         // qc_probe=1 admission=2 assemble=3 availability=4 execute=5 prepare=6 append=7
-        // prepare_repeat=8 publish=9 async_tail=10 readback=11
+        // prepare_repeat=8 publish=9 async_tail=10 readback=11 publish_ack=12
         assert_eq!(record.value("prepare_net").0, 5.0);
-        assert_eq!(record.value("publish_worker").0, -2.0);
+        assert_eq!(record.value("publish_worker"), (12.0, 120.0));
         assert_eq!(record.value("V_build_to_certificate").0, 13.0);
-        assert_eq!(record.value("D_post_certificate").0, 5.0 + 7.0 - 2.0 + 10.0);
-        assert_eq!(record.value("block_path").0, 33.0);
-        assert_eq!(record.value("admission_plus_block_path").0, 35.0);
+        assert_eq!(
+            record.value("D_post_certificate").0,
+            5.0 + 7.0 + 12.0 + 10.0
+        );
+        assert_eq!(record.value("block_path").0, 47.0);
+        assert_eq!(record.value("admission_plus_block_path").0, 49.0);
         assert_eq!(record.value("execute"), (5.0, 50.0));
         assert_eq!(record.get("append").process_cpu_ms, 7.0);
+        for (_, phase) in &mut record.phases {
+            phase.major_faults = 1;
+            phase.minor_faults = 2;
+        }
+        assert_eq!(record.faults(), (11, 22));
     }
 
     #[test]
@@ -2212,6 +2348,13 @@ mod tests {
             );
             assert_eq!(block.block().network_entrypoint_count(), 3);
             let view = bench.chain.state().view();
+            let proof = iroha_core::sumeragi::finality::build_proof(&view, height + 1).unwrap();
+            let encoded = norito::encode_canonical(&proof).unwrap();
+            assert!(encoded.len() > proof.block_wire.len());
+            assert_eq!(
+                finality_response_bytes(&block, block.block().encode_wire().unwrap()),
+                encoded.len()
+            );
             let limits = view.world().parameters().block();
             assert_eq!(limits.max_transactions().get(), 20_000);
             assert_eq!(

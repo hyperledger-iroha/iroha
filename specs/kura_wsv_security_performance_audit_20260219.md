@@ -258,7 +258,8 @@ Out of scope: unrelated crates and full-system benchmark reruns.
 - Type: Performance/Memory hygiene
 - Status: addressed.
 - Detail: pipeline sidecar enqueue now checks a cap derived from
-  `kura.blocks_in_memory`, accepts only while the pending writer queue is below
+  `kura.blocks_in_memory` (and not from `kura.resident_block_bytes`, which only
+  limits decoded blocks), accepts only while the pending writer queue is below
   that cap, and returns an explicit `RejectedQueueFull` result for callers to
   log under sustained writer backlog. The sidecar remains best-effort recovery
   metadata; consensus execution is not blocked by sidecar persistence pressure.

@@ -312,6 +312,10 @@ path = "benches/blocks/validate_blocks_benchmark.rs"
 required-features = ["iroha-core-tests"]
 
 [[bench]]
+name = "sccp_light_clients"
+harness = false
+
+[[bench]]
 name = "crypto_hotpaths"
 harness = false
 required-features = ["zk-ipa-native"]

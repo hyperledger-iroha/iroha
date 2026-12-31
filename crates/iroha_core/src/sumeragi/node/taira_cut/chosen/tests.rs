@@ -134,6 +134,11 @@ impl Executor for Recorder {
     fn reject(&mut self, height: u64, view: u64, _: &Hash32) {
         self.calls.push(format!("reject {height} {view}"));
     }
+
+    fn time_to_next_block(&mut self) -> Option<Duration> {
+        self.calls.push("next".into());
+        Some(Duration::from_millis(7))
+    }
 }
 
 fn digest(transaction: &SignedTransaction) -> [u8; 32] {
@@ -688,8 +693,12 @@ fn every_other_call_is_handed_on() {
     same(guard.recover_proposal_admission(&body), "recover 4");
     guard.discard(4, &[hash]);
     guard.reject(4, 2, &hash);
-    assert_eq!(guard.inner.calls.len(), 9);
-    assert_eq!(guard.inner.calls[7..], ["discard 4 1", "reject 4 2"]);
+    assert_eq!(guard.time_to_next_block(), Some(Duration::from_millis(7)));
+    assert_eq!(guard.inner.calls.len(), 10);
+    assert_eq!(
+        guard.inner.calls[7..],
+        ["discard 4 1", "reject 4 2", "next"]
+    );
 }
 
 /// The start needs the live records of a seat, so no test here runs the driver. The type of the

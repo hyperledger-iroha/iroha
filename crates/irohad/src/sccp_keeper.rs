@@ -550,8 +550,15 @@ impl KeeperHost for NodeHost {
                 "the light client now requires recovery"
             );
             let authority = AccountId::new(self.key.public_key().clone());
-            if let Err(error) = preverify_keeper_advance(world, &view, height, &advance, &authority)
-            {
+            // The keeper's own watch paces its proofs.
+            if let Err(error) = preverify_keeper_advance(
+                world,
+                &view,
+                height,
+                &advance,
+                &authority,
+                &mut |_| Ok(()),
+            ) {
                 if !error.source_data_rejected {
                     return Err(error.into());
                 }

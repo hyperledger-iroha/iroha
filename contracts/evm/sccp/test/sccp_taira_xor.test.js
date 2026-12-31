@@ -912,6 +912,16 @@ for (const hardfork of HARDFORKS) {
         assert.equal(await dest.view("consensusInstance"), INSTANCE);
         assert.equal(await dest.view("routeRevision"), BigInt(REVISION));
         assert.equal(await dest.view("maxWrappedSupply"), CAP);
+        const uri = await dest.view("contractURI");
+        const prefix = "data:application/json;utf8,";
+        assert(uri.startsWith(prefix));
+        assert.deepEqual(JSON.parse(uri.slice(prefix.length)), {
+          name: "Taira XOR",
+          symbol: "tXOR",
+          decimals: 9,
+          description:
+            "Taira test XOR; redeemable only on Taira network " + NETWORK_ID.slice(2).toUpperCase(),
+        });
         assert.equal(await dest.view("maxValidityMs"), m.MAX_VALIDITY_MS);
         assert.deepEqual(
           [...(await dest.view("initialCommittee"))],

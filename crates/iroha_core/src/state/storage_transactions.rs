@@ -1,7 +1,8 @@
 //! Multi-version append-only storage for canonical carrier and replay identities.
 use iroha_allocation::shared::{Reserved, Shared};
 use iroha_allocation::{
-    AllocationBudget, AllocationCharge, ChargedBuffer, ChargedBufferFromChargeError,
+    AllocationBudget, AllocationCharge, AllocationRefundBatch, AllocationReservation,
+    ChargedBuffer, ChargedBufferFromChargeError,
 };
 use iroha_crypto::HashOf;
 use iroha_data_model::prelude::TransactionEntrypoint;
@@ -25,9 +26,19 @@ type Value = NonZeroUsize;
 mod history;
 #[path = "storage_transactions/history_slot.rs"]
 mod history_slot;
+#[path = "storage_transactions/run_cell.rs"]
+mod run_cell;
+#[path = "storage_transactions/run_merge.rs"]
+mod run_merge;
+#[path = "storage_transactions/runs.rs"]
+mod runs;
+use history::Identity;
 pub use history::MembershipAdmissionError;
 pub use history::Pending as PreparedMembershipStart;
-use history::{Identity, Reader as HistoryReader};
+use run_cell::Reader as HistoryReader;
+pub(in crate::state) use run_merge::is_pool_full;
+use runs::funded_shell;
+pub(in crate::state) use runs::{array_layout, funded_buffer};
 
 /// Preserve snapshot syntax separately from an original local resource refusal.
 #[derive(Debug, thiserror::Error)]
@@ -40,10 +51,13 @@ pub enum MembershipRestoreError {
     Admission(#[from] MembershipAdmissionError),
 }
 /// Multi-version membership for canonical carriers and sealed-reveal execution aliases.
-/// The original configured pool funds historical generations, publication
-/// identities, distinct logical/physical release controls, prior-tip preparation,
-/// and the latest block's immutable keys and shared shell. Old readers retain
-/// their exact historical generation and tip.
+/// The original configured pool funds historical runs and generations,
+/// publication identities, the three distinct release controls, background
+/// merges, and the latest block's immutable keys and shared shell. Old readers
+/// retain their exact historical generation and tip.
+///
+/// A hash costs 32 bytes in its own block's run and 36 bytes once merged, plus
+/// one 16-byte handle for each run of a generation.
 ///
 /// TODO: prepay the upstream ordinary carrier Vec and merge-carrier `BTreeSet`
 /// before their construction, and admit snapshot decoding scratch
@@ -52,11 +66,11 @@ pub struct TransactionsStorage {
     /// Latest block. Stored separately because of reverts.
     /// `None` when there are no blocks yet, otherwise must be not `None`.
     latest_block: TipStore,
-    /// Map with aggregated entrypoints of multiple blocks, EXCEPT for the latest block. Entries
-    /// are retained only for finalised blocks (with heights strictly lower than the current latest
-    /// block) so that stale transactions are discarded after rollbacks.
-    blocks: history::Map,
-    // The opaque identity covers both the hot tip and the historical map.
+    /// Immutable sorted runs with the entrypoints of multiple blocks, EXCEPT for the latest
+    /// block. Entries are retained only for finalised blocks (with heights strictly lower than
+    /// the current latest block) so that stale transactions are discarded after rollbacks.
+    blocks: run_cell::Runs,
+    // The opaque identity covers both the hot tip and the historical runs.
     // It rotates while the writer is held, never from a caller-provided scalar.
     write_lock: Mutex<Identity>,
     pub(in crate::state) budget: iroha_allocation::AllocationBudget,
@@ -101,7 +115,7 @@ macro_rules! classified_transactions_storage {
 classified_transactions_storage! {
     latest_block: TipStore => MembershipFieldRole::Canonical(
         &["state.transactions.frontier", "state.transactions.current"]);
-    blocks: history::Map => MembershipFieldRole::Canonical(
+    blocks: run_cell::Runs => MembershipFieldRole::Canonical(
         &["state.transactions.current", "state.transactions.rollback"]);
     write_lock: Mutex<Identity> => MembershipFieldRole::Local(
         "Writer lease and opaque publication identity; it rotates per writer and is never a row");
@@ -346,51 +360,108 @@ pub enum TipStageError {
     ChangedPayload,
 }
 
-fn admit_tip_from_sources<I: ExactSizeIterator<Item = Key>>(
+/// Exact allocations of one hot tip with room for `capacity` keys.
+fn tip_layouts(capacity: usize) -> Result<[Layout; 2], MembershipAdmissionError> {
+    Ok([Tip::layout(), array_layout::<Key>(capacity)?])
+}
+
+/// Most keys a tip of these sources can hold, before repeated keys are dropped.
+fn tip_capacity(ordinary: usize, merge: &BTreeSet<Key>) -> Result<usize, TipStageError> {
+    ordinary
+        .checked_add(merge.len())
+        .ok_or(TipStageError::Admission(
+            MembershipAdmissionError::Capacity(iroha_allocation::AllocationRefusal::DemandOverflow),
+        ))
+}
+
+/// Pool bytes of one signed block's hot tip, admitted before the block has any
+/// effect.
+///
+/// Staging builds the exact tip from these bytes and asks the pool for nothing.
+/// A block that has executed, been certified or been appended can therefore not
+/// be refused its tip for want of pool bytes.
+pub(in crate::state) struct PrepaidTip {
+    // Present until the tip is staged. A refused staging keeps what it did not use.
+    reservation: Option<AllocationReservation>,
+    // Last: staging returns the unused bytes at once, but wakes nobody while the
+    // block still holds its writers.
+    refunds: AllocationRefundBatch,
+}
+
+impl PrepaidTip {
+    /// The allocations of the largest tip that `capacity` source keys can become.
+    pub(in crate::state) fn layouts(
+        capacity: usize,
+    ) -> Result<[Layout; 2], MembershipAdmissionError> {
+        tip_layouts(capacity)
+    }
+
+    /// Keep a reservation that holds [`Self::layouts`].
+    pub(in crate::state) fn new(reservation: AllocationReservation) -> Self {
+        let refunds = reservation.allocation_budget().deferred_refund_batch();
+        Self {
+            reservation: Some(reservation),
+            refunds,
+        }
+    }
+
+    /// Build the tip from the prepaid bytes and return those it did not need.
+    fn build(
+        &mut self,
+        ordinary: impl ExactSizeIterator<Item = Key>,
+        merge: &BTreeSet<Key>,
+        height: Value,
+    ) -> Result<Tip, TipStageError> {
+        let Self {
+            reservation,
+            refunds,
+        } = self;
+        refunds.with_scope(|_| {
+            let funded = reservation.as_mut().ok_or(TipStageError::Admission(
+                MembershipAdmissionError::SourceNotFunded,
+            ))?;
+            let needed = tip_layouts(tip_capacity(ordinary.len(), merge)?)
+                .map_err(TipStageError::Admission)?
+                .iter()
+                .map(Layout::size)
+                .fold(0, usize::saturating_add);
+            if needed > funded.remaining_bytes() {
+                return Err(TipStageError::Admission(
+                    MembershipAdmissionError::SourceNotFunded,
+                ));
+            }
+            let tip = tip_from_sources(funded, ordinary, merge, height)?;
+            *reservation = None;
+            Ok(tip)
+        })
+    }
+}
+
+/// Admit one tip from the pool, for a block that prepaid none.
+fn admit_tip_from_sources(
     budget: &AllocationBudget,
-    ordinary: I,
+    ordinary: impl ExactSizeIterator<Item = Key>,
     merge: &BTreeSet<Key>,
     height: Value,
 ) -> Result<Tip, TipStageError> {
-    let capacity = ordinary.len().checked_add(merge.len()).ok_or_else(|| {
-        TipStageError::Admission(MembershipAdmissionError::Capacity(
-            iroha_allocation::AllocationRefusal::DemandOverflow,
-        ))
-    })?;
-    let backing = Layout::array::<Key>(capacity).map_err(|_| {
-        TipStageError::Admission(MembershipAdmissionError::Capacity(
-            iroha_allocation::AllocationRefusal::DemandOverflow,
-        ))
-    })?;
-    let shell = Tip::layout();
+    let layouts =
+        tip_layouts(tip_capacity(ordinary.len(), merge)?).map_err(TipStageError::Admission)?;
     let mut reservation = budget
-        .try_reserve_layouts([shell, backing])
+        .try_reserve_layouts(layouts)
         .map_err(|error| TipStageError::Admission(MembershipAdmissionError::Capacity(error)))?;
-    let shell_charge = reservation.try_split(shell).expect("admitted tip shell");
-    let backing_charge = reservation
-        .try_split(backing)
-        .expect("admitted tip backing");
-    let shell = Reserved::<BlockInfo, AllocationCharge>::try_new(shell_charge).map_err(
-        |(_charge, error)| {
-            TipStageError::Admission(MembershipAdmissionError::Allocator {
-                requested_bytes: error.layout().size(),
-            })
-        },
-    )?;
-    let mut keys =
-        ChargedBuffer::try_from_charge(capacity, backing_charge).map_err(|(_charge, error)| {
-            match error {
-                ChargedBufferFromChargeError::Allocator { layout } => {
-                    TipStageError::Admission(MembershipAdmissionError::Allocator {
-                        requested_bytes: layout.size(),
-                    })
-                }
-                ChargedBufferFromChargeError::DemandOverflow
-                | ChargedBufferFromChargeError::LayoutMismatch { .. } => {
-                    unreachable!("checked tip backing layout and charge")
-                }
-            }
-        })?;
+    tip_from_sources(&mut reservation, ordinary, merge, height)
+}
+
+/// Build one tip from a reservation that covers [`tip_layouts`] of its sources.
+fn tip_from_sources(
+    reservation: &mut AllocationReservation,
+    ordinary: impl ExactSizeIterator<Item = Key>,
+    merge: &BTreeSet<Key>,
+    height: Value,
+) -> Result<Tip, TipStageError> {
+    let capacity = tip_capacity(ordinary.len(), merge)?;
+    let shell = funded_shell::<BlockInfo>(reservation).map_err(TipStageError::Admission)?;
+    let mut keys = funded_buffer::<Key>(capacity, reservation).map_err(TipStageError::Admission)?;
     for key in ordinary {
         if merge.contains(&key) {
             return Err(TipStageError::Overlap);
@@ -539,52 +610,42 @@ impl TransactionsStorage {
                 history::new_identity(&self.budget).expect("fixture identity admission");
             let entrypoints = entrypoints.into_iter().collect::<BTreeSet<_>>();
             let latest = self.latest_block.load_full();
-            let mut writer = self
-                .blocks
-                .try_write_admitted(|d| history::admit(&self.budget, d))
-                .expect("fixture history cursor");
-            let next_tip = match latest.as_deref() {
-                Some(block) if block.height > height => {
-                    for key in entrypoints {
-                        writer
-                            .try_insert_admitted(key, height, |d| history::admit(&self.budget, d))
-                            .expect("fixture history insert");
-                    }
-                    latest
-                }
+            let tip = |keys: &BTreeSet<Key>| {
+                admit_tip(&self.budget, keys.iter().copied(), height)
+                    .expect("fixture tip admission")
+            };
+            // The newest run wins, so a late older height is one more run.
+            let (added, next_tip) = match latest.as_deref() {
+                Some(block) if block.height > height => (Some(tip(&entrypoints)), latest.clone()),
                 Some(block) if block.height == height => {
                     let mut updated = block.transactions.iter().copied().collect::<BTreeSet<_>>();
                     updated.extend(entrypoints);
-                    Some(
-                        admit_tip(&self.budget, updated.iter().copied(), height)
-                            .expect("fixture tip admission"),
-                    )
+                    (None, Some(tip(&updated)))
                 }
-                Some(block) => {
-                    for key in &block.transactions {
-                        writer
-                            .try_insert_admitted(*key, block.height, |d| {
-                                history::admit(&self.budget, d)
-                            })
-                            .expect("fixture history promotion");
-                    }
-                    Some(
-                        admit_tip(&self.budget, entrypoints.iter().copied(), height)
-                            .expect("fixture tip admission"),
-                    )
-                }
-                None => Some(
-                    admit_tip(&self.budget, entrypoints.iter().copied(), height)
-                        .expect("fixture tip admission"),
-                ),
+                Some(_) => (latest.clone(), Some(tip(&entrypoints))),
+                None => (None, Some(tip(&entrypoints))),
             };
+            let next_history = self.history_for_tests(
+                self.blocks
+                    .read()
+                    .list()
+                    .runs()
+                    .iter()
+                    .cloned()
+                    .chain(
+                        added
+                            .filter(|tip| tip.transactions.len() != 0)
+                            .map(runs::Run::Tip),
+                    )
+                    .collect(),
+            );
             let sequence = self.publication_sequence.load(Ordering::Relaxed);
             let next = sequence
                 .checked_add(2)
                 .expect("fixture publication sequence");
             self.publication_sequence
                 .store(sequence + 1, Ordering::Release);
-            let retirement = writer.prepare_commit().publish().release();
+            let retirement = self.blocks.replace_for_tests(next_history);
             let old_tip = self.latest_block.swap(next_tip);
             let old_identity = std::mem::replace(&mut **guard, next_identity);
             self.publication_sequence.store(next, Ordering::Release);
@@ -617,27 +678,32 @@ impl TransactionsStorage {
             );
             let mut updated = latest.transactions.iter().copied().collect::<BTreeSet<_>>();
             updated.remove(&entrypoint);
-            let mut writer = self
+            let mut rows = self
                 .blocks
-                .try_write_admitted(|d| history::admit(&self.budget, d))
-                .expect("fixture history cursor");
-            writer
-                .try_remove_admitted(&entrypoint, |d| history::admit(&self.budget, d))
-                .expect("fixture history removal");
+                .read()
+                .iter()
+                .map(|(key, height)| (*key, height))
+                .collect::<BTreeMap<_, _>>();
+            rows.remove(&entrypoint);
             if height == latest.height {
                 updated.insert(entrypoint);
             } else {
-                writer
-                    .try_insert_admitted(entrypoint, height, |d| history::admit(&self.budget, d))
-                    .expect("fixture history corruption");
+                rows.insert(entrypoint, height);
             }
+            let rows = rows.into_iter().collect::<Vec<_>>();
+            let next_history = self.history_for_tests(
+                runs::run_from_rows(&self.budget, &rows)
+                    .expect("fixture history admission")
+                    .into_iter()
+                    .collect(),
+            );
             let sequence = self.publication_sequence.load(Ordering::Relaxed);
             let next = sequence
                 .checked_add(2)
                 .expect("fixture publication sequence");
             self.publication_sequence
                 .store(sequence + 1, Ordering::Release);
-            let retirement = writer.prepare_commit().publish().release();
+            let retirement = self.blocks.replace_for_tests(next_history);
             let replacement = admit_tip(&self.budget, updated.iter().copied(), latest.height)
                 .expect("fixture replacement tip admission");
             let old_tip = self.latest_block.swap(Some(replacement));
@@ -646,6 +712,15 @@ impl TransactionsStorage {
             drop(guard);
             drop((retirement, old_tip, old_identity));
         });
+    }
+    /// Build one fixture generation naming `runs`, oldest first.
+    #[cfg(test)]
+    fn history_for_tests(&self, runs: Vec<runs::Run>) -> runs::List {
+        let mut reservation = self
+            .budget
+            .try_reserve_layouts(runs::list_layouts(runs.len()).expect("fixture history layout"))
+            .expect("fixture history admission");
+        runs::build_list(runs.len(), runs, &mut reservation).expect("fixture history allocation")
     }
     /// Create a fixture block with the same finite original preparation owner.
     #[cfg(any(test, feature = "iroha-core-tests", feature = "bench"))]
@@ -667,7 +742,7 @@ impl TransactionsStorage {
             .expect("fixture original predecessor")
     }
     /// Attach only the retained original pre-World preparation. On refusal the
-    /// caller still owns it; no charged cursor is destroyed under other fences.
+    /// caller still owns it; no charged generation is destroyed under other fences.
     pub(crate) fn attach_prepared<'a>(
         &'a self,
         pending: &mut Option<history::Pending>,
@@ -725,10 +800,7 @@ where
     if !undo_latest && latest.transactions.contains(key) {
         Some(latest.height)
     } else {
-        history
-            .get(key)
-            .copied()
-            .filter(|height| *height < latest.height)
+        history.get(key).filter(|height| *height < latest.height)
     }
 }
 
@@ -739,6 +811,14 @@ pub trait TransactionsReadOnly {
     where
         Key: Borrow<Q>,
         Q: Ord + ?Sized;
+
+    /// Read every key as [`Self::get`] reads it alone, in input order.
+    ///
+    /// A pool only divides the work between its threads; every answer is the
+    /// same without it.
+    fn get_each(&self, keys: &[Key], _pool: Option<&rayon::ThreadPool>) -> Vec<Option<Value>> {
+        keys.iter().map(|key| self.get(key)).collect()
+    }
 }
 /// Module for [`TransactionsView`] and it's related impls
 mod view {
@@ -747,7 +827,7 @@ mod view {
     #[derive(Clone)]
     pub struct TransactionsView<'storage> {
         pub(super) latest_block: Option<Tip>,
-        /// Some transactions may be added to the map after `Self` is created,
+        /// Some transactions may be added to history after `Self` is created,
         /// but for us exists only transactions with `height < latest_block.height`
         pub(super) blocks: HistoryReader<'storage>,
         // Local provenance captured by the same successful read as both immutable owners.
@@ -773,6 +853,13 @@ mod view {
             Q: Ord + ?Sized,
         {
             membership_at_cut(self.latest_block.as_deref(), &self.blocks, false, key)
+        }
+
+        fn get_each(&self, keys: &[Key], pool: Option<&rayon::ThreadPool>) -> Vec<Option<Value>> {
+            self.latest_block.as_deref().map_or_else(
+                || vec![None; keys.len()],
+                |latest| runs::heights_at_cut(latest, self.blocks.list(), keys, pool),
+            )
         }
     }
     #[cfg(any(test, feature = "iroha-core-tests"))]
@@ -873,7 +960,7 @@ mod block {
         /// References to [`TransactionsStorage`] struct
         pub(super) latest_block_ref: &'storage TipStore,
         pub(super) budget_ref: &'storage AllocationBudget,
-        pub(super) blocks_ref: &'storage history::Map,
+        pub(super) blocks_ref: &'storage run_cell::Runs,
         pub(super) baseline: HistoryReader<'storage>,
         pub(super) publication_sequence: &'storage AtomicU64,
         pub(super) _guard: MembershipWriter<'storage>,
@@ -1021,13 +1108,16 @@ mod block {
                 .as_ref()
                 .is_some_and(|block| block.height == height && &block.transactions == transactions)
         }
-        /// Build the canonical tip directly in prepaid storage. An overlap or
-        /// local refusal changes neither the staged nor committed membership.
-        pub(crate) fn try_stage_block(
+        /// Build the canonical tip directly in its final storage. A signed
+        /// block passes the bytes it `prepaid` at its start; without them the
+        /// pool admits the tip here. An overlap or local refusal changes
+        /// neither the staged nor committed membership.
+        pub(in crate::state) fn try_stage_block(
             &mut self,
             ordinary: &mut [Key],
             merge: &BTreeSet<Key>,
             height: Value,
+            prepaid: Option<&mut PrepaidTip>,
         ) -> Result<(), TipStageError> {
             self._guard.identity();
             if ordinary.iter().any(|key| merge.contains(key)) {
@@ -1053,8 +1143,11 @@ mod block {
                     Err(TipStageError::ChangedPayload)
                 };
             }
-            let candidate =
-                admit_tip_from_sources(self.budget_ref, ordinary.iter().copied(), merge, height)?;
+            let sources = ordinary.iter().copied();
+            let candidate = match prepaid {
+                Some(prepaid) => prepaid.build(sources, merge, height),
+                None => admit_tip_from_sources(self.budget_ref, sources, merge, height),
+            }?;
             self.current_block = Some(candidate);
             Ok(())
         }
@@ -1416,7 +1509,7 @@ mod block {
         /// Admit installation and reacquire the original predecessor without waiting.
         ///
         /// No transaction set is rebuilt or admitted again. The callback must
-        /// account for history-map insertion and reader retention before the
+        /// account for history insertion and reader retention before the
         /// writer is acquired. A refusal returns the original journal intact.
         /// This component does not establish aggregate State/finality authority.
         #[expect(
@@ -1759,10 +1852,7 @@ mod membership_projection {
 
     impl Snapshot<'_> {
         fn history_before(&self, key: &Key, ceiling: Value) -> Option<Value> {
-            self.history
-                .get(key)
-                .copied()
-                .filter(|height| *height < ceiling)
+            self.history.get(key).filter(|height| *height < ceiling)
         }
 
         fn get(&self, undo_latest: bool, key: &Key) -> Option<Value> {
@@ -1783,8 +1873,8 @@ mod membership_projection {
                 }
             }
             for (key, value) in self.history.iter() {
-                if *value < latest.height && (undo_latest || !latest.transactions.contains(key)) {
-                    visit(key, *value)?;
+                if value < latest.height && (undo_latest || !latest.transactions.contains(key)) {
+                    visit(key, value)?;
                 }
             }
             Ok(())
@@ -1879,19 +1969,19 @@ mod membership_projection {
                 }
             }
             for (key, value) in self.before.history.iter() {
-                if *value < self.current.height
+                if value < self.current.height
                     && !self.current.transactions.contains(key)
                     && !promoted.is_some_and(|previous| previous.transactions.contains(key))
                 {
-                    visit(key, *value)?;
+                    visit(key, value)?;
                 }
             }
             Ok(())
         }
 
         /// Exact physical set-entry visits for both committed-pair delta streams.
-        /// History is probed only by key, never scanned; this does not bound tree
-        /// comparisons, hash buckets or elapsed work inside those point lookups.
+        /// History is probed only by key, never scanned; this does not bound run
+        /// comparisons or elapsed work inside those point lookups.
         pub(in crate::state) fn publication_delta_row_visits(&self) -> Option<usize> {
             let latest = self
                 .before
@@ -2020,7 +2110,7 @@ mod serialization {
         out: &mut String,
     ) {
         // Keep the same sorted stream for the ordinary and measured snapshot writers.
-        // Serializing the live reader must not materialize a second history map.
+        // Serializing the live reader must not materialize a second history.
         struct Cut<'a, 'reader> {
             current: Option<&'a Tip>,
             predecessor: Option<&'a BlockInfo>,
@@ -2076,9 +2166,7 @@ mod serialization {
         let promoted = (!revert && !repeated).then_some(predecessor).flatten();
         let mut old = baseline
             .iter()
-            .filter(|(_, height)| {
-                !revert || current.is_none_or(|current| **height < current.height)
-            })
+            .filter(|(_, height)| !revert || current.is_none_or(|current| *height < current.height))
             .peekable();
         let mut recent = promoted
             .into_iter()
@@ -2093,10 +2181,10 @@ mod serialization {
         loop {
             let entry = match (old.peek(), recent.peek()) {
                 (None, None) => break,
-                (Some(_), None) => old.next().map(|(key, height)| (key, *height)),
+                (Some(_), None) => old.next(),
                 (None, Some(_)) => recent.next(),
                 (Some((old_key, _)), Some((new_key, _))) => match old_key.cmp(new_key) {
-                    std::cmp::Ordering::Less => old.next().map(|(key, height)| (key, *height)),
+                    std::cmp::Ordering::Less => old.next(),
                     std::cmp::Ordering::Equal => {
                         old.next();
                         recent.next()
@@ -2168,7 +2256,7 @@ mod serialization {
     impl TransactionsStorage {
         /// Restore the canonical snapshot layout into the original configured pool.
         /// The JSON parser's input/scratch belongs to the snapshot owner; every
-        /// historical node, native cursor and generation identity is prepaid here.
+        /// historical run, generation and identity is prepaid here.
         pub(crate) fn from_json_with_budget(
             source: &str,
             budget: iroha_allocation::AllocationBudget,
@@ -2208,8 +2296,7 @@ mod serialization {
                 .into());
             };
             budget.clone().with_deferred_refund_notifications(|_| {
-                let owner = Self::try_new(budget)?;
-                let mut physical_releases = owner.history_released.deferred_batch();
+                let mut owner = Self::try_new(budget)?;
                 let latest = latest
                     .as_ref()
                     .map(|input| {
@@ -2220,34 +2307,18 @@ mod serialization {
                         )
                     })
                     .transpose()?;
-                let mut writer =
-                    owner.try_history_writer(&mut physical_releases, |_, demand| {
-                        history::admit(&owner.budget, demand)
-                            .map_err(MembershipAdmissionError::Capacity)
-                    })?;
+                let mut rows = Vec::new();
                 for (key_str, value) in entries {
                     let key = Key::decode_json_key(&key_str).map_err(|e| {
                         json::Error::Message(format!("invalid transaction hash `{key_str}`: {e}"))
                     })?;
                     let value: Value = json::value::from_value(value)?;
                     if latest.as_ref().is_some_and(|tip| value < tip.height) {
-                        writer
-                            .try_insert_admitted(key, value, |d| history::admit(&owner.budget, d))
-                            .map_err(|(_, e)| {
-                                history::edit_error(e, owner.history_release_wait())
-                            })?;
+                        rows.push((key, value));
                     }
                 }
-                let retired = writer
-                    .try_release_into_observed(
-                        &mut physical_releases,
-                        |writer| writer.prepare_commit().publish().release(),
-                        || owner.blocks.is_poisoned(),
-                    )
-                    .unwrap_or_else(|_| unreachable!("original restored history release family"));
+                owner.restore_history(rows)?;
                 owner.latest_block.store(latest);
-                drop(retired);
-                drop(physical_releases);
                 Ok(owner)
             })
         }
@@ -2346,7 +2417,12 @@ mod tests {
         let storage = TransactionsStorage::new();
         let mut block = storage.block();
         block
-            .try_stage_block(&mut [ordinary, extra, ordinary], &merge, NonZeroUsize::MIN)
+            .try_stage_block(
+                &mut [ordinary, extra, ordinary],
+                &merge,
+                NonZeroUsize::MIN,
+                None,
+            )
             .expect("canonical tip stages with duplicate ordinary input");
         block.commit().expect("publish charged snapshot tip");
         assert_eq!(
@@ -2362,7 +2438,7 @@ mod tests {
         let mut block = storage.block();
         let merge = BTreeSet::from([merge_key]);
         block
-            .try_stage_block(&mut [ordinary, ordinary], &merge, NonZeroUsize::MIN)
+            .try_stage_block(&mut [ordinary, ordinary], &merge, NonZeroUsize::MIN, None)
             .expect("admit first canonical tip");
         let remaining = storage.budget.limit_bytes() - storage.budget.reserved_bytes();
         let filler = storage
@@ -2374,10 +2450,10 @@ mod tests {
             storage.budget.limit_bytes()
         );
         block
-            .try_stage_block(&mut [ordinary, ordinary], &merge, NonZeroUsize::MIN)
+            .try_stage_block(&mut [ordinary, ordinary], &merge, NonZeroUsize::MIN, None)
             .expect("same canonical set uses the original charged tip");
         assert!(matches!(
-            block.try_stage_block(&mut [changed], &merge, NonZeroUsize::MIN),
+            block.try_stage_block(&mut [changed], &merge, NonZeroUsize::MIN, None),
             Err(TipStageError::ChangedPayload)
         ));
         assert_eq!(
@@ -2400,7 +2476,7 @@ mod tests {
         let merge = BTreeSet::new();
         let mut first_block = storage.block();
         first_block
-            .try_stage_block(&mut [old_key], &merge, first)
+            .try_stage_block(&mut [old_key], &merge, first, None)
             .expect("first charged tip");
         first_block.commit().expect("first committed tip");
         let old_view = storage.view();
@@ -2415,7 +2491,7 @@ mod tests {
             .expect("leave exactly one byte less than the tip demand");
         let mut original_source = vec![new_key];
         assert!(matches!(
-            next.try_stage_block(&mut original_source, &merge, second),
+            next.try_stage_block(&mut original_source, &merge, second, None),
             Err(TipStageError::Admission(MembershipAdmissionError::Capacity(
                 iroha_allocation::AllocationRefusal::Capacity { requested_bytes, .. }
             ))) if requested_bytes == tip_bytes
@@ -2425,7 +2501,7 @@ mod tests {
         assert_eq!(old_view.get(&old_key), Some(first));
         assert_eq!(old_view.get(&new_key), None);
         drop(filler);
-        next.try_stage_block(&mut original_source, &merge, second)
+        next.try_stage_block(&mut original_source, &merge, second, None)
             .expect("retry with the unchanged original source");
         next.commit().expect("publish admitted original retry");
         assert_eq!(old_view.get(&new_key), None);
@@ -2451,7 +2527,7 @@ mod tests {
             .try_reserve_bytes(remaining)
             .expect("hold all available tip capacity");
         assert!(matches!(
-            block.try_stage_block(&mut ordinary, &merge, NonZeroUsize::MIN),
+            block.try_stage_block(&mut ordinary, &merge, NonZeroUsize::MIN, None),
             Err(TipStageError::Overlap)
         ));
         assert_eq!(ordinary, vec![key]);
@@ -2627,7 +2703,7 @@ mod tests {
             let ordered: BTreeMap<_, _> = view1
                 .blocks
                 .iter()
-                .map(|(key, height)| (*key, *height))
+                .map(|(key, height)| (*key, height))
                 .collect();
             let reference = format!(
                 r#"{{"latest_block":{},"blocks":{}}}"#,

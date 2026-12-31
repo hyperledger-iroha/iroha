@@ -165,7 +165,8 @@ impl ParentServicePreparation {
                     &view.execution_budget(),
                 )
                 .map_err(parent_verification_source)?
-                .into_graph(),
+                .into_graph()
+                .into(),
             );
         }
         Ok(())

@@ -412,6 +412,13 @@ impl RetryGate {
             self.retry_at = 0;
         }
     }
+    /// Retry at `at` at the latest; the wait until then counts as no further failure.
+    fn retry_by(&mut self, at: Millis) {
+        if self.retry_at >= at {
+            self.retry_at = at;
+            self.failures = 0;
+        }
+    }
 }
 
 /// Fixed identity of a moved partial; matching never clones its key or proof graph.
@@ -572,6 +579,11 @@ pub struct ExecSched {
     failures: u32,
     retry_at: Option<Millis>,
     backoff: Backoff,
+    /// The next height to propose and the local time from which its block may be created
+    /// (§9.1): a scheduling hint, never an authority.
+    proposal_floor: Option<(u64, Millis)>,
+    /// The height whose build waits to be retried before its clock floor, and since when.
+    build_pause: Option<(u64, Millis)>,
     pending_ready: Option<u64>,
     /// An includable transaction arrived while a build ran: its queue snapshot may predate it.
     arrived_during_build: bool,
@@ -629,6 +641,8 @@ impl ExecSched {
             failures: 0,
             retry_at: None,
             backoff,
+            proposal_floor: None,
+            build_pause: None,
             pending_ready: None,
             arrived_during_build: false,
             events: Vec::new(),
@@ -764,6 +778,35 @@ impl ExecSched {
         self.build = Some(next);
         self.active_build = Some(next);
         self.arrived_during_build = false;
+    }
+
+    /// The block at `height` may be created from the local time `floor` on (§9.1).
+    pub fn aim_build(&mut self, height: u64, floor: Millis) {
+        self.proposal_floor = Some((height, floor));
+        self.build_pause = None;
+    }
+
+    /// A build of `height` was refused locally at `now`. Before the clock floor of its height
+    /// it only waits: retry it at that floor at the latest, however far the backoff has grown.
+    /// The release of a refused resource keeps its own wait.
+    fn pause_build(&mut self, now: Millis, height: u64) {
+        if let Some((aimed, floor)) = self.proposal_floor
+            && aimed == height
+            && now < floor
+            && self.payload_retry.source().is_none()
+        {
+            self.payload_retry.retry_by(floor);
+            self.build_pause = Some((height, now));
+        }
+    }
+
+    /// A build of `height` starts again at `now`: how long it only waited for its clock floor.
+    pub fn end_build_pause(&mut self, now: Millis, height: u64) -> Option<Millis> {
+        let (paused, since) = self.build_pause.take()?;
+        let (_, floor) = self
+            .proposal_floor
+            .filter(|(aimed, _)| *aimed == height && paused == height)?;
+        Some(now.min(floor).saturating_sub(since))
     }
 
     /// Retain one original body. A new request for it cannot bypass its release refusal.
@@ -1816,6 +1859,7 @@ impl ExecSched {
                         }
                         Err(error) => {
                             self.payload_retry.refuse(now, self.backoff, error);
+                            self.pause_build(now, build.height);
                             self.build = Some(build);
                         }
                     }

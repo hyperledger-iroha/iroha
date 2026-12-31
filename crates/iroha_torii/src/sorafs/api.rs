@@ -15806,6 +15806,7 @@ async fn submit_sorafs_appeal_finance_delivery(
     } else {
         let response = crate::execute_torii_transaction_via_proxy(
             state,
+            iroha_core::queue::SubmissionOrigin::Unattributed,
             accepted,
             routing_plan,
             true,
@@ -16694,6 +16695,7 @@ async fn submit_sorafs_proof_outcome_delivery(
     } else {
         let response = crate::execute_torii_transaction_via_proxy(
             state,
+            iroha_core::queue::SubmissionOrigin::Unattributed,
             accepted,
             routing_plan,
             true,
@@ -18485,6 +18487,7 @@ async fn submit_sorafs_repair_transaction(
     } else {
         let response = crate::execute_torii_transaction_via_proxy(
             state,
+            iroha_core::queue::SubmissionOrigin::Unattributed,
             accepted,
             routing_plan,
             true,

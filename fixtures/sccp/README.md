@@ -24,6 +24,7 @@ and native-certificate calldata against the current Rust verifier.
 | `commitment_tree_v1.json` | 512 mixed transfer and 199-byte control leaves, exact preimages, every path for 1–17 and 512 leaves, and node/leaf/index/count/path confusion refusals. |
 | `history_v1.json` | 40 history leaves, every prefix root, right-bagged peaks and paths. |
 | `evm_calldata_v1.json` | Genuine BLS certificates, exact committee handoff, direct/historical/stored-checkpoint proofs, current calldata and views, source logs and malformed burn/void calldata. |
+| `solana_v1.json` | Vectors of the Solana destination (§5.6): hash-to-G2 hints and points, program addresses, burn payloads and state-machine scenarios. Written and checked by `python3 scripts/sccp_reference/solana.py`; replayed by `contracts/solana/sccp`. |
 
 The retired attestation and roster fixtures and their generators are removed.
 Their current consensus requirements are covered by `finality_v1.json`,
@@ -284,3 +285,4 @@ of 790,000 bits and 2,380 cells in `sccp-fees.tolk`.
 ## Captured RPC responses
 
 `rpc/` holds captured public-RPC responses; see `rpc/transport/README.md`.
+`rpc/solana/` holds answers of a local Solana validator; see its `README.md`.

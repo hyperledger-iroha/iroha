@@ -4,17 +4,25 @@ import Fastpq.Security.SourceAdmission
 inventory, its original wire and the authenticated block. Pool numbers model
 allocation identities. Canonical field equality, the digest of the ordered
 public fields and the outcome of the metered serializer are inputs. No
-injectivity of the digest is used to establish equality of private paths. -/
+injectivity of the digest is used to establish equality of private paths.
+The digest is a root over the digests of consecutive ranges of keys
+(`rooted`); `workers_exact` shows that workers return the same value. -/
 
 -- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness.rs::pub(crate) fn wire(&self)
 -- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness.rs::pub(in crate::state) fn verify_transcripts_for(
 -- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness.rs::pub(crate) fn verify_source_binding(
 -- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness.rs::pub(crate) fn verify_finalized_source(
+-- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness.rs::fn offers_original(&self)
 -- Rust: crates/iroha_core/src/state/fastpq_source_inventory/content_verification.rs::pub(crate) fn verify_ordinary_witness_bundles(
 -- Rust: crates/iroha_core/src/state/fastpq_source_inventory/content_verification.rs::fn preflight_final_transcript_entries<'a>(
 -- Rust: crates/iroha_core/src/state/fastpq_source_inventory/content_verification.rs::fn verify_final_public_seal(
 -- Rust: crates/iroha_core/src/state/fastpq_source_inventory/content_verification.rs::fn checked_owned_count(
 -- Rust: crates/iroha_core/src/state/fastpq_source_inventory/public_seal.rs::fn write_public_transcript_entries<'a>(
+-- Rust: crates/iroha_core/src/state/fastpq_source_inventory/public_seal.rs::fn seal_public_transcript_entries<'a>(
+-- Rust: crates/iroha_core/src/state/fastpq_source_inventory/public_seal.rs::fn seal_range<'a>(
+-- Rust: crates/iroha_core/src/state/fastpq_source_inventory/public_seal.rs::fn join_ranges(
+-- Rust: crates/iroha_core/src/state/fastpq_source_inventory/public_seal.rs::fn hash_counted(
+-- Rust: crates/iroha_core/src/state/fastpq_source_inventory/public_seal.rs::pub(super) fn seal_during_census<
 -- Rust: crates/iroha_data_model/src/execution_witness.rs::pub enum ExecutionWitnessKeyTagV1 {
 -- Rust: crates/iroha_data_model/src/execution_witness.rs::const fn tagged_fixed_key<
 -- Rust: crates/iroha_data_model/src/execution_witness.rs::pub const FASTPQ_ORDINARY_SOURCE_STATEMENTS_WITNESS_KEY_V1:
@@ -63,6 +71,93 @@ only the two private sparse-tree paths per delta. -/
 def projection (xs : Bundles) : Public :=
   xs.map fun (key,ts) => (key, ts.map fun t =>
     (t.batch, t.authority, t.poseidon, t.deltas.map Prod.fst))
+
+/-- Consecutive ranges of `n` entries. Only the last one can be shorter. -/
+def ranges {α : Type} (n : Nat) (pos : 0 < n) (xs : List α) : List (List α) :=
+  if _ : xs = [] then [] else xs.take n :: ranges n pos (xs.drop n)
+termination_by xs.length
+decreasing_by
+  have := List.length_pos_iff.mpr (by assumption : ¬xs = [])
+  simp only [List.length_drop]
+  omega
+
+/-- The ranges in order are the original entries: none is lost or repeated. -/
+theorem ranges_exact {α : Type} (n : Nat) (pos : 0 < n) (xs : List α) :
+    (ranges n pos xs).flatten = xs := by
+  induction xs using ranges.induct n pos with
+  | case1 => simp [ranges]
+  | case2 xs more ih =>
+    rw [ranges, dif_neg more, List.flatten_cons, ih, List.take_append_drop]
+
+/-- The range that the walking worker hands out at position `i`. -/
+def rangeAt {α : Type} (n : Nat) (xs : List α) (i : Nat) : List α := (xs.drop (i * n)).take n
+
+/-- The slots allocated by `div_ceil` are exactly the ranges of the serial loop. -/
+theorem ranges_at {α : Type} (n : Nat) (pos : 0 < n) (xs : List α) :
+    ranges n pos xs = (List.range ((xs.length + n - 1) / n)).map (rangeAt n xs) := by
+  induction xs using ranges.induct n pos with
+  | case1 =>
+    have none : (([] : List α).length + n - 1) / n = 0 :=
+      Nat.div_eq_of_lt (by simp only [List.length_nil]; omega)
+    rw [ranges, dif_pos rfl, none]
+    rfl
+  | case2 xs more ih =>
+    have len := List.length_pos_iff.mpr more
+    have count : (xs.length + n - 1) / n = ((xs.drop n).length + n - 1) / n + 1 := by
+      rw [List.length_drop]
+      by_cases long : n ≤ xs.length
+      · have e : xs.length + n - 1 = (xs.length - n + n - 1) + n := by omega
+        rw [e, Nat.add_div_right _ pos]
+      · have zero : (xs.length - n + n - 1) / n = 0 := Nat.div_eq_of_lt (by omega)
+        have e : xs.length + n - 1 = (xs.length - 1) + n := by omega
+        rw [zero, e, Nat.add_div_right _ pos, Nat.div_eq_of_lt (by omega)]
+    rw [ranges, dif_neg more, ih, count, List.range_succ_eq_map, List.map_cons, List.map_map]
+    congr 1
+    · simp [rangeAt]
+    · apply List.map_congr_left
+      intro i _
+      simp only [rangeAt, Function.comp, List.drop_drop, Nat.succ_eq_add_one, Nat.succ_mul]
+      rw [Nat.add_comm n]
+
+/-- One root stream over the number of keys and every range digest in order. -/
+def rooted (root : Nat → List Hash → Hash) (leaf : Public → Hash) (xs : Public) : Hash :=
+  root xs.length ((ranges 256 (by decide) xs).map leaf)
+
+/-- The worker path. One missing range result discards them all and the caller
+hashes the complete map. -/
+def workers (root : Nat → List Hash → Hash) (leaf : Public → Hash) (xs : Public)
+    (slot : Nat → Option Hash) : Hash :=
+  match (List.range ((xs.length + 256 - 1) / 256)).mapM slot with
+  | some digests => root xs.length digests
+  | none => rooted root leaf xs
+
+private theorem slots_exact (slot : Nat → Option Hash) (value : Nat → Hash)
+    (each : ∀ i d, slot i = some d → d = value i) :
+    ∀ (is : List Nat) (ds : List Hash), is.mapM slot = some ds → ds = is.map value
+  | [], ds, found => by simpa [List.mapM_nil] using found.symm
+  | i :: is, ds, found => by
+    rw [List.mapM_cons] at found
+    cases first : slot i with
+    | none => simp [first] at found
+    | some d =>
+      cases rest : is.mapM slot with
+      | none => simp [first, rest] at found
+      | some tail =>
+        have eq : ds = d :: tail := by simpa [first, rest] using found.symm
+        rw [eq, List.map_cons, each i d first, slots_exact slot value each is tail rest]
+
+/-- Neither the number of workers nor their order can change the seal. -/
+theorem workers_exact (root : Nat → List Hash → Hash) (leaf : Public → Hash) (xs : Public)
+    (slot : Nat → Option Hash)
+    (each : ∀ i d, slot i = some d → d = leaf (rangeAt 256 xs i)) :
+    workers root leaf xs slot = rooted root leaf xs := by
+  unfold workers
+  split
+  · next digests found =>
+    rw [slots_exact slot (fun i => leaf (rangeAt 256 xs i)) each _ _ found, rooted,
+      ranges_at 256 (by decide), List.map_map]
+    rfl
+  · rfl
 
 structure Inventory where
   keys : List Hash

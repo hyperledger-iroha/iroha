@@ -353,6 +353,20 @@ impl<T: StateReadOnly + ?Sized> SccpAdmissionView for T {
     }
 }
 
+/// One step of exempt pre-verification that its caller may refuse.
+#[derive(Clone, Copy, Debug)]
+pub enum SccpAdmissionStepV1<'a> {
+    /// Take the pending limits `keys` for the transaction. It comes before every signature
+    /// check, so that a second copy of a pending transaction costs none.
+    Keys(&'a SccpAdmissionKeysV1),
+    /// Do the verifier work of one more proof frame.
+    Work(&'a iroha_sccp::light_client::SccpVerifierWorkV1),
+}
+
+/// Decides whether admission may take one more step.
+pub type SccpProofGateV1<'a> =
+    dyn FnMut(SccpAdmissionStepV1<'_>) -> Result<(), SccpAdmissionRejectV1> + 'a;
+
 /// Classify `transaction` against committed state (`world` at the next block height
 /// `next_block_height`, the parent World of the next block).
 ///
@@ -361,6 +375,11 @@ impl<T: StateReadOnly + ?Sized> SccpAdmissionView for T {
 /// whatever its shape. Returns `Ok(Some(keys))` for an eligible transaction that passes
 /// pre-verification, and `Err` only for an eligible transaction that fails it. The keys always
 /// carry the eligible class.
+///
+/// `gate` sees the pending limits of a transaction with proofs first, then the work of every
+/// proof frame after its cheap checks and before its signature checks, and may refuse either.
+/// It is how the queue skips what is pending already and paces one source; pass a gate that
+/// accepts everything where neither is needed.
 ///
 /// # Errors
 ///
@@ -374,6 +393,7 @@ pub fn classify(
     view: &(impl SccpAdmissionView + ?Sized),
     next_block_height: u64,
     transaction: &SignedTransaction,
+    gate: &mut SccpProofGateV1<'_>,
 ) -> Result<Option<SccpAdmissionKeysV1>, SccpAdmissionRejectV1> {
     let payload = transaction.payload();
     if super::store::parameters::get(world).is_none() || exempt_shape(payload).is_none() {
@@ -409,6 +429,7 @@ pub fn classify(
                 next_block_height,
                 instruction,
                 &payload.authority,
+                gate,
             )
             .map(Some)
         }
@@ -418,6 +439,7 @@ pub fn classify(
             next_block_height,
             &payload.authority,
             transaction,
+            gate,
         )
         .map(Some),
     }
@@ -1267,23 +1289,23 @@ mod tests {
         let advance = signed(0x64, vec![keeper_advance(false).into()]);
         let ordinary = sample_signed_transaction();
         assert_eq!(
-            classify(&*stx.world, &stx, 3, &advance).unwrap(),
+            classify(&*stx.world, &stx, 3, &advance, &mut |_| Ok(())).unwrap(),
             None,
             "nothing is exempt without SCCP"
         );
         store::parameters::set(&mut stx, Some(SccpParametersV1::taira_default()));
         assert_eq!(
-            classify(&*stx.world, &stx, 3, &backfill).unwrap(),
+            classify(&*stx.world, &stx, 3, &backfill, &mut |_| Ok(())).unwrap(),
             None,
             "a Backfill pays the ordinary fee"
         );
         assert_eq!(
-            classify(&*stx.world, &stx, 3, &ordinary).unwrap(),
+            classify(&*stx.world, &stx, 3, &ordinary, &mut |_| Ok(())).unwrap(),
             None,
             "an unshaped transaction is never pre-verified"
         );
         assert!(
-            classify(&*stx.world, &stx, 3, &advance).is_err(),
+            classify(&*stx.world, &stx, 3, &advance, &mut |_| Ok(())).is_err(),
             "an eligible advance without a verified installed light client is rejected"
         );
     }
@@ -1294,7 +1316,7 @@ mod tests {
         let view = state.world_view();
         let transaction = sample_signed_transaction();
         assert_eq!(
-            classify(&view, &state.view(), 1, &transaction).unwrap(),
+            classify(&view, &state.view(), 1, &transaction, &mut |_| Ok(())).unwrap(),
             None
         );
         assert!(!allows_unregistered_authority(transaction.instructions()));

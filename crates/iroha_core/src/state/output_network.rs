@@ -7,6 +7,7 @@
 //! Its original source and captured execution route survive rejection and fee handling.
 
 use super::*;
+use crate::fastpq::PreparedTransferDigests;
 use crate::state::StateReadOnly;
 use crate::{
     queue::RoutingDecision,
@@ -23,8 +24,17 @@ use iroha_data_model::{
     ValidationFail,
     block::execution_output::{ExecutionOutputC10V1, ExecutionSourceC10V1},
     events::{EventBox, trigger_completed::TriggerCompletedEvent},
-    transaction::{TransactionResult, error::TransactionRejectionReason},
+    transaction::{SignedTransaction, TransactionResult, error::TransactionRejectionReason},
 };
+
+#[path = "output_payment_run.rs"]
+mod payment_run;
+use payment_run::PaymentObservation;
+pub(super) use payment_run::RepeatablePayments;
+#[cfg(test)]
+pub(crate) use payment_run::payments_in_runs;
+#[cfg(test)]
+pub(super) use payment_run::probe as payment_run_probe;
 
 #[path = "output_network_axt.rs"]
 mod axt;
@@ -76,23 +86,84 @@ pub(super) struct FrozenNetworkSources<'source> {
 const ADMISSION_GRAIN: usize = 32;
 const PARALLEL_INPUTS: usize = 2 * ADMISSION_GRAIN;
 
-/// Split only on a boundary where the ordered executor already has to
-/// change phases. A small block can cover digest work with its observation
-/// prefix even when it has no complete numeric window.
-fn execution_runs(order: &[usize]) -> (usize, usize) {
+/// Both schedules split the digest work at an existing execution boundary.
+struct ExecutionRuns {
+    /// Initial inputs executed one at a time.
+    prefix: usize,
+    /// End of the numeric windows that can overlap a pending digest suffix.
+    ordinary_lead: usize,
+    /// Whether the sampled terms justify funding payment observation.
+    repeated: bool,
+}
+
+impl ExecutionRuns {
+    /// A payment run needs the entire suffix immediately after observation.
+    fn lead(&self) -> usize {
+        if self.repeated {
+            self.prefix
+        } else {
+            self.ordinary_lead
+        }
+    }
+}
+
+/// Choose the split using only the original source positions and signed terms.
+/// Gated external inputs are already in original order. Execution independently
+/// checks its frozen order and can still decline to fund observation.
+fn execution_runs<'a>(
+    count: usize,
+    order: Option<&[usize]>,
+    unmetered: bool,
+    inputs: impl Iterator<Item = Option<&'a SignedTransaction>>,
+) -> ExecutionRuns {
     use crate::state::fastpq_quantity_capture::ordered::WINDOW;
 
-    let count = order.len();
-    if count < 8 || !order.iter().copied().eq(0..count) {
-        return (count, count);
+    if count < 8 || order.is_some_and(|order| !order.iter().copied().eq(0..count)) {
+        return ExecutionRuns {
+            prefix: count,
+            ordinary_lead: count,
+            repeated: false,
+        };
     }
-    let prefix = (count / 2).min(128);
-    let lead = if count >= PARALLEL_INPUTS && norito::core::unmetered_encode_root() {
+    let prefix = (count / 2).min(PreparedTransferDigests::OBSERVATION_PREFIX);
+    let ordinary_lead = if count >= PARALLEL_INPUTS && unmetered {
         prefix + (count / (6 * WINDOW)) * WINDOW
     } else {
         count
     };
-    (prefix, lead)
+    ExecutionRuns {
+        prefix,
+        ordinary_lead,
+        repeated: unmetered && payment_run::repeated_payments(count, prefix, inputs),
+    }
+}
+
+impl PreparedTransferDigests {
+    /// Only the unmetered, complete external sequence is eligible for staging.
+    pub(crate) fn staged_lead<'a>(
+        count: usize,
+        inputs: impl Iterator<Item = Option<&'a SignedTransaction>>,
+    ) -> usize {
+        execution_runs(count, None, true, inputs).lead()
+    }
+
+    /// Exercise the frozen-order decision without applying the payment block.
+    #[cfg(test)]
+    pub(crate) fn frozen_lead_for_test<'a>(
+        order: &[usize],
+        inputs: impl Iterator<Item = &'a SignedTransaction>,
+    ) -> usize {
+        execution_runs(order.len(), Some(order), true, inputs.map(Some)).lead()
+    }
+}
+
+impl StateBlock<'_> {
+    /// Keep the admitted proposal's private scratch on its one execution
+    /// owner. A refusal before Network drops it with that owner. Lookup
+    /// remains disabled until the frozen inputs match in the ordered loop.
+    pub(crate) fn stage_payment_digests(&mut self, staged: PreparedTransferDigests) {
+        self.prepared_transfer_digests = staged;
+    }
 }
 
 impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
@@ -174,37 +245,65 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
         self.state
             .fastpq_quantity_candidate
             .plan_network(order.len());
-        let (prefix, lead) = execution_runs(order);
+        let mut runs = execution_runs(
+            order.len(),
+            Some(order),
+            norito::core::unmetered_encode_root(),
+            self.source.network_entrypoints().map(|input| match input {
+                TransactionEntrypoint::External(signed) => Some(signed),
+                _ => None,
+            }),
+        );
+        let prefix = runs.prefix;
+        self.payments = None;
+        if runs.repeated {
+            runs.repeated = self.fund_payment_observation(order.len());
+        }
+        let lead = runs.lead();
         let pool = self.state.state_ref.pipeline_parallelism().pool();
         let sources = self
             .network_sources
             .as_ref()
             .ok_or("missing frozen sources")?;
-        let candidates = self
-            .source
-            .network_entrypoints()
-            .zip(&self.source_entries)
-            .zip(&sources.sources)
-            .filter_map(|((input, entry), frozen)| {
-                if frozen.quarantine != QuarantineAdmission::Normal
-                    || !frozen.admission.as_ref().is_some_and(Result::is_ok)
-                {
+        let eligible = |frozen: &FrozenNetworkSource<'_>| {
+            frozen.quarantine == QuarantineAdmission::Normal
+                && frozen.admission.as_ref().is_some_and(Result::is_ok)
+        };
+        let staged = std::mem::take(&mut self.state.prepared_transfer_digests);
+        let (plan, pending) = staged
+            .resume(pool.as_deref(), lead, order.len(), |index| {
+                if !eligible(sources.sources.get(index)?) {
                     return None;
                 }
-                Some((entry.call(), signed_source(input)?))
-            });
-        let (plan, pending) =
-            crate::fastpq::PreparedTransferDigests::start_signed(candidates, pool.as_deref(), lead);
-        self.state.prepared_transfer_digests = plan;
+                Some(self.source_entries.get(index)?.call())
+            })
+            .map_or_else(
+                || {
+                    let candidates = self
+                        .source
+                        .network_entrypoints()
+                        .zip(&self.source_entries)
+                        .zip(&sources.sources)
+                        .filter_map(|((input, entry), frozen)| {
+                            if !eligible(frozen) {
+                                return None;
+                            }
+                            Some((entry.call(), signed_source(input)?))
+                        });
+                    PreparedTransferDigests::start_signed(candidates, pool.as_deref(), lead)
+                },
+                |plan| (plan, None),
+            );
         // An external pool.install for the lead's numeric commitments can sit
         // behind the entire digest suffix. Keep those few windows on State
         // while the pool owns that suffix. The live checks and either scan
         // pass are identical, including when packing produced no second run.
-        let lead_pool = if pending.is_none() {
+        let lead_pool = if pending.is_none() && !plan.hashing() {
             pool.as_deref()
         } else {
             None
         };
+        self.state.prepared_transfer_digests = plan;
         let mut execute = |this: &mut Self| {
             for &index in &order[..prefix] {
                 this.execute_network_source(index, cache)?;
@@ -219,7 +318,10 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
             result?;
             completed.install(&mut self.state.prepared_transfer_digests);
         } else {
+            // A refusal here leaves a staged suffix with the State overlay,
+            // whose retirement cancels it.
             execute(self)?;
+            self.state.prepared_transfer_digests.join();
         }
         self.execute_payment_windows(&order[lead..], cache, pool.as_deref())
     }
@@ -230,11 +332,38 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
         cache: &mut IvmCache,
         pool: Option<&rayon::ThreadPool>,
     ) -> Result<(), ExecutionAttemptError<String>> {
-        use crate::state::fastpq_quantity_capture::ordered::{Pass, WINDOW};
-        for chunk in order.chunks(WINDOW) {
+        use crate::state::fastpq_quantity_capture::ordered::{Pass, WINDOW, next_chunk};
+        let mut rest = order;
+        // Whatever ends a run goes to the ordinary executor in the same order.
+        // Its share starts small and doubles, so inputs that never form a run
+        // cost a logarithmic number of attempts and keep their full windows.
+        let mut ordinary = if self.observes_payments() {
+            payment_run::MIN_RUN
+        } else {
+            WINDOW
+        };
+        while !rest.is_empty() {
+            let done = self.execute_payment_run(rest, pool, cache)?;
+            if done != 0 {
+                rest = &rest[done..];
+                ordinary = payment_run::MIN_RUN;
+                continue;
+            }
+            // A run stops where an evidence table is full. One ordinary
+            // payment beyond that point grows it as it always would.
+            let share = match self.payment_run_room() {
+                Some(room) if room < payment_run::MIN_RUN => room + 1,
+                _ => {
+                    let share = ordinary;
+                    ordinary = next_chunk(ordinary);
+                    share
+                }
+            };
+            let (chunk, later) = rest.split_at(rest.len().min(share));
             if let Some(offset) = self.execute_payment_pass(chunk, Pass::Initial, pool, cache)? {
                 self.execute_payment_pass(&chunk[offset..], Pass::Resume, pool, cache)?;
             }
+            rest = later;
         }
         Ok(())
     }
@@ -253,7 +382,15 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
         let mut execute = |indices: &[usize]| {
             indices
                 .iter()
-                .try_for_each(|&index| self.execute_network_source(index, cache))
+                .try_for_each(|&index| -> Result<(), ExecutionAttemptError<String>> {
+                    self.execute_network_source(index, cache)?;
+                    #[cfg(test)]
+                    payment_run::probe::hold_after(
+                        index,
+                        self.state.pipeline_ivm_prepared_cache.execution_budget(),
+                    );
+                    Ok(())
+                })
         };
         if let Some(pending) = plan.pending {
             let (result, ready) =
@@ -262,6 +399,11 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
             ready.install(&mut self.state.fastpq_quantity_candidate);
             for &index in tail {
                 self.execute_network_source(index, cache)?;
+                #[cfg(test)]
+                payment_run::probe::hold_after(
+                    index,
+                    self.state.pipeline_ivm_prepared_cache.execution_budget(),
+                );
             }
         } else {
             execute(run)?;
@@ -699,6 +841,7 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
         };
         let mut custody;
         let row;
+        let mut observed = self.payments.is_some().then(PaymentObservation::default);
         (row, custody) = execute_network_attempt_with_amx(
             self.state,
             &self.source,
@@ -714,11 +857,15 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
             reservation,
             cache,
             self.amx_legs.as_deref_mut(),
+            observed.as_mut(),
         )?;
         if let Some(receipt) = receipt
             && row.result().is_ok()
         {
             receipt.record(self.state, &row)?;
+        }
+        if let (Some(payments), Some(observed)) = (&mut self.payments, observed) {
+            payments.observe(input, observed);
         }
         if custody.is_some() {
             let destination = self
@@ -761,6 +908,7 @@ pub(super) fn execute_network_attempt_with_amx<'attempt>(
     mut reservation: iroha_data_model::block::output_budget::ExecutionOutputReservation<'_>,
     cache: &mut IvmCache,
     amx_legs: Option<&'attempt mut crate::sumeragi::amx::NativeAmxLegPreparations>,
+    observation: Option<&mut PaymentObservation>,
 ) -> Result<(ExecutionOutputV1, Option<lifecycle::Ledger>), ExecutionAttemptError<String>> {
     if !inputs
         .input_at(input_index as usize)
@@ -1057,6 +1205,12 @@ pub(super) fn execute_network_attempt_with_amx<'attempt>(
                 )
                 .into(),
             );
+        }
+        if let Some(observation) = observation
+            && custody.is_none()
+            && genesis.is_none()
+        {
+            observation.capture(&attempt, input, &row, &work, routing, policy_route);
         }
         attempt.apply()?;
     } else {
@@ -1604,6 +1758,15 @@ mod same_entrypoint_tests {
 
     #[test]
     fn execution_runs_split_only_at_existing_pass_boundaries() {
+        let split = |order: &[usize]| {
+            let runs = execution_runs(
+                order.len(),
+                Some(order),
+                norito::core::unmetered_encode_root(),
+                std::iter::repeat(None),
+            );
+            (runs.prefix, runs.lead())
+        };
         for (count, expected) in [
             (0, (0, 0)),
             (7, (7, 7)),
@@ -1620,14 +1783,14 @@ mod same_entrypoint_tests {
             (20_000, (128, 3200)),
         ] {
             let mut order: Vec<_> = (0..count).collect();
-            assert_eq!(execution_runs(&order), expected);
+            assert_eq!(split(&order), expected);
             if count >= 8 {
                 let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 32);
                 norito::core::with_decode_limits_scope(limits, || {
-                    assert_eq!(execution_runs(&order), (expected.0, count));
+                    assert_eq!(split(&order), (expected.0, count));
                 });
                 order.swap(0, count - 1);
-                assert_eq!(execution_runs(&order), (count, count));
+                assert_eq!(split(&order), (count, count));
             }
         }
     }

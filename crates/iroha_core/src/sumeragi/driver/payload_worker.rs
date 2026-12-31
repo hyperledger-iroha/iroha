@@ -141,6 +141,7 @@ pub struct PayloadProgress {
     /// A retained resource refusal requires bounded backoff before retry.
     pub refused: bool,
     /// Bytes admitted this turn to metered recipients; pending frames contribute zero.
+    /// A peer that abandons a stored body also pays the part it was not sent.
     pub charges: Vec<(PublicKey, u64)>,
 }
 
@@ -179,6 +180,11 @@ struct RecipientStream {
     delivery: Option<super::serve::DeliveryBatch>,
     complete: bool,
     blocked: bool,
+    /// What this peer pays if it abandons the response: the length of a body that was
+    /// decoded from committed storage, less the frame bytes already sent.
+    unpaid: u64,
+    /// This peer asked for the block that its author streams to it, and got no second copy.
+    asked: bool,
 }
 impl RecipientStream {
     fn new(peer: PublicKey) -> Self {
@@ -188,6 +194,8 @@ impl RecipientStream {
             delivery: None,
             complete: false,
             blocked: false,
+            unpaid: 0,
+            asked: false,
         }
     }
 
@@ -303,6 +311,10 @@ impl PayloadWorker {
     /// Accept a command and make bounded progress. Corruption and violated local contracts
     /// stop the worker; neither can masquerade as an absent body or a successful read.
     ///
+    /// A peer that replaces its unfinished response pays for a body that was decoded from
+    /// committed storage and not sent to it, so that a request costs the peer about what it
+    /// costs this node. A peer that takes the data rows first has paid for the body already.
+    ///
     /// # Errors
     ///
     /// Returns an I/O error for corrupt stored payload evidence, violated worker
@@ -315,7 +327,21 @@ impl PayloadWorker {
         net: &dyn Net,
     ) -> io::Result<PayloadProgress> {
         let mut progress = PayloadProgress::default();
+        let owed = match &work {
+            PayloadWork::Serve { to, .. } => self
+                .unpaid(to)
+                .filter(|bytes| *bytes != 0)
+                .map(|bytes| (to.clone(), bytes)),
+            _ => None,
+        };
         self.accept(work, blocks)?;
+        // A repeated request keeps its response. Another request replaced it, and the
+        // body was decoded for nothing.
+        if let Some((peer, bytes)) = owed
+            && self.unpaid(&peer).is_none()
+        {
+            progress.charges.push((peer, bytes));
+        }
         if let Some((work, refusal)) = self.deferred.pop_front() {
             self.accept(work, blocks)?;
             drop(refusal);
@@ -324,9 +350,77 @@ impl PayloadWorker {
         self.author(&mut progress)?;
         self.receive(&mut progress);
         self.read(bodies, blocks, net, &mut progress)?;
+        let sent = progress.charges.len();
         self.send(net, &mut progress)?;
+        self.pay_for_sent(&progress.charges[sent..]);
         progress.retry |= self.has_runnable();
         Ok(progress)
+    }
+
+    /// What `peer` would pay for abandoning its running response, or `None` without one.
+    /// Each peer has at most one response, because a new request replaces the previous one.
+    fn unpaid(&self, peer: &PublicKey) -> Option<u64> {
+        self.outgoing
+            .iter()
+            .filter(|job| job.metered && job.active)
+            .flat_map(|job| &job.peers)
+            .find(|recipient| &recipient.peer == peer)
+            .map(|recipient| recipient.unpaid)
+    }
+
+    /// Count the frames that `send` delivered against the bodies they came from.
+    fn pay_for_sent(&mut self, sent: &[(PublicKey, u64)]) {
+        for (peer, bytes) in sent {
+            for recipient in self
+                .outgoing
+                .iter_mut()
+                .filter(|job| job.metered)
+                .flat_map(|job| &mut job.peers)
+                .filter(|recipient| &recipient.peer == peer)
+            {
+                recipient.unpaid = recipient.unpaid.saturating_sub(*bytes);
+            }
+        }
+    }
+
+    /// Whether `to` asks for the first time for a block that this node authored and streams
+    /// to it. A validator asks as soon as it accepts a proposal, while the rows of the author
+    /// are still on their way, so an answer would send every row twice (O6). If rows are
+    /// missing, a later fetch retry asks again, and that request is served whatever the
+    /// stream did. A block without such a stream is served at once.
+    fn first_ask_of_own_stream(&mut self, to: &PublicKey, height: u64, block_hash: Hash32) -> bool {
+        if cfg!(all(test, sumeragi_core_mutation = "HC1116")) {
+            return false;
+        }
+        let signers = &self.signers;
+        let mut streams = self
+            .outgoing
+            .iter_mut()
+            .filter(|job| {
+                let author = job.job.body().header().proposer;
+                !job.metered
+                    && source_key(&job.source) == (height, block_hash)
+                    && job
+                        .source
+                        .config()
+                        .committee
+                        .get(author)
+                        .is_some_and(|key| signers.iter().any(|s| s.public_key() == key))
+            })
+            .flat_map(|job| &mut job.peers)
+            .filter(|stream| &stream.peer == to);
+        let Some(stream) = streams.next() else {
+            return false;
+        };
+        // A repeated proposal opens another stream. It does not renew the first request.
+        if stream.asked
+            || (streams.any(|other| other.asked)
+                && !cfg!(all(test, sumeragi_core_mutation = "HC1118")))
+        {
+            return false;
+        }
+        stream.asked = !cfg!(all(test, sumeragi_core_mutation = "HC1117"));
+        true
     }
 
     /// Whether a bounded poll can progress retained work; waiting for remote rows is excluded.
@@ -554,6 +648,9 @@ impl PayloadWorker {
                         && job.source.height() == height
                         && job.source.block_hash() == block_hash
                 }) {
+                    return Ok(());
+                }
+                if self.first_ask_of_own_stream(&to, height, block_hash) {
                     return Ok(());
                 }
                 // The newest historical request supersedes only this recipient's response.
@@ -832,7 +929,7 @@ impl PayloadWorker {
             .expect("retained original storage job")
             .poll(&self.budget, &*self.crypto)
         {
-            Ok(StoredProgress::Available(block)) => self.read_available(read, block, progress),
+            Ok(StoredProgress::Available(block)) => self.read_available(read, block, 0, progress),
             Ok(StoredProgress::Absent) => {
                 read.committed = true;
                 read.job = None;
@@ -878,8 +975,14 @@ impl PayloadWorker {
         blocks: &dyn BlockStore,
         progress: &mut PayloadProgress,
     ) -> io::Result<()> {
+        let from_storage = !blocks.body_is_in_memory(read.source.height());
         match blocks.committed_body(read.source.height()) {
             Ok(Some((block, _qc))) => {
+                let decoded = if from_storage {
+                    u64::from(block.header().payload_len)
+                } else {
+                    0
+                };
                 let actual = block.source();
                 if actual.instance() != read.source.instance()
                     || actual.height() != read.source.height()
@@ -895,7 +998,12 @@ impl PayloadWorker {
                 // block as custody for the requested hash. The same verified owner
                 // supplies a matching lookup without a second read or projection.
                 if actual.block_hash() == read.source.block_hash() {
-                    self.read_available(read, block, progress);
+                    self.read_available(read, block, decoded, progress);
+                } else if decoded != 0
+                    && let ReadPurpose::Serve(peer) = read.purpose
+                {
+                    // The peer named a block that is not the committed one.
+                    progress.charges.push((peer, decoded));
                 }
             }
             Ok(None) if read.retired => {
@@ -928,14 +1036,25 @@ impl PayloadWorker {
         Ok(())
     }
 
-    fn read_available(&mut self, read: Read, block: AvailableBody, progress: &mut PayloadProgress) {
+    /// Hand over the body that `read` obtained. `decoded` is its length when it had to be
+    /// decoded from committed storage, and zero otherwise.
+    fn read_available(
+        &mut self,
+        read: Read,
+        block: AvailableBody,
+        decoded: u64,
+        progress: &mut PayloadProgress,
+    ) {
         match read.purpose {
             ReadPurpose::Fetch(_) => progress.events.push(Event::BodyAvailable { block }),
             ReadPurpose::Serve(to) => {
                 self.make_outgoing_room(true);
                 self.outgoing.push_back(Outgoing {
                     source: read.source.clone(),
-                    peers: VecDeque::from([RecipientStream::new(to)]),
+                    peers: VecDeque::from([RecipientStream {
+                        unpaid: decoded,
+                        ..RecipientStream::new(to)
+                    }]),
                     job: PayloadDissemination::new(read.source, block, None),
                     manifest_frame: None,
                     row_frame: None,

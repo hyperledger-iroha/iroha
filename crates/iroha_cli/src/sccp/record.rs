@@ -239,6 +239,10 @@ pub(super) fn send<C: RunContext>(context: &mut C, args: &SendArgs) -> Result<()
     let client = blocking(context)?;
     let original = origin::authenticate_origin(context, &client, &args.origin)?;
     let flow = flows::open(context, SccpFlowKindV1::Outbound, &args.flow, intent)?;
+    let taira = *context.config().network_id.as_bytes();
+    if let Some(notice) = iroha_sccp::v1::network::token_description(network, &taira) {
+        context.println(format!("You receive wrapped tokens: {notice}"))?;
+    }
     if flows::recover_taira(context, &original, &flow, Action::Record)? {
         let step = flow
             .latest(Action::Record)?

@@ -22,7 +22,7 @@
 
 use std::time::Instant;
 
-use super::{Error, Queue};
+use super::{Error, Queue, SubmissionOrigin};
 use crate::{
     smartcontracts::isi::sccp::{
         admission::{SccpAdmissionKeysV1, SccpExemptClassV1},
@@ -119,18 +119,6 @@ impl ForgeryIngressError {
             other => Error::SccpForgeryIngress(other),
         }
     }
-}
-
-/// Who submits a transaction to this node's queue. Only the forgery ingress reads it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SubmissionOrigin {
-    /// Torii, P2P gossip and every other source outside this node: the repeat cache
-    /// and the node-wide pairing bucket apply.
-    Remote,
-    /// This node's own SCCP keeper (`Queue::push_local_keeper_with_state`). Its bounded
-    /// watch paces it and it verifies each certificate first, so its evidence skips the
-    /// cache and bucket that remote floods share. Every other check and the pairing stay.
-    LocalKeeper,
 }
 
 /// The LRU key of one submission: the `(g, m, signers)` triple of spec §4.9 and the
@@ -313,7 +301,7 @@ impl Queue {
         }
         // Forgers can flood remote ingress to keep the shared bucket empty; the node's own
         // keeper must not queue behind them, so only remote submissions are throttled.
-        let throttled = origin == SubmissionOrigin::Remote;
+        let throttled = origin != SubmissionOrigin::LocalKeeper;
         if throttled {
             self.observe_forgery(key, &budget, Instant::now())?;
         }

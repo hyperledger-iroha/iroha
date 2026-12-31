@@ -61,6 +61,19 @@ fun expectCovered(label: string, cells: int, bits: int, maxCells: int, maxBits: 
     expect(bits <= maxBits).toBeTrue();
 }
 
+/// `count` retained receipts whose operation ids are spread over the key space
+/// or consecutive, without equal rows.
+fun sampleReceipts(stage: int, count: int, spread: bool): RecoveryReceipts {
+    var book = RecoveryReceipts.empty();
+    var i = 0;
+    repeat (count) {
+        val operationId = spread ? (i << 55) | (i * 511 + 1) : i + 1;
+        book.record(operationId, stage, SCCP_MAX_U64 - i, SCCP_RECEIPT_APPLIED);
+        i += 1;
+    }
+    return book;
+}
+
 get fun `test state size constants cover the compiled contracts`() {
     val minter = testing.treasury("minter").address;
     val owner = testing.treasury("owner").address;
@@ -100,32 +113,52 @@ get fun `test state size constants cover the compiled contracts`() {
         SCCP_WALLET_STATE_INIT_BITS,
     );
 
-    bucketData.recovery = maximumRecoveryReceipts(SCCP_RECOVERY_CONSUME).toCell();
-    walletData.recovery = maximumRecoveryReceipts(SCCP_RECOVERY_MINT).toCell();
-    val (bmc, bmb) = treeSize(
-        beginCell().storeRef(build("SccpConsumedBucket")).storeRef(bucketData.toCell()).endCell(),
-    );
-    val (wmc, wmb) = treeSize(
-        beginCell().storeRef(build("SccpTairaXorWallet")).storeRef(walletData.toCell()).endCell(),
-    );
-    expectCovered(
-        "maximum bucket state",
-        bmc,
-        bmb,
-        SCCP_BUCKET_STATE_CELLS,
-        SCCP_BUCKET_STATE_BITS,
-    );
-    expectCovered(
-        "maximum wallet state",
-        wmc,
-        wmb,
-        SCCP_WALLET_STATE_CELLS,
-        SCCP_WALLET_STATE_BITS,
-    );
-    expect(SCCP_BUCKET_STATE_CELLS * 100 <= bmc * 105).toBeTrue();
-    expect(SCCP_BUCKET_STATE_BITS * 100 <= bmb * 105).toBeTrue();
-    expect(SCCP_WALLET_STATE_CELLS * 100 <= wmc * 105).toBeTrue();
-    expect(SCCP_WALLET_STATE_BITS * 100 <= wmb * 105).toBeTrue();
+    // Each receipt adds at most its own share, for one receipt, for a few and
+    // for the capacity, with operation ids that share no prefix and with ids
+    // that share the longest one.
+    val counts: array<int> = [
+        1,
+        2,
+        3,
+        4,
+        8,
+        64,
+        SCCP_RECOVERY_CAPACITY,
+    ];
+    var i = 0;
+    repeat (counts.size()) {
+        val receipts = counts.get(i);
+        repeat (2) {
+            // one pass with spread ids, one with consecutive ids
+            val spread = bucketData.bitsLo == 0;
+            bucketData.bitsLo = spread ? 1 : 0;
+            bucketData.recovery = sampleReceipts(SCCP_RECOVERY_CONSUME, receipts, spread).toCell();
+            walletData.recovery = sampleReceipts(SCCP_RECOVERY_MINT, receipts, spread).toCell();
+            val (bmc, bmb) = treeSize(
+                beginCell()
+                    .storeRef(build("SccpConsumedBucket"))
+                    .storeRef(bucketData.toCell())
+                    .endCell(),
+            );
+            val (wmc, wmb) = treeSize(
+                beginCell()
+                    .storeRef(build("SccpTairaXorWallet"))
+                    .storeRef(walletData.toCell())
+                    .endCell(),
+            );
+            println("{} receipts, spread {}:", receipts, spread);
+            val bucketCells = SCCP_BUCKET_STATE_INIT_CELLS + receipts * SCCP_RECEIPT_CELLS;
+            val bucketBits = SCCP_BUCKET_STATE_INIT_BITS + receipts * SCCP_RECEIPT_BITS;
+            val walletCells = SCCP_WALLET_STATE_INIT_CELLS + receipts * SCCP_RECEIPT_CELLS;
+            val walletBits = SCCP_WALLET_STATE_INIT_BITS + receipts * SCCP_RECEIPT_BITS;
+            expectCovered("bucket state", bmc, bmb, bucketCells, bucketBits);
+            expectCovered("wallet state", wmc, wmb, walletCells, walletBits);
+            // Storage is priced by cells: the bounds are not loose.
+            expect(bucketCells <= bmc + 6).toBeTrue();
+            expect(walletCells <= wmc + 6).toBeTrue();
+        }
+        i += 1;
+    }
 
     // The largest minter: the 16 `KeyChunk`s of n = 31, three checkpoints,
     // the largest supplies and counters and 512 retained recovery operations.
@@ -894,18 +927,30 @@ get fun `test the bucket and wallet round trip of a finalize and the floors`() {
         SCCP_GAS_RECOVERY,
     );
     // floors: the bucket of the nonce, a bucket that was only activated, the minter
-    expect(testing.getAccountBalance(bucket) >= sccpBucketFloor()).toBeTrue();
+    expect(testing.getAccountBalance(bucket) >= sccpBucketFloor(1)).toBeTrue();
     expect(
-        testing.getAccountBalance(env.minter.getBucketAddress(0)) >= sccpBucketFloor(),
+        testing.getAccountBalance(env.minter.getBucketAddress(0)) >= sccpBucketFloor(1),
     ).toBeTrue();
     expect(testing.getAccountBalance(env.minter.address) >= sccpMinterFloor()).toBeTrue();
     // the accounts are within the sizes their floors are computed for
     val (bc, bb) = accountStorageUsed(bucket);
-    expectCovered("bucket account", bc, bb, SCCP_BUCKET_STATE_CELLS, SCCP_BUCKET_STATE_BITS);
+    expectCovered(
+        "bucket account",
+        bc,
+        bb,
+        SCCP_BUCKET_STATE_INIT_CELLS,
+        SCCP_BUCKET_STATE_INIT_BITS,
+    );
     val (wc, wb) = accountStorageUsed(walletOf(env, alice).address);
-    expectCovered("wallet account", wc, wb, SCCP_WALLET_STATE_CELLS, SCCP_WALLET_STATE_BITS);
+    expectCovered(
+        "wallet account",
+        wc,
+        wb,
+        SCCP_WALLET_STATE_INIT_CELLS,
+        SCCP_WALLET_STATE_INIT_BITS,
+    );
     // The floors are `GETSTORAGEFEE` of those sizes at the current prices:
-    // 100 years for the minter and a bucket, five for a new wallet (§5.3.5).
+    // 100 years for the minter and a bucket, five for a wallet (§5.3.5).
     val year = 365 * 86400;
     expect(sccpMinterFloor()).toEqual(
         calculateStorageFee(
@@ -915,27 +960,31 @@ get fun `test the bucket and wallet round trip of a finalize and the floors`() {
             SCCP_MINTER_STATE_CELLS,
         ),
     );
-    expect(sccpBucketFloor()).toEqual(
-        calculateStorageFee(
-            BASECHAIN,
-            100 * year,
-            SCCP_BUCKET_STATE_BITS,
-            SCCP_BUCKET_STATE_CELLS,
-        ),
-    );
-    expect(sccpWalletMinStorage()).toEqual(
-        calculateStorageFee(
-            BASECHAIN,
-            5 * year,
-            SCCP_WALLET_STATE_INIT_BITS,
-            SCCP_WALLET_STATE_INIT_CELLS,
-        ),
-    );
+    var receipts = 0;
+    repeat (3) {
+        expect(sccpBucketFloor(receipts)).toEqual(
+            calculateStorageFee(
+                BASECHAIN,
+                100 * year,
+                SCCP_BUCKET_STATE_INIT_BITS + receipts * SCCP_RECEIPT_BITS,
+                SCCP_BUCKET_STATE_INIT_CELLS + receipts * SCCP_RECEIPT_CELLS,
+            ),
+        );
+        expect(sccpWalletFloor(receipts)).toEqual(
+            calculateStorageFee(
+                BASECHAIN,
+                5 * year,
+                SCCP_WALLET_STATE_INIT_BITS + receipts * SCCP_RECEIPT_BITS,
+                SCCP_WALLET_STATE_INIT_CELLS + receipts * SCCP_RECEIPT_CELLS,
+            ),
+        );
+        receipts += 1;
+    }
     println(
-        "BUCKET_FLOOR {} MINTER_FLOOR {} wallet min storage {} gas fee of 100000 gas {}",
-        sccpBucketFloor(),
+        "BUCKET_FLOOR {} MINTER_FLOOR {} WALLET_FLOOR {} gas fee of 100000 gas {}",
+        sccpBucketFloor(1),
         sccpMinterFloor(),
-        sccpWalletMinStorage(),
+        sccpWalletFloor(1),
         sccpGasFee(100000),
     );
     println(
@@ -1122,7 +1171,7 @@ get fun `test burn, deploy, void frozen and unconsume gas`() {
         0,
         0,
         env.deployer,
-        { value: sccpBucketFloor() + sccpRecoveryRoundTrip(), bounce: true },
+        { value: sccpBucketFloor(1) + sccpRecoveryRoundTrip(), bounce: true },
     );
     expect(un).toHaveAllSuccessfulTxs();
     reportGas(

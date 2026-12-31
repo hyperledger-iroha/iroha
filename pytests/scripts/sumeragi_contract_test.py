@@ -25,6 +25,32 @@ def test_repository_matches_reviewed_models(contract):
     assert contract.differences(actual, pinned) == []
 
 
+def test_ordered_rows_and_payload_hash_bind_their_helpers(contract):
+    """The availability-only check must cover the same hash and stop rules as Chain."""
+    core = "crates/iroha_sumeragi/src"
+    node = "crates/iroha_core/src/sumeragi"
+    stop = {
+        f"{core}/availability/artifact.rs::impl RowOutcome for Hash32 {{",
+        f"{core}/availability/artifact.rs::impl RowOutcome for Result<(), AvailabilityError> {{",
+    }
+    digest = {
+        f"{core}/preimage.rs::pub const TAG_PAY:",
+        f"{core}/preimage.rs::pub fn payload_hash(",
+        f"{core}/crypto.rs::fn hash_payload(",
+        f"{core}/bytes/shared.rs::impl crate::availability::PayloadBytes {{",
+        f"{core}/bytes/shared.rs::impl<D> Clone for SharedBytes<D> {{",
+        f"{node}/crypto.rs::fn hash_payload(",
+        f"{node}/crypto/funded.rs::fn hash_payload(",
+        f"{node}/driver/mod.rs::fn hash_payload(",
+    }
+    for name in ("AvailabilitySafety", "AvailabilityCustody", "AvailabilityLiveness", "Chain"):
+        model = f"Sumeragi.{name}"
+        pins = contract.reviewed_sources(model)[model]
+        assert stop <= pins.keys()
+        if name != "AvailabilitySafety":
+            assert digest <= pins.keys()
+
+
 def test_availability_checks_all_its_pins_without_changing_other_models(contract, monkeypatch, tmp_path, capsys):
     manifest = tmp_path / "manifest.json"
     pins = {"Sumeragi.AvailabilityWeightRules": {"source": "reviewed"}, "Sumeragi.Safety": {}}

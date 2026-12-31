@@ -12,16 +12,16 @@
   "rows": {
     "prague": {
       "applyControl inline, n = 31 (new X)": {
-        "ethereum": { "gasUsed": 330995, "calldataBytes": 3972, "intrinsic": 73668, "floor": 152670, "execution": 257327 },
-        "bsc": { "gasUsed": 331039, "calldataBytes": 3972, "intrinsic": 73692, "floor": 152730, "execution": 257347 }
+        "ethereum": { "gasUsed": 331007, "calldataBytes": 3972, "intrinsic": 73680, "floor": 152700, "execution": 257327 },
+        "bsc": { "gasUsed": 331015, "calldataBytes": 3972, "intrinsic": 73668, "floor": 152670, "execution": 257347 }
       },
       "applyControl inline, n = 4 (new X)": {
         "ethereum": { "gasUsed": 267553, "calldataBytes": 1796, "intrinsic": 39068, "floor": 66170, "execution": 228485 },
-        "bsc": { "gasUsed": 267573, "calldataBytes": 1796, "intrinsic": 39068, "floor": 66170, "execution": 228505 }
+        "bsc": { "gasUsed": 267561, "calldataBytes": 1796, "intrinsic": 39056, "floor": 66140, "execution": 228505 }
       },
       "applyControl inline, n = 7 (new X)": {
-        "ethereum": { "gasUsed": 274671, "calldataBytes": 2052, "intrinsic": 42960, "floor": 75900, "execution": 231711 },
-        "bsc": { "gasUsed": 274691, "calldataBytes": 2052, "intrinsic": 42960, "floor": 75900, "execution": 231731 }
+        "ethereum": { "gasUsed": 274695, "calldataBytes": 2052, "intrinsic": 42984, "floor": 75960, "execution": 231711 },
+        "bsc": { "gasUsed": 274703, "calldataBytes": 2052, "intrinsic": 42972, "floor": 75930, "execution": 231731 }
       },
       "applyControlFromCheckpoint (1-leaf block)": {
         "ethereum": { "gasUsed": 51217, "calldataBytes": 868, "intrinsic": 27724, "floor": 37810, "execution": 23493 },
@@ -32,55 +32,55 @@
         "bsc": { "gasUsed": 94418, "calldataBytes": 2180, "intrinsic": 48248, "floor": 89120, "execution": 46170 }
       },
       "deployment through SCCP_EVM_DEPLOYER": {
-        "ethereum": { "gasUsed": 3826018, "calldataBytes": 18674, "intrinsic": 306032, "floor": 733580, "execution": 3519986 },
-        "bsc": { "gasUsed": 3826048, "calldataBytes": 18674, "intrinsic": 306032, "floor": 733580, "execution": 3520016 }
+        "ethereum": { "gasUsed": 3927431, "calldataBytes": 19150, "intrinsic": 313264, "floor": 751660, "execution": 3614167 },
+        "bsc": { "gasUsed": 3927461, "calldataBytes": 19150, "intrinsic": 313264, "floor": 751660, "execution": 3614197 }
       },
       "finalizeFromCheckpoint (1-leaf block; existing balance, used bitmap word)": {
         "ethereum": { "gasUsed": 71421, "calldataBytes": 900, "intrinsic": 28176, "floor": 38940, "execution": 43245 },
         "bsc": { "gasUsed": 71452, "calldataBytes": 900, "intrinsic": 28176, "floor": 38940, "execution": 43276 }
       },
       "finalizeFromCheckpoint (1-leaf block; first operation: new balance, bitmap word and slot C)": {
-        "ethereum": { "gasUsed": 139773, "calldataBytes": 900, "intrinsic": 28128, "floor": 38820, "execution": 111645 },
+        "ethereum": { "gasUsed": 139809, "calldataBytes": 900, "intrinsic": 28164, "floor": 38910, "execution": 111645 },
         "bsc": { "gasUsed": 139840, "calldataBytes": 900, "intrinsic": 28164, "floor": 38910, "execution": 111676 }
       },
       "finalizeFromCheckpoint (512-leaf block through a 32-sibling history path; new balance and bitmap word)": {
         "ethereum": { "gasUsed": 148888, "calldataBytes": 2212, "intrinsic": 48700, "floor": 90250, "execution": 100188 },
-        "bsc": { "gasUsed": 148907, "calldataBytes": 2212, "intrinsic": 48688, "floor": 90220, "execution": 100219 }
+        "bsc": { "gasUsed": 148895, "calldataBytes": 2212, "intrinsic": 48676, "floor": 90190, "execution": 100219 }
       },
       "finalizeFromTaira inline, n = 31 (new X; existing balance, used bitmap word)": {
-        "ethereum": { "gasUsed": 352317, "calldataBytes": 4036, "intrinsic": 74620, "floor": 155050, "execution": 277697 },
-        "bsc": { "gasUsed": 352360, "calldataBytes": 4036, "intrinsic": 74632, "floor": 155080, "execution": 277728 }
+        "ethereum": { "gasUsed": 352293, "calldataBytes": 4036, "intrinsic": 74596, "floor": 154990, "execution": 277697 },
+        "bsc": { "gasUsed": 352384, "calldataBytes": 4036, "intrinsic": 74656, "floor": 155140, "execution": 277728 }
       },
       "finalizeFromTaira inline, n = 31 (new X; first operation: new balance, bitmap word and slot C)": {
-        "ethereum": { "gasUsed": 419679, "calldataBytes": 4004, "intrinsic": 74120, "floor": 153800, "execution": 345559 },
+        "ethereum": { "gasUsed": 419667, "calldataBytes": 4004, "intrinsic": 74108, "floor": 153770, "execution": 345559 },
         "bsc": { "gasUsed": 419698, "calldataBytes": 4004, "intrinsic": 74108, "floor": 153770, "execution": 345590 }
       },
       "finalizeFromTaira inline, n = 31 (stored X, cheap path; existing balance, used bitmap word)": {
-        "ethereum": { "gasUsed": 155110, "calldataBytes": 4036, "intrinsic": 74644, "floor": 155110, "execution": 80466 },
-        "bsc": { "gasUsed": 155110, "calldataBytes": 4036, "intrinsic": 74644, "floor": 155110, "execution": 80466 }
+        "ethereum": { "gasUsed": 155020, "calldataBytes": 4036, "intrinsic": 74608, "floor": 155020, "execution": 80412 },
+        "bsc": { "gasUsed": 155170, "calldataBytes": 4036, "intrinsic": 74668, "floor": 155170, "execution": 80502 }
       },
       "finalizeFromTaira inline, n = 4 (new X; existing balance, used bitmap word)": {
-        "ethereum": { "gasUsed": 288863, "calldataBytes": 1860, "intrinsic": 40008, "floor": 68520, "execution": 248855 },
-        "bsc": { "gasUsed": 288882, "calldataBytes": 1860, "intrinsic": 39996, "floor": 68490, "execution": 248886 }
+        "ethereum": { "gasUsed": 288887, "calldataBytes": 1860, "intrinsic": 40032, "floor": 68580, "execution": 248855 },
+        "bsc": { "gasUsed": 288906, "calldataBytes": 1860, "intrinsic": 40020, "floor": 68550, "execution": 248886 }
       },
       "finalizeFromTaira inline, n = 4 (new X; first operation: new balance, bitmap word and slot C)": {
-        "ethereum": { "gasUsed": 356153, "calldataBytes": 1828, "intrinsic": 39436, "floor": 67090, "execution": 316717 },
-        "bsc": { "gasUsed": 356208, "calldataBytes": 1828, "intrinsic": 39460, "floor": 67150, "execution": 316748 }
+        "ethereum": { "gasUsed": 356213, "calldataBytes": 1828, "intrinsic": 39496, "floor": 67240, "execution": 316717 },
+        "bsc": { "gasUsed": 356256, "calldataBytes": 1828, "intrinsic": 39508, "floor": 67270, "execution": 316748 }
       },
       "finalizeFromTaira inline, n = 4 (stored X, cheap path; existing balance, used bitmap word)": {
-        "ethereum": { "gasUsed": 92587, "calldataBytes": 1860, "intrinsic": 40032, "floor": 68580, "execution": 52555 },
-        "bsc": { "gasUsed": 92594, "calldataBytes": 1860, "intrinsic": 40008, "floor": 68520, "execution": 52586 }
+        "ethereum": { "gasUsed": 92599, "calldataBytes": 1860, "intrinsic": 40044, "floor": 68610, "execution": 52555 },
+        "bsc": { "gasUsed": 92618, "calldataBytes": 1860, "intrinsic": 40032, "floor": 68580, "execution": 52586 }
       },
       "finalizeFromTaira inline, n = 7 (new X; existing balance, used bitmap word)": {
-        "ethereum": { "gasUsed": 296005, "calldataBytes": 2116, "intrinsic": 43924, "floor": 78310, "execution": 252081 },
+        "ethereum": { "gasUsed": 296017, "calldataBytes": 2116, "intrinsic": 43936, "floor": 78340, "execution": 252081 },
         "bsc": { "gasUsed": 296036, "calldataBytes": 2116, "intrinsic": 43924, "floor": 78310, "execution": 252112 }
       },
       "finalizeFromTaira inline, n = 7 (new X; first operation: new balance, bitmap word and slot C)": {
-        "ethereum": { "gasUsed": 363355, "calldataBytes": 2084, "intrinsic": 43412, "floor": 77030, "execution": 319943 },
+        "ethereum": { "gasUsed": 363343, "calldataBytes": 2084, "intrinsic": 43400, "floor": 77000, "execution": 319943 },
         "bsc": { "gasUsed": 363386, "calldataBytes": 2084, "intrinsic": 43412, "floor": 77030, "execution": 319974 }
       },
       "finalizeFromTaira inline, n = 7 (stored X, cheap path; existing balance, used bitmap word)": {
-        "ethereum": { "gasUsed": 98101, "calldataBytes": 2116, "intrinsic": 43936, "floor": 78340, "execution": 54165 },
+        "ethereum": { "gasUsed": 98113, "calldataBytes": 2116, "intrinsic": 43948, "floor": 78370, "execution": 54165 },
         "bsc": { "gasUsed": 98132, "calldataBytes": 2116, "intrinsic": 43936, "floor": 78340, "execution": 54196 }
       },
       "submitCheckpoints, 1 certificate with rotation, n = 31 (heartbeat: slot B)": {
@@ -144,16 +144,16 @@
         "bsc": { "gasUsed": 3756240, "calldataBytes": 24132, "intrinsic": 310620, "floor": 745050, "execution": 3445620 }
       },
       "submitCheckpoints, cached heartbeat, n = 31 (cheap path; slot B)": {
-        "ethereum": { "gasUsed": 145800, "calldataBytes": 3492, "intrinsic": 70920, "floor": 145800, "execution": 74880 },
-        "bsc": { "gasUsed": 145740, "calldataBytes": 3492, "intrinsic": 70896, "floor": 145740, "execution": 74844 }
+        "ethereum": { "gasUsed": 145770, "calldataBytes": 3492, "intrinsic": 70908, "floor": 145770, "execution": 74862 },
+        "bsc": { "gasUsed": 145710, "calldataBytes": 3492, "intrinsic": 70884, "floor": 145710, "execution": 74826 }
       },
       "submitCheckpoints, cached heartbeat, n = 4 (cheap path; slot B)": {
-        "ethereum": { "gasUsed": 65756, "calldataBytes": 1316, "intrinsic": 36272, "floor": 59180, "execution": 29484 },
-        "bsc": { "gasUsed": 65778, "calldataBytes": 1316, "intrinsic": 36284, "floor": 59210, "execution": 29494 }
+        "ethereum": { "gasUsed": 65780, "calldataBytes": 1316, "intrinsic": 36296, "floor": 59240, "execution": 29484 },
+        "bsc": { "gasUsed": 65790, "calldataBytes": 1316, "intrinsic": 36296, "floor": 59240, "execution": 29494 }
       },
       "submitCheckpoints, cached heartbeat, n = 7 (cheap path; slot B)": {
-        "ethereum": { "gasUsed": 71281, "calldataBytes": 1572, "intrinsic": 40188, "floor": 68970, "execution": 31093 },
-        "bsc": { "gasUsed": 71303, "calldataBytes": 1572, "intrinsic": 40200, "floor": 69000, "execution": 31103 }
+        "ethereum": { "gasUsed": 71293, "calldataBytes": 1572, "intrinsic": 40200, "floor": 69000, "execution": 31093 },
+        "bsc": { "gasUsed": 71327, "calldataBytes": 1572, "intrinsic": 40224, "floor": 69060, "execution": 31103 }
       },
       "transferToTaira (1024-byte recipient; later burn)": {
         "ethereum": { "gasUsed": 75791, "calldataBytes": 1156, "intrinsic": 38032, "floor": 63580, "execution": 37759 },
@@ -168,20 +168,20 @@
         "bsc": { "gasUsed": 51551, "calldataBytes": 196, "intrinsic": 22312, "floor": 24280, "execution": 29239 }
       },
       "voidExpired inline, n = 31 (new X; used bitmap word)": {
-        "ethereum": { "gasUsed": 338205, "calldataBytes": 4036, "intrinsic": 74296, "floor": 154240, "execution": 263909 },
-        "bsc": { "gasUsed": 338224, "calldataBytes": 4036, "intrinsic": 74284, "floor": 154210, "execution": 263940 }
+        "ethereum": { "gasUsed": 338159, "calldataBytes": 4036, "intrinsic": 74272, "floor": 154180, "execution": 263887 },
+        "bsc": { "gasUsed": 338178, "calldataBytes": 4036, "intrinsic": 74260, "floor": 154150, "execution": 263918 }
       },
       "voidExpired inline, n = 4 (new X; used bitmap word)": {
-        "ethereum": { "gasUsed": 274739, "calldataBytes": 1860, "intrinsic": 39672, "floor": 67680, "execution": 235067 },
-        "bsc": { "gasUsed": 274770, "calldataBytes": 1860, "intrinsic": 39672, "floor": 67680, "execution": 235098 }
+        "ethereum": { "gasUsed": 274717, "calldataBytes": 1860, "intrinsic": 39672, "floor": 67680, "execution": 235045 },
+        "bsc": { "gasUsed": 274712, "calldataBytes": 1860, "intrinsic": 39636, "floor": 67590, "execution": 235076 }
       },
       "voidExpired inline, n = 7 (new X; used bitmap word)": {
-        "ethereum": { "gasUsed": 281881, "calldataBytes": 2116, "intrinsic": 43588, "floor": 77470, "execution": 238293 },
-        "bsc": { "gasUsed": 281888, "calldataBytes": 2116, "intrinsic": 43564, "floor": 77410, "execution": 238324 }
+        "ethereum": { "gasUsed": 281847, "calldataBytes": 2116, "intrinsic": 43576, "floor": 77440, "execution": 238271 },
+        "bsc": { "gasUsed": 281902, "calldataBytes": 2116, "intrinsic": 43600, "floor": 77500, "execution": 238302 }
       },
       "voidExpiredFromCheckpoint (1-leaf block; used bitmap word)": {
         "ethereum": { "gasUsed": 58395, "calldataBytes": 932, "intrinsic": 28328, "floor": 39320, "execution": 30067 },
-        "bsc": { "gasUsed": 58426, "calldataBytes": 932, "intrinsic": 28328, "floor": 39320, "execution": 30098 }
+        "bsc": { "gasUsed": 58390, "calldataBytes": 932, "intrinsic": 28292, "floor": 39230, "execution": 30098 }
       },
       "voidExpiredFromCheckpoint (512-leaf block through a 32-sibling history path; new bitmap word)": {
         "ethereum": { "gasUsed": 118687, "calldataBytes": 2244, "intrinsic": 48864, "floor": 90660, "execution": 69823 },
@@ -202,16 +202,16 @@
     },
     "osaka": {
       "applyControl inline, n = 31 (new X)": {
-        "ethereum": { "gasUsed": 332195, "calldataBytes": 3972, "intrinsic": 73668, "floor": 152670, "execution": 258527 },
-        "bsc": { "gasUsed": 332239, "calldataBytes": 3972, "intrinsic": 73692, "floor": 152730, "execution": 258547 }
+        "ethereum": { "gasUsed": 332207, "calldataBytes": 3972, "intrinsic": 73680, "floor": 152700, "execution": 258527 },
+        "bsc": { "gasUsed": 332215, "calldataBytes": 3972, "intrinsic": 73668, "floor": 152670, "execution": 258547 }
       },
       "applyControl inline, n = 4 (new X)": {
         "ethereum": { "gasUsed": 268753, "calldataBytes": 1796, "intrinsic": 39068, "floor": 66170, "execution": 229685 },
-        "bsc": { "gasUsed": 268773, "calldataBytes": 1796, "intrinsic": 39068, "floor": 66170, "execution": 229705 }
+        "bsc": { "gasUsed": 268761, "calldataBytes": 1796, "intrinsic": 39056, "floor": 66140, "execution": 229705 }
       },
       "applyControl inline, n = 7 (new X)": {
-        "ethereum": { "gasUsed": 275871, "calldataBytes": 2052, "intrinsic": 42960, "floor": 75900, "execution": 232911 },
-        "bsc": { "gasUsed": 275891, "calldataBytes": 2052, "intrinsic": 42960, "floor": 75900, "execution": 232931 }
+        "ethereum": { "gasUsed": 275895, "calldataBytes": 2052, "intrinsic": 42984, "floor": 75960, "execution": 232911 },
+        "bsc": { "gasUsed": 275903, "calldataBytes": 2052, "intrinsic": 42972, "floor": 75930, "execution": 232931 }
       },
       "applyControlFromCheckpoint (1-leaf block)": {
         "ethereum": { "gasUsed": 51217, "calldataBytes": 868, "intrinsic": 27724, "floor": 37810, "execution": 23493 },
@@ -222,55 +222,55 @@
         "bsc": { "gasUsed": 94418, "calldataBytes": 2180, "intrinsic": 48248, "floor": 89120, "execution": 46170 }
       },
       "deployment through SCCP_EVM_DEPLOYER": {
-        "ethereum": { "gasUsed": 3826018, "calldataBytes": 18674, "intrinsic": 306032, "floor": 733580, "execution": 3519986 },
-        "bsc": { "gasUsed": 3826048, "calldataBytes": 18674, "intrinsic": 306032, "floor": 733580, "execution": 3520016 }
+        "ethereum": { "gasUsed": 3927431, "calldataBytes": 19150, "intrinsic": 313264, "floor": 751660, "execution": 3614167 },
+        "bsc": { "gasUsed": 3927461, "calldataBytes": 19150, "intrinsic": 313264, "floor": 751660, "execution": 3614197 }
       },
       "finalizeFromCheckpoint (1-leaf block; existing balance, used bitmap word)": {
         "ethereum": { "gasUsed": 71421, "calldataBytes": 900, "intrinsic": 28176, "floor": 38940, "execution": 43245 },
         "bsc": { "gasUsed": 71452, "calldataBytes": 900, "intrinsic": 28176, "floor": 38940, "execution": 43276 }
       },
       "finalizeFromCheckpoint (1-leaf block; first operation: new balance, bitmap word and slot C)": {
-        "ethereum": { "gasUsed": 139773, "calldataBytes": 900, "intrinsic": 28128, "floor": 38820, "execution": 111645 },
+        "ethereum": { "gasUsed": 139809, "calldataBytes": 900, "intrinsic": 28164, "floor": 38910, "execution": 111645 },
         "bsc": { "gasUsed": 139840, "calldataBytes": 900, "intrinsic": 28164, "floor": 38910, "execution": 111676 }
       },
       "finalizeFromCheckpoint (512-leaf block through a 32-sibling history path; new balance and bitmap word)": {
         "ethereum": { "gasUsed": 148888, "calldataBytes": 2212, "intrinsic": 48700, "floor": 90250, "execution": 100188 },
-        "bsc": { "gasUsed": 148907, "calldataBytes": 2212, "intrinsic": 48688, "floor": 90220, "execution": 100219 }
+        "bsc": { "gasUsed": 148895, "calldataBytes": 2212, "intrinsic": 48676, "floor": 90190, "execution": 100219 }
       },
       "finalizeFromTaira inline, n = 31 (new X; existing balance, used bitmap word)": {
-        "ethereum": { "gasUsed": 353517, "calldataBytes": 4036, "intrinsic": 74620, "floor": 155050, "execution": 278897 },
-        "bsc": { "gasUsed": 353560, "calldataBytes": 4036, "intrinsic": 74632, "floor": 155080, "execution": 278928 }
+        "ethereum": { "gasUsed": 353493, "calldataBytes": 4036, "intrinsic": 74596, "floor": 154990, "execution": 278897 },
+        "bsc": { "gasUsed": 353584, "calldataBytes": 4036, "intrinsic": 74656, "floor": 155140, "execution": 278928 }
       },
       "finalizeFromTaira inline, n = 31 (new X; first operation: new balance, bitmap word and slot C)": {
-        "ethereum": { "gasUsed": 420879, "calldataBytes": 4004, "intrinsic": 74120, "floor": 153800, "execution": 346759 },
+        "ethereum": { "gasUsed": 420867, "calldataBytes": 4004, "intrinsic": 74108, "floor": 153770, "execution": 346759 },
         "bsc": { "gasUsed": 420898, "calldataBytes": 4004, "intrinsic": 74108, "floor": 153770, "execution": 346790 }
       },
       "finalizeFromTaira inline, n = 31 (stored X, cheap path; existing balance, used bitmap word)": {
-        "ethereum": { "gasUsed": 155110, "calldataBytes": 4036, "intrinsic": 74644, "floor": 155110, "execution": 80466 },
-        "bsc": { "gasUsed": 155110, "calldataBytes": 4036, "intrinsic": 74644, "floor": 155110, "execution": 80466 }
+        "ethereum": { "gasUsed": 155020, "calldataBytes": 4036, "intrinsic": 74608, "floor": 155020, "execution": 80412 },
+        "bsc": { "gasUsed": 155170, "calldataBytes": 4036, "intrinsic": 74668, "floor": 155170, "execution": 80502 }
       },
       "finalizeFromTaira inline, n = 4 (new X; existing balance, used bitmap word)": {
-        "ethereum": { "gasUsed": 290063, "calldataBytes": 1860, "intrinsic": 40008, "floor": 68520, "execution": 250055 },
-        "bsc": { "gasUsed": 290082, "calldataBytes": 1860, "intrinsic": 39996, "floor": 68490, "execution": 250086 }
+        "ethereum": { "gasUsed": 290087, "calldataBytes": 1860, "intrinsic": 40032, "floor": 68580, "execution": 250055 },
+        "bsc": { "gasUsed": 290106, "calldataBytes": 1860, "intrinsic": 40020, "floor": 68550, "execution": 250086 }
       },
       "finalizeFromTaira inline, n = 4 (new X; first operation: new balance, bitmap word and slot C)": {
-        "ethereum": { "gasUsed": 357353, "calldataBytes": 1828, "intrinsic": 39436, "floor": 67090, "execution": 317917 },
-        "bsc": { "gasUsed": 357408, "calldataBytes": 1828, "intrinsic": 39460, "floor": 67150, "execution": 317948 }
+        "ethereum": { "gasUsed": 357413, "calldataBytes": 1828, "intrinsic": 39496, "floor": 67240, "execution": 317917 },
+        "bsc": { "gasUsed": 357456, "calldataBytes": 1828, "intrinsic": 39508, "floor": 67270, "execution": 317948 }
       },
       "finalizeFromTaira inline, n = 4 (stored X, cheap path; existing balance, used bitmap word)": {
-        "ethereum": { "gasUsed": 92587, "calldataBytes": 1860, "intrinsic": 40032, "floor": 68580, "execution": 52555 },
-        "bsc": { "gasUsed": 92594, "calldataBytes": 1860, "intrinsic": 40008, "floor": 68520, "execution": 52586 }
+        "ethereum": { "gasUsed": 92599, "calldataBytes": 1860, "intrinsic": 40044, "floor": 68610, "execution": 52555 },
+        "bsc": { "gasUsed": 92618, "calldataBytes": 1860, "intrinsic": 40032, "floor": 68580, "execution": 52586 }
       },
       "finalizeFromTaira inline, n = 7 (new X; existing balance, used bitmap word)": {
-        "ethereum": { "gasUsed": 297205, "calldataBytes": 2116, "intrinsic": 43924, "floor": 78310, "execution": 253281 },
+        "ethereum": { "gasUsed": 297217, "calldataBytes": 2116, "intrinsic": 43936, "floor": 78340, "execution": 253281 },
         "bsc": { "gasUsed": 297236, "calldataBytes": 2116, "intrinsic": 43924, "floor": 78310, "execution": 253312 }
       },
       "finalizeFromTaira inline, n = 7 (new X; first operation: new balance, bitmap word and slot C)": {
-        "ethereum": { "gasUsed": 364555, "calldataBytes": 2084, "intrinsic": 43412, "floor": 77030, "execution": 321143 },
+        "ethereum": { "gasUsed": 364543, "calldataBytes": 2084, "intrinsic": 43400, "floor": 77000, "execution": 321143 },
         "bsc": { "gasUsed": 364586, "calldataBytes": 2084, "intrinsic": 43412, "floor": 77030, "execution": 321174 }
       },
       "finalizeFromTaira inline, n = 7 (stored X, cheap path; existing balance, used bitmap word)": {
-        "ethereum": { "gasUsed": 98101, "calldataBytes": 2116, "intrinsic": 43936, "floor": 78340, "execution": 54165 },
+        "ethereum": { "gasUsed": 98113, "calldataBytes": 2116, "intrinsic": 43948, "floor": 78370, "execution": 54165 },
         "bsc": { "gasUsed": 98132, "calldataBytes": 2116, "intrinsic": 43936, "floor": 78340, "execution": 54196 }
       },
       "submitCheckpoints, 1 certificate with rotation, n = 31 (heartbeat: slot B)": {
@@ -334,16 +334,16 @@
         "bsc": { "gasUsed": 3775440, "calldataBytes": 24132, "intrinsic": 310620, "floor": 745050, "execution": 3464820 }
       },
       "submitCheckpoints, cached heartbeat, n = 31 (cheap path; slot B)": {
-        "ethereum": { "gasUsed": 145800, "calldataBytes": 3492, "intrinsic": 70920, "floor": 145800, "execution": 74880 },
-        "bsc": { "gasUsed": 145740, "calldataBytes": 3492, "intrinsic": 70896, "floor": 145740, "execution": 74844 }
+        "ethereum": { "gasUsed": 145770, "calldataBytes": 3492, "intrinsic": 70908, "floor": 145770, "execution": 74862 },
+        "bsc": { "gasUsed": 145710, "calldataBytes": 3492, "intrinsic": 70884, "floor": 145710, "execution": 74826 }
       },
       "submitCheckpoints, cached heartbeat, n = 4 (cheap path; slot B)": {
-        "ethereum": { "gasUsed": 65756, "calldataBytes": 1316, "intrinsic": 36272, "floor": 59180, "execution": 29484 },
-        "bsc": { "gasUsed": 65778, "calldataBytes": 1316, "intrinsic": 36284, "floor": 59210, "execution": 29494 }
+        "ethereum": { "gasUsed": 65780, "calldataBytes": 1316, "intrinsic": 36296, "floor": 59240, "execution": 29484 },
+        "bsc": { "gasUsed": 65790, "calldataBytes": 1316, "intrinsic": 36296, "floor": 59240, "execution": 29494 }
       },
       "submitCheckpoints, cached heartbeat, n = 7 (cheap path; slot B)": {
-        "ethereum": { "gasUsed": 71281, "calldataBytes": 1572, "intrinsic": 40188, "floor": 68970, "execution": 31093 },
-        "bsc": { "gasUsed": 71303, "calldataBytes": 1572, "intrinsic": 40200, "floor": 69000, "execution": 31103 }
+        "ethereum": { "gasUsed": 71293, "calldataBytes": 1572, "intrinsic": 40200, "floor": 69000, "execution": 31093 },
+        "bsc": { "gasUsed": 71327, "calldataBytes": 1572, "intrinsic": 40224, "floor": 69060, "execution": 31103 }
       },
       "transferToTaira (1024-byte recipient; later burn)": {
         "ethereum": { "gasUsed": 75791, "calldataBytes": 1156, "intrinsic": 38032, "floor": 63580, "execution": 37759 },
@@ -358,20 +358,20 @@
         "bsc": { "gasUsed": 51551, "calldataBytes": 196, "intrinsic": 22312, "floor": 24280, "execution": 29239 }
       },
       "voidExpired inline, n = 31 (new X; used bitmap word)": {
-        "ethereum": { "gasUsed": 339405, "calldataBytes": 4036, "intrinsic": 74296, "floor": 154240, "execution": 265109 },
-        "bsc": { "gasUsed": 339424, "calldataBytes": 4036, "intrinsic": 74284, "floor": 154210, "execution": 265140 }
+        "ethereum": { "gasUsed": 339359, "calldataBytes": 4036, "intrinsic": 74272, "floor": 154180, "execution": 265087 },
+        "bsc": { "gasUsed": 339378, "calldataBytes": 4036, "intrinsic": 74260, "floor": 154150, "execution": 265118 }
       },
       "voidExpired inline, n = 4 (new X; used bitmap word)": {
-        "ethereum": { "gasUsed": 275939, "calldataBytes": 1860, "intrinsic": 39672, "floor": 67680, "execution": 236267 },
-        "bsc": { "gasUsed": 275970, "calldataBytes": 1860, "intrinsic": 39672, "floor": 67680, "execution": 236298 }
+        "ethereum": { "gasUsed": 275917, "calldataBytes": 1860, "intrinsic": 39672, "floor": 67680, "execution": 236245 },
+        "bsc": { "gasUsed": 275912, "calldataBytes": 1860, "intrinsic": 39636, "floor": 67590, "execution": 236276 }
       },
       "voidExpired inline, n = 7 (new X; used bitmap word)": {
-        "ethereum": { "gasUsed": 283081, "calldataBytes": 2116, "intrinsic": 43588, "floor": 77470, "execution": 239493 },
-        "bsc": { "gasUsed": 283088, "calldataBytes": 2116, "intrinsic": 43564, "floor": 77410, "execution": 239524 }
+        "ethereum": { "gasUsed": 283047, "calldataBytes": 2116, "intrinsic": 43576, "floor": 77440, "execution": 239471 },
+        "bsc": { "gasUsed": 283102, "calldataBytes": 2116, "intrinsic": 43600, "floor": 77500, "execution": 239502 }
       },
       "voidExpiredFromCheckpoint (1-leaf block; used bitmap word)": {
         "ethereum": { "gasUsed": 58395, "calldataBytes": 932, "intrinsic": 28328, "floor": 39320, "execution": 30067 },
-        "bsc": { "gasUsed": 58426, "calldataBytes": 932, "intrinsic": 28328, "floor": 39320, "execution": 30098 }
+        "bsc": { "gasUsed": 58390, "calldataBytes": 932, "intrinsic": 28292, "floor": 39230, "execution": 30098 }
       },
       "voidExpiredFromCheckpoint (512-leaf block through a 32-sibling history path; new bitmap word)": {
         "ethereum": { "gasUsed": 118687, "calldataBytes": 2244, "intrinsic": 48864, "floor": 90660, "execution": 69823 },

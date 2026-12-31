@@ -329,6 +329,8 @@ fn startup_history_retains_original_cold_kura_refusal_and_exact_retry() {
             19,
         )
     };
+    // The kept certificate would answer first. This test is about the ordinary body read.
+    kura.set_certificate_for_tests(2, None);
     kura.block_data.lock()[1].1 = None;
     assert!(kura.block_data.lock().cached_body(1).is_none());
     let bytes_read = kura.canonical_body_bytes_read_for_test();

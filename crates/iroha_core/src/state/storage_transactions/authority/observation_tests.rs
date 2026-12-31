@@ -16,11 +16,8 @@ fn native_reader_refusal_keeps_its_exact_source_and_releases_membership_writer()
     let storage = TransactionsStorage::new();
     let mut release_registration_0 =
         crate::unit_test_support::release_registration(&storage.budget);
-    let native = storage
-        .blocks
-        .try_write_admitted(|demand| history::admit(&storage.budget, demand))
-        .expect("original funded native history writer");
-    let prepared = native.prepare_commit();
+    // A publication holds this lock while it replaces the generation.
+    let prepared = storage.blocks.hold_reader();
     let reader_wait = storage.blocks.observe_reader_release();
     let writer_wait = storage.released.observe();
     let refusal = storage

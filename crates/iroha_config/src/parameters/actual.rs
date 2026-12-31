@@ -2990,6 +2990,34 @@ pub struct Queue {
     pub expired_cull_batch: NonZeroUsize,
     /// Node-local bounds of the partition of signerless anonymous ballots.
     pub anonymous_ballots: QueueAnonymousBallots,
+    /// Node-local pacing of fee-exempt SCCP proof checks.
+    pub sccp_proofs: QueueSccpProofs,
+}
+/// Node-local pacing of the proof checks that fee-exempt SCCP transactions cause at admission
+/// (`[queue.sccp_proofs]`, `specs/sccp.md` §4.19).
+///
+/// Every submission source has its own allowance: a client address, a gossiping or forwarding
+/// peer. It delays a submission and never decides whether a proof or a block is valid. A
+/// transaction that pays the ordinary fee, and this node's own keeper, are not paced.
+///
+/// Work is counted in Ethereum light-client updates, the dearest single check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueueSccpProofs {
+    /// Most sources tracked at once; the least recently seen one is forgotten first.
+    pub tracked_sources: NonZeroUsize,
+    /// Work one source may cause per second.
+    pub verification_rate_per_sec: NonZeroU32,
+    /// Work an idle source may cause at once.
+    pub verification_burst: NonZeroU32,
+}
+impl Default for QueueSccpProofs {
+    fn default() -> Self {
+        Self {
+            tracked_sources: super::defaults::queue::SCCP_PROOF_TRACKED_SOURCES,
+            verification_rate_per_sec: super::defaults::queue::SCCP_PROOF_VERIFICATION_RATE_PER_SEC,
+            verification_burst: super::defaults::queue::SCCP_PROOF_VERIFICATION_BURST,
+        }
+    }
 }
 /// Node-local bounds of the queue's partition of signerless anonymous ballots
 /// (`[queue.anonymous_ballots]`).
@@ -6305,13 +6333,17 @@ pub struct Kura {
     pub native_context_archive_max_bytes: NonZeroUsize,
     /// Number of recent blocks kept in memory.
     pub blocks_in_memory: NonZeroUsize,
+    /// Total bytes charged for the decoded blocks kept in memory, beside the count.
+    /// This limit never evicts genesis or the two newest blocks.
+    pub resident_block_bytes: Bytes,
     /// Total fixed native history-checkpoint slots; Core admits their checked complete layout.
     pub history_checkpoint_cache_capacity: NonZeroUsize,
     /// Finite requested-allocation limit for State's shared block-hash generations.
     /// Includes unpublished successors and generations retained by readers.
     pub block_hash_history_bytes: Bytes,
-    /// Finite requested-allocation limit for State's transaction-membership generations.
-    /// Includes unpublished successors and generations retained by readers.
+    /// Finite requested-allocation limit for State's transaction-membership history, which
+    /// keeps 32 to 36 bytes for each committed hash. Includes unpublished successors,
+    /// generations retained by readers and the output of one background merge.
     pub transaction_history_bytes: Bytes,
     /// Finite physical and requested-allocation limits for the retained membership segment.
     pub membership_storage: KuraMembershipStoragePolicy,
@@ -6392,6 +6424,7 @@ impl_default!(Queue => {
             expired_cull_interval: defaults::queue::EXPIRED_CULL_INTERVAL,
             expired_cull_batch: defaults::queue::EXPIRED_CULL_BATCH,
             anonymous_ballots: QueueAnonymousBallots::default(),
+            sccp_proofs: QueueSccpProofs::default(),
         }
 });
 /// Node role in consensus participation.

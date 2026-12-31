@@ -13,8 +13,8 @@ use crate::light_client::{
 };
 use iroha_data_model::bridge::SccpNetworkV1;
 use iroha_data_model::sccp::light_client::{
-    SCCP_LC_BOOTSTRAP_MAX_BYTES_V1, SccpLcFreezeReasonV1, SccpLcInitExpectationV1, SccpLcPointV1,
-    SccpLightClientParamsV1, SccpLightClientV1,
+    SCCP_LC_BOOTSTRAP_MAX_BYTES_V1, SccpLcFreezeReasonV1, SccpLcHeadV1, SccpLcInitExpectationV1,
+    SccpLcPointV1, SccpLightClientParamsV1, SccpLightClientV1,
 };
 
 /// Verified initialization metadata and the original owner of its retained set bytes.
@@ -198,16 +198,7 @@ impl<'a> PreparedLcEvidencePairV1<'a> {
     /// # Errors
     /// Rejects an unrepresentable counter sum before verifier execution.
     pub fn work(&self) -> Result<SccpVerifierWorkV1, SccpLcAttemptErrorV1> {
-        let one = |frame: &PreparedLcFrameV1<SccpLcEvidenceV1>| {
-            match frame.get() {
-                SccpLcEvidenceV1::Ethereum(value) => ethereum::evidence_work(value),
-                SccpLcEvidenceV1::Bsc(value) => bsc::evidence_work(value),
-                SccpLcEvidenceV1::Ton(value) | SccpLcEvidenceV1::TonTestnet(value) => {
-                    ton::evidence_work(value)
-                }
-            }
-            .with_frame_bytes(frame.encoded_len)
-        };
+        let one = |frame: &PreparedLcFrameV1<SccpLcEvidenceV1>| frame.value.work(frame.encoded_len);
         one(&self.first)
             .checked_add(&one(&self.second))
             .ok_or_else(|| SccpLcError::MalformedFrame("evidence work overflows").into())
@@ -281,20 +272,24 @@ impl PreparedLcFrameV1<SccpLcAdvanceV1> {
     /// totals against the committed policy before invoking [`Self::verify_advance`].
     #[must_use]
     pub fn work(&self) -> SccpVerifierWorkV1 {
+        self.value.work(self.encoded_len)
+    }
+
+    /// Whether the frame claims to move `head`, read from its own, unverified contents.
+    ///
+    /// Every advance that moves `head` claims to, so admission can refuse one that does not
+    /// before any signature check. A claim proves nothing: [`Self::verify_advance`] decides.
+    /// A `Backfill` never moves the head.
+    #[must_use]
+    pub fn claims_progress(&self, profiles: &SccpChainProfilesV1, head: &SccpLcHeadV1) -> bool {
         match self.get() {
-            SccpLcAdvanceV1::Ethereum(value) => ethereum::advance_work(value),
-            SccpLcAdvanceV1::Bsc(value) => bsc::advance_work(value),
+            SccpLcAdvanceV1::Ethereum(value) => ethereum::claims_progress(value, head),
+            SccpLcAdvanceV1::Bsc(value) => bsc::claims_progress(&profiles.bsc, value, head),
             SccpLcAdvanceV1::Ton(value) | SccpLcAdvanceV1::TonTestnet(value) => {
-                ton::advance_work(value)
+                ton::claims_progress(value, head)
             }
-            SccpLcAdvanceV1::Backfill {
-                segment: SccpLcSegmentV1::Ethereum(value),
-            } => ethereum::segment_work(value),
-            SccpLcAdvanceV1::Backfill {
-                segment: SccpLcSegmentV1::Bsc(value),
-            } => bsc::segment_work(value),
+            SccpLcAdvanceV1::Backfill { .. } => false,
         }
-        .with_frame_bytes(self.encoded_len)
     }
 
     /// Verify against the borrowed original state/overlay and retain every output in this
@@ -408,14 +403,7 @@ impl PreparedLcFrameV1<SccpSourceProofV1> {
     /// Exact work categories for reserving committed transaction and block policy totals.
     #[must_use]
     pub fn work(&self) -> SccpVerifierWorkV1 {
-        match self.get() {
-            SccpSourceProofV1::Ethereum(value) => ethereum::proof_work(value),
-            SccpSourceProofV1::Bsc(value) => bsc::proof_work(value),
-            SccpSourceProofV1::Ton(value) | SccpSourceProofV1::TonTestnet(value) => {
-                ton::proof_work(value)
-            }
-        }
-        .with_frame_bytes(self.encoded_len)
+        self.value.work(self.encoded_len)
     }
 
     /// Verify a proof of `route` against its immutable source/overlay with scratch and outputs

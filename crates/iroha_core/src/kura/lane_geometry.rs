@@ -856,19 +856,11 @@ fn preflight_empty_block_store_without_marker(
                 }
             }
             name if name == count_temp_name => {
-                let bytes =
-                    read_preflight_file_bounded(&path, MAX_BLOCK_STORE_COMMIT_MARKER_BYTES)?;
-                let marker = norito::decode_from_bytes::<BlockStoreCommitMarker>(&bytes)
-                    .map_err(Error::NoritoFrame)?;
-                if marker.version != BlockStoreCommitMarker::VERSION || marker.count != 0 {
-                    return Err(Error::IO(
-                        std::io::Error::new(
-                            ErrorKind::InvalidData,
-                            "unbound configured primary block-store temp marker is not empty",
-                        ),
-                        path,
-                    ));
-                }
+                // An interrupted creation of the marker leaves an empty, a partial or a complete
+                // file here. Only its rename gives it authority, so its bytes say nothing about
+                // this store, and opening the store removes it. It only has to be the bounded
+                // single-link regular file that the store itself would remove.
+                BlockStore::read_bounded_commit_marker_bytes(&path)?;
             }
             name if name == lane_marker_temp_name => {
                 let expected = expected_marker.ok_or_else(|| {

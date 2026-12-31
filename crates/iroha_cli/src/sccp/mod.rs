@@ -59,6 +59,8 @@ use iroha::{
     data_model::{
         bridge::SccpNetworkV1,
         isi::{InstructionBox, sccp::RecordSccpMessage},
+        parameter::Parameters,
+        prelude::FindParameters,
         sccp::{
             light_client::{SccpLcCheckpointV1, SccpLcConsensusSetV1, SccpLightClientV1},
             params::SCCP_DEFAULT_INCLUSION_MARGIN_MS_V1,
@@ -1369,6 +1371,8 @@ fn claim<C: RunContext>(context: &mut C, args: &ClaimArgs) -> Result<()> {
             payload,
             evidence,
         )?;
+        let limits: Parameters = client.client().query_single(FindParameters)?;
+        recipient_claim::require_block_room(&instructions, &limits)?;
         flows::taira(
             context,
             &original,

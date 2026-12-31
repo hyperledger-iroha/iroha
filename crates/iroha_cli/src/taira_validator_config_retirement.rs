@@ -1,5 +1,9 @@
 //! Exact configuration migrations for the root-owned routine Taira updater.
 //!
+//! The operator may provision `/srv/taira/ram-lfe-programs.toml`, the complete `torii.ram_lfe` table.
+//! Preparation retains one copy beside each original config, so later checks reproduce the exact
+//! projection without reading the provisioned file again.
+//!
 //! Preparation never replaces a live config. Each stopped install is one atomic sibling rename;
 //! a retained original permits explicit pre-start recovery after a partial cohort install. A
 //! start-intent permanently closes restore authority. No legacy node schema is reintroduced.
@@ -21,6 +25,9 @@ const PREPARED: &str = "config-retirement-prepared.json";
 const INSTALLED: &str = "config-retirement-installed.json";
 #[cfg(target_os = "linux")]
 const RESTORED: &str = "config-retirement-restored.json";
+/// Optional root-private resolver table: one `programs` array and nothing else.
+#[cfg(target_os = "linux")]
+const RAM_LFE_PROGRAMS: &str = "/srv/taira/ram-lfe-programs.toml";
 
 /// Native configuration retirement without loading client credentials.
 #[derive(Debug, clap::Args)]
@@ -177,9 +184,65 @@ fn expand_base_storage(table: &mut toml::Table) -> Result<bool> {
     Ok(true)
 }
 
-/// Project the known retired settings without changing any other TOML value.
+/// Select the complete provisioned resolver table. An empty program list removes it.
 #[cfg(any(target_os = "linux", test))]
-fn project(bytes: &[u8]) -> Result<(Zeroizing<Vec<u8>>, bool)> {
+fn select_ram_lfe(config: &mut toml::Table, input: &[u8]) -> Result<bool> {
+    ensure!(
+        !input.is_empty() && input.len() as u64 <= LIMIT,
+        "RAM-LFE program input bound differs"
+    );
+    let mut selected: toml::Table = toml::from_str(
+        std::str::from_utf8(input).map_err(|_| eyre!("RAM-LFE program input is not UTF-8"))?,
+    )
+    .map_err(|_| eyre!("RAM-LFE program input is not TOML"))?;
+    let result = (|| {
+        let programs = match selected.get("programs").and_then(toml::Value::as_array) {
+            Some(programs) if selected.len() == 1 => programs,
+            _ => {
+                return Err(eyre!(
+                    "RAM-LFE program input requires only a programs array"
+                ));
+            }
+        };
+        ensure!(
+            programs.iter().all(toml::Value::is_table),
+            "RAM-LFE program input entry is not a table"
+        );
+        let vacant = programs.is_empty();
+        let torii = config
+            .get_mut("torii")
+            .and_then(toml::Value::as_table_mut)
+            .ok_or_else(|| eyre!("validator config lacks a torii table"))?;
+        let unchanged = match torii.get("ram_lfe") {
+            Some(current) => !vacant && current.as_table() == Some(&selected),
+            None => vacant,
+        };
+        if unchanged {
+            return Ok(false);
+        }
+        let previous = if vacant {
+            torii.remove("ram_lfe")
+        } else {
+            torii.insert(
+                "ram_lfe".into(),
+                toml::Value::Table(std::mem::take(&mut selected)),
+            )
+        };
+        if let Some(value) = previous {
+            let mut replaced = toml::Table::new();
+            replaced.insert("replaced".into(), value);
+            crate::soracloud::zeroize_taira_toml_table(&mut replaced);
+        }
+        Ok(true)
+    })();
+    crate::soracloud::zeroize_taira_toml_table(&mut selected);
+    result
+}
+
+/// Project the known retired settings and select a provisioned resolver table. Every other TOML
+/// value is preserved exactly.
+#[cfg(any(target_os = "linux", test))]
+fn project(bytes: &[u8], ram_lfe: Option<&[u8]>) -> Result<(Zeroizing<Vec<u8>>, bool)> {
     ensure!(
         !bytes.is_empty() && bytes.len() as u64 <= LIMIT,
         "config retirement input bound differs"
@@ -193,7 +256,7 @@ fn project(bytes: &[u8]) -> Result<(Zeroizing<Vec<u8>>, bool)> {
             !table.contains_key("extends") && !table.contains_key("profile"),
             "config retirement forbids inherited configuration"
         );
-        let mut changed = match table.get_mut("zk") {
+        let mut retired = match table.get_mut("zk") {
             Some(value) => {
                 let zk = value
                     .as_table_mut()
@@ -228,10 +291,15 @@ fn project(bytes: &[u8]) -> Result<(Zeroizing<Vec<u8>>, bool)> {
                     "retired soracloud_runtime.egress differs from the Taira defaults"
                 );
                 runtime.remove("egress");
-                changed = true;
+                retired = true;
             }
         }
-        changed |= expand_base_storage(&mut table)?;
+        retired |= expand_base_storage(&mut table)?;
+        let selected = match ram_lfe {
+            Some(input) => select_ram_lfe(&mut table, input)?,
+            None => false,
+        };
+        let changed = retired || selected;
         let output = if changed {
             let rendered = Zeroizing::new(
                 toml::to_string(&table).map_err(|_| eyre!("cannot encode retired config"))?,
@@ -324,6 +392,27 @@ fn private_bytes(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     )?);
     stamp(path)?;
     Ok(bytes)
+}
+
+/// Read an optional root-private input. Only an absent file counts as not provisioned.
+#[cfg(target_os = "linux")]
+fn optional_private_bytes(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+        Ok(_) => private_bytes(path).map(Some),
+    }
+}
+
+/// Name this operation's retained resolver input beside its retained original config.
+#[cfg(any(target_os = "linux", test))]
+fn retained_ram_lfe(original: &Path) -> Result<PathBuf> {
+    let name = original
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .and_then(|name| name.strip_suffix(".retirement-original"))
+        .ok_or_else(|| eyre!("retirement original path differs"))?;
+    Ok(original.with_file_name(format!("{name}.retirement-ram-lfe")))
 }
 
 #[cfg(target_os = "linux")]
@@ -531,18 +620,24 @@ fn run(action: Action, request: &maintenance::MaintenanceRequest) -> Result<json
     }
     let mut result_rows = Vec::new();
     if action == Action::Prepare {
+        // One read selects the same resolver table for the whole cohort.
+        let ram_lfe = optional_private_bytes(Path::new(RAM_LFE_PROGRAMS))?;
         for role in super::super::VALIDATOR_SLUGS {
             check()?;
             let (path, staged, original) = config_paths(&plan, role)?;
             let before = stamp(&path)?;
             let input = private_bytes(&path)?;
-            let (output, changed) = project(&input)?;
+            let (output, changed) =
+                project(&input, ram_lfe.as_ref().map(|bytes| bytes.as_slice()))?;
             validate_config(&output, &path)?;
             ensure!(
                 stamp(&path)? == before,
                 "retirement source changed during preparation"
             );
             write_private(&original, &input)?;
+            if let Some(bytes) = &ram_lfe {
+                write_private(&retained_ram_lfe(&original)?, bytes)?;
+            }
             write_private(&staged, &output)?;
             ensure!(
                 stamp(&path)? == before,
@@ -704,12 +799,14 @@ fn validate_private_relation(
     require_installed: bool,
     restored: Option<&json::Value>,
 ) -> Result<()> {
-    let original = private_bytes(Path::new(text(row, "original_path")?))?;
+    let original_path = Path::new(text(row, "original_path")?);
+    let original = private_bytes(original_path)?;
+    let ram_lfe = optional_private_bytes(&retained_ram_lfe(original_path)?)?;
     ensure!(
         sha256_hex(&original) == text(row, "source_sha256")?,
         "retirement original digest differs"
     );
-    let (projected, changed) = project(&original)?;
+    let (projected, changed) = project(&original, ram_lfe.as_ref().map(|bytes| bytes.as_slice()))?;
     ensure!(
         Some(changed) == field(row, "changed")?.as_bool()
             && sha256_hex(&projected) == text(row, "output_sha256")?,

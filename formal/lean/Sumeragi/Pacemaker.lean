@@ -6,6 +6,59 @@ term. Starting with denominator 1, at most 128 powers of two fit in u128. -/
 
 namespace Sumeragi.Pacemaker
 
+/-- §9.1 view-zero delay in milliseconds. Each absent leader sample is filled
+with the local acceptance-to-commit estimate before applying this formula. -/
+def proposalDelay (cadence a b c : Nat) : Nat :=
+  cadence - max (min a b) (min (max a b) c)
+
+/-- Even an arbitrary history stays inside the retry allowance of §9.4.
+The build and the view timeout retain their separate deadlines. -/
+theorem proposalDelay_le_retry (cadence retry a b c : Nat) (valid : cadence ≤ retry) :
+    proposalDelay cadence a b c ≤ retry :=
+  Nat.le_trans (Nat.sub_le _ _) valid
+
+/-- A single outlier cannot move the estimate outside the other two samples. -/
+theorem proposalDelay_between (cadence a b c : Nat) :
+    cadence - max a b ≤ proposalDelay cadence a b c ∧
+    proposalDelay cadence a b c ≤ cadence - min a b := by
+  unfold proposalDelay
+  have lower := Nat.le_max_left (min a b) (min (max a b) c)
+  have upper : max (min a b) (min (max a b) c) ≤ max a b :=
+    Nat.max_le.mpr ⟨Nat.le_trans (Nat.min_le_left ..) (Nat.le_max_left ..), Nat.min_le_left ..⟩
+  omega
+
+/-- If the two newest leader turns measured this same service time and it
+fits, waiting plus service is exactly the cadence, for any older sample. -/
+theorem proposalDelay_fits (cadence service old : Nat) (fits : service ≤ cadence) :
+    proposalDelay cadence service service old + service = cadence := by
+  unfold proposalDelay
+  rw [Nat.min_eq_left (Nat.le_refl service), Nat.max_eq_left (Nat.le_refl service),
+      Nat.max_eq_left (Nat.min_le_left service old), Nat.sub_add_cancel fits]
+
+/-- §9.1 start of the view-zero build with a known clock floor: `lead` ahead of
+the floor, inside one cadence of the height entry. -/
+def aimedStart (enter floor lead cadence : Nat) : Nat :=
+  max enter (min (floor - lead) (enter + cadence))
+
+/-- No floor and no history move the build out of the window that an unaimed
+build already has. The retry allowance of §9.4 therefore covers both. -/
+theorem aimedStart_window (enter floor lead cadence : Nat) :
+    enter ≤ aimedStart enter floor lead cadence ∧
+    aimedStart enter floor lead cadence ≤ enter + cadence := by
+  unfold aimedStart
+  exact ⟨Nat.le_max_left ..,
+    Nat.max_le.mpr ⟨Nat.le_add_right .., Nat.min_le_right ..⟩⟩
+
+/-- A build that takes at most `lead` is ready at its floor whenever the height
+is entered at least `lead` ahead of it. -/
+theorem aimedStart_ready (enter floor lead cadence build : Nat)
+    (early : enter + lead ≤ floor) (fits : build ≤ lead) :
+    aimedStart enter floor lead cadence + build ≤ floor := by
+  have start : aimedStart enter floor lead cadence ≤ floor - lead := by
+    unfold aimedStart
+    exact Nat.max_le.mpr ⟨Nat.le_sub_of_add_le early, Nat.min_le_left ..⟩
+  omega
+
 /-- Strictly uncapped terms of the exact rational progression. Stop before the
 next numerator or denominator would overflow. Division occurs only on emission. -/
 def belowCap (cap : Nat) : Nat → Nat → Nat → List Nat

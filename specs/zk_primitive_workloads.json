@@ -59,6 +59,10 @@
      "symbol": "type Blake2b256 = Blake2b<U32>;"
     },
     {
+     "path": "crates/iroha_crypto/src/hash/vector.rs",
+     "symbol": "const IV: [u64; 8] = ["
+    },
+    {
      "path": "crates/iroha_plonk/src/transcript/blake2b.rs",
      "symbol": "pub const PERSONALIZATION: &[u8; 16] = b\"Halo2-Transcript\";"
     }
@@ -5169,6 +5173,7 @@
    "crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness.rs": ["iroha-hash"],
    "crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness/bundle_staging.rs": ["iroha-hash", "poseidon"],
    "crates/iroha_core/src/state/fastpq_quantity_capture/ordered.rs": ["iroha-hash"],
+   "crates/iroha_core/src/state/fastpq_quantity_capture/source_census.rs": ["iroha-hash"],
    "crates/iroha_core/src/state/fastpq_quantity_capture_tests.rs": ["iroha-hash"],
    "crates/iroha_core/src/state/fastpq_quantity_capture_witness_tests.rs": ["iroha-hash"],
    "crates/iroha_core/src/state/fastpq_quantity_domain_tests.rs": ["iroha-hash"],
@@ -5185,11 +5190,14 @@
    "crates/iroha_core/src/state/fastpq_source_inventory/public_seal.rs": ["iroha-hash", "poseidon"],
    "crates/iroha_core/src/state/fastpq_source_inventory/public_seal/tests.rs": ["iroha-hash", "poseidon"],
    "crates/iroha_core/src/state/fastpq_source_inventory/recorder_isolation_tests.rs": ["iroha-hash", "poseidon"],
+   "crates/iroha_core/src/state/fastpq_source_inventory/staged_transcripts.rs": ["iroha-hash"],
+   "crates/iroha_core/src/state/fastpq_source_inventory/staged_transcripts/tests.rs": ["iroha-hash", "poseidon"],
    "crates/iroha_core/src/state/fastpq_source_inventory/statement_reservation/tests.rs": ["iroha-hash"],
    "crates/iroha_core/src/state/fastpq_source_inventory/tests.rs": ["iroha-hash", "poseidon"],
    "crates/iroha_core/src/state/fastpq_time_identity_tests.rs": ["iroha-hash"],
    "crates/iroha_core/src/state/output_network_axt.rs": ["iroha-hash", "poseidon"],
    "crates/iroha_core/src/state/output_network_source_tail_tests.rs": ["poseidon"],
+   "crates/iroha_core/src/state/output_payment_run.rs": ["iroha-hash", "poseidon"],
    "crates/iroha_core/src/state/prepared_transfer_transcript.rs": ["poseidon"],
    "crates/iroha_core/src/state/prepared_transfer_transcript/tests.rs": ["iroha-hash", "poseidon"],
    "crates/iroha_core/src/state/privacy_transaction_intent.rs": ["iroha-hash"],
@@ -5668,6 +5676,9 @@
    "crates/iroha_crypto/src/fhe_bfv/tests/release_audit/signoff_authority.rs": ["iroha-hash"],
    "crates/iroha_crypto/src/fhe_bfv/tests/release_audit/signoff_codec.rs": ["iroha-hash"],
    "crates/iroha_crypto/src/hash.rs": ["blake2b", "blake3", "iroha-hash", "keccak", "sha2-256"],
+   "crates/iroha_crypto/src/hash/lane_tests.rs": ["blake2b", "iroha-hash"],
+   "crates/iroha_crypto/src/hash/lanes.rs": ["blake2b"],
+   "crates/iroha_crypto/src/hash/vector.rs": ["blake2b"],
    "crates/iroha_crypto/src/hash_native_candidate_tests.rs": ["blake2b", "blake3", "digest384", "iroha-hash", "poseidon", "sha3", "shake"],
    "crates/iroha_crypto/src/hybrid.rs": ["hkdf", "sha3"],
    "crates/iroha_crypto/src/hybrid/fixed_owner_tests.rs": ["hkdf", "sha3"],
@@ -5680,6 +5691,8 @@
    "crates/iroha_crypto/src/mac.rs": ["hkdf", "hmac", "sha2-256"],
    "crates/iroha_crypto/src/merkle.rs": ["blake2b", "iroha-hash", "sha2-256"],
    "crates/iroha_crypto/src/merkle/application_allocation.rs": ["iroha-hash"],
+   "crates/iroha_crypto/src/merkle/batch.rs": ["iroha-hash"],
+   "crates/iroha_crypto/src/merkle/batch_tests.rs": ["iroha-hash"],
    "crates/iroha_crypto/src/merkle/borrowed_serialization_tests.rs": ["iroha-hash", "sha2-256"],
    "crates/iroha_crypto/src/merkle/checked_json_cleanup_tests.rs": ["iroha-hash"],
    "crates/iroha_crypto/src/merkle/prepared.rs": ["iroha-hash", "sha2-256"],
@@ -5811,6 +5824,9 @@
    "crates/iroha_data_model/src/block/header/inline_child.rs": ["pedersen", "poseidon"],
    "crates/iroha_data_model/src/block/header/inline_child/tests.rs": ["iroha-hash", "pedersen", "poseidon"],
    "crates/iroha_data_model/src/block/nexus_fee_receipt.rs": ["iroha-hash", "poseidon"],
+   "crates/iroha_data_model/src/block/output_proposal.rs": ["iroha-hash", "poseidon"],
+   "crates/iroha_data_model/src/block/stored_result.rs": ["poseidon"],
+   "crates/iroha_data_model/src/block/stored_result/tests.rs": ["iroha-hash", "poseidon"],
    "crates/iroha_data_model/src/block/tests.rs": ["blake3", "iroha-hash", "pedersen", "poseidon"],
    "crates/iroha_data_model/src/concrete_identity_tests.rs": ["iroha-hash", "pedersen", "poseidon", "sha2-256"],
    "crates/iroha_data_model/src/confidential.rs": ["pedersen", "poseidon"],

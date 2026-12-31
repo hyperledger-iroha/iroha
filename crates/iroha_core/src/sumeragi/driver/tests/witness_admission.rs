@@ -508,7 +508,17 @@ fn admitted_ingress_eviction_refunds_only_after_pending_and_ingress_mutexes_rele
     });
     let mut second = first.clone();
     let pending = first.clone();
+    let filler = first.clone();
     assert!(handle.deliver_message(peer.clone(), first));
+    // Rows share one bulk slot. These rows own no bytes of the pool and fill the slot, so
+    // the next row displaces the oldest one.
+    let fill_slot = || {
+        let mut queue = handle.shared.ingress.lock();
+        for _ in 1..ingress::ROWS_PER_SLOT {
+            queue.push(peer.clone(), filler.clone(), TrafficClass::Bulk);
+        }
+    };
+    fill_slot();
     second.admit_owned_bytes(&budget).unwrap();
     let occupied = budget
         .try_reserve_bytes(budget.limit_bytes() - budget.reserved_bytes())
@@ -555,9 +565,15 @@ fn admitted_ingress_eviction_refunds_only_after_pending_and_ingress_mutexes_rele
         );
     }
     {
-        let ingress = handle.shared.ingress.lock();
-        assert_eq!(ingress.len(), 1);
+        let mut queue = handle.shared.ingress.lock();
+        assert_eq!(queue.len(), ingress::ROWS_PER_SLOT);
+        // Serve the rows without an owner, so that the second row is the oldest.
+        for _ in 1..ingress::ROWS_PER_SLOT {
+            assert!(queue.pop().is_some());
+        }
+        assert_eq!(queue.len(), 1);
     }
+    fill_slot();
     registration.cancel();
     let observe = || {
         let AllocationRefusal::Capacity { release, .. } =

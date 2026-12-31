@@ -29,7 +29,7 @@ use crate::{
 };
 use iroha_model_base::topology::{DataSpaceId, LaneId};
 use iroha_primitives::numeric::Quantity;
-use std::num::NonZeroU64;
+use std::{collections::BTreeMap, num::NonZeroU64};
 
 fn anonymous_input() -> TransactionEntrypoint {
     TransactionEntrypoint::AnonymousBallot(

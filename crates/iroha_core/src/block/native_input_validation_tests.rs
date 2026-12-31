@@ -57,6 +57,7 @@ fn native_validation_rejects_replayed_sealed_signed_identity_from_actual_history
             &prepared,
             transactions,
             &ValidBlock::inputs_checked_for_test(&proposal),
+            None,
         );
         assert!(signed_heights[0].is_some());
         assert!(carrier_heights[0].is_none());
@@ -67,6 +68,138 @@ fn native_validation_rejects_replayed_sealed_signed_identity_from_actual_history
         BlockValidationError::HasCommittedTransactions
     ));
     assert_eq!(fixture.chain.state().view().height(), 3);
+}
+
+/// Enough identities that a real pool divides the lookup, from every input shape.
+#[test]
+fn committed_heights_of_every_input_shape_are_the_same_through_a_real_pool() {
+    use iroha_data_model::governance::anonymous_ballot::{
+        AdmissionNonceV1, AdmissionStampV1, AnonymousBallotEnvelopeV1, AnonymousBallotV1,
+        BallotChoiceV1, BallotProofBytesV1, BallotScopeV1, CanonicalAnonymousBallotEnvelopeV1,
+        NullifierV1, ProofProfileIdV1, VoteAuthorizationV1,
+    };
+
+    let fixture = NativeValidationFixture::new();
+    let network = fixture.chain.network_id();
+    let authority = AccountId::new(fixture.user.public_key().clone());
+    let mut builder = iroha_data_model::block::builder::BlockBuilder::new(
+        iroha_data_model::block::BlockHeader::new(
+            std::num::NonZeroU64::new(4).unwrap(),
+            None,
+            None,
+            4_000,
+            0,
+        ),
+    );
+    for index in 0..320_u64 {
+        let (
+            TransactionEntrypoint::SealedCommitment(commitment),
+            TransactionEntrypoint::SealedReveal(reveal),
+        ) = crate::block::tests::sealed_set_key_entrypoints(
+            network,
+            &authority,
+            &fixture.user,
+            1,
+            9,
+            Name::from_str(&format!("pool_lookup_{index}")).unwrap(),
+        )
+        else {
+            unreachable!()
+        };
+        builder.push_transaction(fixture.transaction(2_001 + index, None));
+        builder.push_sealed_transaction_commitment(commitment);
+        builder.push_sealed_transaction_reveal(reveal);
+        if index % 5 == 0 {
+            // Structural input only; nothing here judges the large proof.
+            let mut nullifier = [0; 128];
+            nullifier[..8].copy_from_slice(&index.to_le_bytes());
+            let envelope = AnonymousBallotEnvelopeV1 {
+                network_id: network,
+                ballot: AnonymousBallotV1 {
+                    scope: BallotScopeV1::new([0x44; 64]),
+                    vote: BallotChoiceV1::Aye,
+                    nullifier: NullifierV1::new(nullifier),
+                    auth_v: VoteAuthorizationV1::new([0x55; 64]),
+                    profile_id: ProofProfileIdV1::V1,
+                    stamp: AdmissionStampV1 {
+                        nonce: AdmissionNonceV1::new([0x66; 32]),
+                    },
+                    proof: BallotProofBytesV1::new(vec![0x6b; BallotProofBytesV1::LENGTH]).unwrap(),
+                },
+            };
+            builder.push_anonymous_ballot(
+                CanonicalAnonymousBallotEnvelopeV1::from_envelope(&envelope).unwrap(),
+            );
+        }
+    }
+    let block = builder.build_with_signature(0, fixture.user.private_key());
+
+    let signed_identity = |entry: &TransactionEntrypoint| match entry {
+        TransactionEntrypoint::External(signed) => Some(signed.hash_as_entrypoint()),
+        TransactionEntrypoint::SealedReveal(reveal) => {
+            Some(reveal.signed_transaction().hash_as_entrypoint())
+        }
+        TransactionEntrypoint::SealedCommitment(_) | TransactionEntrypoint::AnonymousBallot(_) => {
+            None
+        }
+    };
+    let entries = block.external_entrypoints_slice();
+    let carriers: Vec<_> = entries.iter().map(TransactionEntrypoint::hash).collect();
+    let signed: Vec<_> = entries.iter().filter_map(signed_identity).collect();
+    let identities: BTreeSet<_> = carriers.iter().chain(&signed).copied().collect();
+    assert_eq!(identities.len(), 4 * 320 + 64);
+
+    // Three committed heights, the last one still the tip, and two absent fifths.
+    let storage = crate::state::storage_transactions::TransactionsStorage::new();
+    let mut committed = std::collections::BTreeMap::new();
+    for height in 1..=3 {
+        let at = std::num::NonZeroUsize::new(height).unwrap();
+        let keys: BTreeSet<_> = identities.iter().skip(height).step_by(5).copied().collect();
+        committed.extend(keys.iter().map(|key| (*key, at)));
+        let mut history = storage.block();
+        history.insert_block(keys, at);
+        history.commit().unwrap();
+    }
+    let expect = |keys: &[HashOf<TransactionEntrypoint>]| -> Vec<_> {
+        keys.iter().map(|key| committed.get(key).copied()).collect()
+    };
+    let expected = (expect(&signed), expect(&carriers));
+    let shape = |entry: &TransactionEntrypoint| match entry {
+        TransactionEntrypoint::External(_) => 0,
+        TransactionEntrypoint::SealedCommitment(_) => 1,
+        TransactionEntrypoint::SealedReveal(_) => 2,
+        TransactionEntrypoint::AnonymousBallot(_) => 3,
+    };
+    for wanted in 0..4 {
+        let heights: BTreeSet<_> = entries
+            .iter()
+            .zip(&expected.1)
+            .filter(|(entry, _)| shape(entry) == wanted)
+            .map(|(_, height)| *height)
+            .collect();
+        assert_eq!(heights.len(), 4, "shape {wanted} has every answer");
+    }
+
+    let checked = ValidBlock::inputs_checked_for_test(&block);
+    let prepared =
+        ValidBlock::prepare_external_transactions(&block, None, None, Vec::new(), &checked);
+    let view = storage.view();
+    for threads in [None, Some(2), Some(5)] {
+        let pool = threads.map(|threads| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+        });
+        let found = ValidBlock::committed_transaction_heights(
+            &block,
+            &prepared,
+            &view,
+            &checked,
+            pool.as_ref(),
+        );
+        assert_eq!(found, expected, "{threads:?} threads");
+    }
 }
 
 #[test]

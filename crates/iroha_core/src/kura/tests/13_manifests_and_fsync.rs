@@ -754,6 +754,172 @@ fn commit_marker_ack_failure_with_new_readback_commits_append() {
         Some(block.hash())
     );
 }
+/// Every journal whose sync precedes the marker.
+const JOURNALS: [FsyncTarget; 3] = [FsyncTarget::Data, FsyncTarget::Hashes, FsyncTarget::Index];
+
+/// Require the refusal that poisons a node or stops an opening.
+#[track_caller]
+fn assert_unknown_state(result: Result<()>, context: &str) {
+    assert!(
+        matches!(&result, Err(Error::DaBlockRewriteCommitStateUnknown { .. })),
+        "{context}: {result:?}"
+    );
+}
+
+#[test]
+fn failed_journal_sync_never_publishes_from_the_same_store() {
+    let mut blocks = NativeBlocks::new();
+    let (first, second, third) = (blocks.next(), blocks.next(), blocks.next());
+    // The sync of an append, a forced flush, the flush before a rewrite of the same height, and
+    // the flush that republishes the marker before pruning.
+    for (target, caller) in JOURNALS
+        .into_iter()
+        .flat_map(|target| (0..4).map(move |caller| (target, caller)))
+    {
+        let context = format!("{target:?} caller {caller}");
+        let temp_dir = TempDir::new().unwrap();
+        let root = primary_blocks_dir(&temp_dir);
+        let mode = if caller == 0 {
+            FsyncMode::Always
+        } else {
+            FsyncMode::Batched
+        };
+        let mut store = BlockStore::with_fsync(&root, mode, Duration::from_secs(3600));
+        store.create_files_if_they_do_not_exist().unwrap();
+        store.append_block_to_chain(&first).unwrap();
+        store.flush_pending_fsync(true).unwrap();
+        let marker = fs::read(store.commit_marker_path()).unwrap();
+
+        store.fail_next_journal_sync = Some(target);
+        let appended = store.append_block_to_chain(&second);
+        let failed = if caller == 0 {
+            appended
+        } else {
+            appended.unwrap();
+            match caller {
+                1 => store.flush_pending_fsync(true),
+                2 => store.append_block_batch_at(1, std::slice::from_ref(&second), 0, None),
+                _ => store.prune(1),
+            }
+        };
+        assert_unknown_state(failed, &context);
+        assert!(store.fail_next_journal_sync.is_none(), "{context}");
+        assert!(store.commit_marker_pending.is_none(), "{context}");
+        assert!(!store.fsync_pending_for_tests(), "{context}");
+
+        // Every later sync would report success, also for pages that the failed one lost.
+        store.flush_pending_fsync(false).unwrap();
+        store.flush_pending_fsync(true).unwrap();
+        store
+            .append_block_batch_at(1, std::slice::from_ref(&second), 0, None)
+            .expect_err("a retried append is refused");
+        let next = store.append_block_to_chain(&third);
+        assert_unknown_state(
+            next.and_then(|()| store.flush_pending_fsync(true)),
+            &context,
+        );
+        assert_unknown_state(store.prune(1), &context);
+        assert_unknown_state(store.write_commit_marker(2), &context);
+        assert_unknown_state(store.prepare_strict_journals(true), &context);
+        assert_eq!(
+            fs::read(store.commit_marker_path()).unwrap(),
+            marker,
+            "{context}"
+        );
+        drop(store);
+
+        // An opening that prunes the unpublished block needs the same syncs, and refuses too.
+        let mut opening = BlockStore::new(&root);
+        opening.fail_next_journal_sync = Some(target);
+        assert_unknown_state(opening.prepare_strict_journals(true), &context);
+        drop(opening);
+
+        let mut reopened = BlockStore::with_fsync(&root, FsyncMode::Always, FSYNC_INTERVAL);
+        reopened.prepare_strict_journals(true).unwrap();
+        assert_eq!(reopened.commit_marker_count, 1, "{context}");
+        assert_eq!(reopened.read_index_count().unwrap(), 1, "{context}");
+        assert_eq!(reopened.read_block_hash(0).unwrap(), first.hash());
+        reopened.append_block_to_chain(&second).unwrap();
+        drop(reopened);
+        let mut last = BlockStore::new(&root);
+        last.prepare_strict_journals(true).unwrap();
+        assert_eq!(last.commit_marker_count, 2, "{context}");
+        assert_eq!(last.read_block_hash(1).unwrap(), second.hash());
+    }
+}
+
+#[test]
+fn failed_journal_sync_poisons_the_node_from_every_flush() {
+    let block = native_storage_frames(1).pop().unwrap();
+    // A block that the node stores, the periodic flush and the flush at shutdown.
+    for (target, caller) in JOURNALS
+        .into_iter()
+        .flat_map(|target| (0..3).map(move |caller| (target, caller)))
+    {
+        let context = format!("{target:?} caller {caller}");
+        let temp_dir = TempDir::new().unwrap();
+        let mut config = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
+        config.fsync_mode = FsyncMode::Batched;
+        config.fsync_interval = if caller == 1 {
+            Duration::from_millis(1)
+        } else {
+            Duration::from_secs(3600)
+        };
+        {
+            let (kura, _) =
+                test_kura_with_default_lane_markers(&config, &RuntimeLaneConfig::default());
+            let marker_path = kura.block_store.lock().commit_marker_path();
+            let marker = fs::read(&marker_path).unwrap();
+            let shutdown = ShutdownSignal::new();
+            if caller == 0 {
+                kura.block_store.lock().fail_next_journal_sync = Some(target);
+                assert_unknown_state(kura.store_block(block.clone()), &context);
+            } else {
+                let mut store = kura.block_store.lock();
+                store.append_block_to_chain(block.as_ref()).unwrap();
+                store.fail_next_journal_sync = Some(target);
+                drop(store);
+                if caller == 2 {
+                    shutdown.send();
+                }
+                // The writer stops at its first failed flush.
+                kura.receive_blocks_loop(&shutdown);
+            }
+            assert!(
+                kura.canonical_storage_poisoned.load(Ordering::Acquire),
+                "{context}"
+            );
+            assert!(kura.block_store.lock().fail_next_journal_sync.is_none());
+            assert!(matches!(
+                kura.store_block(block.clone()),
+                Err(Error::CanonicalStoragePoisoned)
+            ));
+            // The flushes of a node that is still running, or that shuts down now.
+            for force in [false, true] {
+                let mut store = kura.block_store.lock();
+                kura.flush_pending_fsync_with_resources(&mut store, force)
+                    .unwrap();
+            }
+            if caller == 0 {
+                shutdown.send();
+                kura.receive_blocks_loop(&shutdown);
+            }
+            assert_eq!(fs::read(&marker_path).unwrap(), marker, "{context}");
+        }
+        let (reopened, count) = Kura::open_test_kura_with_configured_lane_config(
+            &config,
+            &RuntimeLaneConfig::default(),
+        )
+        .expect("a new start discards the unpublished block");
+        assert_eq!(count.0, 0, "{context}");
+        reopened.store_block(block.clone()).unwrap();
+        assert_eq!(
+            reopened.get_durable_block_hash(nonzero!(1_usize)),
+            Some(block.hash()),
+            "{context}"
+        );
+    }
+}
 #[test]
 fn visible_marker_requires_successful_directory_sync_before_acknowledgement() {
     for failures in [1, 2] {

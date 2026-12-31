@@ -360,6 +360,7 @@ class BeaconGateTests(unittest.TestCase):
             'sumeragi::executor::parent_service_custody_tests::parent_service_signer_worker_keeps_paid_prefix_before_overlay_and_external_release',
             'sumeragi::executor::parent_service_custody_tests::parent_service_producer_copy_refusal_precedes_queue_lease_and_retries_same_input',
             'sumeragi::certified_chain::state_certificate::parent_service_copy::tests::producer_copy_physical_byte_and_root_refusals_keep_original_charges_and_retry',
+            'sumeragi::certified_chain::state_certificate::parent_service_copy::tests::producer_copy_checks_the_current_manifest_and_each_row_under_the_parent_authority',
             'sumeragi::certified_chain::native_acquisition::tests::native_shell_actual_physical_refusal_keeps_original_charge_source_and_retry',
             'sumeragi::certified_chain::native_acquisition::tests::native_late_certificate_capacity_retains_same_decoder_children_and_original_retry',
             'sumeragi::certified_chain::native_acquisition::tests::native_counter_actual_physical_refusal_retains_source_and_maps_original_typed_cause',
@@ -2103,7 +2104,7 @@ class BasicReleaseQualificationTests(unittest.TestCase):
     def test_original_history_custody_is_required_and_focused_in_both_scopes(self):
         stages = gate.native_owner_stages("native original transaction history custody")
         self.assertEqual(len(stages), 1)
-        self.assertEqual(len(stages[0][1]), 23)
+        self.assertEqual(len(stages[0][1]), 26)
         for scope in gate.QUALIFICATION_SCOPES:
             selected = gate.qualification_stages(scope)["core"]
             names = [name for _, tests in selected for name in tests]

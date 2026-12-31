@@ -1210,11 +1210,21 @@ match the schedule and trace. The peer-local observation must report the same
 applied height after the offer and within the original deadline (strictly
 before measurement for warmup, through the drain endpoint for measurement).
 Only the global observation contributes to measured latency.
-The recorded ceiling must match the input
-slots observed on every validator at preflight and the recorded chain cadence.
+Torii refreshes exported gauges asynchronously. Within the original startup
+deadline, the gate reads all four validators' metrics until one round reports
+the same positive input slot count. Only uninitialized zeroes permit another
+round. These setup reads precede funding and provide no measurement evidence.
+The recorded ceiling must match the input slots independently observed on
+every validator at the collector's preflight and the recorded chain cadence.
 Each sample must
 meet the collector's timing bounds and retain the same four distinct process
 identities and pinned executable across both sides of the observation.
+All four validators share one host. The gate records the managed localnet
+worker allocation once per campaign, dividing logical CPUs by four, rounding
+down and clamping to 1 through 8. It applies the same scheduler, Rayon and
+pipeline worker counts on all validators in every leg. Replay requires each
+run's worker count to match the plan. The local pool sizes leave genesis,
+committee membership, collector concurrency and execution limits unchanged.
 The gate binds P2P and Torii to the probed loopback ports while retaining the
 generated handshake parameters. Only an HTTP success establishes readiness
 within the original startup deadline. The collector keeps its account and
@@ -1249,6 +1259,11 @@ deadline, byte budget and process bracket. Delays triple from 5 through 405 ms.
 The final body alone supplies that peer's inventory and provenance. An exhausted
 refusal, any other HTTP failure or an unavailable final Kura observation leaves
 the sample incomplete.
+The probe syncs and reads back each captured body, then syncs their common
+directory before creating the manifest. It syncs and reads back the manifest
+and syncs the directory again before returning its reference. Both directory
+syncs and every file operation share the original sample deadline. A failure
+leaves the capture unqualified and the directory unavailable for reuse.
 
 The restricted-route STARK fixture waits for execution of the original signed
 hash within the submitter's transaction finality budget. Signed custody can

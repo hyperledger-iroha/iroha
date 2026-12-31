@@ -30,6 +30,8 @@ pub use source_context::{
     FastpqCapturedSourceRoute, FastpqCapturedTranscriptSource, FastpqSourceCaptureError,
 };
 pub(crate) use transfer_digest_plan::PreparedTransferDigests;
+#[cfg(feature = "iroha-core-tests")]
+pub(crate) use transfer_digest_plan::STAGING_DISABLED;
 #[cfg(test)]
 mod digest_backend_tests;
 #[cfg(test)]

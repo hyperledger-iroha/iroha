@@ -735,6 +735,9 @@ Root {
         ),
         native_context_archive_max_bytes: 16777216,
         blocks_in_memory: 1024,
+        resident_block_bytes: Bytes(
+            2147483648,
+        ),
         history_checkpoint_cache_capacity: 8192,
         block_hash_history_bytes: Bytes(
             268435456,
@@ -830,6 +833,11 @@ Root {
             verifier_concurrency: 2,
             verification_rate_per_sec: 8,
             verification_burst: 16,
+        },
+        sccp_proofs: QueueSccpProofs {
+            tracked_sources: 4096,
+            verification_rate_per_sec: 8,
+            verification_burst: 32,
         },
     },
     nexus: Nexus {

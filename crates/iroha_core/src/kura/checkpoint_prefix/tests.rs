@@ -26,6 +26,7 @@ fn config(path: &Path) -> Config {
         history_checkpoint_cache_capacity: defaults::HISTORY_CHECKPOINT_CACHE_CAPACITY,
         block_hash_history_bytes: defaults::BLOCK_HASH_HISTORY_BYTES,
         transaction_history_bytes: defaults::TRANSACTION_HISTORY_BYTES,
+        resident_block_bytes: defaults::RESIDENT_BLOCK_BYTES,
         membership_storage: defaults::MEMBERSHIP_STORAGE_POLICY,
         fastpq_artifacts: defaults::FASTPQ_ARTIFACT_POLICY,
     }

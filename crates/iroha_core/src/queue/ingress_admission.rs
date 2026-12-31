@@ -48,6 +48,7 @@ pub struct IngressAdmission<'op, 'state> {
         Result<LaneAuthorityCommittee, LaneAuthorityError>,
     )>,
     enqueued: bool,
+    origin: SubmissionOrigin,
 }
 
 impl QueuePrivacyRetirements {
@@ -137,6 +138,7 @@ impl Queue {
                         operations,
                         authorities: Vec::new(),
                         enqueued: false,
+                        origin: SubmissionOrigin::Unattributed,
                     };
                     let value = admit(&mut admission);
                     Ok((value, admission.enqueued))
@@ -150,6 +152,11 @@ impl<'state> IngressAdmission<'_, 'state> {
     /// The committed view every operation of this admission evaluates against.
     pub fn view(&self) -> &StateView<'state> {
         self.view
+    }
+
+    /// Attribute the inputs admitted from now on to `origin`.
+    pub fn set_origin(&mut self, origin: SubmissionOrigin) {
+        self.origin = origin;
     }
 
     /// Run one operation with a retirement slot that no earlier operation occupied.
@@ -261,6 +268,7 @@ impl<'state> IngressAdmission<'_, 'state> {
         tx: AcceptedTransaction<'static>,
         routing_plan: RoutingPlan,
     ) -> Result<RoutingDecision, Failure> {
+        let origin = self.origin;
         let result = self.with_retirement(|queue, view, resources| {
             queue.push_in_fenced_view(
                 tx,
@@ -270,7 +278,7 @@ impl<'state> IngressAdmission<'_, 'state> {
                     view_router: None,
                 }),
                 resources,
-                SubmissionOrigin::Remote,
+                origin,
                 TeuBacklogPublication::AfterBatch,
             )
         });
@@ -295,6 +303,7 @@ impl<'state> IngressAdmission<'_, 'state> {
         if local.plan != *advertised {
             return GossipAdmission::PlanMismatch(local.plan);
         }
+        let origin = self.origin;
         let pushed = self.with_retirement(|queue, view, resources| {
             queue.push_in_fenced_view(
                 tx,
@@ -304,7 +313,7 @@ impl<'state> IngressAdmission<'_, 'state> {
                     gossip_frame,
                     ..resources
                 },
-                SubmissionOrigin::Remote,
+                origin,
                 TeuBacklogPublication::AfterBatch,
             )
         });

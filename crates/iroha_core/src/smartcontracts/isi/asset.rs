@@ -1344,6 +1344,145 @@ pub mod isi {
             )
         })
     }
+    /// Whether the ordinary executor accepts every later whole, positive user
+    /// payment between two existing balances that it can fund.
+    ///
+    /// The complete ordinary preparation decides on one unit, so this states
+    /// no rule of its own. Some of its gates read both sides together, so every
+    /// pair needs its own answer. `debits_ignore_amounts` for the payer and
+    /// `credits_ignore_amounts` for the recipient must hold as well: they prove
+    /// that no gate behind this decision reads the amount or a balance. The
+    /// answer holds only while nothing but such balances and supplies changes.
+    /// The caller must drop this child: a refused preparation can leave a local
+    /// deferral.
+    pub(crate) fn admits_later_payments(
+        state_transaction: &mut StateTransaction<'_, '_>,
+        source: &AssetId,
+        destination: &AssetId,
+    ) -> bool {
+        // Implicit receiver admission and a new holder entry are not repeatable.
+        if state_transaction.world.assets.get(destination).is_none()
+            || state_transaction
+                .world
+                .account(destination.account())
+                .is_err()
+        {
+            return false;
+        }
+        let prepared = PreparedNumericAssetMovement::prepare(
+            state_transaction,
+            source.clone(),
+            destination.clone(),
+            Quantity::one(),
+            NumericAssetMovementAuthorization::transaction_user(source.account(), "asset transfer"),
+        );
+        prepared.is_ok_and(|movement| {
+            let plan = &movement.plan;
+            &plan.source_id == source
+                && &plan.destination_id == destination
+                && plan.control_update.is_none()
+                && plan.retail_usage_update.is_none()
+        })
+    }
+    /// Whether no gate of a user payment's debit and its fee burn can observe a
+    /// whole, positive amount or balance. No condition names the recipient.
+    ///
+    /// Every custody floor is checked against an empty balance. These rules are
+    /// monotone, so a pass at the extreme covers each larger value. A policy
+    /// that also records usage makes the answer `false`.
+    pub(crate) fn debits_ignore_amounts(
+        state_transaction: &StateTransaction<'_, '_>,
+        source: &AssetId,
+        fee: &AssetId,
+    ) -> bool {
+        let world = &state_transaction.world;
+        let empty = Quantity::zero();
+        let no_debit_floor = [source, fee].into_iter().all(|debited| {
+            crate::smartcontracts::isi::staking::ensure_public_lane_reserves_after_debit(
+                world, debited, &empty,
+            )
+            .is_ok()
+                && crate::smartcontracts::isi::sorafs_moderation::ensure_moderation_bond_reserve_after_debit(
+                    world, debited, &empty,
+                )
+                .is_ok()
+                && matches!(
+                    installed_retail_policy_for_source(state_transaction, debited),
+                    Ok(None)
+                )
+        });
+        no_debit_floor
+            && has_no_amount_control(state_transaction, source)
+            && [source, fee]
+                .into_iter()
+                .all(|id| is_unbound(state_transaction, id))
+            && crate::retail_fee::never_observes(world, [source, fee])
+            && matches!(asset_uid::is_unrestricted(world, source), Ok(true))
+    }
+    /// Whether no gate of a user payment's credit can observe a whole, positive
+    /// amount or balance. No condition names the payer.
+    ///
+    /// A holding limit is checked against the largest balance a caller may
+    /// project, which covers each smaller value.
+    pub(crate) fn credits_ignore_amounts(
+        state_transaction: &StateTransaction<'_, '_>,
+        destination: &AssetId,
+    ) -> bool {
+        let world = &state_transaction.world;
+        let largest = Quantity::from(u64::MAX);
+        world.account(destination.account()).is_ok_and(|account| {
+            world
+                .ensure_numeric_asset_holding_limit_for_account(destination, &largest, &account)
+                .is_ok()
+        }) && has_no_amount_control(state_transaction, destination)
+            && is_unbound(state_transaction, destination)
+            && crate::retail_fee::never_observes(world, [destination])
+            && matches!(asset_uid::is_unrestricted(world, destination), Ok(true))
+    }
+    /// Whether the account of a balance has no transfer control of any asset.
+    fn has_no_amount_control(state_transaction: &StateTransaction<'_, '_>, id: &AssetId) -> bool {
+        load_asset_transfer_control_store(state_transaction, id.account())
+            .is_ok_and(|store| store.controls.is_empty())
+    }
+    /// Only a bound subject has an amount rule in the issuer usage policy.
+    fn is_unbound(state_transaction: &StateTransaction<'_, '_>, id: &AssetId) -> bool {
+        let world = &state_transaction.world;
+        crate::state::stored_asset_definition(world, id.definition())
+            .ok()
+            .and_then(|definition| load_issuer_usage_policy(world, definition).ok())
+            .is_some_and(|policy| policy.binding_for(id.account()).is_none())
+    }
+    /// The typed authorization digest of one user payment, computed from its
+    /// original signed facts exactly as the movement owner computes it.
+    pub(crate) fn user_payment_authorization(
+        source: &AssetId,
+        destination: &AssetId,
+        delta: &TransferDeltaTranscript,
+    ) -> Option<iroha_crypto::Hash> {
+        let legs = [(source.clone(), destination.clone(), delta.clone())];
+        NumericAssetMovementAuthorization::transaction_user(source.account(), "asset transfer")
+            .quantity_authorization_context_inputs(
+                &quantity_authorization::BindingFrame::Transfers(&legs),
+            )
+    }
+
+    /// Independently bind a paid transfer's fee to its signer and exact burn.
+    /// The movement's retained ordinary-burn frame cannot attest to itself.
+    pub(crate) fn payment_burn_authorization(
+        authority: &AccountId,
+        id: &AssetId,
+        amount: &Quantity,
+    ) -> Option<Hash> {
+        quantity_authorization::supply_context(&quantity_authorization::SupplyFrame {
+            mint: false,
+            purpose: "ordinary-burn",
+            binding: quantity_authorization::SupplyBinding::Bytes(&[]),
+            authority,
+            id,
+            amount,
+        })
+    }
+
     #[derive(Debug, PartialEq, Eq)]
     pub(super) struct PreparedRetailDailyUsageUpdate {
         policy: retail_state::AdmittedPolicy,
@@ -9784,21 +9923,37 @@ pub mod isi {
             .asset_definition_domains
             .get(source.definition())
             .cloned();
-        // Stage three shared handles; each event payload stays at its final address.
-        state_transaction.world.emit_shared_data_events([
+        state_transaction
+            .world
+            .emit_shared_data_events(numeric_asset_transfer_events(
+                domain.as_ref(),
+                source,
+                destination,
+                amount,
+            ));
+    }
+    /// Build the three events of one transfer in their canonical order.
+    /// Each payload is allocated once, at its final shared address.
+    pub(crate) fn numeric_asset_transfer_events(
+        domain: Option<&iroha_model_base::domain::DomainId>,
+        source: AssetId,
+        destination: AssetId,
+        amount: Quantity,
+    ) -> [SharedDataEvent; 3] {
+        [
             SharedDataEvent::from(DataEvent::asset(
                 AssetEvent::Removed(AssetChanged {
                     asset: source.clone(),
                     amount: amount.clone(),
                 }),
-                domain.clone(),
+                domain.cloned(),
             )),
             SharedDataEvent::from(DataEvent::asset(
                 AssetEvent::Added(AssetChanged {
                     asset: destination.clone(),
                     amount: amount.clone(),
                 }),
-                domain.clone(),
+                domain.cloned(),
             )),
             SharedDataEvent::from(DataEvent::asset(
                 AssetEvent::Transferred(AssetTransferred {
@@ -9806,9 +9961,9 @@ pub mod isi {
                     destination,
                     amount,
                 }),
-                domain,
+                domain.cloned(),
             )),
-        ]);
+        ]
     }
     /// Validate policy gates for a transparent numeric asset balance movement.
     #[cfg(test)]
@@ -12008,6 +12163,23 @@ pub mod isi {
             compare(&frame);
             assert!(plan.burn_frame(&ALICE_ID).unwrap().get().is_some());
             compare(&frame);
+            let expected = quantity_authorization::supply_context(&frame).unwrap();
+            assert_eq!(
+                payment_burn_authorization(&ALICE_ID, &id, &one),
+                Some(expected)
+            );
+            assert_ne!(
+                payment_burn_authorization(&BOB_ID, &id, &one),
+                Some(expected)
+            );
+            assert_ne!(
+                payment_burn_authorization(&ALICE_ID, &other, &one),
+                Some(expected)
+            );
+            assert_ne!(
+                payment_burn_authorization(&ALICE_ID, &id, &two),
+                Some(expected)
+            );
             frame.amount = &two;
             compare(&frame);
             frame.amount = &one;

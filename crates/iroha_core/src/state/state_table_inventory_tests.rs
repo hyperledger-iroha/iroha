@@ -2148,7 +2148,7 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
     },
     ConstructionUse {
         path: "crates/iroha_core/src/sumeragi/commitment.rs",
-        uses: &[("MerkleTree", 12), ("smt::", 1)],
+        uses: &[("MerkleTree", 13), ("smt::", 1)],
         owner: UseOwner::Roots(&["execution_witness_roots"]),
     },
     ConstructionUse {
@@ -2211,7 +2211,7 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
     },
     ConstructionUse {
         path: "crates/iroha_data_model/src/block/native_results.rs",
-        uses: &[("MerkleTree", 2)],
+        uses: &[("MerkleTree", 4)],
         owner: UseOwner::Other(
             Use::BlockContent,
             "Merkle trees of a block's transaction entrypoints and results: block content bound by the header and by R's input and output commitments",
@@ -2219,7 +2219,7 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
     },
     ConstructionUse {
         path: "crates/iroha_data_model/src/block/output_proposal.rs",
-        uses: &[("MerkleTree", 3)],
+        uses: &[("MerkleTree", 5)],
         owner: UseOwner::Other(
             Use::BlockContent,
             "Builds the block's execution output tree in row order and checks it against serial construction",
@@ -2255,6 +2255,14 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         owner: UseOwner::Other(
             Use::BlockContent,
             "Merkle trees of a block's transaction entrypoints and results: block content bound by the header and by R's input and output commitments",
+        ),
+    },
+    ConstructionUse {
+        path: "crates/iroha_data_model/src/block/stored_result.rs",
+        uses: &[("MerkleTree", 2)],
+        owner: UseOwner::Other(
+            Use::BlockContent,
+            "Borrows the execution output tree for the canonical stored block result",
         ),
     },
     ConstructionUse {
@@ -2917,6 +2925,7 @@ const ROOT_BEARING_RECORDS: &[&str] = &[
     "RestoredNexusRuntime",
     "RetainedSccpHistoryPath",
     "RetainedSccpHistoryView",
+    "SealedWire",
     "StateCellDigestSliceV1",
     "WorldNetDelta",
     "WorldPublicationDelta",
@@ -3842,7 +3851,7 @@ const WITNESS_FAMILIES: &[WitnessFamily] = &[
         evidence: &[
             (
                 "crates/iroha_core/src/state.rs",
-                "|| state.retain_quantity_source_witness(drained),",
+                "|| state.assemble_quantity_source_witness(drained),",
             ),
             (FINALIZED_SOURCE, "perm_root: self.permission_root,"),
         ],

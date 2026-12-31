@@ -125,7 +125,7 @@ EXPECTED_FEATURES: dict[str, dict[str, tuple[str, ...]]] = {
         "json": ("norito/json",),
         "mldsa-metal": ("pqc", "dep:objc2", "dep:objc2-foundation", "dep:objc2-metal"),
         "node-crypto": ("application", "consensus", "gost", "sm", "rayon"),
-        "p2p-accel": ("dep:aws-lc-rs",),
+        "p2p-accel": ("dep:aws-lc-rs", "aes-gcm/aes"),
         # The batch API uses wire suites in every build. Only PQC builds enable the backend.
         "pqc": ("soranet_pq/pqc", "soranet_pq/simd", "iroha_aigis/crypto", "iroha_aigis/simd"),
         # Random key generation includes the backend of the default ML-DSA-65 signer.

@@ -113,9 +113,26 @@ impl EntryBundleReservationLedger {
         })
     }
 
+    /// Explicit framing bounds every entry of this pool is measured under.
+    pub(crate) const fn construction_limits(&self) -> FastpqSourceStatementBuildLimits {
+        self.construction_limits
+    }
+
     /// Identities already owned by this pool, in canonical hash order.
     pub(crate) fn entry_hashes(&self) -> impl Iterator<Item = Hash> + '_ {
         self.entries.keys().copied()
+    }
+
+    /// Committed usage of each owned identity, in canonical hash order.
+    #[cfg(test)]
+    pub(super) fn entry_usages(&self) -> Vec<(Hash, SourceUsage)> {
+        self.entries
+            .iter()
+            .map(|(hash, owner)| {
+                let state = self.inner.owners.get(owner.binding.row);
+                (*hash, state.expect("owned entry").usage)
+            })
+            .collect()
     }
 
     /// Preserve the original quota journal allocation and applied lineage.
@@ -226,6 +243,49 @@ fn occurrence_usage(
     })
 }
 
+/// Complete framing of one logical entry, measured before its ledger is borrowed.
+///
+/// Only the canonical sizer constructs it. The value names the entry it measured,
+/// so it cannot be spent on another identity. It grants no execution authority and
+/// reserves nothing until the ordered owner retains it.
+#[derive(Clone, Copy, Debug)]
+pub struct MeasuredEntryBundle {
+    entry_hash: Hash,
+    usage: OccurrenceUsage,
+}
+
+impl MeasuredEntryBundle {
+    /// Frame every original occurrence of one entry under explicit bounds.
+    pub(super) fn measure<'a, I>(
+        entry_hash: Hash,
+        bundle: I,
+        limits: FastpqSourceStatementBuildLimits,
+    ) -> Result<Self, EntryBundleReservationError>
+    where
+        I: IntoIterator<Item = &'a TransferTranscript>,
+    {
+        let measured = measure_fastpq_source_entry_frame_usage(entry_hash, bundle, limits)
+            .map_err(|error| {
+                use crate::fastpq::source_prefix_lengths::{
+                    PrefixLengthError, entry::EntryFrameLengthError,
+                };
+                match &error {
+                    EntryFrameLengthError::Bound(_)
+                    | EntryFrameLengthError::Prefix(
+                        PrefixLengthError::Deltas { .. }
+                        | PrefixLengthError::Input { .. }
+                        | PrefixLengthError::Public { .. },
+                    ) => EntryBundleReservationError::Capacity(error.to_string()),
+                    _ => EntryBundleReservationError::Preparation(error.to_string()),
+                }
+            })?;
+        Ok(Self {
+            entry_hash,
+            usage: occurrence_usage(measured)?,
+        })
+    }
+}
+
 impl EntryBundleReservationTransaction<'_> {
     /// Retain the existing ledger allocation and this exact checked physical generation.
     pub(crate) fn retain_identity(&self) -> super::SourceTransactionIdentity {
@@ -308,26 +368,8 @@ impl EntryBundleReservationTransaction<'_> {
         I: IntoIterator<Item = &'a TransferTranscript>,
     {
         self.inner.validate_owner(&owner.inner)?;
-        let measured = measure_fastpq_source_entry_frame_usage(
-            owner.entry_hash,
-            bundle,
-            self.construction_limits,
-        )
-        .map_err(|error| {
-            use crate::fastpq::source_prefix_lengths::{
-                PrefixLengthError, entry::EntryFrameLengthError,
-            };
-            match &error {
-                EntryFrameLengthError::Bound(_)
-                | EntryFrameLengthError::Prefix(
-                    PrefixLengthError::Deltas { .. }
-                    | PrefixLengthError::Input { .. }
-                    | PrefixLengthError::Public { .. },
-                ) => EntryBundleReservationError::Capacity(error.to_string()),
-                _ => EntryBundleReservationError::Preparation(error.to_string()),
-            }
-        })?;
-        let usage = occurrence_usage(measured)?;
+        let usage =
+            MeasuredEntryBundle::measure(owner.entry_hash, bundle, self.construction_limits)?.usage;
         let state = self.inner.validate_owner(&owner.inner)?;
         // Only this wrapper can mint its owners. It keeps one replaceable slot;
         // slots and the raw occurrence API are never exposed by the wrapper.
@@ -342,6 +384,30 @@ impl EntryBundleReservationTransaction<'_> {
             self.inner.reserve(&owner.inner, usage)?;
         }
         self.inner.owner_usage(&owner.inner).map_err(Into::into)
+    }
+
+    /// Open a fresh entry and reserve its complete measured bundle in one step.
+    ///
+    /// The result equals opening the entry and then replacing its empty bundle.
+    /// An entry this ledger already owns is refused: its earlier occurrences are
+    /// not part of the measurement. A refusal leaves the enclosing journal for
+    /// its owner to drop.
+    pub(crate) fn retain_measured(
+        &mut self,
+        measured: &MeasuredEntryBundle,
+    ) -> Result<(), EntryBundleReservationError> {
+        use std::collections::btree_map::Entry;
+        // The entry table holds every retained identity, so one lookup decides.
+        let Entry::Vacant(entry) = self.bindings.entries.entry(measured.entry_hash) else {
+            return Err(EntryBundleReservationError::Preparation(
+                "measured source entry is already retained".into(),
+            ));
+        };
+        let owner = self.inner.open_owner()?;
+        self.bindings.created.push(measured.entry_hash);
+        *self.bindings.latest = Some((measured.entry_hash, owner.clone()));
+        self.inner.reserve(entry.insert(owner), measured.usage)?;
+        Ok(())
     }
 
     /// Validate an already retained entry against this exact original binding and

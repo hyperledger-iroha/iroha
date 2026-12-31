@@ -152,6 +152,9 @@ The crypto crate now exposes file custody and message authentication
 helpers. Only crate tests record the cleared session key on drop. Direct
 registration uses none of these paths. Its witness encoding, field lengths
 and charges are unchanged.
+It also exports batch checks for BLS committees and Ed25519 signatures, which
+may use helper threads. Only SCCP proof verification calls them. A direct
+registration still checks its one witness on the calling thread.
 
 For a single Ed25519 witness the unmetered compact root encoder can reuse
 a successful length for a 32-byte key. The cache retains a length only.

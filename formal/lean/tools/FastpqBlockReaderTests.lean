@@ -124,4 +124,26 @@ example : ¬ Bound (context o) (evidence d (inventory ++ [fourth])) := by
   rw [← binding_iff,fixture]
   decide +kernel
 
+-- One lookup for all keys: an external carrier shares the key of its signed row,
+-- a reveal adds its outer key, and a row without a signed place is looked up alone.
+def carriers : List Row :=
+  [.other (tag 1),.reveal (tag 3) (tag 7),.other (tag 5),.external (tag 9)]
+
+example : place carriers [0,1] [tag 7,tag 9] =
+    ([2,3,4,1],[tag 7,tag 9,tag 1,tag 3,tag 5]) := by decide +kernel
+example : place [.external (tag 9)] [] [] = ([0],[tag 9]) := by decide +kernel
+example : batched (fun keys => keys.map fun k => if k = tag 9 then some 4 else none) carriers =
+    ([some none,some (some 4)],[some none,some none,some none,some (some 4)]) := by decide +kernel
+-- An answer list that lost its last key leaves a place without an answer.
+example : (batched (fun keys => keys.dropLast.map fun _ => none) carriers).2 =
+    [some none,some none,none,some none] := by decide +kernel
+
+-- The newest run decides, then the cut below the tip, then the keys of the tip.
+def runs : List (List (Hash × UInt64)) := [[(tag 1,2),(tag 2,3)],[(tag 2,1),(tag 4,1)]]
+example : atCut ⟨4,[tag 1]⟩ runs (tag 1) = some 4 := by decide +kernel
+example : atCut ⟨4,[tag 1]⟩ runs (tag 2) = some 3 := by decide +kernel
+example : atCut ⟨4,[tag 1]⟩ runs (tag 4) = some 1 := by decide +kernel
+example : atCut ⟨3,[tag 1]⟩ runs (tag 2) = none := by decide +kernel
+example : atCut ⟨4,[tag 1]⟩ runs (tag 5) = none := by decide +kernel
+
 end Fastpq.Security.BlockReader.Tests

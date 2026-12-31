@@ -278,6 +278,9 @@ pub struct BlockStore {
     checkpoint_prefix: Option<checkpoint_prefix::InstalledPrefix>,
     commit_marker_count: u64,
     commit_marker_pending: Option<u64>,
+    /// A sync of the canonical journals failed. The kernel may have dropped their pages and may
+    /// report a later sync as successful, so this store publishes nothing until it is opened again.
+    journal_sync_failed: bool,
     /// Committed DA rewrite whose body promotion must be retried before the next mutation.
     deferred_da_recovery_fault: Option<String>,
     /// Test hook for failing after a DA rewrite is staged and journal files are written, but before
@@ -296,6 +299,9 @@ pub struct BlockStore {
     /// Test-only abrupt-stop boundary after marker publication and before body promotion.
     #[cfg(test)]
     crash_next_da_rewrite_after_marker: AtomicBool,
+    /// Test hook for refusing the next sync of one canonical block journal.
+    #[cfg(test)]
+    fail_next_journal_sync: Option<FsyncTarget>,
     /// Test hook for failing before the next atomic commit-marker write.
     #[cfg(test)]
     fail_next_commit_marker_write: AtomicBool,

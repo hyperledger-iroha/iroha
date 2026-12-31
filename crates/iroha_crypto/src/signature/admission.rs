@@ -140,6 +140,36 @@ pub fn verify_ed25519_signature_borrowed(
         .map_err(|error| SignatureVerificationError(Failure::from_ed25519(error)))
 }
 
+/// Whether [`verify_ed25519_signature_borrowed`] accepts all `count` signatures of `message`.
+///
+/// `signature` returns the key and the signature of one index. Several threads share the
+/// signatures; the verdict does not depend on them.
+#[must_use]
+pub fn verify_ed25519_signatures_borrowed<'a>(
+    message: &[u8],
+    count: usize,
+    signature: impl Fn(usize) -> Option<(&'a [u8; 32], &'a [u8; 64])> + Sync,
+) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    const PER_JOB: usize = 8;
+    let failed = AtomicBool::new(false);
+    crate::parallel::for_each(count.div_ceil(PER_JOB), |job| {
+        let first = job * PER_JOB;
+        for index in first..count.min(first + PER_JOB) {
+            if failed.load(Relaxed) {
+                return;
+            }
+            let valid = signature(index).is_some_and(|(key, signature)| {
+                verify_ed25519_signature_borrowed(key, signature, message).is_ok()
+            });
+            if !valid {
+                failed.store(true, Relaxed);
+            }
+        }
+    });
+    !failed.load(Relaxed)
+}
+
 /// Verify a borrowed BLS-normal proof of possession without retained caches.
 ///
 /// The exact original `PoP` domain and typed key/proof parser order are retained.
