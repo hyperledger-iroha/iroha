@@ -57,6 +57,11 @@ optimizes the slow individual proof test and its dependencies in the test profil
 Doctests, discovery and archive creation use the same settings with debug
 assertions and overflow checks enabled. Every runnable test still needs one receipt.
 
+The Kotodama performance job builds the baseline query benchmark once with
+`cargo bench --no-run`. The `--measure-query-artifact` command in
+`scripts/kotodama_baseline_rustc.py` runs that verified executable and checks
+the compiler inputs and binary again before recording the measurement receipt.
+
 Both jobs in `formal_lean.yml` compile `iroha_core` on GitHub-hosted Linux.
 They reserve the same 16 GiB of additional swap before restoring caches and
 limit Cargo to two parallel jobs. The swap helper requires 24 GiB of free
