@@ -1458,9 +1458,19 @@ The snapshot must be newer than the last archived block and have a certified
 successor in the copy. The source checks bind these guards in
 `prepare_genesis`, `prepare_restored` and `IsolatedSource::admits_archived_suffix`.
 The executor source checks bind instance selection and the physical archive
-checks in `certified_chain/taira_resume.rs`. The theorem assumes that the
-successor is available and authenticated. It does not certify a migration
-or any validator store.
+checks in `certified_chain/taira_resume.rs`. This archive path assumes an
+available, authenticated successor.
+
+For an independently approved import at height H, `anchorOk` instead assumes
+the verified adoption certificate, its predecessor decision and a matching
+keyed State image. The driver can start at H with an empty replay suffix.
+The source checks cover the durable journal, snapshot root and selection,
+and the original validator records through installation in `node/adoption.rs`.
+If H+1 exists, its certified execution commitment must name the imported
+State root as `parent_world_state_root`. The executor checks that root
+before releasing the first successor result.
+The theorem assumes these inputs and does not certify a migration or any
+validator store.
 
 `CrashFeedback.beforeMarker`, `acrossDurable` and `visiblePending`
 tie the cuts to the actual worker append or archive refusal. `notified` ties
