@@ -24683,6 +24683,29 @@ pub trait WorldReadOnly {
             Some(_) | None => None,
         }
     }
+    /// Iterate the validators of one public lane in key order, without visiting other lanes.
+    #[allow(clippy::type_complexity)]
+    fn public_lane_validators_in_lane<'a>(
+        &'a self,
+        lane: &'a LaneId,
+    ) -> impl DoubleEndedIterator<Item = (&'a (LaneId, AccountId), &'a PublicLaneValidatorRecord)> + 'a
+    {
+        self.public_lane_validators()
+            .range::<dyn AsPairIndex<LaneId, AccountId>>(PairIndexBounds::new(lane))
+    }
+    /// Iterate the stake shares of one public lane in key order, or only those of
+    /// `validator`, without visiting other lanes.
+    #[allow(clippy::type_complexity)]
+    fn public_lane_stake_shares_in_lane<'a>(
+        &'a self,
+        lane: LaneId,
+        validator: Option<&'a AccountId>,
+    ) -> impl DoubleEndedIterator<
+        Item = (&'a (LaneId, AccountId, AccountId), &'a PublicLaneStakeShare),
+    > + 'a {
+        self.public_lane_stake_shares()
+            .range::<dyn AsLaneStakeShareCompare>(LaneStakeSharesBounds::new(lane, validator))
+    }
     /// Iterate concrete asset identifiers tracked for an asset definition.
     fn asset_definition_assets_iter<'a>(
         &'a self,

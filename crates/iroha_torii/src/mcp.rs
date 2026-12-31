@@ -6837,6 +6837,26 @@ async fn dispatch_iroha_iso20022_lifecycle_submit(
     )
     .await
 }
+/// Render the signed status target, with the optional sender that a shared message id needs.
+fn iso20022_status_route(arguments: &Map) -> Result<String, String> {
+    let msg_id = extract_iso20022_message_id_argument(arguments)?;
+    let route = single_path_route("/v1/iso20022/messages/{msg_id}", "msg_id", msg_id)?;
+    let Some(value) = arguments.get("query") else {
+        return Ok(route);
+    };
+    let query = value
+        .as_object()
+        .ok_or_else(|| "`query` must be an object".to_owned())?;
+    reject_unknown_arguments(query, &["sender"], "ISO 20022 status query")?;
+    if let Some(sender) = query.get("sender")
+        && sender
+            .as_str()
+            .is_none_or(|sender| sender.trim().is_empty())
+    {
+        return Err("`query.sender` must be a non-empty string".to_owned());
+    }
+    append_query(route, Some(value))
+}
 async fn dispatch_iroha_iso20022_status_get(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
@@ -6844,12 +6864,11 @@ async fn dispatch_iroha_iso20022_status_get(
 ) -> Result<Value, String> {
     reject_unknown_arguments(
         arguments,
-        &["path", "operator_auth", "accept"],
+        &["path", "query", "operator_auth", "accept"],
         "ISO 20022 status request",
     )?;
     let headers = iso20022_operator_auth_headers(arguments)?;
-    let msg_id = extract_iso20022_message_id_argument(arguments)?;
-    let route = single_path_route("/v1/iso20022/messages/{msg_id}", "msg_id", msg_id)?;
+    let route = iso20022_status_route(arguments)?;
     dispatch_route(
         app,
         inbound_headers,

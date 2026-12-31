@@ -35,7 +35,7 @@ fn park_append_after_durable_marker(
         }
     });
     parked_rx
-        .recv_timeout(Duration::from_secs(30))
+        .recv_timeout(crate::unit_test_support::HANG_LIMIT)
         .expect("the append must reach its durable marker");
     (writer, resume_tx)
 }
@@ -77,7 +77,7 @@ fn resident_chain_reads_do_not_wait_for_a_durable_append() {
             .expect("report resident-chain reads");
     });
     let observed = reader_rx
-        .recv_timeout(Duration::from_secs(30))
+        .recv_timeout(crate::unit_test_support::HANG_LIMIT)
         .expect("resident-chain reads must not wait for the journal writes and syncs");
     reader.join().expect("join the resident-chain reader");
     assert_eq!(
@@ -139,10 +139,10 @@ fn durable_store_reader_never_runs_ahead_of_the_resident_chain() {
     assert_eq!(resident_chain.len(), 1);
     drop(resident_chain);
     let durable = reader_rx
-        .recv_timeout(Duration::from_secs(30))
+        .recv_timeout(crate::unit_test_support::HANG_LIMIT)
         .expect("the durable reader resumes after publication");
     let resident = reader_rx
-        .recv_timeout(Duration::from_secs(30))
+        .recv_timeout(crate::unit_test_support::HANG_LIMIT)
         .expect("the resident read follows the durable read");
     reader.join().expect("join the durable reader");
     assert_eq!(

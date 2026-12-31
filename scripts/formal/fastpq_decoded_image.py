@@ -299,12 +299,12 @@ def capture(obj, linked):
         regions.append(f"  | .at{base:x} => ⟨{indices[name]},{start-owner},{start},{base},"
                        f"[{raw}],[{relocs}]⟩")
     # Reconstruct reachability independently of the order of the reviewed symbols.
-    seen, todo = set(), [ROOT]
-    while todo:
-        dest = todo.pop()
+    seen, pending = set(), [ROOT]
+    while pending:
+        dest = pending.pop()
         if dest not in seen:
             seen.add(dest)
-            todo.extend(edges.get(dest, []))
+            pending.extend(edges.get(dest, []))
     counts = sum(n for _, _, n, _ in BODIES), sum(map(len, edges.values()))
     if (seen != set(bases) | STUBS.keys() or counts != (577, 101) or
             len(records) != counts[1] + 2*len(CALLERS)):

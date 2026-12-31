@@ -287,9 +287,11 @@ obligations that the Norito ↔ ISO 20022 bridge must enforce before emitting m
   business-message-id, or UETR evidence and updates durable state only when the referenced
   original is known.
 - Both recorded parties may read their records, configured audit administrators have global
-  read-only access, and outbound ISO documents are signed. Durable replay tombstones retain the
-  message ID, payload hash, business message ID, and UETR for the complete dedupe TTL even after
-  prunable record details are removed.
+  read-only access, and outbound ISO documents are signed. Message IDs and business message IDs
+  are unique per sending participant; a lifecycle message therefore names its original by the
+  referenced ID together with the original's sender from `AppHdr`. Durable replay tombstones
+  retain these IDs with their sender, the payload hash, and UETR for the complete dedupe TTL even
+  after prunable record details are removed.
 
 #### Regulatory and market-structure considerations
 

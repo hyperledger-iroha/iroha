@@ -1762,11 +1762,19 @@ impl Prepared<'_> {
         &self,
         source: impl FnOnce() -> Result<Map, CollectionError>,
     ) -> Result<Option<Map>, CollectionError> {
-        let Some(filter) = &self.filter else {
+        if self.filter.is_none() {
             return Ok(None);
-        };
+        }
         let row = source()?;
-        Ok((filter.matches_partial(&row) == Some(false)).then_some(row))
+        Ok(self.rejects_prefix(&row).then_some(row))
+    }
+
+    /// Whether the fields already present in `row` prove the full filter false.
+    /// A top-level field that is still missing leaves its comparisons undecided.
+    pub(crate) fn rejects_prefix(&self, row: &Map) -> bool {
+        self.filter
+            .as_ref()
+            .is_some_and(|filter| filter.matches_partial(row) == Some(false))
     }
 
     /// Whether `row` passes the filter.

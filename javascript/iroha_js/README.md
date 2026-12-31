@@ -4348,7 +4348,9 @@ nullable.
 If you already have a message identifier, call
 `waitForIsoMessageStatus(messageId, waitOptions)` directly or use
 `getIsoMessageStatus(id, { signal })` for a single fetch. Both reject a response
-for another message. The SDK rejects duplicate JSON fields and contradictory
+for another message. Message identifiers are unique per sender: when several
+participants sent you the same one, name the sender with
+`getIsoMessageStatus(id, { sender })` or `waitForIsoMessageStatus(id, { sender })`. The SDK rejects duplicate JSON fields and contradictory
 status and pacs.002 code pairs before notifying observers. Once a submission
 or poll reports a `payload_hash`, every subsequent status must carry that
 same hash. The SDK copies a delegated status as soon as the reader returns

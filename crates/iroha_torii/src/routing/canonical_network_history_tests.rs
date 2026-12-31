@@ -149,11 +149,8 @@ fn borrowed_history_projection_matches_real_typed_proof_dto_and_sealed_identity(
     let block = carrier();
     let source = block.network_entrypoint_at(0).unwrap();
     let (_, output) = block.network_output_at(0).unwrap();
-    let borrowed = BorrowedNetworkTransaction {
-        entrypoint: source,
-        entrypoint_hash: source.hash(),
-        result: TransactionResultRef::Baseline(&output.result),
-    };
+    let borrowed =
+        BorrowedNetworkTransaction::new(source, TransactionResultRef::Baseline(&output.result));
     let owned = iroha_data_model::query::CommittedTransaction {
         block_hash: block.hash(),
         entrypoint_hash: source.hash(),

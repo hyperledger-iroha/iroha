@@ -22624,16 +22624,16 @@
               "ROUNDS": "FULL_ROUNDS + PARTIAL_ROUNDS"
             },
             "term_of": {
-              "ROUNDS": [
-                "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs: EQUATIONS",
-                "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs: ROWS",
-                "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs: EQUATIONS"
-              ],
               "FULL_ROUNDS": [
                 "crates/fastpq_prover/src/state_commitment_prototypes/poseidon2.rs: ROUNDS"
               ],
               "PARTIAL_ROUNDS": [
                 "crates/fastpq_prover/src/state_commitment_prototypes/poseidon2.rs: ROUNDS"
+              ],
+              "ROUNDS": [
+                "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs: EQUATIONS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs: ROWS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs: EQUATIONS"
               ]
             }
           },
@@ -22698,16 +22698,16 @@
               "ROUNDS": "FULL_ROUNDS + PARTIAL_ROUNDS"
             },
             "term_of": {
-              "ROUNDS": [
-                "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs: EQUATIONS",
-                "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs: ROWS",
-                "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs: EQUATIONS"
-              ],
               "FULL_ROUNDS": [
                 "crates/iroha_pasta/src/poseidon/mod.rs: ROUNDS"
               ],
               "PARTIAL_ROUNDS": [
                 "crates/iroha_pasta/src/poseidon/mod.rs: ROUNDS"
+              ],
+              "ROUNDS": [
+                "crates/iroha_core_zk/src/ram_lfe_proof/decryption.rs: EQUATIONS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/key_generation.rs: ROWS",
+                "crates/iroha_core_zk/src/ram_lfe_proof/transition.rs: EQUATIONS"
               ]
             }
           },
@@ -31434,7 +31434,7 @@
         }
       },
       {
-        "reason": "How Torii divides its node-local tables among their users, so that one user cannot fill a table and thereby refuse everybody else: one owner holds at most an eighth of the nonces in a replay cache, but always at least 256 while the cache has room, and one client address holds a part of the pending operator challenges. The whole capacity of each table is listed or excluded separately. A refused caller can try again later or on another node, and no transaction, proof or block is judged by a share.",
+        "reason": "How Torii divides its node-local tables among their users, so that one user cannot fill a table and thereby refuse everybody else: one owner holds at most an eighth of the nonces in a replay cache, but always at least 256 while the cache has room, and one client address holds a part of the pending operator challenges. The data-availability compute lane admits four requests for each compute slot and gives one producer a quarter of these places, and one producer holds at most three times the tickets and the bytes of retained sources that it leaves free. The whole capacity of each table is listed or excluded separately. A refused caller can try again later or on another node, and no transaction, proof or block is judged by a share.",
         "files": [
           {
             "path": "crates/iroha_torii/src/bounded_replay_cache.rs",
@@ -31454,6 +31454,24 @@
             ],
             "exprs": {
               "CLIENT_SHARE_DIVISOR": "16"
+            }
+          },
+          {
+            "path": "crates/iroha_torii/src/da/compute_lane.rs",
+            "symbols": [
+              "PLACES_PER_SLOT"
+            ],
+            "exprs": {
+              "PLACES_PER_SLOT": "4"
+            }
+          },
+          {
+            "path": "crates/iroha_torii/src/da/source_quota.rs",
+            "symbols": [
+              "SHARE_OF_FREE"
+            ],
+            "exprs": {
+              "SHARE_OF_FREE": "3"
             }
           }
         ]
@@ -37055,13 +37073,14 @@
           ]
         },
         {
-          "reason": "The producer finance book admits draw periods at offsets 0 through 255 and tracks at most 1,024 distinct credit clusters. These are capacities of an individual economic State record. The enclosing transaction and any proof retain their separate limits.",
+          "reason": "The producer finance book admits draw periods at offsets 0 through 255 and tracks at most 1,024 distinct credit clusters and 1,024 producers with exposure. These are capacities of an individual economic State record. The enclosing transaction and any proof retain their separate limits.",
           "files": [
             {
               "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs",
               "sites": {
                 "index >= 256": 1,
-                "next.clusters.len() > 1024": 1
+                "next.clusters.len() > 1024": 1,
+                "self.producers.len() > 1024": 1
               }
             }
           ]

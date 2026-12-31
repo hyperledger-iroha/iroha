@@ -10,6 +10,9 @@ use iroha_data_model::da::manifest::DaManifestV1;
 use iroha_fs::{OwnerDirectory, PrivateDirectory, PublishMode};
 
 const MAX_TICKETS: usize = 4096;
+/// How many times what it leaves free one producer may hold. `scripts/taikai_capacity.py` uses the
+/// same factor.
+const SHARE_OF_FREE: usize = 3;
 const INDEX_BYTES: usize = 2 << 20;
 const BLOCK: u64 = 4096;
 const LOCK: &str = "lock";
@@ -28,6 +31,8 @@ const QUOTA: &str = "source-quota";
 )]
 #[norito_schema(name = "iroha_torii::da::source::Reservation")]
 struct Reservation {
+    /// The producer whose share this ticket counts towards.
+    owner: [u8; 32],
     ticket: [u8; 32],
     manifest: [u8; 32],
     expires: u64,
@@ -51,7 +56,12 @@ struct Inventory {
 }
 
 impl Reservation {
-    fn new(manifest: &DaManifestV1, digest: [u8; 32], assigned: u64) -> io::Result<Self> {
+    fn new(
+        manifest: &DaManifestV1,
+        digest: [u8; 32],
+        owner: [u8; 32],
+        assigned: u64,
+    ) -> io::Result<Self> {
         if manifest.chunks.is_empty()
             || manifest.chunks.len() > super::super::rs16::MAX_MANIFEST_CHUNK_COMMITMENTS
         {
@@ -88,6 +98,7 @@ impl Reservation {
             staging = staging.max(bytes + BLOCK);
         }
         Ok(Self {
+            owner,
             taikai,
             ticket: *manifest.storage_ticket.as_bytes(),
             manifest: digest,
@@ -96,6 +107,43 @@ impl Reservation {
             chunks: manifest.chunks.len() as u32,
         })
     }
+}
+
+/// Refuse `wanted` if it does not fit, or if it is more than its producer's share.
+///
+/// A producer's first ticket needs only free space. With every further one the producer may hold
+/// at most [`SHARE_OF_FREE`] times what it leaves free. One producer can therefore take three
+/// quarters of the spool, two can take three sevenths each, and there is always room left for a
+/// producer that holds nothing.
+fn admit(rows: &[Reservation], wanted: &Reservation, budget: u64) -> io::Result<()> {
+    let charge = |own: bool| {
+        rows.iter()
+            .filter(|row| !own || row.owner == wanted.owner)
+            .try_fold((0_usize, 0_u64), |(tickets, bytes), row| {
+                Some((tickets + 1, bytes.checked_add(row.charge)?))
+            })
+            .ok_or_else(|| invalid("DA quota charge overflow"))
+    };
+    let (tickets, bytes) = charge(false)?;
+    let full = |text| Err(io::Error::new(io::ErrorKind::StorageFull, text));
+    let Some(free_tickets) = MAX_TICKETS.checked_sub(tickets + 1) else {
+        return full("DA retained source budget is full");
+    };
+    let Some(free_bytes) = budget
+        .checked_sub(bytes)
+        .and_then(|free| free.checked_sub(wanted.charge))
+    else {
+        return full("DA retained source budget is full");
+    };
+    let (own_tickets, own_bytes) = charge(true)?;
+    if own_tickets > 0
+        && (own_tickets + 1 > free_tickets * SHARE_OF_FREE
+            || own_bytes.saturating_add(wanted.charge)
+                > free_bytes.saturating_mul(SHARE_OF_FREE as u64))
+    {
+        return full("DA producer holds its share of the retained source budget");
+    }
+    Ok(())
 }
 
 fn invalid(text: &'static str) -> io::Error {
@@ -274,16 +322,18 @@ fn release(root: &OwnerDirectory, row: &Reservation) -> io::Result<()> {
 
 /// Authorization is journaled and synced before the first source shard. Failed writes keep
 /// their original charge until an identical retry finishes or committed time permits reclamation.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn reserve(
     spool: &Path,
     manifest: &DaManifestV1,
     digest: [u8; 32],
+    owner: [u8; 32],
     assigned: u64,
     finalized: u64,
     budget: u64,
     on_admit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<Lease> {
-    let wanted = Reservation::new(manifest, digest, assigned)?;
+    let wanted = Reservation::new(manifest, digest, owner, assigned)?;
     if wanted.expires <= finalized {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -307,7 +357,7 @@ pub(super) fn reserve(
         }
         let rows = &mut index.rows;
         let existing = rows.binary_search_by_key(&wanted.ticket, |r| r.ticket);
-        let mut fit = true;
+        let mut admitted = Ok(());
         if let Ok(i) = existing {
             if rows[i] != wanted {
                 return Err(invalid("DA retry changes its original source reservation"));
@@ -316,14 +366,10 @@ pub(super) fn reserve(
             if existing_source(&root, &wanted.ticket)?.is_some() {
                 return Err(invalid("DA source exists without its ticket reservation"));
             }
-            let total = rows
-                .iter()
-                .try_fold(0u64, |s, r| s.checked_add(r.charge))
-                .ok_or_else(|| invalid("DA quota charge overflow"))?;
-            fit = rows.len() < MAX_TICKETS && wanted.charge <= budget.saturating_sub(total);
+            admitted = admit(rows, &wanted, budget);
             // A single submission reclaims at most four expired tickets. No shared
             // ledger lock is held while potentially thousands of shard files are removed.
-            if attempted.len() < 4 && (!fit || attempted.is_empty()) {
+            if attempted.len() < 4 && (admitted.is_err() || attempted.is_empty()) {
                 let mut tried = [false; 256];
                 let mut selected = None;
                 let start = rows.partition_point(|row| row.ticket < wanted.ticket);
@@ -382,12 +428,7 @@ pub(super) fn reserve(
                 }
             }
         }
-        if !fit {
-            return Err(io::Error::new(
-                io::ErrorKind::StorageFull,
-                "DA retained source budget is full",
-            ));
-        }
+        admitted?;
         let (staging, guard) = exclusive_stage(
             &control,
             &stripe(&wanted.ticket),
@@ -422,7 +463,7 @@ pub(super) fn verify_lease(
     let control = root.open_private_child(QUOTA)?;
     let index = read_index(&control)?;
     let rows = &index.rows;
-    let nominal = Reservation::new(manifest, *digest, assigned)?;
+    let mut nominal = Reservation::new(manifest, *digest, [0; 32], assigned)?;
     let ticket = nominal.ticket;
     if nominal.expires <= index.retired_through {
         // A signed, already committed pin may still need its historical
@@ -433,6 +474,8 @@ pub(super) fn verify_lease(
         .binary_search_by_key(&ticket, |r| r.ticket)
         .map_err(|_| invalid("missing DA source reservation"))?;
     let row = &rows[i];
+    // The manifest does not name its producer. Nothing is charged to anybody here.
+    nominal.owner = row.owner;
     if row != &nominal {
         return Err(invalid(
             "retained DA source reservation differs from the manifest",
@@ -447,4 +490,87 @@ pub(super) fn verify_lease(
         _guard: guard,
         expires: row.expires,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(owner: u8, ticket: u16, charge: u64) -> Reservation {
+        let mut id = [0; 32];
+        id[..2].copy_from_slice(&ticket.to_be_bytes());
+        Reservation {
+            owner: [owner; 32],
+            ticket: id,
+            manifest: [0; 32],
+            expires: 1,
+            charge,
+            chunks: 1,
+            taikai: false,
+        }
+    }
+
+    fn refusal(rows: &[Reservation], wanted: &Reservation, budget: u64) -> String {
+        let error = admit(rows, wanted, budget).expect_err("the ticket is refused");
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        error.to_string()
+    }
+
+    #[test]
+    fn one_producer_leaves_a_quarter_of_the_budget_free() {
+        const BUDGET: u64 = 160;
+        let mut rows = Vec::new();
+        for ticket in 0..12 {
+            admit(&rows, &row(1, ticket, 10), BUDGET).expect("within three quarters");
+            rows.push(row(1, ticket, 10));
+        }
+        assert!(refusal(&rows, &row(1, 12, 10), BUDGET).contains("its share"));
+        assert!(refusal(&rows, &row(1, 12, 1), BUDGET).contains("its share"));
+
+        for ticket in 20..23 {
+            admit(&rows, &row(2, ticket, 10), BUDGET).expect("another producer has room");
+            rows.push(row(2, ticket, 10));
+        }
+        assert!(refusal(&rows, &row(2, 23, 10), BUDGET).contains("its share"));
+        admit(&rows, &row(3, 30, 10), BUDGET).expect("a first ticket needs only free space");
+        assert!(refusal(&rows, &row(3, 30, 11), BUDGET).contains("is full"));
+    }
+
+    #[test]
+    fn one_producer_cannot_take_every_ticket() {
+        let all = u16::try_from(MAX_TICKETS).expect("ticket count");
+        let share = all / 4 * 3;
+        let mut rows: Vec<_> = (0..share - 1).map(|ticket| row(1, ticket, 1)).collect();
+        let last = row(1, share - 1, 1);
+        admit(&rows, &last, u64::MAX).expect("the last ticket of the share");
+        rows.push(last);
+        assert!(refusal(&rows, &row(1, share, 1), u64::MAX).contains("its share"));
+        admit(&rows, &row(2, share, 1), u64::MAX).expect("another producer has room");
+        rows.extend((share..all).map(|ticket| row(3, ticket, 1)));
+        assert!(refusal(&rows, &row(2, u16::MAX, 1), u64::MAX).contains("is full"));
+    }
+
+    #[test]
+    fn an_overflowing_journal_charge_is_refused() {
+        let rows = [row(1, 0, u64::MAX), row(2, 1, 1)];
+        let error = admit(&rows, &row(3, 2, 1), u64::MAX).expect_err("the total overflows");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn a_journal_of_maximum_length_fits_its_bound() {
+        let rows = (0..u16::try_from(MAX_TICKETS).expect("ticket count"))
+            .map(|ticket| Reservation {
+                expires: u64::MAX,
+                chunks: u32::MAX,
+                ..row(u8::MAX, ticket, u64::MAX)
+            })
+            .collect();
+        let inventory = Inventory {
+            retired_through: u64::MAX,
+            rows,
+        };
+        let encoded = norito::encode_canonical(&inventory).expect("encode the journal");
+        assert!(encoded.len() <= INDEX_BYTES, "{} bytes", encoded.len());
+    }
 }

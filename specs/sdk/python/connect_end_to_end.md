@@ -461,6 +461,9 @@ print("ISO status:", status.status, "pacs.002 code:", status.pacs002_code)
 print("Ledger record:", status.ledger_id, status.transaction_hash)
 ```
 
+- Message ids are unique per sender. If several participants sent you the same id,
+  pass `sender="<participant id>"` to `wait_for_iso_message_status` or
+  `get_iso_message_status[_typed]`.
 - `submit_iso_pacs009[_typed]` mirrors the same signature for PvP cash legs; pass
   `content_type="application/pacs009+xml"` when Torii enforces strict MIME values.
 - `submit_iso_pacs008_and_wait`/`submit_iso_pacs009_and_wait` accept a `wait={}`

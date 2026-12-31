@@ -2114,6 +2114,66 @@ test("getIsoMessageStatus fetches status JSON and validates input", async () => 
   );
 });
 
+test("getIsoMessageStatus names the sender of a shared message id", async () => {
+  const urls = [];
+  let sender = "originator-bank";
+  const client = new ToriiClient(BASE_URL, {
+    fetchImpl: async (url) => {
+      urls.push(url);
+      return createResponse({
+        status: 200,
+        jsonData: createIsoStatusPayload({
+          message_id: "PAY-1",
+          admitting_participant_id: sender,
+        }),
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+  const status = await client.getIsoMessageStatus("PAY-1", { sender: "originator-bank" });
+  assert.equal(status.admitting_participant_id, "originator-bank");
+  sender = "other-bank";
+  await assert.rejects(
+    () => client.getIsoMessageStatus("PAY-1", { sender: "originator-bank" }),
+    /admitting_participant_id does not match the requested sender/,
+  );
+  const url = `${BASE_URL}/v1/iso20022/messages/PAY-1?sender=originator-bank`;
+  assert.deepEqual(urls, [url, url]);
+  await assert.rejects(
+    () => client.getIsoMessageStatus("PAY-1", { sender: " " }),
+    /getIsoMessageStatus\.options\.sender must not be empty/,
+  );
+});
+
+test("waitForIsoMessageStatus polls the message of the named sender", async () => {
+  const urls = [];
+  const client = new ToriiClient(BASE_URL, {
+    fetchImpl: async (url) => {
+      urls.push(url);
+      return createResponse({
+        status: 200,
+        jsonData: createIsoStatusPayload({
+          message_id: "PAY-1",
+          status: "Rejected",
+          pacs002_code: "RJCT",
+          admitting_participant_id: "other-bank",
+        }),
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+  const status = await client.waitForIsoMessageStatus("PAY-1", {
+    sender: "other-bank",
+    maxAttempts: 1,
+  });
+  assert.equal(status.admitting_participant_id, "other-bank");
+  assert.deepEqual(urls, [`${BASE_URL}/v1/iso20022/messages/PAY-1?sender=other-bank`]);
+  await assert.rejects(
+    () => client.waitForIsoMessageStatus("PAY-1", { sender: "" }),
+    /waitForIsoMessageStatus\.options\.sender must not be empty/,
+  );
+});
+
 test("getIsoMessageStatus rejects non-object options", async () => {
   const client = new ToriiClient(BASE_URL, {
     fetchImpl: async () => {

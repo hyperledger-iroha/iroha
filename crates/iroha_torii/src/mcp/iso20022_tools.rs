@@ -147,7 +147,7 @@ fn iroha_iso20022_colr012_submit_tool() -> ToolSpec {
 fn iroha_iso20022_status_get_tool() -> ToolSpec {
     ToolSpec::route(
         "iroha.iso20022.status.get".to_owned(),
-        "Fetch ISO 20022 bridge status by canonical `path.msg_id`; access is limited to either original participant or a configured audit admin."
+        "Fetch ISO 20022 bridge status by canonical `path.msg_id`; access is limited to either original participant or a configured audit admin. Message ids are unique per sender: `query.sender` names the sending participant when several used the same id."
             .to_owned(),
         manual_tool_effect_from_name("iroha.iso20022.status.get"),
         Method::GET,
@@ -163,6 +163,13 @@ fn iroha_iso20022_status_get_tool() -> ToolSpec {
                     "required": ["msg_id"],
                     "properties": {
                         "msg_id": { "type": "string" }
+                    }
+                },
+                "query": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "sender": { "type": "string" }
                     }
                 },
                 "operator_auth": (iso20022_operator_auth_schema()),

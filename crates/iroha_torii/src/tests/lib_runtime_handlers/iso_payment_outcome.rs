@@ -1,5 +1,7 @@
 // ISO lifecycle settlement must use the same authenticated execution outcome as reconciliation.
 
+use crate::tests::{iso_counterparty_message, iso_originator_message};
+
 struct IsoPaymentOutcomeFixture {
     app: SharedAppState,
     transaction_hash: HashOf<SignedTransaction>,
@@ -220,8 +222,13 @@ impl IsoPaymentOutcomeFixture {
             .expect("signed native payment");
         let hash = transaction.hash();
         let entrypoint_hash = transaction.hash_as_entrypoint();
-        assert!(runtime.update_message_context("outcome-payment", context));
-        runtime.mark_accepted("outcome-payment", &hash.to_string());
+        assert!(
+            runtime.update_message_context(&iso_originator_message("outcome-payment"), context)
+        );
+        runtime.mark_accepted(
+            &iso_originator_message("outcome-payment"),
+            &hash.to_string(),
+        );
         let pending_payment = if committed {
             assert_eq!(chain.commit(vec![transaction]), vec![!rejected]);
             None
@@ -288,7 +295,7 @@ impl IsoPaymentOutcomeFixture {
         );
         assert_eq!(
             runtime
-                .message_status("outcome-payment")
+                .message_status(&iso_originator_message("outcome-payment"))
                 .unwrap()
                 .status_label(),
             "Accepted"
@@ -384,7 +391,7 @@ async fn iso_settlement_rejects_included_but_rejected_payment_before_reconciliat
     let runtime = fixture.app.iso_bridge.as_ref().unwrap();
     assert_ne!(
         runtime
-            .message_status("outcome-payment")
+            .message_status(&iso_originator_message("outcome-payment"))
             .unwrap()
             .pacs002_code(),
         "ACSC"
@@ -392,13 +399,13 @@ async fn iso_settlement_rejects_included_but_rejected_payment_before_reconciliat
     reconcile_iso_bridge_transactions(runtime, &fixture.app).expect("canonical reconciliation");
     assert_eq!(
         runtime
-            .message_status("outcome-payment")
+            .message_status(&iso_originator_message("outcome-payment"))
             .unwrap()
             .status_label(),
         "Rejected"
     );
     let rejected = runtime
-        .message_status("outcome-payment")
+        .message_status(&iso_originator_message("outcome-payment"))
         .unwrap()
         .native_payment_json();
     assert_eq!(rejected["verified"].as_bool(), Some(true));
@@ -427,13 +434,13 @@ async fn iso_settlement_accepts_successful_payment_without_later_network_traffic
     let runtime = fixture.app.iso_bridge.as_ref().unwrap();
     assert_eq!(
         runtime
-            .message_status("outcome-payment")
+            .message_status(&iso_originator_message("outcome-payment"))
             .unwrap()
             .pacs002_code(),
         "ACSC"
     );
     let native = runtime
-        .message_status("outcome-payment")
+        .message_status(&iso_originator_message("outcome-payment"))
         .unwrap()
         .native_payment_json();
     assert_eq!(native["verified"].as_bool(), Some(true));
@@ -456,7 +463,7 @@ async fn iso_settlement_accepts_successful_payment_without_later_network_traffic
         .expect("fixture carrier time");
     assert_eq!(
         runtime
-            .message_status("outcome-payment")
+            .message_status(&iso_originator_message("outcome-payment"))
             .unwrap()
             .settled_at(),
         Some(canonical_time)
@@ -464,7 +471,7 @@ async fn iso_settlement_accepts_successful_payment_without_later_network_traffic
     reconcile_iso_bridge_transactions(runtime, &fixture.app).expect("idempotent reconciliation");
     assert_eq!(
         runtime
-            .message_status("outcome-payment")
+            .message_status(&iso_originator_message("outcome-payment"))
             .unwrap()
             .settled_at(),
         Some(canonical_time)
@@ -472,14 +479,18 @@ async fn iso_settlement_accepts_successful_payment_without_later_network_traffic
     let restored = Iso20022BridgeRuntime::from_config(&fixture.config)
         .unwrap()
         .unwrap();
-    let pending = restored.message_status("outcome-payment").unwrap();
+    let pending = restored
+        .message_status(&iso_originator_message("outcome-payment"))
+        .unwrap();
     assert_eq!(pending.pacs002_code(), "PDNG");
     assert_eq!(
         pending.native_payment_json()["verified"].as_bool(),
         Some(false)
     );
     reconcile_iso_bridge_transactions(&restored, &fixture.app).expect("authenticate after restart");
-    let recovered = restored.message_status("outcome-payment").unwrap();
+    let recovered = restored
+        .message_status(&iso_originator_message("outcome-payment"))
+        .unwrap();
     assert_eq!(recovered.pacs002_code(), "ACSC");
     assert_eq!(recovered.native_payment_json(), native);
     assert_eq!(recovered.settled_at(), Some(canonical_time));
@@ -511,7 +522,7 @@ async fn iso_settlement_rejects_absent_canonical_payment() {
             .iso_bridge
             .as_ref()
             .unwrap()
-            .message_status("outcome-payment")
+            .message_status(&iso_originator_message("outcome-payment"))
             .unwrap()
             .pacs002_code(),
         "ACSC"
@@ -522,7 +533,7 @@ async fn iso_settlement_rejects_absent_canonical_payment() {
             .iso_bridge
             .as_ref()
             .unwrap()
-            .message_status("outcome-settlement")
+            .message_status(&iso_counterparty_message("outcome-settlement"))
             .is_none(),
         "missing finality must leave the lifecycle identity retryable"
     );
@@ -564,7 +575,7 @@ async fn iso_settlement_rejects_conflicting_canonical_carrier() {
             .iso_bridge
             .as_ref()
             .unwrap()
-            .message_status("outcome-payment")
+            .message_status(&iso_originator_message("outcome-payment"))
             .unwrap()
             .pacs002_code(),
         "ACSC"
@@ -575,7 +586,7 @@ async fn iso_settlement_rejects_conflicting_canonical_carrier() {
             .iso_bridge
             .as_ref()
             .unwrap()
-            .message_status("outcome-settlement")
+            .message_status(&iso_counterparty_message("outcome-settlement"))
             .is_none(),
         "an unavailable authenticated outcome must leave lifecycle admission retryable"
     );
@@ -599,10 +610,14 @@ async fn iso_settlement_rejects_a_different_authenticated_participant() {
     fixture.operator = checked_torii_test_ed25519_keypair(0x81, "ISO originator operator");
     assert!(fixture.submit_settlement().await.is_err());
     let runtime = fixture.app.iso_bridge.as_ref().unwrap();
-    assert!(runtime.message_status("outcome-settlement").is_none());
+    assert!(
+        runtime
+            .message_status(&iso_counterparty_message("outcome-settlement"))
+            .is_none()
+    );
     assert_ne!(
         runtime
-            .message_status("outcome-payment")
+            .message_status(&iso_originator_message("outcome-payment"))
             .unwrap()
             .pacs002_code(),
         "ACSC"
@@ -625,13 +640,19 @@ async fn iso_reported_return_preserves_native_success_and_balances() {
         .await
         .expect("successful original payment");
     let runtime = fixture.app.iso_bridge.as_ref().unwrap();
-    let before = runtime.message_status("outcome-payment").unwrap();
+    let before = runtime
+        .message_status(&iso_originator_message("outcome-payment"))
+        .unwrap();
     assert!(matches!(
         fixture.submit_return("5.001").await,
         Err(Error::Query(iroha_data_model::ValidationFail::NotPermitted(reason)))
             if reason.contains("TxInf[0]/RtrdInstdAmt")
     ));
-    assert!(runtime.message_status("outcome-return").is_none());
+    assert!(
+        runtime
+            .message_status(&iso_counterparty_message("outcome-return"))
+            .is_none()
+    );
     let (status, JsonBody(report)) = fixture
         .submit_return("10.00")
         .await
@@ -651,7 +672,9 @@ async fn iso_reported_return_preserves_native_success_and_balances() {
     assert_eq!(external["amount"].as_str(), Some("10"));
     assert_eq!(external["currency"].as_str(), Some("USD"));
     assert_eq!(external["reason_code"].as_str(), Some("AC01"));
-    let after = runtime.message_status("outcome-payment").unwrap();
+    let after = runtime
+        .message_status(&iso_originator_message("outcome-payment"))
+        .unwrap();
     assert_eq!(after.pacs002_code(), "ACSC");
     assert_eq!(after.transaction_hash(), before.transaction_hash());
     assert_eq!(after.settled_at(), before.settled_at());
@@ -659,7 +682,7 @@ async fn iso_reported_return_preserves_native_success_and_balances() {
     assert_eq!(after.status_history().len(), before.status_history().len());
     assert_eq!(after.detail(), before.detail());
     let lifecycle = runtime
-        .message_status("outcome-return")
+        .message_status(&iso_counterparty_message("outcome-return"))
         .expect("separate durable lifecycle");
     assert!(lifecycle.transaction_hash().is_none());
     assert!(lifecycle.settled_at().is_none());
@@ -733,7 +756,7 @@ async fn iso_reported_return_wakes_idle_worker_after_final_payment() {
     tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
         loop {
             if runtime
-                .message_status("outcome-return")
+                .message_status(&iso_counterparty_message("outcome-return"))
                 .unwrap()
                 .reported_return_json()["disposition"]
                 .as_str()
@@ -749,7 +772,7 @@ async fn iso_reported_return_wakes_idle_worker_after_final_payment() {
     assert_eq!(fixture.chain.height(), 2);
     assert_eq!(
         runtime
-            .message_status("outcome-payment")
+            .message_status(&iso_originator_message("outcome-payment"))
             .unwrap()
             .pacs002_code(),
         "ACSC"
@@ -784,7 +807,9 @@ async fn iso_reported_return_recovers_original_outcome_after_restart() {
             shutdown.clone(),
         )
         .unwrap();
-        let report = restored.message_status("outcome-return").unwrap();
+        let report = restored
+            .message_status(&iso_counterparty_message("outcome-return"))
+            .unwrap();
         assert_eq!(
             report.reported_return_json()["disposition"].as_str(),
             Some(if rejected {
@@ -799,7 +824,7 @@ async fn iso_reported_return_recovers_original_outcome_after_restart() {
         assert!(report.settled_at().is_none());
         assert_eq!(
             restored
-                .message_status("outcome-payment")
+                .message_status(&iso_originator_message("outcome-payment"))
                 .unwrap()
                 .pacs002_code(),
             if rejected { "RJCT" } else { "ACSC" }
@@ -818,13 +843,13 @@ async fn iso_settlement_canonical_success_supersedes_local_rejection_with_exact_
     let fixture = IsoPaymentOutcomeFixture::new(false);
     let runtime = fixture.app.iso_bridge.as_ref().unwrap();
     assert!(runtime.mark_rejected(
-        "outcome-payment",
+        &iso_originator_message("outcome-payment"),
         Some("local submission observation failed".to_owned()),
         None
     ));
     assert_eq!(
         runtime
-            .message_status("outcome-payment")
+            .message_status(&iso_originator_message("outcome-payment"))
             .unwrap()
             .transaction_hash(),
         Some(fixture.transaction_hash.to_string().as_str())
@@ -833,7 +858,9 @@ async fn iso_settlement_canonical_success_supersedes_local_rejection_with_exact_
         .submit_settlement()
         .await
         .expect("authenticated canonical success overrides only local status");
-    let original = runtime.message_status("outcome-payment").unwrap();
+    let original = runtime
+        .message_status(&iso_originator_message("outcome-payment"))
+        .unwrap();
     assert_eq!(original.pacs002_code(), "ACSC");
     assert_eq!(
         original.settled_at(),
@@ -855,14 +882,14 @@ async fn iso_reported_return_canonical_success_supersedes_local_queue_expiry() {
     reconcile_iso_bridge_transactions(runtime, &fixture.app).expect("canonical original recovery");
     assert_eq!(
         runtime
-            .message_status("outcome-payment")
+            .message_status(&iso_originator_message("outcome-payment"))
             .unwrap()
             .pacs002_code(),
         "ACSC"
     );
     assert_eq!(
         runtime
-            .message_status("outcome-return")
+            .message_status(&iso_counterparty_message("outcome-return"))
             .unwrap()
             .reported_return_json()["disposition"]
             .as_str(),
@@ -961,12 +988,19 @@ impl IsoPaymentOutcomeFixture {
             .expect("gateway carrier witness");
         payload.fee_payment = crate::quote_internal_fee_payment(&app, &payload, &witness)
             .expect("quote a distinct signed gateway carrier");
-        assert!(runtime.update_message_context("other-gateway-payment", context));
-        let transaction = runtime.sign_transaction_payload(payload).unwrap();
         assert!(
-            runtime.bind_transaction_hash("other-gateway-payment", &transaction.hash().to_string())
+            runtime
+                .update_message_context(&iso_originator_message("other-gateway-payment"), context)
         );
-        runtime.mark_accepted("other-gateway-payment", &transaction.hash().to_string());
+        let transaction = runtime.sign_transaction_payload(payload).unwrap();
+        assert!(runtime.bind_transaction_hash(
+            &iso_originator_message("other-gateway-payment"),
+            &transaction.hash().to_string()
+        ));
+        runtime.mark_accepted(
+            &iso_originator_message("other-gateway-payment"),
+            &transaction.hash().to_string(),
+        );
         (app, transaction, store, config)
     }
 
@@ -1011,7 +1045,7 @@ async fn iso_native_two_gateways_recover_one_business_effect_and_honest_rejected
         .iso_bridge
         .as_ref()
         .unwrap()
-        .message_status("other-gateway-payment")
+        .message_status(&iso_originator_message("other-gateway-payment"))
         .unwrap();
     let native = status.native_payment_json();
     assert_eq!(status.pacs002_code(), "ACSC");
@@ -1038,13 +1072,15 @@ async fn iso_native_two_gateways_recover_one_business_effect_and_honest_rejected
         .unwrap();
     assert_eq!(
         restored
-            .message_status("other-gateway-payment")
+            .message_status(&iso_originator_message("other-gateway-payment"))
             .unwrap()
             .pacs002_code(),
         "PDNG"
     );
     reconcile_iso_bridge_transactions(&restored, &app).unwrap();
-    let recovered = restored.message_status("other-gateway-payment").unwrap();
+    let recovered = restored
+        .message_status(&iso_originator_message("other-gateway-payment"))
+        .unwrap();
     assert_eq!(recovered.pacs002_code(), "ACSC");
     assert_eq!(recovered.native_payment_json(), native);
     let recipient = AccountId::new(
@@ -1085,7 +1121,7 @@ async fn iso_native_same_reference_different_terms_never_recovers_original_as_re
         .iso_bridge
         .as_ref()
         .unwrap()
-        .message_status("other-gateway-payment")
+        .message_status(&iso_originator_message("other-gateway-payment"))
         .unwrap();
     assert_eq!(status.pacs002_code(), "RJCT");
     let native = status.native_payment_json();

@@ -656,11 +656,8 @@ fn loads_come_from_the_issuance_that_names_their_transaction() {
     let entrypoint = ledger.load(&payer);
     let hash: [u8; 32] = *entrypoint.hash().as_ref();
     let result = TransactionResult::new(Ok(Vec::new()));
-    let transaction = BorrowedNetworkTransaction {
-        entrypoint: &entrypoint,
-        entrypoint_hash: entrypoint.hash(),
-        result: TransactionResultRef::Baseline(&result),
-    };
+    let transaction =
+        BorrowedNetworkTransaction::new(&entrypoint, TransactionResultRef::Baseline(&result));
     // The issuance names another transaction: a later reuse of the request id moved nothing.
     let earlier = ledger.issuance(&payer, 103_225, None, ([0x77; 32], 7));
     ledger.insert(
@@ -694,11 +691,8 @@ fn loads_come_from_the_issuance_that_names_their_transaction() {
             iroha_data_model::ValidationFail::NotPermitted("fixture".to_owned()),
         ),
     ));
-    let rejected = BorrowedNetworkTransaction {
-        entrypoint: &entrypoint,
-        entrypoint_hash: entrypoint.hash(),
-        result: TransactionResultRef::Baseline(&failed),
-    };
+    let rejected =
+        BorrowedNetworkTransaction::new(&entrypoint, TransactionResultRef::Baseline(&failed));
     let app = crate::tests_runtime_handlers::mk_app_state_for_tests();
     let view = app.state.view();
     let mut budget = MultisigHistoryBudget::new(64, 1 << 20);
@@ -1333,11 +1327,8 @@ impl LedgerFixture {
     ) -> Result<Option<(String, Vec<Movement>)>, crate::Error> {
         let app = crate::tests_runtime_handlers::mk_app_state_for_tests();
         let view = app.state.view();
-        let transaction = BorrowedNetworkTransaction {
-            entrypoint,
-            entrypoint_hash: entrypoint.hash(),
-            result: TransactionResultRef::Baseline(result),
-        };
+        let transaction =
+            BorrowedNetworkTransaction::new(entrypoint, TransactionResultRef::Baseline(result));
         project_transaction(
             &transaction,
             height,

@@ -557,8 +557,9 @@ test("IVM artifact browser leaf excludes Node and Buffer shims", async () => {
 test("bundle targets retain canonical module ownership and accurate byte inventories", async () => {
   const expected = new Map([
     // These three targets use noritoContractCodecs.js without noritoContractMetadata.js.
-    // Torii also includes Kaigi session calls and the deferred governance reads.
-    ["toriiClient.js", { modules: 207 }],
+    // Torii also includes Kaigi session calls, the deferred governance reads and the
+    // checks of economic reads.
+    ["toriiClient.js", { modules: 208 }],
     // Game payouts also validate the destination's native account and controller.
     ["transactionCodec.js (browser)", { modules: 111 }],
     ["nexusApp.js (browser)", { modules: 125 }],

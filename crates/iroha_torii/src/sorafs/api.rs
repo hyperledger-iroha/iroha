@@ -40195,7 +40195,7 @@ mod advert_tests {
         // neither wait for the exclusive lock nor read any admission again.
         let reader = cache.read().await;
         let second = tokio::time::timeout(
-            Duration::from_secs(5),
+            crate::test_utils::HANG_LIMIT,
             provider_list_response(&app, &cache, 1, || now),
         )
         .await

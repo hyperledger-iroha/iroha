@@ -545,9 +545,20 @@ def get_iso_message_status(
     client: Any,
     path: str,
     *,
+    sender: Optional[str] = None,
     timeout: Optional[float],
     context: str,
 ) -> Optional[Any]:
     """Sign and dispatch one existing ISO status read exactly once."""
 
-    return _request_iso_record(client, path, timeout=timeout, context=context)
+    target = path if sender is None else f"{path}?{urlencode({'sender': sender})}"
+    record = _request_iso_record(client, target, timeout=timeout, context=context)
+    if (
+        record is not None
+        and sender is not None
+        and record.get("admitting_participant_id") != sender
+    ):
+        raise RuntimeError(
+            "ISO status response admitting_participant_id does not match the requested sender"
+        )
+    return record

@@ -2873,8 +2873,8 @@ struct AppState {
     #[cfg(feature = "app_api")]
     recipient_lookup_rate_limiter: limits::RateLimiter,
     da_ingest: iroha_config::parameters::actual::DaIngest,
-    da_ingest_compute_inflight: Arc<tokio::sync::Semaphore>,
-    da_upload_finishes: Arc<tokio::sync::Semaphore>,
+    #[cfg(feature = "app_api")]
+    da_compute_lane: da::ComputeLane,
     da_spooler: Option<Arc<da::DaSpooler>>,
     sumeragi: Option<iroha_core::sumeragi::node::NodeHandle>,
     #[cfg(any(feature = "app_api", feature = "connect"))]
@@ -3769,7 +3769,7 @@ fn reconcile_iso_bridge_transactions(
                 BackgroundHistoryRefusal::Budget => {
                     iroha_logger::error!(
                         ?error,
-                        message_id = %request.message_id,
+                        message = %request.key,
                         "ISO native payment needs a history read this node's budget cannot serve; it stays unresolved"
                     );
                 }
@@ -28376,7 +28376,7 @@ macro_rules! iso_payment_submission_handlers {
                     .map_err(|err| Error::Query(map_iso_error(err)))?;
                 let msg_id = Iso20022BridgeRuntime::payment_message_id($message_type, &parsed)
                     .map_err(|err| Error::Query(map_iso_error(err)))?;
-                runtime
+                let message = runtime
                     .admit_authenticated_inbound(&msg_id, &metadata, parties)
                     .map_err(map_iso_admission_error)?;
                 let now_ms = routing::asset_alias_observation_time_ms(app.state.as_ref());
@@ -28392,14 +28392,14 @@ macro_rules! iso_payment_submission_handlers {
                     ) {
                         Ok(result) => result,
                         Err(err) => {
-                            runtime.mark_rejected(&msg_id, Some(err.to_string()), None);
+                            runtime.mark_rejected(&message, Some(err.to_string()), None);
                             return Err(Error::Query(map_iso_error(err)));
                         }
                     }
                 };
-                if !runtime.update_message_context(&msg_id, context.clone()) {
+                if !runtime.update_message_context(&message, context.clone()) {
                     runtime.mark_rejected(
-                        &msg_id,
+                        &message,
                         Some("failed to retain admitted ISO message context".to_owned()),
                         Some("PRTRY:DURABILITY_FAILURE"),
                     );
@@ -28413,29 +28413,29 @@ macro_rules! iso_payment_submission_handlers {
                 let witness = match runtime.authority_witness() {
                     Ok(witness) => witness,
                     Err(err) => {
-                        runtime.mark_rejected(&msg_id, Some(err.to_string()), None);
+                        runtime.mark_rejected(&message, Some(err.to_string()), None);
                         return Err(Error::Query(map_iso_error(err)));
                     }
                 };
                 transaction_payload.fee_payment = match quote_internal_fee_payment(&app, &transaction_payload, &witness) {
                     Ok(intent) => intent,
                     Err(err) => {
-                        runtime.mark_rejected(&msg_id, Some(err.to_string()), None);
+                        runtime.mark_rejected(&message, Some(err.to_string()), None);
                         return Err(err);
                     }
                 };
                 let transaction = match runtime.sign_transaction_payload(transaction_payload) {
                     Ok(transaction) => transaction,
                     Err(err) => {
-                        runtime.mark_rejected(&msg_id, Some(err.to_string()), None);
+                        runtime.mark_rejected(&message, Some(err.to_string()), None);
                         return Err(Error::Query(map_iso_error(err)));
                     }
                 };
                 let tx_hash = transaction.hash();
                 let tx_hash_str = format!("{}", tx_hash);
-                if !runtime.bind_transaction_hash(&msg_id, &tx_hash_str) {
+                if !runtime.bind_transaction_hash(&message, &tx_hash_str) {
                     runtime.mark_rejected(
-                        &msg_id,
+                        &message,
                         Some("failed to reserve signed ISO transaction identity".to_owned()),
                         Some("PRTRY:DURABILITY_FAILURE"),
                     );
@@ -28456,11 +28456,11 @@ macro_rules! iso_payment_submission_handlers {
                         }
                         _ => (err.to_string(), None),
                     };
-                    runtime.mark_rejected(&msg_id, Some(detail), reason_code);
+                    runtime.mark_rejected(&message, Some(detail), reason_code);
                     return Err(err);
                 }
-                runtime.mark_queued(&msg_id);
-                let status_snapshot = runtime.mark_accepted(&msg_id, &tx_hash_str);
+                runtime.mark_queued(&message);
+                let status_snapshot = runtime.mark_accepted(&message, &tx_hash_str);
                 let mut payload = norito::json::native::Map::new();
                 payload.insert(
                     "message_id".into(),
@@ -28684,7 +28684,7 @@ async fn handler_iso_lifecycle_submit(
         }
     };
     // A failed authenticated carrier read must leave this lifecycle identity retryable.
-    runtime
+    let message = runtime
         .admit_authenticated_inbound(
             &msg_id,
             &metadata,
@@ -28692,14 +28692,14 @@ async fn handler_iso_lifecycle_submit(
         )
         .map_err(map_iso_admission_error)?;
     let (outcome, status_snapshot) = match runtime.apply_inbound_lifecycle_message_with_evidence(
-        &msg_id,
+        &message,
         message_type,
         &parsed,
         &lifecycle_authorization,
         applied_transaction,
     ) {
         Ok(result) => result,
-        Err(error) => return Err(map_iso_lifecycle_apply_error(&runtime, &msg_id, error)),
+        Err(error) => return Err(map_iso_lifecycle_apply_error(&runtime, &message, error)),
     };
     let mut payload = norito::json::native::Map::new();
     payload.insert(
@@ -28750,12 +28750,12 @@ async fn handler_iso_lifecycle_submit(
 }
 fn map_iso_lifecycle_apply_error(
     runtime: &Iso20022BridgeRuntime,
-    message_id: &str,
+    message: &iso20022_bridge::IsoMessageKey,
     error: IsoLifecycleApplyError,
 ) -> Error {
     match error {
         IsoLifecycleApplyError::Validation(error) => {
-            runtime.mark_rejected(message_id, Some(error.to_string()), None);
+            runtime.mark_rejected(message, Some(error.to_string()), None);
             Error::Query(map_iso_error(error))
         }
         IsoLifecycleApplyError::PersistenceUnavailable => Error::AppServiceUnavailable {
@@ -28834,6 +28834,7 @@ async fn handler_iso_status(
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     axum::extract::Path(msg_id): axum::extract::Path<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Result<(StatusCode, JsonBody<norito::json::native::Value>), Error> {
     check_access(&app, &headers, Some(remote.ip()), "v1/iso20022/messages").await?;
     let runtime = match &app.iso_bridge {
@@ -28844,13 +28845,7 @@ async fn handler_iso_status(
             ));
         }
     };
-    let status = runtime
-        .authorized_message_status(&authenticated_operator.0, &msg_id)
-        .ok_or_else(|| {
-            Error::Query(iroha_data_model::ValidationFail::NotPermitted(
-                "unknown ISO 20022 message identifier".into(),
-            ))
-        })?;
+    let status = read_iso_message(&runtime, &authenticated_operator.0, &query, &msg_id)?;
     let updated_ms = status
         .updated_at()
         .duration_since(std::time::UNIX_EPOCH)
@@ -29057,12 +29052,14 @@ async fn handler_iso_pacs002(
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     axum::extract::Path(msg_id): axum::extract::Path<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, Error> {
     let (runtime, status) = iso_status_for_outbox(
         &app,
         &authenticated_operator.0,
         &headers,
         remote.ip(),
+        &query,
         &msg_id,
         "v1/iso20022/messages/pacs002",
     )
@@ -29078,12 +29075,14 @@ async fn handler_iso_pacs004(
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     axum::extract::Path(msg_id): axum::extract::Path<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, Error> {
     let (runtime, status) = iso_status_for_outbox(
         &app,
         &authenticated_operator.0,
         &headers,
         remote.ip(),
+        &query,
         &msg_id,
         "v1/iso20022/messages/pacs004",
     )
@@ -29098,12 +29097,14 @@ async fn handler_iso_camt029(
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     axum::extract::Path(msg_id): axum::extract::Path<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, Error> {
     let (runtime, status) = iso_status_for_outbox(
         &app,
         &authenticated_operator.0,
         &headers,
         remote.ip(),
+        &query,
         &msg_id,
         "v1/iso20022/messages/camt029",
     )
@@ -29118,12 +29119,14 @@ async fn handler_iso_sese024(
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     axum::extract::Path(msg_id): axum::extract::Path<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, Error> {
     let (runtime, status) = iso_status_for_outbox(
         &app,
         &authenticated_operator.0,
         &headers,
         remote.ip(),
+        &query,
         &msg_id,
         "v1/iso20022/messages/sese024",
     )
@@ -29138,23 +29141,50 @@ async fn handler_iso_sese025(
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     axum::extract::Path(msg_id): axum::extract::Path<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, Error> {
     let (runtime, status) = iso_status_for_outbox(
         &app,
         &authenticated_operator.0,
         &headers,
         remote.ip(),
+        &query,
         &msg_id,
         "v1/iso20022/messages/sese025",
     )
     .await?;
     signed_iso_xml_response(&runtime, iso_sese025_xml(&status)?)
 }
+/// Read one ISO message for its caller. Two senders may use the same message id, so the
+/// signed `sender` query parameter names the participant whose message is meant.
+fn read_iso_message(
+    runtime: &Iso20022BridgeRuntime,
+    authenticated_operator: &iroha_crypto::PublicKey,
+    query: &HashMap<String, String>,
+    msg_id: &str,
+) -> Result<IsoMessageStatus, Error> {
+    use iso20022_bridge::IsoMessageLookupError;
+    let sender = query.get("sender").map(String::as_str);
+    runtime
+        .authorized_message_status(authenticated_operator, sender, msg_id)
+        .map_err(|error| {
+            Error::Query(iroha_data_model::ValidationFail::NotPermitted(
+                match error {
+                    IsoMessageLookupError::Unknown => "unknown ISO 20022 message identifier",
+                    IsoMessageLookupError::SeveralSenders => {
+                        "several participants sent a message with this identifier; name one with the `sender` query parameter"
+                    }
+                }
+                .into(),
+            ))
+        })
+}
 async fn iso_status_for_outbox(
     app: &SharedAppState,
     authenticated_operator: &iroha_crypto::PublicKey,
     headers: &axum::http::HeaderMap,
     remote_ip: std::net::IpAddr,
+    query: &HashMap<String, String>,
     msg_id: &str,
     access_context: &'static str,
 ) -> Result<(Arc<Iso20022BridgeRuntime>, IsoMessageStatus), Error> {
@@ -29167,13 +29197,7 @@ async fn iso_status_for_outbox(
             ));
         }
     };
-    let status = runtime
-        .authorized_message_status(authenticated_operator, msg_id)
-        .ok_or_else(|| {
-            Error::Query(iroha_data_model::ValidationFail::NotPermitted(
-                "unknown ISO 20022 message identifier".into(),
-            ))
-        })?;
+    let status = read_iso_message(&runtime, authenticated_operator, query, msg_id)?;
     Ok((runtime, status))
 }
 fn signed_iso_xml_response(
@@ -43412,16 +43436,12 @@ ingress,
         let verified_source_compile_inflight = Arc::new(tokio::sync::Semaphore::new(
             verified_source_max_concurrent_compiles,
         ));
-        let da_ingest_max_concurrent_compute_jobs = validate_semaphore_permits(
+        validate_semaphore_permits(
             "da_ingest.max_concurrent_compute_jobs",
             self.da_ingest.max_concurrent_compute_jobs.get(),
         )?;
-        let da_upload_finishes = Arc::new(tokio::sync::Semaphore::new(
-            da_ingest_max_concurrent_compute_jobs,
-        ));
-        let da_ingest_compute_inflight = Arc::new(tokio::sync::Semaphore::new(
-            da_ingest_max_concurrent_compute_jobs,
-        ));
+        #[cfg(feature = "app_api")]
+        let da_compute_lane = da::ComputeLane::new(self.da_ingest.max_concurrent_compute_jobs);
         let mcp_tools = Arc::new(if self.mcp.enabled {
             mcp::build_tool_specs(&self.mcp)
         } else {
@@ -43617,8 +43637,8 @@ ingress,
             #[cfg(feature = "app_api")]
             recipient_lookup_rate_limiter: self.recipient_lookup_rate_limiter.clone(),
             da_ingest: self.da_ingest.clone(),
-            da_ingest_compute_inflight,
-            da_upload_finishes,
+            #[cfg(feature = "app_api")]
+            da_compute_lane,
             da_spooler: da_runtime.spooler,
             sumeragi: self.sumeragi.clone(),
             #[cfg(any(feature = "app_api", feature = "connect"))]

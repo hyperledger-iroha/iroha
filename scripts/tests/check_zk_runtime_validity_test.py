@@ -711,12 +711,18 @@ def test_clock_and_review_gates_in_core_validation_files_are_detected(tmp_path: 
     decoder = (ROOT / scope).read_text()
     for tag in ("TairaGlobal", "NonGlobal"):
         assert f'"{tag}" => Ok(CertifiedResultScope::{tag})' in decoder
-    # The tracked tree: the clock readings are pinned, and no review gate exists there.
+    # The tracked tree: the clock readings are pinned, and no review gate exists there. The one
+    # row names the review panel of a civic filing, whose accounts committed State keeps.
     # Every reading was read in repair round 3: phase and lock timings, one
     # telemetry duration, one directory stamp and the admission network time.
     timing = entry(CENSUS, "wall.core.execution_timing")
     assert timing["status"] == "not_a_gate" and timing["attribution"] == "read" and timing["sites"]
-    assert not [row for row in CENSUS_SITES if row[1] == "core_review_gate"]
+    panel = entry(CENSUS, "voting.civic_review_panel")
+    assert panel["status"] == "not_a_gate" and panel["attribution"] == "read"
+    assert panel["sites"] == [
+        ["crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs", "core_review_gate", "reviewer", 1]
+    ]
+    assert [row for row in CENSUS_SITES if row[1] == "core_review_gate"] == panel["sites"]
 
 
 def test_installing_or_writing_pipeline_settings_in_production_is_detected(tmp_path: Path) -> None:
