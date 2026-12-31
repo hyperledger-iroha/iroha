@@ -886,11 +886,10 @@ propose.rs::on_payload_authored | _ = &mut FreshBuild.authoring;
 propose.rs::propose_block | drop(SafetyRecord.proposal);
 propose.rs::propose_block | SafetyRecord.proposal = move _;
 propose.rs::propose_block | SafetyRecord.proposal = move _;
-former | drop(SafetyRecord.proposal) -> [return: bb18, unwind terminate(cleanup)];
-predecessor::give_back | drop(SafetyRecord.proposal);
-predecessor::give_back | drop(SafetyRecord.proposal) -> [return: bb90, unwind terminate(cleanup)];
-predecessor::give_back | drop(SafetyRecord.proposal);
-predecessor::give_back | drop(SafetyRecord.proposal) -> [return: bb113, unwind terminate(cleanup)];""",
+give_back | drop(SafetyRecord.proposal);
+give_back | drop(SafetyRecord.proposal) -> [return: bb90, unwind terminate(cleanup)];
+give_back | drop(SafetyRecord.proposal);
+give_back | drop(SafetyRecord.proposal) -> [return: bb113, unwind terminate(cleanup)];""",
     'frame': """broadcast
 certified_results
 certified_results::{closure#0}

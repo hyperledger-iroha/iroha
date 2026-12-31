@@ -52,7 +52,7 @@ ANDROID_CARGO_ENVIRONMENT = SERIALIZED_CARGO_ENVIRONMENT | {
 }
 WALLET_RUNTIME_TRUST_INPUT = "MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX"
 WALLET_RUNTIME_AUTHORITY_INPUT = "MOBILE_SDK_WALLET_RUNTIME_AUTHORITY"
-WALLET_RUNTIME_AUTHORITIES = frozenset({"boi-taira-v1", "cbsi-release-v1", "application-release-v1"})
+WALLET_RUNTIME_AUTHORITIES = frozenset({"boi-taira-v1", "application-release-v1"})
 
 
 def wallet_runtime_authority(value: str, *, profile: str | None = None) -> str:

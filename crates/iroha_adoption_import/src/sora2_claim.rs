@@ -16,7 +16,11 @@
 //! `sora_v2_claim_tx_hash` (`iroha_core` `executor.rs`
 //! `successful_claim_fee_exempt_instructions`), and State holds no claim
 //! registry. Consumed burns are the claim transactions in Minamoto's block
-//! history and the claim application's own store. The frozen table carries
+//! history and the claim application's own store. Any account may attach the
+//! claim metadata to any transaction, so the metadata alone proves no payment:
+//! only an applied mint of the pinned network XOR definition consumes a burn.
+//! A mint of another asset is kept as evidence and never consumes, holds or
+//! blocks a claim. The frozen table carries
 //! payment exclusions. The consumed set is extracted from the certified blocks at
 //! or below `H` with the archived predecessor release, keyed by the normalized
 //! SORA 2 transaction hash, and published with `T`: [`ConsumedBurns`]. Its key
@@ -27,9 +31,10 @@
 //!
 //! The remark's JSON is not parsed here: the claim application and
 //! `scripts/sora2_claim_recipient_table.py` read it, and hand over each burn's
-//! `version` and `recipient` as a [`BurnRemark`], with its transaction hash
-//! typed as SORA 2's history gives it (32 bytes, one spelling). A claim
-//! decision ([`decide_claims`]) takes:
+//! [`Remark`] in a [`BurnRemark`], with its transaction hash typed as SORA 2's
+//! history gives it (32 bytes, one spelling). A remark that cannot be read
+//! keeps its original bytes and its burn goes to review. A claim decision
+//! ([`decide_claims`]) takes:
 //!
 //! - the burns read from SORA 2's finalized history ([`VerifiedBurns`]), from
 //!   which it derives the burn count, recipient and amount, never from the
@@ -41,7 +46,7 @@
 //!   ([`ClaimRekey`]); without the evidence no version 1 recipient is paid.
 //!
 //! While section 11 item 20 is open, the conservative default is to hold
-//! all automatic payments until each applied mint with an unreadable burn
+//! all automatic payments until each applied XOR mint with an unreadable burn
 //! hash is reconciled. Of several eligible requests for one burn, only
 //! one is payable, selected independently of the batch order.
 //! The offline decision is stateless. After the last finalized version 1
@@ -66,9 +71,12 @@ use std::{
 
 use iroha_claim_issuer::{
     BurnRemark, CLAIM_CHAIN_DISCRIMINANT, ClaimRecipient, ClaimRequest, LiteralReview,
-    RESERVATION_START_BLOCK, Sora2TxHash, check_literal_whitespace, resolve_v2,
+    RESERVATION_START_BLOCK, Remark, Sora2TxHash, check_literal_whitespace, resolve_v2,
 };
-use iroha_data_model::account::{commitment::AccountIdBytes, protocol_domains::ProtocolDomain};
+use iroha_data_model::{
+    account::{commitment::AccountIdBytes, protocol_domains::ProtocolDomain},
+    asset::AssetDefinitionId,
+};
 use iroha_primitives::numeric::{Numeric, Quantity, XOR_QUANTITY_SCALE, XorQuantity};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
@@ -172,7 +180,11 @@ pub fn resolve_recipient(
     }
 }
 
-/// A claim transaction committed on Minamoto, as read from its block history.
+/// One mint of a Minamoto transaction that carries a SORA 2 burn hash, as read
+/// from the block history. An applied transaction has one record per mint it
+/// executed, of any asset, including mints by contracts and triggers. A
+/// rejected transaction has one per mint its instructions name. Only an applied
+/// mint of the network XOR definition consumes a burn.
 #[derive(
     Clone,
     Debug,
@@ -188,7 +200,7 @@ pub fn resolve_recipient(
 pub struct CommittedClaim {
     /// The block height.
     pub height: u64,
-    /// Whether the transaction was applied. Only applied claims count as
+    /// Whether the transaction was applied. Only applied mints count as
     /// consumed (open item 20).
     pub applied: bool,
     /// The `sora_v2_claim_tx_hash` metadata value as committed.
@@ -196,6 +208,12 @@ pub struct CommittedClaim {
     /// The `sora_nexus_claim_recipient` metadata value as committed: an I105
     /// literal or an alias.
     pub recipient_literal: String,
+    /// The transaction's signing authority: at or below `H` retired ID bytes,
+    /// above `H` the adopted 50-byte ID. It never decides whether a mint
+    /// counts as a payment.
+    pub authority: Vec<u8>,
+    /// The minted asset definition. Re-keying does not change it.
+    pub definition: AssetDefinitionId,
     /// The mint's destination account: at or below `H` retired ID bytes, read
     /// with the archived predecessor release; above `H` the adopted 50-byte
     /// ID. The consumed set's recipient is this account, not the metadata
@@ -212,6 +230,8 @@ pub struct ConsumedClaim {
     pub height: u64,
     /// The `sora_nexus_claim_recipient` metadata value.
     pub recipient_literal: String,
+    /// The signing authority, as retired ID bytes.
+    pub authority: Vec<u8>,
     /// The mint's destination, as retired ID bytes.
     pub destination: Vec<u8>,
     /// `R` of the destination, once carried.
@@ -224,7 +244,7 @@ pub struct ConsumedClaim {
 /// plan step 3), in the order the recipient table lists them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Error)]
 pub enum PaymentHold {
-    /// An applied claim of the hash after the checkpoint, or the claim
+    /// An applied XOR mint for the hash after the checkpoint, or the claim
     /// application's own payment since.
     #[error("the SORA 2 burn was claimed after the checkpoint")]
     ClaimedAfterCheckpoint,
@@ -238,8 +258,9 @@ pub enum PaymentHold {
     /// reconciliation.
     #[error("the claim application's store marks an unreadable hash claimed")]
     UnresolvedStoreRecord,
-    /// An applied mint on either side of the checkpoint cannot be attributed
-    /// to a burn. Hold all payments pending reconciliation (open item 20).
+    /// An applied XOR mint on either side of the checkpoint cannot be
+    /// attributed to a burn. Hold all payments pending reconciliation (open
+    /// item 20).
     #[error("an applied claim has an unreadable SORA 2 transaction hash")]
     UnresolvedAppliedClaim,
 }
@@ -278,28 +299,40 @@ pub enum ClaimRefusal {
 }
 
 /// The consumed set: every consumed SORA 2 burn, keyed by its normalized
-/// transaction hash (section 9.3.5, plan step 3).
+/// transaction hash (section 9.3.5, plan step 3), with the network XOR
+/// definition whose mints consume.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConsumedBurns {
     checkpoint: u64,
+    definition: AssetDefinitionId,
     by_hash: BTreeMap<Sora2TxHash, Vec<ConsumedClaim>>,
     unreadable: Vec<CommittedClaim>,
+    other_assets: Vec<CommittedClaim>,
 }
 
 impl ConsumedBurns {
-    /// The consumed set at the checkpoint: every applied claim at or below
-    /// `checkpoint`, kept in height order under its normalized hash. Claims
+    /// The consumed set at the checkpoint: every applied mint of `definition`,
+    /// the pinned network XOR, at or below `checkpoint`, kept in height order
+    /// under its normalized hash, whoever signed it. Claims
     /// at one height (several in one block) are ordered by their remaining
     /// fields, so the set does not depend on the order of `claims`. A
     /// claim whose hash fails the executor's fee exemption check names no
     /// burn the set can key. Its mint is still applied and kept in
-    /// [`Self::unreadable_claims`] for reconciliation, not dropped.
+    /// [`Self::unreadable_claims`] for reconciliation, not dropped. A mint of
+    /// another asset pays nobody network XOR: it is kept in
+    /// [`Self::other_asset_mints`], whether or not its hash is readable.
     #[must_use]
-    pub fn at_checkpoint(claims: &[CommittedClaim], checkpoint: u64) -> Self {
+    pub fn at_checkpoint(
+        claims: &[CommittedClaim],
+        checkpoint: u64,
+        definition: &AssetDefinitionId,
+    ) -> Self {
         let mut consumed = Self {
             checkpoint,
+            definition: definition.clone(),
             by_hash: BTreeMap::new(),
             unreadable: Vec::new(),
+            other_assets: Vec::new(),
         };
         let mut ordered: Vec<&CommittedClaim> = claims
             .iter()
@@ -307,12 +340,17 @@ impl ConsumedBurns {
             .collect();
         ordered.sort_unstable();
         for claim in ordered {
+            if claim.definition != *definition {
+                consumed.other_assets.push(claim.clone());
+                continue;
+            }
             match Sora2TxHash::normalize(&claim.sora2_tx_hash) {
                 Some(hash) => consumed.record(
                     hash,
                     ConsumedClaim {
                         height: claim.height,
                         recipient_literal: claim.recipient_literal.clone(),
+                        authority: claim.authority.clone(),
                         destination: claim.destination.clone(),
                         carried_destination: None,
                         amount: claim.amount.clone(),
@@ -324,12 +362,20 @@ impl ConsumedBurns {
         consumed
     }
 
-    /// Committed claims whose hash value names no SORA 2 transaction the
+    /// Applied XOR mints whose hash value names no SORA 2 transaction the
     /// executor accepts, listed for reconciliation with the claim
     /// application's store.
     #[must_use]
     pub fn unreadable_claims(&self) -> &[CommittedClaim] {
         &self.unreadable
+    }
+
+    /// Applied mints of other assets that carry a burn hash, in order. Evidence
+    /// only: they consume, hold and block nothing, and their accounts are not
+    /// mapped through `R`.
+    #[must_use]
+    pub fn other_asset_mints(&self) -> &[CommittedClaim] {
+        &self.other_assets
     }
 
     /// Carry the set across adoption: each destination maps through `R`, and
@@ -417,6 +463,27 @@ impl ConsumedBurns {
     }
 }
 
+/// The applied mints of `definition` whose signing authority is not in
+/// `expected`, the accounts approved to sign claims, in order. For the report
+/// only: each still counts as a payment, because paying twice is worse than
+/// stopping.
+#[must_use]
+pub fn unexpected_authorities(
+    claims: &[CommittedClaim],
+    definition: &AssetDefinitionId,
+    expected: &BTreeSet<Vec<u8>>,
+) -> Vec<CommittedClaim> {
+    let mut found: Vec<CommittedClaim> = claims
+        .iter()
+        .filter(|claim| {
+            claim.applied && claim.definition == *definition && !expected.contains(&claim.authority)
+        })
+        .cloned()
+        .collect();
+    found.sort_unstable();
+    found
+}
+
 /// A record of the claim application's store export.
 #[derive(Clone, Debug, PartialEq, Eq, norito::Encode, norito::Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha::minamoto::ClaimStoreRecordV1")]
@@ -439,18 +506,20 @@ pub struct PaymentExclusions {
     reserved: BTreeSet<Sora2TxHash>,
     unresolved: Vec<String>,
     unreadable_later: Vec<CommittedClaim>,
+    other_assets_later: Vec<CommittedClaim>,
 }
 
 impl PaymentExclusions {
     /// The exclusions from `consumed`, the consumed set at the checkpoint
     /// ([`ConsumedBurns::at_checkpoint`], carried or not); `later`, the claims
     /// committed after the checkpoint and the claim application's payments
-    /// since, of which the applied ones hold their burns; and `store`, the
+    /// since, of which the applied mints of the set's XOR definition hold their
+    /// burns; and `store`, the
     /// claim application's store export, whose claimed records hold their
     /// burns unless consumed at the checkpoint, and whose claimed records with
-    /// an unreadable hash hold every burn. An applied claim with unreadable
+    /// an unreadable hash hold every burn. An applied XOR mint with unreadable
     /// metadata also holds every burn until the operator reconciles it, on
-    /// either side of the checkpoint.
+    /// either side of the checkpoint. A mint of another asset holds nothing.
     #[must_use]
     pub fn new(
         consumed: ConsumedBurns,
@@ -459,7 +528,12 @@ impl PaymentExclusions {
     ) -> Self {
         let mut claimed_after = BTreeSet::new();
         let mut unreadable_later = Vec::new();
+        let mut other_assets_later = Vec::new();
         for claim in later.iter().filter(|claim| claim.applied) {
+            if claim.definition != consumed.definition {
+                other_assets_later.push(claim.clone());
+                continue;
+            }
             match Sora2TxHash::normalize(&claim.sora2_tx_hash) {
                 Some(hash) => {
                     claimed_after.insert(hash);
@@ -468,6 +542,7 @@ impl PaymentExclusions {
             }
         }
         unreadable_later.sort_unstable();
+        other_assets_later.sort_unstable();
         let mut reserved = BTreeSet::new();
         let mut unresolved = Vec::new();
         for record in store.iter().filter(|record| record.claimed) {
@@ -486,6 +561,7 @@ impl PaymentExclusions {
             reserved,
             unresolved,
             unreadable_later,
+            other_assets_later,
         }
     }
 
@@ -501,11 +577,18 @@ impl PaymentExclusions {
         &self.unresolved
     }
 
-    /// Applied claims without readable hashes after the checkpoint. Earlier
+    /// Applied XOR mints without readable hashes after the checkpoint. Earlier
     /// ones are kept by [`ConsumedBurns::unreadable_claims`].
     #[must_use]
     pub fn unreadable_later_claims(&self) -> &[CommittedClaim] {
         &self.unreadable_later
+    }
+
+    /// Applied mints of other assets after the checkpoint, evidence only.
+    /// Earlier ones are kept by [`ConsumedBurns::other_asset_mints`].
+    #[must_use]
+    pub fn other_asset_later_mints(&self) -> &[CommittedClaim] {
+        &self.other_assets_later
     }
 
     /// The holds on a hash, in the order the recipient table lists them.
@@ -574,7 +657,7 @@ pub struct VerifiedBurns {
 
 impl VerifiedBurns {
     /// Index `burns` by hash, each transaction's burns in burn index order.
-    /// Cloning a record shares its recipient allocation with the source.
+    /// Cloning a record shares its remark allocation with the source.
     ///
     /// # Errors
     ///
@@ -765,16 +848,16 @@ pub enum ClaimDecision<'a> {
     Refuse(ClaimRefusal),
     /// The burn goes to manual review (several burns in its transaction, a
     /// block before [`RESERVATION_START_BLOCK`], an amount that is not a
-    /// network XOR quantity, an unknown remark version, its recipient, or a
-    /// version 1 recipient without evidence for `D`).
+    /// network XOR quantity, an unreadable remark, an unknown remark version,
+    /// its recipient, or a version 1 recipient without evidence for `D`).
     ReviewBurn(TableReview),
     /// The request names a recipient other than the burn's: manual review,
     /// never a payment to either.
     ReviewStatedRecipient {
         /// Borrow the request's literal even when it is arbitrarily long.
         stated: &'a str,
-        /// The remark's original recipient, shared with the verified burn.
-        remark: Arc<str>,
+        /// The original remark, shared with the verified burn.
+        remark: Arc<Remark>,
     },
     /// Pay this burn.
     Pay(ClaimPayment),
@@ -857,7 +940,7 @@ fn decide_claim<'a>(
     if let Some(stated) = request.mismatched_recipient(&recipient.recipient) {
         return ClaimDecision::ReviewStatedRecipient {
             stated,
-            remark: Arc::clone(&burn.recipient),
+            remark: Arc::clone(&burn.remark),
         };
     }
     ClaimDecision::Pay(ClaimPayment {
@@ -870,9 +953,9 @@ fn decide_claim<'a>(
 
 /// A burn's resolution, in the order of review: several burns in its
 /// transaction, a block before [`RESERVATION_START_BLOCK`], an amount that is
-/// not a network XOR quantity, the remark version, the recipient, then a
-/// version 1 recipient without evidence for `D`. With the recipient, the
-/// exact amount to pay.
+/// not a network XOR quantity, an unreadable remark, the remark version, the
+/// recipient, then a version 1 recipient without evidence for `D`. With the
+/// recipient, the exact amount to pay.
 fn burn_resolution(
     burn: &BurnRemark,
     burns_in_transaction: usize,
@@ -892,9 +975,16 @@ fn burn_resolution(
     if amount.as_quantity().is_zero() {
         return Err(TableReview::ZeroAmount);
     }
-    let version = ClaimRemarkVersion::from_number(burn.version)
-        .ok_or(TableReview::UnknownVersion(burn.version))?;
-    let resolved = resolve_recipient(version, &burn.recipient, rekey.rekey)?;
+    let Remark::Claim {
+        version: number,
+        recipient,
+    } = burn.remark.as_ref()
+    else {
+        return Err(TableReview::UnreadableRemark);
+    };
+    let version =
+        ClaimRemarkVersion::from_number(*number).ok_or(TableReview::UnknownVersion(*number))?;
+    let resolved = resolve_recipient(version, recipient, rekey.rekey)?;
     if version == ClaimRemarkVersion::V1 && rekey.attested_at != Some(checkpoint) {
         return Err(TableReview::DerivedInventoryUnattested);
     }
@@ -922,6 +1012,9 @@ pub enum TableReview {
     /// A zero amount cannot produce a valid network XOR mint.
     #[error("zero amount cannot be minted")]
     ZeroAmount,
+    /// The burn's remark is not a claim remark. The burn itself is verified.
+    #[error("the burn's remark cannot be read as a claim")]
+    UnreadableRemark,
     /// No recipient parser exists for the remark's version.
     #[error("remark version {0} has no recipient parser")]
     UnknownVersion(u64),
@@ -942,7 +1035,7 @@ fn review_code(review: &TableReview) -> String {
         TableReview::BeforeReservationStart(_) => "before_reservation_start".to_owned(),
         TableReview::AmountNotXorQuantity(_) => "amount_not_xor_quantity".to_owned(),
         TableReview::ZeroAmount => "zero_amount".to_owned(),
-        TableReview::UnknownVersion(_) => "remark".to_owned(),
+        TableReview::UnreadableRemark | TableReview::UnknownVersion(_) => "remark".to_owned(),
         TableReview::DerivedInventoryUnattested => "derived_inventory_unattested".to_owned(),
         TableReview::Recipient(review) => match review {
             RecipientReview::RetiredLiteral(error) => {
@@ -963,7 +1056,7 @@ fn review_code(review: &TableReview) -> String {
 /// One entry of the recipient table (section 9.3.5, plan step 4).
 #[derive(Clone, Debug)]
 pub struct RecipientTableEntry {
-    /// The burn and its remark, sharing the index's original recipient bytes.
+    /// The burn and its remark, sharing the index's original remark bytes.
     pub burn: BurnRemark,
     /// The new recipient, or the reason for review.
     pub resolution: Result<ResolvedRecipient, TableReview>,
@@ -1020,7 +1113,7 @@ pub fn recipient_table(
 }
 
 /// Each paid hash must be backed by exactly one verified burn and one applied
-/// mint to its carried destination for the exact entitlement. Check in both
+/// XOR mint to its carried destination for the exact entitlement. Check in both
 /// directions so that a paid hash absent from the burn export cannot disappear.
 pub(crate) fn verify_consumed(
     recipients: &[RecipientTableEntry],

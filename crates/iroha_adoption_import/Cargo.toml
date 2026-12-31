@@ -128,4 +128,5 @@ tempfile = { workspace = true }
 iroha_data_model = { workspace = true, default-features = false, features = [
   "application-model",
   "test-fixtures",
+  "transparent_api",
 ] }

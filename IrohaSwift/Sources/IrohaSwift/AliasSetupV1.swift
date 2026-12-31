@@ -92,10 +92,7 @@ private func canonicalAliasAccountId(_ raw: String, field: String) throws -> Str
               raw,
               expectedPrefix: chainDiscriminant
           ),
-          let canonical = try? address.toI105(
-              networkPrefix: chainDiscriminant
-          ),
-          canonical.utf8.elementsEqual(raw.utf8) else {
+          address.toI105(networkPrefix: chainDiscriminant).utf8.elementsEqual(raw.utf8) else {
         throw AliasSetupModelError.invalidValue(field: field)
     }
     return raw

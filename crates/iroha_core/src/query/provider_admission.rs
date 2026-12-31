@@ -700,6 +700,14 @@ fn authenticate_current(view: &impl StateReadOnly) -> Result<(), Error> {
 
 fn certify_current_block(view: &impl StateReadOnly) -> Result<CertifiedBlock, Error> {
     let height = u64::try_from(view.block_hashes().len()).map_err(|_| Error::Rejected)?;
+    if view
+        .kura()
+        .verified_adoption()
+        .is_some_and(|approval| height <= approval.record().height)
+    {
+        // The checkpoint authenticates an import, not a current-format provider receipt.
+        return Err(Error::Rejected);
+    }
     let hash = view
         .block_hashes()
         .last()
@@ -825,6 +833,11 @@ impl<'a, V: StateReadOnly> GenesisRead<'a, V> {
     > {
         let invalid = Error::Rejected;
         let origin = head.genesis_origin.as_ref().ok_or(invalid)?;
+        // Both the tip and off-chain checkpoint readers need the actual signed
+        // initializer. Neither can issue this proof on an opaque predecessor.
+        if self.view.kura().verified_adoption().is_some() {
+            return Err(invalid);
+        }
         if head.height != 1 || head.revision != 1 || head.predecessor.is_some() || head.revoked {
             return Err(invalid);
         }

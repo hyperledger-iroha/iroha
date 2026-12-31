@@ -24,7 +24,7 @@ fn fixture() -> (Scope, Request, PrivateKey, SigningKey, Vec<u8>) {
         version: 1,
         scheme_id,
         identity: KagemushaWalletAppIdentityV1::Apple {
-            app_id: "TESTONLY.example.wallet".into(),
+            app_id: "AB12CD34EF.example.wallet".into(),
         },
     };
     let root = b"test-only root DATA; not an attestation certificate";
@@ -65,7 +65,7 @@ fn fixture() -> (Scope, Request, PrivateKey, SigningKey, Vec<u8>) {
         "android":{"app_policy_original_base64":(STANDARD.encode(android.encode_canonical().unwrap())),"enrollment_template_original_base64":(STANDARD.encode(&templates[0]))},
         "apple":{"app_policy_original_base64":(STANDARD.encode(apple.encode_canonical().unwrap())),"enrollment_template_original_base64":(STANDARD.encode(&templates[1])),"attestation_root_der_base64":(STANDARD.encode(root))},
         "sessions":[{"issuer":"test-issuer","audience":"test.dataspace","requestOrigin":"https://localhost:9443","verificationKeyEd25519Base64":(STANDARD.encode(public)),
-            "releaseOriginalBase64":(STANDARD.encode(b"test-only-release")),"androidClientApp":"example.test.wallet","appleClientApp":"TESTONLY.example.wallet","enrollmentChallengePath":"/v1/enrollment/challenge",
+            "releaseOriginalBase64":(STANDARD.encode(b"test-only-release")),"androidClientApp":"example.test.wallet","appleClientApp":"AB12CD34EF.example.wallet","enrollmentChallengePath":"/v1/enrollment/challenge",
             "roles":["RETAIL_USER","ADMIN"],"requiredRole":"RETAIL_USER"}]}),1<<20).unwrap();
     let selected = scope(&runtime, "test-issuer", "test.dataspace", "android").unwrap();
     let request = Request {
@@ -220,11 +220,62 @@ fn issuance_rejects_changed_keys_roles_device_time_and_platform_root() {
     assert!(!apple.root.is_empty());
     let changed = String::from_utf8(runtime.clone())
         .unwrap()
-        .replace("TESTONLY.example.wallet", "TESTONLY.wrong.wallet");
+        .replace("AB12CD34EF.example.wallet", "AB12CD34EF.wrong.wallet");
     assert!(scope(changed.as_bytes(), "test-issuer", "test.dataspace", "apple").is_err());
     assert!(!uuid("UPPERCASE-device-id"));
     assert!(uuid(&random_uuid().unwrap()));
     assert_ne!(random_uuid().unwrap(), random_uuid().unwrap());
+}
+#[test]
+fn scope_admits_one_issuer_layout_and_an_exact_apple_app_name() {
+    let (_, _, _, _, runtime) = fixture();
+    let shared = "enrollment_certificate_original_base64";
+    let own = "enrollmentCertificateOriginalBase64";
+    // Apply a change to the runtime and to its one session row, then read each platform.
+    let read = |change: &dyn Fn(&mut json::Map, &mut json::Map)| {
+        let mut value = parse(&runtime, RUNTIME_MAX, true).unwrap();
+        let runtime = value.as_object_mut().unwrap();
+        let mut sessions = runtime.remove("sessions").unwrap();
+        let row = &mut sessions.as_array_mut().unwrap()[0];
+        change(runtime, row.as_object_mut().unwrap());
+        runtime.insert("sessions".into(), sessions);
+        let bytes = canonical(&value, RUNTIME_MAX).unwrap();
+        ["android", "apple"]
+            .map(|platform| scope(&bytes, "test-issuer", "test.dataspace", platform).is_ok())
+    };
+    let issuer = || Value::from("dGVzdA==");
+    assert_eq!(read(&|_, _| {}), [true, true]);
+    assert_eq!(
+        read(&|runtime, row| {
+            runtime.remove(shared);
+            row.insert(own.into(), issuer());
+        }),
+        [true, true]
+    );
+    assert_eq!(
+        read(&|_, row| {
+            row.insert(own.into(), issuer());
+        }),
+        [false, false]
+    );
+    assert_eq!(
+        read(&|runtime, _| {
+            runtime.remove(shared);
+        }),
+        [false, false]
+    );
+    // The bundle ID alone still names this App ID. Another team or part of a name does not.
+    for (name, accepted) in [
+        ("example.wallet", true),
+        ("ZZ12CD34EF.example.wallet", false),
+        ("wallet", false),
+        ("", false),
+    ] {
+        let read = read(&|_, row| {
+            row.insert("appleClientApp".into(), Value::from(name));
+        });
+        assert_eq!(read[1], accepted, "{name}");
+    }
 }
 fn request_json(request: &Request) -> Vec<u8> {
     canonical(&norito::json!({"schema":(request.schema),"runtime":{"path":(request.runtime.path),"sha256":(request.runtime.sha256)},

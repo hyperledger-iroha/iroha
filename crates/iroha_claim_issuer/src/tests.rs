@@ -14,8 +14,11 @@ use iroha_data_model::{
     NetworkId,
     account::{AccountClass, AccountIdBytes, MultisigMember},
     asset::{AssetDefinitionId, AssetId},
-    isi::mint_burn::Mint,
-    transaction::{FeePaymentIntent, SignedTransaction, TransactionBuilder},
+    isi::mint_burn::{Burn, Mint, MintBox},
+    transaction::{
+        Executable, ExecutableBatchItem, FeePaymentIntent, IvmBytecode, SignedTransaction,
+        TransactionBuilder,
+    },
 };
 
 use super::*;
@@ -42,8 +45,22 @@ fn definition() -> AssetDefinitionId {
     AssetDefinitionId::from_uuid_bytes(bytes).unwrap()
 }
 
+/// An asset any account could have defined.
+fn other_definition() -> AssetDefinitionId {
+    let mut bytes = definition().aid_bytes();
+    bytes[15] = 2;
+    AssetDefinitionId::from_uuid_bytes(bytes).unwrap()
+}
+
 fn hash(number: u8) -> Sora2TxHash {
     Sora2TxHash::from_bytes([number; 32])
+}
+
+fn remark(version: u64, recipient: impl Into<String>) -> Arc<Remark> {
+    Arc::new(Remark::Claim {
+        version,
+        recipient: recipient.into(),
+    })
 }
 
 fn current_recipient() -> String {
@@ -73,8 +90,7 @@ fn freeze() -> FrozenRecipients {
                 burn_index: 0,
                 sora2_block: CUT,
                 amount: "6.000000001".parse().unwrap(),
-                version: 2,
-                recipient: literal.into(),
+                remark: remark(2, literal),
             },
         }
     });
@@ -133,6 +149,8 @@ struct Certified {
     subsequent_burns: Vec<BurnRemark>,
     receipts: Vec<MintReceipt>,
     reservation: Reservation,
+    active_issuer: AccountId,
+    prior_issuer_envelopes: std::collections::BTreeSet<[u8; 32]>,
     access: Option<IssuanceAccess>,
     store: Arc<Mutex<SharedStore>>,
 }
@@ -149,6 +167,8 @@ impl Default for Certified {
             subsequent_burns: vec![],
             receipts: vec![],
             reservation: Reservation::Free,
+            active_issuer: issuer(),
+            prior_issuer_envelopes: Default::default(),
             access: Some(IssuanceAccess {
                 crypto: CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519]).unwrap(),
                 registered_multisig: None,
@@ -170,6 +190,7 @@ impl CertifiedHistory for Certified {
             heads: self.heads,
             subsequent_burns: self.subsequent_burns.clone(),
             receipts: self.receipts.clone(),
+            prior_issuer_envelopes: self.prior_issuer_envelopes.clone(),
             reservation: self.reservation,
             pending_submission: self
                 .store
@@ -189,7 +210,7 @@ impl CertifiedHistory for Certified {
         amount: &XorQuantity,
     ) -> Result<IssuanceAccess, ServiceError> {
         assert_eq!(heads, self.heads);
-        assert_eq!(authority, &issuer());
+        assert_eq!(authority, &self.active_issuer);
         self.store
             .lock()
             .unwrap()
@@ -217,7 +238,13 @@ impl CertifiedHistory for Certified {
                     ..
                 }
             )
-            || self.receipts.iter().any(|r| r.applied)
+            || self.receipts.iter().any(|receipt| {
+                receipt.applied
+                    && receipt
+                        .mints
+                        .iter()
+                        .any(|(asset, _)| asset.definition() == &definition())
+            })
             || store
                 .approval
                 .is_some_and(|approval| approval != request.approval)
@@ -316,13 +343,61 @@ fn receipt(bytes: &[u8], applied: bool) -> MintReceipt {
     executed(norito::decode_canonical(bytes).unwrap(), H + 2, applied)
 }
 
+/// The certified outcome of an envelope whose only mints are its own
+/// instructions.
 fn executed(transaction: SignedTransaction, height: u64, applied: bool) -> MintReceipt {
+    let mints = match transaction.instructions() {
+        Executable::Instructions(instructions) if applied => instructions
+            .iter()
+            .filter_map(|instruction| instruction.as_any().downcast_ref::<MintBox>())
+            .filter_map(|mint| match mint {
+                MintBox::Asset(mint) => Some((mint.destination().clone(), mint.object().clone())),
+                MintBox::TriggerRepetitions(_) => None,
+            })
+            .collect(),
+        _ => vec![],
+    };
     MintReceipt {
         height,
         transaction_id: *transaction.hash_as_entrypoint().as_ref(),
         transaction,
         applied,
+        mints,
     }
+}
+
+/// A transaction of an unrelated account that carries `claim` as its burn hash.
+fn stranger_transaction(claim: Sora2TxHash, executable: Executable) -> SignedTransaction {
+    let stranger = KeyPair::try_from_seed(vec![0x66; 32], Algorithm::Ed25519).unwrap();
+    let metadata = norito::json::from_value(norito::json!({
+        "sora_v2_claim_tx_hash": (claim.to_hex()),
+        "sora_nexus_claim_recipient": (current_recipient())
+    }))
+    .unwrap();
+    TransactionBuilder::new(
+        network(),
+        AccountId::new(stranger.public_key().clone()),
+        FeePaymentIntent::authority(vec![], None),
+    )
+    .with_executable(executable)
+    .with_metadata(metadata)
+    .sign(stranger.private_key())
+}
+
+/// Everything an unrelated account can attach a burn hash to without minting
+/// network XOR: a mint of its own asset to the burn's recipient for the exact
+/// amount or another one, a transaction without any mint, a batch and code.
+fn unrelated_executables(payment: &Entitlement) -> [Executable; 5] {
+    let recipient = AccountId::from_id_bytes(payment.recipient.id());
+    let own = AssetId::new(other_definition(), recipient);
+    let exact = Mint::asset_quantity(payment.amount.as_quantity().clone(), own.clone());
+    [
+        [exact.clone()].into(),
+        [Mint::asset_quantity(1_u32, own.clone())].into(),
+        [Burn::asset_quantity(1_u32, own)].into(),
+        Executable::Batch(vec![ExecutableBatchItem::Instruction(exact.into())].into()),
+        IvmBytecode::from_compiled(vec![1, 2, 3]).into(),
+    ]
 }
 
 #[test]
@@ -406,20 +481,18 @@ fn cutoff_exclusions_and_current_burn_history_precede_signing() {
         burn_index: 0,
         sora2_block: CUT + 1,
         amount: 1u32.into(),
-        version: 1,
-        recipient: recipient.clone().into(),
+        remark: remark(1, recipient.clone()),
     });
     assert_eq!(
         service.process(request(&key), &view, no_sign).unwrap(),
         Outcome::Review
     );
-    view.subsequent_burns[0].version = 2;
-    view.subsequent_burns[0].recipient = format!(" {recipient}").into();
+    view.subsequent_burns[0].remark = remark(2, format!(" {recipient}"));
     assert_eq!(
         service.process(request(&key), &view, no_sign).unwrap(),
         Outcome::Review
     );
-    view.subsequent_burns[0].recipient = recipient.into();
+    view.subsequent_burns[0].remark = remark(2, recipient);
     assert!(matches!(
         service
             .process(request(&key), &view, |payment| sign(payment, 1))
@@ -787,6 +860,211 @@ fn payment_receipts_need_correct_issuer_and_cannot_apply_at_signed_expiry() {
     assert!(fixture.service().process(req, &view, no_sign).is_err());
 }
 
+/// Any account may attach a burn hash to any transaction. An applied one that
+/// mints no network XOR paid nobody, so it neither consumes the burn, stops its
+/// payment, replaces a pending envelope nor disputes a burn paid by H.
+#[test]
+fn applied_transactions_without_an_xor_mint_are_ignored() {
+    let table = freeze();
+    let Lookup::Resolved(payment) = table.lookup(hash(2)) else {
+        panic!()
+    };
+    for (index, executable) in unrelated_executables(&payment).into_iter().enumerate() {
+        let fixture = Fixture::new();
+        let key = hash(2).to_hex();
+        let req = request(&key);
+        let mut view = Certified::default();
+        let unrelated = |claim, height| {
+            executed(
+                stranger_transaction(claim, executable.clone()),
+                height,
+                true,
+            )
+        };
+        // Before anything is signed.
+        view.receipts.push(unrelated(hash(2), H + 1));
+        let submitted = fixture
+            .service()
+            .process(req, &view, |payment| sign(payment, 1))
+            .unwrap_or_else(|error| panic!("executable {index}: {error}"));
+        let Outcome::Submit(bytes) = &submitted else {
+            panic!("executable {index}: {submitted:?}")
+        };
+        // While the signed envelope is pending. An ignored transaction leaves
+        // no trace in the journal, so a view without it is not a contradiction.
+        view.heads.minamoto += 1;
+        view.heads.minamoto_hash = [31; 32];
+        view.receipts = vec![unrelated(hash(2), H + 2)];
+        assert_eq!(
+            fixture.service().process(req, &view, no_sign).unwrap(),
+            submitted
+        );
+        // The real payment is still recognized beside it.
+        view.heads.minamoto += 1;
+        view.heads.minamoto_hash = [32; 32];
+        view.receipts.push(executed(
+            norito::decode_canonical(bytes).unwrap(),
+            H + 3,
+            true,
+        ));
+        assert_eq!(
+            fixture.service().process(req, &view, no_sign).unwrap(),
+            Outcome::Paid
+        );
+        // A burn paid by H stays paid.
+        view.receipts = vec![unrelated(hash(0), H + 1)];
+        assert_eq!(
+            fixture
+                .service()
+                .process(request(&hash(0).to_hex()), &view, no_sign)
+                .unwrap(),
+            Outcome::Paid
+        );
+    }
+}
+
+/// A contract or trigger can mint network XOR without the envelope showing it.
+/// The certified execution counts it as a payment that is not the issuer's, so
+/// the claim stops: paying twice is worse.
+#[test]
+fn an_xor_mint_the_envelope_does_not_show_stops_the_claim() {
+    let fixture = Fixture::new();
+    let Lookup::Resolved(payment) = fixture.table.lookup(hash(2)) else {
+        panic!()
+    };
+    let paid = (
+        AssetId::new(
+            definition(),
+            AccountId::from_id_bytes(payment.recipient.id()),
+        ),
+        payment.amount.as_quantity().clone(),
+    );
+    for number in [0, 2] {
+        for executable in unrelated_executables(&payment) {
+            let mut minted = executed(stranger_transaction(hash(number), executable), H + 1, true);
+            minted.mints.push(paid.clone());
+            let view = Certified {
+                receipts: vec![minted],
+                ..Certified::default()
+            };
+            assert!(matches!(
+                fixture
+                    .service()
+                    .process(request(&hash(number).to_hex()), &view, no_sign),
+                Err(ServiceError::Evidence)
+            ));
+        }
+    }
+}
+
+/// The reported mints and the envelope must describe one execution. Otherwise a
+/// reader that loses the issuer's own payment would let the burn be paid again.
+#[test]
+fn executed_mints_must_agree_with_the_envelope() {
+    let fixture = Fixture::new();
+    let key = hash(2).to_hex();
+    let Lookup::Resolved(payment) = fixture.table.lookup(hash(2)) else {
+        panic!()
+    };
+    let exact = executed(sign(&payment, 1).unwrap(), H + 1, true);
+    let own = (exact.mints[0].0.clone(), exact.mints[0].1.clone());
+    let elsewhere = AssetId::new(definition(), issuer());
+    let foreign = AssetId::new(other_definition(), issuer());
+    let process = |mints: Vec<_>, applied| {
+        let view = Certified {
+            receipts: vec![MintReceipt {
+                mints,
+                applied,
+                ..exact.clone()
+            }],
+            ..Certified::default()
+        };
+        Fixture::new()
+            .service()
+            .process(request(&key), &view, no_sign)
+    };
+    for mints in [
+        vec![],
+        vec![(foreign.clone(), own.1.clone())],
+        vec![(own.0.clone(), 1_u32.into())],
+        vec![(elsewhere, own.1.clone())],
+        vec![own.clone(), own.clone()],
+    ] {
+        assert!(
+            matches!(process(mints.clone(), true), Err(ServiceError::Evidence)),
+            "{mints:?}"
+        );
+    }
+    // A rejected transaction executed nothing.
+    assert!(matches!(
+        process(vec![own.clone()], false),
+        Err(ServiceError::Evidence)
+    ));
+    // Another asset minted beside the payment changes nothing.
+    assert_eq!(
+        process(vec![(foreign, 1_u32.into()), own], true).unwrap(),
+        Outcome::Paid
+    );
+}
+
+/// Bytes of remarks that name no recipient: not JSON, not UTF-8, none at all.
+const UNREADABLE: [&[u8]; 3] = [b"not json", b"\xff\x00", b""];
+
+#[test]
+fn a_late_burn_with_an_unreadable_remark_is_reviewed_not_missing() {
+    let fixture = Fixture::new();
+    for bytes in UNREADABLE {
+        let view = Certified {
+            subsequent_burns: vec![BurnRemark {
+                sora2_tx_hash: hash(4),
+                burn_index: 0,
+                sora2_block: CUT + 1,
+                amount: 1u32.into(),
+                remark: Arc::new(Remark::Unreadable(bytes.to_vec())),
+            }],
+            ..Certified::default()
+        };
+        assert_eq!(
+            fixture
+                .service()
+                .process(request(&hash(4).to_hex()), &view, no_sign)
+                .unwrap(),
+            Outcome::Review
+        );
+        assert_eq!(view.store.lock().unwrap().writes, 0);
+    }
+}
+
+/// The frozen table keeps the original bytes of an unreadable remark in a
+/// review row, and refuses a recipient for it.
+#[test]
+fn an_unreadable_remark_can_only_be_a_review_row() {
+    let anchor = freeze().anchor();
+    for bytes in UNREADABLE {
+        let row = |recipient| PublicationRow {
+            burn: BurnRemark {
+                sora2_tx_hash: hash(4),
+                burn_index: 0,
+                sora2_block: CUT,
+                amount: 1u32.into(),
+                remark: Arc::new(Remark::Unreadable(bytes.to_vec())),
+            },
+            recipient,
+        };
+        let table =
+            FrozenRecipients::prepare(anchor, [row(Err("remark".to_owned()))], [], []).unwrap();
+        assert_eq!(table.lookup(hash(4)), Lookup::Review);
+        let found = table.rows().next().unwrap();
+        assert_eq!(found.remark, &Remark::Unreadable(bytes.to_vec()));
+        assert_eq!(found.review, Some("remark"));
+        let paid = resolve_v2(&current_recipient()).unwrap();
+        assert!(matches!(
+            FrozenRecipients::prepare(anchor, [row(Ok(paid))], [], []),
+            Err(ServiceError::Freeze)
+        ));
+    }
+}
+
 #[test]
 fn unrelated_rejections_neither_consume_a_burn_nor_retire_a_pending_payment() {
     let fixture = Fixture::new();
@@ -830,9 +1108,10 @@ fn unrelated_rejections_neither_consume_a_burn_nor_retire_a_pending_payment() {
     let omitted = view.receipts.remove(0);
     assert!(fixture.service().process(req, &view, no_sign).is_err());
     view.receipts.insert(0, omitted);
-    view.receipts[1].applied = true;
+    let rejected = view.receipts[1].clone();
+    view.receipts[1] = executed(rejected.transaction.clone(), rejected.height, true);
     assert!(fixture.service().process(req, &view, no_sign).is_err());
-    view.receipts[1].applied = false;
+    view.receipts[1] = rejected;
     assert_eq!(
         fixture.service().process(req, &view, no_sign).unwrap(),
         pending
@@ -925,11 +1204,7 @@ fn mint_access_and_both_algorithms_are_rechecked_before_submission_only() {
             burn_index: 0,
             sora2_block: CUT + 1,
             amount: "1.000000007".parse().unwrap(),
-            version: 2,
-            recipient: recipient
-                .id_bytes()
-                .to_i105(CLAIM_CHAIN_DISCRIMINANT)
-                .into(),
+            remark: remark(2, recipient.id_bytes().to_i105(CLAIM_CHAIN_DISCRIMINANT)),
         }],
         ..Certified::default()
     };
@@ -1054,8 +1329,7 @@ fn ordinary_mint_issuer_requires_an_assigned_single_key_but_recipients_can_be_mu
             burn_index: 0,
             sora2_block: CUT + 1,
             amount: 1u32.into(),
-            version: 2,
-            recipient: multisig.id_bytes().to_i105(CLAIM_CHAIN_DISCRIMINANT).into(),
+            remark: remark(2, multisig.id_bytes().to_i105(CLAIM_CHAIN_DISCRIMINANT)),
         }],
         ..Certified::default()
     };
@@ -1090,8 +1364,7 @@ fn zero_amount_after_cutoff_is_reviewed_without_a_reservation() {
             burn_index: 0,
             sora2_block: CUT + 1,
             amount: 0u32.into(),
-            version: 2,
-            recipient: current_recipient().into(),
+            remark: remark(2, current_recipient()),
         }],
         ..Certified::default()
     };
@@ -1225,5 +1498,186 @@ fn shared_replacement_requires_exact_rejection_or_expiry_across_restarts() {
     assert_eq!(
         view.store.lock().unwrap().supersessions,
         vec![Supersession::Rejected(H + 2), Supersession::Expired(H + 12)]
+    );
+}
+
+#[test]
+fn successor_issuer_preserves_payments_and_waits_for_the_previous_reservation() {
+    let new_keys = KeyPair::from_seed(vec![0x44; 32], Algorithm::Ed25519);
+    let key = hash(2).to_hex();
+    let req = request(&key);
+    for resolution in ["paid", "rejected", "expired"] {
+        let fixture = Fixture::new();
+        let mut history = Certified::default();
+        let Outcome::Submit(signed) = fixture
+            .service()
+            .process(req, &history, |p| sign(p, 1))
+            .unwrap()
+        else {
+            panic!("the first issuer must reserve one envelope");
+        };
+        history.active_issuer = AccountId::new(new_keys.public_key().clone());
+        let directory = fixture.path.with_file_name("successor");
+        ClaimService::initialize(
+            &directory,
+            fixture.reopen(),
+            fixture.table.digest(),
+            definition(),
+            history.active_issuer.clone(),
+        )
+        .unwrap();
+        let successor = || {
+            ClaimService::open(
+                &directory,
+                fixture.table.digest(),
+                definition(),
+                AccountId::new(new_keys.public_key().clone()),
+            )
+            .unwrap()
+        };
+
+        // A shared envelope with a different signer is not its own authorization.
+        assert!(matches!(
+            successor().process(req, &history, no_sign),
+            Err(ServiceError::Transaction)
+        ));
+        let tx: SignedTransaction = norito::decode_canonical(&signed).unwrap();
+        let envelope = *tx.canonical_identities().unwrap().envelope_hash.as_ref();
+        history.prior_issuer_envelopes.insert(envelope);
+        assert_eq!(
+            successor().process(req, &history, no_sign).unwrap(),
+            Outcome::Held
+        );
+        assert_eq!(history.store.lock().unwrap().writes, 1);
+        history.heads.minamoto_hash = [77; 32];
+        history.heads.minamoto = H + 2;
+        let expected = match resolution {
+            "paid" => {
+                history.receipts.push(receipt(&signed, true));
+                history.prior_issuer_envelopes.clear();
+                assert!(matches!(
+                    successor().process(req, &history, no_sign),
+                    Err(ServiceError::Evidence)
+                ));
+                history.prior_issuer_envelopes.insert(envelope);
+                for _ in 0..2 {
+                    assert_eq!(
+                        successor().process(req, &history, no_sign).unwrap(),
+                        Outcome::Paid
+                    );
+                }
+                assert_eq!(history.store.lock().unwrap().writes, 1);
+                continue;
+            }
+            "rejected" => {
+                history.receipts.push(receipt(&signed, false));
+                Supersession::Rejected(H + 2)
+            }
+            "expired" => {
+                let expiry = tx.expires_at_height().unwrap().unwrap();
+                history.heads.minamoto = expiry - 2;
+                assert_eq!(
+                    successor().process(req, &history, no_sign).unwrap(),
+                    Outcome::Held
+                );
+                history.heads.minamoto += 1;
+                history.heads.minamoto_hash = [78; 32];
+                Supersession::Expired(expiry)
+            }
+            _ => unreachable!(),
+        };
+        // Prior authorization never grants authority to sign a new submission.
+        assert!(matches!(
+            successor().process(req, &history, |p| sign(p, 3)),
+            Err(ServiceError::Transaction)
+        ));
+        let Outcome::Submit(replacement) = successor()
+            .process(req, &history, |p| sign_as(p, 3, &new_keys))
+            .unwrap()
+        else {
+            panic!("the successor must be able to replace the retired envelope");
+        };
+        let transaction: SignedTransaction = norito::decode_canonical(&replacement).unwrap();
+        assert_eq!(transaction.authority(), &history.active_issuer);
+        assert_eq!(
+            successor().process(req, &history, no_sign).unwrap(),
+            Outcome::Submit(replacement)
+        );
+        assert_eq!(history.store.lock().unwrap().supersessions, [expected]);
+    }
+}
+
+#[test]
+fn frozen_table_rejects_inconsistent_rows_even_with_a_matching_digest() {
+    let table = freeze();
+    let refuses = |edit: fn(&mut Table)| {
+        let mut changed: Table = norito::decode_canonical(table.as_bytes()).unwrap();
+        edit(&mut changed);
+        let bytes = norito::encode_canonical(&changed).unwrap();
+        assert!(matches!(
+            FrozenRecipients::open(&bytes, freeze_digest(&bytes)),
+            Err(ServiceError::Freeze)
+        ));
+    };
+    refuses(|t| t.rows.swap(0, 1));
+    refuses(|t| t.rows[0].review = Some("ambiguous".into()));
+    refuses(|t| t.rows[3].review = None);
+    refuses(|t| t.rows[2].remark = Remark::Unreadable(vec![0xff]));
+    refuses(|t| t.consumed.push([9; 32]));
+    refuses(|t| t.reserved.insert(0, t.consumed[0]));
+    refuses(|t| t.consumed.push([3; 32]));
+    refuses(|t| t.reserved.push(t.reserved[0]));
+}
+
+#[test]
+fn new_and_reserved_claims_require_the_issuers_current_access() {
+    let fixture = Fixture::new();
+    let key = hash(2).to_hex();
+    let req = request(&key);
+    let mut view = Certified::default();
+    let access = view.access.take();
+    assert!(matches!(
+        fixture.service().process(req, &view, no_sign),
+        Err(ServiceError::Evidence)
+    ));
+    view.access = access;
+    let stranger = KeyPair::try_from_seed(vec![0x55; 32], Algorithm::Ed25519).unwrap();
+    assert!(matches!(
+        fixture
+            .service()
+            .process(req, &view, |p| sign_as(p, 1, &stranger)),
+        Err(ServiceError::Transaction)
+    ));
+    assert_eq!(view.store.lock().unwrap().writes, 0);
+    let Outcome::Submit(original) = fixture
+        .service()
+        .process(req, &view, |p| sign(p, 1))
+        .unwrap()
+    else {
+        panic!("an authorized issuer must be able to submit");
+    };
+    assert_eq!(
+        fixture.service().process(req, &view, no_sign).unwrap(),
+        Outcome::Submit(original.clone())
+    );
+    view.access = None;
+    view.heads.minamoto += 1;
+    view.heads.minamoto_hash[0] += 1;
+    assert!(matches!(
+        fixture.service().process(req, &view, no_sign),
+        Err(ServiceError::Evidence)
+    ));
+    assert_eq!(view.store.lock().unwrap().writes, 2);
+    // A certified payment persists even after the issuer loses access.
+    view.heads.minamoto += 1;
+    view.heads.minamoto_hash[0] += 1;
+    view.receipts.push(executed(
+        norito::decode_canonical(&original).unwrap(),
+        view.heads.minamoto,
+        true,
+    ));
+    assert_eq!(
+        fixture.service().process(req, &view, no_sign).unwrap(),
+        Outcome::Paid
     );
 }

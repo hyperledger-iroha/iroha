@@ -85,8 +85,8 @@ extension TransferPayloadTests {
         let otherKey = try Keypair(privateKeyBytes: Data(repeating: 0x42, count: 32))
         let address = try AccountAddress.fromI105(AccountId.make(publicKey: key.publicKey, algorithm: "ed25519"))
         let otherAddress = try AccountAddress.fromI105(AccountId.make(publicKey: otherKey.publicKey, algorithm: "ed25519"))
-        let authority = try address.toI105(networkPrefix: 369)
-        let destination = try otherAddress.toI105(networkPrefix: 369)
+        let authority = address.toI105(networkPrefix: 369)
+        let destination = otherAddress.toI105(networkPrefix: 369)
         let fee = FeePaymentIntent.sponsor(programId: try FeeSponsorProgramId(sponsor: destination, name: "wallet"),
             programRevision: 1, chargeLimits: [], gasLimit: nil)
         let sdk = IrohaSDK(baseURL: URL(string: "https://native-transfer.example")!)
@@ -100,7 +100,7 @@ extension TransferPayloadTests {
         for prefix: UInt16 in [369, 753, 369] {
             let payload = try XCTUnwrap(InstructionTransactionV1.unsignedPayloadJSON(envelope,
                 chainDiscriminant: prefix))
-            XCTAssertEqual(payload["authority"], .string(try address.toI105(networkPrefix: prefix)))
+            XCTAssertEqual(payload["authority"], .string(address.toI105(networkPrefix: prefix)))
             let expectedFee = FeePaymentIntent.sponsor(programId: try FeeSponsorProgramId(
                 sponsor: otherAddress.toI105(networkPrefix: prefix), name: "wallet"),
                 programRevision: 1, chargeLimits: [], gasLimit: nil)
@@ -136,8 +136,8 @@ extension TransferPayloadTests {
         enum ExpectedScopeFailure: Error { case interrupted }
         XCTAssertThrowsError(try bridge.withChainDiscriminant(369) { () throws -> Void in
             let nested = try XCTUnwrap(InstructionTransactionV1.unsignedPayloadJSON(envelope, chainDiscriminant: 0))
-            XCTAssertEqual(nested["authority"], .string(try address.toI105(networkPrefix: 0)))
-            XCTAssertEqual(try ambientAuthority(), .string(try address.toI105(networkPrefix: 369)))
+            XCTAssertEqual(nested["authority"], .string(address.toI105(networkPrefix: 0)))
+            XCTAssertEqual(try ambientAuthority(), .string(address.toI105(networkPrefix: 369)))
             throw ExpectedScopeFailure.interrupted
         }) { XCTAssertTrue($0 is ExpectedScopeFailure) }
         XCTAssertEqual(try ambientAuthority(), original)

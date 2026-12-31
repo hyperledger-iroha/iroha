@@ -564,7 +564,9 @@ fn a_completed_store_passes_the_audited_copy_of_the_storage_check() {
         &config,
         &lanes,
         &catalog,
-        Some(seat.commissioned().unwrap()),
+        Some(crate::kura::PredecessorHistory::Taira(Box::new(
+            seat.commissioned().unwrap(),
+        ))),
         &mut |_| {},
     )
     .unwrap();

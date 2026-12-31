@@ -1,13 +1,13 @@
 //! Exact original source, prepaid opaque parent-QC byte leaf and immutable control.
 use super::{NposParentServiceCommitQc, Storage};
-use crate::block::SharedSignedBlock;
+use crate::{block::SharedSignedBlock, runtime::adoption::certificate::VerifiedAdoption};
 use iroha_allocation::{
     AllocationBudget, AllocationCharge, AllocationRefusal, ChargedBuffer,
     ChargedBufferFromChargeError, ChargedShared, ReservedChargedShared, SharedFromChargeError,
 };
 use iroha_crypto::Hash;
 use norito::core::{self as ncore, DecodeFromSlice, SequenceDestinationError, SequenceSpan};
-use std::alloc::Layout;
+use std::{alloc::Layout, sync::Arc};
 
 /// Original parent-QC byte-source, canonical or physical custody failure.
 #[derive(Debug, thiserror::Error)]
@@ -44,6 +44,14 @@ pub enum ParentServiceCustodyError {
     Incomplete,
 }
 use ParentServiceCustodyError as Error;
+
+enum Producer {
+    Native(SharedSignedBlock),
+    // The immutable certificate is owned by the audited journal. Its original
+    // bytes are input only. The copied destination still needs both charges.
+    Approved(Arc<VerifiedAdoption>),
+}
+
 /// The original byte leaf and control, physically admitted before destination construction.
 ///
 /// A refusal retains both exact prepaid charges and any completed allocation. The
@@ -51,7 +59,7 @@ use ParentServiceCustodyError as Error;
 pub struct PreparedParentServiceCommitQc {
     // The actual native input is retained through its original paid block control.
     // Its nested certificate bytes remain input; this does not admit their old allocation.
-    parent: Option<SharedSignedBlock>,
+    parent: Option<Producer>,
     address: usize,
     length: usize,
     hash: Hash,
@@ -118,8 +126,27 @@ impl PreparedParentServiceCommitQc {
             .commit_certificate()
             .ok_or(Error::SourceRange)?
             .commit_qc();
-        Ok(Self {
-            parent: Some(parent.clone()),
+        Ok(Self::producer(
+            Producer::Native(parent.clone()),
+            bytes,
+            pool,
+        ))
+    }
+
+    /// Retain the QC of the approved checkpoint without constructing a current-format block.
+    /// The caller still verifies the source journal, election and quorum on each attempt.
+    #[must_use]
+    pub fn from_adoption(approval: &Arc<VerifiedAdoption>, pool: &AllocationBudget) -> Self {
+        Self::producer(
+            Producer::Approved(Arc::clone(approval)),
+            approval.commit_qc_bytes(),
+            pool,
+        )
+    }
+
+    fn producer(parent: Producer, bytes: &[u8], pool: &AllocationBudget) -> Self {
+        Self {
+            parent: Some(parent),
             address: bytes.as_ptr().addr(),
             length: bytes.len(),
             hash: crate::block::prepared_source::hash(bytes),
@@ -135,7 +162,7 @@ impl PreparedParentServiceCommitQc {
             admitted: false,
             ready: false,
             pool: pool.clone(),
-        })
+        }
     }
     fn check_parent(
         &self,
@@ -145,7 +172,9 @@ impl PreparedParentServiceCommitQc {
         if !self.pool.same_pool(pool) || !parent.belongs_to(pool) {
             return Err(Error::ForeignPool);
         }
-        let original = self.parent.as_ref().ok_or(Error::SourceChanged)?;
+        let Some(Producer::Native(original)) = &self.parent else {
+            return Err(Error::SourceChanged);
+        };
         if !cfg!(all(test, sumeragi_model_mutation = "DM53"))
             && !SharedSignedBlock::ptr_eq(original, parent)
         {
@@ -185,10 +214,7 @@ impl PreparedParentServiceCommitQc {
     #[must_use]
     pub fn belongs_to(&self, pool: &AllocationBudget) -> bool {
         self.pool.same_pool(pool)
-            && self
-                .parent
-                .as_ref()
-                .is_none_or(|parent| parent.belongs_to(pool))
+            && !matches!(&self.parent, Some(Producer::Native(parent)) if !parent.belongs_to(pool))
             && self.value.as_ref().is_none_or(|v| v.belongs_to(pool))
             && self.charges.iter().flatten().all(|c| c.belongs_to(pool))
             && self.shell.as_ref().is_none_or(|s| s.belongs_to(pool))
@@ -265,7 +291,40 @@ impl PreparedParentServiceCommitQc {
         self.ready = true;
         Ok(())
     }
-    // One construction kernel for both canonical-field and native-parent input.
+    /// Resume and finish copying the QC from the same immutable approved checkpoint.
+    ///
+    /// # Errors
+    /// Returns the unchanged owner if the source or pool changed, or the partially
+    /// prepared owner on resource refusal. No block or availability proof is created.
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains the funded owner on refusal"
+    )]
+    pub fn finish_adoption(
+        mut self,
+        approval: &Arc<VerifiedAdoption>,
+        pool: &AllocationBudget,
+    ) -> Result<NposParentServiceCommitQc, (Self, Error)> {
+        if !self.pool.same_pool(pool) {
+            return Err((self, Error::ForeignPool));
+        }
+        if !matches!(&self.parent, Some(Producer::Approved(original)) if Arc::ptr_eq(original, approval))
+        {
+            return Err((self, Error::SourceChanged));
+        }
+        if let Err(error) = self.prepare_storage() {
+            return Err((self, error));
+        }
+        self.value
+            .as_mut()
+            .expect("original byte backing")
+            .as_mut_slice()
+            .copy_from_slice(approval.commit_qc_bytes());
+        self.ready = true;
+        self.finish_checked()
+    }
+
+    // One construction kernel for canonical-field and both producer inputs.
     // No source is copied until both concrete destination allocations exist.
     fn prepare_storage(&mut self) -> Result<(), Error> {
         if !self.admitted {

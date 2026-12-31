@@ -183,7 +183,7 @@ final class KaigiFinalPrivacyV1Tests: XCTestCase {
   func testRetainedOwnershipUsesWholeControllerAcrossDisplayPrefixes() throws {
     let original = try JSONSerialization.jsonObject(with: KaigiFinalWireFixturesV1.recordJSON) as! [String: Any]
     let account = try AccountAddress.parseEncoded(KaigiFinalWireFixturesV1.accounts[1])
-    let alternate = try account.toI105(networkPrefix: 42)
+    let alternate = account.toI105(networkPrefix: 42)
     XCTAssertNotEqual(alternate, KaigiFinalWireFixturesV1.accounts[1])
     var value = original
     var ledger = value["private_participation"] as! [String: Any]

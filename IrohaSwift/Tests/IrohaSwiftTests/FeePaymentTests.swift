@@ -113,7 +113,7 @@ final class FeePaymentTests: XCTestCase {
     }
 
     func testTairaSponsorProgramPreservesLiteralAndEncodesBothNoritoLayouts() throws {
-        let programLiteral = "\(tairaSponsor)/cbsi_web"
+        let programLiteral = "\(tairaSponsor)/wallet_web"
         let program = try FeeSponsorProgramId(programLiteral)
         XCTAssertEqual(program.description, programLiteral)
         XCTAssertEqual(
@@ -126,7 +126,7 @@ final class FeePaymentTests: XCTestCase {
         let programJSON = try encoder.encode(program)
         XCTAssertEqual(
             String(decoding: programJSON, as: UTF8.self),
-            #"{"name":"cbsi_web","sponsor":"\#(tairaSponsor)"}"#
+            #"{"name":"wallet_web","sponsor":"\#(tairaSponsor)"}"#
         )
         XCTAssertEqual(
             try JSONDecoder().decode(FeeSponsorProgramId.self, from: programJSON),
@@ -153,7 +153,7 @@ final class FeePaymentTests: XCTestCase {
             compact: false
         )
         XCTAssertEqual(canonicalProgram.controller, address.noritoAccountIdPayload(layout: .fixed))
-        XCTAssertEqual(canonicalProgram.name, CanonicalNorito.encodeString("cbsi_web"))
+        XCTAssertEqual(canonicalProgram.name, CanonicalNorito.encodeString("wallet_web"))
 
         let compactProgram = try sponsorProgramFields(
             in: intent.compactNorito(),
@@ -163,13 +163,13 @@ final class FeePaymentTests: XCTestCase {
             compactProgram.controller,
             address.noritoAccountIdPayload()
         )
-        XCTAssertEqual(compactProgram.name, CompactNorito.encodeString("cbsi_web"))
+        XCTAssertEqual(compactProgram.name, CompactNorito.encodeString("wallet_web"))
 
         // AccountId's Norito form is the 50 ID bytes alone: changing only the
         // presentation discriminant must not alter consensus-visible bytes.
         let soraProgram = try FeeSponsorProgramId(
             sponsor: address.toI105(networkPrefix: AccountId.defaultNetworkPrefix),
-            name: "cbsi_web"
+            name: "wallet_web"
         )
         let soraIntent = FeePaymentIntent.sponsor(
             programId: soraProgram,
@@ -199,12 +199,12 @@ final class FeePaymentTests: XCTestCase {
             tairaSponsor.replacingOccurrences(of: "ﾛ", with: "ロ"),
             checksumMutation,
             canonicalHex,
-            "\(tairaSponsor)@cbsi",
+            "\(tairaSponsor)@reserve",
         ]
 
         for sponsor in invalidSponsors {
             XCTAssertThrowsError(
-                try FeeSponsorProgramId(sponsor: sponsor, name: "cbsi_web"),
+                try FeeSponsorProgramId(sponsor: sponsor, name: "wallet_web"),
                 sponsor
             ) { error in
                 XCTAssertEqual(
@@ -215,7 +215,7 @@ final class FeePaymentTests: XCTestCase {
         }
 
         let malformedJSON = Data(
-            #"{"name":"cbsi_web","sponsor":"n369\#(suffix)"}"#.utf8
+            #"{"name":"wallet_web","sponsor":"n369\#(suffix)"}"#.utf8
         )
         XCTAssertThrowsError(
             try JSONDecoder().decode(FeeSponsorProgramId.self, from: malformedJSON)
@@ -229,32 +229,32 @@ final class FeePaymentTests: XCTestCase {
         XCTAssertNoThrow(
             try FeeSponsorProgramId(
                 sponsor: tairaSponsor,
-                name: "cbsi\u{200b}\u{2060}\u{feff}\u{ad}"
+                name: "wallet\u{200b}\u{2060}\u{feff}\u{ad}"
             )
         )
         let malformedProgramIds = [
             tairaSponsor,
-            "/cbsi_web",
+            "/wallet_web",
             "\(tairaSponsor)/",
-            "\(tairaSponsor)//cbsi_web",
-            "\(tairaSponsor)/cbsi/web",
-            " \(tairaSponsor)/cbsi_web",
-            "\(tairaSponsor)/cbsi_web ",
+            "\(tairaSponsor)//wallet_web",
+            "\(tairaSponsor)/wallet/web",
+            " \(tairaSponsor)/wallet_web",
+            "\(tairaSponsor)/wallet_web ",
         ]
         for literal in malformedProgramIds {
             XCTAssertThrowsError(try FeeSponsorProgramId(literal), literal)
         }
 
         for name in [
-            "cbsi web",
-            "cbsi@web",
-            "cbsi#web",
-            "cbsi$web",
-            "cbsi/web",
+            "wallet web",
+            "wallet@web",
+            "wallet#web",
+            "wallet$web",
+            "wallet/web",
             "e\u{301}",
             String(repeating: "x", count: 256),
-            "cbsi\u{91}",
-            "cbsi\u{202e}",
+            "wallet\u{91}",
+            "wallet\u{202e}",
         ] {
             XCTAssertThrowsError(
                 try FeeSponsorProgramId(sponsor: tairaSponsor, name: name),

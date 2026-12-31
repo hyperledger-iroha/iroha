@@ -499,10 +499,10 @@ fn retired_physical_namespace_requires_the_exact_owner_generation_and_committed_
     use iroha_model_base::topology::LaneId;
 
     let owner = iroha_test_samples::gen_account_in("tests").0;
-    let selector = private_dataspace_selector("cbsi").unwrap();
+    let selector = private_dataspace_selector("reserve").unwrap();
     let id = DataSpaceId::from_hash(&selector.name_hash());
     let catalog = [NexusDataspaceCatalogStatus {
-        alias: "cbsi".into(),
+        alias: "reserve".into(),
         dataspace_id: id.as_u64(),
         ..Default::default()
     }];
@@ -519,7 +519,7 @@ fn retired_physical_namespace_requires_the_exact_owner_generation_and_committed_
     );
     let retired = RetiredDataSpaceV1 {
         dataspace_id: id,
-        alias: "cbsi".into(),
+        alias: "reserve".into(),
         owner: owner.clone(),
         ownership_generation: lease.ownership_generation,
         lanes: vec![LaneId::new(6)],
@@ -544,7 +544,7 @@ fn retired_physical_namespace_requires_the_exact_owner_generation_and_committed_
             },
             lease,
             &account_policy(),
-            resolve_private_owner_alias("cbsi", "admin").unwrap(),
+            resolve_private_owner_alias("reserve", "admin").unwrap(),
             None,
         )
     };

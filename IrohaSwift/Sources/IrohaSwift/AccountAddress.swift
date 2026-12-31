@@ -242,30 +242,27 @@ public struct AccountAddress: Hashable, Sendable {
         }
     }
 
-    // The ID never fails to render. TODO(account-id cutover, phase 4): drop `throws` from
-    // `canonicalBytes`, `canonicalHex`, `toI105` and `displayFormats` with their call sites.
-
     /// The 50 ID bytes.
-    public func canonicalBytes() throws -> Data {
+    public func canonicalBytes() -> Data {
         idBytes.bytes
     }
 
     /// `0x` and the 100 lowercase hex digits of the ID bytes.
-    public func canonicalHex() throws -> String {
+    public func canonicalHex() -> String {
         idBytes.canonicalHex
     }
 
-    public func toI105(networkPrefix: UInt16) throws -> String {
+    public func toI105(networkPrefix: UInt16) -> String {
         idBytes.toI105(chainDiscriminant: networkPrefix)
     }
 
-    public func toI105(chainDiscriminant: UInt16) throws -> String {
+    public func toI105(chainDiscriminant: UInt16) -> String {
         idBytes.toI105(chainDiscriminant: chainDiscriminant)
     }
 
     /// Returns canonical I105 output plus the UX warning required by
     /// `specs/sns/address_display_guidelines.md`.
-    public func displayFormats(networkPrefix: UInt16 = 753) throws -> AccountAddressDisplayFormats {
+    public func displayFormats(networkPrefix: UInt16 = 753) -> AccountAddressDisplayFormats {
         AccountAddressDisplayFormats(
             i105: idBytes.toI105(chainDiscriminant: networkPrefix),
             networkPrefix: networkPrefix,

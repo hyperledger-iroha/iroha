@@ -114,9 +114,8 @@ def test_generate_connect_sid_matches_deterministic_vector() -> None:
         bytes.fromhex(fixture["app_sk_hex"]), wallet_ciphertext, sid.sid_bytes
     )
     assert [key.hex() for key in keys] == [fixture["k_app_hex"], fixture["k_wallet_hex"]]
-    # TODO(account-id phase 4): read the key frame from the regenerated fixture
-    # once Rust emits it; until then it is built from the fixture's raw key.
-    account_public_key = connect.encode_connect_account_public_key(
+    account_public_key = bytes.fromhex(approval["account_public_key_frame_hex"])
+    assert account_public_key == connect.encode_connect_account_public_key(
         approval["signature_algorithm"], bytes.fromhex(approval["account_public_key_hex"])
     )
     arguments = dict(
@@ -151,6 +150,7 @@ def test_connect_frame_matches_rust_relay_wire(kind: str) -> None:
         assert frame.control.wallet_ciphertext.hex() == vector["wallet_ct_hex"]
         assert frame.control.algorithm == vector["signature_algorithm"]
         session = json.loads(fixture_path.with_name("session_vectors.json").read_bytes())
+        assert frame.control.account_public_key.hex() == session["approval"]["account_public_key_frame_hex"]
         assert connect.decode_connect_account_public_key(frame.control.account_public_key) == (
             vector["signature_algorithm"],
             bytes.fromhex(session["approval"]["account_public_key_hex"]),

@@ -17,6 +17,12 @@ import pixel
 
 
 CAP = 10_034
+# Uncompressed IPM1, wallet wire V1 §6. The PQ experiment exports signed
+# records alone. Reserve both companions when projecting a maximum handoff.
+IPM1_HEADER = 84
+WALLET_PREFIX = 16
+MAX_ACCOUNT = 4_096
+MAX_PAYER = 2_048
 POSITIVE = r"([1-9][0-9]{0,17})"
 REPLAY = "reserve=100 payout_0=94 payout_1=5 fee_retained=1 replay_rejected=true"
 INSTALL = ("asset_scope install_payer install_receiver issue_payer bootstrap_payer "
@@ -254,6 +260,32 @@ def size_distribution(label, frames):
               f"min={min(sizes)} median={median(sizes)} max={max(sizes)}")
 
 
+def handoff_budget(frames, *, account=MAX_ACCOUNT, payer=MAX_PAYER):
+    """Report measured record totals and the space remaining in each IPM1 message.
+
+    Each triple is one exchange. The returned signed margins are projections
+    for a common companion size across exchanges. No compression is assumed.
+    """
+    check(type(account) is int and 1 <= account <= MAX_ACCOUNT, "Invalid account size")
+    check(type(payer) is int and 1 <= payer <= MAX_PAYER, "Invalid payer companion size")
+    check(frames and all(len(row) == 3 and all(type(n) is int and 0 < n <= pixel.MAX_PUBLIC
+                                               for n in row) for row in frames),
+          "Expected bounded request, payment and credit sizes")
+    # The maximum exchange must use three records from the same transfer.
+    print(f"PQ largest observed exchange_bytes={max(map(sum, frames))} scope=signed_records")
+    overheads = (IPM1_HEADER + WALLET_PREFIX + account,
+                 IPM1_HEADER + WALLET_PREFIX + payer, IPM1_HEADER)
+    margins = []
+    for role, sizes, extra in zip(("request", "payment", "credit"), zip(*frames), overheads,
+                                  strict=True):
+        largest = max(sizes)
+        limit = CAP - 1 - extra
+        margins.append(limit - largest)
+        print(f"PQ projected_ipm1 role={role} signed_bytes={largest} overhead_bytes={extra} "
+              f"message_bytes={largest + extra} signed_limit={limit} margin_bytes={limit - largest}")
+    return tuple(margins)
+
+
 def fresh_processes(args):
     """Validate separate process captures without concatenating their transcripts."""
     paths = [args.run, *args.additional_run]
@@ -314,6 +346,7 @@ def compare(args):
     print(f"PQ process_budget_mib={args.peak_limit_mib} memory={'FAIL' if over else 'PASS'}")
     print(f"PQ/Spartan first exchange median ratio={median(candidate.times)/median(control.times):.6f}")
     print(f"PQ maximum request/payment/credit bytes={maxima}")
+    handoff_budget(candidate.frames)
     print(f"PQ largest exchange envelope={largest} cap={CAP} overage_bytes={max(0, largest-CAP)} "
           f"envelope={'PASS' if largest <= CAP else 'FAIL'}")
     # Both directions count. An exactly full production frame still misses

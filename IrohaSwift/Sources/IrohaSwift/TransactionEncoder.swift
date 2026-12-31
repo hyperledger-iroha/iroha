@@ -155,7 +155,7 @@ struct TransactionInputValidator {
                 checked,
                 expectedPrefix: prefix
             )
-            let canonical = try address.toI105(networkPrefix: prefix)
+            let canonical = address.toI105(networkPrefix: prefix)
             guard canonical.utf8.elementsEqual(checked.utf8) else {
                 throw TransactionInputError.malformedAccountId(field: field, value: checked)
             }

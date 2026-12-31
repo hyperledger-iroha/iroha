@@ -26,6 +26,17 @@ pub fn validate_retained_history(
             .to_owned()
             .into());
     }
+    if state
+        .kura()
+        .verified_adoption()
+        .is_some_and(|approval| history.archived_at_height <= approval.record().height)
+    {
+        return Err(
+            "fee history requires original writes from the retired predecessor"
+                .to_owned()
+                .into(),
+        );
+    }
     let corpus =
         crate::query::native_receipts::committed_fee_evidence(state, history.archived_at_height)?;
     let source = corpus
@@ -35,11 +46,11 @@ pub fn validate_retained_history(
         .validate_history_source(history.archived_at_height, source)
         .map_err(|error| error.to_string())?;
     if history.retired_policy_version != 0 {
-        let block = state
-            .latest_block()
+        let timestamp = state
+            .latest_block_creation_time()
             .map_err(|error| error.map_rejection(|error| error.to_string()))?
             .ok_or("compacted policy restoration requires the committed ledger timestamp")?;
-        let now = u64::try_from(block.header().creation_time().as_millis())
+        let now = u64::try_from(timestamp.as_millis())
             .map_err(|_| "restored fee-policy time overflow")?;
         let frontier = crate::retail_fee::oldest_unsettled_policy_month(state.world(), now)?;
         if registry
@@ -163,6 +174,42 @@ pub(crate) mod tests {
     use ivm::error::ExecutionDeferral;
 
     const NOW: u64 = 1_735_650_000_000;
+
+    #[test]
+    fn adopted_checkpoint_fee_clock_does_not_grant_retired_write_custody() {
+        use crate::{
+            state::{World, native_execution_tip::adoption_fixture},
+            sumeragi::test_chain::TestChainConfig,
+            validation_fee::tests::policy_registry,
+        };
+        use iroha_data_model::validation_fee::ValidationFeePolicyHistoryV1;
+        let mut world = World::new();
+        crate::runtime::keyed_state::install_for_test(&mut world);
+        let mut chain = CertifiedTestChain::start(TestChainConfig::new(world, 1_000)).unwrap();
+        chain.commit(Vec::new());
+        chain.commit(Vec::new());
+        let certificate = adoption_fixture::certificate(&chain);
+        let pin = certificate.record.id().unwrap();
+        let approval = certificate.verify(chain.network_id(), &pin).unwrap();
+        let time = approval.checkpoint_header().creation_time();
+        chain.kura().install_verified_adoption(approval).unwrap();
+        let view = chain.state().view();
+        assert_eq!(view.latest_block_creation_time().unwrap(), Some(time));
+        let mut registry = policy_registry(&[], &[]);
+        validate_retained_history(&view, &registry, chain.height()).unwrap();
+        registry.history = Some(ValidationFeePolicyHistoryV1 {
+            archived_at_height: 2,
+            registry_hash: [1; 32],
+            genesis_policy_hash: None,
+            retired_policy_version: 0,
+            retired_policy_hash: None,
+            retired_payout_revision: 1,
+        });
+        assert!(
+            matches!(validate_retained_history(&view, &registry, chain.height()),
+            Err(ExecutionAttemptError::Rejected(reason)) if reason.contains("retired predecessor"))
+        );
+    }
 
     pub(crate) fn archived_revision_fixture() -> CertifiedTestChain {
         let (mut chain, mut binding) = signed_payout_lifecycle_registry_fixture();

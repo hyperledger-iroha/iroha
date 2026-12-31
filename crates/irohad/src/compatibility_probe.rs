@@ -232,13 +232,12 @@ struct KuraTipV1 {
 /// store a running node owns), validates the durable commit marker and maps the hash journal
 /// read-only without repairing, creating or publishing anything. Every retained block body up to
 /// the tip is then decoded with this build's decoder and checked against the hash journal and its
-/// parent. For an adopted Taira store the strict audit runs on a temporary
+/// parent. For an adopted store the strict audit runs on a temporary
 /// copy, authenticating the staged predecessor chain and its encoding boundary
 /// before decoding the current suffix. It never executes the predecessor.
 ///
-/// A snapshot is authenticated only by its certified successor and the certified chain below it,
-/// which a read-only store cannot be restored against, so `--check-replay` checks snapshot
-/// restore on a copy of the store.
+/// Snapshot authentication needs the complete State and either an independently approved
+/// import or its certified successor. `--check-replay` performs that step on a copy.
 ///
 /// # Errors
 ///
@@ -272,7 +271,7 @@ pub fn check_storage(config: &Config) -> Result<StorageCheckReportV1, String> {
                 )
                 .map_err(|error| format!("cannot audit copied predecessor store: {error}"))?;
                 let copied = durable_tip(&copy)?;
-                if copy.taira_origin().is_none()
+                if (copy.taira_origin().is_none() && copy.verified_adoption().is_none())
                     || copied.height != tip.height
                     || copied.hash != tip.hash
                 {

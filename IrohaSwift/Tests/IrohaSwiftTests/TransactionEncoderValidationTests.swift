@@ -7,14 +7,14 @@ private func canonicalOwnerLiteral(
 ) throws -> String {
     let keypair = try Keypair(privateKeyBytes: Data(repeating: 1, count: 32))
     let address = try AccountAddress.fromAccount(publicKey: keypair.publicKey, algorithm: "ed25519")
-    let i105 = try address.toI105(networkPrefix: networkPrefix)
+    let i105 = address.toI105(networkPrefix: networkPrefix)
     return i105
 }
 
 private func noncanonicalOwnerLiteral() throws -> String {
     let keypair = try Keypair(privateKeyBytes: Data(repeating: 2, count: 32))
     let address = try AccountAddress.fromAccount(publicKey: keypair.publicKey, algorithm: "ed25519")
-    let canonicalHex = try address.canonicalHex()
+    let canonicalHex = address.canonicalHex()
     return canonicalHex
 }
 
@@ -25,7 +25,7 @@ private func canonicalAuthorityLiteral(
 ) throws -> String {
     let publicKey = try signingKey.publicKey()
     let address = try AccountAddress.fromAccount(publicKey: publicKey, algorithm: "ed25519")
-    let i105 = try address.toI105(networkPrefix: networkPrefix)
+    let i105 = address.toI105(networkPrefix: networkPrefix)
     return i105
 }
 
@@ -169,7 +169,7 @@ final class TransactionEncoderValidationTests: XCTestCase {
     func testSetMetadataRejectsEncodedAuthorityWithDomainSuffix() throws {
         let keypair = try Keypair(privateKeyBytes: Data(repeating: 9, count: 32))
         let address = try AccountAddress.fromAccount(publicKey: keypair.publicKey, algorithm: "ed25519")
-        let i105 = try address.toI105(networkPrefix: AccountId.defaultNetworkPrefix)
+        let i105 = address.toI105(networkPrefix: AccountId.defaultNetworkPrefix)
         let authority = "\(i105)@banka.dataspace"
         let targetAccount = try canonicalOwnerLiteral()
         let value = try NoritoJSON(["profile": "demo"])

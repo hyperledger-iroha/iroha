@@ -263,6 +263,52 @@ def test_every_id_has_the_fixed_layout() -> None:
         assert case["i105"]["sora"][4] in first_symbols[case["class"]]
 
 
+@pytest.mark.parametrize(
+    "label,first,last,short_prefix,long_prefix,minimum,maximum",
+    [
+        ("Single key", 0x0401, 0x04FF, (24, 6), (23, 91), 67, 187),
+        ("Multisig", 0x0C00, 0x0C00, (71, 47), (71, 47), 69, 187),
+        ("Protocol", 0x1400, 0x1400, (1, 14, 8), (1, 14, 8), 68, 186),
+    ],
+)
+def test_qr_size_bounds(label, first, last, short_prefix, long_prefix, minimum, maximum) -> None:
+    """Bound every legal header and exhibit both extremes using opaque 48-byte digests."""
+    reference = _appendix_a()
+    alphabet = reference["SYMBOLS"]
+    assert len(alphabet) == 105
+    assert alphabet[:32].isascii()  # The six five-bit checksum digits each cost one byte.
+    widths = [len(symbol.encode("utf-8")) for symbol in alphabet]
+    lower, upper = first << 384, ((last + 1) << 384) - 1
+    # Removing 57 base-105 digits leaves only two or three leading digits to enumerate.
+    stride = 105**57
+    prefix_sizes = set()
+    for prefix in range(lower // stride, upper // stride + 1):
+        size = 0
+        while prefix:
+            prefix, digit = divmod(prefix, 105)
+            size += widths[digit]
+        prefix_sizes.add(size)
+    assert minimum == len("n1") + min(prefix_sizes) + 57 * min(widths) + 6
+    assert maximum == len("n65535") + max(prefix_sizes) + 57 * max(widths) + 6
+
+    for sentinel, prefix, digit, expected, version in (
+        ("n1", short_prefix, 0, minimum, 5),
+        ("n65535", long_prefix, 58, maximum, 10),
+    ):
+        number = 0
+        for value in prefix + (digit,) * 57:
+            number = number * 105 + value
+        assert lower <= number <= upper
+        identifier = number.to_bytes(50, "big")
+        literal = reference["i105"](identifier, sentinel)
+        assert literal[-6:].isascii()
+        assert generator.i105_decode(literal, sentinel) == identifier
+        assert len(literal.encode("utf-8")) == expected
+        assert generator.qr_version_m(expected) == version
+
+    assert f"| {label} | {minimum}–{maximum} | 5–10 |" in SPEC.read_text(encoding="utf-8")
+
+
 def test_curve_identifiers_are_never_wire_tags() -> None:
     table = VECTORS["algorithms"]
     assert len(table) == 13

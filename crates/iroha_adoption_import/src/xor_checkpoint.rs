@@ -8,7 +8,10 @@
 
 pub mod publication;
 
-use std::{collections::BTreeMap, num::NonZeroU64};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU64,
+};
 
 use iroha_claim_issuer::CLAIM_CHAIN_DISCRIMINANT;
 use iroha_data_model::{
@@ -28,7 +31,7 @@ use crate::{
     sora2_claim::{
         ClaimRekey, ClaimStoreRecord, CommittedClaim, ConsumedBurns, DerivedInventory,
         DerivedInventoryMismatch, PaymentExclusions, RecipientTableEntry, VerifiedBurns,
-        recipient_table,
+        recipient_table, unexpected_authorities,
     },
     xor_balances::{RetiredXorBalance, XorBalanceError, XorBalances, remap_xor_balances},
 };
@@ -39,6 +42,8 @@ pub struct XorSource<'a> {
     pub height: NonZeroU64,
     /// Network XOR definition from the checkpoint's selected policy.
     pub definition: &'a AssetDefinitionId,
+    /// Canonical predecessor ID of the definition owner, even if it holds no XOR.
+    pub definition_owner: &'a [u8],
     /// Certified outstanding XOR, independent of the holdings export.
     pub total: &'a XorQuantity,
     /// All live XOR holdings, including protocol custody and data space scopes.
@@ -47,8 +52,13 @@ pub struct XorSource<'a> {
     pub derived: &'a DerivedInventory,
     /// Verified SORA 2 burn records, including unpaid recipients without a balance.
     pub burns: &'a VerifiedBurns,
-    /// Claim mints through this height, with their committed execution status.
+    /// Every mint through this height whose transaction carries a burn hash, of
+    /// any asset, with its committed execution status. Only applied mints of
+    /// `definition` are payments.
     pub mints: &'a [CommittedClaim],
+    /// Retired IDs approved to sign claims on the predecessor. Used only to
+    /// report the XOR mints of any other authority, which stay payments.
+    pub claim_authorities: &'a BTreeSet<Vec<u8>>,
     /// Payment reservations from the claim application at the pause.
     pub reservations: &'a [ClaimStoreRecord],
 }
@@ -71,6 +81,9 @@ pub enum XorCheckpointError {
     /// Balance conservation or an individual holding check failed.
     #[error(transparent)]
     Balance(#[from] XorBalanceError),
+    /// A different account would gain control of the definition after adoption.
+    #[error("imported XOR definition owner differs from the checkpoint mapping")]
+    DefinitionOwner,
     /// The imported definition carries a different supply from the certified total.
     #[error("expected checkpoint XOR supply {expected}, imported definition stores {actual}")]
     StoredSupply {
@@ -110,10 +123,14 @@ pub struct XorClaimInventory {
     pub derived: DerivedInventory,
     /// Every certified burn, including those held for review.
     pub burns: VerifiedBurns,
-    /// Applied mint history and unresolved payment reservations.
+    /// Applied mint history and unresolved payment reservations, with the
+    /// mints of other assets that carried a burn hash.
     pub exclusions: PaymentExclusions,
     /// Rejected attempts retained for audit only. These never consume a burn.
     pub rejected: Vec<CommittedClaim>,
+    /// Applied XOR mints by an authority outside the approved claim signers.
+    /// Reported for review. Each still consumes its burn.
+    pub unexpected: Vec<CommittedClaim>,
 }
 
 // Match Core's network currency and the issuer's global AssetId. Re-keying
@@ -121,7 +138,6 @@ pub struct XorClaimInventory {
 fn validate_network_currency(
     definition: &AssetDefinition,
     height: u64,
-    scopes: impl IntoIterator<Item = AssetBalanceScope>,
 ) -> Result<(), XorCheckpointError> {
     if definition.spec().scale() != Some(XOR_QUANTITY_SCALE)
         || definition.balance_scope_policy() != AssetBalancePolicy::Global
@@ -156,12 +172,6 @@ fn validate_network_currency(
             return Err(XorCheckpointError::UsagePolicy);
         }
     }
-    if scopes
-        .into_iter()
-        .any(|scope| scope != AssetBalanceScope::Global)
-    {
-        return Err(XorCheckpointError::ScopedHolding);
-    }
     Ok(())
 }
 
@@ -169,13 +179,14 @@ fn validate_network_currency(
 /// authority for each protocol custody account before certifying this result.
 pub struct XorCheckpoint {
     accounts: AccountTable,
+    definition_owner: AccountIdBytes,
     controllers: BTreeMap<AccountIdBytes, AccountController>,
     balances: XorBalances,
     claims: XorClaimInventory,
 }
 
 impl XorCheckpoint {
-    /// Account bindings for holdings, applied mints and resolved claim recipients.
+    /// Account bindings for the definition owner, holdings, applied XOR mints and resolved claim recipients.
     #[must_use]
     pub fn accounts(&self) -> &AccountTable {
         &self.accounts
@@ -226,7 +237,7 @@ impl XorCheckpoint {
             .cloned()
             .collect();
         rejected.sort();
-        let consumed = ConsumedBurns::at_checkpoint(source.mints, height)
+        let consumed = ConsumedBurns::at_checkpoint(source.mints, height, source.definition)
             .carry(rekey)
             .map_err(XorCheckpointError::Accounts)?;
         let exclusions = PaymentExclusions::new(consumed, &[], source.reservations);
@@ -243,20 +254,29 @@ impl XorCheckpoint {
             return Err(XorCheckpointError::UnresolvedPayment);
         }
         let holders = source.holdings.iter().map(|row| &row.retired);
+        // Any account can attach a burn hash to a mint of its own asset. Such a
+        // mint's accounts never enter the mapping, so they cannot refuse it.
         let paid = source
             .mints
             .iter()
-            .filter(|mint| mint.applied)
+            .filter(|mint| mint.applied && mint.definition == *source.definition)
             .map(|mint| &mint.destination);
         let mapped = recipients
             .iter()
             .filter_map(|entry| entry.resolution.as_ref().ok()?.retired.as_ref());
         let accounts = rekey
             .account_table(
-                holders.chain(paid).chain(mapped).cloned(),
+                holders
+                    .chain(paid)
+                    .chain(mapped)
+                    .cloned()
+                    .chain(std::iter::once(source.definition_owner.to_vec())),
                 CLAIM_CHAIN_DISCRIMINANT,
             )
             .map_err(XorCheckpointError::Accounts)?;
+        let definition_owner = accounts
+            .new_id(source.definition_owner)
+            .map_err(|error| XorCheckpointError::Accounts(vec![error]))?;
         let balances =
             remap_xor_balances(&accounts, source.definition, source.total, source.holdings)?;
         let mut controllers = BTreeMap::new();
@@ -271,6 +291,7 @@ impl XorCheckpoint {
         }
         Ok(Self {
             accounts,
+            definition_owner,
             controllers,
             balances,
             claims: XorClaimInventory {
@@ -278,6 +299,11 @@ impl XorCheckpoint {
                 burns: source.burns.clone(),
                 exclusions,
                 rejected,
+                unexpected: unexpected_authorities(
+                    source.mints,
+                    source.definition,
+                    source.claim_authorities,
+                ),
             },
         })
     }
@@ -304,6 +330,9 @@ impl XorCheckpoint {
             }
             .into());
         }
+        if *definition.owned_by().id_bytes() != self.definition_owner {
+            return Err(XorCheckpointError::DefinitionOwner);
+        }
         let expected = self.balances.total();
         if definition.total_quantity() != expected.as_quantity() {
             return Err(XorCheckpointError::StoredSupply {
@@ -318,11 +347,17 @@ impl XorCheckpoint {
         if claims != &self.claims {
             return Err(XorCheckpointError::Claims);
         }
-        validate_network_currency(
-            definition,
-            self.claims.derived.height,
-            self.balances.balances().keys().map(|asset| *asset.scope()),
-        )
+        // Keep every original bucket in the audit. No staged target or
+        // authorization may activate scoped balances as global network XOR.
+        if self
+            .balances
+            .balances()
+            .keys()
+            .any(|asset| *asset.scope() != AssetBalanceScope::Global)
+        {
+            return Err(XorCheckpointError::ScopedHolding);
+        }
+        validate_network_currency(definition, self.claims.derived.height)
     }
 
     /// Reconstruct the claim-service table at the pause, including review rows.

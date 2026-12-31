@@ -17,6 +17,94 @@ mod startup_preparation_tests {
     }
 
     #[test]
+    fn adoption_certificate_is_bound_to_the_configured_chain_before_restore() {
+        run_startup_test(|| {
+            use crate::startup_preparation::authenticate_adoption;
+            use iroha_config::parameters::user::UpgradeCheckpoint;
+            use iroha_data_model::runtime::adoption::certificate::test_fixtures::synthetic_adoption_certificate;
+
+            let (_directory, mut fixture) = isolated_genesis([]);
+            let config = &mut fixture.config;
+            let (certificate, _) = synthetic_adoption_certificate();
+            let record = certificate.record;
+            config.kura.init_mode = InitMode::Strict;
+            config.snapshot.mode = SnapshotMode::ReadWrite;
+            config.genesis.expected_hash = record.network.into_genesis_hash();
+            config.genesis.public_key = certificate.facts.genesis.authority.clone();
+            config.common.chain = certificate.facts.chain_id.clone();
+            let checkpoint = UpgradeCheckpoint {
+                height: record.height,
+                block_hash: record.block_hash,
+                adoption_record: Some(record.id().unwrap()),
+            };
+            assert!(authenticate_adoption(config, &checkpoint, false).is_err());
+            let path = config.kura.store_dir.resolve_relative_path();
+            std::fs::create_dir_all(&path).unwrap();
+            let root = iroha_fs::OwnerDirectory::open(&path).unwrap();
+            let bytes = certificate.encode_canonical().unwrap();
+            root.publish_private_child("adoption", &[("certificate.norito", &bytes)])
+                .unwrap();
+            let approval = authenticate_adoption(config, &checkpoint, false).unwrap();
+            assert_eq!(approval.record(), &record);
+            let caps = crate::build_adoption_consensus_config_caps(
+                &config.nexus,
+                &approval,
+                Some([7; 32]),
+                None,
+            )
+            .unwrap();
+            let signed = &certificate.facts.genesis;
+            assert_eq!(
+                caps.native_config_fingerprint,
+                <[u8; 32]>::from(signed.config_fingerprint)
+            );
+            assert_eq!(
+                caps.execution_policy_hash,
+                signed.handshake.sumeragi_context.execution_policy_hash
+            );
+            let digest = |fees| {
+                crate::build_local_handshake_inputs(&config.nexus, fees, Some([7; 32]), None)
+                    .unwrap()
+                    .nexus_policy_digest
+            };
+            assert_eq!(caps.nexus_policy_digest, digest(Some(&signed.fee_policy)));
+            assert_ne!(caps.nexus_policy_digest, digest(None));
+            assert!(authenticate_adoption(config, &checkpoint, true).is_err());
+            for changed in [
+                UpgradeCheckpoint {
+                    height: checkpoint.height + 1,
+                    ..checkpoint
+                },
+                UpgradeCheckpoint {
+                    block_hash: [0; 32],
+                    ..checkpoint
+                },
+                UpgradeCheckpoint {
+                    adoption_record: Some([1; 32]),
+                    ..checkpoint
+                },
+                UpgradeCheckpoint {
+                    adoption_record: None,
+                    ..checkpoint
+                },
+            ] {
+                assert!(authenticate_adoption(config, &changed, false).is_err());
+            }
+            config.kura.init_mode = InitMode::Fast;
+            assert!(authenticate_adoption(config, &checkpoint, false).is_err());
+            config.kura.init_mode = InitMode::Strict;
+            config.snapshot.mode = SnapshotMode::Disabled;
+            assert!(authenticate_adoption(config, &checkpoint, false).is_err());
+            config.snapshot.mode = SnapshotMode::ReadWrite;
+            config.common.chain = "another-chain".parse().unwrap();
+            assert!(authenticate_adoption(config, &checkpoint, false).is_err());
+            config.common.chain = certificate.facts.chain_id.clone();
+            config.genesis.public_key = config.common.key_pair.public_key().clone();
+            assert!(authenticate_adoption(config, &checkpoint, false).is_err());
+        });
+    }
+
+    #[test]
     fn unsupported_consensus_pairing_refuses_startup_before_any_reservation() {
         use crate::startup_preparation::refuse_unsupported_consensus_pairing;
         let linked = iroha_core::sumeragi::crypto::BlsCrypto::check_pairing_geometry();

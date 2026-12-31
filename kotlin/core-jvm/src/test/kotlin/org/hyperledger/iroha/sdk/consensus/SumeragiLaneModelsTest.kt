@@ -90,7 +90,7 @@ class SumeragiLaneModelsTest {
         assertEquals(BigInteger.valueOf(7), running.record.merged.height)
         assertEquals("22".repeat(32), running.record.merged.blockHash)
         assertEquals("33".repeat(32), running.record.merged.result)
-        assertEquals(listOf("bls_normal"), running.record.params.keyAllowedAlgorithms)
+        assertEquals(listOf("bls_normal", "ml-dsa"), running.record.params.keyAllowedAlgorithms)
         assertEquals(BigInteger.valueOf(60_000), running.record.params.dueWorkMaxLagMs)
         assertEquals("reed_solomon16", running.record.daLayout.encoding)
         assertEquals(BigInteger.valueOf(262144), running.record.daLayout.chunkSizeBytes)

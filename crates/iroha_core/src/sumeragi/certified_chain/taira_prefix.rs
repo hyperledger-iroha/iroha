@@ -1,4 +1,7 @@
-//! Native verification rooted at the authenticated end of the original Taira archive.
+//! Native verification rooted at an authenticated predecessor decision.
+//!
+//! At a pinned adoption the first successor may not exist yet. Its certified parent State
+//! must match the approval. No header, proof or result is invented for that successor.
 //!
 //! The original Taira network changed its block encoding after height A. Heights 1..=A are an
 //! archive of predecessor-format decisions, verified contiguously from the pinned signed genesis
@@ -28,13 +31,59 @@ use iroha_data_model::{
     },
 };
 
-/// The sealed archived decision at A and the commissioned first current decision.
+use iroha_data_model::runtime::adoption::certificate::VerifiedAdoption;
+
+/// What independently authenticates the first current decision on this store.
+#[derive(Clone, Debug)]
+pub(super) enum ArchiveBoundary {
+    /// The original Taira ceremony bound the complete first decision.
+    Commissioned(HashOf<IrohaHeader>, Hash32),
+    /// The signed import binds the exact parent State before the first decision exists.
+    Imported([u8; 32]),
+}
+impl ArchiveBoundary {
+    pub(super) fn check(
+        &self,
+        height: u64,
+        original: &CommittedBlock,
+    ) -> Result<(), ChainReadError> {
+        if original.height() != height {
+            return Err(ChainReadError::HeaderMismatch { height });
+        }
+        match self {
+            Self::Commissioned(hash, _) if original.block_hash() != *hash => {
+                Err(ChainReadError::HeaderMismatch { height })
+            }
+            Self::Commissioned(_, result) if original.result() != *result => {
+                Err(ChainReadError::ResultMismatch { height })
+            }
+            Self::Imported(root)
+                if original
+                    .commitment()
+                    .execution
+                    .parent_world_state_root
+                    .payload()
+                    != root =>
+            {
+                Err(ChainReadError::ResultMismatch { height })
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ArchiveDecision {
+    Taira(Arc<TairaSourceAnchorV1>),
+    Approved(Arc<VerifiedAdoption>),
+}
+
+/// The sealed archived decision and the independently commissioned successor condition.
 #[derive(Clone, Debug)]
 pub(crate) struct TairaRoot {
-    anchor: Arc<TairaSourceAnchorV1>,
+    anchor: ArchiveDecision,
     instance: Hash32,
-    first_block: HashOf<IrohaHeader>,
-    first_result: Hash32,
+    first: ArchiveBoundary,
     #[cfg(any(test, feature = "iroha-core-tests"))]
     fixture: Option<Arc<ScheduleOutcome>>,
 }
@@ -69,10 +118,12 @@ impl TairaRoot {
         Ok(Self {
             #[cfg(any(test, feature = "iroha-core-tests"))]
             fixture: fixture::electorate(boundary.current_block),
-            anchor,
+            anchor: ArchiveDecision::Taira(anchor),
             instance: origin.instance(),
-            first_block: boundary.current_block,
-            first_result: Hash32(boundary.current_result),
+            first: ArchiveBoundary::Commissioned(
+                boundary.current_block,
+                Hash32(boundary.current_result),
+            ),
         })
     }
 
@@ -81,6 +132,25 @@ impl TairaRoot {
     /// `None` only for a store without a configured archive. A configured archive that is
     /// unaudited, uninstalled or different from its pins is an error, never the other path.
     pub(super) fn from_kura(kura: &Kura) -> Result<Option<Self>, ChainReadError> {
+        if let Some(approval) = kura.adoption_handle() {
+            if kura.has_taira_archive()
+                || kura.checkpoint_prefix_height().is_some()
+                || approval.facts().root_scope != SumeragiRootScope::Global
+                || kura.upgrade_checkpoint().is_none_or(|cut| {
+                    cut.height != approval.record().height
+                        || cut.block_hash != approval.checkpoint_header().hash()
+                })
+            {
+                return Err(ChainReadError::ForeignGenesis);
+            }
+            return Ok(Some(Self {
+                instance: approval.instance(),
+                first: ArchiveBoundary::Imported(approval.record().imported_state_root),
+                anchor: ArchiveDecision::Approved(approval),
+                #[cfg(any(test, feature = "iroha-core-tests"))]
+                fixture: None,
+            }));
+        }
         if !kura.has_taira_archive() {
             return Ok(None);
         }
@@ -96,7 +166,10 @@ impl TairaRoot {
 
     /// Last archived height, A.
     pub(crate) fn last_archived(&self) -> u64 {
-        self.anchor.height()
+        match &self.anchor {
+            ArchiveDecision::Taira(a) => a.height(),
+            ArchiveDecision::Approved(a) => a.record().height,
+        }
     }
 
     /// First current-format height, A+1. Boundary validation keeps it representable.
@@ -110,11 +183,21 @@ impl TairaRoot {
     }
 
     pub(super) fn genesis_hash(&self) -> HashOf<IrohaHeader> {
-        self.anchor.genesis_hash()
+        self.network_id().into_genesis_hash()
     }
 
     pub(super) fn network_id(&self) -> NetworkId {
-        self.anchor.network_id()
+        match &self.anchor {
+            ArchiveDecision::Taira(a) => a.network_id(),
+            ArchiveDecision::Approved(a) => a.record().network,
+        }
+    }
+
+    pub(crate) fn approved(&self) -> Option<&VerifiedAdoption> {
+        match &self.anchor {
+            ArchiveDecision::Approved(a) => Some(a),
+            ArchiveDecision::Taira(_) => None,
+        }
     }
 
     /// Ledger hash, core hash and result of the archived decision A, which A+1 names as parent.
@@ -144,20 +227,37 @@ impl TairaRoot {
         if let Some(electorate) = &self.fixture {
             return electorate;
         }
-        &self.anchor.commitment().schedule
+        match &self.anchor {
+            ArchiveDecision::Taira(a) => &a.commitment().schedule,
+            ArchiveDecision::Approved(a) => &a.certified_result().commitment().schedule,
+        }
     }
 
     fn tip(&self) -> ParentProjection {
-        ParentProjection {
-            height: self.anchor.height(),
-            iroha_hash: self.anchor.block_hash(),
-            core_hash: Hash32(self.anchor.core_hash()),
-            result: Hash32(self.anchor.result()),
-            root_scope: SumeragiRootScope::Global,
-            beacon: ParentBeacon::from_checked(
-                self.anchor.commitment(),
-                Some(self.anchor.core_header()),
+        let (iroha_hash, core_hash, result, beacon) = match &self.anchor {
+            ArchiveDecision::Taira(a) => (
+                a.block_hash(),
+                Hash32(a.core_hash()),
+                Hash32(a.result()),
+                ParentBeacon::from_checked(a.commitment(), Some(a.core_header())),
             ),
+            ArchiveDecision::Approved(a) => (
+                a.checkpoint_header().hash(),
+                a.core_hash(),
+                a.result(),
+                ParentBeacon::from_checked(
+                    a.certified_result().commitment(),
+                    a.facts().core_headers.last(),
+                ),
+            ),
+        };
+        ParentProjection {
+            height: self.last_archived(),
+            iroha_hash,
+            core_hash,
+            result,
+            root_scope: SumeragiRootScope::Global,
+            beacon,
         }
     }
 
@@ -172,21 +272,16 @@ impl TairaRoot {
     /// Require the commissioned result when a State's native tip is A+1 itself.
     pub(super) fn check_tip(&self, height: u64, result: Hash32) -> Result<(), ChainReadError> {
         let first = self.first_current();
-        if height == first && result != self.first_result {
+        if height == first
+            && matches!(self.first,ArchiveBoundary::Commissioned(_,expected) if expected!=result)
+        {
             return Err(ChainReadError::Discontinuous { height: first });
         }
         Ok(())
     }
 
     pub(super) fn check_first(&self, original: &CommittedBlock) -> Result<(), ChainReadError> {
-        let height = self.first_current();
-        if original.height() != height || original.block_hash() != self.first_block {
-            return Err(ChainReadError::HeaderMismatch { height });
-        }
-        if original.result() != self.first_result {
-            return Err(ChainReadError::ResultMismatch { height });
-        }
-        Ok(())
+        self.first.check(self.first_current(), original)
     }
 
     /// Certify the exact A+1 receipt of an authenticated execution walk against A.
@@ -203,7 +298,10 @@ impl TairaRoot {
             parent: self.tip(),
             previous_iroha_hash: None,
             header: None,
-            active_result: self.anchor.active_result(),
+            active_result: match &self.anchor {
+                ArchiveDecision::Taira(a) => a.active_result(),
+                ArchiveDecision::Approved(a) => a.certified_result().header().is_active(),
+            },
             schedule: self.schedule(),
             certificate: None,
         };
@@ -235,10 +333,9 @@ impl TairaRoot {
         Ok(Self {
             #[cfg(any(test, feature = "iroha-core-tests"))]
             fixture: fixture::electorate(anchor.block_hash()),
-            anchor,
+            anchor: ArchiveDecision::Taira(anchor),
             instance: origin.instance(),
-            first_block: first.0,
-            first_result: first.1,
+            first: ArchiveBoundary::Commissioned(first.0, first.1),
         })
     }
 }
@@ -248,8 +345,8 @@ impl TairaRoot {
 /// `hash_at` is the reader's own zero-based journal. The two archived frames are compared to the
 /// fingerprints of the strict audit without being decoded.
 ///
-/// No proof covers this function. [`taira_resume::taira_context`] states the same conditions for
-/// the identity, and only that text is pinned.
+/// The driver source contract pins this check alongside [`taira_resume::taira_context`].
+/// Independent approval and physical custody are inputs to the driver model.
 pub(super) fn checked_root<'h>(
     kura: &Kura,
     chain_id: &ChainId,
@@ -262,6 +359,35 @@ pub(super) fn checked_root<'h>(
     };
     let foreign = || ChainReadError::ForeignGenesis;
     let cut = kura.upgrade_checkpoint().ok_or_else(foreign)?;
+    if let Some(approval) = root.approved() {
+        if network != &approval.record().network || chain_id != &approval.facts().chain_id {
+            return Err(foreign().into());
+        }
+        // The construction audit checked every slot. Re-bind both physical endpoints to
+        // this view, even when it ends at H and the first successor is still absent.
+        for height in [GENESIS_HEIGHT, cut.height] {
+            let index = usize::try_from(height)
+                .ok()
+                .and_then(NonZeroUsize::new)
+                .ok_or_else(foreign)?;
+            let hash = approval.ledger_header(height).ok_or_else(foreign)?.hash();
+            if hash_at(index.get() - 1) != Some(&hash)
+                || kura.get_durable_block_hash(index) != Some(hash)
+            {
+                return Err(ChainReadError::NotInView { height }.into());
+            }
+            let wire = approval
+                .facts()
+                .wire_hashes
+                .get(index.get() - 1)
+                .ok_or_else(foreign)?;
+            taira_resume::check_audited_frame(kura, budget, index, hash, *wire)?;
+        }
+        return Ok(Some(root));
+    }
+    let ArchiveBoundary::Commissioned(first_block, _) = root.first else {
+        return Err(foreign().into());
+    };
     let [genesis_wire, archived_wire] = kura.taira_archived_wire_hashes().ok_or_else(foreign)?;
     let origin = kura.taira_origin().ok_or_else(foreign)?;
     let boundary = kura.taira_encoding_boundary().ok_or_else(foreign)?;
@@ -276,12 +402,8 @@ pub(super) fn checked_root<'h>(
     for (height, hash, wire) in [
         (GENESIS_HEIGHT, origin.header().hash(), Some(genesis_wire)),
         (cut.height, cut.block_hash, None),
-        (
-            root.last_archived(),
-            root.anchor.block_hash(),
-            Some(archived_wire),
-        ),
-        (root.first_current(), root.first_block, None),
+        (root.last_archived(), root.decision().0, Some(archived_wire)),
+        (root.first_current(), first_block, None),
     ] {
         let index = usize::try_from(height)
             .ok()
@@ -373,7 +495,7 @@ impl QueryCertifiedChain<'_> {
             validation: parent.validation,
             proof_source: Some(taira_proof_source(root)),
             portable_successor: None,
-            taira_successor: Some((root.first_current(), root.first_block, root.first_result)),
+            taira_successor: Some((root.first_current(), root.first.clone())),
         })
     }
 }
@@ -383,12 +505,23 @@ impl QueryCertifiedChain<'_> {
 /// Like the portable start, its zero length marks it as no wire frame, so it can never equal a
 /// fence over frames that a current reader decoded.
 pub(crate) fn taira_proof_source(root: &TairaRoot) -> Hash {
+    if let Some(approval) = root.approved() {
+        return proof_source_append(
+            proof_source_start(),
+            root.last_archived(),
+            0,
+            Hash::new_from_chunks(&[b"iroha:runtime:adoption-source:v1", approval.record_id()]),
+        );
+    }
     let mut identity = [0_u8; 160];
-    identity[..32].copy_from_slice(root.anchor.block_hash().as_ref());
-    identity[32..64].copy_from_slice(&root.anchor.core_hash());
-    identity[64..96].copy_from_slice(&root.anchor.result());
-    identity[96..128].copy_from_slice(root.first_block.as_ref());
-    identity[128..].copy_from_slice(&root.first_result.0);
+    let (block, core, result) = root.decision();
+    identity[..32].copy_from_slice(block.as_ref());
+    identity[32..64].copy_from_slice(&core.0);
+    identity[64..96].copy_from_slice(&result.0);
+    if let ArchiveBoundary::Commissioned(first_block, first_result) = root.first {
+        identity[96..128].copy_from_slice(first_block.as_ref());
+        identity[128..].copy_from_slice(&first_result.0);
+    }
     proof_source_append(
         proof_source_start(),
         root.last_archived(),
@@ -532,8 +665,7 @@ impl TairaJournalPrefixV1 {
             .selection
             .as_deref()
             .map_or(GENESIS_HEIGHT, |(anchor, _)| anchor.height());
-        (height > boundary && height <= self.last_archived())
-            .then(|| &self.root.anchor.commitment().schedule.current)
+        (height > boundary && height <= self.last_archived()).then(|| &self.root.schedule().current)
     }
 
     /// Require the commissioned publication on both sides of the format change.

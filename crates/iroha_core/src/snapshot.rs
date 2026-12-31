@@ -25,7 +25,10 @@ use iroha_crypto::{
     Algorithm, CompactMerkleProof, Hash, HashOf, KeyPair, MerkleTree, MerkleTreeCommitment,
     PublicKey, Signature,
 };
-use iroha_data_model::{NetworkId, block::BlockHeader, nexus::LaneCatalog};
+use iroha_data_model::{
+    NetworkId, block::BlockHeader, nexus::LaneCatalog,
+    runtime::adoption::certificate::VerifiedAdoption,
+};
 use iroha_futures::supervisor::{Child, OnShutdown, ShutdownSignal};
 use iroha_logger::prelude::*;
 use iroha_model_base::chain::ChainId;
@@ -3259,14 +3262,24 @@ fn verify_snapshot_restore_preflight(
     Ok(())
 }
 
-/// Only the certified successor of a positive-height snapshot authenticates its State, so a
-/// snapshot at the Kura tip cannot be restored; refuse it before reading its payload.
+/// At the predecessor's final height only, the unanimously approved import commits the
+/// complete State before any successor exists. This check only selects a candidate. The
+/// native tip, schedule, journal and complete keyed publication are verified separately.
 fn require_certified_successor(
     manifest: &EmergencyFastSnapshotManifestV1,
     block_count: usize,
+    approval: Option<&VerifiedAdoption>,
 ) -> Result<(), TryReadError> {
     let height = manifest.committed_height;
-    if height > 0 && u64::try_from(block_count).is_ok_and(|count| height == count) {
+    if height > 0
+        && u64::try_from(block_count).is_ok_and(|count| height == count)
+        && !approval.is_some_and(|approval| {
+            height == approval.record().height
+                && manifest.network_id == approval.record().network
+                && manifest.chain_id == approval.facts().chain_id
+                && manifest.tip_hash == Some(approval.checkpoint_header().hash())
+        })
+    {
         return Err(TryReadError::SuccessorRequired {
             snapshot_height: height,
         });
@@ -3274,10 +3287,10 @@ fn require_certified_successor(
     Ok(())
 }
 
-/// Signed generations of this chain whose World the next Kura block certifies, newest first.
+/// Signed generations eligible for complete State authentication, newest first.
 struct RestorableGenerations {
     /// Eligible typed locations: this chain and network, and an empty State or a committed
-    /// height below the Kura tip.
+    /// height below the Kura tip or the exact approved import at the tip.
     names: Vec<SnapshotLocation>,
     /// Signed height of the current generation when ineligible, or the newest unpointed
     /// generation when no rolling pointer exists: at the Kura tip or above a lost tail.
@@ -3300,6 +3313,7 @@ fn restorable_snapshot_generations(
     verification_key: &PublicKey,
     expected_chain_id: &ChainId,
     expected_network_id: NetworkId,
+    approval: Option<&VerifiedAdoption>,
 ) -> Result<Option<RestorableGenerations>, TryReadError> {
     let store_identity = direct_snapshot_directory_identity(store_dir)?;
     let pointer_path = store_dir.join(SNAPSHOT_CURRENT_FILE_NAME);
@@ -3400,8 +3414,9 @@ fn restorable_snapshot_generations(
             if height < history_boundary {
                 continue;
             }
-            // Empty State needs no certificate; a positive height needs its successor.
-            if height == 0 || u64::try_from(block_count).is_ok_and(|count| height < count) {
+            if u64::try_from(block_count).is_ok_and(|count| height <= count)
+                && require_certified_successor(&manifest, block_count, approval).is_ok()
+            {
                 eligible.push((height, is_current, location));
             } else if is_current || current.is_none() {
                 current_height = current_height.max(Some(height));
@@ -3608,7 +3623,11 @@ where
         return Ok(SnapshotReadOutcome { state });
     }
     verify_signature_hex(signature_hex, &bundle_digest, verification_key)?;
-    require_certified_successor(&fast_manifest, block_count)?;
+    let approval = match purpose {
+        SnapshotRestorePurpose::Startup => kura.verified_adoption(),
+        SnapshotRestorePurpose::CheckpointReconciliation => None,
+    };
+    require_certified_successor(&fast_manifest, block_count, approval)?;
     kura.verify_taira_migration_snapshot(
         fast_manifest.committed_height,
         fast_manifest.tip_hash,
@@ -3957,8 +3976,8 @@ where
             )?;
             return Ok(outcome.state);
         }
-        // The newest signed generation below the Kura tip: the next Kura block certifies its
-        // World. The snapshot written at shutdown sits at the tip and waits for its successor.
+        // The next block authenticates a normal generation. At the exact approved adoption
+        // height the imported State has an independent signed root before the first successor.
         // A portable prefix authenticates the omitted bodies but cannot execute them.
         // The physical replay floor and any governed startup floor both apply.
         let restore_floor = kura
@@ -3972,6 +3991,7 @@ where
             verification_key,
             expected_chain_id,
             *expected_network_id,
+            kura.verified_adoption(),
         )?
         else {
             return Err(TryReadError::NotFound);

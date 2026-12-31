@@ -506,8 +506,15 @@ reconciles holdings, signing access and SORA 2 claims against a pinned export.
 The [standalone issuer](crates/iroha_claim_issuer/src/lib.rs) reads the frozen
 inventory and journals reservations and signed retries. The operator must
 still supply authenticated histories, a shared reservation store, signing
-and custody evidence and a governed checkpoint rehearsal. Runtime enforcement
-of the Minamoto approval remains open.
+and custody evidence and a governed checkpoint rehearsal.
+
+The exact-checkpoint rehearsal covers restoration of an approved keyed
+State with an opaque predecessor journal and original signing records on
+four synthetic validators, a paid successor, unanimous anchor ratification,
+stopped-store replay, restart and a second payment. Operators still need to authenticate the approval
+document and reconcile any obligations requiring archived originals.
+Portable transfer refuses a pinned adoption. Recovery also refuses
+SCCP forgery claims without original history.
 The local vectors establish no live balances or claim status.
 
 Its World held 122,025 entries at height 12563. Complete-World reads and proofs carry every
@@ -1164,7 +1171,7 @@ passes.
   Asset-independent enrollment templates and finality-backed universal asset
   selection are implemented. Actual Core registration execution, native registration
   intake, CLI package publication and shared ledger recovery pass their component
-  tests. CBSI retains its deployment authentication adapter. Bank-required policies
+  tests. BOI retains its deployment authentication adapter. Bank-required policies
   retain bank KYC/freeze checks and never fall back after a bank failure. The rebuilt
   ABI27 host passes Swift, Kotlin/JNI and C# consumer suites. Captured source-drift
   records remain explicit; these results do not qualify the whole checkout or phones.

@@ -28,7 +28,7 @@ fn validation_fee_payout_binding_fixture() -> ValidationFeeTreasuryPayoutBinding
         contract_address,
         code_hash: [0x34; 32],
         entrypoint: "autonomous_validation_fee_tick".parse().unwrap(),
-        ds_asset_id: validation_fee_asset("cbsi", "ds"),
+        ds_asset_id: validation_fee_asset("reserve", "ds"),
         xor_asset_id: validation_fee_asset("xor", "xor"),
         pool_vault_account_id: pool_contract_address.subject_id(),
         pool_contract_address,

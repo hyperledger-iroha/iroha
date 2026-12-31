@@ -28,7 +28,7 @@ public enum KagemushaWalletAccountOriginalV1 {
             throw KagemushaWalletErrorV1.invalidInput
         }
         let account = try AccountIdCodec.decode(frame.payload)
-        let literal = try account.toI105(chainDiscriminant: chainDiscriminant)
+        let literal = account.toI105(chainDiscriminant: chainDiscriminant)
         guard try encode(literal) == original else { throw KagemushaWalletErrorV1.invalidInput }
         return literal
     }

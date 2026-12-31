@@ -817,7 +817,7 @@ test("ledger binding accepts only the first-release Iroha schema", () => {
     "iroha.validation-fee-ledger-binding.v1",
   );
   for (const schema of [
-    "cbsi.mobile-validation-fee-ledger-binding.v1",
+    "example.mobile-validation-fee-ledger-binding.v1",
     "boi.validation-fee-ledger-binding.v1",
     "",
   ]) {

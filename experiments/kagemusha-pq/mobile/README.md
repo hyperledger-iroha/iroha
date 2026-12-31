@@ -40,7 +40,8 @@ the original FRI proofs authorize payments.
 The [routing study](route/README.md) applies the same two conditional
 parent reductions across monetary steps. Two sets of six public
 coordinates address fixed wiring. Each active slot checks the SHA-384
-wrapper of the source digest and eight pads. It checks two quadratic
+wrapper of a hiding source commitment and eight pads. Both slots guard
+the extra 18 mask directions. Each checks two quadratic
 evaluations and one quartic evaluation using three shared private
 remainders. A test process rebuilds the queries from public inputs.
 The remainders still need a hiding proof against both digests.

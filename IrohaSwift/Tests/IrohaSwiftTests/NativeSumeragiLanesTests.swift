@@ -66,7 +66,7 @@ final class NativeSumeragiLanesTests: XCTestCase {
         XCTAssertEqual(running.record.merged.height, 7)
         XCTAssertEqual(running.record.merged.blockHash, String(repeating: "22", count: 32))
         XCTAssertEqual(running.record.merged.result, String(repeating: "33", count: 32))
-        XCTAssertEqual(running.record.params.keyAllowedAlgorithms, ["bls_normal"])
+        XCTAssertEqual(running.record.params.keyAllowedAlgorithms, ["bls_normal", "ml-dsa"])
         XCTAssertEqual(running.record.params.dueWorkMaxLagMs, 60_000)
         XCTAssertEqual(running.record.daLayout.encoding, "reed_solomon16")
         XCTAssertEqual(running.record.daLayout.chunkSizeBytes, 262144)
