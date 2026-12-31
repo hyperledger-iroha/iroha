@@ -11,7 +11,8 @@
 use super::*;
 use crate::sumeragi::certified_chain::archived_decision::fixture::reframe;
 use iroha_data_model::sumeragi_finality::{
-    FinalityValidator, SumeragiFinalityProof, taira_history::TairaHistoryV1,
+    FinalityValidator, SumeragiFinalityProof, certified_result::context_committee_root,
+    taira_history::TairaHistoryV1,
 };
 
 /// The resultless proposal that the validators of an archived block signed.
@@ -54,21 +55,26 @@ impl SuffixAuthor {
             ..original.clone()
         };
         let (header, availability) = author.seal(&crypto, header, &payload);
-        let mut commitment = anchor.commitment().clone();
+        let scope = SumeragiRootScope::Global.into();
+        let archived =
+            CertifiedResultV1::decode(anchor.archive_certificate().result_preimage(), scope)
+                .unwrap();
+        let mut commitment = archived.commitment().clone();
         assert!(
-            commitment.beacon.is_none() && !anchor.active_result(),
-            "a pulse or an active result would name the original committee"
+            commitment.beacon.is_none() && !archived.header().is_rotation(),
+            "a pulse or rotation would also name the original committee"
         );
         commitment.schedule = author.outcome(height, None);
+        // Keep the archived SCCP activity, history and messages. An active header must
+        // bind the keys of the committee that signs this version of the decision.
+        let mut fields = archived.header().fields();
+        if archived.header().is_active() {
+            fields.committee_root = context_committee_root(&commitment.schedule.current).unwrap();
+        }
         let preimage = CertifiedResultV1::new(
-            SccpFinalityHeaderV1::inactive(
-                *author.network.as_bytes(),
-                height,
-                u64::try_from(anchor.header().creation_time().as_millis()).unwrap(),
-            )
-            .unwrap(),
+            SccpFinalityHeaderV1::from_fields(&fields).unwrap(),
             commitment,
-            SumeragiRootScope::Global.into(),
+            scope,
         )
         .unwrap()
         .preimage()
@@ -150,6 +156,8 @@ mod tests {
         // The ledger block and its execution are the original ones.
         assert_eq!(changed.header(), anchor.header());
         assert_eq!(changed.block_hash(), anchor.block_hash());
+        assert!(anchor.active_result());
+        assert_eq!(changed.active_result(), anchor.active_result());
         assert_eq!(
             changed.commitment().execution,
             anchor.commitment().execution
