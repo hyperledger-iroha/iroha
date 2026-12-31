@@ -262,7 +262,9 @@ unchanged.
   admission sequences, skips expired orders, rejects duplicate order ids or
   sequences, returns expired-order tombstones in sequence order, matches
   independently by tier, and applies deterministic price-time priority with
-  partial fills.
+  partial fills. The snapshot helper sorts references once per side and
+  tier. It advances past each exhausted order in constant time and copies
+  an order only for a partial fill or the returned remainder.
 - `derive_orderbook_trade_id_v1` derives domain-separated BLAKE3 trade ids for
   full-book fills from fill index, timestamp, order ids, and pre-fill
   remaining quantities.
