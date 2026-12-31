@@ -322,7 +322,9 @@ Implemented locally:
 - Torii exposes the local screening/quarantine evidence surface through
   canonical-authenticated `POST /v1/sorafs/moderation/screening-results`,
   bounded `GET /v1/sorafs/moderation/screening-results?limit=N`, and bounded
-  `GET /v1/sorafs/moderation/quarantine?limit=N`. The screening POST requires a
+  `GET /v1/sorafs/moderation/quarantine?limit=N`. These public lists omit who
+  reviewed or released a record and their notes; the operator routes return
+  them. The screening POST requires a
   non-zero idempotency key plus canonical Norito `signed_result` evidence or a
   `committee_aggregate` and its complete signed-member inventory; unsigned
   local screening JSON is rejected. Canonical-authenticated

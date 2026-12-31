@@ -34,7 +34,7 @@ def BodyBound (cut : Nat) (b : Body) : Prop :=
 
 def RejectionBound (cut : Nat) : Rejection → Prop
   | .ballot c | .confirmationCapacity c => ClosureBound cut c
-  | .publicFinding h | .exhausted h => h ≤ cut
+  | .publicFinding h | .exhausted h | .requestLapsed h => h ≤ cut
 
 structure Bounds (cut : Nat) (facts : Facts) (results : List Row) (certificate : Option (List Row)) : Prop where
   started : ∀ a ∈ facts.qualificationStart, a ≤ cut
@@ -54,9 +54,9 @@ private theorem row_iff (h r) : futureBinding h r = false ↔ RowBound h r := by
   cases v <;> simp [futureBinding, RowBound, Bool.or_eq_false_iff, closure_iff, and_assoc]
 
 private theorem generation_iff (h g) : futureGeneration h g = false ↔ GenerationBound h g := by
-  rcases g with ⟨request, slot, drawn, es⟩
-  cases drawn <;> simp [futureGeneration, GenerationBound, future, opt_any, List.any_eq_false,
-    Bool.or_eq_false_iff, and_assoc]
+  rcases g with ⟨request, slot, status, es⟩
+  cases status <;> simp [futureGeneration, GenerationBound, Generation.drawnAt, future, opt_any,
+    List.any_eq_false, Bool.or_eq_false_iff, and_assoc]
 
 private theorem body_iff (h b) : futureBody h b = false ↔ BodyBound h b := by
   simp [futureBody, BodyBound, future, opt_any, List.any_eq_false, Bool.or_eq_false_iff, and_assoc]
@@ -92,9 +92,34 @@ theorem cut_attempt {cut selected rest entries key a} (pass : validateCut cut se
 /-- A future pulse and slot on an undrawn generation can survive a committed cut.
 Changing just the draw to a completed draw immediately activates the pulse bound. -/
 theorem pending_pulse (cut pulse : Nat) (futurePulse : cut < pulse) :
-    let pending : Generation := ⟨cut, pulse, none, [⟨cut, pulse, none⟩]⟩
-    futureGeneration cut pending = false ∧ futureGeneration cut {pending with drawnAt := some cut} = true := by
-  simp [futureGeneration, futurePulse]
+    let pending : Generation := ⟨cut, pulse, .awaitingPulse, [⟨cut, pulse, none⟩]⟩
+    futureGeneration cut pending = false ∧
+      futureGeneration cut {pending with status := .drawn cut} = true := by
+  simp [futureGeneration, Generation.drawnAt, futurePulse]
+
+/-- A retained eligible count does not turn a pending pulse into a realized
+event. Both the general and citizen draws activate exactly the same checks. -/
+theorem assent_pulse (cut eligible request slot drawn : Nat) (es : List Election) :
+    futureGeneration cut ⟨request, slot, .assentAwaitingPulse eligible, es⟩ =
+      futureGeneration cut ⟨request, slot, .awaitingPulse, es⟩ ∧
+    futureGeneration cut ⟨request, slot, .assentDrawn eligible drawn, es⟩ =
+      futureGeneration cut ⟨request, slot, .drawn drawn, es⟩ := by
+  exact ⟨rfl, rfl⟩
+
+/-- All realized pulse heights in a citizen draw are within the restored cut. -/
+theorem assent_bounds {cut facts results cert request slot eligible drawn es}
+    (pass : validate cut facts results cert = true)
+    (mem : ⟨request, slot, .assentDrawn eligible drawn, es⟩ ∈ facts.generations) :
+    slot ≤ cut ∧ drawn ≤ cut ∧ ∀ e ∈ es, e.pulse ≤ cut := by
+  have bound := ((validate_iff ..).mp pass).generations _ mem
+  have draw := bound.2.1 drawn rfl
+  exact ⟨draw.1, draw.2, fun e he => (bound.2.2 e he).2.1 rfl⟩
+
+/-- The block recording a missed request is a realized rejection anchor. -/
+theorem request_lapse_bound {cut facts results cert h}
+    (pass : validate cut facts results cert = true) (lapsed : facts.rejection = some (.requestLapsed h)) :
+    h ≤ cut := by
+  exact ((validate_iff ..).mp pass).rejection (.requestLapsed h) lapsed
 
 private theorem structural_all (cut network structural) (w : WorldChecks A) (entries) :
     ∀ cached boards, checkWorldAttempts cut network structural w entries cached boards = true →
@@ -155,6 +180,14 @@ theorem world_production_support {A : Type} {cut network heights structural} {w 
   have checked := List.all_eq_true.mp pass.1.1.1.1.1.1.1.1.2 (key, a) mem
   simp only [Bool.and_eq_true] at checked
   simpa [prod] using checked.2
+
+/-- The World loop only inserts proposers of nonterminal economic attempts.
+A second such attempt by the same account would fail that insertion. -/
+theorem world_open_proposers {A : Type} {cut network heights structural} {w : WorldChecks A}
+    {attempts} (pass : validateWorldCut cut network heights structural w attempts = true) :
+    (openProposers w attempts).Nodup := by
+  simp only [validateWorldCut, Bool.and_eq_true] at pass
+  exact of_decide_eq_true pass.1.1.1.1.1.1.1.1.1.2
 
 /-- A successful cut cannot disregard the retained economic mandate gate. -/
 theorem world_economic_admission {A : Type} {cut network heights structural} {w : WorldChecks A}

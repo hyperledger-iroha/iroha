@@ -155,7 +155,11 @@ class EconomicReadsV1Test {
 
     @Test
     fun aFrameForAnotherNetworkRecordCaseOrAccountIsRefused() {
-        assertEquals(16, foreign.size)
+        assertEquals(17, foreign.size)
+        assertEquals(
+            setOf("facility", "own_participation"),
+            foreign.filter { it.identity == "account" }.map { it.name }.toSet(),
+        )
         assertEquals(setOf("network", "subject", "case", "account"), foreign.map { it.identity }.toSet())
         for (row in foreign) {
             val expected = if (row.identity == "network") "another network" else "another record"
@@ -203,9 +207,11 @@ class EconomicReadsV1Test {
         assertRefused("petition", petition, "caseId must be exactly 64 lowercase", case = case.uppercase())
         assertTrue(petition.requests.isEmpty())
         // A server cannot name the account behind an alias to this client.
-        val own = executor(frame("own_participation"))
-        assertRefused("own_participation", own, "canonical I105", auth = auth("alice@universal"))
-        assertTrue(own.requests.isEmpty())
+        for (name in listOf("facility", "own_participation")) {
+            val own = executor(frame(name))
+            assertRefused(name, own, "canonical I105", auth = auth("alice@universal"))
+            assertTrue(own.requests.isEmpty())
+        }
     }
 
     @Test

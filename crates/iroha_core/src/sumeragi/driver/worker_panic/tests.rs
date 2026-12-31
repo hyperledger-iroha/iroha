@@ -9,7 +9,6 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
-    time::Duration,
 };
 
 type JoinProbe = Box<dyn FnMut(usize)>;
@@ -231,7 +230,7 @@ fn failed_handoff_joins_every_worker_before_discarding_panic_payloads() {
         };
         with_before_join(hook, || joiner.finish(handles, false));
     });
-    let entered = observed.recv_timeout(Duration::from_secs(5));
+    let entered = observed.recv_timeout(crate::unit_test_support::HANG_LIMIT);
     let held = workers.budget.reserved_bytes();
     let early = workers.premature.load(Ordering::SeqCst);
     workers.release();

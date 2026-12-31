@@ -29,12 +29,32 @@
       {"from":"second","to":"assent","receipt_ms":150,"created_ms":170,"changed_annex":true,"expect":{"link":"Stale","final":false}},
       {"from":"second","to":"assent","receipt_ms":150,"created_ms":170,"changed_annex":false,"expect":{"link":"Ok","final":true}}
     ],
-    "electorate": [1,2,3,4,5],
-    "assent_rolls": [
-      {"seated":[1,2,3,4,5],"expect":"Ok"},
-      {"seated":[1,2,3,4],"expect":"Stale"},
-      {"seated":[1,2,3,4,6],"expect":"Stale"},
-      {"seated":[1,2],"expect":"Capacity"}
+    "rolls": [
+      {"citizens":23,"expect":{"roll":"TooFew"}},
+      {"citizens":24,"expect":{"roll":"Ok","people":8,"policy":4,"confirmation":4,"vote_quorum":16}},
+      {"citizens":30,"expect":{"roll":"Ok","people":10,"policy":6,"confirmation":4,"vote_quorum":20}},
+      {"citizens":100,"expect":{"roll":"Ok","people":33,"policy":22,"confirmation":11,"vote_quorum":67}},
+      {"citizens":300,"expect":{"roll":"Ok","people":100,"policy":67,"confirmation":33,"vote_quorum":200}},
+      {"citizens":500,"expect":{"roll":"Ok","people":166,"policy":111,"confirmation":55,"vote_quorum":334}},
+      {"citizens":999,"expect":{"roll":"Ok","people":333,"policy":222,"confirmation":111,"vote_quorum":666}},
+      {"citizens":1000,"expect":{"roll":"Ok","people":333,"policy":222,"confirmation":111,"vote_quorum":667}},
+      {"citizens":1001,"expect":{"roll":"TooMany"}}
+    ],
+    "present": [
+      {"citizens":30,"present":20,"eligible":30,"expect":"Ok"},
+      {"citizens":30,"present":19,"eligible":19,"expect":"TooFewLeft"},
+      {"citizens":30,"present":20,"eligible":31,"expect":"Unrepresentative"},
+      {"citizens":100,"present":67,"eligible":100,"expect":"Ok"},
+      {"citizens":100,"present":100,"eligible":150,"expect":"Ok"},
+      {"citizens":100,"present":100,"eligible":151,"expect":"Unrepresentative"}
+    ],
+    "openings": [
+      {"kind":"retry_first","after_ms":7775999999,"expect":"Ok"},
+      {"kind":"retry_first","after_ms":7776000000,"expect":"Expired"},
+      {"kind":"later_stage","after_ms":7776000000,"expect":"Ok"},
+      {"kind":"later_stage","after_ms":7776000001,"expect":"Expired"},
+      {"kind":"next_round","after_ms":7775999999,"expect":"Pending"},
+      {"kind":"next_round","after_ms":7776000000,"expect":"Ok"}
     ]
   },
   "C6": {

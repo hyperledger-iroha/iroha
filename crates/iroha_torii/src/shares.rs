@@ -7,6 +7,8 @@ use std::{collections::BTreeMap, net::IpAddr, sync::Arc};
 
 use parking_lot::Mutex;
 
+use crate::limits::policy_ip;
+
 type Held = Arc<Mutex<BTreeMap<String, u64>>>;
 
 /// What each key holds, with one limit for every key.
@@ -92,19 +94,10 @@ impl Drop for Share {
     }
 }
 
-/// The key of a client address.
-///
-/// A host usually controls a whole IPv6 /64, so its addresses share one key. Requests without an
-/// address share one key too.
+/// The key of the client that [`policy_ip`] names for an address. Requests without an address
+/// share one key.
 pub fn client_key(address: Option<IpAddr>) -> String {
-    match address.map(|address| address.to_canonical()) {
-        None => String::new(),
-        Some(IpAddr::V4(address)) => address.to_string(),
-        Some(IpAddr::V6(address)) => {
-            let [a, b, c, d, ..] = address.segments();
-            format!("{a:x}:{b:x}:{c:x}:{d:x}::/64")
-        }
-    }
+    address.map_or_else(String::new, |address| policy_ip(address).to_string())
 }
 
 #[cfg(test)]
@@ -142,5 +135,6 @@ mod tests {
         assert_eq!(key("::ffff:192.0.2.1"), key("192.0.2.1"));
         assert_ne!(key("192.0.2.1"), key("192.0.2.2"));
         assert_ne!(key("192.0.2.1"), client_key(None));
+        assert_eq!(key("2001:db8:1:2::9"), "2001:db8:1:2::");
     }
 }

@@ -10,6 +10,8 @@ struct Milestone {
     resolution: Option<ReleaseV1>,
     settlement: Option<(FinalityV1, Id)>,
     outside: Option<guidance::SettlementV1>,
+    // Only an authenticated consent can bind a counterparty to an order.
+    foreign_signer: Option<AccountId>,
     paid: bool,
     cancelled: bool,
 }
@@ -59,6 +61,14 @@ impl Loan {
             }
             accounts.extend(self.approvals.keys().cloned());
             accounts.extend(self.depositors.iter().cloned());
+            for row in self.milestones.values() {
+                if !row.paid
+                    && !row.cancelled
+                    && row.outside.as_ref().is_some_and(|s| !s.cancelled())
+                {
+                    accounts.extend(row.foreign_signer.iter().cloned());
+                }
+            }
             if self.subscribed {
                 accounts.extend(original.roles().into_iter().cloned());
             }
@@ -68,7 +78,7 @@ impl Loan {
 
     // Height determines arrears even if no keeper has opened a workout.
     // Never mutate a loan or create an empty block just to advance its clock.
-    pub(super) fn status(&self, facility: Id, height: u64) -> reads::OrderStatusV1 {
+    pub(super) fn status(&self, facility: Id, height: u64) -> Result<reads::OrderStatusV1> {
         let mut status = reads::OrderStatusV1 {
             facility,
             mandate: self.c.mandate,
@@ -98,18 +108,38 @@ impl Loan {
             expired_settlements: 0,
             compensated_settlements: 0,
             contested_claims: 0,
+            external: [None; 16],
         };
         // At most sixteen milestones. A dispute can overlap any settlement
         // state. Terminal findings remain visible after the order closes.
-        for row in self.milestones.values() {
-            status.unresolved_external_claims += u64::from(
-                self.stage != StageV1::Closed
-                    && !row.paid
-                    && !row.cancelled
-                    && row.outside.as_ref().is_some_and(|claim| !claim.cancelled()),
-            );
-            status.contested_claims +=
-                u64::from(!row.cancelled && row.objection.is_some() && row.resolution.is_none());
+        for (index, claim) in self.c.schedule.iter().enumerate() {
+            let row = self.milestones.get(&claim.id).ok_or(R::Evidence)?;
+            let contested = !row.cancelled && row.objection.is_some() && row.resolution.is_none();
+            status.contested_claims += u64::from(contested);
+            if let Some(outside) = &row.outside {
+                use reads::ExternalDispositionV1;
+                let view = outside.view()?;
+                let disposition = if row.paid {
+                    ExternalDispositionV1::Released
+                } else if self.stage == StageV1::Closed || row.cancelled || view.cancelled {
+                    ExternalDispositionV1::Cancelled
+                } else {
+                    status.unresolved_external_claims += 1;
+                    ExternalDispositionV1::Open
+                };
+                *status.external.get_mut(index).ok_or(R::Capacity)? =
+                    Some(reads::ExternalClaimV1 {
+                        deadline: claim.deadline,
+                        residual_risk: outside.terms().residual_risk,
+                        local_consent: view.local,
+                        common_consent: view.common,
+                        foreign_consent: view.foreign,
+                        backed: view.finalized && !view.cancelled,
+                        finality: row.settlement.map(|s| s.0),
+                        contested,
+                        disposition,
+                    });
+            }
             match row.settlement {
                 Some((FinalityV1::Pending, _)) => status.pending_settlements += 1,
                 Some((FinalityV1::Covered, _)) => status.covered_settlements += 1,
@@ -118,7 +148,7 @@ impl Loan {
                 None => {}
             }
         }
-        status
+        Ok(status)
     }
 
     // Only a committed transition can finish an application. Silence is
@@ -436,7 +466,17 @@ impl Loan {
         let mut junior_pending = 0;
         for claim in &self.c.schedule {
             let row = self.milestones.get(&claim.id).ok_or(R::Evidence)?;
-            if row.resolution.is_some() && row.objection.is_none()
+            let foreign = if let Some(outside) = &row.outside {
+                if outside.view()?.foreign == Some(true) {
+                    outside.terms().foreign
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if row.foreign_signer.as_ref().map(digest).transpose()? != foreign
+                || row.resolution.is_some() && row.objection.is_none()
                 || row.objection == Some([0; 32])
                 || row
                     .settlement
@@ -561,16 +601,16 @@ impl Loan {
         &mut self,
         book: &mut Book,
         m: &MandateV1,
-        a: &AccountId,
+        signer: &AccountId,
         op: &OperationV1,
-        h: u64,
+        height: u64,
         cash: &mut Vec<Cash>,
     ) -> Result<()> {
         use ActionV1::*;
         use StageV1::*;
-        let stage = self.stage;
+        let initial_stage = self.stage;
         let funding = m.funding;
-        let current = book.terms == *m && book.admits(h);
+        let current = book.terms == *m && book.admits(height);
         if op.business != self.c.order || op.mandate != self.c.mandate || op.prior != self.revision
         {
             return Err(R::Stale);
@@ -584,25 +624,27 @@ impl Loan {
         }
         let previous_fee = self.pending_fee()?;
         match &op.action {
-            Quote(q) if stage == Quoting => {
-                self.accept_quote(a, h)?;
-                self.validate_quote(a, q, m, digest(&self.c)?)?;
-                self.quotes.insert(a.clone(), *q);
+            Quote(q) if initial_stage == Quoting => {
+                self.accept_quote(signer, height)?;
+                self.validate_quote(signer, q, m, digest(&self.c)?)?;
+                self.quotes.insert(signer.clone(), *q);
             }
-            Refuse(reason) if stage == Quoting => {
-                self.accept_quote(a, h)?;
+            Refuse(reason) if initial_stage == Quoting => {
+                self.accept_quote(signer, height)?;
                 if *reason == [0; 32] {
                     return Err(R::Evidence);
                 }
-                self.refusals.insert(a.clone(), *reason);
+                self.refusals.insert(signer.clone(), *reason);
             }
-            Decline if stage == Quoting || (stage == Selected && !self.subscribed) => {
-                require(a, &self.c.producer)?;
+            Decline
+                if initial_stage == Quoting || (initial_stage == Selected && !self.subscribed) =>
+            {
+                require(signer, &self.c.producer)?;
                 self.stage = Closed;
             }
-            Choose(provider) if stage == Quoting => {
-                require(a, &self.c.producer)?;
-                if h <= self.c.quote_until
+            Choose(provider) if initial_stage == Quoting => {
+                require(signer, &self.c.producer)?;
+                if height <= self.c.quote_until
                     || self.quotes.len() + self.refusals.len() < 2
                     || (!self.quotes.contains_key(&self.c.service_provider)
                         && !self.refusals.contains_key(&self.c.service_provider))
@@ -610,33 +652,38 @@ impl Loan {
                     return Err(R::Pending);
                 }
                 let quote = self.quotes.get(provider).ok_or(R::Evidence)?;
-                if h > quote.valid_until || h > self.c.title_until {
+                if height > quote.valid_until || height > self.reservation_deadline()? {
                     return Err(R::Expired);
                 }
+                book.check_award(&self.c, height, None)?;
                 self.selected = Some(provider.clone());
                 self.stage = Selected;
             }
             Approve {
                 selection,
                 evidence,
-            } if stage == Selected => {
-                if !self.approvers(m).contains(&a) {
+            } if initial_stage == Selected => {
+                if !self.approvers(m).contains(&signer) {
                     return Err(R::Unauthorized);
                 }
+                if height > self.reservation_deadline()? {
+                    return Err(R::Expired);
+                }
+                book.check_award(&self.c, height, None)?;
                 if *selection != self.selection()? || *evidence == [0; 32] {
                     return Err(R::Evidence);
                 }
-                if self.approvals.contains_key(a) {
+                if self.approvals.contains_key(signer) {
                     return Err(R::Duplicate);
                 }
-                self.approvals.insert(a.clone(), *evidence);
+                self.approvals.insert(signer.clone(), *evidence);
             }
-            Subscribe if stage == Selected => {
-                require(a, self.provider()?)?;
+            Subscribe if initial_stage == Selected => {
+                require(signer, self.provider()?)?;
                 if self.subscribed {
                     return Err(R::Duplicate);
                 }
-                if h > self.reservation_deadline()? {
+                if height > self.reservation_deadline()? {
                     return Err(R::Expired);
                 }
                 if !self
@@ -647,9 +694,9 @@ impl Loan {
                     return Err(R::Pending);
                 }
                 let stake = self.quote()?.protection;
-                book.check_award(&self.c, h, Some(stake))?;
+                book.check_award(&self.c, height, Some(stake))?;
                 if funding == FundingV1::Productive {
-                    book.guidance_period(h)?;
+                    book.guidance_period(height)?;
                 }
                 let pool = if funding == FundingV1::Subscribed {
                     self.c.principal
@@ -663,24 +710,24 @@ impl Loan {
                 self.subscribed = true;
                 self.protection = stake;
             }
-            Reserve if stage == Selected => {
-                require(a, &m.manager)?;
+            Reserve if initial_stage == Selected => {
+                require(signer, &m.manager)?;
                 if !self.subscribed {
                     return Err(R::Pending);
                 }
-                if h > self.reservation_deadline()? {
+                if height > self.reservation_deadline()? {
                     return Err(R::Expired);
                 }
-                book.reserve(m, &self.c, self.protection, h)?;
+                book.reserve(m, &self.c, self.protection, height)?;
                 self.undrawn = self.c.principal;
                 self.junior_undrawn = self.c.junior()?;
                 self.stage = Reserved;
             }
-            Deposit if stage == Reserved => {
-                if h > self.start_deadline()? {
+            Deposit if initial_stage == Reserved => {
+                if height > self.start_deadline()? {
                     return Err(R::Expired);
                 }
-                let amount = if *a == self.c.producer {
+                let amount = if *signer == self.c.producer {
                     if self.owner_paid || self.c.own == 0 {
                         return Err(R::Duplicate);
                     }
@@ -691,18 +738,18 @@ impl Loan {
                         .c
                         .deposits
                         .iter()
-                        .find(|(payer, _)| payer == a)
+                        .find(|(payer, _)| payer == signer)
                         .ok_or(R::Unauthorized)?;
-                    if !self.depositors.insert(a.clone()) {
+                    if !self.depositors.insert(signer.clone()) {
                         return Err(R::Duplicate);
                     }
                     *amount
                 };
                 cash.push(Cash::Lock(amount));
             }
-            Start if stage == Reserved => {
-                require(a, &m.manager)?;
-                if h > self.start_deadline()? {
+            Start if initial_stage == Reserved => {
+                require(signer, &m.manager)?;
+                if height > self.start_deadline()? {
                     return Err(R::Expired);
                 }
                 if (!self.owner_paid && self.c.own > 0)
@@ -724,10 +771,13 @@ impl Loan {
                 }
                 self.stage = Working;
             }
-            Settlement { claim, action } if matches!(stage, Reserved | Working) => {
+            Settlement { claim, action } if matches!(initial_stage, Reserved | Working) => {
                 // Even the first consent would create a new reconciliation
                 // obligation. Existing pledges still need the custodian's Cancel.
-                if stage == Reserved && !action.is_cancel() && self.start_lapsed(book, m, h)? {
+                if initial_stage == Reserved
+                    && !action.is_cancel()
+                    && self.start_lapsed(book, m, height)?
+                {
                     return Err(R::Closed);
                 }
                 let row = self.milestones.get_mut(claim).ok_or(R::Evidence)?;
@@ -735,7 +785,7 @@ impl Loan {
                     return Err(R::Closed);
                 }
                 if !action.is_cancel()
-                    && (!book.can_release(m, h)
+                    && (!book.can_release(m, height)
                         || row.objection.is_some() && row.resolution.is_none()
                         || matches!(
                             row.settlement,
@@ -745,17 +795,23 @@ impl Loan {
                     return Err(R::Closed);
                 }
                 let settlement = row.outside.as_mut().ok_or(R::Evidence)?;
+                let actor = digest(signer)?;
                 settlement.apply(guidance::SettlementEventV1 {
                     operation: op.operation,
-                    actor: digest(a)?,
-                    height: h,
+                    actor,
+                    height,
                     action: *action,
                 })?;
+                if matches!(action.change, guidance::SettlementChangeV1::Consent { .. })
+                    && settlement.terms().foreign == Some(actor)
+                {
+                    row.foreign_signer = Some(signer.clone());
+                }
             }
-            Inspect(proof) | Resolve(proof) if stage == Working => {
+            Inspect(proof) | Resolve(proof) if initial_stage == Working => {
                 let resolve = matches!(op.action, Resolve(_));
                 require(
-                    a,
+                    signer,
                     if resolve {
                         &m.appeal
                     } else {
@@ -771,7 +827,7 @@ impl Loan {
                 if proof.inspection == [0; 32] || claim.condition != proof.condition {
                     return Err(R::Evidence);
                 }
-                if h < claim.earliest {
+                if height < claim.earliest {
                     return Err(R::Pending);
                 }
                 let row = self.milestones.get_mut(&proof.claim).ok_or(R::Evidence)?;
@@ -793,14 +849,19 @@ impl Loan {
                     row.inspection = Some(*proof);
                 }
             }
-            Dispute { claim, objection } if stage == Working => {
+            Dispute { claim, objection } if initial_stage == Working => {
+                let counterparty = self.milestones.get(claim).is_some_and(|row| {
+                    row.foreign_signer.as_ref() == Some(signer)
+                        && row.outside.as_ref().is_some_and(|s| !s.cancelled())
+                });
                 if ![
                     &self.c.producer,
                     &self.c.supplier,
                     &self.c.buyer,
                     self.provider()?,
                 ]
-                .contains(&a)
+                .contains(&signer)
+                    && !counterparty
                 {
                     return Err(R::Unauthorized);
                 }
@@ -817,7 +878,7 @@ impl Loan {
                 claim,
                 status,
                 evidence,
-            } if stage == Working => {
+            } if initial_stage == Working => {
                 let terms = self
                     .c
                     .schedule
@@ -832,20 +893,22 @@ impl Loan {
                     return Err(R::Pending);
                 }
                 if *status == FinalityV1::Compensated {
-                    require(a, &m.appeal)?;
+                    require(signer, &m.appeal)?;
                     if !pending {
                         return Err(R::Pending);
                     }
                 } else {
-                    require(a, &m.custodian)?;
+                    require(signer, &m.custodian)?;
                 }
                 match status {
-                    FinalityV1::Expired if h <= terms.deadline => return Err(R::Pending),
+                    FinalityV1::Expired if height <= terms.deadline => return Err(R::Pending),
                     FinalityV1::Pending if pending => return Err(R::Duplicate),
-                    FinalityV1::Pending if h > terms.deadline || !book.can_release(m, h) => {
+                    FinalityV1::Pending
+                        if height > terms.deadline || !book.can_release(m, height) =>
+                    {
                         return Err(R::Expired);
                     }
-                    FinalityV1::Covered if !pending && h > terms.deadline => {
+                    FinalityV1::Covered if !pending && height > terms.deadline => {
                         return Err(R::Expired);
                     }
                     _ => (),
@@ -867,9 +930,9 @@ impl Loan {
                 }
                 row.settlement = Some((*status, *evidence));
             }
-            Release(id) if stage == Working => {
-                require(a, &m.manager)?;
-                if !book.can_release(m, h) {
+            Release(id) if initial_stage == Working => {
+                require(signer, &m.manager)?;
+                if !book.can_release(m, height) {
                     return Err(R::Closed);
                 }
                 let claim = self
@@ -878,10 +941,10 @@ impl Loan {
                     .iter()
                     .find(|c| c.id == *id)
                     .ok_or(R::Evidence)?;
-                if h < claim.earliest {
+                if height < claim.earliest {
                     return Err(R::Pending);
                 }
-                if h > claim.deadline || h > self.c.title_until {
+                if height > claim.deadline || height > self.c.title_until {
                     return Err(R::Expired);
                 }
                 let row = self.milestones.get_mut(id).ok_or(R::Evidence)?;
@@ -904,7 +967,7 @@ impl Loan {
                     return Err(R::Evidence);
                 }
                 if funding == FundingV1::Productive {
-                    book.draw(claim, h)?;
+                    book.draw(claim, height)?;
                 }
                 row.paid = true;
                 let recipient = if m.rules.priority == confirmed_order_priority() {
@@ -940,11 +1003,11 @@ impl Loan {
                     self.stage = Current;
                 }
             }
-            Expire if matches!(stage, Quoting | Selected | Reserved | Working) => {
-                self.expire(book, m, h, cash)?;
+            Expire if matches!(initial_stage, Quoting | Selected | Reserved | Working) => {
+                self.expire(book, m, height, cash)?;
             }
-            Repay(n) if matches!(stage, Current | StageV1::Workout | Working) => {
-                self.require_payer(a)?;
+            Repay(n) if matches!(initial_stage, Current | StageV1::Workout | Working) => {
+                self.require_payer(signer)?;
                 if *n == 0 || *n > self.outstanding {
                     return Err(R::Limit);
                 }
@@ -955,7 +1018,7 @@ impl Loan {
                     return Err(R::Pending);
                 }
                 book.discharge(
-                    self.c.cluster,
+                    &self.c,
                     self.senior_exposure()?,
                     *n,
                     junior,
@@ -967,10 +1030,10 @@ impl Loan {
                 cash.push(Cash::Lock(*n));
                 self.collect(book, m, *n, junior, cash)?;
             }
-            PayFee if stage == Current && self.outstanding == 0 => {
+            PayFee if initial_stage == Current && self.outstanding == 0 => {
                 // Either principal payer may explicitly fund the final fee.
                 // Lock always debits this operation's signer.
-                self.require_payer(a)?;
+                self.require_payer(signer)?;
                 let fee = self.quote()?.fee;
                 if fee == 0 {
                     return Err(R::Closed);
@@ -981,11 +1044,11 @@ impl Loan {
                 book.totals.fees = add(book.totals.fees, fee)?;
                 self.stage = Closed;
             }
-            WaiveFee(amount) if stage == Current && self.outstanding == 0 => {
+            WaiveFee(amount) if initial_stage == Current && self.outstanding == 0 => {
                 // Sunset cannot extinguish a creditor's claim. Only the
                 // original payee can relinquish it, for the full quoted fee.
-                require(a, self.provider()?)?;
-                if h <= m.expires && m.sequence > book.extinguished_through {
+                require(signer, self.provider()?)?;
+                if height <= m.expires && m.sequence > book.extinguished_through {
                     return Err(R::Pending);
                 }
                 if *amount == 0 || *amount != previous_fee {
@@ -994,17 +1057,17 @@ impl Loan {
                 self.fee_waived = *amount;
                 self.stage = Closed;
             }
-            ActionV1::Workout(evidence) if stage == Current && self.outstanding > 0 => {
+            ActionV1::Workout(evidence) if initial_stage == Current && self.outstanding > 0 => {
                 // After sunset the title custodian can record arrears if the old
                 // operator disappears. Always use the original loan's officers.
                 // The independent valuation and write-off still require its auditor.
-                if a != &m.manager {
-                    require(a, &m.custodian)?;
-                    if h <= m.expires && m.sequence > book.extinguished_through {
+                if signer != &m.manager {
+                    require(signer, &m.custodian)?;
+                    if height <= m.expires && m.sequence > book.extinguished_through {
                         return Err(R::Unauthorized);
                     }
                 }
-                if h <= self.c.due {
+                if height <= self.c.due {
                     return Err(R::Pending);
                 }
                 if *evidence == [0; 32] {
@@ -1013,8 +1076,8 @@ impl Loan {
                 self.workout = Some(*evidence);
                 self.stage = StageV1::Workout;
             }
-            WriteOff(r) if stage == StageV1::Workout => {
-                require(a, &m.auditor)?;
+            WriteOff(r) if initial_stage == StageV1::Workout => {
+                require(signer, &m.auditor)?;
                 if r.valuation == [0; 32]
                     || r.outstanding != self.outstanding
                     || r.protected != self.senior_exposure()?.min(self.protection)
@@ -1023,7 +1086,7 @@ impl Loan {
                 }
                 let senior = self.senior_exposure()?;
                 book.discharge(
-                    self.c.cluster,
+                    &self.c,
                     senior,
                     self.outstanding,
                     self.junior_open,
@@ -1041,7 +1104,7 @@ impl Loan {
                 self.loss = Some(op.operation);
                 self.stage = Impaired;
             }
-            Recover { loss, amount } if stage == Impaired => {
+            Recover { loss, amount } if initial_stage == Impaired => {
                 if Some(*loss) != self.loss
                     || *amount == 0
                     || *amount
@@ -1194,7 +1257,7 @@ impl Loan {
             return Err(R::Pending);
         }
         book.discharge(
-            self.c.cluster,
+            &self.c,
             self.senior_exposure()?,
             unused,
             junior,

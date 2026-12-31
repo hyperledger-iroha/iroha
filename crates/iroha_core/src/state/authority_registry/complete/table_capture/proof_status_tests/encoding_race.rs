@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::state::authority_registry::leaf::overflow_pause::pause_next_overflow;
-use std::{sync::mpsc, thread, time::Duration};
+use std::{sync::mpsc, thread};
 
 #[derive(Clone, Copy)]
 enum Change {
@@ -46,7 +46,7 @@ fn capture_at_real_overflow(change: Change) {
             result
         });
         reached_rx
-            .recv_timeout(Duration::from_secs(30))
+            .recv_timeout(crate::unit_test_support::HOLD_LIMIT)
             .expect("capture reached its actual serializer bound");
         assert!(
             pool.reserved_bytes() > baseline,

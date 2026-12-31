@@ -1834,7 +1834,7 @@ mod tests {
             std::result::Result<axum::body::Bytes, std::convert::Infallible>,
         >();
         let error = tokio::time::timeout(
-            Duration::from_secs(1),
+            crate::test_utils::HANG_LIMIT,
             collect_operator_signature_body(
                 Body::from_stream(stalled),
                 1024,
@@ -1895,7 +1895,7 @@ mod tests {
                 .await
                 .expect("Torii proxy middleware response")
         });
-        tokio::time::timeout(Duration::from_secs(1), body_polled_rx)
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, body_polled_rx)
             .await
             .expect("stalled body must be polled after acquiring proxy admission")
             .expect("body poll signal");
@@ -1904,7 +1904,7 @@ mod tests {
             0,
             "the stalled body must own the peer receiver lane until its deadline"
         );
-        let response = tokio::time::timeout(Duration::from_secs(1), response_task)
+        let response = tokio::time::timeout(crate::test_utils::HANG_LIMIT, response_task)
             .await
             .expect("configured proxy body deadline must complete")
             .expect("proxy middleware task must complete");

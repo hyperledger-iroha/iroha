@@ -1829,7 +1829,7 @@ fn original_native_history_partial_reader_refusal_retains_exact_source_after_unl
     let original_wait = state.lane_manifests.observe_release();
     let result = std::thread::scope(|scope| {
         let worker = scope.spawn(|| provider.authority(record.lane, &record.incarnation, instance));
-        let notified = read_acquired.recv_timeout(std::time::Duration::from_secs(30));
+        let notified = read_acquired.recv_timeout(crate::unit_test_support::HANG_LIMIT);
         drop(held);
         notified.expect("actual earlier World reader completes before the later manifest writer");
         worker.join().unwrap()
@@ -2010,7 +2010,7 @@ impl crate::sumeragi::records::Faults for RetiredContinuationFault {
     }
 }
 fn await_retired_observation(mut observed: impl FnMut() -> bool) -> bool {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + crate::unit_test_support::HANG_LIMIT;
     loop {
         if observed() {
             return true;
@@ -2183,7 +2183,7 @@ impl crate::sumeragi::records::Faults for BusyRetiredPublication {
             entered.send(()).map_err(io::Error::other)?;
             self.resume
                 .lock()
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(crate::unit_test_support::HOLD_LIMIT)
                 .map_err(io::Error::other)?;
         }
         Ok(())
@@ -2227,12 +2227,12 @@ fn retired_reconcile_does_not_wait_for_an_in_flight_original_publication() {
     let (finished, observed) = std::sync::mpsc::sync_channel(1);
     let (acquired, completed, resumed, publication, reconciliation) = std::thread::scope(|scope| {
         let publisher = scope.spawn(|| store.append(&fixture.body, &fixture.qc));
-        let acquired = acquired.recv_timeout(Duration::from_secs(5));
+        let acquired = acquired.recv_timeout(crate::unit_test_support::HANG_LIMIT);
         let reconciler = scope.spawn(|| {
             runner.reconcile();
             let _ = finished.send(());
         });
-        let completed = observed.recv_timeout(Duration::from_secs(1));
+        let completed = observed.recv_timeout(crate::unit_test_support::HANG_LIMIT);
         // Release the exact I/O owner before joining or asserting, including negative runs.
         let resumed = resume.send(());
         let publication = publisher.join();
@@ -2359,7 +2359,9 @@ impl RetiredSyncGate {
     /// # Errors
     /// The original observation times out or its sender disconnects before entering `SyncDir`.
     pub fn wait_entered(&self) -> Result<(), std::sync::mpsc::RecvTimeoutError> {
-        self.observed.lock().recv_timeout(Duration::from_secs(5))
+        self.observed
+            .lock()
+            .recv_timeout(crate::unit_test_support::HANG_LIMIT)
     }
     /// Release the original gate once, including during a test unwind.
     pub fn release(&self) {
@@ -2386,7 +2388,7 @@ impl crate::sumeragi::records::Faults for RetiredSyncGate {
             self.entered.send(()).map_err(io::Error::other)?;
             self.resume
                 .lock()
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(crate::unit_test_support::HOLD_LIMIT)
                 .map_err(io::Error::other)?;
         }
         Ok(())

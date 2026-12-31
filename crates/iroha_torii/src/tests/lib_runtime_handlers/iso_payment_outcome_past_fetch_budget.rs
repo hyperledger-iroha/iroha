@@ -54,7 +54,7 @@ impl IsoPaymentOutcomeFixture {
 }
 
 async fn wait_for_iso_payment_code(runtime: &Iso20022BridgeRuntime, code: &str) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
         while runtime
             .message_status("outcome-payment")
             .unwrap()

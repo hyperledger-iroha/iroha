@@ -75,9 +75,9 @@ internal class EconomicReadV1 private constructor(
         private const val ID_BYTES = 32
         private const val HEIGHT_START = 1 + NetworkId.BYTE_LENGTH
 
-        fun facility(facilityId: String): EconomicReadV1 {
+        fun facility(facilityId: String, accountId: String): EconomicReadV1 {
             val id = exactId(facilityId, "facilityId")
-            return EconomicReadV1(Record.FacilityReadV1, "$BASE/facilities/$id", listOf(id), null)
+            return EconomicReadV1(Record.FacilityReadV1, "$BASE/facilities/$id", listOf(id), accountId)
         }
 
         fun mandate(mandateId: String): EconomicReadV1 {

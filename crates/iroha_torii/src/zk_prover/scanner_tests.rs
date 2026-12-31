@@ -701,7 +701,7 @@ fn attachment_body_secure_open_rejects_fifo_without_blocking_or_reading() {
     let started = std::time::Instant::now();
     let loaded = load_attachment_body(&AttachmentLocation { tenant_key, id })
         .expect("FIFO body is classified");
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(started.elapsed() < crate::test_utils::HANG_LIMIT);
     assert_eq!(loaded.bytes_read, 0);
     assert!(loaded.body.is_err());
 }
@@ -1098,7 +1098,14 @@ fn attachment_discovery_retry_queue_is_canonical_and_hard_bounded() {
     *attachment_discovery_state().lock() = None;
 }
 #[test]
-fn discovery_tolerates_completed_deletion_without_restarting_a_retained_cursor() {
+fn discovery_tolerates_a_tenant_that_is_deleted_or_replaced_between_windows() {
+    for replaced in [false, true] {
+        discover_after_tenant_deletion(replaced);
+    }
+}
+/// Remove the directory in which the retained cursor is parked, as a tenant does that deletes
+/// all of its attachments, and create it again if `replaced`. A failed scan would stop the node.
+fn discover_after_tenant_deletion(replaced: bool) {
     let _env = TestDataDirGuard::new();
     let root = attachments_root_dir();
     let tenant_key = format!("{:064x}", 6_u8);
@@ -1121,7 +1128,18 @@ fn discovery_tolerates_completed_deletion_without_restarting_a_retained_cursor()
         retry_locations: Vec::new(),
     });
 
-    fs::remove_dir_all(&tenant_dir).expect("simulate a completed tenant deletion");
+    let removed = root.join("removed");
+    fs::rename(&tenant_dir, &removed).expect("keep the old directory's identity in use");
+    if replaced {
+        ensure_direct_directory(&tenant_dir).expect("create the tenant directory again");
+        let id = format!("{:064x}", 2_u8);
+        write_storage_fixture(attachment_bin_path(&tenant_key, &id), b"new")
+            .expect("write the new attachment's body");
+        write_storage_fixture(attachment_meta_path(&tenant_key, &id), b"{}")
+            .expect("write the new attachment's metadata");
+    }
+    let old = tempfile::tempdir().expect("directory outside the store");
+    fs::rename(&removed, old.path().join("tenant")).expect("complete the tenant deletion");
 
     let discovery = discover_pending_attachment_locations(
         AttachmentDiscoveryGeometry {
@@ -1133,7 +1151,28 @@ fn discovery_tolerates_completed_deletion_without_restarting_a_retained_cursor()
     )
     .expect("a completed deletion must not invalidate the retained directory cursor");
     assert!(discovery.sweep_complete);
-    assert!(discovery.locations.is_empty());
+    assert!(replaced || discovery.locations.is_empty());
+    let next = discover_pending_attachment_locations(
+        AttachmentDiscoveryGeometry {
+            max_locations: 4,
+            max_work_items: 16,
+        },
+        std::time::Instant::now(),
+        1_000,
+    )
+    .expect("the next sweep reads the current directory");
+    let found: Vec<_> = next
+        .locations
+        .iter()
+        .map(|found| found.id.clone())
+        .collect();
+    assert_eq!(
+        found,
+        replaced
+            .then(|| format!("{:064x}", 2_u8))
+            .into_iter()
+            .collect::<Vec<_>>()
+    );
     *attachment_discovery_state().lock() = None;
 }
 #[test]

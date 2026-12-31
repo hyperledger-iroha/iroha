@@ -795,7 +795,7 @@ fn musubi_world_overlay_scratch_refusal_rolls_back_current_and_replacement_cuts(
 }
 
 fn collect_musubi_restore_ebr_until(budget: &iroha_allocation::AllocationBudget, expected: usize) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + crate::unit_test_support::HANG_LIMIT;
     while budget.reserved_bytes() != expected {
         assert!(
             std::time::Instant::now() < deadline,

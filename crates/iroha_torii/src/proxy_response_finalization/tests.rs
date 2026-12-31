@@ -1,7 +1,7 @@
 //! Behavior of the real W permit across response consumption, cancellation and physical work.
 use super::*;
 use crate::Body;
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 use tokio::{
     sync::{Semaphore, oneshot},
     time::timeout,
@@ -26,7 +26,7 @@ async fn finalization_retains_w_after_intermediate_body_and_through_final_body()
         release_rx.await.unwrap();
         Response::new(Body::from("durable receipt"))
     }));
-    timeout(Duration::from_secs(2), entered_rx)
+    timeout(crate::test_utils::HANG_LIMIT, entered_rx)
         .await
         .unwrap()
         .unwrap();
@@ -40,7 +40,7 @@ async fn finalization_retains_w_after_intermediate_body_and_through_final_body()
         "another W-sized graph cannot start during finalization"
     );
     release_tx.send(()).unwrap();
-    let response = timeout(Duration::from_secs(2), work)
+    let response = timeout(crate::test_utils::HANG_LIMIT, work)
         .await
         .unwrap()
         .unwrap();
@@ -71,14 +71,14 @@ async fn cancellation_during_async_finalization_releases_the_owned_slot() {
             Response::new(Body::empty())
         },
     ));
-    timeout(Duration::from_secs(2), entered_rx)
+    timeout(crate::test_utils::HANG_LIMIT, entered_rx)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(memory.available_permits(), 0);
     work.abort();
     assert!(
-        timeout(Duration::from_secs(2), work)
+        timeout(crate::test_utils::HANG_LIMIT, work)
             .await
             .unwrap()
             .unwrap_err()
@@ -105,13 +105,13 @@ async fn cancellation_cannot_release_w_before_physical_finalization_returns() {
             tokio::task::block_in_place(|| {
                 entered_tx.send(()).unwrap();
                 release_rx
-                    .recv_timeout(Duration::from_secs(3))
+                    .recv_timeout(crate::test_utils::HOLD_LIMIT)
                     .expect("physical operation release");
             });
             Response::new(Body::empty())
         },
     ));
-    timeout(Duration::from_secs(2), entered_rx)
+    timeout(crate::test_utils::HANG_LIMIT, entered_rx)
         .await
         .unwrap()
         .unwrap();
@@ -124,6 +124,6 @@ async fn cancellation_cannot_release_w_before_physical_finalization_returns() {
     );
     release_tx.send(()).unwrap();
     // Cancellation may race an already-ready return; dropping either outcome must release W.
-    drop(timeout(Duration::from_secs(3), work).await.unwrap());
+    drop(timeout(crate::test_utils::HANG_LIMIT, work).await.unwrap());
     assert_eq!(memory.available_permits(), 1);
 }

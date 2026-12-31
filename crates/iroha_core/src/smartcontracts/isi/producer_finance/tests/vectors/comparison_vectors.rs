@@ -346,7 +346,7 @@ fn i03_ferry_cost_preserves_the_whole_comparison_population() {
     });
 }
 
-// Two institutions attest the same mixed-denomination purchase. No loan is
+// Three institutions attest the same mixed-denomination purchase. No loan is
 // originated. Existing XOR can meet only the separately accepted local bill.
 fn consent(quote: u64, gap: u64, units: u64) {
     let m = denominated("yen", 62);
@@ -360,6 +360,8 @@ fn consent(quote: u64, gap: u64, units: u64) {
         inspector: digest(&actor(9)).unwrap(),
         local: digest(&actor(8)).unwrap(),
         common: digest(&m.auditor).unwrap(),
+        foreign: Some(digest(&actor(26)).unwrap()),
+        residual_risk: guidance::SettlementRiskV1::Local,
         kind: SettlementKindV1::Import {
             invoice: quote,
             substitution: gap,
@@ -368,6 +370,7 @@ fn consent(quote: u64, gap: u64, units: u64) {
         },
     })
     .unwrap();
+    let consent = book.terms().consent().unwrap();
     let mut record = |id: u8, who, change| {
         let ActionV1::Settlement { action, .. } = outside(id, change) else {
             unreachable!()
@@ -379,10 +382,12 @@ fn consent(quote: u64, gap: u64, units: u64) {
             action,
         })
     };
-    record(1, 3, Consent).unwrap();
+    record(1, 3, consent).unwrap();
     let yen = pledge(70, 60, quote - gap);
     assert_eq!(record(2, 2, yen), Err(R::Pending));
-    record(3, 8, Consent).unwrap();
+    record(3, 8, consent).unwrap();
+    assert_eq!(record(4, 2, yen), Err(R::Pending));
+    record(8, 26, consent).unwrap();
     record(4, 2, yen).unwrap();
     assert_eq!(record(5, 2, Finalize), Err(R::Pending));
     record(6, 2, pledge(72, 61, units)).unwrap();

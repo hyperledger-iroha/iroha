@@ -423,7 +423,7 @@ fn busy_original_native_operation_inherits_cancelled_read_cleanup_before_returni
         // The already-owned authenticated-height operation takes the real state mutex and
         // exact original schedule; no proposal token borrow prevents actual cancellation.
         let original = threads.spawn(|| store.authenticated_height());
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::unit_test_support::HANG_LIMIT;
         let mut state = authority.state.lock();
         while !state.0 && Instant::now() < deadline {
             authority.changed.wait_until(&mut state, deadline);
@@ -438,7 +438,9 @@ fn busy_original_native_operation_inherits_cancelled_read_cleanup_before_returni
             cleanup_store.release_cancelled_reads();
             send.send(()).unwrap();
         });
-        let returned = receive.recv_timeout(Duration::from_secs(5)).is_ok();
+        let returned = receive
+            .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+            .is_ok();
         let mut state = authority.state.lock();
         state.1 = true;
         authority.changed.notify_all();
@@ -548,7 +550,9 @@ fn cancellation_after_native_cleanup_observation(batch: bool) {
                     callback: Box::new(move || {
                         let _ = enter_send.send(());
                         observed.store(
-                            resume_receive.recv_timeout(Duration::from_secs(5)).is_ok(),
+                            resume_receive
+                                .recv_timeout(crate::unit_test_support::HOLD_LIMIT)
+                                .is_ok(),
                             Ordering::SeqCst,
                         );
                     }),
@@ -560,7 +564,9 @@ fn cancellation_after_native_cleanup_observation(batch: bool) {
             });
             resumed.load(Ordering::SeqCst)
         });
-        let entered = enter_receive.recv_timeout(Duration::from_secs(5)).is_ok();
+        let entered = enter_receive
+            .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+            .is_ok();
         drop(request);
         let (done_send, done_receive) = std::sync::mpsc::channel();
         let cancellation_store = &*store;
@@ -568,7 +574,9 @@ fn cancellation_after_native_cleanup_observation(batch: bool) {
             cancellation_store.release_cancelled_reads();
             let _ = done_send.send(());
         });
-        let returned = done_receive.recv_timeout(Duration::from_secs(5)).is_ok();
+        let returned = done_receive
+            .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+            .is_ok();
         let _ = resume_send.send(());
         let resumed = holder.join().unwrap();
         cancellation.join().unwrap();

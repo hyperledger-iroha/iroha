@@ -1,198 +1,123 @@
-#[tokio::test]
-async fn configured_proof_body_layer_accepts_above_axum_default_and_rejects_limit_plus_one() {
-    let app = mk_app_state_for_tests();
-    let router = proof_post_router_with_body_limits(
-        Router::<SharedAppState>::new().route(
-            "/probe",
-            post(|body: Bytes| async move {
-                assert!(body.len() > 2 * 1024 * 1024);
-                StatusCode::NO_CONTENT
-            }),
-        ),
-        app.clone(),
-    )
-    .with_state::<()>(app.clone());
-    let above_axum_default = axum::http::Request::builder()
-        .method("POST")
-        .uri("/probe")
-        .header(axum::http::header::CONTENT_TYPE, "application/octet-stream")
-        .body(Body::from(vec![0_u8; 2 * 1024 * 1024 + 1]))
-        .expect("request");
-    let response = router
-        .clone()
-        .oneshot(above_axum_default)
-        .await
-        .expect("response");
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    let over_configured_limit = axum::http::Request::builder()
-        .method("POST")
-        .uri("/probe")
-        .header(axum::http::header::CONTENT_TYPE, "application/octet-stream")
-        .body(Body::from(vec![0_u8; app.proof_limits.max_body_bytes + 1]))
-        .expect("request");
-    let response = router
-        .oneshot(over_configured_limit)
-        .await
-        .expect("response");
-    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-}
-#[tokio::test]
-async fn proof_body_middleware_deadline_rejects_stall_and_releases_admission() {
-    let mut app = mk_app_state_for_tests();
-    {
-        let state = Arc::get_mut(&mut app).expect("unique app state");
-        state.proof_body_inflight = Arc::new(tokio::sync::Semaphore::new(1));
-        state.proof_limits.body_read_timeout = Duration::from_millis(30);
-    }
-    let router = proof_post_router_with_body_limits(
-        Router::<SharedAppState>::new().route(
-            "/probe",
-            post(|_body: Bytes| async move { StatusCode::NO_CONTENT }),
-        ),
-        app.clone(),
-    )
-    .with_state::<()>(app.clone());
-    let stalled =
-        futures_util::stream::pending::<std::result::Result<Bytes, std::convert::Infallible>>();
-    let first_request = axum::http::Request::builder()
-        .method("POST")
-        .uri("/probe")
-        .body(Body::from_stream(stalled))
-        .expect("stalled request");
-    let first_router = router.clone();
-    let first = tokio::spawn(async move {
-        first_router
-            .oneshot(first_request)
-            .await
-            .expect("first response")
-    });
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while app.proof_body_inflight.available_permits() != 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("stalled request must acquire admission");
-    let second = router
-        .clone()
-        .oneshot(
-            axum::http::Request::builder()
-                .method("POST")
-                .uri("/probe")
-                .body(Body::from(Bytes::from_static(b"second")))
-                .expect("second request"),
-        )
-        .await
-        .expect("second response");
-    assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
-    let first = first.await.expect("first task");
-    assert_eq!(first.status(), StatusCode::REQUEST_TIMEOUT);
-    let third = router
-        .oneshot(
-            axum::http::Request::builder()
-                .method("POST")
-                .uri("/probe")
-                .body(Body::from(Bytes::from_static(b"third")))
-                .expect("third request"),
-        )
-        .await
-        .expect("third response");
-    assert_eq!(
-        third.status(),
-        StatusCode::NO_CONTENT,
-        "deadline completion must release middleware admission"
-    );
-}
 #[cfg(feature = "app_api")]
 #[tokio::test]
-async fn verified_source_admission_precedes_body_polling_and_transfers_one_slot() {
-    let mut app = mk_app_state_for_tests();
-    {
-        let state = Arc::get_mut(&mut app).expect("unique app state");
-        state.verified_source_compile_inflight = Arc::new(tokio::sync::Semaphore::new(1));
-        state.verified_source_body_read_timeout = Duration::from_millis(30);
-    }
-    let router =
-        Router::<SharedAppState>::new()
-            .route(
-                "/verified-source",
-                post(
-                    |Extension(admission): Extension<VerifiedSourceCompileAdmission>,
-                     _body: Bytes| async move {
-                        let _permit = admission.take().expect("compiler admission handoff");
-                        StatusCode::NO_CONTENT
-                    },
-                ),
-            )
-            .layer(axum::middleware::from_fn_with_state(
-                app.clone(),
-                verified_source_body_admission_middleware,
-            ))
-            .with_state::<()>(app.clone());
-    let stalled =
-        futures_util::stream::pending::<std::result::Result<Bytes, std::convert::Infallible>>();
-    let first_router = router.clone();
-    let first = tokio::spawn(async move {
-        first_router
-            .oneshot(
-                axum::http::Request::builder()
-                    .method("POST")
-                    .uri("/verified-source")
-                    .body(Body::from_stream(stalled))
-                    .expect("stalled request"),
-            )
-            .await
-            .expect("first response")
-    });
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while app.verified_source_compile_inflight.available_permits() != 0 {
-            tokio::task::yield_now().await;
+async fn proof_and_compiler_slots_are_taken_only_by_authenticated_complete_requests() {
+    // A handler holds the slot through the lease that admission put into its request.
+    fn accept<Lease: Clone + Send + Sync + 'static>(
+        slots: Arc<tokio::sync::Semaphore>,
+    ) -> impl Fn(Extension<Lease>, Bytes) -> futures::future::BoxFuture<'static, StatusCode>
+    + Clone
+    + Send
+    + Sync
+    + 'static {
+        move |Extension(lease), received| {
+            let slots = Arc::clone(&slots);
+            Box::pin(async move {
+                assert_eq!(slots.available_permits(), 0, "the handler owns the slot");
+                assert_eq!(received.len(), 2 * 1024 * 1024 + 1);
+                drop(lease);
+                StatusCode::NO_CONTENT
+            })
         }
-    })
-    .await
-    .expect("the first request must own compiler capacity before polling its body");
-    let rejected = router
-        .clone()
-        .oneshot(
-            axum::http::Request::builder()
-                .method("POST")
-                .uri("/verified-source")
-                .body(Body::from(Bytes::from_static(b"second")))
-                .expect("second request"),
-        )
-        .await
-        .expect("second response");
-    assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        first.await.expect("first task").status(),
-        StatusCode::REQUEST_TIMEOUT
+    }
+    let _auth_guard = crate::tests_runtime_handlers::app_auth_test_guard(
+        crate::app_auth::CanonicalRequestAuthConfig::default(),
     );
-    let accepted = router
-        .oneshot(
-            axum::http::Request::builder()
-                .method("POST")
-                .uri("/verified-source")
-                .body(Body::from(Bytes::from_static(b"third")))
-                .expect("third request"),
+    let key_pair = checked_torii_test_ed25519_keypair(0x47, "slow body admission fixture key");
+    let account_id = AccountId::new(key_pair.public_key().clone());
+    let mut app = mk_app_state_for_tests_with_world(
+        crate::tests_runtime_handlers::world_with_account(&account_id),
+    );
+    let state = Arc::get_mut(&mut app).expect("unique app state");
+    state.proof_body_inflight = Arc::new(tokio::sync::Semaphore::new(1));
+    state.verified_source_compile_inflight = Arc::new(tokio::sync::Semaphore::new(1));
+    state.proof_limits.body_read_timeout = Duration::from_millis(300);
+    state.verified_source_body_read_timeout = Duration::from_millis(300);
+    // Larger than Axum's default extractor limit.
+    let body = vec![7_u8; 2 * 1024 * 1024 + 1];
+    let router = Router::<SharedAppState>::new()
+        .route(
+            "/proof",
+            catalog_post(accept::<ProofBodyAdmissionLease>(Arc::clone(
+                &app.proof_body_inflight,
+            )))
+            .authenticated_canonical_account_proof_body(app.clone(), body.len())
+            .into_method_router(),
         )
-        .await
-        .expect("third response");
-    assert_eq!(accepted.status(), StatusCode::NO_CONTENT);
-}
-#[tokio::test]
-async fn proof_body_absolute_deadline_rejects_continuous_trickle() {
-    let trickle = futures_util::stream::unfold((), |()| async {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        Some((
-            Ok::<_, std::convert::Infallible>(Bytes::from_static(b"x")),
-            (),
-        ))
-    });
-    let request = axum::http::Request::new(Body::from_stream(trickle));
-    let response = collect_proof_body_with_deadline(request, 1024, Duration::from_millis(25))
-        .await
-        .expect_err("trickle must not reset the absolute deadline");
-    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+        .route(
+            "/source",
+            catalog_post(accept::<VerifiedSourceCompileAdmission>(Arc::clone(
+                &app.verified_source_compile_inflight,
+            )))
+            .authenticated_canonical_account_verified_source_body(app.clone(), body.len())
+            .into_method_router(),
+        )
+        .with_state::<()>(app.clone());
+    for (path, slots, busy) in [
+        (
+            "/proof",
+            &app.proof_body_inflight,
+            StatusCode::TOO_MANY_REQUESTS,
+        ),
+        (
+            "/source",
+            &app.verified_source_compile_inflight,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+    ] {
+        let send = |signed: bool, sent: Body| {
+            let uri: axum::http::Uri = path.parse().expect("path");
+            let method = axum::http::Method::POST;
+            let mut request = axum::http::Request::new(sent);
+            if signed {
+                request
+                    .headers_mut()
+                    .extend(crate::tests_runtime_handlers::signed_app_headers(
+                        &account_id,
+                        &key_pair,
+                        &method,
+                        &uri,
+                        &body,
+                    ));
+            }
+            *request.method_mut() = method;
+            *request.uri_mut() = uri;
+            router.clone().oneshot(request)
+        };
+        let unread = Body::from_stream(futures::stream::poll_fn(
+            |_| -> std::task::Poll<Option<Result<Bytes, std::convert::Infallible>>> {
+                panic!("an unsigned request must not cost a body read")
+            },
+        ));
+        let unsigned = send(false, unread).await.expect("response");
+        assert_eq!(unsigned.status(), StatusCode::UNAUTHORIZED, "{path}");
+        // Bytes that keep arriving do not extend the deadline.
+        let trickle = futures::stream::unfold((), |()| async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Some((
+                Ok::<_, std::convert::Infallible>(Bytes::from_static(b"x")),
+                (),
+            ))
+        });
+        let mut slow = Box::pin(send(true, Body::from_stream(trickle)));
+        assert!(futures::poll!(slow.as_mut()).is_pending());
+        assert_eq!(slots.available_permits(), 1, "{path}: a slow body");
+        let complete = send(true, Body::from(body.clone()))
+            .await
+            .expect("response");
+        assert_eq!(complete.status(), StatusCode::NO_CONTENT, "{path}");
+        let slow = slow.await.expect("response");
+        assert_eq!(slow.status(), StatusCode::REQUEST_TIMEOUT, "{path}");
+        let oversized = send(true, Body::from(vec![7_u8; body.len() + 1]))
+            .await
+            .expect("response");
+        assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        let held = slots.try_acquire().expect("the slot is free again");
+        let refused = send(true, Body::from(body.clone()))
+            .await
+            .expect("response");
+        assert_eq!(refused.status(), busy, "{path}");
+        drop(held);
+    }
 }
 #[tokio::test]
 async fn proof_json_egress_charges_the_exact_serialized_response_bytes() {

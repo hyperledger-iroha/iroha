@@ -86,7 +86,12 @@ pub(super) fn next_actions<'a>(
     {
         return Ok(actions);
     }
-    let registration = sortition_intent(state)?;
+    // Seven days after its review an economic attempt takes no first request any more. The
+    // block pass ends it.
+    let lapsed = state.lifecycle_items()?.iter().any(|item| {
+        item.due_ms <= now && matches!(item.item, AnonymousLifecycleItemV1::LapseRequest { .. })
+    });
+    let registration = sortition_intent(state)?.filter(|_| !lapsed);
     if state.generations().is_empty() {
         return Ok(registration
             .into_iter()

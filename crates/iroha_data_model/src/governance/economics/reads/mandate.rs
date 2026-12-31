@@ -31,7 +31,7 @@ pub struct ApplicationOutcomesV1 {
 }
 
 /// Public amounts for orders originating under a single set of immutable terms.
-/// Shared administration and civic funds are excluded. A successor never
+/// Shared administration, reserved payouts and civic funds are excluded. A successor never
 /// inherits another mandate's reported originations or replenishes its limits.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::governance::economics::reads::MandateSummaryV1")]
@@ -118,6 +118,7 @@ impl MandateSummaryV1 {
             || accounted != n(a.filed)
             || a.impaired > a.live
             || t.administration != 0
+            || t.reserved_payouts != 0
             // Each impaired order still owes at least one unit. Partial
             // recoveries can precede the first fully recovered order.
             || n(a.impaired) > uncollected
@@ -188,6 +189,18 @@ mod tests {
     use super::*;
     use crate::governance::economics::{frame, sample_mandate};
     use iroha_crypto::{Hash, HashOf};
+
+    #[test]
+    fn original_orders_exclude_facility_payout_reserves() {
+        let mut row = MandateSummaryV1::new(&sample_mandate()).unwrap();
+        row.outcomes.filed = 1;
+        row.outcomes.live = 1;
+        row.totals.custody = 5;
+        assert_eq!(row.validate(), Ok(()));
+        row.totals.reserved_payouts = 5;
+        assert_eq!(row.totals.validate_principal(row.funding), Ok(()));
+        assert_eq!(row.validate(), Err(RefusalV1::Evidence));
+    }
 
     #[test]
     fn each_reported_outcome_requires_distinct_principal() {

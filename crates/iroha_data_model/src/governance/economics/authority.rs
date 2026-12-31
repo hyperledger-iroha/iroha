@@ -105,7 +105,8 @@ pub enum EconomicStageV1 {
     /// Fresh draw after the first assembly's receipt and the published interval.
     #[codec(index = 2)]
     SecondAssembly(GovernanceAttemptId),
-    /// Separate anonymous vote with the entire precommitted electorate as its denominator.
+    /// Separate anonymous vote of every citizen on the roll the first assembly fixed. Its
+    /// quorum counts the whole roll.
     #[codec(index = 3)]
     CitizenAssent(GovernanceAttemptId),
 }
@@ -223,28 +224,14 @@ pub struct ConstitutionalTermsV1 {
     /// Reviewed electorate, abstention, privacy, notice and correction procedure.
     #[norito(json = "crate::json_helpers::fixed_bytes")]
     pub electorate_review: [u8; 32],
-    /// Digest of every eligible voter in canonical account order.
-    #[norito(json = "crate::json_helpers::fixed_bytes")]
-    pub electorate: [u8; 32],
+    /// Starts at zero. The same proposer may bring the same text again as the next round,
+    /// [`MOTION_WINDOW_MS_V1`](super::roll::MOTION_WINDOW_MS_V1) after the round before last
+    /// opened one of its three votes. Core takes the voter roll itself, so no motion names one.
+    pub round: u32,
     /// Minimum elapsed time after receipt before opening the next assembly attempt.
     pub interval_ms: u64,
     /// Minimum elapsed time from the second receipt before the binding assent attempt.
     pub notice_ms: u64,
-}
-
-impl ConstitutionalTermsV1 {
-    /// Bind the exact electorate independently of the three attempts' identifiers.
-    ///
-    /// # Errors
-    /// Returns the original Norito refusal to the caller for local deferral.
-    pub fn electorate_digest(
-        accounts: &[AccountId],
-    ) -> Result<[u8; 32], norito::core::DecodeAttemptError> {
-        crate::governance::checked_fingerprint(
-            b"iroha.governance.economics.electorate.v1",
-            &accounts.to_vec(),
-        )
-    }
 }
 
 /// One immutable motion shared across the assemblies and the citizen vote.
@@ -285,6 +272,17 @@ pub struct EconomicMotionV1 {
     /// Technical prerequisite, which must be active separately at the final effect.
     #[norito(required)]
     pub required_upgrade: Option<ChangeSetId>,
+}
+
+impl EconomicMotionV1 {
+    /// The identity of this exact text, round included. A nominee accepts this value, and
+    /// one acceptance covers all three votes on it.
+    ///
+    /// # Errors
+    /// Returns the original Norito refusal to the caller for local deferral.
+    pub fn digest(&self) -> Result<[u8; 32], norito::core::DecodeAttemptError> {
+        crate::governance::checked_fingerprint(b"iroha.governance.economics.motion.v1", self)
+    }
 }
 
 /// The typed economic variant of a parliamentary proposal.
@@ -330,23 +328,36 @@ impl EconomicProposalV1 {
         }
         let mut accounts = std::collections::BTreeSet::from([proposer.clone()]);
         for mandate in std::iter::once(terms).chain(prior) {
-            accounts.extend(mandate.roles().into_iter().cloned());
-            if let Some(bytes) = &mandate.civic_policy {
-                let policy: super::civic::CivicPolicyV1 = super::read_frame(bytes)?;
-                policy.validate()?;
-                accounts.extend([
-                    policy.registrar.account,
-                    policy.auditor.account,
-                    policy.agenda.account,
-                    policy.investigation_treasury.account,
-                ]);
-                accounts.extend(policy.reviewers.into_iter().map(|officer| officer.account));
-            }
+            accounts.extend(offices(mandate)?.into_iter().map(|(_, account)| account));
         }
         if accounts.len() > Self::MAX_RECUSALS {
             return Err(RefusalV1::Capacity);
         }
         Ok(accounts.into_iter().collect())
+    }
+
+    /// Everyone who must sign an acceptance of the motion before it can be opened: each
+    /// person it names for an office they do not hold under the mandate `in_force`. Naming
+    /// someone excludes them from the voters, so nobody may be named against their will. An
+    /// incumbent who keeps the same office accepted it before. Asking again would let an
+    /// officer veto the motion that limits or ends their power. The proposer signs the
+    /// motion itself.
+    ///
+    /// # Errors
+    /// Fails for an invalid civic policy.
+    pub fn required_acceptances(
+        proposer: &AccountId,
+        terms: &MandateV1,
+        in_force: Option<&MandateV1>,
+    ) -> Result<Vec<AccountId>, RefusalV1> {
+        let held = in_force.map(offices).transpose()?.unwrap_or_default();
+        let named: std::collections::BTreeSet<_> = offices(terms)?
+            .into_iter()
+            .filter(|office| !held.contains(office))
+            .map(|(_, account)| account)
+            .filter(|account| account != proposer)
+            .collect();
+        Ok(named.into_iter().collect())
     }
 
     /// Validate static bounds, proposal shape and the distinct record for each body.
@@ -388,7 +399,6 @@ impl EconomicProposalV1 {
                 c.funded_alternative,
                 c.challenges,
                 c.electorate_review,
-                c.electorate,
             ]
             .into_iter()
             .any(|root| root == [0; 32] || !records.insert(root))
@@ -428,6 +438,72 @@ impl EconomicProposalV1 {
             Ok(terms)
         })
     }
+}
+
+/// Every office a mandate and its civic policy name, with the person named for it. All
+/// reviewers hold the same office.
+/// Every office a mandate fills, with its holder.
+///
+/// # Errors
+/// Fails for an invalid civic policy.
+pub fn offices(
+    mandate: &MandateV1,
+) -> Result<std::collections::BTreeSet<(Office, AccountId)>, RefusalV1> {
+    let mut named: std::collections::BTreeSet<_> = [
+        Office::Manager,
+        Office::Custodian,
+        Office::Auditor,
+        Office::Appeal,
+        Office::Publisher,
+    ]
+    .into_iter()
+    .zip(mandate.roles().into_iter().cloned())
+    .collect();
+    if let Some(bytes) = &mandate.civic_policy {
+        let policy: super::civic::CivicPolicyV1 = super::read_frame(bytes)?;
+        policy.validate()?;
+        named.extend([
+            (Office::Registrar, policy.registrar.account),
+            (Office::CivicAuditor, policy.auditor.account),
+            (Office::Agenda, policy.agenda.account),
+            (
+                Office::InvestigationTreasury,
+                policy.investigation_treasury.account,
+            ),
+        ]);
+        named.extend(
+            policy
+                .reviewers
+                .into_iter()
+                .map(|officer| (Office::Reviewer, officer.account)),
+        );
+    }
+    Ok(named)
+}
+
+/// An office that excludes its holder from the voters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Office {
+    /// Runs the facility.
+    Manager,
+    /// Holds its money.
+    Custodian,
+    /// Audits it.
+    Auditor,
+    /// Hears appeals.
+    Appeal,
+    /// Publishes its records.
+    Publisher,
+    /// Keeps the register of participants.
+    Registrar,
+    /// Audits petitions and services.
+    CivicAuditor,
+    /// Sets the agenda of petitions.
+    Agenda,
+    /// Pays for investigations.
+    InvestigationTreasury,
+    /// Reviews petitions.
+    Reviewer,
 }
 
 /// Result retained by the governed facility together with the enacted mandate.

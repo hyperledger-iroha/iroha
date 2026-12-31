@@ -107,7 +107,7 @@ fn signed_lifecycle_index_refusal_precedes_geometry_and_replays_final_cursor_jou
             if commands.send(()).is_err() {
                 break;
             }
-            if let Ok(attempt) = response_rx.recv_timeout(Duration::from_secs(5)) {
+            if let Ok(attempt) = response_rx.recv_timeout(crate::unit_test_support::HANG_LIMIT) {
                 attempts.push(attempt);
                 let fences_free = state.state_write_lock.try_lock().is_some()
                     && state.state_commit_lock.try_lock().is_some()

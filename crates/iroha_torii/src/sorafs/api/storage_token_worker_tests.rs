@@ -22,14 +22,14 @@ impl StorageTokenIssuanceGate {
                 .expect("fixture payload gate");
             ready_tx.send(()).expect("announce held gate");
             let released = release_rx
-                .recv_timeout(std::time::Duration::from_secs(5))
+                .recv_timeout(crate::test_utils::HOLD_LIMIT)
                 .is_ok();
             observed_watchdog.store(!released, std::sync::atomic::Ordering::SeqCst);
             drop(held);
             released
         });
         ready_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(crate::test_utils::HANG_LIMIT)
             .expect("physical gate must become ready");
         Self {
             release: Some(release_tx),
@@ -95,7 +95,7 @@ fn storage_token_worker_headers(context: &TokenTestContext) -> HeaderMap {
 }
 
 async fn await_storage_token_worker(mut condition: impl FnMut() -> bool) {
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
         while !condition() {
             tokio::task::yield_now().await;
         }

@@ -1222,9 +1222,43 @@ async fn trusted_internal_account_handler_rejects_credentials_from_untrusted_sou
     .await
     .expect("forged external asset request should return a typed rejection");
     assert_eq!(forged_asset_response.status(), StatusCode::FORBIDDEN);
+    let mut relayed_headers = HeaderMap::new();
+    relayed_headers.insert(
+        HeaderName::from_static(crate::limits::FORWARDED_FOR_HEADER),
+        HeaderValue::from_static("198.51.100.9"),
+    );
+    assert!(
+        !super::trusted_internal_read_source(
+            app.as_ref(),
+            &relayed_headers,
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        ),
+        "an unconfigured loopback proxy must not lend its address to the caller it relays",
+    );
     Arc::get_mut(&mut app)
         .expect("unique app state")
         .trusted_proxy_nets = Arc::new(crate::limits::parse_cidrs(&["127.0.0.0/8".to_owned()]));
+    let oversized = vec!["127.0.0.1"; 40].join(", ");
+    for prefix in ["not-an-ip", oversized.as_str()] {
+        for chain in [
+            format!("{prefix}, 198.51.100.9"),
+            format!("198.51.100.9, {prefix}"),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                HeaderName::from_static(crate::limits::FORWARDED_FOR_HEADER),
+                HeaderValue::from_str(&chain).expect("header text"),
+            );
+            assert!(
+                !super::trusted_internal_read_source(
+                    app.as_ref(),
+                    &headers,
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                ),
+                "chain {chain} must not resolve to the trusted proxy itself",
+            );
+        }
+    }
     let mut nginx_headers = HeaderMap::new();
     nginx_headers.insert(
         HeaderName::from_static(crate::limits::FORWARDED_FOR_HEADER),
@@ -4481,21 +4515,14 @@ async fn public_pipeline_status_does_not_expose_rejection_details() {
 }
 #[tokio::test]
 async fn ledger_headers_respect_from_and_limit() {
-    let app = mk_app_state_for_tests();
-    let (block1, _) = make_signed_block(1, None);
-    let first_header = block1.header();
-    let first_hash = store_block(&app, block1);
-    record_committed_block_hash_for_test(&app, first_header, first_hash);
-    let (block2, _) = make_signed_block(2, Some(first_hash));
-    let second_header = block2.header();
-    let second_hash = store_block(&app, block2);
-    record_committed_block_hash_for_test(&app, second_header, second_hash);
+    let (app, _) = native_ledger_state_app(iroha_core::sumeragi::test_chain::Signers::Quorum);
     let resp = super::handler_ledger_headers(
         State(app.clone()),
         crate::NoritoQuery(routing::HistoryWindowQuery {
             from: Some(2),
             limit: Some(1),
         }),
+        axum::extract::ConnectInfo(([127, 0, 0, 1], 40_000).into()),
         HeaderMap::from_iter([(
             axum::http::header::ACCEPT,
             HeaderValue::from_static("application/json"),
@@ -4519,6 +4546,7 @@ async fn ledger_headers_respect_from_and_limit() {
             from: Some(2),
             limit: Some(2),
         }),
+        axum::extract::ConnectInfo(([127, 0, 0, 1], 40_000).into()),
         {
             let mut headers = HeaderMap::new();
             headers.insert(

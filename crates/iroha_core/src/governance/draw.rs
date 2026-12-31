@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 mod benchmarks;
 mod checked;
 mod matching;
-pub(crate) use checked::{derive_bounded_body_plan_checked_v1, pause_panel_ranking};
+pub(crate) use checked::{
+    assembly_pool_checked_v1, derive_bounded_body_plan_checked_v1, pause_panel_ranking,
+};
 use matching::augment_alternate_matching;
 /// Bodies selected before a narrow Policy Jury result can trigger a fresh Confirmation Jury.
 #[cfg(test)]

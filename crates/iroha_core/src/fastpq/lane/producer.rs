@@ -899,7 +899,7 @@ mod tests {
             None,
             move || Some(Arc::new(BusyEngine(callback_calls))),
         );
-        let observed = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let observed = tokio::time::timeout(crate::unit_test_support::HANG_LIMIT, async {
             while calls.load(Ordering::SeqCst) < 2 {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }

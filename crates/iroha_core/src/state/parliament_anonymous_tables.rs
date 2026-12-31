@@ -387,6 +387,7 @@ pub(crate) fn validate_cut(
         ));
     }
     let mut accepted = BTreeSet::new();
+    let mut proposers = BTreeSet::new();
     let mut pending_production = false;
     for (id, attempt) in attempts.iter() {
         if attempt.attempt().id != *id {
@@ -409,6 +410,12 @@ pub(crate) fn validate_cut(
                     Invalid(format!("economic attempt {id:?}: {error}"))
                 }
             })?;
+            // Admission allows each proposer one open economic motion.
+            if !attempt.is_terminal() && !proposers.insert(&proposal.motion.proposer) {
+                return Err(Invalid(format!(
+                    "economic attempt {id:?}: its proposer has another open motion"
+                )));
+            }
         }
         if attempt.purpose().is_production() {
             if !crate::governance::parliament_anonymous::supports_production_effect(

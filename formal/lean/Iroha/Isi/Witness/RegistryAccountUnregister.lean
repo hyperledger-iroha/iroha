@@ -67,6 +67,7 @@ def removalState : AccountRemoval.State :=
   {emptyRemoval with
     context := ⟨5, 3, none⟩, voted := ⟨some [], 0, ⟨7⟩⟩, kagemushaKey := fun a => some a.id,
     dir := removalDirectory,
+    economic := EconomicRetention.vacant,
     references := {emptyRemoval.references with monetary := ⟨"header", none, feeCut, feeCut⟩},
     details := fun a => if a = holder then some ⟨holder, [("note", "merchant")], some 1000, [55]⟩ else none,
     quantity := retireState, triggers := removalTriggers, baselineKeys := [4],

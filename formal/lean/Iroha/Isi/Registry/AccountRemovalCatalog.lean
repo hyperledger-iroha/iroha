@@ -6,7 +6,8 @@ namespace Iroha.Isi.Registry.AccountRemoval
 open Metadata (put)
 open Iroha.Isi.Account
 
-/-- Account removal is disallowed even for the owner while servicing is owed. -/
+/-- Removal excludes economic duties, unexpired nominee holds and recused or
+bonded members of an open economic attempt, even for the owner. -/
 theorem economic_clear {who a} {w v : World State} (h : (exec who a).run w = .ok ((),v)) :
     EconomicRetention.retained w.fam.economic a ≠ true := by
   have guard := ((exec_ok ..).1 h).guards
@@ -192,6 +193,26 @@ theorem reachable_invariant {w v : World State} {ks : List AssetKey}
 isi "iroha.unregister" / "Account" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs::pub(in crate::smartcontracts::isi) fn retained_account(",
     "crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs::pub(super) fn stage(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs::pub(in crate::smartcontracts::isi) fn kept_account(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs::fn transaction_key(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs::pub(super) fn account_row(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/office.rs::pub(crate) fn nominees_until(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/office.rs::pub(crate) fn keep_nominees(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/office.rs::pub(super) fn keeps_nominee(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/office.rs::pub(super) fn restore_nominees(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/office.rs::pub(super) fn accept(",
+    "crates/iroha_core/src/smartcontracts/isi/producer_finance/office.rs::fn in_force(",
+    "crates/iroha_core/src/governance/economic_authority/offices.rs::pub(super) fn check(",
+    "crates/iroha_core/src/governance/economic_authority/offices.rs::pub(super) fn check_registered(",
+    "crates/iroha_core/src/governance/economic_authority/offices.rs::pub(super) fn check_kept(",
+    "crates/iroha_core/src/governance/economic_authority/offices.rs::pub(super) fn check_recusals(",
+    "crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn admit(",
+    "crates/iroha_core/src/governance/economic_authority.rs::fn validate_attempt(",
+    "crates/iroha_data_model/src/governance/economics/authority.rs::pub fn offices(",
+    "crates/iroha_data_model/src/governance/economics/authority.rs::pub fn required_acceptances(",
+    "crates/iroha_data_model/src/governance/economics/authority.rs::pub fn required_recusals(",
+    "crates/iroha_data_model/src/governance/economics/roll.rs::pub const MOTION_WINDOW_MS_V1:",
+    "crates/iroha_data_model/src/parameter/parliament_ballot.rs::pub const MAX_NONTERMINAL_ATTEMPTS:",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::impl Execute for Unregister<Account> {",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::fn ensure_account_not_retained_by_monetary_policy(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn ensure_alias_can_change_recovery_binding(",
@@ -214,7 +235,7 @@ isi "iroha.unregister" / "Account" where
   effects := [exec_within]
   authority := [authority]
   conservation := [conservation]
-  invariant := [removed, no_replay, backed, rights_exact]
+  invariant := [removed, no_replay, backed, rights_exact, economic_clear]
   property := [retained_rows_counterexample]
 
 end Iroha.Isi.Registry.AccountRemoval

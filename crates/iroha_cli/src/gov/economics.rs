@@ -1,6 +1,8 @@
 //! Signed economic observations and local review of unsigned applications.
 
 mod application;
+mod attempt;
+mod materials;
 
 use super::shared::{decode_hex32, parse_governance_proposal_id_v1};
 use crate::{Run, RunContext};
@@ -21,8 +23,27 @@ use norito::{json, json::Value};
 pub enum Command {
     /// Review an order in English or Japanese and optionally prepare its unsigned operation.
     Application(Box<application::Application>),
-    /// Read a facility's authority, calendar and cumulative balances.
+    /// Review an economic motion or prepare an unsigned, sequence-bound ballot attempt.
+    Attempt(Box<attempt::Attempt>),
+    /// Review the office that a motion gives this account or prepare its unsigned acceptance.
+    AcceptOffice(Box<attempt::AcceptOffice>),
+    /// Read public facility balances and the signing account's private claimable amount.
     Facility(Identifier),
+    /// Prepare an unsigned claim on the signing account's reserved income.
+    PrepareClaim {
+        /// Facility holding the reserved income.
+        #[command(flatten)]
+        facility: Identifier,
+        /// Exact reviewed current mandate digest as 64 lowercase hexadecimal characters.
+        #[arg(long, value_parser = parse_governance_proposal_id_v1)]
+        mandate: String,
+        /// Fresh operation ID as 64 lowercase hexadecimal characters.
+        #[arg(long, value_parser = parse_governance_proposal_id_v1)]
+        operation: String,
+        /// Positive amount in minor units, up to the viewer's reserved balance.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        amount: u64,
+    },
     /// Reconcile orders and outcomes by original mandate, including later recoveries.
     Mandate(Identifier),
     /// Verify every origination ledger against one same-height facility observation.
@@ -47,6 +68,8 @@ pub enum Command {
         #[arg(long,value_parser=parse_governance_proposal_id_v1)]
         case: String,
     },
+    /// Verify a reviewed hearing's public files against a fresh, signed docket read.
+    VerifyMaterials(Box<materials::VerifyMaterials>),
     /// Read aggregate service results or the reason they are withheld.
     Participation(Identifier),
     /// Read the signing account's own service invitation and experimental backing.
@@ -76,6 +99,7 @@ fn totals(t: &TotalsV1) -> Value {
         "returned":(t.returned.to_string()),
         "fees":(t.fees.to_string()),
         "custody":(t.custody.to_string()),
+        "reserved_payouts":(t.reserved_payouts.to_string()),
         "administration":(t.administration.to_string()),
         "junior_undrawn":(t.junior_undrawn.to_string()),
         "junior_released":(t.junior_released.to_string()),
@@ -154,8 +178,35 @@ fn facility(view: FacilityReadV1) -> Value {
         "network":(view.network),
         "height":(view.height.to_string()),
         "facility":(hex::encode(view.facility)),
+        "claimable":(view.claimable.to_string()),
         "head":(head)
     })
+}
+
+fn prepare_claim(
+    account: &iroha::client::AccountClient,
+    view: &FacilityReadV1,
+    mandate: [u8; 32],
+    operation: [u8; 32],
+    amount: u64,
+) -> Result<Value> {
+    let instruction = account.prepare_economic_claim(view, mandate, operation, amount)?;
+    let head = view
+        .head
+        .as_ref()
+        .ok_or_else(|| eyre::eyre!("missing economic facility"))?;
+    Ok(json!({
+        "network":(view.network),
+        "height":(view.height.to_string()),
+        "facility":(hex::encode(view.facility)),
+        "mandate":(hex::encode(head.mandate)),
+        "asset":(head.currency.asset.to_string()),
+        "scale":(head.currency.scale),
+        "amount":(amount.to_string()),
+        "prior":(head.revision.to_string()),
+        "operation":(hex::encode(operation)),
+        "operation_hex":(hex::encode(instruction.payload))
+    }))
 }
 
 fn mandate(view: MandateReadV1) -> Value {
@@ -194,6 +245,27 @@ fn mandate(view: MandateReadV1) -> Value {
 
 fn order(view: OrderReadV1) -> Value {
     let status = view.status.map(|s| {
+        let external = s
+            .external
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, bill)| {
+                let bill = bill?;
+                Some(json!({
+                    "milestone":((i+1).to_string()),
+                    "deadline":(bill.deadline.to_string()),
+                    "residual_risk":(format!("{:?}", bill.residual_risk)),
+                    "local_consent":(bill.local_consent),
+                    "common_consent":(bill.common_consent),
+                    "foreign_consent":(bill.foreign_consent),
+                    "accepted":(bill.accepted()),
+                    "backed":(bill.backed),
+                    "finality":(bill.finality.map(|f|format!("{f:?}"))),
+                    "contested":(bill.contested),
+                    "disposition":(format!("{:?}",bill.disposition))
+                }))
+            })
+            .collect::<Vec<_>>();
         json!({
             "facility":(hex::encode(s.facility)),
             "mandate":(hex::encode(s.mandate)),
@@ -217,7 +289,8 @@ fn order(view: OrderReadV1) -> Value {
             "covered_settlements":(s.covered_settlements.to_string()),
             "expired_settlements":(s.expired_settlements.to_string()),
             "compensated_settlements":(s.compensated_settlements.to_string()),
-            "contested_claims":(s.contested_claims.to_string())
+            "contested_claims":(s.contested_claims.to_string()),
+            "external":(external)
         })
     });
     json!({
@@ -265,6 +338,12 @@ fn petition(view: PetitionReadV1) -> Result<Value> {
     // operation receipt retains its original clocks without this projection.
     let earliest = Client::economic_appeal_height(&view)?;
     let open = earliest.is_some_and(|height| Some(height) == view.height.checked_add(1));
+    let materials_digest = view
+        .docket
+        .as_ref()
+        .filter(|d| !d.materials.is_empty())
+        .map(|_| Client::economic_materials_digest(&view).map(hex::encode))
+        .transpose()?;
     let docket = view.docket.map(|record| {
         let materials = record
             .materials
@@ -283,6 +362,7 @@ fn petition(view: PetitionReadV1) -> Result<Value> {
         json!({
             "evidence":(hex::encode(record.evidence)),
             "attested_root":(record.attested_root.map(hex::encode)),
+            "materials_digest":(materials_digest),
             "status":(status(record.status)),
             "earliest_appeal_height":(earliest.map(|height| height.to_string())),
             "appeal_open_next_block":(open),
@@ -307,7 +387,7 @@ fn participation(view: ParticipationReadV1) -> Value {
         json!({
             "prepaid":(cohort(r.prepaid)), "ordinary":(cohort(r.ordinary)),
             "before_seal":(r.before_seal),"after_seal":(r.after_seal),
-            "alternate_paid":(r.alternate_paid.map(|amount|amount.to_string()))
+            "alternates":(r.alternates.map(cohort))
         })
     });
     json!({"network":(view.network),"height":(view.height.to_string()),"facility":(hex::encode(view.facility)),
@@ -374,9 +454,16 @@ impl Run for Command {
             Self::Application(args) => args.review(&client.account_client()?, |facility| {
                 client.get_economic_facility(facility)
             })?,
+            Self::Attempt(args) => args.review(&client.account_client()?, |facility| {
+                client.get_economic_facility(facility)
+            })?,
+            Self::AcceptOffice(args) => args.review(&client.account_client()?, |facility| {
+                client.get_economic_facility(facility)
+            })?,
             Self::Petition { facility, case } => petition(
                 client.get_economic_petition(decode_hex32(&facility.id)?, decode_hex32(&case)?)?,
             )?,
+            Self::VerifyMaterials(args) => args.verify(&client)?,
             Self::Participation(args) => {
                 participation(client.get_economic_participation(decode_hex32(&args.id)?)?)
             }
@@ -385,6 +472,21 @@ impl Run for Command {
             }
             Self::Facility(args) => {
                 facility(client.get_economic_facility(decode_hex32(&args.id)?)?)
+            }
+            Self::PrepareClaim {
+                facility,
+                mandate,
+                operation,
+                amount,
+            } => {
+                let view = client.get_economic_facility(decode_hex32(&facility.id)?)?;
+                prepare_claim(
+                    &client.account_client()?,
+                    &view,
+                    decode_hex32(&mandate)?,
+                    decode_hex32(&operation)?,
+                    amount,
+                )?
             }
             Self::Reconcile {
                 facility: args,
@@ -413,6 +515,95 @@ mod tests {
     struct Fixture {
         #[command(subcommand)]
         command: Command,
+    }
+
+    #[test]
+    fn economic_cli_claim_has_no_payee_and_pins_reviewed_terms() -> Result<()> {
+        use iroha_data_model::governance::economics::{
+            ActionV1, MandateV1, OperationV1, authority::EconomicActionV1, read_frame,
+        };
+        let account = Client::builder(crate::fallback_config())
+            .build()?
+            .account_client()?;
+        let mut m: MandateV1 = read_frame(include_bytes!(
+            "../../../../fixtures/governance/parliament_funded_v1.nrt"
+        ))
+        .unwrap();
+        m.root = *account.network_id().as_bytes();
+        let reviewed = m.id().unwrap();
+        let id = m.facility;
+        let op = [13; 32];
+        let row = (
+            m,
+            EconomicActionV1::Suspend,
+            TotalsV1 {
+                custody: 5,
+                reserved_payouts: 5,
+                ..Default::default()
+            },
+            81,
+            Default::default(),
+        );
+        let mut view = FacilityReadV1::project(
+            *account.network_id(),
+            73,
+            id,
+            account.authority().clone(),
+            Some(row),
+        )
+        .unwrap();
+        view.claimable = 11;
+        let shown = facility(view.clone());
+        assert_eq!(shown["claimable"].as_str(), Some("11"));
+        let public = &shown["head"]["totals"];
+        assert_eq!(public["reserved_payouts"].as_str(), Some("5"));
+        assert!(public.get("claimable").is_none());
+        let args = [
+            "economics",
+            "prepare-claim",
+            "--id",
+            &hex::encode(id),
+            "--mandate",
+            &hex::encode(reviewed),
+            "--operation",
+            &hex::encode(op),
+            "--amount",
+        ];
+        let parse = |tail: &[&str]| Fixture::try_parse_from(args.iter().chain(tail).copied());
+        assert!(parse(&["0"]).is_err());
+        assert!(parse(&["8", "--recipient", "other"]).is_err());
+        let Command::PrepareClaim {
+            facility,
+            mandate,
+            operation,
+            amount,
+        } = parse(&["8"])?.command
+        else {
+            panic!("expected a claim")
+        };
+        assert_eq!(decode_hex32(&facility.id)?, id);
+        let output = prepare_claim(
+            &account,
+            &view,
+            decode_hex32(&mandate)?,
+            decode_hex32(&operation)?,
+            amount,
+        )?;
+        assert_eq!(output["amount"].as_str(), Some("8"));
+        assert_eq!(output["prior"].as_str(), Some("81"));
+        assert!(output.get("claimable").is_none());
+        assert!(output.get("recipient").is_none());
+        let bytes = hex::decode(output["operation_hex"].as_str().unwrap())?;
+        let actual: OperationV1 = read_frame(&bytes).unwrap();
+        assert_eq!(actual.action, ActionV1::ClaimReserved(8));
+        assert_eq!(actual.facility, id);
+        assert_eq!(actual.business, id);
+        assert_eq!(actual.mandate, reviewed);
+        assert_eq!(actual.operation, op);
+        assert_eq!(actual.prior, 81);
+        assert!(prepare_claim(&account, &view, [19; 32], op, 1).is_err());
+        assert!(prepare_claim(&account, &view, reviewed, op, 12).is_err());
+        Ok(())
     }
 
     #[test]
@@ -529,10 +720,21 @@ mod tests {
         let show = |report| {
             participation(ParticipationReadV1::project(network, 50, [8; 32], Ok(report)).unwrap())
         };
-        assert!(show(report)["report"]["alternate_paid"].is_null());
+        assert!(show(report)["report"]["alternates"].is_null());
         report.before_seal = 1;
-        report.alternate_paid = Some(0);
-        assert_eq!(show(report)["report"]["alternate_paid"].as_str(), Some("0"));
+        report.alternates = Some(CohortV1 {
+            invited: 2,
+            available: 1,
+            departed: 1,
+            unanswered: 1,
+            ..Default::default()
+        });
+        let public = show(report);
+        let group = &public["report"]["alternates"];
+        assert_eq!(group["invited"].as_u64(), Some(2));
+        assert_eq!(group["unanswered"].as_u64(), Some(1));
+        assert_eq!(group["paid"].as_str(), Some("0"));
+        assert_eq!(public["report"]["ordinary"]["invited"].as_u64(), Some(4));
     }
 
     #[test]
@@ -648,6 +850,7 @@ mod tests {
             network,
             120,
             id,
+            mandate.manager.clone(),
             Some((
                 mandate,
                 EconomicActionV1::Grant,
@@ -691,7 +894,25 @@ mod tests {
                 budget: 0,
             }),
         };
+        use iroha_data_model::governance::economics::{
+            FinalityV1,
+            guidance::SettlementRiskV1,
+            reads::{ExternalClaimV1, ExternalDispositionV1},
+        };
+        let mut external = [None; 16];
+        external[3] = Some(ExternalClaimV1 {
+            deadline: 130,
+            foreign_consent: Some(true),
+            local_consent: true,
+            common_consent: true,
+            residual_risk: SettlementRiskV1::Foreign,
+            backed: false,
+            finality: Some(FinalityV1::Pending),
+            contested: true,
+            disposition: ExternalDispositionV1::Open,
+        });
         let position = OrderStatusV1 {
+            external,
             facility: id,
             mandate: h.mandate,
             order: [44; 32],
@@ -773,6 +994,13 @@ mod tests {
         assert_eq!(status["expired_settlements"].as_str(), Some("4"));
         assert_eq!(status["compensated_settlements"].as_str(), Some("5"));
         assert_eq!(status["contested_claims"].as_str(), Some("6"));
+        let bills = status["external"].as_array().unwrap();
+        assert_eq!(bills.len(), 1);
+        assert_eq!(bills[0]["milestone"].as_str(), Some("4"));
+        assert_eq!(bills[0]["residual_risk"].as_str(), Some("Foreign"));
+        assert_eq!(bills[0]["accepted"].as_bool(), Some(true));
+        assert_eq!(bills[0]["backed"].as_bool(), Some(false));
+        assert_eq!(bills[0]["finality"].as_str(), Some("Pending"));
     }
 
     #[test]
@@ -797,7 +1025,15 @@ mod tests {
                 network,
                 height: 1,
                 facility: [9; 32],
-                head: None
+                account: Client::builder(crate::fallback_config())
+                    .build()
+                    .unwrap()
+                    .account_client()
+                    .unwrap()
+                    .authority()
+                    .clone(),
+                head: None,
+                claimable: 0,
             })["head"]
                 .is_null()
         );

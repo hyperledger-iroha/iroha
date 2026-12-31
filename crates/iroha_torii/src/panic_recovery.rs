@@ -90,7 +90,7 @@ mod tests {
         runtime.block_on(async {
             let (observation_tx, observation_rx) = std::sync::mpsc::channel();
             let ready = super::super::wait_for_consensus_readiness(
-                std::time::Instant::now() + std::time::Duration::from_secs(1),
+                std::time::Instant::now() + crate::test_utils::HANG_LIMIT,
                 move |_| {
                     observation_tx
                         .send((
@@ -104,7 +104,7 @@ mod tests {
             .await;
             assert!(!ready);
             let (worker, suppressed) = observation_rx
-                .recv_timeout(std::time::Duration::from_secs(1))
+                .recv_timeout(crate::test_utils::HANG_LIMIT)
                 .expect("physical readiness worker must be observed");
             assert!(suppressed);
             assert!(!iroha_panic_hook::is_suppressed());

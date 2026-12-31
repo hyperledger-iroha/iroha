@@ -322,7 +322,7 @@ fn resource_gather_does_not_wait_for_storage_owner_locks() {
     let worker = std::thread::spawn(move || {
         tx.send(samples(&metrics)).unwrap();
     });
-    let observed = rx.recv_timeout(std::time::Duration::from_secs(5));
+    let observed = rx.recv_timeout(crate::unit_test_support::HANG_LIMIT);
     // Release locks before asserting, so a regression cannot strand the worker.
     drop(sidecar);
     drop(store);

@@ -765,7 +765,7 @@ fn cold_prepare_validation_refusals_retain_original_storage_owners() {
                             acquired_tx.send(()).unwrap();
                             // A blocking-acquisition regression terminates by releasing
                             // the actual foreign guard; it cannot hang the mutation gate.
-                            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(30));
+                            let _ = release_rx.recv_timeout(crate::unit_test_support::HOLD_LIMIT);
                         };
                         match owner {
                             0 => {
@@ -780,7 +780,7 @@ fn cold_prepare_validation_refusals_retain_original_storage_owners() {
                         }
                     })
                     .unwrap();
-            let acquired = acquired_rx.recv_timeout(std::time::Duration::from_secs(30));
+            let acquired = acquired_rx.recv_timeout(crate::unit_test_support::HANG_LIMIT);
             let attempted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 acquired.expect("actual foreign writer is acquired before the probe");
                 attempt()

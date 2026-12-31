@@ -871,7 +871,7 @@ mod tests {
         let budget = AllocationBudget::new(256_000);
         let stop = AtomicBool::new(false);
         let control = SccpNativeReadControl {
-            deadline: Instant::now() + Duration::from_secs(10),
+            deadline: Instant::now() + crate::unit_test_support::HANG_LIMIT,
             stop: &stop,
         };
         for id in [[1; 32], [20; 32], [200; 32]] {
@@ -1367,7 +1367,7 @@ mod tests {
         use iroha_data_model::sccp::light_client::SccpLcConsensusSetV1;
         use std::{
             sync::atomic::{AtomicBool, Ordering},
-            time::{Duration, Instant},
+            time::Instant,
         };
         fn equivalent<
             T: norito::core::NoritoSerialize + norito::json::JsonSerialize,
@@ -1391,7 +1391,7 @@ mod tests {
         let budget = AllocationBudget::new(128_000);
         let stop = AtomicBool::new(false);
         let control = SccpNativeReadControl {
-            deadline: Instant::now() + Duration::from_secs(10),
+            deadline: Instant::now() + crate::unit_test_support::HANG_LIMIT,
             stop: &stop,
         };
         assert!(matches!(

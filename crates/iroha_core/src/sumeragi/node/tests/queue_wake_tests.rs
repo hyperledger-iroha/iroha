@@ -56,7 +56,7 @@ fn native_queue_admission_wakes_original_global_driver_after_empty() {
     let validators = start_all(&chain, &disks, true);
     wait_until(
         &validators,
-        Duration::from_secs(30),
+        crate::unit_test_support::HANG_LIMIT,
         "actual root EMPTY answer",
         || {
             validators
@@ -72,7 +72,7 @@ fn native_queue_admission_wakes_original_global_driver_after_empty() {
     let hash = enqueue_only(&chain, &validators, "admission after original root EMPTY");
     wait_until(
         &validators,
-        Duration::from_secs(30),
+        crate::unit_test_support::HANG_LIMIT,
         "native queue admission must wake the original global driver after EMPTY",
         || committed_everywhere(&validators, hash),
     );
@@ -98,13 +98,16 @@ fn native_queue_admission_wakes_original_live_lane_after_empty() {
     // setup only; the causal input below calls native Queue admission without a manual wake.
     for message in ["activate lane 1", "activate lane 2"] {
         let hash = submit(&chain, &validators, message);
-        wait_until(&validators, Duration::from_secs(30), message, || {
-            committed_everywhere(&validators, hash)
-        });
+        wait_until(
+            &validators,
+            crate::unit_test_support::HANG_LIMIT,
+            message,
+            || committed_everywhere(&validators, hash),
+        );
     }
     wait_until(
         &validators,
-        Duration::from_secs(30),
+        crate::unit_test_support::HANG_LIMIT,
         "actual live lane EMPTY answer",
         || {
             validators
@@ -227,7 +230,7 @@ fn native_queue_owner_refuses_duplicate_prepared_start_and_requires_fresh_queue_
     drop(attempted_files);
     wait_until(
         &validators,
-        Duration::from_secs(30),
+        crate::unit_test_support::HANG_LIMIT,
         "original root EMPTY after duplicate refusal",
         || {
             validators
@@ -242,7 +245,7 @@ fn native_queue_owner_refuses_duplicate_prepared_start_and_requires_fresh_queue_
     );
     wait_until(
         &validators,
-        Duration::from_secs(30),
+        crate::unit_test_support::HANG_LIMIT,
         "original queue remains usable",
         || committed_everywhere(&validators, first),
     );
@@ -293,7 +296,7 @@ fn native_queue_owner_refuses_duplicate_prepared_start_and_requires_fresh_queue_
     );
     wait_until(
         &validators,
-        Duration::from_secs(30),
+        crate::unit_test_support::HANG_LIMIT,
         "restarted actual root EMPTY",
         || {
             validators
@@ -308,7 +311,7 @@ fn native_queue_owner_refuses_duplicate_prepared_start_and_requires_fresh_queue_
     );
     wait_until(
         &validators,
-        Duration::from_secs(30),
+        crate::unit_test_support::HANG_LIMIT,
         "fresh queue admission after restart",
         || committed_everywhere(&validators, second),
     );
@@ -465,7 +468,7 @@ fn native_queue_admission_before_start_retains_original_prepared_state_and_commi
     }
     wait_until(
         &validators,
-        Duration::from_secs(30),
+        crate::unit_test_support::HANG_LIMIT,
         "original admission before binding must commit",
         || committed_everywhere(&validators, hash),
     );
@@ -488,13 +491,16 @@ fn native_queue_admission_never_waits_for_original_live_lane_map() {
     let validators = start_all(&chain, &disks, true);
     for message in ["live map activation 1", "live map activation 2"] {
         let hash = submit(&chain, &validators, message);
-        wait_until(&validators, Duration::from_secs(30), message, || {
-            committed_everywhere(&validators, hash)
-        });
+        wait_until(
+            &validators,
+            crate::unit_test_support::HANG_LIMIT,
+            message,
+            || committed_everywhere(&validators, hash),
+        );
     }
     wait_until(
         &validators,
-        Duration::from_secs(30),
+        crate::unit_test_support::HANG_LIMIT,
         "original live lane map",
         || {
             validators
@@ -524,7 +530,7 @@ fn native_queue_admission_never_waits_for_original_live_lane_map() {
         let mut received = None;
         validator.node.lanes.with_live_lane_map_for_test(|| {
             entered.send(()).unwrap();
-            received = Some(completion.recv_timeout(Duration::from_secs(5)));
+            received = Some(completion.recv_timeout(crate::unit_test_support::HANG_LIMIT));
         });
         producer.join().expect("original finite enqueue producer");
         assert!(

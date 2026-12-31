@@ -15,6 +15,7 @@ async fn ledger_headers_retry_uses_the_endpoint_pool_while_state_is_occupied() {
                 from: Some(1),
                 limit: Some(1),
             }),
+            axum::extract::ConnectInfo(([127, 0, 0, 1], 40_000).into()),
             HeaderMap::new(),
         )
     };
@@ -32,22 +33,20 @@ async fn ledger_headers_retry_uses_the_endpoint_pool_while_state_is_occupied() {
     assert_eq!(endpoint.reserved_bytes(), 0);
 }
 
-#[tokio::test]
-async fn ledger_headers_reports_missing_canonical_body() {
+#[test]
+fn ledger_headers_reports_missing_canonical_body() {
     let app = mk_app_state_for_tests();
     let (block, _) = make_signed_block(1, None);
     let block_hash = block.hash();
     record_committed_block_hash_for_test(&app, block.header(), block_hash);
 
-    let error = super::handler_ledger_headers(
-        State(app),
-        crate::NoritoQuery(routing::HistoryWindowQuery {
+    let error = super::read_ledger_headers(
+        &app,
+        &routing::HistoryWindowQuery {
             from: Some(1),
             limit: Some(1),
-        }),
-        HeaderMap::new(),
+        },
     )
-    .await
     .expect_err("a committed hash without its body must fail");
     assert!(matches!(
         error,
@@ -62,8 +61,8 @@ async fn ledger_headers_reports_missing_canonical_body() {
     ));
 }
 
-#[tokio::test]
-async fn ledger_headers_reports_authenticated_hash_only_gap() {
+#[test]
+fn ledger_headers_reports_authenticated_hash_only_gap() {
     let app = mk_app_state_for_tests();
     let (block, _) = make_signed_block(1, None);
     let header = block.header();
@@ -73,15 +72,13 @@ async fn ledger_headers_reports_authenticated_hash_only_gap() {
         .corrupt_canonical_body_for_testing(nonzero!(1_usize))
         .expect("convert Torii history fixture to authenticated hash-only form");
 
-    let error = super::handler_ledger_headers(
-        State(app),
-        crate::NoritoQuery(routing::HistoryWindowQuery {
+    let error = super::read_ledger_headers(
+        &app,
+        &routing::HistoryWindowQuery {
             from: Some(1),
             limit: Some(1),
-        }),
-        HeaderMap::new(),
+        },
     )
-    .await
     .expect_err("hash-only history must be an explicit availability failure");
     assert!(matches!(
         error,

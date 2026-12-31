@@ -72,14 +72,18 @@ mod tests {
             world_pass::tests::{Rows, header},
         },
     };
-    use iroha_data_model::governance::{
-        anonymous_ballot::{
-            BallotOutcomeV1, FrozenParliamentAttemptPolicyV1, ParliamentBallotParametersV1,
-            ParliamentBallotPurposeErrorV1,
+    use iroha_data_model::{
+        account::AccountId,
+        governance::{
+            anonymous_ballot::{
+                BallotOutcomeV1, FrozenParliamentAttemptPolicyV1, ParliamentBallotParametersV1,
+                ParliamentBallotPurposeErrorV1,
+            },
+            economics::{authority::EconomicStageV1, roll::RollSizeV1},
+            types::{PARLIAMENT_BODIES_V1, RiskTierV1},
         },
-        economics::authority::{ConstitutionalTermsV1, EconomicStageV1},
-        types::{PARLIAMENT_BODIES_V1, RiskTierV1},
     };
+    use std::collections::BTreeSet;
 
     fn assembly_driver() -> Driver {
         candidate_driver(EconomicStageV1::FirstAssembly)
@@ -89,8 +93,6 @@ mod tests {
         let mut proposal = example();
         proposal.stage = stage;
         let eligible = citizens(120);
-        proposal.motion.constitution.as_mut().unwrap().electorate =
-            ConstitutionalTermsV1::electorate_digest(&eligible).unwrap();
         let mut policy = FrozenParliamentAttemptPolicyV1::freeze_v1(
             &PARLIAMENT_BODIES_V1,
             &lifecycle_parameters(),
@@ -100,14 +102,10 @@ mod tests {
         )
         .unwrap();
         if matches!(stage, EconomicStageV1::CitizenAssent(_)) {
-            let jury = policy
-                .required_bodies
-                .iter_mut()
-                .find(|entry| entry.body == ParliamentBody::PolicyJury)
+            RollSizeV1::new(eligible.len())
+                .unwrap()
+                .fit_assent(&mut policy)
                 .unwrap();
-            jury.target_seats = u16::try_from(eligible.len()).unwrap();
-            jury.alternate_cap = 0;
-            policy.validate().unwrap();
         }
         let mut driver = Driver::for_policy_and_proposal(
             candidate(),
@@ -186,7 +184,7 @@ mod tests {
     }
 
     #[test]
-    fn c5_second_draw_excludes_every_seat_and_rejects_a_changed_roll() {
+    fn c5_second_draw_excludes_every_seat_and_everyone_outside_the_roll() {
         let mut driver = assembly_driver();
         assert_eq!(
             driver.close_ballot(ParliamentBody::PolicyJury, (25, 0, 0)),
@@ -219,22 +217,35 @@ mod tests {
         let state = rows.state_on_global_root();
         let mut block = state.block(header(driver.height + 1, driver.now_ms + 1));
         let tx = block.transaction();
-        let mut remaining = driver.citizens.clone();
-        economic_authority::filter_candidates(&*tx.world, &second, &mut remaining).unwrap();
-        assert!(!remaining.is_empty());
-        for body in PARLIAMENT_BODIES_V1 {
-            if let Some(draw) = driver.state.body(body) {
-                assert!(
-                    draw.seats()
-                        .iter()
-                        .all(|seat| !remaining.contains(&seat.member))
-                );
-            }
-        }
+        let seated: BTreeSet<_> = PARLIAMENT_BODIES_V1
+            .into_iter()
+            .filter_map(|body| driver.state.body(body))
+            .flat_map(|draw| draw.seats().iter().map(|seat| seat.member.clone()))
+            .collect();
+        let draw = |eligible: &[AccountId]| {
+            economic_authority::voters(&*tx.world, &driver.state, &second, eligible.to_vec())
+                .unwrap()
+                .invited
+        };
+        let expected: Vec<_> = driver
+            .citizens
+            .iter()
+            .filter(|account| {
+                !seated.contains(account) && second.motion.recusals.binary_search(account).is_err()
+            })
+            .cloned()
+            .collect();
+        assert!(!seated.is_empty() && !expected.is_empty());
+        assert_eq!(draw(&driver.citizens), expected);
+        // Someone who joined or left since the first draw changes nothing for the others.
         let mut changed = driver.citizens.clone();
-        changed.pop();
-        economic_authority::filter_candidates(&*tx.world, &second, &mut changed).unwrap();
-        assert!(changed.is_empty());
+        changed.retain(|account| account != &expected[0]);
+        changed.extend(
+            citizens(121)
+                .into_iter()
+                .filter(|account| !driver.citizens.contains(account)),
+        );
+        assert_eq!(draw(&changed), expected[1..]);
     }
 
     #[test]

@@ -70,7 +70,7 @@ All runtime behavior is configured via `iroha_config` (Torii section). The follo
   - Default: 7 days.
 - `torii.attachments_max_bytes` (u64)
   - Maximum size (bytes) for both the submitted body and the canonical sanitized body retained for a single attachment. A compressed body that expands beyond this cap is rejected with `413 Payload Too Large` rather than being stored unreadably.
-  - Default: 4 MiB.
+  - Default: 4 MiB. Must not exceed 8 MiB, the largest body the background prover reads.
 - `torii.attachments_per_tenant_max_count` (u64)
   - Maximum number of attachments retained per tenant (0 disables the cap). The tenant is the exact canonically authenticated `AccountId`; anonymous and token-derived tenants do not exist.
   - Default: 128.

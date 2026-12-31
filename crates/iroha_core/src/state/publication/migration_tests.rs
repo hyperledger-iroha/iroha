@@ -23,7 +23,6 @@ use iroha_data_model::runtime::obligation::{MigrationRecordV1, MigrationStatusV1
 use std::{
     cell::{Cell, RefCell},
     collections::BinaryHeap,
-    time::Duration,
 };
 
 #[derive(Clone, Copy)]
@@ -327,11 +326,14 @@ fn suspended_original_reacquisition_contention_rolls_back_partial_writers_before
                 // An actual late World cell, held after the original suspended.
                 let held = state.world.soradns_last_publish_ms.block();
                 ready.send(()).unwrap();
-                let released = wait.recv_timeout(Duration::from_secs(5)).is_ok();
+                let released = wait
+                    .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+                    .is_ok();
                 drop(held);
                 released
             });
-            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            rx.recv_timeout(crate::unit_test_support::HANG_LIMIT)
+                .unwrap();
             assert!(matches!(
                 original.try_publish(),
                 StatePublicationOutcome::Deferred(TransactionsBlockError::PublicationBusy(_))

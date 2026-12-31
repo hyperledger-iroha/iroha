@@ -32,7 +32,7 @@ impl RangeCleanupTestOwner {
         self.shutdown.send();
         let worker = self.worker.take().unwrap();
         assert_eq!(
-            tokio::time::timeout(std::time::Duration::from_secs(10), worker)
+            tokio::time::timeout(crate::test_utils::HANG_LIMIT, worker)
                 .await
                 .expect("bounded fixture cleanup drain")
                 .unwrap(),

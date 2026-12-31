@@ -132,6 +132,40 @@ fn compiled_census_checks_the_complete_release_catalog() {
 }
 
 #[test]
+fn only_a_successful_check_of_the_same_value_is_retained() {
+    static FIRST: [u8; 1] = [1];
+    static OTHER: [u8; 1] = [1];
+    let checked = CheckedOnce::new();
+    let mut checks = 0;
+    let mut require = |value: &'static [u8; 1], result: Result<(), ()>| {
+        let returned = checked.require(value, |_| {
+            checks += 1;
+            result
+        });
+        (returned, checks)
+    };
+    assert_eq!(require(&FIRST, Err(())), (Err(()), 1));
+    assert_eq!(
+        require(&FIRST, Ok(())),
+        (Ok(()), 2),
+        "a refusal is not retained"
+    );
+    assert_eq!(require(&FIRST, Err(())), (Ok(()), 2), "success is retained");
+    assert_eq!(
+        require(&OTHER, Err(())),
+        (Err(()), 3),
+        "an equal value is not the same one"
+    );
+    assert_eq!(require(&OTHER, Ok(())), (Ok(()), 4));
+    assert_eq!(
+        require(&OTHER, Ok(())),
+        (Ok(()), 5),
+        "one value is retained"
+    );
+    assert_eq!(require(&FIRST, Err(())), (Ok(()), 5));
+}
+
+#[test]
 fn root_census_accepts_the_exact_limit_and_rejects_one_more_row() {
     // Reusing a small valid descriptor isolates the streaming counter from
     // the cost of building a complete World at the publication limit.

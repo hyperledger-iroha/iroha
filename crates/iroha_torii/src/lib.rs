@@ -1407,6 +1407,7 @@ mod gov;
 mod hosted_http;
 mod iso20022_bridge;
 pub use iso20022_bridge::verify_iso_native_payment;
+mod blocking_lane;
 mod limits;
 mod mcp;
 #[cfg(feature = "telemetry")]
@@ -2803,6 +2804,9 @@ struct AppState {
     stream_admission: Arc<SocketAdmission>,
     queue: Arc<Queue>,
     pipeline_status_cache: Arc<PipelineStatusCache>,
+    /// The newest block's contract events, shared by all live contract-event streams.
+    #[cfg(feature = "app_api")]
+    live_contract_events: routing::LiveContractEvents,
     high_load_tx_threshold: usize,
     high_load_stream_tx_threshold: usize,
     high_load_subscription_tx_threshold: usize,
@@ -2812,6 +2816,8 @@ struct AppState {
     mcp_discovery_catalog: std::sync::OnceLock<mcp::DiscoveryCatalog>,
     mcp_dispatch_inflight: Arc<tokio::sync::Semaphore>,
     mcp_long_poll_inflight: Arc<tokio::sync::Semaphore>,
+    /// What each client address may hold of the long-poll dispatches.
+    mcp_long_poll_shares: shares::Shares,
     mcp_inflight_requests: Arc<mcp::McpInflightRegistry>,
     mcp_allowed_origins: Arc<Vec<HeaderValue>>,
     mcp_dispatch_router: McpDispatchRouterSlot,
@@ -3170,8 +3176,19 @@ struct PendingBlockStatus {
     observed_at: Instant,
     deferred: Option<PendingBlockDeferral>,
 }
+/// The signed transactions of one committed block with their fixed rejection classes.
+///
+/// It was taken from the authenticated native carrier of exactly this block, whose results are
+/// final, so a later status of the same block needs no second read of its history.
+#[derive(Debug)]
+struct ProjectedBlock {
+    block_hash: HashOf<BlockHeader>,
+    transactions: Vec<(HashOf<SignedTransaction>, Option<&'static str>)>,
+}
 #[derive(Debug)]
 struct PipelineStatusCache {
+    /// The block whose results were read last.
+    last_projected: parking_lot::Mutex<Option<ProjectedBlock>>,
     entries: DashMap<HashOf<SignedTransaction>, PipelineStatusEntry>,
     pending_blocks: DashMap<NonZeroU64, PendingBlockStatus>,
     entry_order: parking_lot::Mutex<VecDeque<(Instant, HashOf<SignedTransaction>)>>,
@@ -3201,6 +3218,7 @@ impl PipelineStatusCache {
     fn with_limits(capacity: usize, ttl: Duration) -> Self {
         let cap = capacity.max(1);
         Self {
+            last_projected: parking_lot::Mutex::new(None),
             entries: DashMap::new(),
             pending_blocks: DashMap::new(),
             entry_order: parking_lot::Mutex::new(VecDeque::new()),
@@ -3416,7 +3434,9 @@ impl PipelineStatusCache {
         // Reuse the event projection without copying rows or performing another history read.
         carrier
             .visit_network_transactions(expected_hash, |entrypoint, result| {
-                self.record_network_result(height, kind, observed_at, entrypoint, result);
+                if let Some(transaction) = Self::project_network_result(entrypoint, result) {
+                    self.record_network_result(height, kind, observed_at, transaction);
+                }
             })
             .map_err(|error| crate::canonical_history::query_attempt_error(error.into()))?;
         Self::decrement_live_count(&self.pending_count);
@@ -3424,27 +3444,54 @@ impl PipelineStatusCache {
         // Do not prune while holding the pending-map entry: pruning acquires that same map.
         Ok(())
     }
+    /// The signed transaction of one Network result with its fixed rejection class.
+    fn project_network_result(
+        entrypoint: &TransactionEntrypoint,
+        result: iroha_data_model::block::execution_output::TransactionResultRef<'_>,
+    ) -> Option<(HashOf<SignedTransaction>, Option<&'static str>)> {
+        let hash = signed_transaction_hash_for_entrypoint(entrypoint)?;
+        Some((hash, result.as_ref().err().map(pipeline_rejection_summary)))
+    }
     fn record_network_result(
         &self,
         height: NonZeroU64,
         kind: PipelineStatusKind,
         observed_at: Instant,
-        entrypoint: &TransactionEntrypoint,
-        result: iroha_data_model::block::execution_output::TransactionResultRef<'_>,
+        (hash, rejection): (HashOf<SignedTransaction>, Option<&'static str>),
     ) {
-        let (entry_kind, rejection) = match result.as_ref() {
-            Ok(_) => (kind, None),
-            Err(reason) => (
-                PipelineStatusKind::Rejected,
-                Some(pipeline_rejection_summary(reason)),
-            ),
+        let kind = if rejection.is_some() {
+            PipelineStatusKind::Rejected
+        } else {
+            kind
         };
-        if let Some(hash) = signed_transaction_hash_for_entrypoint(entrypoint) {
-            self.record_entry_inner(
-                hash,
-                PipelineStatusEntry::at_time(entry_kind, Some(height), rejection, observed_at),
-            );
+        self.record_entry_inner(
+            hash,
+            PipelineStatusEntry::at_time(kind, Some(height), rejection, observed_at),
+        );
+    }
+    /// Record another status of the block projected last, if `state` still has it committed.
+    fn record_projected_block(
+        &self,
+        height: NonZeroU64,
+        expected_hash: HashOf<BlockHeader>,
+        kind: PipelineStatusKind,
+        state: &CoreState,
+        now: Instant,
+    ) -> bool {
+        let projected = self.last_projected.lock();
+        let Some(block) = projected
+            .as_ref()
+            .filter(|block| block.block_hash == expected_hash)
+        else {
+            return false;
+        };
+        if state.committed_block_hash_at_height(height.get()) != Some(expected_hash) {
+            return false;
         }
+        for transaction in &block.transactions {
+            self.record_network_result(height, kind, now, *transaction);
+        }
+        true
     }
     fn prune_if_needed(&self, now: Instant) {
         let elapsed_secs = now.saturating_duration_since(self.start).as_secs().max(1);
@@ -3599,6 +3646,10 @@ impl PipelineStatusCache {
         let Some(height_nz) = NonZeroUsize::new(height_usize) else {
             return BlockRecordOutcome::MissingBlock;
         };
+        if self.record_projected_block(height, expected_hash, kind, state, now) {
+            return BlockRecordOutcome::Recorded;
+        }
+        let mut transactions = Vec::new();
         let work = routing::app_query_limits().max_fetch_size;
         let result = state
             .read_finalized_event_carrier(
@@ -3609,7 +3660,7 @@ impl PipelineStatusCache {
             .and_then(|carrier| {
                 carrier
                     .visit_network_transactions(expected_hash, |entrypoint, result| {
-                        self.record_network_result(height, kind, now, entrypoint, result)
+                        transactions.extend(Self::project_network_result(entrypoint, result));
                     })
                     .map_err(Into::into)
             });
@@ -3632,6 +3683,13 @@ impl PipelineStatusCache {
                 ) => BlockRecordOutcome::MissingBlock,
             };
         }
+        for transaction in &transactions {
+            self.record_network_result(height, kind, now, *transaction);
+        }
+        *self.last_projected.lock() = Some(ProjectedBlock {
+            block_hash: expected_hash,
+            transactions,
+        });
         BlockRecordOutcome::Recorded
     }
 }
@@ -3945,6 +4003,29 @@ fn process_pipeline_status_event(
         _ => {}
     }
 }
+fn pipeline_events(event: &EventBox) -> &[PipelineEventBox] {
+    match event {
+        EventBox::Pipeline(event) => std::slice::from_ref(event),
+        EventBox::PipelineBatch(events) => events,
+        _ => &[],
+    }
+}
+/// Whether projecting `event` reads a committed block.
+fn reads_block_history(event: &EventBox) -> bool {
+    pipeline_events(event).iter().any(|event| {
+        matches!(event, PipelineEventBox::Block(event)
+            if matches!(event.status, BlockStatus::Committed | BlockStatus::Applied))
+    })
+}
+fn process_pipeline_status_events(
+    cache: &PipelineStatusCache,
+    state: &CoreState,
+    event: &EventBox,
+) {
+    for event in pipeline_events(event) {
+        process_pipeline_status_event(cache, state, event);
+    }
+}
 fn start_pipeline_status_projection_worker(
     cache: Arc<PipelineStatusCache>,
     state: Arc<CoreState>,
@@ -3961,12 +4042,20 @@ fn start_pipeline_status_projection_worker(
                 event_result = receiver.recv() => event_result,
             };
             match event_result {
-                Ok(EventBox::Pipeline(event)) => {
-                    process_pipeline_status_event(&cache, &state, &event);
-                }
-                Ok(EventBox::PipelineBatch(events)) => {
-                    for event in &events {
-                        process_pipeline_status_event(&cache, &state, event);
+                Ok(event @ (EventBox::Pipeline(_) | EventBox::PipelineBatch(_))) => {
+                    if !reads_block_history(&event) {
+                        process_pipeline_status_events(&cache, &state, &event);
+                        continue;
+                    }
+                    // Reading and authenticating a block is synchronous disk and CPU work, which
+                    // must not hold a thread that serves connections.
+                    let (cache, state) = (Arc::clone(&cache), Arc::clone(&state));
+                    let projection = panic_recovery::spawn_blocking_recoverable(move || {
+                        process_pipeline_status_events(&cache, &state, &event);
+                    });
+                    if let Err(error) = panic_recovery::join_recoverable(projection).await {
+                        iroha_logger::error!(%error, "pipeline-status projection stopped");
+                        return ToriiCriticalWorkerExit::UnexpectedExit;
                     }
                 }
                 Ok(_) => {}
@@ -4584,25 +4673,25 @@ impl From<IpAddr> for PreAuthAddress {
 fn normalize_remote_addr(
     app: &AppState,
     req: &mut axum::http::Request<Body>,
-) -> Option<PreAuthAddress> {
+) -> Result<Option<PreAuthAddress>, limits::UnattributedForwardedFor> {
     use axum::{extract::ConnectInfo, http::header::HeaderName};
     let header = HeaderName::from_static(limits::REMOTE_ADDR_HEADER);
     let remote_ip = req
         .extensions()
         .get::<ConnectInfo<std::net::SocketAddr>>()
         .map(|connect| connect.0.ip());
-    let resolved = limits::ingress_remote_ip(req.headers(), remote_ip, &app.trusted_proxy_nets);
+    let resolved = limits::ingress_remote_ip(req.headers(), remote_ip, &app.trusted_proxy_nets)?;
     let peer = req.extensions_mut().remove::<PreAuthAddress>();
     let Some(ip) = resolved else {
         req.headers_mut().remove(header);
-        return None;
+        return Ok(None);
     };
     let client = peer
         .filter(|peer| peer.ip == ip)
         .unwrap_or_else(|| ip.into());
     // Replace every caller-supplied value. Never derive a rate key from a request header.
     req.headers_mut().insert(header, client.literal.clone());
-    Some(client)
+    Ok(Some(client))
 }
 const REQUEST_ID_HEADER: &str = "x-request-id";
 const MAX_REQUEST_ID_LENGTH: usize = 128;
@@ -4670,7 +4759,18 @@ async fn enforce_preauth(
 ) -> Result<axum::response::Response, Infallible> {
     // Normalize even internal dispatches before any bypass. Reuse the typed
     // address rather than parsing the header we just wrote.
-    let client = normalize_remote_addr(&app, &mut req);
+    let client = match normalize_remote_addr(&app, &mut req) {
+        Ok(client) => client,
+        Err(error) => {
+            let mut response = utils::respond_with_status_and_format(
+                StatusCode::BAD_REQUEST,
+                &(ErrorEnvelope::new("forwarded_for_invalid", error.to_string())),
+                early_rejection_response_format(req.headers()),
+            );
+            append_vary_accept(response.headers_mut());
+            return Ok(response);
+        }
+    };
     // MCP subrequests are in-process work admitted by the outer connection's
     // pre-auth guard. Counting them again lets one valid tool batch exhaust and
     // ban its own client/NAT address. This extension cannot cross an HTTP
@@ -5226,7 +5326,15 @@ async fn enforce_soracloud_signed_mutation_request(
         parts.headers.remove(header);
     }
     let body_limit = soracloud_signed_mutation_body_limit(&app);
-    let unverified = match read_unverified_body(&app, &parts.headers, body, body_limit).await {
+    let unverified = match read_unverified_body(
+        &app,
+        &parts.headers,
+        body,
+        body_limit,
+        app.app_api_routed_read_body_read_timeout,
+    )
+    .await
+    {
         Ok(unverified) => unverified,
         Err(UnverifiedBodyError::Read(BoundedBodyReadError::TooLarge)) => {
             return Ok(soracloud_body_limit_response(
@@ -8093,44 +8201,6 @@ async fn collect_bounded_body_with_deadline(
         })?;
     Ok(axum::http::Request::from_parts(parts, Body::from(bytes)))
 }
-async fn collect_proof_body_with_deadline(
-    request: axum::http::Request<Body>,
-    max_bytes: usize,
-    deadline: Duration,
-) -> Result<axum::http::Request<Body>, Response> {
-    collect_bounded_body_with_deadline(
-        request,
-        max_bytes,
-        deadline,
-        BoundedBodyReadMessages {
-            context: "proof request body",
-            too_large: "proof request body exceeds the configured byte limit",
-            protocol_error: "proof request body stream ended with a protocol error",
-            timeout: "proof request body was not completed before the absolute read deadline",
-        },
-    )
-    .await
-}
-#[cfg(feature = "app_api")]
-async fn collect_verified_source_body_with_deadline(
-    request: axum::http::Request<Body>,
-    max_bytes: usize,
-    deadline: Duration,
-) -> Result<axum::http::Request<Body>, Response> {
-    collect_bounded_body_with_deadline(
-        request,
-        max_bytes,
-        deadline,
-        BoundedBodyReadMessages {
-            context: "verified-source request body",
-            too_large: "verified-source request body exceeds the first-release byte limit",
-            protocol_error: "verified-source request body stream ended with a protocol error",
-            timeout:
-                "verified-source request body was not completed before the absolute read deadline",
-        },
-    )
-    .await
-}
 #[cfg(feature = "app_api")]
 #[derive(Clone)]
 struct VerifiedSourceCompileAdmission {
@@ -8161,6 +8231,8 @@ impl VerifiedSourceCompileAdmission {
 struct CanonicalAccountBodyAuthState {
     app: SharedAppState,
     max_body_bytes: usize,
+    /// How long the complete body may take to arrive.
+    body_read_timeout: Duration,
     missing_auth_code: &'static str,
     missing_auth_message: &'static str,
 }
@@ -8309,6 +8381,7 @@ async fn read_unverified_body(
     headers: &HeaderMap,
     mut body: Body,
     max_bytes: usize,
+    timeout: Duration,
 ) -> Result<UnverifiedBody, UnverifiedBodyError> {
     use http_body_util::BodyExt as _;
     let read = async {
@@ -8342,7 +8415,7 @@ async fn read_unverified_body(
             reservation: Some(reservation),
         })
     };
-    tokio::time::timeout(app.app_api_routed_read_body_read_timeout, read)
+    tokio::time::timeout(timeout, read)
         .await
         .unwrap_or(Err(UnverifiedBodyError::Read(
             BoundedBodyReadError::TimedOut,
@@ -8351,6 +8424,7 @@ async fn read_unverified_body(
 #[cfg(test)]
 mod unverified_body_tests {
     use super::*;
+    use crate::test_utils::HANG_LIMIT;
 
     #[tokio::test]
     async fn owned_frame_is_reused_but_charged_until_handoff() {
@@ -8358,9 +8432,10 @@ mod unverified_body_tests {
         let available = app.unverified_body_memory.available_bytes();
         let frame = vec![7_u8; 4096];
         let original = frame.as_ptr();
-        let read = read_unverified_body(&app, &HeaderMap::new(), Body::from(frame), 4096)
-            .await
-            .expect("exact-limit upload");
+        let read =
+            read_unverified_body(&app, &HeaderMap::new(), Body::from(frame), 4096, HANG_LIMIT)
+                .await
+                .expect("exact-limit upload");
         assert_eq!(read.bytes.as_ptr(), original);
         assert_eq!(app.unverified_body_shares.held(""), 4096);
         assert_eq!(
@@ -8387,12 +8462,12 @@ mod unverified_body_tests {
             ])
         };
         let stalled = Body::from_stream(frames().chain(futures::stream::pending()));
-        let mut read = Box::pin(read_unverified_body(&app, &headers, stalled, 5));
+        let mut read = Box::pin(read_unverified_body(&app, &headers, stalled, 5, HANG_LIMIT));
         assert!(futures::poll!(read.as_mut()).is_pending());
         assert_eq!(app.unverified_body_shares.held(""), 5);
         assert_eq!(app.unverified_body_memory.available_bytes(), 3);
         assert!(matches!(
-            read_unverified_body(&app, &headers, Body::from(vec![1_u8]), 5).await,
+            read_unverified_body(&app, &headers, Body::from(vec![1_u8]), 5, HANG_LIMIT).await,
             Err(UnverifiedBodyError::Capacity)
         ));
         assert_eq!(app.unverified_body_memory.available_bytes(), 3);
@@ -8400,7 +8475,7 @@ mod unverified_body_tests {
         assert_eq!(app.unverified_body_shares.held(""), 0);
         assert_eq!(app.unverified_body_memory.available_bytes(), 8);
         assert!(matches!(
-            read_unverified_body(&app, &headers, Body::from_stream(frames()), 4).await,
+            read_unverified_body(&app, &headers, Body::from_stream(frames()), 4, HANG_LIMIT).await,
             Err(UnverifiedBodyError::Read(BoundedBodyReadError::TooLarge))
         ));
         assert_eq!(app.unverified_body_shares.held(""), 0);
@@ -8567,7 +8642,15 @@ async fn enforce_canonical_account_body_authentication(
             reservation: None,
         }
     } else {
-        match read_unverified_body(&state.app, &parts.headers, body, state.max_body_bytes).await {
+        match read_unverified_body(
+            &state.app,
+            &parts.headers,
+            body,
+            state.max_body_bytes,
+            state.body_read_timeout,
+        )
+        .await
+        {
             Ok(body) => body,
             Err(error) => {
                 return unverified_body_error_response(&error, utils::current_response_format());
@@ -8639,7 +8722,15 @@ async fn enforce_optional_canonical_account_body_authentication(
             reservation: None,
         }
     } else {
-        match read_unverified_body(&state.app, &parts.headers, body, state.max_body_bytes).await {
+        match read_unverified_body(
+            &state.app,
+            &parts.headers,
+            body,
+            state.max_body_bytes,
+            state.app.app_api_routed_read_body_read_timeout,
+        )
+        .await
+        {
             Ok(body) => body,
             Err(error) => {
                 return unverified_body_error_response(&error, utils::current_response_format());
@@ -8695,34 +8786,21 @@ async fn enforce_optional_canonical_account_body_authentication(
     install_canonical_account_private_cache_headers(&mut response);
     response
 }
+/// Admit one authenticated proof request.
+///
+/// Authentication runs first and hands over a complete body, so nobody can hold one of these few
+/// slots without an account or while a body is still arriving.
 async fn proof_body_admission_middleware(
-    State(admission): State<ProofBodyAdmissionState>,
-    request: axum::http::Request<Body>,
+    State(app): State<SharedAppState>,
+    mut request: axum::http::Request<Body>,
     next: Next,
 ) -> Response {
-    let app = &admission.app;
-    let permit = match app.proof_body_inflight.clone().try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => {
-            return Error::ProofRateLimited {
-                endpoint: "proof request body admission",
-                retry_after_secs: app.proof_limits.retry_after.as_secs().max(1),
-            }
-            .into_response();
+    let Ok(permit) = app.proof_body_inflight.clone().try_acquire_owned() else {
+        return Error::ProofRateLimited {
+            endpoint: "proof request body admission",
+            retry_after_secs: app.proof_limits.retry_after.as_secs().max(1),
         }
-    };
-    let mut request = match collect_proof_body_with_deadline(
-        request,
-        admission.max_body_bytes,
-        app.proof_limits.body_read_timeout,
-    )
-    .await
-    {
-        Ok(request) => request,
-        Err(response) => {
-            drop(permit);
-            return response;
-        }
+        .into_response();
     };
     let lease = ProofBodyAdmissionLease::new(permit);
     request.extensions_mut().insert(lease.clone());
@@ -8745,71 +8823,28 @@ impl ProofBodyAdmissionLease {
         }
     }
 }
-#[derive(Clone)]
-struct ProofBodyAdmissionState {
-    app: SharedAppState,
-    /// Exact route cap used before authentication buffers the retained body.
-    max_body_bytes: usize,
-}
-impl ProofBodyAdmissionState {
-    fn new(app: SharedAppState, max_body_bytes: usize) -> Self {
-        Self {
-            app,
-            max_body_bytes,
-        }
-    }
-}
+/// Hand one compiler slot to an authenticated request with a complete body.
 #[cfg(feature = "app_api")]
 async fn verified_source_body_admission_middleware(
     State(app): State<SharedAppState>,
-    request: axum::http::Request<Body>,
+    mut request: axum::http::Request<Body>,
     next: Next,
 ) -> Response {
-    let permit = match app
+    let Ok(permit) = app
         .verified_source_compile_inflight
         .clone()
         .try_acquire_owned()
-    {
-        Ok(permit) => permit,
-        Err(_) => {
-            return Error::AppServiceUnavailable {
-                code: "verified_source_compile_saturated",
-                message: "verified-source compiler capacity is unavailable; retry later".to_owned(),
-            }
-            .into_response();
+    else {
+        return Error::AppServiceUnavailable {
+            code: "verified_source_compile_saturated",
+            message: "verified-source compiler capacity is unavailable; retry later".to_owned(),
         }
+        .into_response();
     };
-    let request = match collect_verified_source_body_with_deadline(
-        request,
-        contract_sources::VERIFIED_SOURCE_SUBMISSION_MAX_HTTP_BODY_BYTES_V1,
-        app.verified_source_body_read_timeout,
-    )
-    .await
-    {
-        Ok(mut request) => {
-            request
-                .extensions_mut()
-                .insert(VerifiedSourceCompileAdmission::new(permit));
-            request
-        }
-        Err(response) => return response,
-    };
+    request
+        .extensions_mut()
+        .insert(VerifiedSourceCompileAdmission::new(permit));
     next.run(request).await
-}
-#[cfg(test)]
-fn proof_post_router_with_body_limits(
-    router: Router<SharedAppState>,
-    state: SharedAppState,
-) -> Router<SharedAppState> {
-    let max_body_bytes = state.proof_limits.max_body_bytes;
-    let body_limit = DefaultBodyLimit::max(max_body_bytes);
-    let admission = axum::middleware::from_fn_with_state(
-        ProofBodyAdmissionState::new(state, max_body_bytes),
-        proof_body_admission_middleware,
-    );
-    // The admission middleware is outermost, so aggregate capacity is acquired
-    // before Axum buffers/extracts each request body.
-    router.layer(body_limit).layer(admission)
 }
 fn enforce_proof_body_limit(app: &AppState, len: usize, hint: &'static str) -> Result<(), Error> {
     let max = app.proof_limits.max_body_bytes;
@@ -9379,10 +9414,22 @@ struct InternalAccountReadResponse {
     /// (`specs/account_id_commitment.md` section 7.1).
     controller: iroha_torii_shared::AccountControllerRead,
 }
+/// Whether a request comes from a transport source trusted for internal reads.
+///
+/// A forwarding header from a peer that is not a configured proxy means that the peer relays for
+/// somebody else, such as a reverse proxy on this host. Its own address then says nothing about
+/// the caller.
 #[cfg(feature = "app_api")]
 fn trusted_internal_read_source(app: &AppState, headers: &HeaderMap, remote_ip: IpAddr) -> bool {
-    limits::ingress_remote_ip(headers, Some(remote_ip), &app.trusted_proxy_nets).is_some_and(
-        |effective_ip| limits::cidr_contains(&app.internal_api_trusted_nets, effective_ip),
+    if headers.contains_key(limits::FORWARDED_FOR_HEADER)
+        && !limits::cidr_contains(&app.trusted_proxy_nets, remote_ip)
+    {
+        return false;
+    }
+    matches!(
+        limits::ingress_remote_ip(headers, Some(remote_ip), &app.trusted_proxy_nets),
+        Ok(Some(effective_ip))
+            if limits::cidr_contains(&app.internal_api_trusted_nets, effective_ip)
     )
 }
 #[cfg(feature = "app_api")]
@@ -10808,8 +10855,17 @@ async fn handler_accounts_faucet_policy(
 #[axum::debug_handler]
 async fn handler_accounts_faucet_puzzle(
     State(app): State<SharedAppState>,
+    headers: axum::http::HeaderMap,
+    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
 ) -> Result<impl IntoResponse, Error> {
-    routing::handle_v1_accounts_faucet_puzzle(app.clone()).await
+    check_access(
+        &app,
+        &headers,
+        Some(remote.ip()),
+        "v1/accounts/faucet/puzzle",
+    )
+    .await?;
+    routing::handle_v1_accounts_faucet_puzzle(app).await
 }
 #[cfg(feature = "app_api")]
 #[axum::debug_handler]
@@ -10821,14 +10877,12 @@ async fn handler_accounts_faucet_prepare(
 ) -> Result<impl IntoResponse, Error> {
     let remote_ip = remote.ip();
     if !limits::is_allowed_by_cidr(&headers, Some(remote_ip), &app.api_rate_limit_bypass_nets) {
-        let enforce =
-            app.fee_policy.is_enabled() || app.queue.active_len() >= app.high_load_tx_threshold;
-        check_access_enforced(
+        // A wrong answer costs the node as much as a right one, so the rate applies at any load.
+        check_access(
             &app,
             &headers,
             Some(remote_ip),
             routing::ENDPOINT_ACCOUNTS_FAUCET_PREPARE.trim_start_matches('/'),
-            enforce,
         )
         .await?;
     }
@@ -13728,14 +13782,14 @@ mod consensus_readiness_wait_tests {
     async fn readiness_wait_keeps_async_runtime_responsive_during_native_probe() {
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::test_utils::HOLD_LIMIT;
         let waiting = tokio::spawn(wait_for_consensus_readiness(deadline, move |deadline| {
             entered_tx.send(()).unwrap();
             release_rx
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .is_ok()
         }));
-        tokio::time::timeout(Duration::from_secs(1), entered_rx)
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, entered_rx)
             .await
             .unwrap()
             .unwrap();
@@ -13748,7 +13802,10 @@ mod consensus_readiness_wait_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn readiness_wait_preserves_native_negative_result_and_expired_deadline() {
         assert!(
-            !wait_for_consensus_readiness(Instant::now() + Duration::from_secs(1), |_| false).await
+            !wait_for_consensus_readiness(Instant::now() + crate::test_utils::HANG_LIMIT, |_| {
+                false
+            })
+            .await
         );
         assert!(
             !wait_for_consensus_readiness(Instant::now(), |_| {
@@ -19019,6 +19076,7 @@ async fn execute_incoming_torii_signed_query_route_scan(
         app.signed_query_admission.as_ref(),
         request_decode_limits,
         ProxySignedQueryReplayScope::RouteScanDeferred,
+        &app.state,
     ) {
         Ok(request) => request,
         Err(response) => return hold_query_fanout_memory_in_response_body(response, permit),
@@ -19075,6 +19133,7 @@ async fn execute_incoming_torii_signed_query_route_scan(
         &request,
         routing_decision,
         app.signed_query_admission.as_ref(),
+        &app.state,
     ) {
         return hold_query_fanout_memory_in_response_body(error.into_response(), permit);
     }
@@ -19456,6 +19515,7 @@ async fn execute_torii_signed_query_fanout_proxy_request(
         app.signed_query_admission.as_ref(),
         request_decode_limits,
         ProxySignedQueryReplayScope::Client,
+        &app.state,
     ) {
         Ok(request) => request,
         Err(response) => return hold_query_fanout_memory_in_response_body(response, permit),
@@ -22967,6 +23027,7 @@ async fn execute_incoming_torii_proxy_request_with_admission_inner(
                     app.signed_query_admission.as_ref(),
                     limits,
                     ProxySignedQueryReplayScope::Client,
+                    &app.state,
                 )
             }) {
             Ok(verified_query) => {
@@ -25114,13 +25175,10 @@ async fn handler_contracts_events_sse(
         "v1/contracts/events/sse",
     )
     .await?;
-    Ok(routing::handle_v1_contracts_events_sse(
-        &(app.events),
-        app.state.clone(),
-        visibility,
-        AxQuery(params),
+    Ok(
+        routing::handle_v1_contracts_events_sse(Arc::clone(&app), visibility, AxQuery(params))
+            .into_response(),
     )
-    .into_response())
 }
 #[cfg(feature = "app_api")]
 async fn handler_account_history_sse(
@@ -29878,11 +29936,9 @@ async fn handler_post_transaction(
     State(app): State<SharedAppState>,
     headers: axum::http::HeaderMap,
     accept: Option<crate::utils::extractors::ExtractAccept>,
-    crate::utils::extractors::JsonOrNoritoVersioned(transaction): crate::utils::extractors::JsonOrNoritoVersioned<
-        SignedTransaction,
-    >,
+    transaction: crate::utils::extractors::SubmittedTransaction,
 ) -> Result<Response, Error> {
-    submit_signed_transaction_for_ingress(app, headers, accept, transaction).await
+    admit_signed_transaction_for_ingress(app, headers, accept, transaction).await
 }
 
 fn transaction_rate_limit_error() -> Error {
@@ -30002,7 +30058,7 @@ pub(crate) async fn submit_signed_transaction_for_ingress(
     accept: Option<crate::utils::extractors::ExtractAccept>,
     transaction: SignedTransaction,
 ) -> Result<Response, Error> {
-    admit_signed_transaction_for_ingress(app, headers, accept, transaction).await
+    admit_signed_transaction_for_ingress(app, headers, accept, transaction.into()).await
 }
 fn unsupported_transaction_admission(message: &str) -> Error {
     Error::AppQueryValidation {
@@ -30024,8 +30080,9 @@ async fn admit_signed_transaction_for_ingress(
     app: SharedAppState,
     headers: axum::http::HeaderMap,
     accept: Option<crate::utils::extractors::ExtractAccept>,
-    transaction: SignedTransaction,
+    transaction: crate::utils::extractors::SubmittedTransaction,
 ) -> Result<Response, Error> {
+    use crate::utils::extractors::SubmittedTransaction;
     let format = match crate::utils::negotiate_response_format(accept.as_ref().map(|v| &v.0)) {
         Ok(format) => format,
         Err(resp) => return Ok(resp),
@@ -30041,6 +30098,16 @@ async fn admit_signed_transaction_for_ingress(
         compute_permit,
         "transaction_admission_worker_failed",
         move || {
+            let transaction = match transaction {
+                // Admission consumes the very value that was decoded from the caller's bytes.
+                SubmittedTransaction::Canonical(decoded) => {
+                    let accepted_tx = routing::accept_decoded_signed_transaction_for_ingress(
+                        &state, *decoded, &telemetry,
+                    )?;
+                    return prepare_fresh_transaction_ingress(&worker_app, accepted_tx);
+                }
+                SubmittedTransaction::Value(transaction) => transaction,
+            };
             let transaction_bytes =
                 <SignedTransaction as iroha_version::codec::EncodeVersioned>::encode_versioned(
                     &transaction,
@@ -30050,7 +30117,7 @@ async fn admit_signed_transaction_for_ingress(
             // decode or an admission that changed the transaction is found by comparing
             // values over the whole envelope (signature, payload, multisig signatures and
             // witness): this handler takes no hash of the submission.
-            if decoded.signed() != &transaction {
+            if decoded.signed() != transaction.as_ref() {
                 return Err(Error::AppServiceUnavailable {
                     code: "transaction_identity_changed",
                     message: "canonical transaction decoding changed the signed transaction"
@@ -30061,7 +30128,7 @@ async fn admit_signed_transaction_for_ingress(
             let accepted_tx = routing::accept_decoded_signed_transaction_for_ingress(
                 &state, decoded, &telemetry,
             )?;
-            if accepted_tx.external() != Some(&transaction) {
+            if accepted_tx.external() != Some(transaction.as_ref()) {
                 return Err(Error::AppServiceUnavailable {
                     code: "transaction_identity_changed",
                     message: "transaction admission changed the caller-signed transaction identity"
@@ -30979,8 +31046,11 @@ async fn handler_signed_query_admitted(
     // construction remain charged to the ingress reservation that admitted
     // the body. They must not borrow fanout's larger D/E limits before a
     // promotion succeeds.
-    let verified_query =
-        routing::verify_signed_query_request(query_request, app.signed_query_admission.as_ref())?;
+    let verified_query = routing::verify_signed_query_request(
+        query_request,
+        app.signed_query_admission.as_ref(),
+        &app.state,
+    )?;
     let query_scope = match signed_query_scope_for_app_bounded(
         app.as_ref(),
         &verified_query,
@@ -31138,7 +31208,9 @@ impl ConnectWsPermitHandoff {
 }
 #[cfg(feature = "connect")]
 #[derive(Clone, Copy)]
-struct ConnectSessionCreateAdmitted;
+struct ConnectSessionCreateAdmitted {
+    client: IpAddr,
+}
 #[cfg(feature = "connect")]
 async fn enforce_connect_enabled_request(
     State(app): State<SharedAppState>,
@@ -31166,7 +31238,8 @@ async fn enforce_connect_session_create_admission(
     if let Err((status, message)) = app.connect_bus.pre_session_create(remote_ip).await {
         return connect_session_rejection_response(status, "connect_session_rate_limited", message);
     }
-    req.extensions_mut().insert(ConnectSessionCreateAdmitted);
+    req.extensions_mut()
+        .insert(ConnectSessionCreateAdmitted { client: remote_ip });
     next.run(req).await
 }
 #[cfg(feature = "connect")]
@@ -31328,7 +31401,7 @@ fn connect_session_rejection_response(
 #[cfg(feature = "connect")]
 async fn handler_connect_session(
     State(app): State<SharedAppState>,
-    Extension(_admitted): Extension<ConnectSessionCreateAdmitted>,
+    Extension(admitted): Extension<ConnectSessionCreateAdmitted>,
     NoritoJson(req): NoritoJson<routing::ConnectSessionRequest>,
 ) -> Result<Response> {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
@@ -31360,6 +31433,7 @@ async fn handler_connect_session(
         .connect_bus
         .clone()
         .register_tokens(
+            admitted.client,
             sid,
             app_pk,
             nonce,
@@ -35301,6 +35375,7 @@ const LEDGER_HEADER_PAGE_CAP: u64 = 512;
 async fn handler_ledger_headers(
     State(app): State<SharedAppState>,
     crate::NoritoQuery(window): crate::NoritoQuery<routing::HistoryWindowQuery>,
+    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Error> {
     let accept = headers.get(axum::http::header::ACCEPT);
@@ -35308,6 +35383,38 @@ async fn handler_ledger_headers(
         Ok(fmt) => fmt,
         Err(resp) => return Ok(resp),
     };
+    check_access(&app, &headers, Some(remote.ip()), "v1/ledger/headers").await?;
+    let admission = acquire_query_admission(&app, true).await?;
+    let worker_app = Arc::clone(&app);
+    let headers =
+        routing::run_admitted_blocking(admission, "ledger header page worker failed", move || {
+            read_ledger_headers(&worker_app, &window)
+        })
+        .await?;
+    let response = match format {
+        ResponseFormat::Norito => NoritoBody(headers).into_response(),
+        ResponseFormat::Json => {
+            let body = norito::json::to_json_pretty(&headers).map_err(|err| {
+                Error::Query(iroha_data_model::ValidationFail::InternalError(
+                    err.to_string(),
+                ))
+            })?;
+            let mut resp = Response::new(Body::from(body));
+            resp.headers_mut().insert(
+                axum::http::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            resp
+        }
+    };
+    Ok(routing::with_history_start(&app.state, response))
+}
+/// Read one page of headers, newest first. A page can decode [`LEDGER_HEADER_PAGE_CAP`] complete
+/// blocks, so this runs on a blocking worker.
+fn read_ledger_headers(
+    app: &AppState,
+    window: &routing::HistoryWindowQuery,
+) -> Result<Vec<BlockHeader>, Error> {
     let state_view = app.state.view();
     let current_height = u64::try_from(state_view.height()).unwrap_or(u64::MAX);
     let start_height = match window.from {
@@ -35356,24 +35463,7 @@ async fn handler_ledger_headers(
         }
         height -= 1;
     }
-    drop(state_view);
-    let response = match format {
-        ResponseFormat::Norito => NoritoBody(headers).into_response(),
-        ResponseFormat::Json => {
-            let body = norito::json::to_json_pretty(&headers).map_err(|err| {
-                Error::Query(iroha_data_model::ValidationFail::InternalError(
-                    err.to_string(),
-                ))
-            })?;
-            let mut resp = Response::new(Body::from(body));
-            resp.headers_mut().insert(
-                axum::http::header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            );
-            resp
-        }
-    };
-    Ok(routing::with_history_start(&app.state, response))
+    Ok(headers)
 }
 fn finalized_block_wire_internal_error(message: impl Into<String>) -> Error {
     Error::Query(iroha_data_model::ValidationFail::InternalError(
@@ -43464,12 +43554,17 @@ ingress,
             ),
             queue: self.queue.clone(),
             pipeline_status_cache: self.pipeline_status_cache.clone(),
+            #[cfg(feature = "app_api")]
+            live_contract_events: routing::LiveContractEvents::default(),
             mcp: self.mcp.clone(),
             mcp_rate_limiter: self.mcp_rate_limiter.clone(),
             mcp_tools: mcp_tools.clone(),
             mcp_discovery_catalog: std::sync::OnceLock::new(),
             mcp_dispatch_inflight,
             mcp_long_poll_inflight,
+            mcp_long_poll_shares: shares::Shares::new(mcp::long_poll_share(
+                mcp_long_poll_dispatches,
+            )),
             mcp_inflight_requests,
             mcp_allowed_origins,
             mcp_dispatch_router: McpDispatchRouterSlot::default(),

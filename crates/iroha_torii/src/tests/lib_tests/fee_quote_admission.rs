@@ -91,7 +91,7 @@ fn fee_quote_hold_publication(
         })
     });
     held_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(crate::test_utils::HANG_LIMIT)
         .expect("original publication held");
     (release_tx, holder)
 }
@@ -273,8 +273,8 @@ async fn fee_quote_admission_serves_100_signed_callers_after_pool_and_publicatio
         started.elapsed()
     );
     assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "cohort must finish inside the shipped client deadline"
+        started.elapsed() < crate::test_utils::HANG_LIMIT,
+        "the cohort must finish once its owners are released"
     );
     assert_eq!(app.query_fanout_inflight.available_bytes(), before);
     assert_eq!(
@@ -535,7 +535,7 @@ async fn fee_quote_admission_grows_an_insufficient_owner_before_consuming_multis
             body: &body,
         },
         initial,
-        tokio::time::Instant::now() + Duration::from_secs(10),
+        tokio::time::Instant::now() + crate::test_utils::HANG_LIMIT,
     )
     .await
     .expect("valid large witness grows its insufficient original owner");

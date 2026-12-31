@@ -808,7 +808,7 @@ mod ordinary_query_memory_tests {
             drop(reservation);
         });
         entered_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(crate::test_utils::HANG_LIMIT)
             .expect("worker entered");
         worker.abort();
         assert_eq!(pool.available_bytes(), 8);

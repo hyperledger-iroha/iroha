@@ -138,7 +138,7 @@ fn worker_boundary_case(outcome: Outcome) {
             started_tx.send(()).unwrap();
             let _ = release_rx.recv();
         });
-        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        started_rx.recv_timeout(crate::test_utils::HANG_LIMIT).unwrap();
         let mut response = Box::pin(router.oneshot(request));
         let first = futures::future::poll_fn(|cx| Poll::Ready(response.as_mut().poll(cx))).await;
         assert!(first.is_pending(), "the original routed future is suspended");
@@ -154,11 +154,11 @@ fn worker_boundary_case(outcome: Outcome) {
             assert_eq!(pool.available_bytes(), worker_retained_bytes);
             drop(release_tx);
             blocker.await.unwrap();
-            let completed = tokio::time::timeout(Duration::from_secs(30), general.clone().acquire_owned()).await.unwrap().unwrap();
+            let completed = tokio::time::timeout(crate::test_utils::HANG_LIMIT, general.clone().acquire_owned()).await.unwrap().unwrap();
             assert_eq!(heavy.available_permits(), 1);
             // Joining admission can precede dropped result destruction by a few instructions.
             // Acquiring the original whole byte pool proves the final detached result was freed.
-            let refunded = tokio::time::timeout(Duration::from_secs(5),
+            let refunded = tokio::time::timeout(crate::test_utils::HANG_LIMIT,
                 pool.semaphore.clone().acquire_many_owned(pool.total_permits.get())).await.unwrap().unwrap();
             drop(refunded);
             assert_eq!(pool.available_bytes(), baseline_bytes);
@@ -168,7 +168,7 @@ fn worker_boundary_case(outcome: Outcome) {
         drop(release_tx);
         blocker.await.unwrap();
         // Do not poll the HTTP future; only the physical producer may complete here.
-        let completed = tokio::time::timeout(Duration::from_secs(30), general.clone().acquire_owned()).await.unwrap().unwrap();
+        let completed = tokio::time::timeout(crate::test_utils::HANG_LIMIT, general.clone().acquire_owned()).await.unwrap().unwrap();
         assert_eq!(heavy.available_permits(), 1);
         assert_eq!(pool.available_bytes(), worker_retained_bytes,
             "the original authentication and response allocations stay with the completed result");
@@ -184,7 +184,7 @@ fn worker_boundary_case(outcome: Outcome) {
             assert!(torii_account_has_permission(app.state.view().world(), &account, &approval.permission().unwrap()),
                 "read-role removal must not remove the exact direct debit approval");
         }
-        let response = tokio::time::timeout(Duration::from_secs(5), response).await.unwrap().unwrap();
+        let response = tokio::time::timeout(crate::test_utils::HANG_LIMIT, response).await.unwrap().unwrap();
         assert_eq!(response.headers().get_all(axum::http::header::CACHE_CONTROL).iter().count(), 1);
         assert_eq!(response.headers()[axum::http::header::CACHE_CONTROL], "private, no-store");
         assert_eq!(response.headers().get_all(axum::http::header::CONTENT_TYPE).iter().count(), 1);

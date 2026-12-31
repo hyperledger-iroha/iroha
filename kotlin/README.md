@@ -68,8 +68,9 @@ exact Norito bytes Torii sent: `getEconomicFacilityWireV1`,
 `getEconomicParticipationWireV1` and `getOwnEconomicParticipationWireV1`. Each
 ID is 64 lowercase hexadecimal digits and a response is at most 32 KiB. Before
 completing, the client checks the record type, checksum, network and requested
-IDs, and the signing account for the own participation read. Keep that last
-record private. Absence and withholding are part of the
+IDs, and the signing account for the facility read and the own participation
+read. Keep these two records private. The facility record says how much income
+the facility holds for that account. Absence and withholding are part of the
 [record](../crates/iroha_data_model/src/governance/economics/reads.rs). The
 reads do not follow redirects or retry, and a successful read establishes no
 financial authority.

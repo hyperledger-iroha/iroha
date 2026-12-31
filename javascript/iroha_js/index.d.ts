@@ -12003,7 +12003,7 @@ export declare class ToriiClient {
   listCourtDisputesV1(
     options: GovernancePageOptionsV1 & { status?: "DISPUTED" | "RESOLVED" },
   ): Promise<CourtDocketPageV1>;
-  /** Original FacilityReadV1 Norito bytes. All economic IDs use 64 lowercase hex digits. */
+  /** Private FacilityReadV1 Norito bytes including the signer's claimable balance. All economic IDs use 64 lowercase hex digits. */
   getEconomicFacilityWireV1(facilityId: string, options: RequiredCanonicalRequestOptions): Promise<Buffer>;
   /** Original MandateReadV1 Norito bytes for a retained mandate digest. */
   getEconomicMandateWireV1(mandateId: string, options: RequiredCanonicalRequestOptions): Promise<Buffer>;

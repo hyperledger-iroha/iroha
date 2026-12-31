@@ -1092,6 +1092,13 @@ pub fn effective_remote_ip(headers: &HeaderMap, remote: Option<IpAddr>) -> Optio
         .and_then(|value| value.parse().ok())
         .or(remote)
 }
+/// A trusted proxy forwarded a chain that does not identify the client.
+///
+/// Substituting the proxy's own address would give the client every privilege that policy grants
+/// to the proxy host, so callers must refuse the request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("the X-Forwarded-For chain of a trusted proxy does not identify the client")]
+pub struct UnattributedForwardedFor;
 /// The addresses of one IPv6 client share these leading bits.
 const POLICY_IPV6_PREFIX_MASK: u128 = u128::MAX << 64;
 /// The client that a per-address limit counts for the address `ip`.
@@ -1112,51 +1119,48 @@ pub fn policy_ip(ip: IpAddr) -> IpAddr {
 /// Resolve the remote IP that ingress middleware should inject.
 ///
 /// If the transport peer belongs to a configured trusted proxy CIDR, the `X-Forwarded-For` chain is
-/// evaluated from right to left and the first untrusted address is used as the client IP. This
-/// remains safe when a proxy appends to a client-supplied chain: the proxy-observed client address
-/// is encountered before any attacker-selected prefix. Malformed or oversized chains fail closed to
-/// the accepted transport peer.
+/// walked from right to left and the first untrusted address is the client IP. The walk stops
+/// there, so a chain that a client supplied and the proxy appended to is never parsed. A chain
+/// whose addresses are all trusted resolves to its first address, and a missing chain to the proxy
+/// itself. IPv4-mapped IPv6 addresses resolve to their IPv4 address.
 ///
 /// The internal [`REMOTE_ADDR_HEADER`] is deliberately ignored here. Ingress
 /// middleware writes that header only after this function returns, so accepting
 /// it as input would let clients behind a trusted proxy spoof their policy IP.
+///
+/// # Errors
+/// Returns [`UnattributedForwardedFor`] when the walk meets a malformed address, or more than 32
+/// hops, before it reaches an untrusted address.
 pub fn ingress_remote_ip(
     headers: &HeaderMap,
     remote: Option<IpAddr>,
     trusted_proxies: &[IpNet],
-) -> Option<IpAddr> {
-    let remote_ip = remote?;
-    if !cidr_contains(trusted_proxies, remote_ip) {
-        return Some(remote_ip);
-    }
-    let Some(forwarded) = parse_forwarded_for_chain(headers) else {
-        return Some(remote_ip);
+) -> Result<Option<IpAddr>, UnattributedForwardedFor> {
+    let Some(remote_ip) = remote.map(|ip| ip.to_canonical()) else {
+        return Ok(None);
     };
-    Some(
-        forwarded
-            .iter()
-            .rev()
-            .copied()
-            .find(|ip| !cidr_contains(trusted_proxies, *ip))
-            .unwrap_or_else(|| forwarded[0]),
-    )
-}
-fn parse_forwarded_for_chain(headers: &HeaderMap) -> Option<Vec<IpAddr>> {
-    let mut addresses = Vec::new();
-    for value in &headers.get_all(FORWARDED_FOR_HEADER) {
-        let value = value.to_str().ok()?;
-        for component in value.split(',') {
-            if addresses.len() == MAX_FORWARDED_FOR_HOPS {
-                return None;
+    if !cidr_contains(trusted_proxies, remote_ip) {
+        return Ok(Some(remote_ip));
+    }
+    let mut client = remote_ip;
+    let mut hops = 0;
+    for value in headers.get_all(FORWARDED_FOR_HEADER).iter().rev() {
+        for component in value.as_bytes().rsplit(|byte| *byte == b',') {
+            if hops == MAX_FORWARDED_FOR_HOPS {
+                return Err(UnattributedForwardedFor);
             }
-            let component = component.trim();
-            if component.is_empty() {
-                return None;
+            hops += 1;
+            client = std::str::from_utf8(component)
+                .ok()
+                .and_then(|text| text.trim().parse::<IpAddr>().ok())
+                .ok_or(UnattributedForwardedFor)?
+                .to_canonical();
+            if !cidr_contains(trusted_proxies, client) {
+                return Ok(Some(client));
             }
-            addresses.push(component.parse().ok()?);
         }
     }
-    (!addresses.is_empty()).then_some(addresses)
+    Ok(Some(client))
 }
 /// Derive a rate-limit key from an authenticated principal and optional request metadata:
 /// - Prefer the supplied digest-derived API-token principal
@@ -1272,8 +1276,10 @@ pub fn parse_cidr(s: &str) -> Option<IpNet> {
 pub fn parse_cidrs(list: &[String]) -> Vec<IpNet> {
     list.iter().filter_map(|s| parse_cidr(s)).collect()
 }
+/// Whether `ip` belongs to one of `nets`. An IPv4-mapped IPv6 address belongs where its IPv4
+/// address does.
 pub fn cidr_contains(nets: &[IpNet], ip: IpAddr) -> bool {
-    match ip {
+    match ip.to_canonical() {
         IpAddr::V4(v4) => {
             let x = u32::from(v4);
             nets.iter().any(|n| match &n.kind {
@@ -1903,7 +1909,7 @@ mod tests {
             scope.spawn(move || {
                 let _guard = shard.lock();
                 ready.send(()).unwrap();
-                let _ = resume.recv_timeout(Duration::from_secs(10));
+                let _ = resume.recv_timeout(crate::test_utils::HOLD_LIMIT);
             });
             held.recv().unwrap();
             let cx = &mut std::task::Context::from_waker(std::task::Waker::noop());
@@ -2396,7 +2402,7 @@ mod tests {
             }));
         }
         start.wait().await;
-        let successes = tokio::time::timeout(Duration::from_secs(5), async move {
+        let successes = tokio::time::timeout(crate::test_utils::HANG_LIMIT, async move {
             let mut successes = 0;
             for handle in handles {
                 if handle.await.expect("limiter task should finish") {
@@ -2596,7 +2602,7 @@ mod tests {
             committed.commit();
         });
         start.wait().await;
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
             drop_task.await.expect("refund task should finish");
             commit_task.await.expect("commit task should finish");
         })
@@ -3395,7 +3401,11 @@ mod tests {
             REMOTE_ADDR_HEADER,
             "2001:db8::42".parse().expect("valid header value"),
         );
-        assert_eq!(key_from_headers(&headers, None, None, None), "2001:db8::");
+        assert_eq!(
+            key_from_headers(&headers, None, None, None),
+            "2001:db8::",
+            "the addresses of one IPv6 host share a bucket"
+        );
     }
     #[test]
     fn key_from_headers_prefers_injected_header() {
@@ -3411,24 +3421,48 @@ mod tests {
             "203.0.113.55"
         );
     }
+    fn resolve_forwarded(
+        peer: &str,
+        chain: &[&str],
+    ) -> Result<Option<IpAddr>, UnattributedForwardedFor> {
+        let mut headers = HeaderMap::new();
+        for value in chain {
+            headers.append(FORWARDED_FOR_HEADER, value.parse().unwrap());
+        }
+        let trusted = parse_cidrs(&["127.0.0.0/8".into(), "10.0.0.7/32".into()]);
+        ingress_remote_ip(&headers, Some(peer.parse().unwrap()), &trusted)
+    }
+    fn client(ip: &str) -> Result<Option<IpAddr>, UnattributedForwardedFor> {
+        Ok(Some(ip.parse().unwrap()))
+    }
     #[test]
     fn ingress_remote_ip_uses_trusted_forwarded_for_chain() {
-        let mut headers = HeaderMap::new();
-        headers.insert(FORWARDED_FOR_HEADER, "203.0.113.55".parse().unwrap());
-        let trusted = parse_cidrs(&["127.0.0.0/8".into()]);
         assert_eq!(
-            ingress_remote_ip(&headers, Some("127.0.0.1".parse().unwrap()), &trusted),
-            Some("203.0.113.55".parse().unwrap())
+            resolve_forwarded("127.0.0.1", &["203.0.113.55"]),
+            client("203.0.113.55")
         );
+        assert_eq!(
+            resolve_forwarded("127.0.0.1", &["203.0.113.55", "10.0.0.7, 127.0.0.2"]),
+            client("203.0.113.55"),
+            "trusted hops are skipped across header lines"
+        );
+        assert_eq!(
+            resolve_forwarded("127.0.0.1", &["10.0.0.7, 127.0.0.2"]),
+            client("10.0.0.7"),
+            "a chain of trusted hosts starts at its first address"
+        );
+        assert_eq!(resolve_forwarded("127.0.0.1", &[]), client("127.0.0.1"));
+        assert_eq!(ingress_remote_ip(&HeaderMap::new(), None, &[]), Ok(None));
     }
     #[test]
     fn ingress_remote_ip_ignores_forwarded_header_from_untrusted_peer() {
-        let mut headers = HeaderMap::new();
-        headers.insert(FORWARDED_FOR_HEADER, "203.0.113.55".parse().unwrap());
-        let trusted = parse_cidrs(&["127.0.0.0/8".into()]);
         assert_eq!(
-            ingress_remote_ip(&headers, Some("198.51.100.10".parse().unwrap()), &trusted),
-            Some("198.51.100.10".parse().unwrap())
+            resolve_forwarded("198.51.100.10", &["203.0.113.55"]),
+            client("198.51.100.10")
+        );
+        assert_eq!(
+            resolve_forwarded("198.51.100.10", &["not-an-ip"]),
+            client("198.51.100.10")
         );
     }
     #[test]
@@ -3438,47 +3472,71 @@ mod tests {
         let trusted = parse_cidrs(&["127.0.0.0/8".into()]);
         assert_eq!(
             ingress_remote_ip(&headers, Some("127.0.0.1".parse().unwrap()), &trusted),
-            Some("127.0.0.1".parse().unwrap())
+            client("127.0.0.1")
         );
     }
     #[test]
     fn ingress_remote_ip_ignores_attacker_prefix_before_proxy_observation() {
+        let oversized = vec!["127.0.0.1"; MAX_FORWARDED_FOR_HOPS + 8].join(", ");
+        for prefix in ["192.0.2.10", "127.0.0.1", "not-an-ip", "", ",,", &oversized] {
+            assert_eq!(
+                resolve_forwarded("127.0.0.1", &[&format!("{prefix}, 198.51.100.42")]),
+                client("198.51.100.42"),
+                "prefix {prefix:?}"
+            );
+            assert_eq!(
+                resolve_forwarded("127.0.0.1", &[prefix, "198.51.100.42"]),
+                client("198.51.100.42"),
+                "prefix line {prefix:?}"
+            );
+        }
         let mut headers = HeaderMap::new();
         headers.insert(
             FORWARDED_FOR_HEADER,
-            "192.0.2.10, 198.51.100.42".parse().unwrap(),
+            axum::http::HeaderValue::from_bytes(b"\xff\xfe, 198.51.100.42").unwrap(),
         );
         let trusted = parse_cidrs(&["127.0.0.0/8".into()]);
         assert_eq!(
             ingress_remote_ip(&headers, Some("127.0.0.1".parse().unwrap()), &trusted),
-            Some("198.51.100.42".parse().unwrap())
+            client("198.51.100.42"),
+            "bytes that are not text cannot hide the proxy's observation"
         );
     }
     #[test]
-    fn ingress_remote_ip_falls_back_to_proxy_for_malformed_chain() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            FORWARDED_FOR_HEADER,
-            "203.0.113.55, not-an-ip".parse().unwrap(),
-        );
-        let trusted = parse_cidrs(&["127.0.0.0/8".into()]);
+    fn ingress_remote_ip_refuses_a_chain_that_names_no_client() {
+        for chain in ["not-an-ip", "", "203.0.113.55, not-an-ip", "203.0.113.55, "] {
+            assert_eq!(
+                resolve_forwarded("127.0.0.1", &[chain]),
+                Err(UnattributedForwardedFor),
+                "chain {chain:?} must not become the proxy's address"
+            );
+        }
+        let trusted_hops = |count| vec!["127.0.0.2"; count].join(", ");
         assert_eq!(
-            ingress_remote_ip(&headers, Some("127.0.0.1".parse().unwrap()), &trusted),
-            Some("127.0.0.1".parse().unwrap())
+            resolve_forwarded("127.0.0.1", &[&trusted_hops(MAX_FORWARDED_FOR_HOPS)]),
+            client("127.0.0.2")
+        );
+        assert_eq!(
+            resolve_forwarded("127.0.0.1", &[&trusted_hops(MAX_FORWARDED_FOR_HOPS + 1)]),
+            Err(UnattributedForwardedFor)
         );
     }
     #[test]
-    fn ingress_remote_ip_falls_back_to_proxy_for_oversized_chain() {
-        let mut headers = HeaderMap::new();
-        let forwarded = std::iter::repeat_n("203.0.113.55", MAX_FORWARDED_FOR_HOPS + 1)
-            .collect::<Vec<_>>()
-            .join(", ");
-        headers.insert(FORWARDED_FOR_HEADER, forwarded.parse().unwrap());
-        let trusted = parse_cidrs(&["127.0.0.0/8".into()]);
+    fn ipv4_mapped_addresses_follow_ipv4_policy() {
         assert_eq!(
-            ingress_remote_ip(&headers, Some("127.0.0.1".parse().unwrap()), &trusted),
-            Some("127.0.0.1".parse().unwrap())
+            resolve_forwarded("::ffff:127.0.0.1", &["::ffff:203.0.113.55"]),
+            client("203.0.113.55")
         );
+        assert_eq!(
+            resolve_forwarded("::ffff:198.51.100.10", &["203.0.113.55"]),
+            client("198.51.100.10")
+        );
+        let nets = parse_cidrs(&["203.0.113.0/24".into()]);
+        assert!(cidr_contains(&nets, "::ffff:203.0.113.9".parse().unwrap()));
+        assert!(!cidr_contains(
+            &nets,
+            "::ffff:198.51.100.9".parse().unwrap()
+        ));
     }
     #[tokio::test]
     async fn allow_conditionally_bypasses_when_disabled() {

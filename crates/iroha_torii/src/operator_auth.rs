@@ -438,6 +438,8 @@ enum ChallengeKind {
 #[derive(Clone, Debug)]
 struct ChallengeEntry {
     kind: ChallengeKind,
+    /// Client that asked for the challenge.
+    client: String,
 }
 #[derive(Clone, Debug)]
 struct SessionEntry {
@@ -462,6 +464,8 @@ struct BoundedExpiringStore<V> {
     expiries: BinaryHeap<Reverse<ExpiryRecord>>,
     next_generation: u64,
 }
+/// One client may hold this fraction of the pending login challenges.
+const CLIENT_SHARE_DIVISOR: usize = 16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ExpiringStoreAtCapacity;
 impl<V> BoundedExpiringStore<V> {
@@ -528,6 +532,17 @@ impl<V> BoundedExpiringStore<V> {
     fn get(&mut self, key: &str, now: Instant) -> Option<&V> {
         self.purge_expired(now);
         self.entries.get(key).map(|entry| &entry.value)
+    }
+    /// Whether the live entries selected by `belongs` fill one client's part of the store.
+    /// Anybody may ask for a login challenge, so one client must not take every place.
+    fn is_share_full(&mut self, now: Instant, belongs: impl Fn(&V) -> bool) -> bool {
+        self.purge_expired(now);
+        let held = self
+            .entries
+            .values()
+            .filter(|entry| belongs(&entry.value))
+            .count();
+        held >= self.capacity.div_ceil(CLIENT_SHARE_DIVISOR)
     }
     fn is_at_capacity(&mut self, now: Instant) -> bool {
         self.purge_expired(now);
@@ -974,6 +989,7 @@ impl OperatorAuth {
                 challenge_b64.clone(),
                 ChallengeEntry {
                     kind: ChallengeKind::Registration,
+                    client: ctx.key.clone(),
                 },
                 expires_at,
                 now,
@@ -1120,23 +1136,29 @@ impl OperatorAuth {
         let expires_at = now
             .checked_add(policy.challenge_ttl)
             .expect("operator auth durations are validated during initialization");
-        self.challenges
-            .lock()
-            .insert(
-                challenge_b64.clone(),
-                ChallengeEntry {
-                    kind: ChallengeKind::Authentication,
-                },
-                expires_at,
-                now,
-            )
-            .map_err(|_| {
-                self.record_error(
-                    ctx,
-                    ACTION_LOGIN_OPTIONS,
-                    OperatorAuthError::state_capacity_exhausted(),
+        let stored = {
+            let mut challenges = self.challenges.lock();
+            if challenges.is_share_full(now, |challenge| challenge.client == ctx.key) {
+                Err(ExpiringStoreAtCapacity)
+            } else {
+                challenges.insert(
+                    challenge_b64.clone(),
+                    ChallengeEntry {
+                        kind: ChallengeKind::Authentication,
+                        client: ctx.key.clone(),
+                    },
+                    expires_at,
+                    now,
                 )
-            })?;
+            }
+        };
+        stored.map_err(|_| {
+            self.record_error(
+                ctx,
+                ACTION_LOGIN_OPTIONS,
+                OperatorAuthError::state_capacity_exhausted(),
+            )
+        })?;
         let mut public_key = norito::json::Map::new();
         public_key.insert("challenge".into(), json_value(&challenge_b64));
         public_key.insert("timeout".into(), json_value(&policy.challenge_timeout_ms()));

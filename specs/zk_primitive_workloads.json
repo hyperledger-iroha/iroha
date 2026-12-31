@@ -860,7 +860,7 @@
       },
       {
        "path": "crates/iroha_core_zk/src/stark.rs",
-       "symbol": "fn stark_catalog_commitment_bytes_v1() -> [u8; 32] {",
+       "symbol": "const fn stark_catalog_commitment_bytes_v1() -> &'static [u8; 32] {",
        "literals": ["PRIVACY_EXACT12_CATALOG_COMMITMENT_BYTES_V1"]
       },
       {

@@ -658,69 +658,104 @@ fn add_v1(left: u64, right: u64) -> u64 {
     }
 }
 
+/// `2^64` modulo the field order.
+const WORD_CARRY_V1: u64 = 0xffff_ffff;
+
+/// Any 64-bit word congruent to `value`; it is not necessarily below the field order.
+///
+/// `2^64 = 2^32 - 1` and `2^96 = -1` modulo the field order, so the product word above bit 96 is
+/// subtracted and the one above bit 64 is added `2^32 - 1` times. A borrow leaves at least
+/// `2^64 - (2^32 - 1)` and a carry leaves at most `(2^32 - 1)^2 - 1`, so neither correction by
+/// `2^32 - 1` wraps again.
 #[inline]
-fn reduce_wide_v1(value: u128) -> u64 {
+fn reduce_wide_lazy_v1(value: u128) -> u64 {
     let low =
         u64::try_from(value & u128::from(u64::MAX)).expect("masked low product word fits u64");
     let high = u64::try_from(value >> 64).expect("high product word fits u64");
-    let high_low = i128::from(high & 0xffff_ffff);
-    let high_high = i128::from(high >> 32);
-    let mut accumulated = i128::from(low) + (high_low << 32) - high_low - high_high;
-    let modulus = i128::from(FIELD_MODULUS);
-    // For every u128 input, -(2^32 - 1) <= accumulated <= 2 * modulus - 2.
-    // One correction in each direction therefore suffices. Keep these bounded:
-    // unbounded subtraction loops can compile into expensive u128 division.
-    if accumulated < 0 {
-        accumulated += modulus;
-    }
-    if accumulated >= modulus {
-        accumulated -= modulus;
-    }
-    u64::try_from(accumulated).expect("Goldilocks reduction is canonical")
+    let (word, borrow) = low.overflowing_sub(high >> 32);
+    let word = word.wrapping_sub(WORD_CARRY_V1 * u64::from(borrow));
+    let (word, carry) = word.overflowing_add((high & WORD_CARRY_V1) * WORD_CARRY_V1);
+    word.wrapping_add(WORD_CARRY_V1 * u64::from(carry))
 }
 
+/// The canonical representative of any 64-bit word. Twice the field order exceeds `2^64`.
 #[inline]
+fn canonical_word_v1(word: u64) -> u64 {
+    let (reduced, borrow) = word.overflowing_sub(FIELD_MODULUS);
+    if borrow { word } else { reduced }
+}
+
+#[cfg(test)]
+fn reduce_wide_v1(value: u128) -> u64 {
+    canonical_word_v1(reduce_wide_lazy_v1(value))
+}
+
+#[cfg(test)]
 fn multiply_v1(left: u64, right: u64) -> u64 {
-    reduce_wide_v1(u128::from(left) * u128::from(right))
+    canonical_word_v1(multiply_lazy_v1(left, right))
 }
 
 #[inline]
-fn pow7_v1(value: u64) -> u64 {
-    let square = multiply_v1(value, value);
-    let fourth = multiply_v1(square, square);
-    multiply_v1(multiply_v1(fourth, square), value)
+fn multiply_lazy_v1(left: u64, right: u64) -> u64 {
+    reduce_wide_lazy_v1(u128::from(left) * u128::from(right))
 }
 
-fn apply_mds_v1(state: &mut [u64; STATE_WIDTH]) {
-    let prior = Zeroizing::new(*state);
-    for row in 0..STATE_WIDTH {
-        state[row] = prior
-            .iter()
-            .enumerate()
-            .fold(0_u64, |sum, (column, value)| {
-                add_v1(sum, multiply_v1(MDS[row][column], *value))
-            });
+/// Add a canonical constant to any 64-bit word, without canonicalizing the sum.
+#[inline]
+fn add_constant_lazy_v1(word: u64, constant: u64) -> u64 {
+    let (sum, carry) = word.overflowing_add(constant);
+    // A wrapped sum is below the constant, so adding `2^64 mod p` cannot wrap again.
+    sum.wrapping_add(WORD_CARRY_V1 * u64::from(carry))
+}
+
+#[inline]
+fn pow7_lazy_v1(value: u64) -> u64 {
+    let square = multiply_lazy_v1(value, value);
+    let fourth = multiply_lazy_v1(square, square);
+    multiply_lazy_v1(multiply_lazy_v1(fourth, square), value)
+}
+
+/// One MDS row: three full products, one reduction.
+#[inline]
+fn mds_row_lazy_v1(row: &[u64; STATE_WIDTH], state: &[u64; STATE_WIDTH]) -> u64 {
+    let mut sum = 0_u128;
+    let mut carries = 0_u64;
+    for (coefficient, word) in row.iter().zip(state) {
+        let (next, carry) = sum.overflowing_add(u128::from(*coefficient) * u128::from(*word));
+        sum = next;
+        carries += u64::from(carry);
     }
+    // Each carry stands for `2^128 = -2^32`; at most two occur.
+    let (word, borrow) = reduce_wide_lazy_v1(sum).overflowing_sub(carries << 32);
+    word.wrapping_sub(WORD_CARRY_V1 * u64::from(borrow))
 }
 
+/// Permute a canonical state into a canonical state.
+///
+/// Words stay unreduced between the rounds; only the results are canonicalized.
 fn permute_v1(state: &mut [u64; STATE_WIDTH], parameters: &LaneParametersV1) {
-    for round in 0..TOTAL_ROUNDS_V1 {
-        for (word, constant) in state
-            .iter_mut()
-            .zip(parameters.round_constants[round].iter())
-        {
-            *word = add_v1(*word, *constant);
+    let mut words = Zeroizing::new(*state);
+    for (round, constants) in parameters.round_constants.iter().enumerate() {
+        for (word, constant) in words.iter_mut().zip(constants) {
+            *word = add_constant_lazy_v1(*word, *constant);
         }
         let is_full =
             !(FULL_ROUNDS_HALF_V1..FULL_ROUNDS_HALF_V1 + PARTIAL_ROUNDS_V1).contains(&round);
         if is_full {
-            for word in state.iter_mut() {
-                *word = pow7_v1(*word);
+            for word in words.iter_mut() {
+                *word = pow7_lazy_v1(*word);
             }
         } else {
-            state[0] = pow7_v1(state[0]);
+            words[0] = pow7_lazy_v1(words[0]);
         }
-        apply_mds_v1(state);
+        *words = [
+            mds_row_lazy_v1(&MDS[0], &words),
+            mds_row_lazy_v1(&MDS[1], &words),
+            mds_row_lazy_v1(&MDS[2], &words),
+        ];
+    }
+    for (word, result) in state.iter_mut().zip(words.iter()) {
+        *word = canonical_word_v1(*result);
     }
 }
 
@@ -1300,6 +1335,75 @@ mod tests {
     }
 
     #[test]
+    fn lazy_permutation_matches_direct_modular_arithmetic() {
+        let edges = [0, 1, WORD_CARRY_V1, FIELD_MODULUS - 1];
+        let mut word = 0x9e37_79b9_7f4a_7c15_u64;
+        for case in 0..256_usize {
+            let state = core::array::from_fn(|column| {
+                if case < 64 {
+                    edges[case >> (2 * column) & 3]
+                } else {
+                    word ^= word << 13;
+                    word ^= word >> 7;
+                    word ^= word << 17;
+                    word % FIELD_MODULUS
+                }
+            });
+            for (lane, parameters) in lane_parameters_v1().iter().enumerate() {
+                let (mut permuted, mut expected) = (state, state);
+                permute_v1(&mut permuted, parameters);
+                permute_from_public_parameters(lane, &mut expected);
+                assert_eq!(permuted, expected, "lane {lane}, {state:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn lazy_steps_stay_congruent_at_carry_and_borrow_boundaries() {
+        let modulus = u128::from(FIELD_MODULUS);
+        let words = [
+            0,
+            1,
+            WORD_CARRY_V1,
+            WORD_CARRY_V1 + 1,
+            FIELD_MODULUS - 1,
+            FIELD_MODULUS,
+            FIELD_MODULUS + 1,
+            u64::MAX,
+        ];
+        for left in words {
+            assert_eq!(
+                u128::from(canonical_word_v1(left)),
+                u128::from(left) % modulus
+            );
+            for right in words {
+                let wide = u128::from(left) << 64 | u128::from(right);
+                assert_eq!(
+                    u128::from(reduce_wide_lazy_v1(wide)) % modulus,
+                    wide % modulus
+                );
+                if right < FIELD_MODULUS {
+                    assert_eq!(
+                        u128::from(add_constant_lazy_v1(left, right)) % modulus,
+                        (u128::from(left) + u128::from(right)) % modulus
+                    );
+                }
+                for third in words {
+                    let row = [left, right, third];
+                    let state = [u64::MAX, right, left];
+                    let expected = row.iter().zip(&state).fold(0, |sum, (a, b)| {
+                        (sum + u128::from(*a) * u128::from(*b) % modulus) % modulus
+                    });
+                    assert_eq!(
+                        u128::from(mds_row_lazy_v1(&row, &state)) % modulus,
+                        expected
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn wide_reduction_matches_modulo_at_limb_and_modulus_boundaries() {
         let modulus = u128::from(FIELD_MODULUS);
         let low_words = [
@@ -1418,24 +1522,31 @@ mod tests {
         hash_bytes_384_v1(digest_domain, &fields).expect("test fields fit the framing ceiling")
     }
 
+    /// The permutation in plain modular arithmetic, from the public parameters alone.
     fn permute_from_public_parameters(lane: usize, state: &mut [u64; STATE_WIDTH]) {
+        let modulus = u128::from(FIELD_MODULUS);
+        let mut words = state.map(u128::from);
         for round in 0..GOLDILOCKS_DIGEST384_ROUNDS_V1 {
             let constants = goldilocks_digest384_lane_round_constants_v1(lane, round)
                 .expect("canonical lane and round");
-            for (word, constant) in state.iter_mut().zip(constants) {
-                *word = add_v1(*word, constant);
+            for (word, constant) in words.iter_mut().zip(constants) {
+                *word = (*word + u128::from(constant)) % modulus;
             }
             let full =
                 !(FULL_ROUNDS_HALF_V1..FULL_ROUNDS_HALF_V1 + PARTIAL_ROUNDS_V1).contains(&round);
-            if full {
-                for word in state.iter_mut() {
-                    *word = pow7_v1(*word);
+            for word in words.iter_mut().take(if full { STATE_WIDTH } else { 1 }) {
+                let value = *word;
+                for _ in 1..7 {
+                    *word = *word * value % modulus;
                 }
-            } else {
-                state[0] = pow7_v1(state[0]);
             }
-            apply_mds_v1(state);
+            words = core::array::from_fn(|row| {
+                (0..STATE_WIDTH).fold(0, |sum, column| {
+                    (sum + u128::from(MDS[row][column]) * words[column] % modulus) % modulus
+                })
+            });
         }
+        *state = words.map(|word| u64::try_from(word).expect("canonical field word"));
     }
 
     #[test]

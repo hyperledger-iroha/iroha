@@ -9,23 +9,26 @@ claim disjointness, original board recovery and correct installation of the serv
 are hypotheses. These theorems concern accepted integer operations in one unit and
 a single ordered State transaction. They do not certify external valuations, voters'
 identities, the empirical benefits of credit, or selection of an economic regime.
-The paid-cost projection takes eligibility and the allocator's map as input.
-It verifies the checked clearing fold, seal, reimbursement ceiling and loss
-protection independently of the allocation formula and of evidence quality. -/
+The paid-cost projection takes eligibility, the allocator's map and current
+index lookups as inputs. It verifies the checked clearing fold, seal window,
+receipt availability, reimbursement ceiling and loss protection independently
+of the allocation formula and of evidence quality. The book receives the entries
+of the two BTreeMaps with distinct keys. The producer, group and amounts in each
+discharge are the lookups and cash legs of the submitted commitment. -/
 
 -- Rust: crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn validate_retained(
 -- Rust: crates/iroha_core/src/governance/economic_authority.rs::fn validate_attempt(
 -- Rust: crates/iroha_core/src/governance/economic_authority.rs::fn head_matches(
 -- Rust: crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn check_authorization(
 -- Rust: crates/iroha_core/src/governance/economic_authority.rs::fn validate_approval(
--- Rust: crates/iroha_core/src/governance/economic_authority.rs::fn check_electorate(
+-- Rust: crates/iroha_core/src/governance/economic_authority/roll.rs::pub(super) fn check_retained(
 -- Rust: crates/iroha_core/src/governance/economic_authority.rs::fn currency(
--- Rust: crates/iroha_core/src/governance/economic_authority.rs::fn check_recusals(
+-- Rust: crates/iroha_core/src/governance/economic_authority/offices.rs::pub(super) fn check_recusals(
 -- Rust: crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn selected(
 -- Rust: crates/iroha_core/src/runtime/catalog/parliament_runtime_enactment.rs::pub(crate) fn check_transition(
 -- Rust: crates/iroha_data_model/src/governance/economics/authority.rs::pub fn required_recusals(
 -- Rust: crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn admit(
--- Rust: crates/iroha_core/src/governance/economic_authority.rs::fn assembly(
+-- Rust: crates/iroha_core/src/governance/economic_authority/roll.rs::fn assembly(
 -- Rust: crates/iroha_core/src/governance/economic_authority.rs::pub(crate) fn enact(
 -- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance.rs::pub(crate) fn enact(
 -- Rust: crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs::pub(super) fn rebuild(
@@ -66,29 +69,42 @@ theorem original_balance {balance before after posted : Nat}
   unfold rustEconomicMovement at ok
   split at ok <;> split at ok <;> simp at ok <;> omega
 
-/-- A successful posting names the same order, mandate and facility and cannot
-move administration into an order ledger. -/
+/-- A successful posting names the same order, mandate and facility. Both
+administration and reserved payouts belong solely to the facility. -/
 theorem origin_identity {s : OriginPosting} (ok : rustEconomicPost s) :
     s.previousId = s.orderId ∧ s.orderId = s.opId ∧ s.orderBusiness = s.business ∧
     s.previousFacility = s.opFacility ∧ s.opFacility = s.termsFacility ∧
     s.business ≠ s.termsFacility ∧ s.sameCurrency ∧ s.sameFunding ∧
     s.sameSequence ∧ s.samePredecessor ∧ s.administration = s.nextAdministration ∧
-    s.nextOriginAdministration = 0 := by
+    s.nextOriginAdministration = 0 ∧ s.nextOriginReserved = 0 := by
   simp [rustEconomicPost, rustEconomicOriginBound] at ok
   grind
 
 /-- Every individual column, including junior recoveries, preserves all
-other mandates' shares. The opening share must fit the opening aggregate.
-The proof makes no assumption about the direction or size of the change. -/
+other mandates' shares. In the custody column the aggregate is already
+net of all payout debts on each side of this posting. -/
 theorem origin_isolation {s : OriginPosting} (ok : rustEconomicPost s)
     (c : OriginColumn) (opening : s.original c ≤ s.before c) :
     s.posted c ≤ s.after c ∧ s.after c - s.posted c = s.before c - s.original c := by
   have all : ∀ col ∈ originColumns, rustEconomicMovement (s.original col)
       (s.before col) (s.after col) = some (s.posted col) := by
     simp only [rustEconomicPost, Bool.and_eq_true, List.all_eq_true, beq_iff_eq] at ok
-    exact ok.1.1.1.2
+    exact ok.1.1.1.1.2
   have mem : c ∈ originColumns := by cases c <;> decide
   have := original_balance (all c mem)
+  omega
+
+/-- Retaining an order refund in the vault and increasing the reserved sum
+has the same effect on that order's custody as paying the refund immediately.
+Both guarded subtractions must be defined. No other mandate finances it. -/
+theorem withheld_order_debit {s : OriginPosting} (ok : rustEconomicPost s)
+    {vault prior amount : Nat}
+    (backed : prior + amount ≤ vault)
+    (opening : s.before .custody = vault - prior)
+    (closing : s.after .custody = vault - (prior + amount))
+    (part : s.original .custody ≤ s.before .custody) :
+    s.posted .custody + amount = s.original .custody := by
+  have isolated := origin_isolation ok .custody part
   omega
 
 /-- Neither a purchase nor a stabilization intervention has loan authority. -/
@@ -148,22 +164,109 @@ theorem receipt_link {c stage} {s : EconomicLink}
       (∃ d, s.purpose = .qualified d ∧ c.qualification = some d) ∧
       rustEconomicPredecessor s.terms s.sameText stage s.previous s.interval s.notice s.prior s.created := by
   rcases later with rfl | rfl <;> cases h : s.purpose <;>
-    simp [rustEconomicLink, h, rustEconomicQualified, rustProduction, rustValidate] at ok <;>
+    simp [rustEconomicLink, h, rustEconomicBinds, rustEconomicQualified, rustProduction, rustValidate] at ok <;>
     simp <;> grind
 
-/-- Members of the earlier assembly and conflicted parties are excluded before the draw.
-The premise concerns the observed seats of the authenticated sortition. -/
-theorem independent_draw (eligible conflicts prior drawn : List Nat) (sameRoll : Bool)
-    (draw : ∀ a ∈ drawn, a ∈ rustEconomicFilter .second true sameRoll eligible conflicts (some prior)) :
-    ∀ a ∈ drawn, sameRoll ∧ a ∈ eligible ∧ a ∉ conflicts ∧ a ∉ prior := by
+/-- All seats of the earlier assembly count, even on a public body.
+The list observations come from the authenticated generation and board. -/
+theorem independent_draw (eligible conflicts early roll drawn : List Nat)
+    (bodies : List (List Nat))
+    (draw : ∀ a ∈ drawn, a ∈ (rustEconomicFilter .second eligible conflicts early
+      (some roll) (rustEconomicAssembly bodies)).1) :
+    ∀ a ∈ drawn, a ∈ eligible ∧ a ∉ conflicts ∧ a ∈ roll ∧ ∀ seats ∈ bodies, a ∉ seats := by
   intro a ha
   have accepted := draw a ha
-  unfold rustEconomicFilter at accepted
-  split at accepted <;> simp_all <;> grind
+  simp [rustEconomicFilter, rustEconomicAssembly] at accepted
+  exact ⟨accepted.1, accepted.2.2, accepted.2.1⟩
 
-theorem changed_roll (stage eligible conflicts prior) :
-    rustEconomicFilter stage true false eligible conflicts prior = [] := by
+theorem missing_assembly (eligible conflicts early prior) :
+    (rustEconomicFilter .second eligible conflicts early none prior).1 = [] ∧
+    (rustEconomicFilter .citizens eligible conflicts early none prior).1 = [] := by
   simp [rustEconomicFilter]
+
+theorem first_draw {a eligible conflicts early prior} :
+    a ∈ (rustEconomicFilter .first eligible conflicts early none prior).1 ↔
+    a ∈ eligible ∧ a ∉ conflicts ∧ a ∈ early := by
+  simp [rustEconomicFilter, and_comm]
+
+/-- A release with no ballot qualification cannot retain the economic State. -/
+theorem no_ballot_record : rustEconomicBallotsBind none = false := rfl
+
+/-- A locally deferred ID never turns into a successful empty lookup. -/
+theorem deferred_attempt {ε : Type} (reason : ε) (lookup : Nat → Option (List (List Nat))) :
+    rustEconomicAttemptOf (.error reason) lookup = .error reason := rfl
+
+/-- Only a first assembly with no prior cut can take a roll. -/
+theorem take_roll_iff (stage : EconomicStage) (roll : Option (List Nat)) :
+    rustEconomicTakeRoll stage roll = true ↔ stage = .first ∧ roll = none := by
+  cases stage <;> cases roll <;> simp [rustEconomicTakeRoll]
+
+/-- No prior request leaves the current attempt free to take its first cut.
+A missing attempt never confers that permission. -/
+theorem earliest_cut (own : List (List Nat)) (history : List (Option (List (List Nat)))) :
+    rustEconomicRollOf own [] = some own.head? ∧
+    rustEconomicTaken own (none :: history) = none := by
+  simp [rustEconomicRollOf, rustEconomicTaken]
+
+/-- A failed vote, including one preceded by any number of requestless
+attempts, fixes the electorate for subsequent votes of the same round. -/
+theorem first_request_frozen (own : List (List Nat)) (roll : List Nat)
+    (later : List (List Nat)) (afterVotes : List (Option (List (List Nat)))) (missed : Nat) :
+    rustEconomicTaken own
+      (List.replicate missed (some []) ++ some (roll :: later) :: afterVotes) =
+        some (some roll) := by
+  induction missed with
+  | zero => simp [rustEconomicTaken]
+  | succ n ih => simp only [List.replicate_succ, List.cons_append, rustEconomicTaken, ih]
+
+theorem exclusive_rounds (start now stop : Nat)
+    (valid : rustEconomicWindow start = some stop) :
+    rustEconomicLater start stop = true ∧
+    rustEconomicRetry start stop = false ∧
+    rustEconomicRound start stop = true ∧
+    (rustEconomicRetry start now = true ↔ rustEconomicRound start now = false) := by
+  simp [rustEconomicLater, rustEconomicRetry, rustEconomicRound, valid]
+
+theorem clock_overflow (start now : Nat) (invalid : rustEconomicWindow start = none) :
+    rustEconomicLater start now = false ∧ rustEconomicRetry start now = false ∧
+      rustEconomicRound start now = false := by
+  simp [rustEconomicLater, rustEconomicRetry, rustEconomicRound, invalid]
+
+/-- Later invitations intersect the roll with live eligibility. A newly
+registered account increases the current denominator without gaining a vote. -/
+theorem citizen_cut (eligible conflicts early roll prior : List Nat) :
+    let cut := rustEconomicFilter .citizens eligible conflicts early (some roll) prior
+    (∀ a, a ∈ cut.1 ↔ a ∈ eligible ∧ a ∉ conflicts ∧ a ∈ roll) ∧
+      cut.2 = (eligible.filter fun a => !conflicts.contains a).length := by
+  simp [rustEconomicFilter, and_comm]
+
+theorem citizen_coverage {n present current : Nat} (size : rustEconomicRollSize n)
+    (subset : present ≤ n) :
+    rustEconomicPresent n present current ↔
+      0 < current ∧ present ≤ n ∧ present ≤ current ∧ 2 * n ≤ 3 * present ∧ 2 * current ≤ 3 * present := by
+  simp [rustEconomicRollSize, rustEconomicPresent, rustEconomicQuorum] at *
+  omega
+
+theorem decided_with_full_roll {n votes : Nat} (size : rustEconomicRollSize n) :
+    rustEconomicDecided n votes = some true ↔ 2 * n ≤ 3 * votes := by
+  simp [rustEconomicDecided, rustEconomicNeeded, size, rustEconomicQuorum]
+  omega
+
+/-- A quorate no or narrow yes of all citizens is terminal even though
+an ordinary jury would be allowed to seek fresh confirmation capacity. -/
+theorem citizen_verdict_terminal {n votes : Nat} (size : rustEconomicRollSize n)
+    (turnout : 2 * n ≤ 3 * votes) (noQuorum : Bool) :
+    rustEconomicRepeat true n votes (.ballot noQuorum) = some false ∧
+    rustEconomicRepeat true n votes .noCapacity = some false := by
+  simp [rustEconomicRepeat, (decided_with_full_roll size).mpr turnout]
+
+theorem slots_for_continuations (limit : Nat) (positive : 1 ≤ limit) :
+    rustEconomicAttemptLimit (some .first) limit = (if limit = 1 then 1 else limit - 1) ∧
+    rustEconomicAttemptLimit (some .second) limit = limit ∧
+    rustEconomicAttemptLimit (some .citizens) limit = limit ∧
+    rustEconomicAttemptLimit none limit = limit := by
+  simp [rustEconomicAttemptLimit]
+  split <;> omega
 
 /-- Every approving ballot passes the original quorum independently of other approvals. -/
 theorem citizen_quorum {t n} (ok : decideBallot .policy false t = some (.approved, n)) :
@@ -207,6 +310,34 @@ theorem four_limits {b : EconomicBook} (ok : rustEconomicBook b) :
   simp only [rustEconomicBook, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, and_assoc] at ok
   rcases ok with ⟨_, gross, outstanding, lifetime, _, loss, rest⟩
   exact ⟨sum_le gross, sum_le outstanding, sum_le lifetime, sum_le loss, by grind⟩
+
+/-- Every positive producer balance belongs to a recorded control cluster.
+The cluster total is the sum across all of its producers, so affiliated
+accounts share one cap. The two indexes cannot drift apart on admission. -/
+theorem balanced_producers {b : EconomicBook} (ok : rustEconomicBook b) :
+    b.producers.length ≤ 1024 ∧
+    (∀ p ∈ b.producers, 0 < p.2.2 ∧ (b.clusterRows.lookup p.2.1).isSome) ∧
+    (∀ c ∈ b.clusterRows, b.groupSum c.1 = c.2 ∧ 0 < c.2 ∧ c.2 ≤ b.clusterLimit) := by
+  have indexes : b.producersReconcile ∧ b.clusterBounded := by
+    simp only [rustEconomicBook, Bool.and_eq_true] at ok
+    exact ⟨ok.1.1.1.1.1.1.1.2, ok.1.1.1.1.1.1.2⟩
+  simp only [EconomicBook.producersReconcile, EconomicBook.clusterBounded, List.all_eq_true,
+    Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at indexes
+  exact ⟨indexes.1.1.1, indexes.1.1.2, fun c hc => ⟨(indexes.1.2 c hc).2, indexes.2 c hc⟩⟩
+
+/-- Civic escrow and all reserved payouts are separate liabilities. Removing
+both private components from public custody still covers administration and
+every remaining financial credit, leaving exactly the same unallocated cash. -/
+theorem payout_coverage {b : EconomicBook} (ok : rustEconomicBook b) :
+    b.admin + b.civicEscrow + b.reservedPayouts ≤ b.custody ∧
+    b.civicReserved ≤ b.reservedPayouts ∧
+    b.admin + (b.reservedPayouts - b.civicReserved) ≤ b.custody - (b.civicEscrow + b.civicReserved) ∧
+    b.custody - (b.civicEscrow + b.civicReserved) - b.admin - (b.reservedPayouts - b.civicReserved) =
+      b.custody - b.admin - b.civicEscrow - b.reservedPayouts := by
+  simp only [rustEconomicBook, Bool.and_eq_true, decide_eq_true_eq, and_assoc] at ok
+  have cover : b.admin + b.civicEscrow + b.reservedPayouts ≤ b.custody ∧
+      b.civicReserved ≤ b.reservedPayouts := by grind
+  omega
 
 /-- Subscribed financing neither issues nor reserves future issue. -/
 theorem funded {b : EconomicBook} (ok : rustEconomicBook b) (kind : b.productive = false) :
@@ -256,8 +387,8 @@ private theorem fills_checked {rows : List (Nat × Nat)} {backed left : Nat}
 /-- Even an erroneous allocator cannot seal a map whose observed fills
 exceed the available backing or any individual signed request. Every awarded
 order identity commits to this facility and the row's producer. -/
-theorem paid_clearing {batch : EconomicBatch} {height left : Nat}
-    (ok : rustEconomicClear batch height = some left) :
+theorem paid_clearing {batch : EconomicBatch} {review height left : Nat}
+    (ok : rustEconomicClear batch review height = some left) :
     batch.sameMandate ∧ batch.samePriority ∧ batch.ownIdentities ∧ batch.deadline < height ∧
     height < batch.expiresAt ∧ height ≤ batch.mandateEnd ∧
     (batch.rows.map Prod.snd).sum + left = batch.backed ∧
@@ -275,10 +406,66 @@ theorem auditor_seal {b : EconomicBook} {action : EconomicAction} {batch : Econo
     {g : EconomicGuidance}
     (ok : rustEconomicSeal b action batch review height signer auditor already g = some left) :
     signer = auditor ∧ rustEconomicReady b ∧ already = false ∧
-    rustEconomicClear batch height = some left ∧
+    rustEconomicClear batch review height = some left ∧
     (b.productive → batch.rows.any (fun r => r.2 != 0) → rustEconomicGuidance g) := by
   unfold rustEconomicSeal at ok
   split at ok <;> grind
+
+/-- For any positive award, filing at the seal block leaves a block to
+close quotes and a later block to select. The review block is usable,
+while the expiry block is already too late. -/
+theorem positive_seal_window {batch : EconomicBatch} {review height left : Nat}
+    (ok : rustEconomicClear batch review height = some left)
+    (positive : batch.rows.any (fun r => r.2 != 0)) :
+    height + 2 ≤ Iroha.Isi.Runtime.u64Max ∧ height + 2 ≤ review ∧
+      height + 2 < batch.expiresAt := by
+  unfold rustEconomicClear at ok
+  simp only [guard] at ok
+  split at ok
+  · grind
+  · simp [failure] at ok
+
+/-- Missing map entries are refused. Only an explicit zero is an exclusion,
+which can be published even if the corresponding receipt is occupied. -/
+theorem seal_available {rows : List EconomicSealRow} {row : EconomicSealRow}
+    {facility : Nat} {fill : Nat → Option Nat} {orders titles : Nat → Bool}
+    (ok : rustEconomicAvailable (some rows) facility fill orders titles)
+    (member : row ∈ rows) :
+    ∃ n, fill row.order = some n ∧
+      (0 < n → row.order ≠ facility ∧ orders row.order = false ∧ titles row.receipt = false) := by
+  simp only [rustEconomicAvailable, Option.any_some, List.all_eq_true] at ok
+  have one := ok row member
+  cases h : fill row.order with
+  | none => simp [h] at one
+  | some n =>
+    refine ⟨n, rfl, fun positive => ?_⟩
+    simp [h, Nat.ne_of_gt positive, and_assoc] at one
+    exact one
+
+theorem exclusion_needs_no_title (row : EconomicSealRow) (facility : Nat) :
+    rustEconomicAvailable (some [row]) facility (fun _ => some 0)
+      (fun _ => true) (fun _ => true) := by
+  simp [rustEconomicAvailable]
+
+theorem clearing_key_scope (facility priority other rule : Nat) :
+    rustEconomicClearingKey facility priority = rustEconomicClearingKey other rule ↔
+    facility = other ∧ priority = rule := by simp [rustEconomicClearingKey]
+
+/-- The live keys and the journal's reconstructed set cover the original
+title and every individual draw under one common title namespace. -/
+theorem title_coverage (title id : Nat) (claims : List Nat) :
+    ("title", id) ∈ rustEconomicEncumbrances title claims ↔ id = title ∨ id ∈ claims := by
+  simp [rustEconomicEncumbrances, rustEconomicTitles]
+
+theorem closed_title_retention (upfront : Bool) (payments : List Bool) :
+    rustEconomicRetained true true upfront payments ↔ upfront ∨ true ∈ payments := by
+  simp [rustEconomicRetained, rustEconomicHasPaid, List.any_eq_true]
+
+theorem selected_deadline (height first title quote : Nat) :
+    (∃ deadline, rustEconomicDeadline (some first) title true (some quote) = some deadline ∧
+      height ≤ deadline) ↔ height ≤ first ∧ height ≤ title ∧ height ≤ quote := by
+  simp [rustEconomicDeadline]
+  omega
 
 /-- Limb arithmetic in the Rust budget does not introduce a second
 minor-unit rounding, even when the path and every brake are fractional. -/
@@ -329,6 +516,34 @@ theorem current_guidance {b : EconomicBook} {s : EconomicReservation}
              bne_iff_ne] at hs
   exact ⟨hs.1.1.1.1.1.1.1.2, hs.1.1.1.1.1.2, hs.1.1.1.1.2, hs.1.1.1.1.1.1.2,
     Nat.pos_of_ne_zero hs.1.1.1.2, hs.1.2⟩
+
+/-- Even a numerically unchanged quota loses authority when its path
+changes. A later amendment alone cannot restore that approval. -/
+theorem path_change_invalidates_close {s : EconomicChange}
+    (ok : rustEconomicSuccessor s) (action : s.action = .amend ∨ s.action = .transfer)
+    (changed : s.pathChanged) (observed : s.hadVintage) :
+    rustEconomicSuperseded s := by
+  rcases action with h | h <;> simp [rustEconomicSuperseded, ok, h, changed, observed]
+
+theorem amendment_cannot_restore_close {s : EconomicChange} (stale : s.supersededBefore) :
+    rustEconomicSuperseded s := by simp [rustEconomicSuperseded, stale]
+
+theorem stale_close_blocks_new_reservations (b : EconomicBook) (s : EconomicReservation)
+    (productive : s.funding = .productive) (stale : s.schedule.guidance.superseded) :
+    rustEconomicReserve b s = false := by
+  simp [rustEconomicReserve, productive, rustEconomicSchedule, rustEconomicGuidance, stale]
+
+theorem stale_close_blocks_positive_seals {b : EconomicBook} {action : EconomicAction}
+    {batch : EconomicBatch} {review height signer auditor : Nat} {already : Bool}
+    {g : EconomicGuidance} (productive : b.productive) (stale : g.superseded)
+    (positive : batch.rows.any (fun r => r.2 != 0)) :
+    rustEconomicSeal b action batch review height signer auditor already g = none := by
+  unfold rustEconomicSeal
+  split
+  · rename_i admitted
+    have accepted := admitted.2.2.2.2 productive positive
+    simp [rustEconomicGuidance, stale] at accepted
+  · rfl
 
 private theorem first_slot_room {initial budget carry amount : Nat}
     {lead tail : List EconomicSlot} {first : EconomicSlot}
@@ -389,7 +604,8 @@ finances a second customer deposit, own contribution or junior tranche. -/
 theorem reimbursement {b : EconomicBook} {s : EconomicReservation}
     (ok : rustEconomicReserve b s) (paid : s.award.confirmedOrder = false) :
     s.award.sealed ∧ s.award.sameMandate ∧ s.award.currentTerms ∧
-    s.award.height < s.award.expiresAt ∧ s.award.sameReceipt ∧ s.award.sameProducer ∧
+    s.award.height < s.award.expiresAt ∧ s.award.quoteUntil + 1 < s.award.expiresAt ∧
+    s.award.sameReceipt ∧ s.award.sameProducer ∧
     s.award.own = 0 ∧ s.award.deposits = 0 ∧ s.junior = 0 ∧
     s.principal ≤ s.award.fill ∧
     (s.principal * s.award.firstLossBp + 9999) / 10000 ≤ s.protection := by
@@ -397,6 +613,7 @@ theorem reimbursement {b : EconomicBook} {s : EconomicReservation}
   have award := ok.1.1.1.1.1.2
   simp only [rustEconomicAward, paid, Bool.false_or, Bool.and_eq_true, decide_eq_true_eq,
     beq_iff_eq] at award
+  have award := award.2
   have limit := award.2
   unfold rustEconomicCeil at limit
   simp [guard] at limit
@@ -404,6 +621,15 @@ theorem reimbursement {b : EconomicBook} {s : EconomicReservation}
   · simp [high] at limit
     grind
   · simp [high, failure] at limit
+
+private theorem add_cluster_total (g n : Nat) (rows : List (Nat × Nat)) :
+    ((addCluster g n rows).map Prod.snd).sum = (rows.map Prod.snd).sum + n := by
+  induction rows with
+  | nil => simp [addCluster]
+  | cons row rows ih =>
+    obtain ⟨key, amount⟩ := row
+    simp only [addCluster]
+    split <;> simp [ih, Nat.add_assoc, Nat.add_comm, Nat.add_left_comm]
 
 /-- The published reservation counts both tranches against principal and
 concentration, but only the senior exposure against the gross issue budget.
@@ -419,7 +645,7 @@ theorem reservation {b : EconomicBook} {s : EconomicReservation}
   simp only [rustEconomicCommit, ok, if_true]
   simp only [rustEconomicReserve, Bool.and_eq_true, decide_eq_true_eq] at ok
   have bounds := ok.1.1.1.2
-  refine ⟨ok.2, ?_, ?_, rfl, rfl, ?_⟩
+  refine ⟨ok.2, ?_, ?_, rfl, add_cluster_total _ _ _, ?_⟩
   · simp [reserveCopy, productive, Nat.add_assoc, Nat.sub_add_cancel bounds.1]
   · simp [reserveCopy, productive]
   · change b.atRisk + (s.principal - s.junior - s.protection) + s.protection + s.junior = _
@@ -430,18 +656,68 @@ theorem failed_reservation {b : EconomicBook} {s : EconomicReservation}
     (failed : rustEconomicReserve b s = false) : rustEconomicCommit b s = b := by
   simp [rustEconomicCommit, failed]
 
-/-- If the control group was charged for both sources, repayment removes both,
-while the release of risk is bounded by the senior component alone. -/
-theorem serviced {before amount junior protection risk exposure afterRisk afterExposure : Nat}
-    (ok : rustEconomicDischarge before amount junior protection risk (some exposure) =
-      some (afterRisk, afterExposure)) :
-    afterExposure + amount = exposure ∧ afterRisk ≤ risk ∧
-    risk - afterRisk + junior ≤ amount ∧
+/-- The award check rejects a conflicting group, even before funds are locked,
+for either a confirmed order or an eligible reimbursement. -/
+theorem award_pinned {b : EconomicBook} {producer prior amount group : Nat}
+    (held : b.producers.lookup producer = some (prior, amount)) (changed : prior ≠ group)
+    (a : EconomicAward) (principal junior : Nat) (locked : Option Nat) :
+    rustEconomicAward b producer group a principal junior locked = false := by
+  simp [rustEconomicAward, held, changed]
+
+/-- A producer cannot change groups to restore headroom while it still
+owes any principal or has any authorized draw. The refused copy is discarded. -/
+theorem producer_pinned {b : EconomicBook} {s : EconomicReservation} {group amount : Nat}
+    (held : b.producers.lookup s.producer = some (group, amount)) (changed : group ≠ s.group) :
+    rustEconomicReserve b s = false ∧ rustEconomicCommit b s = b := by
+  have refused : rustEconomicReserve b s = false := by
+    simp [rustEconomicReserve, award_pinned held changed]
+  exact ⟨refused, failed_reservation refused⟩
+
+/-- Reservation charges the whole amount to this producer. A subsequent
+reservation from the same account cannot substitute another group. -/
+theorem reservation_pins {b : EconomicBook} {s other : EconomicReservation}
+    (ok : rustEconomicReserve b s) (same : other.producer = s.producer)
+    (changed : s.group ≠ other.group) :
+    let next := rustEconomicCommit b s
+    next.producers.lookup s.producer = some (s.group, (b.binding s).2 + s.principal) ∧
+    rustEconomicReserve next other = false := by
+  have inserted : (rustEconomicCommit b s).producers.lookup s.producer =
+      some (s.group, (b.binding s).2 + s.principal) := by
+    simp [rustEconomicCommit, ok, reserveCopy]
+  exact ⟨inserted, (producer_pinned (by rw [same]; exact inserted) changed).1⟩
+
+/-- Each account remains pinned through a partial discharge. A full discharge
+removes only its own binding, even if other producers still owe this cluster.
+The release of risk is bounded by the senior component alone. -/
+theorem serviced {before amount junior protection risk group held principal exposure afterRisk : Nat}
+    {producer : Option (Nat × Nat)} {cluster : Option Nat}
+    (ok : rustEconomicDischarge before amount junior protection risk group
+      (some (held, principal)) (some exposure) = some (afterRisk, producer, cluster)) :
+    held = group ∧ amount ≤ principal ∧ amount ≤ exposure ∧
+    producer = (if amount = principal then none else some (group, principal - amount)) ∧
+    cluster = (if amount = exposure then none else some (exposure - amount)) ∧
+    afterRisk ≤ risk ∧ risk - afterRisk + junior ≤ amount ∧
     risk - afterRisk + rustEconomicUncovered (before - (amount - junior)) protection =
       rustEconomicUncovered before protection := by
   simp [rustEconomicDischarge, guard, failure, rustEconomicUncovered] at ok
   simp only [rustEconomicUncovered]
-  split at ok <;> simp_all <;> grind
+  iterate 6
+    split at ok <;> simp at ok
+  have binding : held = group ∧ amount ≤ principal := by assumption
+  have settled : principal - amount = 0 ↔ amount = principal := by omega
+  have paid : exposure - amount = 0 ↔ amount = exposure := by omega
+  refine ⟨binding.1, binding.2, by assumption, ?_, ?_, ?_⟩
+  · simp only [← ok.2.1, binding.1, settled]
+  · simp only [← ok.2.2, paid]
+  · omega
+
+example :
+    rustEconomicDischarge 800 300 0 500 300 7 (some (7, 800)) (some 1000) =
+      some (0, some (7, 500), some 700) ∧
+    rustEconomicDischarge 500 500 0 500 0 7 (some (7, 500)) (some 700) =
+      some (0, none, some 200) ∧
+    rustEconomicDischarge 500 500 0 500 0 8 (some (7, 500)) (some 700) = none := by
+  decide +kernel
 
 /-- Transfer follows explicit extinction, names a new manager, carries the old
 head and increments its version. The updated book must still pass every limit. -/

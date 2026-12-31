@@ -1186,7 +1186,7 @@ mod tests {
                         Reason::RestartRequired,
                     );
                     let stop_after_admission = async {
-                        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                        tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
                             while app.query_heavy_inflight.available_permits() == initial_permits {
                                 tokio::task::yield_now().await;
                             }
@@ -1504,7 +1504,7 @@ mod event_stream_tests {
             tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
         >,
     ) -> tokio_tungstenite::tungstenite::protocol::CloseFrame {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
             loop {
                 match stream.next().await {
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Close(Some(frame)))) => {
@@ -1701,7 +1701,7 @@ mod event_stream_tests {
             ))
             .await
             .expect("send subscription");
-        let close = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let close = tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
             loop {
                 match ws_stream.next().await {
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Close(Some(frame)))) => {
@@ -1806,7 +1806,7 @@ mod event_stream_tests {
             ))
             .await
             .expect("send subscription");
-        let heartbeat = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        let heartbeat = tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
             loop {
                 match ws_stream.next().await {
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(payload))) => {

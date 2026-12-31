@@ -2952,7 +2952,7 @@ fn pause_snapshot_admits_complete_current_and_undo_graph_once_and_holds_final_re
     // Cell values remain charged until the original EBR generation is reclaimed.
     // Advancing that real collector is distinct from dropping shared payload readers.
     fn collect_until(budget: &AllocationBudget, expected: usize) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + crate::unit_test_support::HANG_LIMIT;
         while budget.reserved_bytes() != expected {
             assert!(
                 std::time::Instant::now() < deadline,

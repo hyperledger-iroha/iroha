@@ -774,7 +774,12 @@ fn bench_request_stages(
             let start = clock::thread();
             for query in fresh {
                 std::hint::black_box(
-                    iroha_torii::verify_signed_query_request_for_bench(query, &admission).unwrap(),
+                    iroha_torii::verify_signed_query_request_for_bench(
+                        query,
+                        &admission,
+                        &fixture.state,
+                    )
+                    .unwrap(),
                 );
             }
             clock::thread().saturating_sub(start)

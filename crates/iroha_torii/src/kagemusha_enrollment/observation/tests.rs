@@ -76,8 +76,8 @@ impl Server {
             .unwrap();
         let task = thread::spawn(move || {
             let (socket, _) = listener.accept()?;
-            socket.set_read_timeout(Some(Duration::from_secs(5)))?;
-            socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+            socket.set_read_timeout(Some(crate::test_utils::HANG_LIMIT))?;
+            socket.set_write_timeout(Some(crate::test_utils::HANG_LIMIT))?;
             let connection = ServerConnection::new(Arc::new(config)).map_err(io::Error::other)?;
             let mut stream = StreamOwned::new(connection, socket);
             let request = read_request(&mut stream)?;

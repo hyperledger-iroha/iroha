@@ -34,7 +34,7 @@ fn retirement_pending_work_probe_retains_each_held_mutex_without_waiting() {
 
 // These are harness-cleanup bounds, not a larger lane wait timeout. Each worker is
 // joined only after its held state/publication guard has been released, even on failure.
-const WAIT_CONTROL_CLEANUP: Duration = Duration::from_secs(5);
+const WAIT_CONTROL_CLEANUP: Duration = crate::unit_test_support::HOLD_LIMIT;
 
 #[test]
 fn durable_tip_zero_wait_does_not_acquire_original_io_state() {
@@ -90,7 +90,7 @@ fn durable_tip_timeout_does_not_reacquire_original_io_state() {
     let (parked, before_unlock, joined) = std::thread::scope(|scope| {
         let waiter = scope.spawn(|| {
             finished
-                .send(store.wait_for(1, Duration::from_secs(1)))
+                .send(store.wait_for(1, crate::unit_test_support::HANG_LIMIT))
                 .unwrap();
         });
         let deadline = Instant::now() + WAIT_CONTROL_CLEANUP;
@@ -184,7 +184,7 @@ fn durable_tip_wait_refuses_visible_frame_until_original_directory_sync_finishes
                     finished.send(store.wait_for(1, Duration::ZERO)).unwrap();
                 });
                 // Leave headroom for the independent fault-holder's cleanup bound.
-                let before_resume = observed.recv_timeout(Duration::from_secs(1));
+                let before_resume = observed.recv_timeout(crate::unit_test_support::HANG_LIMIT);
                 let resumed = resume.send(());
                 let appended = publisher.join();
                 let wait_result = waiter.join();
@@ -251,7 +251,7 @@ fn durable_tip_waiter_wakes_after_append_and_recovered_prefix_is_immediate() {
                 .send(store.wait_for(1, WAIT_CONTROL_CLEANUP))
                 .unwrap()
         });
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + crate::unit_test_support::HANG_LIMIT;
         let parked = loop {
             if store.grown.notify_all() != 0 {
                 break true;
@@ -262,7 +262,7 @@ fn durable_tip_waiter_wakes_after_append_and_recovered_prefix_is_immediate() {
             std::thread::yield_now();
         };
         let appended = store.append(&body, &qc);
-        let notified = observed.recv_timeout(Duration::from_secs(1));
+        let notified = observed.recv_timeout(crate::unit_test_support::HANG_LIMIT);
         let joined = waiter.join();
         (parked, appended, notified, joined)
     });
@@ -304,7 +304,7 @@ impl std::fmt::Write for ReentrantTipFormatter {
                 let _ = finished.send(ready);
                 ready
             }));
-            self.observation = Some(observed.recv_timeout(Duration::from_secs(1)));
+            self.observation = Some(observed.recv_timeout(crate::unit_test_support::HANG_LIMIT));
         }
         Ok(())
     }

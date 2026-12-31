@@ -34,9 +34,10 @@ struct EconomicReadV1 {
         self.subject = subject
     }
 
-    static func facility(_ facilityId: String) throws -> Self {
+    static func facility(_ facilityId: String, accountId: String) throws -> Self {
         try requireId(facilityId, "facilityId")
-        return Self("FacilityReadV1", path: "/facilities/\(facilityId)", ids: [facilityId], padding: 8)
+        return Self("FacilityReadV1", path: "/facilities/\(facilityId)", ids: [facilityId], padding: 8,
+                    account: try exactToriiAccountIdentityPayload(accountId))
     }
 
     static func mandate(_ mandateId: String) throws -> Self {

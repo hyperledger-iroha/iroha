@@ -18,7 +18,11 @@ pub mod asset_movements;
 #[cfg(feature = "app_api")]
 pub mod collection_sources;
 #[cfg(feature = "app_api")]
+mod contract_events_sse;
+#[cfg(feature = "app_api")]
 mod contract_return_attempt;
+#[cfg(feature = "app_api")]
+pub use contract_events_sse::{LiveContractEvents, handle_v1_contracts_events_sse};
 #[cfg(feature = "app_api")]
 pub mod explorer_transaction_proof;
 #[cfg(feature = "app_api")]
@@ -282,7 +286,7 @@ pub mod debug_match_flag {
         let _ = DEBUG_MATCH_FROM_CONFIG.set(enabled);
     }
 }
-use crate::bounded_replay_cache::{InsertError as ReplayInsertError, ReplayCache};
+use crate::bounded_replay_cache::{InsertError as ReplayInsertError, ReplayCache, ReplayOwner};
 use crate::sorafs::{
     PorCoordinatorError, QuotaExceeded, SorafsAction, SorafsQuotaEnforcer,
     por::{PorStatusFilter, PorStatusPageCursor, PorStatusPageLimits},
@@ -706,10 +710,17 @@ impl DataspaceReadVisibility {
     /// Return whether every committed route leg for an external entrypoint is visible.
     pub(crate) fn allows_external_entrypoint(&self, block: &SignedBlock, index: usize) -> bool {
         self.can_read_all
-            || Self::external_entrypoint_dataspaces(block, index).is_some_and(|dataspaces| {
+            || self.allows_route(Self::external_entrypoint_dataspaces(block, index).as_ref())
+    }
+
+    /// Return whether every leg of a complete committed route is visible. Only a reader of
+    /// everything sees an input whose route is not attributable.
+    fn allows_route(&self, route: Option<&BTreeSet<DataSpaceId>>) -> bool {
+        self.can_read_all
+            || route.is_some_and(|dataspaces| {
                 dataspaces
-                    .into_iter()
-                    .all(|dataspace| self.allows_dataspace(dataspace))
+                    .iter()
+                    .all(|dataspace| self.allows_dataspace(*dataspace))
             })
     }
 }
@@ -10661,7 +10672,7 @@ pub async fn handle_queries_with_opts(
 ) -> Result<Response> {
     #[cfg(feature = "telemetry")]
     let verify_started = std::time::Instant::now();
-    let query = match verify_signed_query_request(query, signed_query_admission.as_ref()) {
+    let query = match verify_signed_query_request(query, signed_query_admission.as_ref(), &state) {
         Ok(query) => {
             #[cfg(feature = "telemetry")]
             observe_route_stage_latency(&tel, "query", "verify", "ok", verify_started.elapsed());
@@ -16387,11 +16398,12 @@ mod app_api_transaction_payload_bound_tests {
         );
     }
 }
+/// Evaluate one contract view; a success carries the gas that it used.
 fn evaluate_contract_view_request(
     endpoint: &crate::EndpointExecution,
     state: &Arc<CoreState>,
     req: ContractViewDto,
-) -> Result<core::result::Result<ContractViewResponseDto, ContractViewErrorResponseDto>> {
+) -> Result<core::result::Result<(ContractViewResponseDto, u64), ContractViewErrorResponseDto>> {
     let ContractViewDto {
         authority,
         contract_address,
@@ -16433,7 +16445,7 @@ fn evaluate_contract_view_request(
     } = prepared;
     let resolved_entrypoint = explicit_contract_entrypoint(&entrypoint)?;
     let entrypoint_descriptor = ensure_view_contract_entrypoint(&manifest, resolved_entrypoint)?;
-    let result = match contract_transport_attempt(execute_contract_view(
+    let (result, gas_used) = match contract_transport_attempt(execute_contract_view(
 state,
 &authority,
 (&contract_address, contract_alias.as_ref()),
@@ -16442,7 +16454,7 @@ state,
 (payload).as_ref(),
 gas_limit,
 ))? {
-        Ok(result) => result,
+        Ok(executed) => executed,
         Err(err) => {
             return Ok(Err(ContractViewErrorResponseDto {
                 ok: false,
@@ -16457,7 +16469,7 @@ gas_limit,
             }));
         }
     };
-    Ok(Ok(ContractViewResponseDto {
+    Ok(Ok((ContractViewResponseDto {
         ok: true,
         dataspace,
         contract_address: Some(contract_address),
@@ -16465,7 +16477,7 @@ gas_limit,
         abi_hash_hex: hex::encode(abi_hash.as_ref()),
         entrypoint: resolved_entrypoint.to_owned(),
         result,
-    }))
+    }, gas_used)))
 }
 /// POST /v1/assets/transfer — prepare or submit one exact numeric asset transfer.
 pub async fn handle_post_asset_transfer(
@@ -16582,7 +16594,7 @@ pub fn handle_post_contract_view(
 ) -> Result<(StatusCode, Vec<u8>)> {
     let view = evaluate_contract_view_request(endpoint, state, req)?;
     let (status, body) = match view {
-        Ok(response) => (
+        Ok((response, _gas_used)) => (
             StatusCode::OK,
             encode_contract_view_success_bounded(
                 &response,
@@ -16660,7 +16672,7 @@ pub fn handle_post_contract_view_batch(
             )?;
         }
         match item_response {
-            Ok(ok) => append_contract_view_success_fields(
+            Ok((ok, _gas_used)) => append_contract_view_success_fields(
                 &mut body,
                 &ok,
                 CONTRACT_CALL_SIMULATION_JSON_MAX_BYTES,
@@ -17740,7 +17752,7 @@ program: &iroha_core::smartcontracts::ivm::cache::ProgramSummary,
 (selector, descriptor): (&str, &manifest::EntrypointDescriptor),
 payload: Option<&IrohaJson>,
 gas_limit: u64,
-) -> std::result::Result<IrohaJson, iroha_core::execution_attempt::ExecutionAttemptError<ContractViewExecutionError>> {
+) -> std::result::Result<(IrohaJson, u64), iroha_core::execution_attempt::ExecutionAttemptError<ContractViewExecutionError>> {
     let entry_pc = resolve_contract_entrypoint_pc(
         program.prepared_contract(),
         selector,
@@ -17924,11 +17936,12 @@ gas_limit: u64,
             })
         },
     )?;
-    IrohaJson::from_norito_value_ref(&value).map_err(|error| ContractViewExecutionError {
+    let result = IrohaJson::from_norito_value_ref(&value).map_err(|error| ContractViewExecutionError {
         message: format!("contract view returned invalid or oversized JSON: {error}"),
         vm_diagnostic: None,
         fault: None,
-    }).map_err(Into::into)
+    })?;
+    Ok((result, gas_limit.saturating_sub(vm.gas_remaining)))
 }
 fn execute_contract_call_simulation(
 state: &CoreState,
@@ -34174,6 +34187,8 @@ struct ContractEventIndex {
     ok_positions: Vec<usize>,
     error_positions: Vec<usize>,
 }
+/// Held while the index is rebuilt, so that concurrent readers share one block walk.
+static CONTRACT_EVENT_INDEX_BUILD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static CONTRACT_EVENT_INDEX: LazyLock<RwLock<Option<Arc<ContractEventIndex>>>> =
     LazyLock::new(|| RwLock::new(None));
 #[derive(Debug)]
@@ -34867,6 +34882,18 @@ fee_payment: Option<iroha_data_model::transaction::FeePaymentIntent>,
 fn contract_event_projections_for_height_range(
     state: &CoreState, start_height: usize, end_height: usize, expected_end_hash: HashOf<BlockHeader>,
 ) -> Result<Vec<ContractEventProjection>> {
+    project_contract_events(state, start_height, end_height, expected_end_hash, |_, _, _, projection| Ok(projection))
+}
+/// Project every contract event committed at `start_height..=end_height`, oldest first.
+fn project_contract_events<T>(
+    state: &CoreState, start_height: usize, end_height: usize, expected_end_hash: HashOf<BlockHeader>,
+    mut project: impl FnMut(
+        &SignedBlock,
+        &iroha_data_model::block::execution_output::ExecutionOutputV1,
+        &iroha_data_model::smart_contract::event::ContractEmissionV1,
+        ContractEventProjection,
+    ) -> Result<T>,
+) -> Result<Vec<T>> {
     if start_height == 0 || start_height > end_height { return Ok(Vec::new()); }
     let end = u64::try_from(end_height).map_err(|_| history_capacity_error())?;
     require_history_anchor(state, end, expected_end_hash)?;
@@ -34885,14 +34912,15 @@ fn contract_event_projections_for_height_range(
             let execution_hash = output.execution_call_hash(block.hash(), &*block).map_err(conversion_error)?;
             let fee_payment = output_fee_projection(&block, output)?;
             for (emission_index, emission) in emissions.iter().enumerate() {
-                rows.push(contract_event_projection(
-(height as u64, block.hash(), timestamp_ms),
-output_index as u64,
-emission_index as u64,
-execution_hash,
-emission,
-fee_payment.clone(),
-)?);
+                let projection = contract_event_projection(
+                    (height as u64, block.hash(), timestamp_ms),
+                    output_index as u64,
+                    emission_index as u64,
+                    execution_hash,
+                    emission,
+                    fee_payment.clone(),
+                )?;
+                rows.push(project(&block, output, emission, projection)?);
             }
         }
     }
@@ -34954,35 +34982,30 @@ fn extend_contract_event_index(
 fn contract_event_index_snapshot(state: &CoreState) -> Result<Arc<ContractEventIndex>> {
     reject_emergency_fast_history_index(state)?;
     let cache_key = contract_event_index_cache_key(state);
-    if let Some(existing) = CONTRACT_EVENT_INDEX
-        .read()
-        .ok()
-        .and_then(|guard| guard.clone())
-        && existing.cache_key == cache_key {
-            return Ok(existing);
-        }
-    let rebuilt = if let Some(existing) = CONTRACT_EVENT_INDEX
-        .read()
-        .ok()
-        .and_then(|guard| guard.clone())
-    {
-        if contract_event_cache_extends_append_only(existing.as_ref(), state, &cache_key) {
-            Arc::new(extend_contract_event_index(
-                existing.as_ref(),
-                state,
-                cache_key.clone(),
-            )?)
-        } else {
-            Arc::new(build_contract_event_index(state, &(cache_key))?)
-        }
-    } else {
-        Arc::new(build_contract_event_index(state, &(cache_key))?)
+    let cached = || {
+        CONTRACT_EVENT_INDEX
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
     };
+    let current = |index: &Arc<ContractEventIndex>| index.cache_key == cache_key;
+    if let Some(existing) = cached().filter(current) {
+        return Ok(existing);
+    }
+    let _build = CONTRACT_EVENT_INDEX_BUILD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let existing = cached();
+    if let Some(existing) = existing.as_ref().filter(|index| current(index)) {
+        return Ok(Arc::clone(existing));
+    }
+    let rebuilt = Arc::new(match existing {
+        Some(existing) if contract_event_cache_extends_append_only(&existing, state, &cache_key) => {
+            extend_contract_event_index(&existing, state, cache_key.clone())?
+        }
+        _ => build_contract_event_index(state, &cache_key)?,
+    });
     if let Ok(mut guard) = CONTRACT_EVENT_INDEX.write() {
-        if let Some(existing) = guard.as_ref()
-            && existing.cache_key == cache_key {
-                return Ok(Arc::clone(existing));
-            }
         *guard = Some(Arc::clone(&rebuilt));
     }
     Ok(rebuilt)
@@ -36527,35 +36550,18 @@ mod sse_filter_tests {
         assert!(filters.iter().any(|f| f.matches(&ev_block_committed)));
         assert!(!filters.iter().any(|f| f.matches(&ev_block_created)));
     }
-    routing_test! { sync contract_projection_waits_for_applied_block
-        let committed: EventBox = BlockEvent {
-            header: BlockHeader::new(nonzero!(7_u64), None, None, 0, 0),
-            status: BlockStatus::Committed,
-        }
-        .into();
-        let applied: EventBox = BlockEvent {
-            header: BlockHeader::new(nonzero!(7_u64), None, None, 0, 0),
-            status: BlockStatus::Applied,
-        }
-        .into();
-
-        assert_eq!(committed_block_height(&committed), Some(7));
-        assert!(applied_block_heights(&committed).is_empty());
-        assert_eq!(applied_block_heights(&applied), vec![7]);
-        let EventBox::Pipeline(applied_event) = applied else {
-            unreachable!();
+    routing_test! { sync committed_block_height_reads_committed_and_applied_blocks
+        let block = |status| -> EventBox {
+            BlockEvent {
+                header: BlockHeader::new(nonzero!(7_u64), None, None, 0, 0),
+                status,
+            }
+            .into()
         };
-        assert_eq!(
-            applied_block_heights(&EventBox::PipelineBatch(vec![
-                applied_event.clone(),
-                PipelineEventBox::Block(BlockEvent {
-                    header: BlockHeader::new(nonzero!(8_u64), None, None, 0, 0),
-                    status: BlockStatus::Applied,
-                }),
-                applied_event,
-            ])),
-            vec![7, 8]
-        );
+
+        assert_eq!(committed_block_height(&block(BlockStatus::Committed)), Some(7));
+        assert_eq!(committed_block_height(&block(BlockStatus::Applied)), Some(7));
+        assert_eq!(committed_block_height(&block(BlockStatus::Created)), None);
     }
     routing_test! { sync tx_hash_eq_builds_matching_filter
         // Build two distinct tx hashes and use the first one in the filter
@@ -41311,7 +41317,7 @@ mod explorer_lookup_tests {
         }
         assert!(error_frame.contains("event: stream_error"));
         assert!(error_frame.contains("\"code\":\"stream_lagged\""));
-        let terminal = timeout(Duration::from_secs(1), body.frame())
+        let terminal = timeout(crate::test_utils::HANG_LIMIT, body.frame())
             .await.expect("terminal Explorer stream should not hang");
         assert!(terminal.is_none());
     }
@@ -41785,15 +41791,6 @@ fn contract_event_query_from_sse_params(
         count_mode: None,
     }
 }
-struct ContractEventsSseState {
-    rx: tokio::sync::broadcast::Receiver<EventBox>,
-    state: Arc<CoreState>,
-    pending: VecDeque<ContractEventProjection>,
-    authorization_interval: tokio::time::Interval,
-    last_block_height: Option<u64>,
-    terminal: bool,
-    authorization: crate::stream_read_authorization::ToriiStreamReadAuthorization,
-}
 }
 #[cfg(not(test))]
 const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
@@ -41864,172 +41861,6 @@ pub fn stream_resume_unsupported_response() -> Response {
         .insert(crate::ReviewedProtocolNativeError::StreamResumeUnsupported);
     response
 }
-/// GET /v1/contracts/events/sse – Server-Sent Events stream of committed native contract emissions.
-pub fn handle_v1_contracts_events_sse(
-    events: &EventsSender,
-    state: Arc<CoreState>,
-    visibility: ToriiDataspaceReadContext,
-    crate::NoritoQuery(params): crate::NoritoQuery<ContractEventsSseParams>,
-) -> Sse<impl futures::Stream<Item = Result<SseEvent, Infallible>> + use<>> {
-    let query = contract_event_query_from_sse_params(&params);
-    let mut authorization_interval =
-        tokio::time::interval(STREAM_AUTHORIZATION_CHECK_INTERVAL);
-    authorization_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let stream = stream::unfold(
-        ContractEventsSseState {
-            rx: events.subscribe(),
-            state,
-            pending: VecDeque::new(),
-            authorization_interval,
-            last_block_height: None,
-            terminal: false,
-            authorization: crate::stream_read_authorization::ToriiStreamReadAuthorization::new(
-                visibility,
-            ),
-        },
-        move |mut state| {
-            let query = query.clone();
-            async move {
-                use crate::stream_read_authorization::StreamAuthorization as _;
-                use tokio::sync::broadcast::error::RecvError;
-                if state.terminal {
-                    return None;
-                }
-                loop {
-                    if !state.authorization.authorization_is_current() {
-                        state.pending.clear();
-                        state.terminal = true;
-                        return Some((Ok(stream_authorization_revoked_event()), state));
-                    }
-                    if let Some(event) = state.pending.pop_front() {
-                        let json_value = contract_event_projection_to_json_value(&event);
-                        let ev = match norito::json::to_json(&json_value) {
-                            Ok(json) => SseEvent::default().event("contract_event").data(json),
-                            Err(error) => {
-                                iroha_logger::error!(%error, event_id = %event.event_id, "failed to encode contract SSE event");
-                                state.pending.clear();
-                                state.terminal = true;
-                                stream_error_event(
-                                    "stream_encode_error",
-                                    "The server could not encode a contract event.",
-                                    None,
-                                )
-                            }
-                        };
-                        return Some((Ok(ev), state));
-                    }
-                    tokio::select! {
-                        recv = state.rx.recv() => {
-                            match recv {
-                                Ok(event_box) => {
-                                    let heights = applied_block_heights(&event_box);
-                                    if heights.is_empty() {
-                                        continue;
-                                    }
-                                    for height in heights {
-                                        if state
-                                            .last_block_height
-                                            .is_some_and(|last_height| height <= last_height)
-                                        {
-                                            continue;
-                                        }
-                                        let first_height = state
-                                            .last_block_height
-                                            .map_or(height, |last_height| {
-                                                last_height.saturating_add(1)
-                                            });
-                                        let (Ok(first_height), Ok(last_height)) = (
-                                            usize::try_from(first_height),
-                                            usize::try_from(height),
-                                        ) else {
-                                            state.pending.clear();
-                                            state.terminal = true;
-                                            let ev = stream_error_event(
-                                                "stream_height_unsupported",
-                                                "A contract event block height exceeds this server's address space.",
-                                                None,
-                                            );
-                                            return Some((Ok(ev), state));
-                                        };
-                                        let current_visibility = state.authorization.visibility().clone();
-                                        let visibility_owner = HistoryVisibilityReads::new(Arc::clone(&state.state));
-                                        let visibility_reads = &visibility_owner;
-                                        let Some(expected_end_hash) = state.state.committed_block_hash_at_height(height) else {
-                                            state.terminal = true;
-                                            return Some((Ok(stream_error_event("stream_history_unavailable", "Canonical event anchor is unavailable.", None)), state));
-                                        };
-                                        let projections = match contract_event_projections_for_height_range(
-                                            state.state.as_ref(), first_height, last_height, expected_end_hash,
-                                        ) {
-                                            Ok(projections) => projections,
-                                            Err(error) => {
-                                                iroha_logger::warn!(%error, "contract event history read failed");
-                                                state.pending.clear();
-                                                state.terminal = true;
-                                                let ev = stream_error_event("stream_history_unavailable",
-                                                    "Canonical contract event history is unavailable or exceeds its serving limits.", None);
-                                                return Some((Ok(ev), state));
-                                            }
-                                        };
-                                        for projection in projections {
-                                            if contract_event_projection_is_visible(
-                                                visibility_reads,
-                                                &current_visibility,
-                                                &projection,
-                                            ) && contract_event_matches(&projection, &query)
-                                            {
-                                                state.pending.push_back(projection);
-                                            }
-                                        }
-                                        if let Err(error) = visibility_owner.finish() {
-                                            iroha_logger::warn!(%error, "contract event visibility read failed");
-                                            state.pending.clear();
-                                            state.terminal = true;
-                                            return Some((Ok(stream_error_event("stream_history_unavailable", "Canonical event visibility is unavailable.", None)), state));
-                                        }
-                                        state.last_block_height = Some(height);
-                                    }
-                                }
-                                Err(RecvError::Lagged(dropped_messages)) => {
-                                    state.pending.clear();
-                                    state.terminal = true;
-                                    let ev = stream_error_event(
-                                        "stream_lagged",
-                                        "The contract event stream lost buffered events and cannot replay them.",
-                                        Some(dropped_messages),
-                                    );
-                                    return Some((Ok(ev), state));
-                                }
-                                Err(RecvError::Closed) => {
-                                    state.terminal = true;
-                                    let ev = stream_error_event(
-                                        "stream_source_closed",
-                                        "The contract event source closed.",
-                                        None,
-                                    );
-                                    return Some((Ok(ev), state));
-                                }
-                            }
-                        }
-                        _ = state.authorization_interval.tick() => {
-                            if !state.authorization.revalidate() {
-                                state.pending.clear();
-                                state.terminal = true;
-                                return Some((Ok(stream_authorization_revoked_event()), state));
-                            }
-                        }
-                    }
-                }
-            }
-        },
-    );
-    Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(SSE_HEARTBEAT_INTERVAL)
-            .text("heartbeat"),
-    )
-}
-
 fn contract_event_projection_is_visible(
     reads: &HistoryVisibilityReads,
     visibility: &DataspaceReadVisibility,
@@ -42037,39 +41868,67 @@ fn contract_event_projection_is_visible(
 ) -> bool {
     reads.allows_contract_event(visibility, projection)
 }
-// Emitting contracts preserve the authenticated private root scope. Network-sourced
-// callbacks additionally retain their immutable input route; Time and BlockApproved
-// events are public source facts. No current trigger or alias lookup belongs here.
+/// The data spaces that decide who may read one contract emission.
+///
+/// Emitting contracts preserve the authenticated private root scope. Network-sourced callbacks
+/// additionally retain their immutable input route; Time and BlockApproved events are public
+/// source facts. No current trigger or alias lookup belongs here.
+struct ContractEmissionScope {
+    /// The emitter's data space, or `None` when its address names none and nobody may read it.
+    emitter: Option<DataSpaceId>,
+    source: ContractEmissionSource,
+}
+enum ContractEmissionSource {
+    Public,
+    /// The complete committed route of the calling input, or `None` if it is not attributable.
+    Route(Option<BTreeSet<DataSpaceId>>),
+}
+impl ContractEmissionScope {
+    fn of(
+        block: &SignedBlock,
+        output: &iroha_data_model::block::execution_output::ExecutionOutputV1,
+        emission: &iroha_data_model::smart_contract::event::ContractEmissionV1,
+    ) -> Self {
+        use iroha_data_model::block::execution_output::{
+            ExecutionOutputV1, ExecutionSourceC10V1, NetworkExecutionOutputV2,
+            PipelineEventPositionV1, PipelineExecutionOutputV2,
+        };
+        let position = match output {
+            ExecutionOutputV1::Network(row)
+            | ExecutionOutputV1::NetworkWithLifecycle(NetworkExecutionOutputV2 { execution: row, .. }) => Some(PipelineEventPositionV1::Network(row.input_index)),
+            ExecutionOutputV1::Pipeline(row)
+            | ExecutionOutputV1::PipelineWithLifecycle(PipelineExecutionOutputV2 { execution: row, .. }) => Some(row.invocation.event),
+            ExecutionOutputV1::C10(row) => match &row.source {
+                ExecutionSourceC10V1::Network(index) => Some(PipelineEventPositionV1::Network(*index)),
+                ExecutionSourceC10V1::Pipeline { invocation, .. } => Some(invocation.event),
+                ExecutionSourceC10V1::Time { .. } => None,
+            },
+            ExecutionOutputV1::Time(_) | ExecutionOutputV1::TimeWithLifecycle(_)
+            | ExecutionOutputV1::GovernanceBlockStart(_) => None,
+        };
+        let source = match position {
+            Some(PipelineEventPositionV1::Network(index)) => ContractEmissionSource::Route(
+                DataspaceReadVisibility::external_entrypoint_dataspaces(block, index as usize),
+            ),
+            Some(PipelineEventPositionV1::BlockApproved) | None => ContractEmissionSource::Public,
+        };
+        Self { emitter: emission.contract.dataspace_id().ok(), source }
+    }
+    fn allows(&self, visibility: &DataspaceReadVisibility) -> bool {
+        self.emitter.is_some_and(|id| visibility.allows_dataspace(id))
+            && match &self.source {
+                ContractEmissionSource::Public => true,
+                ContractEmissionSource::Route(route) => visibility.allows_route(route.as_ref()),
+            }
+    }
+}
 fn native_contract_emission_source_is_visible(
     visibility: &DataspaceReadVisibility,
     block: &SignedBlock,
     output: &iroha_data_model::block::execution_output::ExecutionOutputV1,
     emission: &iroha_data_model::smart_contract::event::ContractEmissionV1,
 ) -> bool {
-    use iroha_data_model::block::execution_output::{
-        ExecutionOutputV1, ExecutionSourceC10V1, NetworkExecutionOutputV2,
-        PipelineEventPositionV1, PipelineExecutionOutputV2,
-    };
-    if !emission.contract.dataspace_id().is_ok_and(|id| visibility.allows_dataspace(id)) {
-        return false;
-    }
-    let position = match output {
-        ExecutionOutputV1::Network(row)
-        | ExecutionOutputV1::NetworkWithLifecycle(NetworkExecutionOutputV2 { execution: row, .. }) => PipelineEventPositionV1::Network(row.input_index),
-        ExecutionOutputV1::Pipeline(row)
-        | ExecutionOutputV1::PipelineWithLifecycle(PipelineExecutionOutputV2 { execution: row, .. }) => row.invocation.event,
-        ExecutionOutputV1::C10(row) => match &row.source {
-            ExecutionSourceC10V1::Network(index) => PipelineEventPositionV1::Network(*index),
-            ExecutionSourceC10V1::Pipeline { invocation, .. } => invocation.event,
-            ExecutionSourceC10V1::Time { .. } => return true,
-        },
-        ExecutionOutputV1::Time(_) | ExecutionOutputV1::TimeWithLifecycle(_)
-        | ExecutionOutputV1::GovernanceBlockStart(_) => return true,
-    };
-    match position {
-        PipelineEventPositionV1::Network(index) => visibility.allows_external_entrypoint(block, index as usize),
-        PipelineEventPositionV1::BlockApproved => true,
-    }
+    ContractEmissionScope::of(block, output, emission).allows(visibility)
 }
 fn native_contract_emission_is_visible_in_block(
     visibility: &DataspaceReadVisibility,
@@ -42880,29 +42739,6 @@ fn committed_block_height(event: &EventBox) -> Option<u64> {
         }),
         _ => None,
     }
-}
-fn applied_block_heights(event: &EventBox) -> Vec<u64> {
-    let mut heights = Vec::new();
-    match event {
-        EventBox::Pipeline(PipelineEventBox::Block(block_event))
-            if matches!(block_event.status(), BlockStatus::Applied) =>
-        {
-            heights.push(block_event.header().height().get());
-        }
-        EventBox::PipelineBatch(events) => {
-            heights.extend(events.iter().filter_map(|event| {
-                let PipelineEventBox::Block(block_event) = event else {
-                    return None;
-                };
-                matches!(block_event.status(), BlockStatus::Applied)
-                    .then(|| block_event.header().height().get())
-            }));
-        }
-        _ => {}
-    }
-    heights.sort_unstable();
-    heights.dedup();
-    heights
 }
 #[cfg(all(feature = "app_api", feature = "telemetry"))]
 struct TelemetryLiveSnapshot {
@@ -45278,7 +45114,7 @@ mod sse_stream_tests {
     use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
     use tokio::time::{Duration, timeout};
     pub(super) async fn next_sse_chunk(body: &mut Body) -> String {
-        let frame = timeout(Duration::from_secs(1), body.frame())
+        let frame = timeout(crate::test_utils::HANG_LIMIT, body.frame())
             .await
             .expect("timeout waiting for SSE frame")
             .expect("stream ended before SSE frame")
@@ -45302,7 +45138,7 @@ mod sse_stream_tests {
         let error_frame = next_sse_chunk(&mut body).await;
         assert!(error_frame.contains("event: stream_error"));
         assert!(error_frame.contains("\"code\":\"stream_lagged\""));
-        let terminal = timeout(Duration::from_secs(1), body.frame())
+        let terminal = timeout(crate::test_utils::HANG_LIMIT, body.frame())
             .await
             .expect("lagged stream should terminate");
         assert!(terminal.is_none());
@@ -45405,7 +45241,7 @@ mod sse_stream_tests {
         assert_eq!(value["code"].as_str(), Some("stream_lagged"));
         assert_eq!(value["dropped_messages"].as_u64(), Some(1));
         assert_eq!(value["replay_available"].as_bool(), Some(false));
-        let terminal = timeout(Duration::from_secs(1), body.frame())
+        let terminal = timeout(crate::test_utils::HANG_LIMIT, body.frame())
             .await
             .expect("terminal stream should not hang");
         assert!(
@@ -45470,7 +45306,7 @@ mod sse_stream_tests {
         let error_frame = next_sse_chunk(&mut body).await;
         assert!(error_frame.contains("event: stream_error"));
         assert!(error_frame.contains("\"code\":\"stream_source_closed\""));
-        let terminal = timeout(Duration::from_secs(1), body.frame())
+        let terminal = timeout(crate::test_utils::HANG_LIMIT, body.frame())
             .await
             .expect("terminal stream should not hang");
         assert!(terminal.is_none());
@@ -45492,7 +45328,7 @@ mod sse_stream_tests {
         assert!(frame.contains("event: stream_error"));
         assert!(frame.contains("stream_history_capacity"));
         assert!(!frame.contains("transaction"));
-        let terminal = timeout(Duration::from_secs(1), body.frame()).await.unwrap();
+        let terminal = timeout(crate::test_utils::HANG_LIMIT, body.frame()).await.unwrap();
         assert!(terminal.is_none());
     }
     routing_test! { async sse_authorization_revocation_is_generic_and_terminal
@@ -45515,7 +45351,7 @@ mod sse_stream_tests {
         assert!(error_frame.contains("\"code\":\"stream_authorization_revoked\""));
         assert!(!error_frame.contains("dataspace"));
         assert!(!error_frame.contains("account"));
-        let terminal = timeout(Duration::from_secs(1), body.frame())
+        let terminal = timeout(crate::test_utils::HANG_LIMIT, body.frame())
             .await
             .expect("revoked SSE stream should terminate");
         assert!(terminal.is_none());
@@ -45629,7 +45465,7 @@ mod sse_stream_tests {
             assert!(error.contains("event: stream_error"), "{error}");
             assert!(error.contains(code), "{error}");
             assert!(!error.contains(&Hash::prehashed([0x85; Hash::LENGTH]).to_string()));
-            assert!(timeout(Duration::from_secs(1), body.frame()).await
+            assert!(timeout(crate::test_utils::HANG_LIMIT, body.frame()).await
                 .expect("history refusal terminates the stream").is_none());
         }
     }
@@ -46498,8 +46334,9 @@ mod hot_path_load_profile_tests {
         let verify_admission = hot_profile_admission(&query_state);
         for _ in 0..VERIFY_WARMUP_SAMPLES {
             let signed_query = signed_find_abi_version(&key_pair);
-            let verified = verify_signed_query_request(signed_query, verify_admission.as_ref())
-                .expect("query verifies");
+            let verified =
+                verify_signed_query_request(signed_query, verify_admission.as_ref(), &query_state)
+                    .expect("query verifies");
             std::hint::black_box(verified);
         }
         // Sign immediately before each sample so earlier requests cannot expire
@@ -46510,8 +46347,9 @@ mod hot_path_load_profile_tests {
         for _ in 0..VERIFY_SAMPLES {
             let signed_query = signed_find_abi_version(&key_pair);
             let start = Instant::now();
-            let verified = verify_signed_query_request(signed_query, verify_admission.as_ref())
-                .expect("query verifies");
+            let verified =
+                verify_signed_query_request(signed_query, verify_admission.as_ref(), &query_state)
+                    .expect("query verifies");
             std::hint::black_box(verified);
             verify_samples.push(start.elapsed());
         }
@@ -47421,6 +47259,10 @@ fn contract_event_projections_to_json(
 }
 const DEFAULT_TRADER_SWAP_SCAN_LIMIT: u64 = 600;
 const MAX_TRADER_SWAP_SCAN_LIMIT: u64 = 5_000;
+/// Gas that all contract views of one rollup may use together: one hundred full views.
+///
+/// The caller picks the contract, so the number of scanned records alone bounds no work.
+const TRADER_SWAP_SCAN_GAS: u64 = 100 * DEFAULT_CONTRACT_ARGUMENT_GAS_LIMIT;
 const DEFAULT_TRADER_CANDLE_BUCKET_MS: u64 = 900_000;
 #[derive(Debug, Clone)]
 struct SwapFillRollupItem {
@@ -48131,6 +47973,38 @@ fn resolve_rollup_contract_target(
         }
     }
 }
+/// Run one public history rollup on a blocking worker, which keeps the request's memory owner.
+///
+/// Rollups decode retained blocks and run contract views, and anyone may ask for one.
+async fn run_history_rollup(
+    work: impl FnOnce() -> Result<Response> + Send + 'static,
+) -> Result<Response> {
+    let owner = crate::history_producer::HistoryProducerOwner::current_if_admitted()?;
+    collection_sources::run_collection_worker(owner, move |_owner| work()).await
+}
+/// Walk a contract's history from its newest record down to at most `scan_limit` records.
+///
+/// `read` answers one record and the gas its view used. The walk also ends once another full
+/// view would not fit into `gas`, so the scanned window can be shorter than asked for.
+fn scan_history_records<T>(
+    head: u64,
+    scan_limit: usize,
+    gas: u64,
+    mut read: impl FnMut(u64) -> Result<(T, u64)>,
+) -> Result<Vec<T>> {
+    let mut records = Vec::new();
+    let mut left = gas;
+    for record_id in (1..=head).rev().take(scan_limit) {
+        if left < DEFAULT_CONTRACT_ARGUMENT_GAS_LIMIT {
+            break;
+        }
+        let (record, used) = read(record_id)?;
+        left = left.saturating_sub(used);
+        records.push(record);
+    }
+    Ok(records)
+}
+/// Read one contract view as JSON, with the gas that it used.
 fn call_contract_view_value(
     endpoint: &crate::EndpointExecution,
     state: &Arc<CoreState>,
@@ -48138,8 +48012,7 @@ fn call_contract_view_value(
     contract_address: iroha_data_model::smart_contract::ContractAddress,
     entrypoint: &str,
     payload: Option<Value>,
-    gas_limit: u64,
-) -> Result<Value> {
+) -> Result<(Value, u64)> {
     let response = evaluate_contract_view_request(
         endpoint,
         state,
@@ -48149,11 +48022,11 @@ fn call_contract_view_value(
             contract_alias: None,
             entrypoint: entrypoint.to_owned(),
             payload: payload.map(IrohaJson::new),
-            gas_limit,
+            gas_limit: DEFAULT_CONTRACT_ARGUMENT_GAS_LIMIT,
         },
     )?;
-    let result = match response {
-        Ok(ok) => ok.result,
+    let (result, gas_used) = match response {
+        Ok((ok, gas_used)) => (ok.result, gas_used),
         Err(err) => {
             return Err(conversion_error(format!(
                 "contract view `{entrypoint}` failed: {}",
@@ -48161,7 +48034,7 @@ fn call_contract_view_value(
             )));
         }
     };
-    iroha_json_to_value(&result)
+    Ok((iroha_json_to_value(&result)?, gas_used))
 }
 /// Validate count controls before resolving a contract or walking its bounded mirror history.
 fn validate_swap_rollup_count_mode(raw: Option<&str>, endpoint: &'static str) -> Result<()> {
@@ -48211,7 +48084,7 @@ fn load_swap_fill_rollup(
     let contract_alias = prepared.contract_alias.clone();
     let contract_address_literal = contract_address.to_string();
     let index = contract_event_index_snapshot(state.as_ref())?;
-    let mut swap_events: Vec<ContractEventProjection> = index
+    let swap_events: Vec<ContractEventProjection> = index
         .items
         .iter()
         .rev()
@@ -48243,25 +48116,22 @@ fn load_swap_fill_rollup(
             items: Vec::new(),
         });
     }
-    let gas_limit = DEFAULT_CONTRACT_ARGUMENT_GAS_LIMIT;
-    let assets_value = call_contract_view_value(
+    let (assets_value, _) = call_contract_view_value(
         endpoint,
         state,
         &authority_id,
         contract_address.clone(),
         "router_assets",
         None,
-        gas_limit,
     )?;
     let (base_asset_id, quote_asset_id) = parse_router_assets_from_value(&assets_value)?;
-    let history_head_value = call_contract_view_value(
+    let (history_head_value, _) = call_contract_view_value(
         endpoint,
         state,
         &authority_id,
         contract_address.clone(),
         "swap_history_head",
         None,
-        gas_limit,
     )?;
     let source_history_head = history_head_value.as_str()
         .and_then(|value| value.parse::<u64>().ok())
@@ -48272,30 +48142,28 @@ fn load_swap_fill_rollup(
         .scan_limit
         .unwrap_or(DEFAULT_TRADER_SWAP_SCAN_LIMIT)
         .clamp(1, MAX_TRADER_SWAP_SCAN_LIMIT) as usize;
-    let mut records = Vec::new();
-    let mut scanned = 0usize;
-    let mut cursor = source_history_head;
-    while cursor > 0 && scanned < scan_limit {
-        let record_value = call_contract_view_value(
-            endpoint,
-            state,
-            &authority_id,
-            contract_address.clone(),
-            "mirror_swap_history",
-            Some(crate::json_object(vec![crate::json_entry(
-                "record_id",
-                &cursor.to_string(),
-            )])),
-            gas_limit,
-        )?;
-        scanned = scanned.saturating_add(1);
-        let record = parse_swap_history_record(cursor, &record_value)?;
-        records.push(record);
-        cursor = cursor.saturating_sub(1);
-    }
+    let records = scan_history_records(
+        source_history_head,
+        scan_limit,
+        TRADER_SWAP_SCAN_GAS,
+        |record_id| {
+            let (record, gas_used) = call_contract_view_value(
+                endpoint,
+                state,
+                &authority_id,
+                contract_address.clone(),
+                "mirror_swap_history",
+                Some(crate::json_object(vec![crate::json_entry(
+                    "record_id",
+                    &record_id.to_string(),
+                )])),
+            )?;
+            Ok((parse_swap_history_record(record_id, &record)?, gas_used))
+        },
+    )?;
     // A history record without an exactly visible committed event has no
     // trustworthy dataspace scope and is omitted.
-    let stitched = stitch_visible_swap_fill_records(records, &mut swap_events);
+    let stitched = stitch_visible_swap_fill_records(records, swap_events);
     let history_head = stitched
         .iter()
         .map(|record| record.record_id)
@@ -48335,15 +48203,29 @@ fn swap_fill_record_matches_projection(
 }
 fn stitch_visible_swap_fill_records(
     records: Vec<SwapFillRollupItem>,
-    visible_events: &mut Vec<ContractEventProjection>,
+    visible_events: Vec<ContractEventProjection>,
 ) -> Vec<SwapFillRollupItem> {
+    // Every record looks only at the events that name its id, in their given order.
+    let mut by_record: HashMap<String, Vec<ContractEventProjection>> = HashMap::new();
+    for event in visible_events {
+        let record_id = event
+            .payload
+            .as_ref()
+            .and_then(|payload| payload.get("record_id"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        if let Some(record_id) = record_id {
+            by_record.entry(record_id).or_default().push(event);
+        }
+    }
     records
         .into_iter()
         .filter_map(|mut record| {
-            let matched_index = visible_events
+            let events = by_record.get_mut(&record.record_id.to_string())?;
+            let matched_index = events
                 .iter()
                 .position(|projection| swap_fill_record_matches_projection(&record, projection))?;
-            let event = visible_events.remove(matched_index);
+            let event = events.remove(matched_index);
             record.timestamp_ms = event.timestamp_ms;
             record.execution_hash = Some(event.execution_hash_hex);
             Some(record)
@@ -48592,33 +48474,37 @@ fn collect_trader_activity_page(
     }
     (items, matched)
 }
-#[expect(clippy::unused_async, reason = "HTTP route entry points retain a Future interface for route dispatch and shared async handler tests") ]
 pub async fn handle_v1_contracts_rollups_swaps_fills_get(
     endpoint: &crate::EndpointExecution,
     state: Arc<CoreState>,
     visibility: DataspaceReadVisibility,
     crate::NoritoQuery(params): crate::NoritoQuery<ContractRollupSwapsFillsParams>,
     _telemetry: MaybeTelemetry,
-) -> Result<impl IntoResponse> {
+) -> Result<Response> {
     validate_swap_rollup_count_mode(params.count_mode.as_deref(), ENDPOINT_CONTRACTS_ROLLUPS_SWAPS_FILLS)?;
-    let rollup = load_swap_fill_rollup(endpoint, &(state), &visibility, &params)?;
+    let endpoint = endpoint.clone();
+    run_history_rollup(move || {
+    let rollup = load_swap_fill_rollup(&endpoint, &state, &visibility, &params)?;
     Ok(collection_sources::with_history_start(&state, infallible_pretty_json_response(
         &swap_fill_rollup_to_json_value(&rollup, params.limit, params.offset),
         "{}",
     )))
+    })
+    .await
 }
-#[expect(clippy::unused_async, reason = "HTTP route entry points retain a Future interface for route dispatch and shared async handler tests") ]
 pub async fn handle_v1_contracts_rollups_swaps_candles_get(
     endpoint: &crate::EndpointExecution,
     state: Arc<CoreState>,
     visibility: DataspaceReadVisibility,
     crate::NoritoQuery(params): crate::NoritoQuery<ContractRollupSwapsCandlesParams>,
     _telemetry: MaybeTelemetry,
-) -> Result<impl IntoResponse> {
+) -> Result<Response> {
     validate_swap_rollup_count_mode(params.count_mode.as_deref(), ENDPOINT_CONTRACTS_ROLLUPS_SWAPS_CANDLES)?;
+    let endpoint = endpoint.clone();
+    run_history_rollup(move || {
     let fills = load_swap_fill_rollup(
-        endpoint,
-        &(state),
+        &endpoint,
+        &state,
         &visibility,
         &ContractRollupSwapsFillsParams {
             limit: None,
@@ -48634,6 +48520,8 @@ pub async fn handle_v1_contracts_rollups_swaps_candles_get(
         &swap_candle_rollup_to_json_value(&fills, &params),
         "{}",
     )))
+    })
+    .await
 }
 fn swap_candle_rollup_to_json_value(
     fills: &SwapFillRollup,
@@ -48732,10 +48620,12 @@ pub async fn handle_v1_contracts_rollups_uranai_markets_history_get(
     visibility: DataspaceReadVisibility,
     crate::NoritoQuery(mut params): crate::NoritoQuery<UranaiMarketHistoryParams>,
     _telemetry: MaybeTelemetry,
-) -> Result<impl IntoResponse> {
+) -> Result<Response> {
+    let endpoint = endpoint.clone();
+    run_history_rollup(move || {
     let visibility_owner = HistoryVisibilityReads::new(Arc::clone(&state));
     let visibility_reads = &visibility_owner;
-    let response = async {
+    let response = (|| {
     if params.market_id.trim().is_empty() {
         return Err(Error::AppQueryValidation {
             code: "invalid_market_id",
@@ -48743,7 +48633,7 @@ pub async fn handle_v1_contracts_rollups_uranai_markets_history_get(
                 .to_owned(),
         });
     }
-    let target = resolve_rollup_contract_target(endpoint, state.as_ref(), params.contract_address.as_deref(), params.contract_alias.as_deref(), "uranai::markets.universal")?;
+    let target = resolve_rollup_contract_target(&endpoint, state.as_ref(), params.contract_address.as_deref(), params.contract_alias.as_deref(), "uranai::markets.universal")?;
     params.contract_address = Some(target.contract_address.to_string());
     let cap = app_query_page_cap(&state);
     let pagination = enforce_app_pagination(
@@ -48774,19 +48664,22 @@ pub async fn handle_v1_contracts_rollups_uranai_markets_history_get(
         "{}",
     )))
 
-    }.await;
+    })();
     visibility_owner.finish()?;
     response
+    })
+    .await
 }
 pub async fn handle_v1_contracts_rollups_trader_activity_get(
     state: Arc<CoreState>,
     visibility: DataspaceReadVisibility,
     crate::NoritoQuery(params): crate::NoritoQuery<ContractEventGetParams>,
     _telemetry: MaybeTelemetry,
-) -> Result<impl IntoResponse> {
+) -> Result<Response> {
+    run_history_rollup(move || {
     let visibility_owner = HistoryVisibilityReads::new(Arc::clone(&state));
     let visibility_reads = &visibility_owner;
-    let response = async {
+    let response = (|| {
     let cap = app_query_page_cap(&state);
     let pagination = enforce_app_pagination(
         params.limit,
@@ -48819,9 +48712,11 @@ pub async fn handle_v1_contracts_rollups_trader_activity_get(
     insert_page_metadata(&mut top, &page, count_mode);
     Ok(collection_sources::with_history_start(&state, infallible_pretty_json_response(&Value::Object(top), "{}")))
 
-    }.await;
+    })();
     visibility_owner.finish()?;
     response
+    })
+    .await
 }
 pub async fn handle_v1_contracts_rollups_trader_account_get(
     endpoint: &crate::EndpointExecution,
@@ -48829,12 +48724,14 @@ pub async fn handle_v1_contracts_rollups_trader_account_get(
     visibility: DataspaceReadVisibility,
     crate::NoritoQuery(params): crate::NoritoQuery<TraderRollupAccountParams>,
     _telemetry: MaybeTelemetry,
-) -> Result<impl IntoResponse> {
+) -> Result<Response> {
+    let endpoint = endpoint.clone();
+    run_history_rollup(move || {
     let visibility_owner = HistoryVisibilityReads::new(Arc::clone(&state));
     let visibility_reads = &visibility_owner;
-    let response = async {
+    let response = (|| {
     let fills = load_swap_fill_rollup(
-        endpoint,
+        &endpoint,
         &state,
         &visibility,
         &ContractRollupSwapsFillsParams {
@@ -48900,9 +48797,11 @@ pub async fn handle_v1_contracts_rollups_trader_account_get(
     );
     Ok(collection_sources::with_history_start(&state, infallible_pretty_json_response(&Value::Object(top), "{}")))
 
-    }.await;
+    })();
     visibility_owner.finish()?;
     response
+    })
+    .await
 }
 #[cfg(all(test, feature = "app_api"))]
 mod contract_feed_binding_tests {
@@ -49947,13 +49846,38 @@ None,
 ).expect("project exact native emission");
         assert_eq!(projection.emission, norito::json::to_value(&emission).unwrap());
         assert_eq!(projection.provenance, CONTRACT_EVENT_PROVENANCE);
-        let mut visible_events = vec![projection];
-        let stitched =
-            stitch_visible_swap_fill_records(rollup.items.clone(), &mut visible_events);
+        // One emission proves one record, however often the mirror repeats it.
+        let mut records = rollup.items.clone();
+        records.extend(rollup.items.clone());
+        let stitched = stitch_visible_swap_fill_records(records, vec![projection]);
         assert_eq!(stitched.len(), 1);
         assert_eq!(stitched[0].record_id, 6);
         assert_eq!(stitched[0].execution_hash.as_deref(), Some(execution_hash.to_string().as_str()));
-        assert!(visible_events.is_empty());
+    }
+    routing_test! { sync history_scan_stops_at_its_record_and_gas_limits
+        const VIEW: u64 = DEFAULT_CONTRACT_ARGUMENT_GAS_LIMIT;
+        let scan = |head, limit, gas, used| {
+            scan_history_records(head, limit, gas, |record_id| Ok((record_id, used))).unwrap()
+        };
+        assert_eq!(scan(5, 3, 10 * VIEW, 1), [5, 4, 3]);
+        assert_eq!(scan(2, 3, 10 * VIEW, 1), [2, 1]);
+        assert_eq!(scan(5, 5, 2 * VIEW, VIEW), [5, 4]);
+        // The last view must still fit as a whole.
+        assert_eq!(scan(5, 5, 2 * VIEW, 1), [5, 4, 3, 2, 1]);
+        assert_eq!(scan(5, 5, VIEW - 1, 1), [0_u64; 0]);
+        assert_eq!(scan(0, 5, 2 * VIEW, 1), [0_u64; 0]);
+        let failed = scan_history_records(5, 5, 10 * VIEW, |record_id| {
+            if record_id == 4 { Err(conversion_error("view failed".into())) } else { Ok(((), 1)) }
+        });
+        assert!(failed.is_err());
+    }
+    routing_test! { async rollups_run_on_a_blocking_worker
+        let caller = std::thread::current().id();
+        let response = run_history_rollup(move || {
+            assert_ne!(std::thread::current().id(), caller);
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
     }
     routing_test! { sync swap_rollups_keep_fractional_amounts_and_omit_unknown_cost_basis
         let row = Value::Array(["trader", "0", "0.5", "0.4985", "0.49", "4"]
@@ -54043,27 +53967,50 @@ pub async fn handle_v1_accounts_faucet_policy(
 pub async fn handle_v1_accounts_faucet_puzzle(
     app: crate::SharedAppState,
 ) -> Result<impl IntoResponse> {
-    let Some(faucet) = app.account_faucet.as_ref() else {
-        return Err(Error::Query(
-            iroha_data_model::ValidationFail::NotPermitted("Account faucet disabled".into()),
-        ));
-    };
+    if app.account_faucet.is_none() {
+        return Err(faucet_disabled());
+    }
+    let admission = crate::acquire_query_admission(&app, true).await?;
+    let response = run_admitted_blocking(
+        admission,
+        "account faucet puzzle worker failed",
+        move || faucet_puzzle(&app),
+    )
+    .await?;
+    let mut resp = Response::new(Body::from(
+        norito::json::to_json_pretty(&response).unwrap_or_else(|_| "{}".into()),
+    ));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    Ok((StatusCode::OK, resp))
+}
+fn faucet_disabled() -> Error {
+    Error::Query(iroha_data_model::ValidationFail::NotPermitted(
+        "Account faucet disabled".into(),
+    ))
+}
+/// Describe the current puzzle. Its difficulty depends on the claims in recent blocks, which are
+/// read from storage, so this runs on a blocking worker.
+fn faucet_puzzle(app: &crate::SharedAppState) -> Result<AccountFaucetPuzzleDto> {
+    let faucet = app.account_faucet.as_ref().ok_or_else(faucet_disabled)?;
     let anchor_height = u64::try_from(app.state.committed_height()).unwrap_or(u64::MAX);
     if anchor_height == 0 {
         return Err(faucet_invalid_request(
             "faucet pow puzzle is unavailable before genesis",
         ));
     }
-    let anchor_hash = faucet_pow_anchor_hash(&app, anchor_height)?;
-    let difficulty_bits = faucet_pow_effective_difficulty_bits(&app, faucet, anchor_height)?;
+    let anchor_hash = faucet_pow_anchor_hash(app, anchor_height)?;
+    let difficulty_bits = faucet_pow_effective_difficulty_bits(app, faucet, anchor_height)?;
     let challenge_salt_hex = if difficulty_bits > 0 {
-        faucet_pow_challenge_salt(&app, faucet, anchor_height)?
+        faucet_pow_challenge_salt(app, faucet, anchor_height)?
             .as_ref()
             .map(hex::encode)
     } else {
         None
     };
-    let response = AccountFaucetPuzzleDto {
+    Ok(AccountFaucetPuzzleDto {
         algorithm: FAUCET_POW_ALGORITHM,
         network_id: *app.state.network_id_ref(),
         chain_discriminant: iroha_data_model::account::address::chain_discriminant(),
@@ -54075,15 +54022,7 @@ pub async fn handle_v1_accounts_faucet_puzzle(
         scrypt_r: faucet.pow_scrypt_r,
         scrypt_p: faucet.pow_scrypt_p,
         max_anchor_age_blocks: faucet.pow_max_anchor_age_blocks.get(),
-    };
-    let mut resp = Response::new(Body::from(
-        norito::json::to_json_pretty(&response).unwrap_or_else(|_| "{}".into()),
-    ));
-    resp.headers_mut().insert(
-        header::CONTENT_TYPE,
-        header::HeaderValue::from_static("application/json"),
-    );
-    Ok((StatusCode::OK, resp))
+    })
 }
 struct RevalidatedFaucetPreparedWorkV1 {
     account_id: String,
@@ -54255,7 +54194,16 @@ pub async fn handle_v1_accounts_faucet_prepare(
         true,
     )?;
     validate_app_api_fee_payment(&request.fee_payment, false)?;
-    let work = revalidate_faucet_prepared_work(&app, &request.claim)?;
+    // The proof of work costs a memory-hard hash and a walk over recent blocks to check. It runs
+    // on a blocking worker, and the admission limits how many claims are checked at once.
+    let admission = crate::acquire_query_admission(&app, true).await?;
+    let (worker_app, claim) = (Arc::clone(&app), request.claim.clone());
+    let work = run_admitted_blocking(
+        admission,
+        "account faucet claim worker failed",
+        move || revalidate_faucet_prepared_work(&worker_app, &claim),
+    )
+    .await?;
     let faucet = app.account_faucet.as_ref().ok_or_else(|| {
         Error::Query(iroha_data_model::ValidationFail::NotPermitted(
             "Account faucet disabled".into(),

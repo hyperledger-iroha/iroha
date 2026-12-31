@@ -8,7 +8,7 @@
 //! ```text
 //! register (tx) -> AwaitingPulse -> DrawGeneration (G1) -> responses (tx)
 //!     -> CloseInvitations (G2a rank 1) -> Sealed | NoRoster -> retry (tx) -> ...
-//! register (tx) with a binding jury and fewer than three citizens -> capacity evidence
+//! register (tx) with a binding jury and too few citizens for one -> capacity evidence
 //! ```
 //!
 //! The first generation of a sequence-zero attempt is the baseline; every later generation,
@@ -27,7 +27,7 @@ use iroha_data_model::{
         anonymous_ballot::{
             AnonymousBallotCodecErrorV1, AnonymousGovernanceCertificateErrorV1,
             AnonymousParliamentRosterRootPreimageV1, AnonymousRosterBindingV1,
-            AnonymousSealedBodyV1, BallotContextErrorV1, MIN_SEALED_SEATS_V1, ProofProfileIdV1,
+            AnonymousSealedBodyV1, BallotContextErrorV1, ProofProfileIdV1,
             checked_anonymous_body_instance_id_v1, digests::anonymous_roster_root_v1,
         },
         types::{
@@ -71,8 +71,8 @@ use crate::governance::{
 #[norito_schema(name = "iroha_core::governance::parliament_anonymous::AnonymousNoRosterKindV1")]
 #[derive(iroha_schema::IntoSchema)]
 pub enum AnonymousNoRosterKindV1 {
-    /// The generation includes a binding jury and its snapshot held fewer than three
-    /// citizens: capacity evidence, never drawn.
+    /// The generation includes a binding jury and its snapshot held fewer citizens than one
+    /// needs: capacity evidence, never drawn.
     #[codec(index = 0)]
     InsufficientElectorate,
     /// No allocation existed under the frozen cross-body cap.
@@ -81,7 +81,8 @@ pub enum AnonymousNoRosterKindV1 {
     /// No invited assignment accepted.
     #[codec(index = 2)]
     EmptyRoster,
-    /// A binding jury accepted fewer than three seats.
+    /// A binding jury accepted fewer seats than it needs: three, or four in an assembly on
+    /// a constitutional motion.
     #[codec(index = 3)]
     InsufficientRoster,
 }
@@ -261,6 +262,22 @@ pub enum AnonymousGenerationStatusV1 {
     /// Its pulse was consumed.
     #[codec(index = 2)]
     Drawn(Box<AnonymousDrawV1>),
+    /// As [`Self::AwaitingPulse`], for the first draw request of an economic vote of all
+    /// citizens.
+    #[codec(index = 3)]
+    AssentAwaitingPulse {
+        /// Citizens eligible at that request, on the roll of the motion or not. A later
+        /// register cannot show it, and restore repeats the check that needs it.
+        eligible: u32,
+    },
+    /// As [`Self::Drawn`], after [`Self::AssentAwaitingPulse`].
+    #[codec(index = 4)]
+    AssentDrawn {
+        /// Citizens eligible at the request.
+        eligible: u32,
+        /// Its draw.
+        draw: Box<AnonymousDrawV1>,
+    },
 }
 
 /// The elections one sortition registration created together.
@@ -322,12 +339,57 @@ impl AnonymousGenerationV1 {
         &self.status
     }
 
+    /// Whether it waits for the pulse of its exact slot.
+    #[must_use]
+    pub const fn awaits_pulse(&self) -> bool {
+        matches!(
+            self.status,
+            AnonymousGenerationStatusV1::AwaitingPulse
+                | AnonymousGenerationStatusV1::AssentAwaitingPulse { .. }
+        )
+    }
+
+    /// The draw that consumed its pulse, if one did.
+    pub(super) fn draw(&self) -> Option<&AnonymousDrawV1> {
+        match &self.status {
+            AnonymousGenerationStatusV1::Drawn(draw)
+            | AnonymousGenerationStatusV1::AssentDrawn { draw, .. } => Some(draw.as_ref()),
+            _ => None,
+        }
+    }
+
+    /// Citizens eligible at the first draw request of an economic vote of all citizens.
+    #[must_use]
+    pub const fn eligible(&self) -> Option<u32> {
+        match self.status {
+            AnonymousGenerationStatusV1::AssentAwaitingPulse { eligible }
+            | AnonymousGenerationStatusV1::AssentDrawn { eligible, .. } => Some(eligible),
+            _ => None,
+        }
+    }
+
+    /// Record the draw of a generation that waited for its pulse.
+    fn record_draw(&mut self, draw: AnonymousDrawV1) {
+        let draw = Box::new(draw);
+        self.status = match self.eligible() {
+            Some(eligible) => AnonymousGenerationStatusV1::AssentDrawn { eligible, draw },
+            None => AnonymousGenerationStatusV1::Drawn(draw),
+        };
+    }
+
     /// The draw that allocated invitations, if one did.
     pub(super) fn feasible_draw(&self) -> Option<&AnonymousDrawV1> {
-        match &self.status {
-            AnonymousGenerationStatusV1::Drawn(draw) if draw.assignment_cap.is_some() => {
-                Some(draw.as_ref())
+        self.draw().filter(|draw| draw.assignment_cap.is_some())
+    }
+
+    /// The time a generation without invitations ended all its elections: capacity evidence,
+    /// or a draw without an allocation.
+    pub(super) fn ended_whole_ms(&self) -> Option<u64> {
+        match (&self.status, self.draw()) {
+            (AnonymousGenerationStatusV1::CapacityEvidence { recorded_at_ms }, _) => {
+                Some(*recorded_at_ms)
             }
+            (_, Some(draw)) if draw.assignment_cap.is_none() => Some(draw.at.timestamp_ms),
             _ => None,
         }
     }
@@ -337,11 +399,11 @@ impl AnonymousGenerationV1 {
         &self,
         election: &AnonymousElectionV1,
     ) -> Option<AnonymousNoRosterKindV1> {
-        match &self.status {
-            AnonymousGenerationStatusV1::CapacityEvidence { .. } => {
+        match (&self.status, self.draw()) {
+            (AnonymousGenerationStatusV1::CapacityEvidence { .. }, _) => {
                 Some(AnonymousNoRosterKindV1::InsufficientElectorate)
             }
-            AnonymousGenerationStatusV1::Drawn(draw) if draw.assignment_cap.is_none() => {
+            (_, Some(draw)) if draw.assignment_cap.is_none() => {
                 Some(AnonymousNoRosterKindV1::AllocationInfeasible)
             }
             _ => election.closed.and_then(|closed| closed.no_roster),
@@ -526,6 +588,19 @@ impl AnonymousParliamentAttemptStateV1 {
         if self.is_terminal() {
             return false;
         }
+        // The proposer of an economic motion stays a citizen while the attempt is open. The
+        // creating block is not recorded: it came before the one that started qualification,
+        // and before that start the earliest possible date keeps the hold.
+        if let Some(proposal) = self.economic_proposal()
+            && visit(
+                self.qualification
+                    .started
+                    .map_or(0, |started| started.height.saturating_sub(1)),
+                BondSource::Candidates(std::slice::from_ref(&proposal.motion.proposer)),
+            )
+        {
+            return true;
+        }
         if self.attempt.status == GovernanceAttemptStatusV1::Active {
             // A singleton pre-request failure keeps its sole candidate until supersession
             // or rejection (governance_pipeline.md §4). Other NoRoster outcomes release.
@@ -647,6 +722,11 @@ impl AnonymousParliamentAttemptStateV1 {
         if self.attempt.status != GovernanceAttemptStatusV1::Active {
             return Ok(None);
         }
+        self.exhaustion_due_ms()
+    }
+
+    /// As [`Self::pending_exhaustion`] from the records alone, whatever the status is.
+    pub(super) fn exhaustion_due_ms(&self) -> Result<Option<u64>, Error> {
         let Some(generation) = self.generations.last() else {
             return Ok(None);
         };
@@ -683,7 +763,8 @@ impl AnonymousParliamentAttemptStateV1 {
     ///
     /// # Errors
     /// [`Error`] for another or an inactive attempt, an attempt not at its first body's
-    /// stage or already registered, an invalid snapshot, or an inexpressible slot.
+    /// stage or already registered, a request an economic attempt waited too long for, an
+    /// invalid snapshot, or an inexpressible slot.
     pub fn register_initial_sortition(
         &mut self,
         governance_attempt_id: GovernanceAttemptId,
@@ -697,6 +778,7 @@ impl AnonymousParliamentAttemptStateV1 {
         if !self.generations.is_empty() {
             return Err(Error::SortitionRegistered);
         }
+        self.ensure_request_in_time(now_ms)?;
         let bodies = self
             .policy
             .required_bodies
@@ -714,7 +796,9 @@ impl AnonymousParliamentAttemptStateV1 {
     /// # Errors
     /// [`Error`] for another or an inactive attempt, a pending exhaustion, no body to
     /// redraw, a height not above a retried generation's registration, a spent retry or
-    /// redraw budget, an invalid snapshot, or an inexpressible slot.
+    /// redraw budget, an invalid snapshot, or an inexpressible slot. An economic attempt also
+    /// refuses a request it waited too long for, and its assemblies one before every earlier
+    /// election closed.
     pub fn register_sortition_retry(
         &mut self,
         governance_attempt_id: GovernanceAttemptId,
@@ -731,6 +815,8 @@ impl AnonymousParliamentAttemptStateV1 {
         if failed.is_empty() {
             return Err(Error::NoRetryDue);
         }
+        self.ensure_request_in_time(now_ms)?;
+        self.ensure_assembly_elections_closed()?;
         for body in failed.keys() {
             let (generation, _) = self.active_election(*body).ok_or(Error::UnknownElection)?;
             if request_height <= self.generations[generation].request_height {
@@ -784,7 +870,7 @@ impl AnonymousParliamentAttemptStateV1 {
         }
         check_snapshot(&candidates)?;
         let binding = bodies.iter().any(|(body, _)| is_binding(*body));
-        let evidence = binding && candidates.len() < usize::from(MIN_SEALED_SEATS_V1);
+        let evidence = binding && candidates.len() < self.least_jury();
         if candidates.is_empty() && !evidence {
             return Err(Error::CandidateSnapshot);
         }
@@ -881,7 +967,7 @@ impl AnonymousParliamentAttemptStateV1 {
     /// Register the Confirmation Jury's first generation atomically with the narrow Policy
     /// Jury approval closed at `closure_anchor` (design §10): its snapshot is `eligible`
     /// less every sealed Policy Jury member. Returns `false`, changing nothing, when fewer
-    /// than three citizens remain, the snapshot exceeds the V1 bounds or the redraw budget
+    /// citizens than [`Self::least_jury`] remain, the snapshot exceeds the V1 bounds or the redraw budget
     /// is spent: the terminal `ConfirmationJuryCapacityUnavailable`.
     ///
     /// The registration runs inside a block-start closure, so a snapshot no sortition can
@@ -896,7 +982,7 @@ impl AnonymousParliamentAttemptStateV1 {
         let candidates = self.exclude_policy_jury(eligible)?;
         // Only an objective bound can end the attempt. A codec refusal while measuring
         // the snapshot must reach the pass owner, and register_generation checks order.
-        if candidates.len() < usize::from(MIN_SEALED_SEATS_V1)
+        if candidates.len() < self.least_jury()
             || !candidate_snapshot_fits_resource_bounds_checked_v1(&candidates)?
             || !self.redraw_available()?
         {
@@ -926,7 +1012,7 @@ impl AnonymousParliamentAttemptStateV1 {
         }
         self.generations
             .iter()
-            .filter(|generation| generation.status == AnonymousGenerationStatusV1::AwaitingPulse)
+            .filter(|generation| generation.awaits_pulse())
             .map(|generation| generation.slot)
             .collect()
     }
@@ -950,10 +1036,7 @@ impl AnonymousParliamentAttemptStateV1 {
         let index = self
             .generations
             .iter()
-            .position(|generation| {
-                generation.slot == pulse.height
-                    && generation.status == AnonymousGenerationStatusV1::AwaitingPulse
-            })
+            .position(|generation| generation.slot == pulse.height && generation.awaits_pulse())
             .ok_or(Error::UnknownGeneration)?;
         if pulse.beacon_session_id != BeaconSessionId::for_network_checked_v1(network_id)?
             || pulse.pulse_id.as_bytes() == &[0; 32]
@@ -984,7 +1067,7 @@ impl AnonymousParliamentAttemptStateV1 {
                 .iter()
                 .find(|entry| entry.sequence >= limit)
                 .map(AnonymousElectionV1::body);
-            self.generations[index].status = AnonymousGenerationStatusV1::Drawn(Box::new(draw));
+            self.generations[index].record_draw(draw);
             if let Some(body) = exhausted {
                 self.reject_exhausted_at(body, AnonymousNoRosterKindV1::AllocationInfeasible, at);
                 return Ok(AnonymousDrawOutcomeV1::Exhausted);
@@ -992,7 +1075,7 @@ impl AnonymousParliamentAttemptStateV1 {
             return Ok(AnonymousDrawOutcomeV1::AllocationInfeasible);
         };
         let generation = &mut self.generations[index];
-        generation.status = AnonymousGenerationStatusV1::Drawn(Box::new(draw));
+        generation.record_draw(draw);
         for (election, (primaries, alternates)) in generation.elections.iter_mut().zip(plans) {
             election.primaries = primaries;
             election.alternates = alternates;
@@ -1002,7 +1085,8 @@ impl AnonymousParliamentAttemptStateV1 {
 
     /// The deterministic allocation of `generation` for a pulse of `output`: its cross-body
     /// cap and, per election in order, the ranked primary and alternate invitations; `None`
-    /// when no allocation exists under the frozen bound.
+    /// when no allocation exists under the frozen bound. An assembly on a constitutional
+    /// motion first draws the people it may still invite ([`Self::draw_candidates`]).
     pub(super) fn derive_assignments(
         &self,
         network_id: &NetworkId,
@@ -1017,12 +1101,18 @@ impl AnonymousParliamentAttemptStateV1 {
         let bound = u32::try_from(bodies.len())
             .unwrap_or(u32::MAX)
             .min(self.policy.sortition_policy.max_cross_body_assignment_cap);
+        let candidates = self.draw_candidates(network_id, generation, output)?;
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let candidate_count =
+            u32::try_from(candidates.len()).map_err(|_| Error::CandidateSnapshot)?;
         let Some(plan) = derive_bounded_body_plan_checked_v1(
             &FrozenDrawSizing(&self.policy),
             network_id,
             generation.slot,
             output,
-            &generation.candidates,
+            &candidates,
             &bodies,
             bound,
         )?
@@ -1035,13 +1125,10 @@ impl AnonymousParliamentAttemptStateV1 {
                 .rosters
                 .get(&election.body())
                 .ok_or(Error::Allocation)?;
-            let expected = election
-                .request
-                .target_seats
-                .min(election.request.candidate_count);
+            let expected = election.request.target_seats.min(candidate_count);
             if roster.body != election.body()
                 || roster.pulse_height != generation.slot
-                || roster.candidate_count != election.request.candidate_count
+                || roster.candidate_count != candidate_count
                 || roster.members.is_empty()
                 || u32::try_from(roster.members.len()).ok() != Some(expected)
             {
@@ -1282,7 +1369,7 @@ impl AnonymousParliamentAttemptStateV1 {
         let seats = election.seated();
         let no_roster = if seats.is_empty() {
             Some(AnonymousNoRosterKindV1::EmptyRoster)
-        } else if is_binding(body) && seats.len() < usize::from(MIN_SEALED_SEATS_V1) {
+        } else if is_binding(body) && seats.len() < self.least_jury() {
             Some(AnonymousNoRosterKindV1::InsufficientRoster)
         } else {
             None

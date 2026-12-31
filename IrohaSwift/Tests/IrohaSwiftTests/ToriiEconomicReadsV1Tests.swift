@@ -154,7 +154,9 @@ final class ToriiEconomicReadsV1Tests: XCTestCase {
     }
 
     func testAFrameForAnotherNetworkRecordCaseOrAccountIsRefused() async throws {
-        XCTAssertEqual(fixture.foreign.count, 16)
+        XCTAssertEqual(fixture.foreign.count, 17)
+        XCTAssertEqual(Set(fixture.foreign.filter { $0.identity == "account" }.map(\.name)),
+                       ["facility", "own_participation"])
         XCTAssertEqual(Set(fixture.foreign.map(\.identity)), ["network", "subject", "case", "account"])
         for row in fixture.foreign {
             let body = try XCTUnwrap(Data(hexString: row.frameHex))

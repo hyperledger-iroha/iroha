@@ -154,7 +154,9 @@ impl CommitmentV1 {
             || self.due == u64::MAX
             || !(m.starts..self.due).contains(&self.quote_until)
             || self.due - self.quote_until > m.limits.term_blocks
-            || self.title_until < self.quote_until
+            // Choosing a provider requires a later height with intake still open.
+            || self.quote_until >= m.review
+            || self.title_until <= self.quote_until
             || self.deposits.len() > 16
             || self.principal == 0
             || !(1..=16).contains(&self.schedule.len())
@@ -220,6 +222,21 @@ impl CommitmentV1 {
             }
             if let Some(terms) = c.settlement {
                 terms.validate()?;
+                if let Some(foreign) = terms.foreign {
+                    // The overseas supplier may also be the named payee. The
+                    // producer, its lenders and mandate officers cannot give
+                    // the foreign consent that releases their own order.
+                    for party in m
+                        .roles()
+                        .into_iter()
+                        .chain([&self.producer])
+                        .chain(&self.providers)
+                    {
+                        if foreign == digest(party)? {
+                            return Err(RefusalV1::Conflict);
+                        }
+                    }
+                }
                 if terms.mandate != self.mandate
                     || terms.order != self.order
                     || (terms.claim, terms.deadline) != (c.id, c.deadline)
@@ -416,9 +433,21 @@ pub enum ActionV1 {
     /// After sunset only the selected provider may surrender the exact unpaid
     /// fee on a fully repaid order. No money moves and no fee is earned.
     WaiveFee(u64),
+    /// Collect this positive amount of the signer's reserved income. Core
+    /// pays only the signer, subject to the ordinary receiving limits.
+    ClaimReserved(u64),
+    /// Accept the offices one exact motion names the signer for. `operation` is the digest
+    /// of the motion and `prior` is zero. The motion cannot be opened before everyone it
+    /// newly names has signed, and an acceptance cannot be withdrawn.
+    #[codec(index = 30)]
+    AcceptOffice {
+        /// Canonical `EconomicMotionV1`.
+        motion: Vec<u8>,
+    },
 }
 
-/// One signed operation. A retry uses the same operation identifier.
+/// One signed operation. Retransmission keeps the operation identifier.
+/// Opening a later ballot attempt creates a new operation.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::governance::economics::OperationV1")]
 pub struct OperationV1 {
@@ -428,7 +457,8 @@ pub struct OperationV1 {
     pub mandate: Id,
     /// Order or, for facility-wide operations, facility id.
     pub business: Id,
-    /// Unique operation id.
+    /// Unique operation id. For a ballot submission use the canonical anonymous
+    /// attempt ID derived from this exact proposal and attempt sequence.
     pub operation: Id,
     /// Last accepted revision of the business record.
     pub prior: u64,
@@ -499,6 +529,9 @@ pub struct TotalsV1 {
     pub junior_lost: u64,
     /// Later receipts returned to subordinated capital after senior collection.
     pub junior_recovered: u64,
+    /// Earned payments reserved inside custody and unavailable to back credit.
+    /// Public totals exclude civic reserves. Origination ledgers exclude both.
+    pub reserved_payouts: u64,
 }
 
 /// Auditable outcome, independent of personal evidence and ballots.

@@ -94,7 +94,9 @@ impl StartupSyncGate {
     /// The original synchronization was not reached before the observation timeout, or
     /// its sender disconnected before delivering the observation.
     pub fn wait_entered(&self) -> Result<(), RecvTimeoutError> {
-        self.observed.lock().recv_timeout(Duration::from_secs(5))
+        self.observed
+            .lock()
+            .recv_timeout(crate::unit_test_support::HANG_LIMIT)
     }
 
     /// Release the original native operation exactly once, including during test unwinding.
@@ -120,7 +122,7 @@ impl Faults for StartupSyncGate {
             // The existing five-second gate is cleanup protection, not the progress deadline.
             self.resume
                 .lock()
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(crate::unit_test_support::HOLD_LIMIT)
                 .map_err(io::Error::other)?;
         }
         Ok(())
@@ -395,7 +397,7 @@ fn finish_original_startup(
     record: &SumeragiLaneRecord,
     instance: Hash32,
 ) -> bool {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + crate::unit_test_support::HANG_LIMIT;
     loop {
         runner.drive_retirement_for_test();
         if runner.instances().iter().any(|lane| {

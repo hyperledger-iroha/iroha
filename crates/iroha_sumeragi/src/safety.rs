@@ -16,6 +16,7 @@ use crate::{
     types::{Committee, EpochConfig, EpochId, Hash32, PublicKey, Signature, ValidatorIndex},
 };
 
+pub mod before_exclusion;
 pub mod predecessor;
 
 /// Largest accepted record encoding (a record at `n = 1024` stays far below this).
@@ -23,9 +24,10 @@ pub const MAX_RECORD_BYTES: usize = 1 << 20;
 
 // Current protocol identities, not negotiated versions. A changed suite or certified-result
 // contract must change its identity here. A start never reads a record of another identity.
-// Only the explicit offline hand-over in `predecessor` does.
-const BLS_SIGNATURE_SUITE: &[u8] = b"sumeragi/safety/signature-suite/v2\0SHA-256(preimage)\0BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_\0consensus-and-rs16-allowlist/v1";
-const ML_DSA_SIGNATURE_SUITE: &[u8] = b"sumeragi/safety/signature-suite/v2\0ML-DSA-65\0iroha.sumeragi.consensus.v1\0detached-roster-order\0consensus-and-rs16-allowlist/v1";
+// Only the explicit offline hand-overs in `before_exclusion` and `predecessor` do. A changed
+// record layout must change these identities as well.
+const BLS_SIGNATURE_SUITE: &[u8] = b"sumeragi/safety/signature-suite/v3\0SHA-256(preimage)\0BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_\0consensus-and-rs16-allowlist/v1";
+const ML_DSA_SIGNATURE_SUITE: &[u8] = b"sumeragi/safety/signature-suite/v3\0ML-DSA-65\0iroha.sumeragi.consensus.v1\0detached-roster-order\0consensus-and-rs16-allowlist/v1";
 
 fn signature_suite(key: &PublicKey) -> &'static [u8] {
     if key.is_mldsa() {
@@ -708,6 +710,156 @@ mod tests {
             let back: SafetyRecord = norito::decode_canonical(&frame).unwrap();
             assert_eq!(back, record);
         }
+    }
+
+    #[test]
+    fn a_former_record_is_refused_at_start_and_handed_over_exactly() {
+        let v = FakeValidators::new(4, 1, None);
+        let mut busy = full_record(&v, 10);
+        let vote = busy.prepare.unwrap();
+        let sign = |vote: RecordedVote| {
+            v.vote(
+                VoteKind::Prepare,
+                1,
+                &I,
+                10,
+                vote.view,
+                &vote.block_hash,
+                &vote.result,
+            )
+            .sig
+        };
+        busy.prepare_signature = Some(sign(vote));
+        let first = RecordedVote { view: 1, ..vote };
+        busy.first_prepare = Some((first, sign(first)));
+        let fresh = SafetyRecord::fresh(I, crate::testing::TEST_EPOCH.id, v.key(1), 7, None);
+        for record in [busy, fresh] {
+            let current = record.encode(&v.crypto).unwrap();
+            let (_, former) = before_exclusion::give_back(&v.crypto, &current).unwrap();
+            assert_ne!(former, current);
+            assert_eq!(
+                SafetyRecord::decode(&v.crypto, &former),
+                Err(RecordError::Decode)
+            );
+            // Every field returns, and both directions are exact.
+            let adopted = before_exclusion::adopt(&v.crypto, &former).unwrap();
+            assert_eq!(adopted, (record.clone(), current.clone()));
+            assert_eq!(SafetyRecord::decode(&v.crypto, &current), Ok(record));
+            // Neither direction accepts its own output.
+            assert!(before_exclusion::adopt(&v.crypto, &current).is_err());
+            assert!(before_exclusion::give_back(&v.crypto, &former).is_err());
+            let mut torn = former.clone();
+            torn[40] ^= 1;
+            assert_eq!(
+                before_exclusion::adopt(&v.crypto, &torn),
+                Err(RecordError::Checksum)
+            );
+        }
+    }
+
+    #[test]
+    fn a_record_with_an_exclusion_witness_never_returns_to_the_former_layout() {
+        let v = FakeValidators::new(4, 1, None);
+        let mut record = full_record(&v, 10);
+        let other = v.qc(VoteKind::Prepare, &I, 10, 1, &h(8), &h(3), &[0, 1, 2]);
+        record.alternate_tc = Some(Box::new(v.tc(
+            &I,
+            10,
+            2,
+            &[(0, Some(other)), (1, None), (2, None)],
+        )));
+        let bytes = record.encode(&v.crypto).unwrap();
+        assert_eq!(SafetyRecord::decode(&v.crypto, &bytes), Ok(record));
+        assert_eq!(
+            before_exclusion::give_back(&v.crypto, &bytes),
+            Err(RecordError::Encode)
+        );
+    }
+
+    #[test]
+    fn a_record_written_by_the_former_release_keeps_every_field() {
+        const FULL: &[u8] = include_bytes!("safety/before_exclusion/fixtures/fake-full.record");
+        let v = FakeValidators::new(4, 7, None);
+        assert_eq!(
+            SafetyRecord::decode(&v.crypto, FULL),
+            Err(RecordError::Decode)
+        );
+        let (record, current) = before_exclusion::adopt(&v.crypto, FULL).unwrap();
+        let vote = |view| RecordedVote {
+            view,
+            block_hash: h(2),
+            result: h(3),
+        };
+        let sign = |view| v.vote(VoteKind::Prepare, 1, &I, 10, view, &h(2), &h(3)).sig;
+        let expected = SafetyRecord {
+            prepare_signature: Some(sign(3)),
+            first_prepare: Some((vote(1), sign(1))),
+            ..full_record(&v, 10)
+        };
+        assert_eq!(record, expected);
+        assert_eq!(SafetyRecord::decode(&v.crypto, &current), Ok(expected));
+        let (_, back) = before_exclusion::give_back(&v.crypto, &current).unwrap();
+        assert_eq!(back, FULL);
+    }
+
+    /// Set `SAFETY_RECORD_DIR` to check records that a former release really wrote. The
+    /// layout and hashes are the production ones. Signatures are not checked here.
+    #[test]
+    #[ignore = "needs records of a stopped node"]
+    fn real_former_records_convert_and_return_byte_for_byte() {
+        struct Layout(FakeCrypto);
+        impl Crypto for Layout {
+            fn hash_chunks(&self, chunks: &[&[u8]]) -> Hash32 {
+                Hash32(iroha_crypto::Hash::new_from_chunks(chunks).into())
+            }
+            fn verify(&self, _: &PublicKey, _: &[u8], _: &Signature) -> bool {
+                true
+            }
+            fn aggregate(
+                &self,
+                sigs: &[Signature],
+            ) -> Result<AggregateSignature, crate::crypto::AggregationError> {
+                self.0.aggregate(sigs)
+            }
+            fn verify_aggregate(
+                &self,
+                pks: &[&PublicKey],
+                msg: &[u8],
+                agg: &AggregateSignature,
+            ) -> bool {
+                self.0.verify_aggregate(pks, msg, agg)
+            }
+            fn verify_aggregate_multi(
+                &self,
+                groups: &[(Vec<&PublicKey>, Vec<u8>)],
+                agg: &AggregateSignature,
+            ) -> bool {
+                self.0.verify_aggregate_multi(groups, agg)
+            }
+        }
+        let crypto = Layout(FakeCrypto::new());
+        let dir = std::env::var_os("SAFETY_RECORD_DIR").expect("SAFETY_RECORD_DIR");
+        let mut count = 0;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+            let refused = SafetyRecord::decode(&crypto, &bytes).unwrap_err();
+            let (record, current) = before_exclusion::adopt(&crypto, &bytes).unwrap();
+            assert_eq!(SafetyRecord::decode(&crypto, &current), Ok(record.clone()));
+            let (_, back) = before_exclusion::give_back(&crypto, &current).unwrap();
+            assert_eq!(back, bytes);
+            println!(
+                "{refused:?} height={} proposal={} prepare={} lock={} timeout={:?} parent={}",
+                record.height,
+                record.proposal.is_some(),
+                record.prepare.is_some(),
+                record.lock.is_some(),
+                record.timeout_view(),
+                record.parent_commit_qc.is_some(),
+            );
+            count += 1;
+        }
+        println!("{count} records");
+        assert!(count > 0);
     }
 
     #[test]

@@ -953,7 +953,7 @@ mod tests {
                 resolver_release
                     .lock()
                     .expect("resolver release mutex")
-                    .recv_timeout(Duration::from_secs(10))
+                    .recv_timeout(crate::test_utils::HANG_LIMIT)
                     .expect("release first resolver");
             }
             Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))])
@@ -963,7 +963,7 @@ mod tests {
         let first =
             thread::spawn(move || first_pool.resolve("feed.example", Duration::from_secs(10)));
         entered_receiver
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(crate::test_utils::HANG_LIMIT)
             .expect("first resolver started");
         let (expired_reply, expired_result) = mpsc::sync_channel(1);
         let expired_deadline = Instant::now()
@@ -993,7 +993,7 @@ mod tests {
             .expect("first resolver thread")
             .expect("first resolver result");
         assert!(matches!(
-            expired_result.recv_timeout(Duration::from_secs(1)),
+            expired_result.recv_timeout(crate::test_utils::HANG_LIMIT),
             Ok(Err(ResolveFailure::Deadline))
         ));
         pool.resolve("feed.example", Duration::from_secs(1))

@@ -1350,7 +1350,7 @@ fn original_world_generation_bytes(world: &World) -> usize {
 }
 
 fn collect_constructor_world_generations(pool: &AllocationBudget, retained_graph_bytes: usize) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + crate::unit_test_support::HANG_LIMIT;
     while pool.reserved_bytes() != retained_graph_bytes {
         assert!(
             pool.reserved_bytes() >= retained_graph_bytes && std::time::Instant::now() < deadline,

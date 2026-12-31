@@ -2,7 +2,16 @@
 //! orders and mandate versions. Only the filtered receipt reaches Torii.
 use super::*;
 use crate::governance::economic_participation::CivicObservationV1;
-use iroha_data_model::NetworkId;
+use iroha_data_model::{NetworkId, nexus::FeeSponsorProgramRevisionKey};
+
+/// Private external observations for one admitted civic command. No caller
+/// can place a fee program or a pulse observation in the civic request.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::producer_finance::CivicInputsV1")]
+pub(super) struct CivicInputs {
+    pub(super) pulse: CivicObservationV1,
+    pub(super) filing_sponsor: Option<FeeSponsorProgramRevisionKey>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_core::producer_finance::EntryV1")]
@@ -11,8 +20,7 @@ pub(super) struct Entry {
     pub(super) signer: AccountId,
     pub(super) request: OperationV1,
     pub(super) cash: Vec<Cash>,
-    // Exact pulse and bond inputs, never a caller-provided verdict.
-    pub(super) observation: Option<CivicObservationV1>,
+    pub(super) observation: Option<CivicInputs>,
 }
 
 pub(super) fn entry_key(facility: Id, position: u64) -> String {
@@ -36,14 +44,36 @@ pub(super) struct CivicStep {
 
 // Work on an unpublished book. On restore the same ordered requests must
 // reproduce every beneficiary, denomination, reserve, charge and terminal stage.
+#[cfg(test)]
 pub(super) fn apply_entry(
     b: &mut Book,
     m: &MandateV1,
     signer: &AccountId,
     op: &OperationV1,
     previous: Option<Loan>,
-    h: u64,
+    height: u64,
     step: CivicStep,
+) -> Result<Applied> {
+    apply_with_payouts(b, m, signer, op, previous, (height, step), |book, legs| {
+        payout::Changes::default().settle(
+            book,
+            op,
+            signer,
+            legs,
+            |_| Ok(payout::Payout::default()),
+            |_, _, _| Ok(false),
+        )
+    })
+}
+
+pub(super) fn apply_with_payouts(
+    b: &mut Book,
+    m: &MandateV1,
+    signer: &AccountId,
+    op: &OperationV1,
+    previous: Option<Loan>,
+    (height, step): (u64, CivicStep),
+    settle: impl FnOnce(&mut Book, &mut [Cash]) -> Result<()>,
 ) -> Result<Applied> {
     use ActionV1::*;
     if op.facility != b.terms.facility
@@ -70,27 +100,28 @@ pub(super) fn apply_entry(
                 CivicActionV1::from_frame(bytes), Ok(CivicActionV1::FundInvestigations(_))));
         if !completion(&op.action)
             && !servicing
-            && (!b.admits(h)
+            && (!b.admits(height)
                 || (!matches!(op.action, FundAdministration) && !b.administration_ready()))
         {
             return Err(R::Closed);
         }
         match &op.action {
+            ClaimReserved(amount) => cash.push(Cash::Pay(signer.clone(), *amount)),
             FundAdministration => cash = b.fund_administration(signer)?,
             CloseAdministration => {
-                cash.push(b.close_administration(signer, h, step.had_service)?)
+                cash.push(b.close_administration(signer, height, step.had_service)?)
             }
-            SealClearing(batch) => b.seal_clearing(signer, batch, h)?,
+            SealClearing(batch) => b.seal_clearing(signer, batch, height)?,
             Observe(x) => {
                 require(signer, &m.publisher)?;
-                b.observe(*x, h)?;
+                b.observe(*x, height)?;
             }
             Civic(bytes) => {
                 if b.administrator.is_none() {
                     return Err(R::Closed);
                 }
                 let outcome = step.outcome.ok_or(R::Evidence)?;
-                if outcome.height != h || m.civic_policy.is_none() {
+                if outcome.height != height || m.civic_policy.is_none() {
                     return Err(R::Evidence);
                 }
                 if let Some(t) = &outcome.transfer {
@@ -110,7 +141,14 @@ pub(super) fn apply_entry(
                             | CivicActionV1::Service(ServiceActionV1::Refund) => {
                                 Cash::Refund(t.to.clone(), t.amount)
                             }
-                            _ => Cash::Pay(t.to.clone(), t.amount),
+                            CivicActionV1::Service(ServiceActionV1::ReceiveAdvance) => {
+                                Cash::Advance(t.to.clone(), t.amount)
+                            }
+                            CivicActionV1::Petition(_)
+                            | CivicActionV1::Service(ServiceActionV1::Reimburse) => {
+                                Cash::Pay(t.to.clone(), t.amount)
+                            }
+                            _ => return Err(R::Evidence),
                         };
                         cash.push(movement);
                     } else {
@@ -130,21 +168,21 @@ pub(super) fn apply_entry(
             }
             if op.prior != 0
                 || op.business != c.order
-                || !b.admits(h)
+                || !b.admits(height)
                 || &b.terms != m
                 || !b.administration_ready()
                 || !matches!(m.funding, FundingV1::Subscribed | FundingV1::Productive)
             {
                 return Err(R::Closed);
             }
-            b.check_award(c, h, None)?;
+            b.check_award(c, height, None)?;
             b.live = add(b.live, 1)?;
-            Loan::open(c.clone(), m, signer, h)?
+            Loan::open(c.clone(), m, signer, height)?
         } else {
             let mut loan = previous.ok_or(R::Pending)?;
             loan.validate(m)?;
             let prior_stage = loan.stage;
-            loan.step(b, m, signer, op, h, &mut cash)?;
+            loan.step(b, m, signer, op, height, &mut cash)?;
             if loan.stage == StageV1::Closed && prior_stage != loan.stage {
                 b.live = sub(b.live, 1)?;
             }
@@ -154,6 +192,7 @@ pub(super) fn apply_entry(
         stage = loan.stage;
         order = Some(loan);
     }
+    settle(b, &mut cash)?;
     account_cash(b, &cash)?;
     b.validate()?;
     let receipt = FacilityReceiptV1 {
@@ -162,7 +201,7 @@ pub(super) fn apply_entry(
         mandate: op.mandate,
         business: op.business,
         operation: op.operation,
-        height: h,
+        height,
         revision,
         stage,
         // Bind the balance at this exact revision. The current civic escrow
@@ -188,8 +227,12 @@ pub(super) fn apply_entry(
 pub(super) struct Replay {
     pub(super) book: Book,
     pub(super) loans: BTreeMap<Id, Loan>,
+    pub(super) payouts: BTreeMap<AccountId, payout::Payout>,
     pub(super) origins: BTreeMap<Id, reads::MandateSummaryV1>,
     pub(super) civic: Option<CivicStateV1>,
+    // A terminal title lookup would see subscriptions made *after* a
+    // successful seal. Rebuild the facility's index at each entry instead.
+    titles: std::collections::BTreeSet<Id>,
     height: u64,
 }
 
@@ -201,12 +244,14 @@ impl Replay {
         Ok(Self {
             book: Book::new(first)?,
             loans: BTreeMap::new(),
+            payouts: BTreeMap::new(),
             origins: BTreeMap::from([(first.id()?, reads::MandateSummaryV1::new(first)?)]),
             civic: first
                 .civic_policy
                 .as_deref()
                 .map(|bytes| CivicStateV1::new(read_frame(bytes)?))
                 .transpose()?,
+            titles: Default::default(),
             height: at,
         })
     }
@@ -248,11 +293,29 @@ impl Replay {
         let outcome = match (&op.action, &entry.observation) {
             (ActionV1::Civic(bytes), Some(observation)) => {
                 let mut row = self.civic.clone().ok_or(R::Evidence)?;
-                row.replay_pulse(world, network, receipt.height, observation)?;
+                row.replay_pulse(world, network, receipt.height, &observation.pulse)?;
                 let action = CivicActionV1::from_frame(bytes)?;
                 hearing_funding =
                     had_service && row.funds_pending_hearings(&action, Some(receipt.height));
-                let outcome = row.apply(&entry.signer, receipt.height, action)?;
+                // Closure can clear enrollment, vaults and the active pointer.
+                // Immutable revisions are retained. Never rerun fee admission
+                // against today's balance or eligibility.
+                if let Some(key) = &observation.filing_sponsor
+                    && !world
+                        .fee_sponsor_program_revisions()
+                        .get(key)
+                        .is_some_and(|r| {
+                            r.program_id == key.program_id && r.revision == key.revision
+                        })
+                {
+                    return Err(R::Evidence);
+                }
+                let outcome = row.apply_with_filing_sponsor(
+                    &entry.signer,
+                    receipt.height,
+                    action,
+                    observation.filing_sponsor.as_ref(),
+                )?;
                 next_civic = Some(row);
                 Some(outcome)
             }
@@ -260,21 +323,51 @@ impl Replay {
             (_, None) => None,
         };
         let mut next = self.book.clone();
-        let applied = apply_entry(
+        let mut payouts = payout::Changes::default();
+        let applied = apply_with_payouts(
             &mut next,
             m,
             &entry.signer,
             op,
             self.loans.get(&op.business).cloned(),
-            receipt.height,
-            CivicStep {
-                had_service,
-                hearing_funding,
-                outcome,
+            (
+                receipt.height,
+                CivicStep {
+                    had_service,
+                    hearing_funding,
+                    outcome,
+                },
+            ),
+            |book, legs| {
+                payouts.settle(
+                    book,
+                    op,
+                    &entry.signer,
+                    legs,
+                    |owner| Ok(self.payouts.get(owner).copied().unwrap_or_default()),
+                    // The cut authenticates which original legs were withheld.
+                    // Never compare a historical decision to today's controls.
+                    // Recreate payee, amount and eligibility before comparing
+                    // the resulting ordered legs and receipt in full below.
+                    |prior, _, _| {
+                        Ok(matches!(
+                            entry.cash.get(prior.len()),
+                            Some(Cash::Reserved(..))
+                        ))
+                    },
+                )
             },
         )?;
         if applied.receipt != *receipt || applied.cash != entry.cash {
             return Err(R::Evidence);
+        }
+        if matches!(op.action, ActionV1::SealClearing(_)) {
+            // Other facilities have independent ordinals. The live preflight
+            // checks their indexes in the transaction's global State.
+            next.check_seal_availability(
+                |id| self.loans.contains_key(&id),
+                |id| self.titles.contains(&id),
+            )?;
         }
         if let Some(row) = next_civic {
             if row.escrow_balance()? != next.civic_balance {
@@ -285,9 +378,34 @@ impl Replay {
         if let Some(order) = applied.order {
             let previous = self.origins.get(&op.mandate).ok_or(R::Evidence)?;
             let row = origin::post(previous, m, op, &order, self.book.totals, next.totals)?;
+            match &op.action {
+                ActionV1::Subscribe => {
+                    if encumbered_titles(&order.c).any(|id| self.titles.contains(&id)) {
+                        return Err(R::Conflict);
+                    }
+                    self.titles.extend(encumbered_titles(&order.c));
+                }
+                ActionV1::Settlement { action, .. } => {
+                    if let Some(id) = action.title()
+                        && !self.titles.insert(id)
+                    {
+                        return Err(R::Conflict);
+                    }
+                }
+                ActionV1::Expire
+                    if !order.retained()
+                        && self.loans.get(&op.business).is_some_and(Loan::retained) =>
+                {
+                    for id in encumbered_titles(&order.c) {
+                        self.titles.remove(&id);
+                    }
+                }
+                _ => {}
+            }
             self.origins.insert(op.mandate, row);
             self.loans.insert(op.business, order);
         }
+        payouts.commit(&mut self.payouts);
         self.book = next;
         self.height = receipt.height;
         Ok(())

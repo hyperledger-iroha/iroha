@@ -838,7 +838,7 @@ mod tests {
             // This counter is written after the predicate was checked, while the tip
             // mutex is still held. wake_runner takes that same mutex, so it cannot
             // overtake the actual Condvar registration/unlock boundary.
-            let entered_deadline = Instant::now() + Duration::from_secs(1);
+            let entered_deadline = Instant::now() + crate::unit_test_support::HANG_LIMIT;
             while watch.runner_waiters.load(Ordering::Acquire) == 0
                 && Instant::now() < entered_deadline
             {
@@ -851,7 +851,7 @@ mod tests {
                 pending.store(true, Ordering::Release);
             }
             watch.wake_runner();
-            let woke = completion.recv_timeout(Duration::from_secs(1));
+            let woke = completion.recv_timeout(crate::unit_test_support::HANG_LIMIT);
             // Every test child closes naturally even if the notification was omitted.
             waiter.join().expect("actual original Condvar waiter");
             assert!(
@@ -881,7 +881,7 @@ mod tests {
         assert!(!watch.wait_for(4, Duration::from_millis(10)));
         let waiter = {
             let watch = Arc::clone(&watch);
-            std::thread::spawn(move || watch.wait_for(5, Duration::from_secs(10)))
+            std::thread::spawn(move || watch.wait_for(5, crate::unit_test_support::HANG_LIMIT))
         };
         watch.publish(4, hash(4));
         watch.publish(5, hash(5));

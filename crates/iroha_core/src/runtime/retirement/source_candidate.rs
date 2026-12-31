@@ -6,7 +6,7 @@
 //! permission to delete code. TODO(N14): require a real source-removed oldest-floor startup
 //! rehearsal, including retained codecs and proof verification, before any release verdict.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::OnceLock};
 
 use iroha_data_model::runtime::{
     definition::{
@@ -202,6 +202,34 @@ fn validate_compiled_definitions(
     Ok(())
 }
 
+/// The first immutable process-wide value that passed its complete check.
+///
+/// Only success is retained, by address. Every other value is checked in full each time.
+struct CheckedOnce<T: 'static>(OnceLock<&'static T>);
+
+impl<T: Sync> CheckedOnce<T> {
+    const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    fn require<E>(
+        &self,
+        value: &'static T,
+        check: impl FnOnce(&T) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if self
+            .0
+            .get()
+            .is_some_and(|checked| std::ptr::eq(*checked, value))
+        {
+            return Ok(());
+        }
+        check(value)?;
+        let _ = self.0.set(value);
+        Ok(())
+    }
+}
+
 fn validate_root_definitions<'a>(
     definitions: impl Iterator<Item = (&'a DefinitionId, &'a DefinitionDescriptorV1)>,
 ) -> Result<(), Attempt<Error>> {
@@ -363,11 +391,17 @@ pub(crate) fn verify_source_candidate<'view, 'state, 'review>(
         RuntimeRetirementRootV1,
     ) -> Result<Option<RuntimeRetirementProofV1>, Attempt<Error>>,
 ) -> Result<SourceCandidateEvidence<'view, 'state, 'review>, CandidateError> {
+    static CATALOG: CheckedOnce<crate::runtime::catalog::ReleaseCatalog> = CheckedOnce::new();
+
     sources.recheck_preimages()?;
     let cuts = RootCuts::new(parent, children)?;
     let catalog =
         crate::runtime::release_catalog().map_err(|error| Attempt::Rejected(invalid(error)))?;
-    parent.with_census_scope(|| validate_compiled_definitions(&catalog.definitions))??;
+    parent.with_census_scope(|| {
+        CATALOG.require(catalog, |catalog| {
+            validate_compiled_definitions(&catalog.definitions)
+        })
+    })??;
     for cut in std::iter::once(parent).chain(children.iter()) {
         cut.with_census_scope(|| {
             validate_root_definitions(cut.view().world().runtime_definitions().iter())

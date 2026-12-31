@@ -3,30 +3,47 @@
 use super::*;
 
 #[test]
-fn observed_removal_identifies_the_original_even_when_the_barrier_is_refused() {
+fn unlinks_identify_each_original_and_share_one_later_sync() {
+    let root = tempfile::tempdir().unwrap();
+    let directory = OwnerDirectory::open(root.path()).unwrap();
+    let mut originals = Vec::new();
+    for name in ["first", "second", "kept"] {
+        directory
+            .write_atomic(name, name.as_bytes(), PublishMode::CreateNew)
+            .unwrap();
+        let file = directory.open_regular_optional(name).unwrap().unwrap();
+        originals.push(FileIdentity::of(&file).unwrap());
+    }
+    let mut observed = Vec::new();
+    for (name, original) in ["first", "second"].into_iter().zip(&originals) {
+        let unlinked = directory
+            .unlink_regular(name, |identity| observed.push(identity))
+            .unwrap();
+        assert_eq!(unlinked, Some(*original));
+        assert!(directory.open_regular_optional(name).unwrap().is_none());
+    }
+    assert_eq!(observed, originals[..2]);
+    let retry = directory
+        .unlink_regular("first", |_| panic!("absence cannot identify a removal"))
+        .unwrap();
+    assert_eq!(retry, None);
+    directory.sync().unwrap();
+    assert!(directory.open_regular_optional("kept").unwrap().is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unlink_refuses_an_aliased_file_without_observing_it() {
     let root = tempfile::tempdir().unwrap();
     let directory = OwnerDirectory::open(root.path()).unwrap();
     directory
         .write_atomic("body", b"original", PublishMode::CreateNew)
         .unwrap();
-    let file = directory.open_regular_optional("body").unwrap().unwrap();
-    let original = FileIdentity::of(&file).unwrap();
-    drop(file);
-    let mut observed = None;
-    let error = directory
-        .remove_regular_observed("body", |removed| {
-            observed = Some(removed);
-            Err(io::Error::other("refused before sync"))
-        })
+    std::fs::hard_link(root.path().join("body"), root.path().join("alias")).unwrap();
+    directory
+        .unlink_regular("body", |_| panic!("a refused file was not removed"))
         .unwrap_err();
-    assert_eq!(error.to_string(), "refused before sync");
-    assert_eq!(observed, Some(original));
-    assert!(directory.open_regular_optional("body").unwrap().is_none());
-    let retry = directory
-        .remove_regular_observed("body", |_| panic!("absence cannot identify a removal"))
-        .unwrap();
-    assert_eq!(retry, None);
-    directory.sync().unwrap();
+    assert!(root.path().join("body").exists());
 }
 
 #[test]

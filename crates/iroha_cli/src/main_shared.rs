@@ -437,7 +437,11 @@ struct FeePaymentArgs {
     fee_program_revision: Option<u64>,
 }
 impl FeePaymentArgs {
-    fn selection(&self) -> Result<FeePaymentIntent> {
+    /// Return the sponsor program literal and revision, or `None` for authority payment.
+    ///
+    /// This check needs no client configuration. The program literal stays unparsed because its
+    /// account address is valid only under the configured chain discriminant.
+    fn sponsor_literal(&self) -> Result<Option<(&str, u64)>> {
         match self.fee_payer {
             Some(FeePayerArg::Authority) => {
                 if self.fee_program.is_some() || self.fee_program_revision.is_some() {
@@ -445,32 +449,38 @@ impl FeePaymentArgs {
                         "--fee-program and --fee-program-revision require `--fee-payer sponsor`"
                     );
                 }
-                Ok(FeePaymentIntent::authority(Vec::new(), None))
+                Ok(None)
             }
             Some(FeePayerArg::Sponsor) => {
-                let program_id = self
+                let program = self
                     .fee_program
                     .as_deref()
-                    .ok_or_else(|| eyre!("--fee-payer sponsor requires --fee-program"))?
-                    .parse()
-                    .wrap_err("invalid --fee-program")?;
+                    .ok_or_else(|| eyre!("--fee-payer sponsor requires --fee-program"))?;
                 let revision = self
                     .fee_program_revision
                     .ok_or_else(|| eyre!("--fee-payer sponsor requires --fee-program-revision"))?;
                 if revision == 0 {
                     eyre::bail!("--fee-program-revision must be greater than zero");
                 }
-                Ok(FeePaymentIntent::sponsor(
-                    program_id,
-                    revision,
-                    Vec::new(),
-                    None,
-                ))
+                Ok(Some((program, revision)))
             }
             None => eyre::bail!(
                 "transaction submission requires an explicit `--fee-payer authority` or `--fee-payer sponsor --fee-program <id> --fee-program-revision <revision>`"
             ),
         }
+    }
+    /// Resolve the fee source under the active chain discriminant.
+    fn selection(&self) -> Result<FeePaymentIntent> {
+        let Some((program, revision)) = self.sponsor_literal()? else {
+            return Ok(FeePaymentIntent::authority(Vec::new(), None));
+        };
+        let program_id = program.parse().wrap_err("invalid --fee-program")?;
+        Ok(FeePaymentIntent::sponsor(
+            program_id,
+            revision,
+            Vec::new(),
+            None,
+        ))
     }
 }
 #[derive(clap::Args, Debug, Clone)]

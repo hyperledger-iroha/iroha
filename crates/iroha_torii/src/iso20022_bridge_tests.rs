@@ -10221,7 +10221,7 @@ async fn external_audit_write_failure_marks_runtime_unhealthy_and_retries() {
     fs::remove_dir(&latest_anchor).expect("repair latest anchor path");
     // The retry performs real durable writes on a blocking worker. This watchdog
     // allows shared-disk scheduling without imposing a one-second service contract.
-    let recovered = tokio::time::timeout(Duration::from_secs(30), async {
+    let recovered = tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
         while !runtime.audit_persistence_is_healthy() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
