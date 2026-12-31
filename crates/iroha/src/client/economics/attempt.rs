@@ -295,12 +295,21 @@ mod tests {
         m: &MandateV1,
         prior: Option<&MandateV1>,
     ) -> EconomicProposalV1 {
-        let proposer = account.authority();
         let (stage, action) = if prior.is_none() {
             (EconomicStageV1::FirstAssembly, EconomicActionV1::Grant)
         } else {
             (EconomicStageV1::Ordinary, EconomicActionV1::Suspend)
         };
+        draft(account.authority(), m, prior, stage, action)
+    }
+
+    fn draft(
+        proposer: &AccountId,
+        m: &MandateV1,
+        prior: Option<&MandateV1>,
+        stage: EconomicStageV1,
+        action: EconomicActionV1,
+    ) -> EconomicProposalV1 {
         EconomicProposalV1 {
             stage,
             motion: EconomicMotionV1 {
@@ -416,16 +425,17 @@ mod tests {
 
     /// The first vote on `action`, proposed by the publisher of `m`.
     fn nomination(
-        account: &AccountClient,
         m: &MandateV1,
         prior: Option<&MandateV1>,
         action: EconomicActionV1,
     ) -> EconomicProposalV1 {
-        let mut p = proposal(account, m, None);
-        p.motion.action = action;
-        p.motion.proposer = m.publisher.clone();
-        p.motion.recusals = EconomicProposalV1::required_recusals(&m.publisher, m, prior).unwrap();
-        p
+        draft(
+            &m.publisher,
+            m,
+            prior,
+            EconomicStageV1::FirstAssembly,
+            action,
+        )
     }
 
     #[test]
@@ -440,7 +450,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let grant = |m: &MandateV1| nomination(&account, m, None, EconomicActionV1::Grant);
+        let grant = |m: &MandateV1| nomination(m, None, EconomicActionV1::Grant);
         let accept = |view: &FacilityReadV1, p: &EconomicProposalV1, pin| {
             account.prepare_office_acceptance(view, None, p, pin)
         };
@@ -563,7 +573,7 @@ mod tests {
         next.sequence += 1;
         next.predecessor = Some(old.id().unwrap());
         // An officer who keeps the office signs nothing, and cannot stop a change that way.
-        let kept = nomination(&account, &next, Some(&old), Amend);
+        let kept = nomination(&next, Some(&old), Amend);
         let refused = accept(&view, Some(&old), &kept).unwrap_err();
         assert!(
             refused
@@ -578,7 +588,7 @@ mod tests {
         );
         // An officer who gets another office signs for it.
         std::mem::swap(&mut next.auditor, &mut next.appeal);
-        let reassigned = nomination(&account, &next, Some(&old), Amend);
+        let reassigned = nomination(&next, Some(&old), Amend);
         assert!(accept(&view, Some(&old), &reassigned).is_ok());
         assert!(accept(&view, None, &reassigned).is_err());
         let mut stale = view;
@@ -594,7 +604,7 @@ mod tests {
         successor.manager = client_with_base_url(base_url()).account;
         successor.predecessor = Some(ended.id().unwrap());
         successor.sequence += 1;
-        let mut transfer = nomination(&account, &successor, Some(&ended), Transfer);
+        let mut transfer = nomination(&successor, Some(&ended), Transfer);
         let op = accept(&terminated, Some(&ended), &transfer)
             .unwrap()
             .operation()

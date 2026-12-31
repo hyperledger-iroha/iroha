@@ -54,7 +54,7 @@ are external observations on the same child. -/
 -- Rust: crates/iroha_data_model/src/governance/economics/roll.rs::pub const fn two_thirds(
 -- Rust: crates/iroha_data_model/src/governance/economics/roll.rs::pub const fn assembly_people(
 -- Rust: crates/iroha_data_model/src/governance/economics/roll.rs::pub fn check_present(
--- Rust: crates/iroha_core/src/governance/economic_authority/lineage.rs::pub(super) fn attempt_of<
+-- Rust: crates/iroha_core/src/governance/economic_authority/lineage.rs::pub(super) fn attempt_of(
 -- Rust: crates/iroha_core/src/governance/economic_authority/roll.rs::fn taken<
 -- Rust: crates/iroha_core/src/governance/economic_authority/roll.rs::fn roll_of<
 -- Rust: crates/iroha_core/src/governance/economic_authority/roll.rs::fn assembly(

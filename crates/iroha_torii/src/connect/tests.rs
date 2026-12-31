@@ -956,6 +956,7 @@ async fn local_session_takes_a_termination_report_from_a_peer() {
     let bus = Bus::new();
     let (sid, app_pk, nonce) = test_session_identity(0x59);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,
@@ -1031,6 +1032,7 @@ async fn peer_claims_leave_room_for_local_sessions() {
         .expect("a full claim share does not stop local session creation");
     let (sid, app_pk, nonce) = test_session_identity(0xf0);
     bus.register_tokens(
+        CLIENT,
         sid,
         app_pk,
         nonce,

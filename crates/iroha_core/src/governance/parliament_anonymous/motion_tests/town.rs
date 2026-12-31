@@ -11,7 +11,7 @@ use iroha_crypto::{Algorithm, Hash, KeyPair};
 use iroha_data_model::{
     Registrable,
     account::{Account, AccountId},
-    asset::{AssetBalancePolicy, AssetDefinition},
+    asset::{Asset, AssetBalancePolicy, AssetDefinition},
     block::{BlockHeader, consensus::SumeragiRootScope},
     domain::Domain,
     governance::{
@@ -99,7 +99,11 @@ pub(super) struct Town {
 }
 
 /// The network without any citizen or motion.
-fn base(accounts: impl IntoIterator<Item = AccountId>, slots: u16) -> World {
+fn base(
+    accounts: impl IntoIterator<Item = AccountId>,
+    balances: impl IntoIterator<Item = Asset>,
+    slots: u16,
+) -> World {
     let issuer = person(0xf0);
     let domain = DomainId::try_new("island", "universal").expect("a domain");
     let asset = sample_mandate().currency.asset;
@@ -112,12 +116,14 @@ fn base(accounts: impl IntoIterator<Item = AccountId>, slots: u16) -> World {
     )
     .build(&issuer);
     let accounts: BTreeSet<_> = accounts.into_iter().chain([issuer.clone()]).collect();
-    let mut world = World::with(
+    let mut world = World::with_assets(
         [Domain::new(domain).build(&issuer)],
         accounts
             .into_iter()
             .map(|account| Account::new(account.clone()).build(&account)),
         [shell],
+        balances,
+        [],
     );
     // This fixture starts after genesis. Restore the same registration on every restart.
     world.axt_asset_incarnations.insert(
@@ -132,6 +138,17 @@ fn base(accounts: impl IntoIterator<Item = AccountId>, slots: u16) -> World {
     let mut block = world.block();
     for parameter in [
         metadata(SumeragiRootScope::Global),
+        Parameter::Custom(
+            crate::smartcontracts::isi::domain::monetary_test_support::fees()
+                .into_custom_parameter()
+                .expect("the fee policy"),
+        ),
+        // Account deletion reads the committed staking policy even with no stakers.
+        crate::sumeragi::test_chain::authored_staking_fixture_parameter(),
+        // The same nominee can register again under the original test key.
+        crate::sumeragi::test_chain::crypto_fixture_policy()
+            .into_parameter()
+            .expect("the town's ordinary signature policy"),
         Parameter::Custom(
             ParliamentCandidateTestingPolicyV1::CANDIDATE_V1
                 .to_custom_parameter()
@@ -255,7 +272,7 @@ impl Town {
             .chain(sample_mandate().roles().into_iter().cloned())
             .chain([proposer.clone()])
             .collect();
-        let world = base(registered.iter().cloned(), slots);
+        let world = base(registered.iter().cloned(), [], slots);
         let mut block = world.block();
         for account in registered {
             let bond = CitizenshipRecord::new(account.clone(), Quantity::from(150_u32), 1);
@@ -828,9 +845,17 @@ impl Town {
             // construction and check it against the driver's own height below.
             let state = on(base(
                 from.accounts().iter().map(|(id, _)| id.clone()),
+                from.assets()
+                    .iter()
+                    .map(|(id, value)| Asset::new(id.clone(), value.as_ref().clone())),
                 self.slots,
             ));
             let mut block = state.world.block();
+            // Rebuild the asset indexes and supply from the balances above.
+            // Receiving restrictions and their revisions live on the account.
+            for (account, value) in from.accounts().iter() {
+                block.accounts.insert(account.clone(), value.clone());
+            }
             for (account, record) in from.citizens().iter() {
                 block.citizens.insert(account.clone(), record.clone());
             }

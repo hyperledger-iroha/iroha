@@ -5338,8 +5338,46 @@ def test_every_term_of_the_path_crates_is_pinned_with_the_limits_it_is_part_of()
         assert excluded_terms[key] == ["crates/iroha_core/src/sumeragi/lanes/record/original.rs: MAX_ORIGINAL_QC_BYTES"]
         assert holders[key][0]["exprs"] == {"SIGNATURE_LEN": width}
         assert holders[key][1].startswith("These constants specify the exact signature widths")
+    # RAM-LFE relations multiply their own round and limb counts. The import scan
+    # also follows the identically named round counts of the other proof crates.
+    projection = [
+        f"{ram}/decryption.rs: EQUATIONS",
+        f"{ram}/key_generation.rs: ROWS",
+        f"{ram}/transition.rs: EQUATIONS",
+    ]
+    rows = [f"{ram}/decryption/relation.rs: ROWS", f"{ram}/input/relation.rs: ROWS"]
+    foreign = "The import scan reaches other public ROUNDS constants"
+    poseidon2 = "crates/fastpq_prover/src/state_commitment_prototypes/poseidon2.rs"
+    pasta = "crates/iroha_pasta/src/poseidon/mod.rs"
+    geometry = {
+        (f"{ram}/batch.rs", "ROUNDS"): ("6", projection, "The RAM-LFE worker prepares at most four jobs"),
+        (f"{ram}/decryption.rs", "EQUATIONS"): ("2 * ROUNDS", rows, "The affine profile fixes 32,768 coefficients"),
+        (f"{ram}/key_generation.rs", "LIMBS"): (
+            "MAIN + 2",
+            [f"{ram}/key_generation.rs: ROWS"],
+            "The affine profile fixes 32,768 coefficients",
+        ),
+        (f"{ram}/transition.rs", "EQUATIONS"): ("6 * ROUNDS", rows, "The shared transition trait requires"),
+        (poseidon2, "ROUNDS"): ("FULL_ROUNDS + PARTIAL_ROUNDS", projection, foreign),
+        (poseidon2, "FULL_ROUNDS"): ("8", [f"{poseidon2}: ROUNDS"], foreign),
+        (poseidon2, "PARTIAL_ROUNDS"): ("22", [f"{poseidon2}: ROUNDS"], foreign),
+        ("crates/fastpq_prover/src/state_commitment_prototypes/rescue.rs", "ROUNDS"): ("7", projection, foreign),
+        ("crates/iroha_fold/src/claims.rs", "ROUNDS"): ("16", projection, foreign),
+        ("crates/iroha_parliament_ballot_proof/src/keccak_relation.rs", "ROUNDS"): ("24", projection, foreign),
+        (pasta, "ROUNDS"): ("FULL_ROUNDS + PARTIAL_ROUNDS", projection, foreign),
+        (pasta, "FULL_ROUNDS"): ("8", [f"{pasta}: ROUNDS"], foreign),
+        (pasta, "PARTIAL_ROUNDS"): ("57", [f"{pasta}: ROUNDS"], foreign),
+        ("crates/iroha_plonk_gadgets/src/sha256/native.rs", "ROUNDS"): ("64", projection, foreign),
+    }
+    for key, (expr, part_of, reason) in geometry.items():
+        assert holders[key][0]["exprs"][key[1]] == expr, key
+        assert excluded_terms[key] == part_of, key
+        assert holders[key][1].startswith(reason), key
     # Every other term retains the general term classification.
-    dedicated = {geometry_term, swap_depth, slots, pin_margin, backend, ballot, crc, payload, *por_terms, *signatures}
+    dedicated = {
+        geometry_term, swap_depth, slots, pin_margin, backend, ballot, crc, payload,
+        *por_terms, *signatures, *geometry,
+    }
     for key in excluded_terms:
         if key[0] == keys:
             assert holders[key] == (key_width, key_reason)

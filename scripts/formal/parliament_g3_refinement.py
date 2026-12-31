@@ -174,7 +174,7 @@ ITEMS = {
     "economic_roll_quorum": (ROLL_MODEL, "RollSizeV1", "#[must_use] pub const fn two_thirds("),
     "economic_pool": (ROLL_MODEL, "RollSizeV1", "#[must_use] pub const fn assembly_people("),
     "economic_check_present": (ROLL_MODEL, "RollSizeV1", "pub fn check_present("),
-    "economic_attempt_of": (LINEAGE, None, "pub(super) fn attempt_of<"),
+    "economic_attempt_of": (LINEAGE, None, "pub(super) fn attempt_of("),
     "economic_taken": (ROLL, None, "fn taken<"),
     "economic_roll_of": (ROLL, None, "fn roll_of<"),
     "economic_assembly": (ROLL, None, "fn assembly("),
@@ -1227,11 +1227,11 @@ def rustEconomicPresent (n present eligible : Nat) : Bool :=
   decide (rustEconomicQuorum n ≤ present ∧ present ≤ eligible ∧ eligible * 2 ≤ present * 3)
 
 """)
-rule("economic_attempt_of", """pub(super) fn attempt_of<'a>(
-    world: &'a impl WorldReadOnly,
+rule("economic_attempt_of", """pub(super) fn attempt_of(
+    world: &impl WorldReadOnly,
     content: ProposalContentId,
     sequence: u32,
-) -> Checked<Option<&'a Attempt>> {
+) -> Checked<Option<&Attempt>> {
     let id = checked_anonymous_governance_attempt_id_v1(content, sequence)
         .map_err(|original| canonical_decode_attempt_error(original, invalid))?;
     Ok(world.parliament_anonymous_attempts().get(&id))

@@ -996,6 +996,24 @@ mod tests {
     }
 
     #[test]
+    fn economic_custody_enforces_receiving_controls_at_transfer() {
+        // The payout planner can reserve a blocked payment. The eventual
+        // transfer must still enforce the recipient's current limits.
+        let authorization = NumericAssetMovementAuthorization::retained(
+            &ALICE_ID,
+            RetainedNumericAssetMovementPurpose::ProducerFinance(vec![0x31; 32]),
+        );
+        assert_eq!(
+            authorization.source_policy,
+            NumericAssetTransferSourcePolicy::EconomicCustody
+        );
+        assert_eq!(
+            authorization.control_policy,
+            NumericAssetTransferControlPolicy::Enforce
+        );
+    }
+
+    #[test]
     fn mandatory_movement_context_uses_stream_representability_independently_of_small_proof_quotas()
     {
         let (source, destination, amount) = inputs();

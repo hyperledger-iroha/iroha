@@ -74,11 +74,11 @@ pub(super) fn repeatable(attempt: &Attempt) -> Result<bool, RefusalV1> {
 }
 
 /// Attempt `sequence` of exactly `proposal`, if one was ever opened.
-pub(super) fn attempt_of<'a>(
-    world: &'a impl WorldReadOnly,
+pub(super) fn attempt_of(
+    world: &impl WorldReadOnly,
     content: ProposalContentId,
     sequence: u32,
-) -> Checked<Option<&'a Attempt>> {
+) -> Checked<Option<&Attempt>> {
     let id = checked_anonymous_governance_attempt_id_v1(content, sequence)
         .map_err(|original| canonical_decode_attempt_error(original, invalid))?;
     Ok(world.parliament_anonymous_attempts().get(&id))

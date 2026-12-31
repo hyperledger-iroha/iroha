@@ -263,7 +263,7 @@ impl AnonymousParliamentAttemptStateV1 {
         let ordered = self.generations.windows(2).all(|pair| {
             pair[0].elections.iter().all(|election| {
                 no_roster_height(&pair[0], election)
-                    .or(election.closed.map(|closed| closed.at.height))
+                    .or_else(|| election.closed.map(|closed| closed.at.height))
                     .is_some_and(|height| height <= pair[1].request_height)
             })
         });

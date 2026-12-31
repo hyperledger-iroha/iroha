@@ -779,6 +779,11 @@ current mandate digest, a new operation ID and a positive amount in minor
 units. `ActionV1::ClaimReserved(amount)` has no destination field. Set
 `business` to the facility and `prior` to its observed revision. Only the
 original beneficiary can collect, in whole or part, including after closure.
+If another operation advances the facility revision first, even in the same
+block, Core refuses the stale claim without reducing the credit. After a
+confirmed refusal, refresh the signed read and review the remaining amount
+and mandate before preparing a new claim. If submission status is unknown,
+reconcile the original operation ID first.
 Execution rechecks the remaining credit, mandatory enrollment, incoming availability and holding
 limits. A refused claim cannot turn into another credit. A successful claim
 reduces financial credit first and then restricted civic credit. Neither

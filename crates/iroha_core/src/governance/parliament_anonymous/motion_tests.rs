@@ -22,6 +22,7 @@ use super::{
 };
 use crate::state::WorldReadOnly;
 
+mod owed;
 mod town;
 use town::{DAY_MS, Town, at, person, seated};
 
@@ -63,10 +64,19 @@ fn a_grant_and_a_termination_pass_while_citizens_join_leave_and_stay_away() {
     let first = town
         .open(&at(&grant, Stage::FirstAssembly), 0)
         .expect("open");
+    // Opening and the start of review are separate blocks. Only a registration
+    // below the actual review start height can join this roll.
+    assert_eq!(
+        town.drive(first, |driver| driver.block(1_000)),
+        vec![super::AnonymousLifecycleItemV1::StartQualification]
+    );
     let newcomer = person(0x90);
     town.join(&newcomer);
     town.leave(&everyone[0]).expect("nothing holds this bond");
-    town.drive(first, Driver::qualify);
+    assert_eq!(
+        town.drive(first, Driver::step),
+        vec![super::AnonymousLifecycleItemV1::EndQualification]
+    );
     town.request(first).expect("the first draw");
     town.restart();
     assert_eq!(
@@ -681,6 +691,15 @@ fn a_no_and_a_narrow_yes_of_all_citizens_are_final() {
         let assent = at(&grant, Stage::CitizenAssent(second));
         let vote = town.open(&assent, 0).expect("open");
         town.prepare(vote, 0);
+        // All citizens were asked. Check the pool itself, since excluding the
+        // seated voters later could hide a second, unauthorized invitation.
+        let confirmation = crate::governance::economic_authority::confirmation_voters(
+            town.state.view().world(),
+            &vote,
+            citizens(30),
+        )
+        .expect("the vote is still open");
+        assert!(confirmation.is_empty());
         let decision = town.count(vote, JURY, ballots);
         assert!(
             matches!(
@@ -838,7 +857,10 @@ fn a_restart_refuses_records_that_the_live_rules_refuse() {
         .open(&at(&grant, Stage::SecondAssembly(first)), 0)
         .expect("open");
     town.drive(second, Driver::qualify);
+    let qualified = town.attempt(second);
     town.request(second).expect("the draw");
+    let requested = (town.height, town.now_ms);
+    let pool = candidates(&town, second);
     assert_eq!(town.restore(), Ok(()));
 
     // An acceptance disappears, or was signed only after the motion opened.
@@ -884,7 +906,7 @@ fn a_restart_refuses_records_that_the_live_rules_refuse() {
 
     // The first assembly never passed.
     let passed = town.attempt(first);
-    let mut open = passed.unsettled_for_test();
+    let open = passed.unsettled_for_test();
     town.transact(|tx| {
         tx.world
             .parliament_anonymous_attempts
@@ -894,13 +916,29 @@ fn a_restart_refuses_records_that_the_live_rules_refuse() {
     .expect("replace");
     assert!(town.restore().is_err());
     // Somebody outside the roll was invited, or somebody from the first assembly.
-    open = town.attempt(second);
     for stranger in [
         person(0x98),
         seated(&passed).first().expect("seated").clone(),
     ] {
-        let mut changed = open.clone();
-        changed.invite_for_test(stranger);
+        // Rebuild the request, including the count, candidate root and request
+        // ID. A stale root would fail generic sortition validation before the
+        // economic restore check could examine who is on this second roll.
+        let mut invited = pool.clone();
+        assert!(invited.insert(stranger));
+        let mut changed = qualified.clone();
+        let network = super::test_driver::network();
+        changed
+            .register_initial_sortition(
+                second,
+                &network,
+                requested.0,
+                requested.1,
+                invited.into_iter().collect(),
+            )
+            .expect("well-formed request");
+        changed
+            .validate(&network)
+            .expect("coherent draw commitments");
         town.transact(|tx| {
             tx.world
                 .parliament_anonymous_attempts
@@ -911,7 +949,8 @@ fn a_restart_refuses_records_that_the_live_rules_refuse() {
             Ok(())
         })
         .expect("replace");
-        assert!(refusal(town.restore()).contains("Conflict"));
+        let reason = refusal(town.restore());
+        assert!(reason.contains("Conflict"), "{reason}");
     }
 }
 

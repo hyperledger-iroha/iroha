@@ -17,7 +17,7 @@ impl Client {
         max_mandates: u64,
     ) -> Result<()> {
         eyre::ensure!(
-            view.network == self.network_id && view.account == self.account,
+            (view.network, &view.account) == (self.network_id, &self.account),
             "foreign economic facility observation"
         );
         reconcile(view, max_mandates, |id| self.get_economic_mandate(id))
@@ -117,6 +117,32 @@ mod tests {
     use iroha_data_model::governance::economics::reads::{
         ApplicationOutcomesV1, ExposureV1, MandateSummaryV1,
     };
+
+    #[test]
+    fn reconciliation_checks_both_network_and_viewer_before_any_lookup() {
+        use crate::client::evidence_http_tests::{base_url, client_with_base_url};
+
+        let client = client_with_base_url(base_url());
+        let mut view =
+            FacilityReadV1::project(client.network_id, 12, [1; 32], client.account.clone(), None)
+                .unwrap();
+        let reason = |view: &FacilityReadV1| {
+            client
+                .reconcile_economic_facility(view, 1)
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(reason(&view), "missing economic facility");
+        view.account = client_with_base_url(base_url()).account;
+        assert_ne!(view.account, client.account);
+        assert_eq!(reason(&view), "foreign economic facility observation");
+        view.account = client.account.clone();
+        view.network = iroha_data_model::NetworkId::from_genesis_hash(
+            iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(b"other network")),
+        );
+        assert_ne!(view.network, client.network_id);
+        assert_eq!(reason(&view), "foreign economic facility observation");
+    }
 
     #[test]
     fn same_height_chain_preserves_original_custody_and_counts_administration_once() {

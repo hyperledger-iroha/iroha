@@ -224,9 +224,13 @@ C10 identity `f06b6d0e…` with the DA proof scheme's corrected label (tag 0 `So
 formerly `MerkleSha256`) and the exact BLAKE3 commitment `chunk_root`; the stored pin-intent
 types keep the frozen baseline layout. The new closure includes
 the tag-7 C10 result with its original rejection, receipts, emissions and source. The current build computes
-`dd227d5fd1106761a72b48bb3b88c4bb5bdbfb10f4ca2d974b7348a41445cda3`
+`a221f9306ccf36f41022c0455ce774b5b224c03beecc7b1d3a0336a490b62c31`
 with the single IVM ABI, the certified result's projected validator rosters
-and the `PqV1` beacon binding. The consensus schema includes the optional
+and the `PqV1` beacon binding. The governance block-start rows of the signed
+block include the lifecycle item `LapseRequest` (tag 9), appended after the
+earlier nine tags, whose bytes are unchanged. Only an economic Parliament
+attempt writes it, and that requires a qualified binding ballot. A decoder
+built before this addition refuses the item. The consensus schema includes the optional
 `Proposal.exclusion` timeout certificate between `justify` and `parent_qc`
 in both proposal messages and signed evidence (§7.4 of `sumeragi.md`).
 The signed block covers the pre- and

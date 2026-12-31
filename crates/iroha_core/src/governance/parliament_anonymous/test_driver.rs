@@ -798,13 +798,6 @@ impl AnonymousParliamentAttemptStateV1 {
         state
     }
 
-    /// Add `account` to the candidates of the last draw, which no transaction can do.
-    pub(super) fn invite_for_test(&mut self, account: AccountId) {
-        let draw = self.generations.last_mut().expect("a requested draw");
-        draw.candidates.push(account);
-        draw.candidates.sort_unstable();
-    }
-
     /// Replace the count of eligible citizens that the first draw request recorded.
     pub(super) fn count_for_test(&mut self, count: Option<u32>) {
         self.generations
