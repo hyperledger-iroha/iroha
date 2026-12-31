@@ -24,7 +24,7 @@ impl Faults for PausedOriginalRecovery {
         // This is only a bounded harness-cleanup guard, not a liveness success threshold.
         self.resume
             .lock()
-            .recv_timeout(Duration::from_secs(30))
+            .recv_timeout(crate::unit_test_support::HOLD_LIMIT)
             .map_err(io::Error::other)?;
         if self.refuse {
             return Err(io::Error::other(RECOVERY_REFUSAL));
@@ -117,7 +117,7 @@ fn original_recovery_control(control: OriginalRecoveryControl) {
     );
     let (event, observation, result) = std::thread::scope(|scope| {
         let worker = scope.spawn(|| fixture.stores.runtime_store(LANE, &INCARNATION));
-        let event = acquired.recv_timeout(Duration::from_secs(30));
+        let event = acquired.recv_timeout(crate::unit_test_support::HANG_LIMIT);
         let map_free = event.is_ok() && fixture.stores.stores.try_lock().is_some();
         // The nonblocking probe makes the old defect fail at our causal assertion,
         // rather than hanging the harness trying to enter the known-held map.
@@ -407,7 +407,9 @@ fn final_inflight_incoming_opening_cleans_cancelled_request_but_keeps_historical
             // The independent runtime joins and resumes the same physical opening.
             // It does not borrow the original proposal scope, which may now be dropped.
             let worker = threads.spawn(|| stores.runtime_store(LANE, &INCARNATION));
-            let entered = acquired.recv_timeout(Duration::from_secs(5)).is_ok();
+            let entered = acquired
+                .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+                .is_ok();
             let unlocked = stores.stores.try_lock().is_some();
             if entered && unlocked {
                 if historical {

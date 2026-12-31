@@ -264,7 +264,7 @@ async fn gc_worker_reports_shutdown_and_storage_failure() {
     let clean_worker = super::start_gc_worker(clean_shutdown.clone()).expect("start GC worker");
     clean_shutdown.send();
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(1), clean_worker)
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, clean_worker)
             .await
             .expect("GC worker observes shutdown")
             .expect("GC worker joins"),
@@ -277,7 +277,7 @@ async fn gc_worker_reports_shutdown_and_storage_failure() {
     let failed_worker =
         super::start_gc_worker(failure_shutdown).expect("root preflight still succeeds");
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(1), failed_worker)
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, failed_worker)
             .await
             .expect("GC storage failure is visible")
             .expect("GC worker joins"),
@@ -296,7 +296,7 @@ async fn gc_worker_reports_shutdown_and_storage_failure() {
     let failed_worker =
         super::start_gc_worker(failure_shutdown).expect("root preflight still succeeds");
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(1), failed_worker)
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, failed_worker)
             .await
             .expect("GC metadata failure is visible")
             .expect("GC worker joins"),
@@ -375,7 +375,7 @@ async fn attachment_sanitizer_stdin_timeout_retains_admission_until_writer_finis
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             self.entered.send(()).expect("signal blocked write");
             self.release
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(crate::test_utils::HOLD_LIMIT)
                 .expect("release blocked write");
             Ok(bytes.len())
         }
@@ -400,11 +400,11 @@ async fn attachment_sanitizer_stdin_timeout_retains_admission_until_writer_finis
     .expect_err("a stalled child must not block the Job owner");
     assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     blocked
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(crate::test_utils::HANG_LIMIT)
         .expect("stdin writer must reach the blocked pipe");
     assert_eq!(semaphore.available_permits(), 0);
     release.send(()).unwrap();
-    let _permit = tokio::time::timeout(Duration::from_secs(2), semaphore.acquire())
+    let _permit = tokio::time::timeout(crate::test_utils::HANG_LIMIT, semaphore.acquire())
         .await
         .expect("completed writer must return admission")
         .unwrap();
@@ -444,7 +444,7 @@ fn attachment_sanitizer_stdout_reader_retains_admission_until_eof() {
         Some(admission),
     );
     entered_rx
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(crate::test_utils::HANG_LIMIT)
         .expect("sanitizer stdout reader must block");
     assert_eq!(
         semaphore.available_permits(),
@@ -456,7 +456,7 @@ fn attachment_sanitizer_stdout_reader_retains_admission_until_eof() {
         .expect("release sanitizer stdout reader");
     assert_eq!(
         result
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(crate::test_utils::HANG_LIMIT)
             .expect("sanitizer stdout result")
             .expect("sanitizer stdout read"),
         Vec::<u8>::new()
@@ -502,7 +502,7 @@ fn attachment_sanitizer_stdout_reader_contains_panic_and_releases_admission() {
 
     assert_eq!(
         result
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(crate::test_utils::HANG_LIMIT)
             .expect("panicking sanitizer reader must report a terminal result")
             .expect_err("reader panic must become an opaque sanitizer error"),
         "attachment sanitizer stdout reader panicked"
@@ -514,7 +514,7 @@ fn attachment_sanitizer_stdout_reader_contains_panic_and_releases_admission() {
     );
     assert!(
         !dropped_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(crate::test_utils::HANG_LIMIT)
             .expect("panicking reader must be dropped on its physical thread"),
         "thread-local shutdown-hook suppression must clear after recovery"
     );

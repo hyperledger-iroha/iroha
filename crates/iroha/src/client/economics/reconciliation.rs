@@ -16,7 +16,10 @@ impl Client {
         view: &FacilityReadV1,
         max_mandates: u64,
     ) -> Result<()> {
-        eyre::ensure!(view.network == self.network_id, "foreign economic facility");
+        eyre::ensure!(
+            (view.network, &view.account) == (self.network_id, &self.account),
+            "foreign economic facility observation"
+        );
         reconcile(view, max_mandates, |id| self.get_economic_mandate(id))
     }
 }
@@ -37,13 +40,16 @@ fn reconcile(
     head.validate_exposure()
         .map_err(|e| eyre!("invalid facility balances: {e:?}"))?;
     let mut remaining = head.totals;
-    // Administration is shared across mandates. The head already excludes
-    // civic escrow. Only the residual custody belongs to the order ledgers.
+    // Administration and reserved payouts belong to the facility. Public
+    // custody already excludes private civic funds. Never subtract the
+    // account-specific claimable balance, which may include civic income.
     remaining.custody = remaining
         .custody
         .checked_sub(remaining.administration)
-        .ok_or_else(|| eyre!("uncovered economic administration"))?;
+        .and_then(|balance| balance.checked_sub(remaining.reserved_payouts))
+        .ok_or_else(|| eyre!("uncovered economic administration or payout reserves"))?;
     remaining.administration = 0;
+    remaining.reserved_payouts = 0;
     let mut live = head.exposure.live_orders;
     let mut current = Some(head.mandate);
     let mut seen = std::collections::BTreeSet::new();
@@ -90,6 +96,7 @@ fn reconcile(
             fees: debit(remaining.fees, t.fees)?,
             custody: debit(remaining.custody, t.custody)?,
             administration: debit(remaining.administration, t.administration)?,
+            reserved_payouts: debit(remaining.reserved_payouts, t.reserved_payouts)?,
             junior_undrawn: debit(remaining.junior_undrawn, t.junior_undrawn)?,
             junior_released: debit(remaining.junior_released, t.junior_released)?,
             junior_lost: debit(remaining.junior_lost, t.junior_lost)?,
@@ -110,6 +117,32 @@ mod tests {
     use iroha_data_model::governance::economics::reads::{
         ApplicationOutcomesV1, ExposureV1, MandateSummaryV1,
     };
+
+    #[test]
+    fn reconciliation_checks_both_network_and_viewer_before_any_lookup() {
+        use crate::client::evidence_http_tests::{base_url, client_with_base_url};
+
+        let client = client_with_base_url(base_url());
+        let mut view =
+            FacilityReadV1::project(client.network_id, 12, [1; 32], client.account.clone(), None)
+                .unwrap();
+        let reason = |view: &FacilityReadV1| {
+            client
+                .reconcile_economic_facility(view, 1)
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(reason(&view), "missing economic facility");
+        view.account = client_with_base_url(base_url()).account;
+        assert_ne!(view.account, client.account);
+        assert_eq!(reason(&view), "foreign economic facility observation");
+        view.account = client.account.clone();
+        view.network = iroha_data_model::NetworkId::from_genesis_hash(
+            iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(b"other network")),
+        );
+        assert_ne!(view.network, client.network_id);
+        assert_eq!(reason(&view), "foreign economic facility observation");
+    }
 
     #[test]
     fn same_height_chain_preserves_original_custody_and_counts_administration_once() {
@@ -148,15 +181,17 @@ mod tests {
             outstanding: 160,
             returned: 40,
             undrawn: 40,
-            custody: 60 + reserve,
+            custody: 60 + reserve + 18,
+            reserved_payouts: 18,
             at_risk: 180,
             administration: reserve,
             ..Default::default()
         };
-        let head = FacilityReadV1::project(
+        let mut head = FacilityReadV1::project(
             network,
             33,
             first.facility,
+            first.manager.clone(),
             Some((
                 second,
                 EconomicActionV1::Amend,
@@ -169,6 +204,7 @@ mod tests {
             )),
         )
         .unwrap();
+        head.claimable = 42;
         assert!(reconcile(&head, 1, |_| panic!("over-budget query")).is_err());
         let check = |rows: &[MandateReadV1]| {
             let mut rows = rows.iter().rev();
@@ -178,7 +214,7 @@ mod tests {
         };
         check(&origins).unwrap();
         assert!(check(&origins[1..]).is_err());
-        for i in 0..10 {
+        for i in 0..11 {
             let mut rows = origins.clone();
             let row = rows[0].summary.as_mut().unwrap();
             match i {
@@ -194,6 +230,7 @@ mod tests {
                     row.outcomes.live += 1;
                 }
                 8 => row.totals.at_risk -= 1,
+                9 => row.totals.reserved_payouts = 1,
                 _ => row.mandate = [91; 32],
             }
             assert!(check(&rows).is_err(), "variant {i}");

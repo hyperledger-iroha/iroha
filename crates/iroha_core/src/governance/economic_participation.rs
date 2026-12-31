@@ -14,6 +14,7 @@ use iroha_data_model::{
         economics::{Id, RefusalV1, civic::*, digest},
         types::BeaconSessionId,
     },
+    nexus::FeeSponsorProgramRevisionKey,
 };
 use mv::storage::StorageReadOnly as _;
 use norito::codec::{Decode, Encode};
@@ -201,8 +202,8 @@ impl CivicStateV1 {
         Ok(())
     }
 
-    /// Apply a signed step using the containing block height. A rejection has
-    /// no transfer and leaves the prior state unchanged.
+    /// Apply an unsponsored step at the containing block height. A rejection
+    /// has no transfer and leaves the prior state unchanged.
     ///
     /// # Errors
     /// Returns the procedural, custody, or authority refusal before committing.
@@ -212,6 +213,30 @@ impl CivicStateV1 {
         height: u64,
         action: CivicActionV1,
     ) -> Result<CivicReceiptV1> {
+        self.apply_with_filing_sponsor(signer, height, action, None)
+    }
+
+    /// Execution and replay supply the same private fee observation. The
+    /// program owner gains no authority to sign and no extra support.
+    pub(crate) fn apply_with_filing_sponsor(
+        &mut self,
+        signer: &AccountId,
+        height: u64,
+        action: CivicActionV1,
+        sponsor: Option<&FeeSponsorProgramRevisionKey>,
+    ) -> Result<CivicReceiptV1> {
+        if let Some(key) = sponsor
+            && (key.revision == 0
+                || !matches!(
+                    &action,
+                    CivicActionV1::Petition(PetitionCommandV1 {
+                        step: PetitionStepV1::File(_),
+                        ..
+                    })
+                ))
+        {
+            return Err(Error::Evidence);
+        }
         if signer == &self.policy.escrow || signer.class() == AccountClass::Protocol {
             return Err(Error::Unauthorized);
         }
@@ -308,7 +333,7 @@ impl CivicStateV1 {
                 ))
             }
             Action::Petition(command) => {
-                let (status, effect) = next.petition(signer, command)?;
+                let (status, effect) = next.petition(signer, command, sponsor)?;
                 receipt.petition = Some(status);
                 effect
             }

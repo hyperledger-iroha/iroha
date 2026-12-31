@@ -127,17 +127,17 @@ async fn da_ingest_compute_jobs_respect_configured_parallelism() {
     }
     drop(started_tx);
     let first = started_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(crate::test_utils::HANG_LIMIT)
         .expect("first compute job should start");
     let second = started_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(crate::test_utils::HANG_LIMIT)
         .expect("second compute job should start");
     assert_ne!(first, second);
     assert_eq!(peak.load(Ordering::SeqCst), LIMIT);
     let rejected_job_ran = Arc::new(AtomicBool::new(false));
     let rejected_job_ran_in_worker = Arc::clone(&rejected_job_ran);
     let err = tokio::time::timeout(
-        Duration::from_secs(2),
+        crate::test_utils::HANG_LIMIT,
         run_da_ingest_compute_job(Arc::clone(&limiter), move || {
             rejected_job_ran_in_worker.store(true, Ordering::SeqCst);
             Ok::<_, (StatusCode, String)>(())
@@ -174,7 +174,7 @@ async fn cancelled_da_ingest_keeps_compute_permit_until_physical_worker_exits() 
         Ok::<_, (StatusCode, String)>(())
     }));
     started_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(crate::test_utils::HANG_LIMIT)
         .expect("physical compute job should start");
     task.abort();
     let join_error = task
@@ -186,10 +186,13 @@ async fn cancelled_da_ingest_keeps_compute_permit_until_physical_worker_exits() 
         "request cancellation must not release capacity while physical work continues"
     );
     release_tx.send(()).expect("release physical compute job");
-    let permit = tokio::time::timeout(Duration::from_secs(2), limiter.clone().acquire_owned())
-        .await
-        .expect("physical worker should release capacity")
-        .expect("compute limiter should remain open");
+    let permit = tokio::time::timeout(
+        crate::test_utils::HANG_LIMIT,
+        limiter.clone().acquire_owned(),
+    )
+    .await
+    .expect("physical worker should release capacity")
+    .expect("compute limiter should remain open");
     drop(permit);
 }
 #[test]
@@ -3348,6 +3351,36 @@ fn supplied_taikai_manifest_rejects_zero_issued_at() {
         "unexpected zero issued_at_unix error: {}",
         err.1
     );
+}
+
+#[test]
+fn supplied_taikai_manifest_rejects_a_future_issue_time() {
+    let (mut request, mut supplied) = taikai_manifest_fixture();
+    let canonical = normalize_payload(&request)
+        .expect("normalize payload")
+        .into_vec();
+    let chunk_store = build_chunk_store(&request, canonical.as_slice());
+    let manifest_metadata = supplied.manifest.metadata.clone();
+    let queued_at = 1_701_000_200;
+    let mut resolve = |issued_at_unix| {
+        supplied.manifest.issued_at_unix = issued_at_unix;
+        request.norito_manifest = Some(to_bytes(&supplied.manifest).expect("encode manifest"));
+        resolve_manifest(
+            &request,
+            &chunk_store,
+            canonical.as_slice(),
+            &manifest_metadata,
+            &request.retention_policy,
+            queued_at,
+            &DaRentPolicyV1::default(),
+        )
+    };
+    resolve(queued_at + ISSUE_TIME_SKEW_SECS).expect("a slightly fast clock is accepted");
+    for issued_at_unix in [queued_at + ISSUE_TIME_SKEW_SECS + 1, u64::MAX] {
+        let error = resolve(issued_at_unix).expect_err("a future issue time must reject");
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
+        assert!(error.1.contains("is in the future"), "{}", error.1);
+    }
 }
 
 #[test]

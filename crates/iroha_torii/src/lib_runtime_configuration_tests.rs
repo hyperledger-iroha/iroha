@@ -1884,7 +1884,7 @@ mod sorafs_evidence_viewer_startup_tests {
         });
         tokio::task::yield_now().await;
         shutdown.send();
-        let server_result = tokio::time::timeout(Duration::from_secs(1), supervision)
+        let server_result = tokio::time::timeout(crate::test_utils::HANG_LIMIT, supervision)
             .await
             .expect("normal compaction shutdown must not hang")
             .expect("compaction supervisor task must not panic")
@@ -1905,7 +1905,7 @@ mod sorafs_evidence_viewer_startup_tests {
             Ok::<(), std::io::Error>(())
         };
         let failure = tokio::time::timeout(
-            Duration::from_secs(1),
+            crate::test_utils::HANG_LIMIT,
             supervise_evidence_viewer_compaction_worker(shutdown.clone(), Some(worker), server),
         )
         .await
@@ -1930,7 +1930,7 @@ mod sorafs_evidence_viewer_startup_tests {
             Ok::<(), std::io::Error>(())
         };
         let failure = tokio::time::timeout(
-            Duration::from_secs(1),
+            crate::test_utils::HANG_LIMIT,
             supervise_evidence_viewer_compaction_worker(shutdown.clone(), Some(worker), server),
         )
         .await
@@ -2064,7 +2064,7 @@ mod test_api_router_runtime_tests {
         release_tx
             .send(())
             .expect("release retained physical completion");
-        tokio::time::timeout(Duration::from_secs(5), teardown)
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, teardown)
             .await
             .expect("test runtime teardown completes")
             .expect("test runtime teardown task joins");

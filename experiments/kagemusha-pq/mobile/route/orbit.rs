@@ -8,6 +8,10 @@ use plonky2::{
 };
 #[path = "block_mask.rs"]
 pub(super) mod block_mask;
+#[path = "linear_form.rs"]
+pub(super) mod linear_form;
+#[path = "middle.rs"]
+pub(super) mod middle;
 type Q = QuarticExtension<F>;
 type X = ExtensionTarget<2>;
 const DOMAIN: &[u8] = b"KP/ROUTE/QUARTIC/1";
@@ -189,12 +193,6 @@ impl Wide {
             b.add_extension(self.1, other.1),
         )
     }
-    fn minus(self, b: &mut B, other: Self) -> Self {
-        Self(
-            b.sub_extension(self.0, other.0),
-            b.sub_extension(self.1, other.1),
-        )
-    }
     fn scale(self, b: &mut B, c: X) -> Self {
         Self(b.mul_extension(self.0, c), b.mul_extension(self.1, c))
     }
@@ -213,14 +211,6 @@ impl Wide {
         let a = b.mul_extension(self.0, self.0);
         b.sub_extension(a, c)
     }
-    fn at(self, b: &mut B, row: [X; 4]) -> Self {
-        let mut y = Self(row[3], b.zero_extension());
-        for &x in row[..3].iter().rev() {
-            y = y.mul(b, self);
-            y.0 = b.add_extension(y.0, x);
-        }
-        y
-    }
 }
 
 pub(in crate::recursive::whole) type Rows = [[X; 4]; 3];
@@ -234,6 +224,7 @@ pub(super) fn constrain(
     pads: &[Target; 8],
     rows: Rows,
     weights: [[X; 8]; 2],
+    lanes: [[X; 3]; 2],
     active: BoolTarget,
     out: &mut Vec<Target>,
 ) -> X {
@@ -265,22 +256,7 @@ pub(super) fn constrain(
     for k in [step, scale, rhs] {
         k.push(out);
     }
-    let [x, u, v] = rows.map(|row| t.at(b, row));
-    let left = from_fn(|i| b.convert_to_ext(pads[i]));
-    let l = t.at(b, left);
-    let right = from_fn(|i| b.convert_to_ext(pads[4 + i]));
-    let h = t.at(b, right);
-    let x = scale.mul(b, x);
-    let high = h.minus(b, v);
-    let high = step.mul(b, high);
-    let low = l.minus(b, u);
-    let low = low.plus(b, x);
-    let lhs = low.plus(b, high);
-    let diff = lhs.minus(b, rhs);
-    for limb in [diff.0, diff.1] {
-        let used = b.scalar_mul_ext(active.target, limb);
-        b.connect_extension(used, zero);
-    }
+    linear_form::constrain(b, active, rows, pads, z, lanes, t, [scale, step, rhs]);
     // Rows are native base coordinates in the order u, v, tau.
     let square = t.mul(b, t);
     let cube = square.mul(b, t);

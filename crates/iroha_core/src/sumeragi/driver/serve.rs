@@ -15,6 +15,7 @@ use iroha_sumeragi::{
 use std::{
     collections::{BTreeMap, VecDeque},
     io,
+    time::Instant,
 };
 const ENTRY_FRAMING: usize = 16;
 
@@ -382,7 +383,8 @@ impl ServeSched {
 }
 
 /// Consecutive metadata entries, including an oversized first entry as the protocol permits.
-/// Read errors are propagated; they never produce an empty successful response.
+/// Read errors are propagated; they never produce an empty successful response. A request that
+/// starts below the retained history gets no entries, because entries must be consecutive.
 ///
 /// # Errors
 ///
@@ -395,6 +397,9 @@ pub fn entries(
     max_bytes: u32,
 ) -> Result<Vec<SyncEntry>, Attempt<io::Error>> {
     let (mut out, mut bytes) = (Vec::new(), 0usize);
+    if from_height < blocks.first_servable_height() {
+        return Ok(out);
+    }
     for offset in 0..u64::from(max_count) {
         let Some(height) = from_height.checked_add(offset) else {
             break;
@@ -450,6 +455,8 @@ pub struct Served {
 pub(super) struct DeliveryBatch {
     frames: Vec<Frame>,
     recipients: Vec<Recipient>,
+    /// When the transport last admitted a frame, or when the batch was made.
+    progressed: Instant,
 }
 struct Recipient {
     peer: PublicKey,
@@ -493,7 +500,11 @@ impl DeliveryBatch {
                     pending: None,
                 })
                 .collect(),
+            progressed: Instant::now(),
         })
+    }
+    pub(super) const fn progressed(&self) -> Instant {
+        self.progressed
     }
     /// Core may rotate the destinations of the same source-bound fetch. Intersection peers
     /// keep their exact original occurrence; removed peers explicitly cancel their receipt.
@@ -527,6 +538,7 @@ impl DeliveryBatch {
                 };
                 match outcome {
                     SendOutcome::Admitted => {
+                        self.progressed = Instant::now();
                         recipient.next += 1;
                         if recipient.metered {
                             bytes += self.frames[index].bytes.len() as u64;
@@ -597,6 +609,7 @@ pub fn serve(
             payload: true,
             ..Served::default()
         };
+        worker.drop_idle_responses(Instant::now());
         deliver(worker, net, &mut served)?;
         match request {
             ServeRequest::Blocks {

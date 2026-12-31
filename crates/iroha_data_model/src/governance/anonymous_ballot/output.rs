@@ -258,7 +258,8 @@ pub struct CastingClockEstablishedV1 {
 }
 
 /// A positioned Parliament item of the block-start pass, with the occurrence it applied to
-/// (design §8.1). The variant order is the order of the pass.
+/// (design §8.1). The variant order is the order of the pass, except that `LapseRequest`
+/// belongs to G2a rank 1 and was appended.
 #[derive(
     Clone,
     Copy,
@@ -334,6 +335,13 @@ pub enum GovernanceLifecycleItemV1 {
     #[codec(index = 8)]
     OpenBallot {
         /// The jury.
+        body: ParliamentBody,
+    },
+    /// G2a rank 1: nobody made the draw request `body` waited for, and the economic attempt
+    /// ended.
+    #[codec(index = 9)]
+    LapseRequest {
+        /// The body whose draw nobody requested.
         body: ParliamentBody,
     },
 }

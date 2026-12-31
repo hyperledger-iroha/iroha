@@ -831,6 +831,7 @@ fn effective_proxy_routing_decision_prefers_receiver_recomputed_route() {
 #[cfg(feature = "connect")]
 #[test]
 fn proxy_signed_query_decode_requires_valid_signature_and_exact_bytes() {
+    let state = crate::mk_app_state_for_tests().state.clone();
     let key_pair =
         checked_torii_test_ed25519_keypair(0xfd, "derive signed proxy query fixture key");
     let authority = AccountId::new(key_pair.public_key().clone());
@@ -846,6 +847,7 @@ fn proxy_signed_query_decode_requires_valid_signature_and_exact_bytes() {
         admission.as_ref(),
         norito::DecodeLimits::new(0, 0, 0, 0, 0),
         super::ProxySignedQueryReplayScope::Client,
+        &state,
     ) else {
         panic!("a proxy signed query must obey its decode allocation ceiling");
     };
@@ -856,6 +858,7 @@ fn proxy_signed_query_decode_requires_valid_signature_and_exact_bytes() {
         admission.as_ref(),
         limits,
         super::ProxySignedQueryReplayScope::Client,
+        &state,
     )
     .expect("the original signed query should verify");
     assert_eq!(verified.authority, authority);
@@ -877,6 +880,7 @@ fn proxy_signed_query_decode_requires_valid_signature_and_exact_bytes() {
             admission.as_ref(),
             limits,
             super::ProxySignedQueryReplayScope::Client,
+            &state,
         )
         .is_err(),
         "a peer cannot replace the client authority after signing",
@@ -892,6 +896,7 @@ fn proxy_signed_query_decode_requires_valid_signature_and_exact_bytes() {
             admission.as_ref(),
             limits,
             super::ProxySignedQueryReplayScope::Client,
+            &state,
         )
         .is_err(),
         "a peer cannot replace the signed query payload",
@@ -904,6 +909,7 @@ fn proxy_signed_query_decode_requires_valid_signature_and_exact_bytes() {
         admission.as_ref(),
         limits,
         super::ProxySignedQueryReplayScope::Client,
+        &state,
     ) else {
         panic!("trailing proxy query bytes must fail exact decoding");
     };
@@ -912,6 +918,7 @@ fn proxy_signed_query_decode_requires_valid_signature_and_exact_bytes() {
 #[cfg(feature = "connect")]
 #[test]
 fn signed_proxy_route_scan_rejects_client_continuations_and_route_tampering() {
+    let state = crate::mk_app_state_for_tests().state.clone();
     let key_pair =
         checked_torii_test_ed25519_keypair(0xf9, "derive signed proxy continuation fixture key");
     let authority = AccountId::new(key_pair.public_key().clone());
@@ -936,6 +943,7 @@ fn signed_proxy_route_scan_rejects_client_continuations_and_route_tampering() {
         admission.as_ref(),
         limits,
         super::ProxySignedQueryReplayScope::RouteScanDeferred,
+        &state,
     )
     .expect("the client continuation signature should be valid");
     let response = super::reject_proxy_client_continuation(&request, "signed route scan")

@@ -17,12 +17,15 @@
 //! Size and structural limits are enforced to reject oversized or malformed payloads
 //! deterministically (see [`crate::stark::StarkVerifierLimits`]).
 #![allow(clippy::needless_pass_by_value)]
-use fastpq_isi::{GoldilocksDigestDomainV1, hash_bytes_384_v1};
+use fastpq_isi::{GoldilocksDigest384DomainPrefixV1, GoldilocksDigestDomainV1, hash_bytes_384_v1};
 use iroha_data_model::privacy::{
     GoldilocksDigest384V1, PRIVACY_EXACT12_CATALOG_COMMITMENT_BYTES_V1,
 };
 use norito::derive::{JsonDeserialize, JsonSerialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+};
 pub mod taira_fhe;
 /// An unsuccessful STARK producer retaining original local codec/verification causes.
 /// This is a local operation result, never an invalid incoming-proof verdict.
@@ -601,8 +604,8 @@ impl StarkMerkleDomainV1 {
         }
     }
 }
-fn stark_catalog_commitment_bytes_v1() -> [u8; 32] {
-    PRIVACY_EXACT12_CATALOG_COMMITMENT_BYTES_V1
+const fn stark_catalog_commitment_bytes_v1() -> &'static [u8; 32] {
+    &PRIVACY_EXACT12_CATALOG_COMMITMENT_BYTES_V1
 }
 
 fn stark_digest_v1(
@@ -617,7 +620,7 @@ fn stark_digest_v1(
     let catalog = stark_catalog_commitment_bytes_v1();
     hash_bytes_384_v1(
         GoldilocksDigestDomainV1 {
-            catalog: &catalog,
+            catalog,
             protocol: params.domain_tag.as_bytes(),
             profile: STARK_FRI_PROFILE_ID_V1.as_bytes(),
             role,
@@ -629,6 +632,96 @@ fn stark_digest_v1(
         fields,
     )
     .map(Into::into)
+}
+/// Hashes the Merkle trees of one proof.
+///
+/// A proof hashes thousands of leaves and nodes in a few domains, and the frames of one domain
+/// differ only in their index, counter and fields. The bytes that a domain's frames share are
+/// absorbed once; every digest equals the one-shot [`stark_digest_v1`].
+struct StarkTreeHasherV1<'a> {
+    params: &'a StarkFriParamsV1,
+    // At most two domains for every tree of the proof, so a scan finds one fast enough.
+    prefixes: RefCell<Vec<StarkTreePrefixV1<'a>>>,
+}
+struct StarkTreePrefixV1<'a> {
+    role: &'static [u8],
+    phase: &'static [u8],
+    level: u64,
+    prefix: GoldilocksDigest384DomainPrefixV1<'a>,
+}
+impl<'a> StarkTreeHasherV1<'a> {
+    fn new(params: &'a StarkFriParamsV1) -> Self {
+        Self {
+            params,
+            prefixes: RefCell::default(),
+        }
+    }
+    fn digest(
+        &self,
+        role: &'static [u8],
+        phase: &'static [u8],
+        level: u64,
+        index: u64,
+        counter: u64,
+        fields: &[&[u8]],
+    ) -> Option<GoldilocksDigest384V1> {
+        let mut prefixes = self.prefixes.borrow_mut();
+        let known = prefixes
+            .iter()
+            .position(|known| (known.role, known.phase, known.level) == (role, phase, level));
+        let position = match known {
+            Some(position) => position,
+            None => {
+                let prefix = GoldilocksDigest384DomainPrefixV1::new(GoldilocksDigestDomainV1 {
+                    catalog: stark_catalog_commitment_bytes_v1(),
+                    protocol: self.params.domain_tag.as_bytes(),
+                    profile: STARK_FRI_PROFILE_ID_V1.as_bytes(),
+                    role,
+                    phase,
+                    level,
+                    index: 0,
+                    counter: 0,
+                })?;
+                prefixes.push(StarkTreePrefixV1 {
+                    role,
+                    phase,
+                    level,
+                    prefix,
+                });
+                prefixes.len() - 1
+            }
+        };
+        prefixes[position]
+            .prefix
+            .hash_at_with_counter(index, counter, fields)
+            .map(Into::into)
+    }
+}
+/// The fold challenges of one proof. Every query of a round uses the same one.
+struct StarkFriChallengesV1<'a> {
+    params: &'a StarkFriParamsV1,
+    transcript_label: &'a str,
+    rounds: Vec<(GoldilocksDigest384V1, Fp4)>,
+}
+impl<'a> StarkFriChallengesV1<'a> {
+    const fn new(params: &'a StarkFriParamsV1, transcript_label: &'a str) -> Self {
+        Self {
+            params,
+            transcript_label,
+            rounds: Vec::new(),
+        }
+    }
+    /// The challenge of `round`, whose commitment is `root`. Queries walk the rounds in order.
+    fn at(&mut self, round: usize, root: &GoldilocksDigest384V1) -> Option<Fp4> {
+        if let Some((_, challenge)) = self.rounds.get(round).filter(|(known, _)| known == root) {
+            return Some(*challenge);
+        }
+        let challenge = fri_round_challenge(self.params, self.transcript_label, round, root)?;
+        if round == self.rounds.len() {
+            self.rounds.push((*root, challenge));
+        }
+        Some(challenge)
+    }
 }
 #[doc(hidden)]
 pub fn stark_public_digest_v1(
@@ -654,7 +747,7 @@ pub fn stark_open_verify_domain_digest_v1(
     let catalog = stark_catalog_commitment_bytes_v1();
     hash_bytes_384_v1(
         GoldilocksDigestDomainV1 {
-            catalog: &catalog,
+            catalog,
             protocol: b"iroha-native-stark-open-verify-v1",
             profile: STARK_FRI_PROFILE_ID_V1.as_bytes(),
             role: b"outer-binding",
@@ -674,7 +767,7 @@ pub(crate) fn stark_open_verify_air_terms_digest_v1(
     let catalog = stark_catalog_commitment_bytes_v1();
     hash_bytes_384_v1(
         GoldilocksDigestDomainV1 {
-            catalog: &catalog,
+            catalog,
             protocol: b"iroha-native-stark-open-verify-v1",
             profile: STARK_FRI_PROFILE_ID_V1.as_bytes(),
             role: b"public-statement",
@@ -688,15 +781,14 @@ pub(crate) fn stark_open_verify_air_terms_digest_v1(
     .map(Into::into)
 }
 fn merkle_leaf_hash(
-    params: &StarkFriParamsV1,
+    hasher: &StarkTreeHasherV1<'_>,
     domain: StarkMerkleDomainV1,
     val: Fq,
     index: usize,
 ) -> Option<GoldilocksDigest384V1> {
     let index = u64::try_from(index).ok()?;
     let value = val.to_le_bytes();
-    stark_digest_v1(
-        params,
+    hasher.digest(
         domain.role.domain_tag(),
         b"field-leaf",
         domain.oracle_level,
@@ -706,15 +798,14 @@ fn merkle_leaf_hash(
     )
 }
 fn fri_merkle_leaf_hash(
-    params: &StarkFriParamsV1,
+    hasher: &StarkTreeHasherV1<'_>,
     domain: StarkMerkleDomainV1,
     value: Fp4,
     index: usize,
 ) -> Option<GoldilocksDigest384V1> {
     let index = u64::try_from(index).ok()?;
     let value = value.to_le_bytes();
-    stark_digest_v1(
-        params,
+    hasher.digest(
         domain.role.domain_tag(),
         b"fp4-leaf",
         domain.oracle_level,
@@ -724,7 +815,7 @@ fn fri_merkle_leaf_hash(
     )
 }
 fn merkle_node_hash(
-    params: &StarkFriParamsV1,
+    hasher: &StarkTreeHasherV1<'_>,
     domain: StarkMerkleDomainV1,
     merkle_depth: usize,
     index: usize,
@@ -733,8 +824,7 @@ fn merkle_node_hash(
 ) -> Option<GoldilocksDigest384V1> {
     let index = u64::try_from(index).ok()?;
     let merkle_depth = u64::try_from(merkle_depth).ok()?;
-    stark_digest_v1(
-        params,
+    hasher.digest(
         domain.role.domain_tag(),
         b"node",
         domain.oracle_level,
@@ -745,7 +835,7 @@ fn merkle_node_hash(
 }
 /// Verify a Merkle inclusion proof for a leaf value to `root`.
 fn merkle_verify(
-    params: &StarkFriParamsV1,
+    hasher: &StarkTreeHasherV1<'_>,
     domain: StarkMerkleDomainV1,
     root: &GoldilocksDigest384V1,
     leaf: Fq,
@@ -754,7 +844,7 @@ fn merkle_verify(
     let Some(mut current_index) = merkle_path_index(path) else {
         return false;
     };
-    let Some(mut acc) = merkle_leaf_hash(params, domain, leaf, current_index) else {
+    let Some(mut acc) = merkle_leaf_hash(hasher, domain, leaf, current_index) else {
         return false;
     };
     for (depth, sib) in path.siblings.iter().enumerate() {
@@ -766,9 +856,9 @@ fn merkle_verify(
         let dir_bit = (path.dirs[byte] >> (i % 8)) & 1; // 0: leaf on left, 1: leaf on right
         let parent_index = current_index / 2;
         acc = match if dir_bit == 0 {
-            merkle_node_hash(params, domain, depth + 1, parent_index, &acc, sib)
+            merkle_node_hash(hasher, domain, depth + 1, parent_index, &acc, sib)
         } else {
-            merkle_node_hash(params, domain, depth + 1, parent_index, sib, &acc)
+            merkle_node_hash(hasher, domain, depth + 1, parent_index, sib, &acc)
         } {
             Some(value) => value,
             None => return false,
@@ -778,7 +868,7 @@ fn merkle_verify(
     &acc == root
 }
 fn fri_merkle_verify(
-    params: &StarkFriParamsV1,
+    hasher: &StarkTreeHasherV1<'_>,
     domain: StarkMerkleDomainV1,
     root: &GoldilocksDigest384V1,
     leaf: Fp4,
@@ -787,7 +877,7 @@ fn fri_merkle_verify(
     let Some(mut current_index) = merkle_path_index(path) else {
         return false;
     };
-    let Some(mut acc) = fri_merkle_leaf_hash(params, domain, leaf, current_index) else {
+    let Some(mut acc) = fri_merkle_leaf_hash(hasher, domain, leaf, current_index) else {
         return false;
     };
     for (depth, sibling) in path.siblings.iter().enumerate() {
@@ -798,9 +888,9 @@ fn fri_merkle_verify(
         let parent_index = current_index / 2;
         let direction = (path.dirs[byte] >> (depth % 8)) & 1;
         acc = match if direction == 0 {
-            merkle_node_hash(params, domain, depth + 1, parent_index, &acc, sibling)
+            merkle_node_hash(hasher, domain, depth + 1, parent_index, &acc, sibling)
         } else {
-            merkle_node_hash(params, domain, depth + 1, parent_index, sibling, &acc)
+            merkle_node_hash(hasher, domain, depth + 1, parent_index, sibling, &acc)
         } {
             Some(value) => value,
             None => return false,
@@ -1530,7 +1620,7 @@ pub struct StarkVerifyEnvelopeV1 {
     pub transcript_label: String,
 }
 fn merkle_levels_from_values(
-    params: &StarkFriParamsV1,
+    hasher: &StarkTreeHasherV1<'_>,
     values: &[Fq],
     domain: StarkMerkleDomainV1,
 ) -> Option<Vec<Vec<GoldilocksDigest384V1>>> {
@@ -1541,7 +1631,7 @@ fn merkle_levels_from_values(
         .iter()
         .copied()
         .enumerate()
-        .map(|(index, value)| merkle_leaf_hash(params, domain, value, index))
+        .map(|(index, value)| merkle_leaf_hash(hasher, domain, value, index))
         .collect::<Option<Vec<_>>>()?;
     let mut levels = Vec::new();
     let mut merkle_depth = 0_usize;
@@ -1558,7 +1648,7 @@ fn merkle_levels_from_values(
         merkle_depth = merkle_depth.checked_add(1)?;
         for (index, pair) in current.as_chunks::<2>().0.iter().enumerate() {
             next.push(merkle_node_hash(
-                params,
+                hasher,
                 domain,
                 merkle_depth,
                 index,
@@ -1571,7 +1661,7 @@ fn merkle_levels_from_values(
     Some(levels)
 }
 fn fri_merkle_levels_from_values(
-    params: &StarkFriParamsV1,
+    hasher: &StarkTreeHasherV1<'_>,
     values: &[Fp4],
     domain: StarkMerkleDomainV1,
 ) -> Option<Vec<Vec<GoldilocksDigest384V1>>> {
@@ -1582,7 +1672,7 @@ fn fri_merkle_levels_from_values(
         .iter()
         .copied()
         .enumerate()
-        .map(|(index, value)| fri_merkle_leaf_hash(params, domain, value, index))
+        .map(|(index, value)| fri_merkle_leaf_hash(hasher, domain, value, index))
         .collect::<Option<Vec<_>>>()?;
     let mut levels = Vec::new();
     let mut merkle_depth = 0_usize;
@@ -1598,7 +1688,7 @@ fn fri_merkle_levels_from_values(
         let mut next = Vec::with_capacity(current.len() / 2);
         for (index, pair) in current.as_chunks::<2>().0.iter().enumerate() {
             next.push(merkle_node_hash(
-                params,
+                hasher,
                 domain,
                 merkle_depth,
                 index,
@@ -1658,12 +1748,15 @@ fn stark_constant_field_merkle_root_v1(
         return None;
     }
     let values = vec![value; value_count];
-    let levels =
-        merkle_levels_from_values(params, &values, StarkMerkleDomainV1::air_composition())?;
+    let levels = merkle_levels_from_values(
+        &StarkTreeHasherV1::new(params),
+        &values,
+        StarkMerkleDomainV1::air_composition(),
+    )?;
     merkle_root_from_levels(&levels)
 }
 fn merkle_levels_from_hashes(
-    params: &StarkFriParamsV1,
+    hasher: &StarkTreeHasherV1<'_>,
     leaves: Vec<GoldilocksDigest384V1>,
     domain: StarkMerkleDomainV1,
 ) -> Option<Vec<Vec<GoldilocksDigest384V1>>> {
@@ -1686,7 +1779,7 @@ fn merkle_levels_from_hashes(
         merkle_depth = merkle_depth.checked_add(1)?;
         for (index, pair) in current.as_chunks::<2>().0.iter().enumerate() {
             next.push(merkle_node_hash(
-                params,
+                hasher,
                 domain,
                 merkle_depth,
                 index,
@@ -1699,7 +1792,7 @@ fn merkle_levels_from_hashes(
     Some(levels)
 }
 fn merkle_verify_hash(
-    params: &StarkFriParamsV1,
+    hasher: &StarkTreeHasherV1<'_>,
     domain: StarkMerkleDomainV1,
     root: &GoldilocksDigest384V1,
     leaf: &GoldilocksDigest384V1,
@@ -1718,9 +1811,9 @@ fn merkle_verify_hash(
         let dir_bit = (path.dirs[byte] >> (i % 8)) & 1;
         let parent_index = current_index / 2;
         acc = match if dir_bit == 0 {
-            merkle_node_hash(params, domain, depth + 1, parent_index, &acc, sib)
+            merkle_node_hash(hasher, domain, depth + 1, parent_index, &acc, sib)
         } else {
-            merkle_node_hash(params, domain, depth + 1, parent_index, sib, &acc)
+            merkle_node_hash(hasher, domain, depth + 1, parent_index, sib, &acc)
         } {
             Some(value) => value,
             None => return false,
@@ -1740,8 +1833,11 @@ pub fn stark_merkle_root_from_field_values_v1(
         .copied()
         .map(Fq::from_canonical_u64)
         .collect::<Option<Vec<_>>>()?;
-    let levels =
-        merkle_levels_from_values(params, &values, StarkMerkleDomainV1::air_composition())?;
+    let levels = merkle_levels_from_values(
+        &StarkTreeHasherV1::new(params),
+        &values,
+        StarkMerkleDomainV1::air_composition(),
+    )?;
     merkle_root_from_levels(&levels)
 }
 /// Build a v1 STARK AIR trace Merkle root from row-major trace values.
@@ -1750,12 +1846,14 @@ pub fn stark_air_trace_root_from_rows_v1(
     params: &StarkFriParamsV1,
     rows: &[Vec<u64>],
 ) -> Option<GoldilocksDigest384V1> {
+    let hasher = StarkTreeHasherV1::new(params);
     let trace_leaves = rows
         .iter()
         .enumerate()
-        .map(|(index, row)| stark_air_trace_leaf_hash(params, row, index))
+        .map(|(index, row)| stark_air_trace_leaf_hash(&hasher, row, index))
         .collect::<Option<Vec<_>>>()?;
-    let levels = merkle_levels_from_hashes(params, trace_leaves, StarkMerkleDomainV1::air_trace())?;
+    let levels =
+        merkle_levels_from_hashes(&hasher, trace_leaves, StarkMerkleDomainV1::air_trace())?;
     merkle_root_from_levels(&levels)
 }
 /// Build a V1 auxiliary-composition Merkle root and path from canonical field values.
@@ -1772,7 +1870,7 @@ pub fn stark_merkle_root_and_path_from_field_values_v1(
         .map(Fq::from_canonical_u64)
         .collect::<Option<Vec<_>>>()?;
     let levels = merkle_levels_from_values(
-        params,
+        &StarkTreeHasherV1::new(params),
         &values,
         StarkMerkleDomainV1::auxiliary_composition(),
     )?;
@@ -1841,10 +1939,11 @@ pub fn validate_stark_air_opening_commitment_roots_with_limits_v1(
     {
         return Err("opening Merkle path index mismatch");
     }
-    let row_leaf = stark_air_trace_leaf_hash(params, &opening.row, opening_index)
+    let hasher = StarkTreeHasherV1::new(params);
+    let row_leaf = stark_air_trace_leaf_hash(&hasher, &opening.row, opening_index)
         .ok_or("row leaf hash failed")?;
     if !merkle_verify_hash(
-        params,
+        &hasher,
         StarkMerkleDomainV1::air_trace(),
         &air.trace_root,
         &row_leaf,
@@ -1852,10 +1951,10 @@ pub fn validate_stark_air_opening_commitment_roots_with_limits_v1(
     ) {
         return Err("row Merkle root mismatch");
     }
-    let next_row_leaf = stark_air_trace_leaf_hash(params, &opening.next_row, next_index)
+    let next_row_leaf = stark_air_trace_leaf_hash(&hasher, &opening.next_row, next_index)
         .ok_or("next-row leaf hash failed")?;
     if !merkle_verify_hash(
-        params,
+        &hasher,
         StarkMerkleDomainV1::air_trace(),
         &air.trace_root,
         &next_row_leaf,
@@ -1866,7 +1965,7 @@ pub fn validate_stark_air_opening_commitment_roots_with_limits_v1(
     let composition =
         Fq::from_canonical_u64(opening.composition_value).ok_or("composition field element")?;
     if !merkle_verify(
-        params,
+        &hasher,
         StarkMerkleDomainV1::air_composition(),
         &air.composition_root,
         composition,
@@ -1918,6 +2017,8 @@ pub(crate) fn validate_stark_fri_query_shape_and_indices_with_limits_v1(
         queries.len(),
         total_domain,
     )?;
+    let hasher = StarkTreeHasherV1::new(params);
+    let mut challenges = StarkFriChallengesV1::new(params, transcript_label);
     for (chain, mut idx_layer) in queries.iter().zip(base_indices.iter().copied()) {
         if chain.len() != expected_chain_len {
             return Err("FRI query chain length mismatch");
@@ -1964,19 +2065,20 @@ pub(crate) fn validate_stark_fri_query_shape_and_indices_with_limits_v1(
                 .ok_or("FRI query current layer index overflow")?;
             let next_domain = StarkMerkleDomainV1::fri_layer(round + 1)
                 .ok_or("FRI query next layer index overflow")?;
-            if !fri_merkle_verify(params, current_domain, current_root, y0, &decommit.path_y0)
-                || !fri_merkle_verify(params, current_domain, current_root, y1, &decommit.path_y1)
+            if !fri_merkle_verify(&hasher, current_domain, current_root, y0, &decommit.path_y0)
+                || !fri_merkle_verify(&hasher, current_domain, current_root, y1, &decommit.path_y1)
             {
                 return Err("FRI query Merkle root mismatch");
             }
-            let beta = fri_round_challenge(params, transcript_label, round, current_root)
+            let beta = challenges
+                .at(round, current_root)
                 .ok_or("FRI query challenge derivation failed")?;
             let x = domain_x_for_pair(layer_domain, expected_j)
                 .ok_or("FRI query domain element derivation failed")?;
             if fri_fold_pair(y0, y1, beta, x) != Some(z) {
                 return Err("FRI query fold relation mismatch");
             }
-            if !fri_merkle_verify(params, next_domain, next_root, z, &decommit.path_z) {
+            if !fri_merkle_verify(&hasher, next_domain, next_root, z, &decommit.path_z) {
                 return Err("FRI query folded Merkle root mismatch");
             }
             layer_domain /= fold_arity;
@@ -2042,6 +2144,8 @@ pub fn validate_stark_fri_query_shape_for_base_indices_with_limits_v1(
         return Err(STARK_FRI_QUERY_INDEX_REPEATED_ERROR);
     }
     let fold_arity = usize::from(params.fold_arity);
+    let hasher = StarkTreeHasherV1::new(params);
+    let mut challenges = StarkFriChallengesV1::new(params, transcript_label);
     for (chain, mut idx_layer) in queries.iter().zip(base_indices.iter().copied()) {
         if chain.len() != expected_chain_len {
             return Err("FRI query chain length mismatch");
@@ -2088,19 +2192,20 @@ pub fn validate_stark_fri_query_shape_for_base_indices_with_limits_v1(
                 .ok_or("FRI query current layer index overflow")?;
             let next_domain = StarkMerkleDomainV1::fri_layer(round + 1)
                 .ok_or("FRI query next layer index overflow")?;
-            if !fri_merkle_verify(params, current_domain, current_root, y0, &decommit.path_y0)
-                || !fri_merkle_verify(params, current_domain, current_root, y1, &decommit.path_y1)
+            if !fri_merkle_verify(&hasher, current_domain, current_root, y0, &decommit.path_y0)
+                || !fri_merkle_verify(&hasher, current_domain, current_root, y1, &decommit.path_y1)
             {
                 return Err("FRI query Merkle root mismatch");
             }
-            let beta = fri_round_challenge(params, transcript_label, round, current_root)
+            let beta = challenges
+                .at(round, current_root)
                 .ok_or("FRI query challenge derivation failed")?;
             let x = domain_x_for_pair(layer_domain, expected_j)
                 .ok_or("FRI query domain element derivation failed")?;
             if fri_fold_pair(y0, y1, beta, x) != Some(z) {
                 return Err("FRI query fold relation mismatch");
             }
-            if !fri_merkle_verify(params, next_domain, next_root, z, &decommit.path_z) {
+            if !fri_merkle_verify(&hasher, next_domain, next_root, z, &decommit.path_z) {
                 return Err("FRI query folded Merkle root mismatch");
             }
             layer_domain /= fold_arity;
@@ -2188,7 +2293,7 @@ fn stark_air_row(index: usize, public_digest: &GoldilocksDigest384V1) -> Option<
     ])
 }
 fn stark_air_trace_leaf_hash(
-    params: &StarkFriParamsV1,
+    hasher: &StarkTreeHasherV1<'_>,
     row: &[u64],
     index: usize,
 ) -> Option<GoldilocksDigest384V1> {
@@ -2205,8 +2310,7 @@ fn stark_air_trace_leaf_hash(
     for value in row {
         row_bytes.extend_from_slice(&value.to_le_bytes());
     }
-    stark_digest_v1(
-        params,
+    hasher.digest(
         StarkMerkleTreeRoleV1::AirTrace.domain_tag(),
         b"row-leaf",
         0,
@@ -2228,10 +2332,11 @@ fn stark_binding_air_trace_root(
         return None;
     }
     let depth = usize::from(params.n_log2);
+    let hasher = StarkTreeHasherV1::new(params);
     let mut frontier = vec![None; depth + 1];
     for index in 0..domain_size {
         let row = stark_air_row(index, public_digest)?;
-        let mut accumulated = stark_air_trace_leaf_hash(params, &row, index)?;
+        let mut accumulated = stark_air_trace_leaf_hash(&hasher, &row, index)?;
         let mut level = 0_usize;
         loop {
             let slot = frontier.get_mut(level)?;
@@ -2242,7 +2347,7 @@ fn stark_binding_air_trace_root(
             let merkle_depth = level.checked_add(1)?;
             let parent_index = index.checked_shr(u32::try_from(merkle_depth).ok()?)?;
             accumulated = merkle_node_hash(
-                params,
+                &hasher,
                 StarkMerkleDomainV1::air_trace(),
                 merkle_depth,
                 parent_index,
@@ -2668,6 +2773,7 @@ fn synthesize_stark_fri_envelope_from_values_with_base_indices(
         return Err("STARK base evaluations do not match domain size".to_owned());
     }
     let fold_arity = params.fold_arity as usize;
+    let hasher = StarkTreeHasherV1::new(&params);
     let mut layer_values: Vec<Vec<Fp4>> = Vec::with_capacity(required_layers + 1);
     let mut layer_merkle = Vec::with_capacity(required_layers + 1);
     let mut roots = Vec::with_capacity(required_layers + 1);
@@ -2678,7 +2784,7 @@ fn synthesize_stark_fri_envelope_from_values_with_base_indices(
             .ok_or_else(|| "missing STARK FRI layer".to_owned())?;
         let fri_domain = StarkMerkleDomainV1::fri_layer(round)
             .ok_or_else(|| "STARK FRI layer index overflow".to_owned())?;
-        let levels = fri_merkle_levels_from_values(&params, current, fri_domain)
+        let levels = fri_merkle_levels_from_values(&hasher, current, fri_domain)
             .ok_or_else(|| "failed to build STARK FRI Merkle layer".to_owned())?;
         let root = merkle_root_from_levels(&levels)
             .ok_or_else(|| "failed to derive STARK FRI root".to_owned())?;
@@ -2704,7 +2810,7 @@ fn synthesize_stark_fri_envelope_from_values_with_base_indices(
     }
     let final_domain = StarkMerkleDomainV1::fri_layer(required_layers)
         .ok_or_else(|| "STARK final FRI layer index overflow".to_owned())?;
-    let final_levels = fri_merkle_levels_from_values(&params, final_values, final_domain)
+    let final_levels = fri_merkle_levels_from_values(&hasher, final_values, final_domain)
         .ok_or_else(|| "failed to build STARK final FRI Merkle layer".to_owned())?;
     let final_root = merkle_root_from_levels(&final_levels)
         .ok_or_else(|| "failed to derive STARK final FRI root".to_owned())?;
@@ -2878,7 +2984,7 @@ pub fn stark_air_public_digest_from_composition(
     let catalog = stark_catalog_commitment_bytes_v1();
     hash_bytes_384_v1(
         GoldilocksDigestDomainV1 {
-            catalog: &catalog,
+            catalog,
             protocol: b"iroha-native-stark-air-v1",
             profile: STARK_FRI_PROFILE_ID_V1.as_bytes(),
             role: b"public-statement",
@@ -3037,21 +3143,22 @@ fn prove_stark_fri_air_envelope_from_rows_and_composition_values_fq_bytes(
             return Err(("STARK AIR row contains non-canonical field element".to_owned()).into());
         }
     }
+    let hasher = StarkTreeHasherV1::new(&params);
     let trace_leaves = rows
         .iter()
         .enumerate()
         .map(|(index, row)| {
-            stark_air_trace_leaf_hash(&params, row, index)
+            stark_air_trace_leaf_hash(&hasher, row, index)
                 .ok_or_else(|| "failed to hash STARK AIR row".to_owned())
         })
         .collect::<Result<Vec<_>, _>>()?;
     let trace_levels =
-        merkle_levels_from_hashes(&params, trace_leaves, StarkMerkleDomainV1::air_trace())
+        merkle_levels_from_hashes(&hasher, trace_leaves, StarkMerkleDomainV1::air_trace())
             .ok_or_else(|| "failed to build STARK AIR trace commitment".to_owned())?;
     let trace_root = merkle_root_from_levels(&trace_levels)
         .ok_or_else(|| "failed to derive STARK AIR trace root".to_owned())?;
     let composition_levels = merkle_levels_from_values(
-        &params,
+        &hasher,
         &composition_values,
         StarkMerkleDomainV1::air_composition(),
     )
@@ -3743,7 +3850,7 @@ pub fn prove_stark_fri_composition_envelope_bytes(
         expected = expected.add(coeff.mul(value));
     }
     let comp_levels = merkle_levels_from_values(
-        &envelope.params,
+        &StarkTreeHasherV1::new(&envelope.params),
         &[expected],
         StarkMerkleDomainV1::auxiliary_composition(),
     )
@@ -3773,13 +3880,14 @@ struct StarkAirOpeningQuery<'a> {
     first_decommit: &'a FoldDecommitV1,
 }
 fn verify_stark_air_opening(
-    params: &StarkFriParamsV1,
+    hasher: &StarkTreeHasherV1<'_>,
     air: &StarkAirProofV1,
     query: StarkAirOpeningQuery<'_>,
     total_domain: usize,
     limits: &StarkVerifierLimits,
     context: StarkAirVerificationContext<'_>,
 ) -> bool {
+    let params = hasher.params;
     let StarkAirOpeningQuery {
         opening,
         base_index,
@@ -3810,12 +3918,12 @@ fn verify_stark_air_opening(
     {
         return false;
     }
-    let row_leaf = match stark_air_trace_leaf_hash(params, &opening.row, base_index) {
+    let row_leaf = match stark_air_trace_leaf_hash(hasher, &opening.row, base_index) {
         Some(value) => value,
         None => return false,
     };
     if !merkle_verify_hash(
-        params,
+        hasher,
         StarkMerkleDomainV1::air_trace(),
         &air.trace_root,
         &row_leaf,
@@ -3823,12 +3931,12 @@ fn verify_stark_air_opening(
     ) {
         return false;
     }
-    let next_row_leaf = match stark_air_trace_leaf_hash(params, &opening.next_row, next_index) {
+    let next_row_leaf = match stark_air_trace_leaf_hash(hasher, &opening.next_row, next_index) {
         Some(value) => value,
         None => return false,
     };
     if !merkle_verify_hash(
-        params,
+        hasher,
         StarkMerkleDomainV1::air_trace(),
         &air.trace_root,
         &next_row_leaf,
@@ -3841,7 +3949,7 @@ fn verify_stark_air_opening(
         None => return false,
     };
     if !merkle_verify(
-        params,
+        hasher,
         StarkMerkleDomainV1::air_composition(),
         &air.composition_root,
         composition,
@@ -4092,6 +4200,8 @@ fn verify_decoded_stark_fri_envelope_with_context(
             Err(_) => return false,
         },
     };
+    let hasher = StarkTreeHasherV1::new(&env.params);
+    let mut challenges = StarkFriChallengesV1::new(&env.params, &env.transcript_label);
     for (qi, (chain, base_index)) in env
         .proof
         .queries
@@ -4109,7 +4219,7 @@ fn verify_decoded_stark_fri_envelope_with_context(
             return false;
         };
         if !verify_stark_air_opening(
-            &env.params,
+            &hasher,
             air,
             StarkAirOpeningQuery {
                 opening,
@@ -4174,7 +4284,7 @@ fn verify_decoded_stark_fri_envelope_with_context(
             if idx_y0 != expected_y0 || idx_y1 != expected_y1 || idx_z != expected_j {
                 return false;
             }
-            let r_k = match fri_round_challenge(&env.params, &env.transcript_label, k, &roots[k]) {
+            let r_k = match challenges.at(k, &roots[k]) {
                 Some(v) => v,
                 None => return false,
             };
@@ -4192,22 +4302,10 @@ fn verify_decoded_stark_fri_envelope_with_context(
             let Some(next_domain) = StarkMerkleDomainV1::fri_layer(k + 1) else {
                 return false;
             };
-            if !fri_merkle_verify(
-                &env.params,
-                current_domain,
-                &roots[k],
-                y0,
-                &decommit.path_y0,
-            ) {
+            if !fri_merkle_verify(&hasher, current_domain, &roots[k], y0, &decommit.path_y0) {
                 return false;
             }
-            if !fri_merkle_verify(
-                &env.params,
-                current_domain,
-                &roots[k],
-                y1,
-                &decommit.path_y1,
-            ) {
+            if !fri_merkle_verify(&hasher, current_domain, &roots[k], y1, &decommit.path_y1) {
                 return false;
             }
             let z = match Fp4::from_wire(decommit.z) {
@@ -4225,7 +4323,7 @@ fn verify_decoded_stark_fri_envelope_with_context(
             if zr != z {
                 return false;
             }
-            if !fri_merkle_verify(&env.params, next_domain, &roots[k + 1], z, &decommit.path_z) {
+            if !fri_merkle_verify(&hasher, next_domain, &roots[k + 1], z, &decommit.path_z) {
                 return false;
             }
             last_z = Some(z);
@@ -4257,7 +4355,7 @@ fn verify_decoded_stark_fri_envelope_with_context(
                 None => return false,
             };
             if !merkle_verify(
-                &env.params,
+                &hasher,
                 StarkMerkleDomainV1::auxiliary_composition(),
                 &comp_root,
                 cv_f,

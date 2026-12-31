@@ -318,7 +318,7 @@ mod tests {
         read_exact(
             &mut input,
             &mut byte,
-            Instant::now() + Duration::from_secs(1),
+            Instant::now() + crate::test_utils::HANG_LIMIT,
         )
         .unwrap();
         assert_eq!(byte, [b'a']);

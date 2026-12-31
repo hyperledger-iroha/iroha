@@ -160,12 +160,13 @@ impl Ledger {
                     *balance = balance.checked_sub(n).expect("unfunded debit");
                     self.held += n;
                 }
-                Cash::Pay(to, n) | Cash::Refund(to, n) => {
+                Cash::Pay(to, n) | Cash::Advance(to, n) | Cash::Refund(to, n) => {
                     self.held = self.held.checked_sub(n).unwrap();
                     *self.balances.entry(to).or_default() += n;
                 }
                 Cash::Issue(to, n) => *self.balances.entry(to).or_default() += n,
                 Cash::Retire(n) => self.held = self.held.checked_sub(n).unwrap(),
+                Cash::Reserved(..) => panic!("no receiving restriction in these vectors"),
             }
         }
         self.check();
@@ -769,7 +770,9 @@ fn i17_provider_can_surrender_only_its_earned_fee_after_sunset() {
         let receipt = ledger.step(c.order, 11, at, waive.clone()).unwrap();
         assert_eq!(receipt.totals, before);
         assert_eq!(receipt.stage, StageV1::Closed);
-        let row = ledger.replay.loans[&c.order].status(m.facility, at);
+        let row = ledger.replay.loans[&c.order]
+            .status(m.facility, at)
+            .unwrap();
         assert_eq!((row.fee_waived, row.fees_paid), (m.limits.fee, 0));
         assert_eq!(ledger.replay.book.pending_fees, 0);
         assert_eq!(ledger.replay.origins[&c.mandate].outcomes.repaid, 1);

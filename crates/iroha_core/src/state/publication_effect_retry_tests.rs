@@ -131,7 +131,9 @@ fn check_original_index_contention(writer: bool) {
                 }
             }
         });
-        staged = staged_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        staged = staged_rx
+            .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+            .is_ok();
         if staged {
             // These are the actual last publication index's ordinary guards.
             // Stage first so the blocker cannot alter execution or hydration.
@@ -142,7 +144,9 @@ fn check_original_index_contention(writer: bool) {
                 if commands.send(()).is_err() {
                     break;
                 }
-                if let Ok(observation) = response_rx.recv_timeout(Duration::from_secs(5)) {
+                if let Ok(observation) =
+                    response_rx.recv_timeout(crate::unit_test_support::HANG_LIMIT)
+                {
                     if let StatePublicationOutcome::Deferred(
                         TransactionsBlockError::PublicationBusy(wait),
                     ) = &observation.outcome

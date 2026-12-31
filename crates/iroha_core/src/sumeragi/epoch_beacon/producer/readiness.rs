@@ -336,10 +336,17 @@ mod tests {
         let handle = thread::spawn(move || {
             entered_tx.send(()).unwrap();
             result_tx
-                .send(reader.read_until(8, 6, 5, Instant::now() + Duration::from_secs(5)))
+                .send(reader.read_until(
+                    8,
+                    6,
+                    5,
+                    Instant::now() + crate::unit_test_support::HANG_LIMIT,
+                ))
                 .unwrap();
         });
-        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered_rx
+            .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+            .unwrap();
         assert!(matches!(
             result_rx.try_recv(),
             Err(mpsc::TryRecvError::Empty)
@@ -350,7 +357,9 @@ mod tests {
         *refresh = Some(validated);
         drop(refresh);
         assert_eq!(
-            result_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            result_rx
+                .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+                .unwrap(),
             Some((validated.horizon, false))
         );
         handle.join().unwrap();
@@ -369,10 +378,17 @@ mod tests {
         let handle = thread::spawn(move || {
             entered_tx.send(()).unwrap();
             result_tx
-                .send(reader.read_until(8, 6, 5, Instant::now() + Duration::from_secs(5)))
+                .send(reader.read_until(
+                    8,
+                    6,
+                    5,
+                    Instant::now() + crate::unit_test_support::HANG_LIMIT,
+                ))
                 .unwrap();
         });
-        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        entered_rx
+            .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+            .unwrap();
         assert!(matches!(
             result_rx.try_recv(),
             Err(mpsc::TryRecvError::Empty)
@@ -381,7 +397,9 @@ mod tests {
         // Every fallible production exit drops this guard without publishing a replacement.
         drop(refresh);
         assert_eq!(
-            result_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            result_rx
+                .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+                .unwrap(),
             None
         );
         handle.join().unwrap();
@@ -396,7 +414,7 @@ mod tests {
         *refresh = Some(validated);
         drop(refresh);
         assert_eq!(report.read(8, 6, 5), Some((validated.horizon, true)));
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::unit_test_support::HANG_LIMIT;
         assert_eq!(
             report.read_until(8, 6, 5, deadline),
             Some((validated.horizon, true))

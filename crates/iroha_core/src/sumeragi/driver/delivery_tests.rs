@@ -1,6 +1,6 @@
 //! Exact-row and transport-occurrence retention under deterministic rank-one pressure.
 use super::*;
-use crate::sumeragi::driver::payload_worker_tests::Fixture;
+use crate::sumeragi::driver::{payload_worker::RESPONSE_IDLE_LIMIT, payload_worker_tests::Fixture};
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
@@ -285,6 +285,79 @@ fn metadata_retry_charges_once_only_after_original_receipt_admits() {
     assert_eq!(s.dropped_pending, 0);
     assert_eq!(done.charges, vec![(to, s.accepted[0].1.bytes.len() as u64)]);
     assert!(!done.retry);
+}
+
+/// Start one historical body response and one metadata response to a peer that admits nothing.
+fn stalled_responses(f: &Fixture, net: &RankOne, worker: &mut PayloadWorker) {
+    f.bodies.put(&f.source.block_hash(), &f.body).unwrap();
+    let to = f.signers[1].public_key().clone();
+    let request = ServeRequest::Blocks {
+        to: to.clone(),
+        from_height: 1,
+        max_count: 1,
+        max_bytes: 4096,
+    };
+    let instance = f.source.instance();
+    serve(request, instance, &f.bodies, &f.blocks, net, worker).unwrap();
+    poll(
+        f,
+        worker,
+        net,
+        PayloadWork::Serve {
+            to,
+            height: f.source.height(),
+            block_hash: f.source.block_hash(),
+        },
+    );
+    for _ in 0..64 {
+        poll(f, worker, net, PayloadWork::Poll);
+        if net.0.lock().unwrap().attempts == 2 {
+            return;
+        }
+    }
+    panic!("both responses must reach the transport");
+}
+
+#[test]
+fn responses_to_a_silent_peer_are_dropped_and_refund_the_pool() {
+    let f = Fixture::new();
+    let net = RankOne::default();
+    let mut worker = f.worker();
+    let started = Instant::now();
+    let before = f.budget.reserved_bytes();
+    stalled_responses(&f, &net, &mut worker);
+    assert!(f.budget.reserved_bytes() > before);
+    worker.drop_idle_responses(started);
+    assert!(worker.has_runnable(), "a recent response keeps its place");
+    worker.drop_idle_responses(Instant::now() + RESPONSE_IDLE_LIMIT);
+    assert!(!worker.has_runnable(), "nothing is left to poll");
+    assert_eq!(f.budget.reserved_bytes(), before);
+    assert_eq!(net.0.lock().unwrap().dropped_pending, 2);
+}
+
+#[test]
+fn a_slow_requester_and_proactive_dissemination_are_not_idle() {
+    let f = Fixture::new();
+    let to = f.signers[1].public_key().clone();
+    let net = RankOne::default();
+    let mut worker = f.worker();
+    stalled_responses(&f, &net, &mut worker);
+    let stalled = Instant::now();
+    // The first admitted frame completes the metadata response, the second is a part of the body.
+    for admitted in 1..=2 {
+        net.release(&to);
+        poll(&f, &mut worker, &net, PayloadWork::Poll);
+        assert_eq!(net.0.lock().unwrap().accepted.len(), admitted);
+    }
+    worker.drop_idle_responses(stalled + RESPONSE_IDLE_LIMIT);
+    assert!(
+        worker.has_runnable(),
+        "one admitted frame renews the response it belongs to"
+    );
+    let mut worker = f.worker();
+    poll(&f, &mut worker, &RankOne::default(), f.disseminate());
+    worker.drop_idle_responses(Instant::now() + 2 * RESPONSE_IDLE_LIMIT);
+    assert!(worker.has_runnable(), "Core retires its own dissemination");
 }
 
 #[test]

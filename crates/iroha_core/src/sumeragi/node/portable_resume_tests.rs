@@ -242,6 +242,21 @@ fn portable_resume_restored_state_replays_original_successor_and_reexports_check
                 store.entry(2).is_err(),
                 "header history conveys no full native metadata entry"
             );
+            // A peer may still ask for that history. The request gets no entries: an error
+            // here would stop the serving worker, and with it the node.
+            assert_eq!(store.first_servable_height(), 3);
+            let entries = |from| {
+                crate::sumeragi::driver::serve::entries(&store, from, 4, u32::MAX)
+                    .expect("a peer request below the retained history is not a fault")
+            };
+            assert!(entries(1).is_empty() && entries(2).is_empty());
+            assert_eq!(
+                entries(3)
+                    .iter()
+                    .map(|entry| entry.manifest.header.height)
+                    .collect::<Vec<_>>(),
+                [3],
+            );
             let (body, qc) = store
                 .committed_body(3)
                 .unwrap()

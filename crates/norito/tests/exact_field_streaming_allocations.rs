@@ -87,6 +87,147 @@ fn single_allocation_block(encode: impl Fn() -> Vec<u8>) -> Vec<u8> {
 }
 
 #[test]
+fn ncb_materialization_rejects_expansion_before_allocating_and_reports_allocator_refusal() {
+    use norito::{DecodeLimits, columnar::*, with_decode_limits};
+
+    let name = "x".repeat(1031);
+    let rows = [(1, name.as_str(), true); 64];
+    let body = encode_ncb_u64_str_bool_force_dict(&rows);
+    let view = view_ncb_u64_str_bool(&body).unwrap();
+    let limit = DecodeLimits::new(64, name.len(), 65, 64 * name.len() - 1, 8);
+    with_decode_limits(limit, || {
+        let mut result = None;
+        let calls = allocations_during(|| result = Some(materialize_ncb(view)));
+        assert_eq!(calls, 0);
+        assert!(matches!(
+            result,
+            Some(Err(Error::TotalAllocationExceeded { .. }))
+        ));
+        Ok(())
+    })
+    .unwrap();
+
+    for bytes in [rows.len() * size_of::<(u64, String, bool)>(), name.len()] {
+        let view = view_ncb_u64_str_bool(&body).unwrap();
+        let size = REFUSE_SIZE.replace(bytes);
+        let matches = MATCHES_BEFORE_REFUSAL.replace(0);
+        let result = materialize_ncb(view);
+        REFUSE_SIZE.set(size);
+        MATCHES_BEFORE_REFUSAL.set(matches);
+        assert!(
+            matches!(result, Err(Error::AllocationFailed { bytes: demand }) if demand == bytes as u64)
+        );
+    }
+}
+
+#[test]
+fn fixed_ncb_integer_columns_borrow_at_every_alignment() {
+    use norito::columnar::*;
+
+    let rows: Vec<_> = (0..65u32)
+        .map(|i| (u64::MAX - u64::from(i), i.rotate_right(5), i % 3 == 0))
+        .collect();
+    let names: Vec<_> = rows.iter().map(|&(id, _, b)| (id, "雪", b)).collect();
+    let numbers = encode_ncb_u64_u32_bool(&rows, false, false);
+    let strings = encode_ncb_u64_str_bool_no_dict(&names);
+    let mut storage = vec![0; numbers.len().max(strings.len()) + 7];
+    for start in 0..8 {
+        let body = &mut storage[start..start + numbers.len()];
+        body.copy_from_slice(&numbers);
+        let calls = allocations_during(|| {
+            let view = view_ncb_u64_u32_bool(body).unwrap();
+            for (i, &row) in rows.iter().enumerate() {
+                assert_eq!((view.id(i), view.val(i), view.flag(i)), row);
+            }
+        });
+        assert_eq!(calls, 0);
+
+        let body = &mut storage[start..start + strings.len()];
+        body.copy_from_slice(&strings);
+        let calls = allocations_during(|| {
+            let view = view_ncb_u64_str_bool(body).unwrap();
+            assert!(view.iter_ids().eq(rows.iter().map(|r| r.0)));
+            let native = cfg!(target_endian = "little") && body.as_ptr().cast::<u64>().is_aligned();
+            assert_eq!(view.ids_slice().is_some(), native);
+            if let Some(ids) = view.ids_slice() {
+                assert_eq!(ids.as_ptr().cast::<u8>(), body[8..].as_ptr());
+                assert!(ids.iter().copied().eq(view.iter_ids()));
+            }
+        });
+        assert_eq!(calls, 0);
+    }
+}
+
+#[test]
+fn truncated_delta_and_sequential_optional_rows_skip_auxiliary_allocations() {
+    use norito::columnar::*;
+
+    let rows: Vec<_> = (0..521u32).map(|i| (u64::from(i), i, i % 3 == 0)).collect();
+    let encoded = encode_ncb_u64_u32_bool(&rows, true, true);
+    // The header's coarse byte bound holds but even one byte per ID delta cannot fit.
+    let truncated = &encoded[..4 + rows.len()];
+    assert_eq!(
+        allocations_during(|| {
+            assert!(matches!(
+                view_ncb_u64_u32_bool(truncated),
+                Err(Error::LengthMismatch)
+            ));
+        }),
+        0
+    );
+
+    let optional: Vec<_> = rows
+        .iter()
+        .map(|&(_, i, flag)| {
+            let id = if i % 2 == 0 { 0 } else { u64::MAX };
+            (id, (i % 17 == 0).then_some(i), flag)
+        })
+        .collect();
+    let mut tagged = vec![ADAPTIVE_TAG_NCB];
+    tagged.extend(encode_ncb_u64_optu32_bool(&optional));
+    let calls = allocations_during(|| {
+        assert_eq!(
+            decode_rows_u64_optu32_bool_adaptive(&tagged).unwrap(),
+            optional
+        );
+    });
+    assert_eq!(calls, 1, "only the returned rows need storage");
+}
+
+#[test]
+fn aos_reports_refused_row_and_field_allocations_and_skips_invalid_names() {
+    use norito::aos;
+
+    let name = "x".repeat(1031);
+    let rows = [(1, name.as_str(), 5, true); 3];
+    let body = aos::encode_rows_u64_str_u32_bool(&rows);
+    for bytes in [
+        rows.len() * size_of::<(u64, String, u32, bool)>(),
+        name.len(),
+    ] {
+        let size = REFUSE_SIZE.replace(bytes);
+        let matches = MATCHES_BEFORE_REFUSAL.replace(0);
+        let strings = aos::decode_rows_u64_str_u32_bool(&body);
+        let binary = aos::decode_rows_u64_bytes_u32_bool(&body);
+        REFUSE_SIZE.set(size);
+        MATCHES_BEFORE_REFUSAL.set(matches);
+        for error in [strings.unwrap_err(), binary.unwrap_err()] {
+            assert!(
+                matches!(error, Error::AllocationFailed { bytes: demand } if demand == bytes as u64)
+            );
+        }
+    }
+    let bad = aos::encode_rows_u64_bytes_u32_bool(&[(1, [0xff].as_slice(), 5, true); 3]);
+    let calls = allocations_during(|| {
+        assert!(matches!(
+            aos::decode_rows_u64_str_u32_bool(&bad),
+            Err(Error::InvalidUtf8)
+        ));
+    });
+    assert_eq!(calls, 1, "only the row vector is allocated");
+}
+
+#[test]
 fn all_aos_shapes_allocate_their_exact_size_once() {
     use norito::{
         aos,
@@ -227,15 +368,15 @@ fn enum_view_shares_one_index_and_moves_owned_names_on_return() {
         })
         .collect();
     let encoded = encode_ncb_u64_enum_bool(&rows, false, false, false);
-    // Keep both integer columns aligned regardless of the byte allocator.
-    let mut storage = vec![0; encoded.len() + 7];
-    let start = storage.as_ptr().align_offset(8);
+    // Shift the integer columns off their native alignment.
+    let mut storage = vec![0; encoded.len() + 8];
+    let start = storage.as_ptr().align_offset(8) + 1;
     let body = &mut storage[start..start + encoded.len()];
     body.copy_from_slice(&encoded);
     let mut view = view_ncb_u64_enum_bool(body).unwrap();
     let builds = allocations_during(|| view = view_ncb_u64_enum_bool(body).unwrap());
-    // Big-endian hosts also need native copies of the IDs and codes.
-    assert_eq!(builds, if cfg!(target_endian = "little") { 1 } else { 3 });
+    assert_eq!(builds, 1);
+    assert!(view.ids_slice().is_none());
 
     let names = view.iter_names_flag_true_fast_rev();
     let scans = allocations_during(|| {

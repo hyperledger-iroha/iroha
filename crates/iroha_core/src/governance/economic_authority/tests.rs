@@ -7,13 +7,56 @@ use iroha_data_model::governance::{
         ParliamentNetworkBootstrapV1,
     },
     economics::{
-        authority::{EconomicFindingsV1, EconomicMotionV1},
+        authority::{ConstitutionalTermsV1, EconomicFindingsV1, EconomicMotionV1},
         sample_mandate,
     },
     types::{GovernanceExpectedHeadAbsentV1, GovernanceExpectedHeadPresentV1},
 };
 
 mod decision_examples;
+
+/// While it lives, this thread treats candidate ballots as binding, so that a test can reach
+/// the economic rules. No other build has it: the release switch
+/// `PARLIAMENT_BALLOT_QUALIFICATION_V1` stays `None`, and [`qualified`] does not read this.
+pub(crate) struct StandIn(());
+
+thread_local! {
+    static STAND_INS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+impl StandIn {
+    pub(crate) fn new() -> Self {
+        STAND_INS.set(STAND_INS.get() + 1);
+        Self(())
+    }
+
+    pub(crate) fn active() -> bool {
+        STAND_INS.get() != 0
+    }
+}
+
+impl Drop for StandIn {
+    fn drop(&mut self) {
+        STAND_INS.set(STAND_INS.get() - 1);
+    }
+}
+
+#[test]
+fn the_stand_in_ends_with_its_test_and_never_qualifies_a_ballot() {
+    let candidate = ParliamentBallotPurposeV1::CandidateTesting(
+        ParliamentCandidateTestingPolicyV1::CANDIDATE_V1,
+    );
+    assert!(!binds(&candidate) && !ballots_bind());
+    {
+        let _ballots = StandIn::new();
+        assert!(binds(&candidate) && ballots_bind());
+        assert!(!qualified(&candidate) && !parliament_ballot_qualified_v1());
+        std::thread::spawn(|| assert!(!StandIn::active()))
+            .join()
+            .unwrap();
+    }
+    assert!(!binds(&candidate) && !ballots_bind());
+}
 
 pub(crate) fn example() -> EconomicProposalV1 {
     let mandate = sample_mandate();
@@ -43,7 +86,7 @@ pub(crate) fn example() -> EconomicProposalV1 {
                 funded_alternative: [10; 32],
                 challenges: [11; 32],
                 electorate_review: [12; 32],
-                electorate: [13; 32],
+                round: 0,
                 interval_ms: 100,
                 notice_ms: 20,
             }),
@@ -123,29 +166,23 @@ fn c5_one_assembly_early_second_or_changed_annex_never_suffices() {
 }
 
 #[test]
-fn c5_missing_citizen_and_unverified_predecessor_fail_closed() {
+fn c5_changed_exclusions_and_unverified_predecessor_fail_closed() {
     let mut first = example();
-    let citizens = first.motion.recusals.clone();
-    let c = first.motion.constitution.as_mut().unwrap();
-    c.electorate = ConstitutionalTermsV1::electorate_digest(&citizens).unwrap();
-    assert_eq!(check_electorate(c, &citizens).unwrap(), 5);
-    assert!(check_electorate(c, &citizens[..4]).is_err());
-    assert!(check_electorate(c, &citizens[..2]).is_err());
     let world = crate::state::World::default();
     let view = world.view();
     let m = sample_mandate();
-    let read = |id| producer_finance::mandate(&view, id);
-    assert_eq!(check_recusals(read, &first, &m), Ok(()));
+    let records = Retained(&view);
+    assert_eq!(offices::check_recusals(&records, &first, &m), Ok(()));
     let mut edited = first.clone();
     edited
         .motion
         .recusals
         .push(iroha_test_samples::ALICE_ID.clone());
     edited.motion.recusals.sort();
-    assert_eq!(check_recusals(read, &edited, &m), Err(RefusalV1::Conflict));
-    let mut available = citizens;
-    filter_candidates(&view, &first, &mut available).unwrap();
-    assert!(available.is_empty());
+    assert_eq!(
+        offices::check_recusals(&records, &edited, &m),
+        Err(RefusalV1::Conflict)
+    );
     let head = GovernanceExpectedHeadV1::Absent(GovernanceExpectedHeadAbsentV1 {
         subject_id: [20; 32],
     });

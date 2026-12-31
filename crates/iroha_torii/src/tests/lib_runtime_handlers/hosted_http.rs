@@ -282,7 +282,7 @@ impl HostedGateway {
     async fn send(&self, request: axum::http::Request<Body>) -> Response {
         use tower::ServiceExt as _;
         tokio::time::timeout(
-            Duration::from_secs(20),
+            crate::test_utils::HANG_LIMIT,
             self.router.clone().oneshot(request),
         )
         .await
@@ -1147,7 +1147,7 @@ fn write_to_remote_replica(app: &SharedAppState) -> tokio::task::JoinHandle<Resp
 /// Wait until `ready` has a value.
 #[cfg(all(feature = "app_api", feature = "connect"))]
 async fn hosted_http_eventually<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
         loop {
             if let Some(value) = ready() {
                 return value;
@@ -1220,7 +1220,7 @@ async fn shutdown_ends_an_exchange_with_the_hosting_node() {
     let client = write_to_remote_replica(&app);
     hosted_http_eventually("the request leaves this node", || take_requests().pop()).await;
     app.shutdown_signal.send();
-    let response = tokio::time::timeout(Duration::from_secs(5), client)
+    let response = tokio::time::timeout(crate::test_utils::HANG_LIMIT, client)
         .await
         .expect("shutdown does not wait for the hosting node")
         .expect("client task");

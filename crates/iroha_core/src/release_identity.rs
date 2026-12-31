@@ -331,7 +331,7 @@ pub fn genesis_identity(
 /// qualify deployed decoders or authorize a network activation.
 #[cfg(test)]
 pub(crate) fn assert_compiled_wire_and_abi() {
-    const WIRE: &str = "dd227d5fd1106761a72b48bb3b88c4bb5bdbfb10f4ca2d974b7348a41445cda3";
+    const WIRE: &str = "a221f9306ccf36f41022c0455ce774b5b224c03beecc7b1d3a0336a490b62c31";
     const ABI: &str = "53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5";
 
     let wire = hex::encode(wire_schema_hash());

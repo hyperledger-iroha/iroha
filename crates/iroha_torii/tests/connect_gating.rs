@@ -1159,9 +1159,11 @@ async fn connect_ws_closes_on_role_direction_mismatch() {
     let mut saw_connect_close = false;
     let mut saw_ws_close = false;
     for _ in 0..5 {
-        let maybe_msg = timeout(Duration::from_millis(400), ws.next()).await;
-        let Some(msg) = maybe_msg.unwrap_or(None) else {
-            continue;
+        let Some(msg) = timeout(iroha_torii::test_utils::HANG_LIMIT, ws.next())
+            .await
+            .expect("the server must answer a frame in the wrong direction")
+        else {
+            break;
         };
         match msg {
             Ok(Message::Binary(bytes)) => {
@@ -1316,7 +1318,7 @@ async fn connect_ws_duplicate_frame_does_not_close_session() {
         .await
         .expect("send seq1");
     // Wallet should receive first frame.
-    let first = timeout(Duration::from_millis(500), wallet_ws.next())
+    let first = timeout(iroha_torii::test_utils::HANG_LIMIT, wallet_ws.next())
         .await
         .expect("wallet recv timeout")
         .expect("wallet recv closed")
@@ -1361,7 +1363,7 @@ async fn connect_ws_duplicate_frame_does_not_close_session() {
         ))
         .await
         .expect("send seq2");
-    let second = timeout(Duration::from_millis(500), wallet_ws.next())
+    let second = timeout(iroha_torii::test_utils::HANG_LIMIT, wallet_ws.next())
         .await
         .expect("wallet recv seq2 timeout")
         .expect("wallet recv seq2 closed")

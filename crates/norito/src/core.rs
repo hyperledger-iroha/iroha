@@ -1882,7 +1882,7 @@ fn payload_range_at(archived: &Archived<()>, len: usize) -> Result<&[u8], Error>
 /// Allocate an empty vector after the caller has admitted its storage.
 /// An exact owner covers no spare capacity. Zero-sized elements need no storage
 /// and their vector always reports `usize::MAX` capacity.
-fn try_exact_vec<T>(capacity: usize) -> Result<Vec<T>, Error> {
+pub(crate) fn try_exact_vec<T>(capacity: usize) -> Result<Vec<T>, Error> {
     let mut values = Vec::new();
     if values.try_reserve_exact(capacity).is_err()
         || (size_of::<T>() != 0 && values.capacity() != capacity)
@@ -1902,6 +1902,19 @@ pub(crate) fn reserve_decode_sequence_storage<T>(capacity: usize) -> Result<usiz
 }
 pub(crate) fn try_decode_vec_with_capacity<T>(capacity: usize) -> Result<Vec<T>, Error> {
     Vec::reserve_output(capacity)
+}
+/// Charge and reserve the exact backing for a known number of decoded items.
+pub(crate) fn try_decode_exact_vec<T>(count: usize) -> Result<Vec<T>, Error> {
+    reserve_decode_sequence_storage::<T>(count)?;
+    try_exact_vec(count)
+}
+
+/// Copy bytes after the caller has admitted the field's full length.
+#[inline]
+pub(crate) fn try_copy_bytes_for_decode(bytes: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut owned = try_exact_vec(bytes.len())?;
+    owned.extend_from_slice(bytes);
+    Ok(owned)
 }
 /// Installs a payload context for as long as it lives; crate-private.
 ///
@@ -3153,9 +3166,10 @@ pub(crate) const fn varint_encoded_len(value: u64) -> usize {
     significant_bits.div_ceil(7)
 }
 
+#[inline]
 pub(crate) fn decode_varint_from_slice(bytes: &[u8]) -> Result<(u64, usize), Error> {
     let mut bytes = bytes.iter().copied();
-    decode_varint(|| bytes.next().ok_or(Error::LengthMismatch))
+    decode_varint(|| bytes.next().ok_or_else(|| Error::LengthMismatch))
 }
 
 // Read through the terminator only. A stream must never consume the next
@@ -5230,9 +5244,10 @@ impl_text_payload!(String);
 impl_text_payload!(Box<str>);
 impl_text_payload!(Cow<'_, str>);
 
-/// The length reader already charged the validated UTF-8 bytes. Exact capacity
+/// The caller already charged the validated UTF-8 bytes. Exact capacity
 /// also lets a boxed string take over the allocation without shrinking it.
-fn try_copy_string_for_decode(value: &str) -> Result<String, Error> {
+#[inline]
+pub(crate) fn try_copy_string_for_decode(value: &str) -> Result<String, Error> {
     let mut owned = String::new();
     if owned.try_reserve_exact(value.len()).is_err() || owned.capacity() != value.len() {
         return Err(Error::AllocationFailed {
@@ -7636,13 +7651,18 @@ pub fn with_slice_record_decoder<R>(body: impl FnOnce(SliceRecordDecoder<'_>) ->
 }
 
 impl SliceRecordDecoder<'_> {
+    /// Charge one prefix when the caller has already bounded the field.
+    #[inline]
+    pub(crate) fn read_field_len(self, prefix: &[u8]) -> Result<(usize, usize), Error> {
+        self.tls.read_charged_field_len(prefix, self.flags)
+    }
+
     /// Read a charged field in the record's layout, debiting its declared
     /// length before checking the body extent. Advance only on success.
     #[inline]
     pub fn take_field<'a>(self, bytes: &'a [u8], offset: &mut usize) -> Result<&'a [u8], Error> {
-        let (field, end) = take_prefixed_slice(bytes, *offset, |prefix| {
-            self.tls.read_charged_field_len(prefix, self.flags)
-        })?;
+        let (field, end) =
+            take_prefixed_slice(bytes, *offset, |prefix| self.read_field_len(prefix))?;
         *offset = end;
         Ok(field)
     }

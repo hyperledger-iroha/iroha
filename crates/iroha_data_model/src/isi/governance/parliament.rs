@@ -1249,8 +1249,8 @@ mod tests {
             .expect("decode attempt");
         assert_eq!(decoded, instruction);
         let text = json::to_json(&instruction).expect("render attempt");
-        let decoded = json::from_str::<CreateParliamentGovernanceAttemptV1>(&text)
-            .expect("parse attempt");
+        let decoded =
+            json::from_str::<CreateParliamentGovernanceAttemptV1>(&text).expect("parse attempt");
         assert_eq!(decoded, instruction);
     }
 

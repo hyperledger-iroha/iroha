@@ -29,27 +29,31 @@ fn names_retained_view_waits_only_for_its_original_publication_release() {
     std::thread::scope(|scope| {
         let reader = scope.spawn(|| {
             let mut entered = Some(entered);
-            State::snapshot_after_busy(&budget, Instant::now() + Duration::from_secs(2), || {
-                let original = released.observe();
-                match storage.try_lock() {
-                    Ok(guard) => {
-                        drop(guard);
-                        Ok(7)
-                    }
-                    Err(TryLockError::WouldBlock) => {
-                        if let Some(entered) = entered.take() {
-                            entered.send(()).unwrap();
+            State::snapshot_after_busy(
+                &budget,
+                Instant::now() + crate::test_utils::HANG_LIMIT,
+                || {
+                    let original = released.observe();
+                    match storage.try_lock() {
+                        Ok(guard) => {
+                            drop(guard);
+                            Ok(7)
                         }
-                        Err(WorldStateSnapshotError::View(StateViewError::Busy(
-                            original,
-                        )))
+                        Err(TryLockError::WouldBlock) => {
+                            if let Some(entered) = entered.take() {
+                                entered.send(()).unwrap();
+                            }
+                            Err(WorldStateSnapshotError::View(StateViewError::Busy(
+                                original,
+                            )))
+                        }
+                        Err(TryLockError::Poisoned(_)) => panic!("fixture storage poisoned"),
                     }
-                    Err(TryLockError::Poisoned(_)) => panic!("fixture storage poisoned"),
-                }
-            })
+                },
+            )
             .unwrap()
         });
-        waiting.recv_timeout(Duration::from_secs(1)).unwrap();
+        waiting.recv_timeout(crate::test_utils::HANG_LIMIT).unwrap();
         drop(held);
         assert_eq!(reader.join().unwrap(), 7);
     });
@@ -77,7 +81,7 @@ fn names_snapshot_hundred_concurrent_waiters_complete_after_original_writer_rele
                 let mut first_refusal = Some(entered);
                 State::snapshot_after_busy(
                     &budget,
-                    Instant::now() + Duration::from_secs(10),
+                    Instant::now() + crate::test_utils::HANG_LIMIT,
                     || {
                         let observation = released.observe();
                         let guard = match storage.try_lock() {
@@ -111,7 +115,9 @@ fn names_snapshot_hundred_concurrent_waiters_complete_after_original_writer_rele
             }));
         }
         for _ in 0..REQUESTS {
-            arrivals.recv_timeout(Duration::from_secs(5)).unwrap();
+            arrivals
+                .recv_timeout(crate::test_utils::HANG_LIMIT)
+                .unwrap();
         }
         assert_eq!(completed.load(Ordering::SeqCst), 0);
         drop(held);
@@ -165,12 +171,15 @@ fn names_snapshot_no_waiter_capacity_retains_one_original_attempt() {
     let original = released.observe();
     let budget = AllocationBudget::new(0);
     let mut attempts = 0;
-    let error =
-        State::snapshot_after_busy::<()>(&budget, Instant::now() + Duration::from_secs(1), || {
+    let error = State::snapshot_after_busy::<()>(
+        &budget,
+        Instant::now() + crate::test_utils::HANG_LIMIT,
+        || {
             attempts += 1;
             Err(busy(original.clone()))
-        })
-        .unwrap_err();
+        },
+    )
+    .unwrap_err();
     assert_eq!(attempts, 1);
     assert!(matches!(error, WorldStateSnapshotError::Acquisition(
         AdmittedStorageError::Busy { release, .. }) if release == original));
@@ -206,7 +215,7 @@ fn names_snapshot_never_retries_poison_capacity_or_invalid_originals() {
         let mut original = Some(error);
         let actual = State::snapshot_after_busy::<()>(
             &budget,
-            Instant::now() + Duration::from_secs(1),
+            Instant::now() + crate::test_utils::HANG_LIMIT,
             || {
                 Err(original
                     .take()
@@ -234,7 +243,7 @@ fn names_snapshot_release_does_not_authorize_a_newer_cut() {
             let mut attempts = 0;
             let error = State::snapshot_after_busy::<()>(
                 &budget,
-                Instant::now() + Duration::from_secs(2),
+                Instant::now() + crate::test_utils::HANG_LIMIT,
                 || {
                     attempts += 1;
                     let observation = released.observe();
@@ -260,7 +269,7 @@ fn names_snapshot_release_does_not_authorize_a_newer_cut() {
             ));
             assert_eq!(budget.reserved_bytes(), 0);
         });
-        arrived.recv_timeout(Duration::from_secs(1)).unwrap();
+        arrived.recv_timeout(crate::test_utils::HANG_LIMIT).unwrap();
         height.store(3, Ordering::SeqCst);
         drop(held);
         worker.join().unwrap();
@@ -273,7 +282,7 @@ fn names_snapshot_unwind_releases_prepaid_waiter() {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = State::snapshot_after_busy::<()>(
             &budget,
-            Instant::now() + Duration::from_secs(1),
+            Instant::now() + crate::test_utils::HANG_LIMIT,
             || {
                 panic!("original snapshot callback unwound");
             },

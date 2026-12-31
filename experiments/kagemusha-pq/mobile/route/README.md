@@ -187,6 +187,75 @@ combined equations. It still needs a hiding opening that binds each
 remainder to its vector under the inner and late digests, including
 the support and encoding rules. A recipient has no private capture.
 
+## Computing all three remainders from the early source
+
+The [source view](support.rs) takes the number of private classes from
+the fixed layout. It checks the omitted suffix for zero. Its 434,019
+base words comprise 433,563 private classes, 346 outer masks, 92 labels
+and 18 free words. Occupancy never depends on the values in a witness.
+The two ordinary anchor words land at physical positions 983,778 and
+983,779. Each label with anchor k contributes its own weight minus the
+weight at physical anchor k. This subtraction applies to every occurrence
+of that anchor. The test reconstructs the full source, checks its digest
+and checks y using the transposed weights on the compact coordinates.
+
+The [direct calculation](middle.rs) computes the three cubics from those
+coordinates and the eight pads. All polynomial operations below can be
+performed modulo the same monic quartic M. Write a subproblem of length
+m as T A Gₘ = Dₐ + Tᵐ yₐ + T^(m+1) Hₐ, and similarly for B. D and H
+here exclude the pad cubics. A leaf has X = y equal to its input and
+both sides zero. At the next level put w = Tᵐ, r equal to the next
+point coordinate and q = 1 − r. The update is
+
+```text
+X = A + w B                    G₂ₘ = Gₘ (r + q w)
+D = r T Gₘ A + w (q Dₐ + r Dᵦ)
+y = q yₐ + r yᵦ
+H = q Gₘ B + q Hₐ + r Hᵦ
+```
+
+The cross term w(q T A Gₘ + r T B Gₘ) supplies the middle coefficient.
+The other terms have degrees strictly below 2m or strictly above 2m.
+No coordinate is inverted. Add L to D and R to H at the root. The
+circuit uses the resulting 12 private extension words. The test compares
+every one to independent long division of X, U and V. Only the direct
+calculation skips the materialized late vectors. The full prover still
+constructs and hashes both vectors before deriving the evaluation points.
+
+The public multiplication tables hold 15,680 bytes. Each live input
+chunk holds 1,024 base words. Only chunks that consist entirely of
+fixed padding are skipped. These are local array sizes, excluding
+recursion, worker stacks, the dense reference checks and the wallet.
+
+## One linear equation per parent
+
+[The packed check](linear_form.rs) uses the direct product E × E × K
+with z = (u, v, t) for the two quadratic points and the quartic point.
+Each equation stays in its own coordinates. With a = z G(z) and
+c = z^(n+1), the weights on X, U, V, L and R at index j are respectively
+
+```text
+a zʲ,  −zʲ,  −c zʲ,  zʲ,  c zʲ.
+```
+
+The target is zⁿ y. The first three vectors have n entries each and
+the last two have four each. A native pass over 3n + 8 coefficients uses
+two 1,024-entry power tables. In each active parent the circuit evaluates
+the same expression on the cubics by Horner's rule, sharing L − U and
+R − V across points. It checks four quadratic coordinates separately
+and keeps the parents separate. No batching randomness or new field
+assumption is needed for the identity. No opening is serialized.
+
+The diagnostic still lacks a public proof that the cubics belong to
+the two sealed inputs. Recomputing these SHA-384 digests in each parent
+with [the current compression circuit](source.rs) would need 65,537
+source blocks and 262,145 product blocks per parent. Each block has
+64 expansion sums, 160 round sums and eight feed-forward sums. A regular
+sum takes 11 sigma gates and three limb gates. A feed-forward sum takes
+three limb gates. At 3,160 gates per block, compression alone would
+require 2,070,950,240 gates across the two slots. This count applies to
+direct expansion with these gates only.
+
 ## Joint masking at fixed points
 
 For each t in (u, v, τ), form the eight weights
@@ -322,11 +391,11 @@ with both private opening verifiers present.
 
 ## Reproduction checks
 
-The three-leg test uses 23,884 pre-finalization gates and 25,344 aligned
+The three-leg test uses 23,870 pre-finalization gates and 25,344 aligned
 rows in the reduction. Alignment repeats constraints only in the public
 plan. The builder adds no-op rows, blinding and padding separately and
 checks an exact final degree of 32,768. The stable plan has ten gate
-families, 433,723 private classes before zero padding and 1,062,177
+families, 433,563 private classes before zero padding and 1,062,093
 nonzero routing entries. The 183 public words include both complete
 carries. The auxiliary FRI proof takes 131,586 bytes and stays local.
 Neither the unused rows nor the auxiliary proof count as an opening.
@@ -337,7 +406,10 @@ The routing timer includes these negative checks. Each Receive
 uses two distinct active parents. The log field `private_tensor_reads`
 counts the four original reads. The `quartic_circuit` line counts all
 six equations and 24 private extension words for the two slots.
-The separate role of the ordinary verifier is unchanged.
+The `middle_fold` line checks the 12 private coefficients against
+the dense reference for the current step. The `joint_form` line reports
+the eight base coordinates for the full linear check. Both are private
+prover checks. The separate role of the ordinary verifier is unchanged.
 
 The [conditional count](formal/README.md#joint-distribution-of-the-masked-words)
 covers the 3,264 bytes of masked messages. The

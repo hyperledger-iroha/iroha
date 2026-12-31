@@ -1205,7 +1205,7 @@ async fn local_nexus_read_fanout_completes_without_recursive_self_proxying() {
         )),
     };
     let snapshot = tokio::time::timeout(
-        Duration::from_secs(2),
+        crate::test_utils::HANG_LIMIT,
         super::execute_torii_proxy_request_locally(&app, local_peer_id, request),
     )
     .await
@@ -1725,7 +1725,7 @@ async fn forward_incoming_torii_proxy_request_reaches_authoritative_peer() {
     let authoritative_peer_for_response = authoritative_peer_id.clone();
     let request_id_for_response = request_id;
     let response_task = tokio::spawn(async move {
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
             loop {
                 let admitted = actor.drain_posts(|post| {
                     assert_eq!(post.peer_id, authoritative_peer_for_response);
@@ -1917,14 +1917,14 @@ async fn identical_torii_proxy_submissions_keep_all_pending_waiters() {
     )
     .await;
     assert_eq!(
-        tokio::time::timeout(Duration::from_millis(100), first_rx)
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, first_rx)
             .await
             .expect("first identical waiter must resolve promptly")
             .expect("first identical waiter must remain open"),
         expected_response
     );
     assert_eq!(
-        tokio::time::timeout(Duration::from_millis(100), second_rx)
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, second_rx)
             .await
             .expect("second identical waiter must resolve promptly")
             .expect("second identical waiter must remain open"),
@@ -1968,14 +1968,14 @@ async fn identical_torii_proxy_waiters_enforce_body_bounds_independently() {
     )
     .await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), tight_rx)
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, tight_rx)
             .await
             .expect("tight waiter rejection must resolve promptly")
             .is_err(),
         "a response above one waiter's body cap must close only that waiter"
     );
     assert_eq!(
-        tokio::time::timeout(Duration::from_millis(100), wide_rx)
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, wide_rx)
             .await
             .expect("wide waiter must resolve promptly")
             .expect("wide waiter must remain open"),
@@ -2005,7 +2005,7 @@ async fn identical_torii_proxy_attempt_cleanup_is_waiter_scoped() {
 
     drop(failed_waiter_token);
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), failed_rx)
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, failed_rx)
             .await
             .expect("failed attempt cleanup must close its waiter promptly")
             .is_err(),
@@ -2036,7 +2036,7 @@ async fn identical_torii_proxy_attempt_cleanup_is_waiter_scoped() {
     )
     .await;
     assert_eq!(
-        tokio::time::timeout(Duration::from_millis(100), live_rx)
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, live_rx)
             .await
             .expect("remaining identical waiter must resolve promptly")
             .expect("remaining identical waiter must stay open"),

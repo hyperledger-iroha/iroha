@@ -1153,7 +1153,7 @@ fn concurrent_issuance_never_exceeds_authenticated_subject_budget() {
         let gate = Arc::clone(&gate);
         let successes = Arc::clone(&successes);
         joins.push(thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + crate::test_utils::HANG_LIMIT;
             let (arrivals, ready) = &*gate;
             let mut arrivals = arrivals.lock().unwrap();
             *arrivals += 1;

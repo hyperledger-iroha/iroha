@@ -818,6 +818,11 @@ so the original transaction's status and committed record can be recovered. It
 does not refresh the preparation or authorize resubmission: submit always checks
 an active binding again. Never solve another puzzle to replace an uncertain claim.
 
+Prepared server signatures use the authenticated transaction authority's algorithm
+and carried public key, including the network-default ML-DSA and Ed25519. Their
+encoding is bounded before native verification; signature length never selects
+the algorithm.
+
 Compute the binding's `semantic_hash_hex` after solving PoW with
 `account_faucet_claim_hash_v1`, then pass that exact solved claim to
 `prepare_account_faucet`. The helper uses the same validated native claim and

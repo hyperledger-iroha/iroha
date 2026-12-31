@@ -27102,7 +27102,7 @@
         ]
       },
       {
-        "reason": "Torii's HTTP and app services other than transaction submission, defined in the shared API crate, the configuration defaults and the Kotodama linker and compared only in Torii: response and reader ceilings of the account-capability, faucet-policy, authority-original, resource-name, multisig-evidence and validation-fee proof routes; the request body of the data-availability queries; cursor, page, offset and query-pair limits; the backends one retention-status response summarizes; the configured list limits, page cost, replay-cache capacity, prover report and in-flight counts, native-issuance concurrency, TLS certificate-chain length and key-file size and drand endpoint count; the MCP request and response envelope ceiling of torii.mcp (MAX_REQUEST_BYTES, reached because the account-inspection route of Torii compares its own constant of that name; it bounds MCP request bodies, tools/list pages and batch responses); and the source count and source bytes of one contract-source module graph. They are local serving limits like the ones Torii defines itself (excluded above): that route refuses or truncates a larger request or response, and no transaction, proof or block is judged by them.",
+        "reason": "Torii's HTTP and app services other than transaction submission, defined in the shared API crate, the configuration defaults and the Kotodama linker and compared only in Torii: response and reader ceilings of the account-capability, faucet-policy, authority-original, resource-name, multisig-evidence and validation-fee proof routes; the request body of the data-availability queries; cursor, page, offset and query-pair limits; the backends one retention-status response summarizes; the configured list limits, page cost, replay-cache capacities (10,000 operator signatures and 65,536 app requests), prover report and in-flight counts, native-issuance concurrency, TLS certificate-chain length and key-file size and drand endpoint count; the MCP request and response envelope ceiling of torii.mcp (MAX_REQUEST_BYTES, reached because the account-inspection route of Torii compares its own constant of that name; it bounds MCP request bodies, tools/list pages and batch responses); and the source count and source bytes of one contract-source module graph. They are local serving limits like the ones Torii defines itself (excluded above): that route refuses or truncates a larger request or response, and no transaction, proof or block is judged by them.",
         "files": [
           {
             "path": "crates/iroha_torii_shared/src/account_capabilities.rs",
@@ -27218,7 +27218,7 @@
               "DRAND_MAX_ENDPOINTS": "8",
               "PROOF_MAX_LIST_LIMIT": "200",
               "MAX_INFLIGHT_HARD": "64",
-              "REPLAY_CACHE_CAPACITY": "10_000 | 10_000",
+              "REPLAY_CACHE_CAPACITY": "10_000 | 65_536",
               "APP_API_DEFAULT_LIST_LIMIT": "100",
               "APP_API_MAX_LIST_LIMIT": "500",
               "APP_API_RATE_LIMIT_COST_PER_PAGE": "1",
@@ -31342,6 +31342,20 @@
         }
       },
       {
+        "path": "crates/iroha_data_model/src/governance/economics/roll.rs",
+        "symbols": [
+          "ROBUST_JURY_SEATS_V1",
+          "SMALLEST_ROLL_V1",
+          "REQUEST_WINDOW_MS_V1"
+        ],
+        "reason": "Constitutional voting rules: the smallest jury that one absent person cannot stop, the smallest voter roll, and the seven days an attempt waits for a draw request. They decide who may vote and until when. The seats of one ballot stay bounded by MAX_SEALED_SEATS_V1.",
+        "exprs": {
+          "ROBUST_JURY_SEATS_V1": "4",
+          "SMALLEST_ROLL_V1": "3 * 2 * ROBUST_JURY_SEATS_V1",
+          "REQUEST_WINDOW_MS_V1": "7 * 24 * 60 * 60 * 1_000"
+        }
+      },
+      {
         "path": "crates/iroha_data_model/src/governance/economics/civic.rs",
         "symbols": [
           "MAX_CIVIC_COMMAND_BYTES",
@@ -31417,6 +31431,121 @@
         ],
         "exprs": {
           "ROW_LIMIT": "4 * 1024 * 1024"
+        }
+      },
+      {
+        "reason": "How Torii divides its node-local tables among their users, so that one user cannot fill a table and thereby refuse everybody else: one owner holds at most an eighth of the nonces in a replay cache, but always at least 256 while the cache has room, and one client address holds a part of the pending operator challenges. The whole capacity of each table is listed or excluded separately. A refused caller can try again later or on another node, and no transaction, proof or block is judged by a share.",
+        "files": [
+          {
+            "path": "crates/iroha_torii/src/bounded_replay_cache.rs",
+            "symbols": [
+              "MIN_OWNER_CAPACITY",
+              "OWNER_SHARE_DIVISOR"
+            ],
+            "exprs": {
+              "MIN_OWNER_CAPACITY": "256",
+              "OWNER_SHARE_DIVISOR": "8"
+            }
+          },
+          {
+            "path": "crates/iroha_torii/src/operator_auth.rs",
+            "symbols": [
+              "CLIENT_SHARE_DIVISOR"
+            ],
+            "exprs": {
+              "CLIENT_SHARE_DIVISOR": "16"
+            }
+          }
+        ]
+      },
+      {
+        "reason": "Durations. The clock skew that Torii's data-availability ingest allows between a publisher's Taikai issue time and its own queue time, and how long the payload worker keeps a response to a peer whose transport admits none of its frames. The requester repeats an unanswered request on its own timer, and the submitter may sign a manifest with a correct time. A time window is not a byte, count or work bound.",
+        "files": [
+          {
+            "path": "crates/iroha_torii/src/da/ingest.rs",
+            "symbols": [
+              "ISSUE_TIME_SKEW_SECS"
+            ],
+            "exprs": {
+              "ISSUE_TIME_SKEW_SECS": "5 * 60"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/sumeragi/driver/payload_worker.rs",
+            "symbols": [
+              "RESPONSE_IDLE_LIMIT"
+            ],
+            "exprs": {
+              "RESPONSE_IDLE_LIMIT": "Duration::from_secs(30)"
+            }
+          }
+        ]
+      },
+      {
+        "reason": "Test only: how long a test waits for an event that must happen, and how long a test fixture holds a resource that the test releases itself. Both are failure limits for a hung test. The modules are declared under #[cfg(test)] in the node and under test or the test-fixtures feature in Torii, so no node contains the constants.",
+        "files": [
+          {
+            "path": "crates/iroha_core/src/unit_test_support.rs",
+            "symbols": [
+              "HANG_LIMIT",
+              "HOLD_LIMIT"
+            ],
+            "exprs": {
+              "HANG_LIMIT": "std::time::Duration::from_secs(120)",
+              "HOLD_LIMIT": "std::time::Duration::from_secs(300)"
+            }
+          },
+          {
+            "path": "crates/iroha_torii/src/test_utils.rs",
+            "symbols": [
+              "HANG_LIMIT",
+              "HOLD_LIMIT"
+            ],
+            "exprs": {
+              "HANG_LIMIT": "Duration::from_secs(120)",
+              "HOLD_LIMIT": "Duration::from_secs(300)"
+            }
+          }
+        ]
+      },
+      {
+        "reason": "The ladder of authenticated parent identities that the global availability authority keeps to shorten its own reads: the distance between two rungs, the rungs of the longest chain, the neighbouring identities kept where the last long walk ended and the length of a walk that leaves them in place. It is node-local. Without it, or past its end, the same frames are read from the captured tip and the same parent is returned, so no transaction, proof or block is judged by these values.",
+        "files": [
+          {
+            "path": "crates/iroha_core/src/sumeragi/runtime_availability/parent_ladder.rs",
+            "symbols": [
+              "RUNG_DISTANCE",
+              "RUNGS",
+              "RUN",
+              "STEP"
+            ],
+            "exprs": {
+              "RUNG_DISTANCE": "64",
+              "RUNGS": "16_384",
+              "RUN": "256",
+              "STEP": "2"
+            }
+          }
+        ]
+      },
+      {
+        "path": "crates/iroha_core/src/runtime/catalog/build_memo.rs",
+        "reason": "The number of identities that choose the hash bucket of a long access list while one catalog is built. Full equality decides every hit, so the sample count changes the cost of a lookup and no definition, identity or verdict.",
+        "symbols": [
+          "SAMPLES"
+        ],
+        "exprs": {
+          "SAMPLES": "16"
+        }
+      },
+      {
+        "path": "crates/iroha_config/src/parameters/defaults.rs",
+        "reason": "Largest record in the durable authorization store of the Bootle-Lantern issuer, a node-local service. The configuration parser multiplies it by the record count to check the byte budget of that store. It never meets a transaction, proof or block.",
+        "symbols": [
+          "MAX_RECORD_BYTES"
+        ],
+        "exprs": {
+          "MAX_RECORD_BYTES": "3_310"
         }
       }
     ],
@@ -33256,7 +33385,7 @@
           ]
         },
         {
-          "reason": "A literal given to `.min`, `.max`, `.clamp`, `.take` or `.truncate`. The call clamps a value the code computed or cuts an iterator or list the code built, and refuses nothing where it is written: a pre-allocation hint or a preview length, the page window of a listing, the exponent of a retry backoff, a queue depth derived from a worker count, the bytes a reader takes for one field, the padding of a circuit row, a ratio clamped to its denominator, a height raised to the first block after genesis. Where a clamped value is later a bound, the comparison that refuses is elsewhere and is scanned there. One clamp is a structure cap: the fold arity of a STARK/FRI proof, clamped to 32 in crates/iroha_core_zk/src/stark.rs, belongs with the excluded structure caps of that verifier. A literal inside the clamped expression is recorded with the call: the two predecessors of a tip in `height.saturating_sub(2).max(1)`. The lifecycle witness reader (its 16-height batches and response demand), the lifecycle preflight report (its twenty largest actions and level estimate), the trigger lifecycle journal frame budget and the KAGEMUSHA suffix preparation batch clamp in the same way, and so does the chunk length (one to 32 rows per worker) of the optional transfer-digest preparation.",
+          "reason": "A literal given to `.min`, `.max`, `.clamp`, `.take` or `.truncate`. The call clamps a value the code computed or cuts an iterator or list the code built, and refuses nothing where it is written: a pre-allocation hint or a preview length, the page window of a listing, the exponent of a retry backoff, a queue depth derived from a worker count, the bytes a reader takes for one field, the padding of a circuit row, a ratio clamped to its denominator, a height raised to the first block after genesis, the share of the Connect session table that one client may fill. Where a clamped value is later a bound, the comparison that refuses is elsewhere and is scanned there. One clamp is a structure cap: the fold arity of a STARK/FRI proof, clamped to 32 in crates/iroha_core_zk/src/stark.rs, belongs with the excluded structure caps of that verifier. A literal inside the clamped expression is recorded with the call: the two predecessors of a tip in `height.saturating_sub(2).max(1)`. The lifecycle witness reader (its 16-height batches and response demand), the lifecycle preflight report (its twenty largest actions and level estimate), the trigger lifecycle journal frame budget and the KAGEMUSHA suffix preparation batch clamp in the same way, and so does the chunk length (one to 32 rows per worker) of the optional transfer-digest preparation.",
           "files": [
             {
               "path": "crates/iroha_core/src/gas.rs",
@@ -33427,7 +33556,8 @@
             {
               "path": "crates/iroha_torii/src/connect.rs",
               "sites": {
-                "pending_base.saturating_mul(4).max(8)": 1
+                "pending_base.saturating_mul(4).max(8)": 1,
+                "(self.ws_max_sessions / 8) .max(self.ws_per_ip_max_sessions)": 1
               }
             },
             {
@@ -33624,6 +33754,12 @@
               "path": "crates/iroha_core/src/fastpq/transfer_digest_plan.rs",
               "sites": {
                 "rows.len().div_ceil(pool.current_num_threads()).clamp(1, 32)": 1
+              }
+            },
+            {
+              "path": "crates/iroha_torii/src/routing/contract_events_sse.rs",
+              "sites": {
+                "next.max(2)": 1
               }
             }
           ]
@@ -36758,7 +36894,19 @@
           ]
         },
         {
-          "reason": "Civic participation rules require a publishable group of at least two people in each invitation arm. A report with fewer than two substitutions must omit the alternate payment total. These thresholds govern disclosure of aggregates and allocate no proof or transaction resources.",
+          "reason": "An assembly gives a third of its people to the Confirmation Jury, and the citizens present must be at least two thirds of those who can vote now. These shares are voting rules. They only lower seat counts that the frozen ballot policy already bounds.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/roll.rs",
+              "sites": {
+                ".min(ROBUST_JURY_SEATS_V1.max(most / 3))": 1,
+                "present.saturating_mul(3) < eligible.saturating_mul(2)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Civic participation rules require a publishable group of at least two people in each invitation arm. The report omits the group of alternates unless it also has at least two people. These thresholds govern disclosure of aggregates and allocate no proof or transaction resources.",
           "files": [
             {
               "path": "crates/iroha_data_model/src/governance/economics/civic/service.rs",
@@ -36770,9 +36918,22 @@
             {
               "path": "crates/iroha_data_model/src/governance/economics/reads.rs",
               "sites": {
-                "r.prepaid.invited >= 2": 1,
-                "r.ordinary.invited >= 2": 1,
-                "u32::from(r.before_seal) + u32::from(r.after_seal) >= 2": 1
+                "r.prepaid.invited < 2": 1,
+                "r.ordinary.invited < 2": 1,
+                "group.invited < 2": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "An order has at most 16 milestones, and each can have one outside bill. The public order status refuses a row whose settlements, open bills or contested claims exceed that count, because such a row contradicts its schedule. The check judges a stored row when it is read and admits no transaction, proof or block.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/governance/economics/reads.rs",
+              "sites": {
+                "s.external .iter() .flatten() .filter(|bill| bill.finality.is_none()) .count() as u128 > 16": 1,
+                "s.contested_claims > 16": 1,
+                "s.unresolved_external_claims > 16": 1
               }
             }
           ]
@@ -36924,6 +37085,17 @@
               "path": "crates/iroha_core/src/sumeragi/driver/ingress.rs",
               "sites": {
                 "self.since_proposal.saturating_add(1) >= 9": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The operator warning about Kura capacity starts at 70 percent of the configured disk budget. It writes a log line. The exact comparison with the budget decides whether a block write is refused.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/kura.rs",
+              "sites": {
+                "after >= 70": 1
               }
             }
           ]

@@ -80,7 +80,13 @@ pub(super) fn post(
         recovered: movement(t.recovered, before.recovered, after.recovered)?,
         returned: movement(t.returned, before.returned, after.returned)?,
         fees: movement(t.fees, before.fees, after.fees)?,
-        custody: movement(t.custody, before.custody, after.custody)?,
+        // A blocked payment leaves the order and becomes a segregated
+        // facility debt. Later collection cannot debit this origin again.
+        custody: movement(
+            t.custody,
+            sub(before.custody, before.reserved_payouts)?,
+            sub(after.custody, after.reserved_payouts)?,
+        )?,
         junior_undrawn: movement(
             t.junior_undrawn,
             before.junior_undrawn,
@@ -98,6 +104,7 @@ pub(super) fn post(
             after.junior_recovered,
         )?,
         administration: 0,
+        reserved_payouts: 0,
     };
     order.record_outcome(&op.action, &mut row.outcomes)?;
     row.validate()?;

@@ -136,6 +136,7 @@ def reservation : Fastpq.Profile := ⟨⟨1, 1, 1, 1000, 1000, 1000⟩, 8⟩
 def base : Whole.State :=
   {blank with
     admission := admission
+    parliament := {blank.parliament with economic := EconomicRetention.vacant}
     sorafs := ⟨some [], 0, ⟨0⟩⟩
     fastpq := ⟨reservation, reservation, []⟩
     roles := Iroha.Isi.Witness.Registry.permState

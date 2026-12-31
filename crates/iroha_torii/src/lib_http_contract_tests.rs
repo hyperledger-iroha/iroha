@@ -1746,7 +1746,7 @@ mod typed_error_contract_tests {
         );
 
         let pending = tokio::time::timeout(
-            Duration::from_secs(1),
+            crate::test_utils::HANG_LIMIT,
             router.clone().oneshot(
                 Request::builder()
                     .uri("/pending")

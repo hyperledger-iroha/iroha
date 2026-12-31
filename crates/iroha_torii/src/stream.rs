@@ -310,7 +310,7 @@ mod subscription_decode_tests {
     async fn control_frames_do_not_extend_subscription_deadline() {
         const READ_TIMEOUT: Duration = Duration::from_millis(100);
         const PING_INTERVAL: Duration = Duration::from_millis(10);
-        const TEST_GUARD: Duration = Duration::from_secs(1);
+        const TEST_GUARD: Duration = crate::test_utils::HANG_LIMIT;
         let (sender, mut receiver) = mpsc::unbounded::<Result<Message, axum::Error>>();
         sender
             .unbounded_send(Ok(Message::Ping(axum::body::Bytes::new())))
@@ -358,7 +358,7 @@ mod subscription_decode_tests {
         sender
             .unbounded_send(Ok(Message::Binary(bytes.into())))
             .expect("queue subscription");
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let deadline = tokio::time::Instant::now() + crate::test_utils::HANG_LIMIT;
         let decoded =
             recv_subscription_until::<BlockSubscriptionRequest, _>(&mut receiver, deadline)
                 .await
@@ -374,7 +374,7 @@ mod close_timeout_tests {
     use futures::Sink;
 
     const CLOSE_TIMEOUT: Duration = Duration::from_millis(10);
-    const TEST_GUARD: Duration = Duration::from_secs(1);
+    const TEST_GUARD: Duration = crate::test_utils::HANG_LIMIT;
 
     #[derive(Default)]
     struct PendingCloseSink {

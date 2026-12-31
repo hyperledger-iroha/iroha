@@ -77,7 +77,6 @@ mod tests {
     use std::{
         sync::mpsc,
         task::{Context, Poll},
-        time::Duration,
     };
 
     #[test]
@@ -206,9 +205,9 @@ mod tests {
             );
             done_tx.send(()).unwrap();
         });
-        let ready = ready_rx.recv_timeout(Duration::from_secs(10));
+        let ready = ready_rx.recv_timeout(crate::unit_test_support::HANG_LIMIT);
         drop(held);
-        let completed = done_rx.recv_timeout(Duration::from_secs(10));
+        let completed = done_rx.recv_timeout(crate::unit_test_support::HANG_LIMIT);
         // Bounded cleanup is independent of the source wake and runs on every outcome.
         cleanup.store(true, Ordering::Release);
         helper.thread().unpark();
@@ -278,9 +277,9 @@ mod tests {
             );
             done_tx.send(()).unwrap();
         });
-        let ready = ready_rx.recv_timeout(Duration::from_secs(10));
+        let ready = ready_rx.recv_timeout(crate::unit_test_support::HANG_LIMIT);
         drop(held);
-        let completed = done_rx.recv_timeout(Duration::from_secs(10));
+        let completed = done_rx.recv_timeout(crate::unit_test_support::HANG_LIMIT);
         // Cleanup works even if the source under test failed to unpark. It does
         // not retire the original writer scope until the verdict is captured.
         cleanup.store(true, Ordering::Release);

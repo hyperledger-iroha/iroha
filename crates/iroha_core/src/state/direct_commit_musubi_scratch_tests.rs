@@ -628,7 +628,7 @@ fn retained_state_deferred_releases_complete_inventory_while_frozen_reads_keep_o
     // so collection cannot create spare capacity after the pool is saturated.
     let _constructor_retirement = crossbeam_epoch::pin();
     use crate::state::StatePublicationOutcome;
-    use std::{sync::mpsc, time::Duration};
+    use std::sync::mpsc;
     for replacement in [false, true] {
         let (state, proposal) = fixture();
         let header = proposal.header();
@@ -681,7 +681,9 @@ fn retained_state_deferred_releases_complete_inventory_while_frozen_reads_keep_o
                     let _ = wait.recv();
                     drop((world, runtime, previous, next, membership));
                 });
-                let free = observed.recv_timeout(Duration::from_secs(5)).is_ok();
+                let free = observed
+                    .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+                    .is_ok();
                 if !free {
                     drop(original.take());
                 }
@@ -969,7 +971,7 @@ fn retained_state_da_capacity_refusal_keeps_original_bundle_and_all_writers_free
                 drop((world, runtime, previous, next, membership));
             });
             let free = observed
-                .recv_timeout(std::time::Duration::from_secs(5))
+                .recv_timeout(crate::unit_test_support::HANG_LIMIT)
                 .is_ok();
             if !free {
                 drop(retained.take());
@@ -1010,7 +1012,7 @@ fn retained_state_da_capacity_refusal_keeps_original_bundle_and_all_writers_free
 }
 
 fn collect_original_ebr_until(budget: &iroha_allocation::AllocationBudget, expected: usize) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + crate::unit_test_support::HANG_LIMIT;
     while budget.reserved_bytes() != expected {
         assert!(
             std::time::Instant::now() < deadline,

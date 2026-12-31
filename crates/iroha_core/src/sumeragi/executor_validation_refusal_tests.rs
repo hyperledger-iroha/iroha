@@ -311,10 +311,14 @@ fn prepared_certificate_busy_retries_same_execution_after_original_reader_releas
                 state.with_held_header_for_reader_test(|wait| {
                     ready_tx.send(wait).unwrap();
                     // A blocking regression releases the real guard on a finite deadline.
-                    release_rx.recv_timeout(Duration::from_secs(20)).is_ok()
+                    release_rx
+                        .recv_timeout(crate::unit_test_support::HOLD_LIMIT)
+                        .is_ok()
                 })
             });
-            let original_wait = ready_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+            let original_wait = ready_rx
+                .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+                .unwrap();
             let outcome = worker.prepare(&block, &qc);
             // Release before any assertion can unwind and strand the foreign holder.
             release_tx.send(()).ok();

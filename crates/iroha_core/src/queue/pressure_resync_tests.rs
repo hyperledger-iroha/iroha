@@ -124,7 +124,7 @@ fn pressure_while_pending_order_is_locked(queue: &Queue) -> QueuePressureSnapsho
         scope.spawn(move || {
             let _ = send.send(queue.pressure_snapshot());
         });
-        let result = recv.recv_timeout(Duration::from_secs(30));
+        let result = recv.recv_timeout(crate::unit_test_support::HANG_LIMIT);
         drop(fifo);
         result.expect("an empty ordinary queue must not wait for the FIFO")
     })

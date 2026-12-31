@@ -283,6 +283,7 @@ impl Peer {
 
             // No driver runs during image construction. Use the exact production
             // encoder without rescanning the whole directory after each extra file.
+            // The image stays in this process and loses no power, so its files need no sync.
             let mut prepared = PreparedBodyWrite::new(body.clone());
             let bytes = prepared.prepare(&replica.budget).unwrap();
             let mut options = std::fs::OpenOptions::new();
@@ -291,7 +292,6 @@ impl Peer {
             std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
             let mut file = options.open(files.store.body_path(1, &hash)).unwrap();
             file.write_all(bytes).unwrap();
-            file.sync_data().unwrap();
             drop(file);
             let mut read = files.begin_read(body.source().clone()).unwrap();
             let BodyReadPoll::Ready(job) = read.poll(&replica.budget).unwrap() else {
@@ -434,13 +434,9 @@ fn commit(w: &World, peers: &[Peer], height: u64) -> Hash32 {
         driver.handle().transactions_available();
     }
     // The first entry-limited height unlinks 16,360 files, possibly in successive
-    // waves as proposals reach more leaders. Allow for real disk service here only.
-    // The driver clocks, capacity and all protocol deadlines stay unchanged.
-    let watchdog = if height == 1 && peers.iter().any(|peer| !peer.occupancy.is_empty()) {
-        Duration::from_secs(600)
-    } else {
-        Duration::from_secs(100)
-    };
+    // waves as proposals reach more leaders. This bounds a stall and measures nothing:
+    // the driver clocks, capacity and all protocol deadlines stay unchanged.
+    let watchdog = 5 * crate::unit_test_support::HANG_LIMIT;
     let started = Instant::now();
     loop {
         let mut all = true;

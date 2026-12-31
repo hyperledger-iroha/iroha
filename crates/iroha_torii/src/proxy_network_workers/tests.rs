@@ -37,7 +37,7 @@ async fn blocked_admission_keeps_response_delivery_running() {
         move |()| {
             entered_tx.take().unwrap().send(()).unwrap();
             release_rx
-                .recv_timeout(Duration::from_secs(2))
+                .recv_timeout(crate::test_utils::HOLD_LIMIT)
                 .expect("response task must execute while admission blocks");
             std::future::ready(())
         },
@@ -51,7 +51,7 @@ async fn blocked_admission_keeps_response_delivery_running() {
         response_shutdown.receive().await;
         ToriiCriticalWorkerExit::StoppedByShutdown
     });
-    timeout(Duration::from_secs(1), response_rx)
+    timeout(crate::test_utils::HANG_LIMIT, response_rx)
         .await
         .unwrap()
         .unwrap();
@@ -67,7 +67,7 @@ async fn blocked_admission_keeps_response_delivery_running() {
         },
     ];
     timeout(
-        Duration::from_secs(3),
+        crate::test_utils::HANG_LIMIT,
         supervise_torii_critical_workers(shutdown.clone(), workers, serve_until_shutdown(shutdown)),
     )
     .await
@@ -130,7 +130,7 @@ async fn request_receives_response_while_retaining_its_single_proxy_slot() {
         },
     ];
     timeout(
-        Duration::from_secs(3),
+        crate::test_utils::HANG_LIMIT,
         supervise_torii_critical_workers(shutdown.clone(), workers, serve_until_shutdown(shutdown)),
     )
     .await
@@ -164,7 +164,7 @@ async fn shutdown_joins_physical_work_before_releasing_its_owner() {
         move |work| {
             entered_tx.take().unwrap().send(()).unwrap();
             release_rx
-                .recv_timeout(Duration::from_secs(2))
+                .recv_timeout(crate::test_utils::HOLD_LIMIT)
                 .expect("release physical worker");
             drop(work);
             std::future::ready(())
@@ -179,7 +179,7 @@ async fn shutdown_joins_physical_work_before_releasing_its_owner() {
         workers,
         serve_until_shutdown(shutdown.clone()),
     ));
-    timeout(Duration::from_secs(1), entered_rx)
+    timeout(crate::test_utils::HANG_LIMIT, entered_rx)
         .await
         .unwrap()
         .unwrap();
@@ -192,7 +192,7 @@ async fn shutdown_joins_physical_work_before_releasing_its_owner() {
     assert_eq!(memory.available_permits(), 0);
     assert_eq!(drops.load(Ordering::SeqCst), 0);
     release_tx.send(()).unwrap();
-    timeout(Duration::from_secs(3), supervision)
+    timeout(crate::test_utils::HANG_LIMIT, supervision)
         .await
         .unwrap()
         .unwrap()
@@ -222,7 +222,7 @@ async fn physical_panic_reaches_critical_supervisor() {
         task,
     }];
     let result = timeout(
-        Duration::from_secs(2),
+        crate::test_utils::HANG_LIMIT,
         supervise_torii_critical_workers(shutdown.clone(), workers, serve_until_shutdown(shutdown)),
     )
     .await
@@ -249,7 +249,7 @@ async fn unexpected_channel_closure_fails_critical_supervision() {
         task,
     }];
     let result = timeout(
-        Duration::from_secs(2),
+        crate::test_utils::HANG_LIMIT,
         supervise_torii_critical_workers(shutdown.clone(), workers, serve_until_shutdown(shutdown)),
     )
     .await
@@ -308,7 +308,7 @@ async fn a_hosted_request_that_panics_does_not_end_the_others() {
     ));
     input_tx.send(true).await.unwrap();
     input_tx.send(false).await.unwrap();
-    timeout(Duration::from_secs(1), served_rx.recv())
+    timeout(crate::test_utils::HANG_LIMIT, served_rx.recv())
         .await
         .expect("the next request still runs")
         .unwrap();
@@ -546,7 +546,7 @@ async fn response_dispatch_ignores_full_admission_queues_and_separate_proxy_slot
     }));
     let bytes = norito::to_bytes(&response).unwrap().len();
     timeout(
-        Duration::from_secs(1),
+        crate::test_utils::HANG_LIMIT,
         dispatch(
             &app,
             &network,

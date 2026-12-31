@@ -61,7 +61,7 @@ async fn torii_start_blocks_until_shutdown_signal() {
         panic!("Torii::start returned before receiving shutdown signal: {early:?}");
     }
     shutdown.send();
-    let join_result = tokio::time::timeout(Duration::from_secs(5), join_handle)
+    let join_result = tokio::time::timeout(iroha_torii::test_utils::HANG_LIMIT, join_handle)
         .await
         .expect("Torii::start should exit after shutdown");
     if let Err(err) = join_result {

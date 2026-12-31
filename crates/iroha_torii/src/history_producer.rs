@@ -410,6 +410,18 @@ impl HistoryProducerOwner {
         ))
     }
 
+    /// Wait in the query admission queue for one fresh owner of a live stream's block read.
+    ///
+    /// A stream is polled after its request's own owner ended. Many streams wake for the same
+    /// block, so refusing instead of waiting would end most of them whenever a block commits.
+    #[cfg(feature = "app_api")]
+    pub(crate) async fn stream_read(app: &crate::SharedAppState) -> Result<Self, Error> {
+        Self::authentication_read_waiting(app, None)
+            .await
+            .map(|(owner, _)| owner)
+            .map_err(|_| capacity())
+    }
+
     /// The complete working set this owner was admitted with.
     pub(crate) fn working_set_bytes(&self) -> usize {
         self.budget.envelope.working_set_bytes
@@ -1129,7 +1141,7 @@ mod tests {
         drop(bytes);
         assert!(pool.try_acquire_parts([working as u64]).is_none());
         drop(clone);
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
             loop {
                 if pool.try_acquire_parts([working as u64]).is_some() {
                     break;

@@ -143,7 +143,7 @@ fn ingress_capacity_uses_resident_counters_while_selection_holds_the_fifo() {
             let two = queue.check_ingress_capacity(cadence, nonzero!(2_usize));
             let _ = send.send((one, two, queue.current_backpressure()));
         });
-        let result = recv.recv_timeout(Duration::from_secs(30));
+        let result = recv.recv_timeout(crate::unit_test_support::HANG_LIMIT);
         drop(fifo);
         result
     });

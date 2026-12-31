@@ -379,7 +379,7 @@ fn abandoned_proposal_tip_releases_original_opening_after_certified_retirement()
     drop((body, certificate, replay, closed, epoch));
     // State's existing EBR protocol runs only after every native result and owner
     // above has been consumed; a retained native cycle cannot be collected here.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + crate::unit_test_support::HANG_LIMIT;
     while budget.reserved_bytes() != 0 && std::time::Instant::now() < deadline {
         crossbeam_epoch::pin().flush();
         std::thread::yield_now();

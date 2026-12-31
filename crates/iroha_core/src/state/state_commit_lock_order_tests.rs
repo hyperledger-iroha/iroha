@@ -353,7 +353,7 @@ fn lane_lifecycle_waits_for_inflight_state_commit_lock() {
             .expect("lane lifecycle");
     });
     attempt_rx
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(crate::unit_test_support::HANG_LIMIT)
         .expect("lifecycle thread started");
     thread::sleep(Duration::from_millis(50));
     assert!(

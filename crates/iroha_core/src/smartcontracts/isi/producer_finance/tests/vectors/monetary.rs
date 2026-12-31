@@ -132,20 +132,28 @@ fn g05_replay_refuses_a_balanced_split_with_or_without_a_projected_purchase() {
 #[test]
 fn g06_a_reserve_breach_stops_fresh_risk_and_preserves_servicing() {
     use guidance::RegimeV1::{Black, Green, Red, Yellow};
-    let mut m = productive();
-    m.path.as_mut().unwrap().reserves.recovery_closes = 2;
-    let c = one_draw(&m, 40, 100);
-    let mut l = Ledger::new(&m, &[(7, c.principal)]);
-    let ready = |l: &Ledger| {
-        let g = l.replay.book.exposure().guidance.unwrap();
-        let r = g.reserves.unwrap();
-        (r.assessment.regime, g.budget, r.assessment.projected_exits)
+    let mut mandate = productive();
+    mandate.path.as_mut().unwrap().reserves.recovery_closes = 2;
+    let commitment = one_draw(&mandate, 40, 100);
+    let mut ledger = Ledger::new(&mandate, &[(7, commitment.principal)]);
+    let ready = |ledger: &Ledger| {
+        let policy = ledger.replay.book.exposure().guidance.unwrap();
+        let reserves = policy.reserves.unwrap();
+        (
+            reserves.assessment.regime,
+            policy.budget,
+            reserves.assessment.projected_exits,
+        )
     };
-    l.subscribe(&[(&c, 0)]);
-    l.step(c.order, 1, 20, ActionV1::Reserve).unwrap();
-    l.step(c.order, 1, 21, ActionV1::Start).unwrap();
-    let mut x = observation(&m);
-    let healthy = x.capital;
+    ledger.subscribe(&[(&commitment, 0)]);
+    ledger
+        .step(commitment.order, 1, 20, ActionV1::Reserve)
+        .unwrap();
+    ledger
+        .step(commitment.order, 1, 21, ActionV1::Start)
+        .unwrap();
+    let mut report = observation(&mandate);
+    let healthy = report.capital;
     // No amount of fresh equity can replace unavailable withdrawal cash.
     for (stage, regime) in [
         (0, Yellow),
@@ -155,87 +163,107 @@ fn g06_a_reserve_breach_stops_fresh_risk_and_preserves_servicing() {
         (4, Red),
         (5, Black),
     ] {
-        x.version += 1;
-        x.capital = healthy;
+        report.version += 1;
+        report.capital = healthy;
         match stage {
-            0 => x.capital.senior = 1450,
+            0 => report.capital.senior = 1450,
             1 => {
-                x.capital.senior = 1200;
-                x.capital.queued = 1200;
+                report.capital.senior = 1200;
+                report.capital.queued = 1200;
             }
-            2 => x.capital.protection = m.path.unwrap().reserves.protection_floor - 1,
-            3 => x.capital.import_gap = 1,
+            2 => report.capital.protection = mandate.path.unwrap().reserves.protection_floor - 1,
+            3 => report.capital.import_gap = 1,
             // Liquid and solvent on the published totals, but internally
             // inconsistent. The correction must supersede the healthy close.
-            4 => x.capital.queued = x.capital.senior + 1,
-            _ => x.capital.marked = 0,
+            4 => report.capital.queued = report.capital.senior + 1,
+            _ => report.capital.marked = 0,
         }
         if regime == Black {
-            x.capital.senior = 1400;
+            report.capital.senior = 1400;
         }
-        l.step(m.facility, 5, 22, ActionV1::Observe(x)).unwrap();
+        ledger
+            .step(mandate.facility, 5, 22, ActionV1::Observe(report))
+            .unwrap();
         assert_eq!(
-            ready(&l),
+            ready(&ledger),
             (
                 regime,
                 if regime == Yellow { 500 } else { 0 },
-                x.capital.queued
+                report.capital.queued
             )
         );
-        let mut b = l.replay.book.clone();
-        let mut next = one_draw(&m, 50, 401);
+        let mut book = ledger.replay.book.clone();
+        let mut next = one_draw(&mandate, 50, 401);
         next.quote_until = 23;
-        assert_eq!(b.reserve(&m, &next, 0, 24), Err(R::Limit));
-        assert_eq!(b, l.replay.book);
+        assert_eq!(book.reserve(&mandate, &next, 0, 24), Err(R::Limit));
+        assert_eq!(book, ledger.replay.book);
         next.principal -= 1;
         next.schedule[0].amount -= 1;
-        assert_eq!(b.reserve(&m, &next, 0, 24).is_ok(), regime == Yellow);
+        assert_eq!(
+            book.reserve(&mandate, &next, 0, 24).is_ok(),
+            regime == Yellow
+        );
     }
-    let t = l.release(&c, 0);
-    assert_eq!((t.issued, t.outstanding), (100, 100));
-    l.step(c.order, 7, 40, ActionV1::Repay(100)).unwrap();
-    assert_eq!(l.replay.book.totals.retired, 100);
+    let totals = ledger.release(&commitment, 0);
+    assert_eq!((totals.issued, totals.outstanding), (100, 100));
+    ledger
+        .step(commitment.order, 7, 40, ActionV1::Repay(100))
+        .unwrap();
+    assert_eq!(ledger.replay.book.totals.retired, 100);
 
-    x.quarter = 1;
-    x.capital = healthy;
-    x.version = 1;
-    x.available_at = 110;
-    x.expires_at = 200;
-    x.fresh_exits = 8;
-    l.step(m.facility, 5, 110, ActionV1::Observe(x)).unwrap();
-    assert_eq!(ready(&l), (Black, 0, 64));
-    x.version += 1;
-    x.fresh_exits = 4;
-    l.step(m.facility, 5, 111, ActionV1::Observe(x)).unwrap();
+    report.quarter = 1;
+    report.capital = healthy;
+    report.version = 1;
+    report.available_at = 110;
+    report.expires_at = 200;
+    report.fresh_exits = 8;
+    ledger
+        .step(mandate.facility, 5, 110, ActionV1::Observe(report))
+        .unwrap();
+    assert_eq!(ready(&ledger), (Black, 0, 64));
+    report.version += 1;
+    report.fresh_exits = 4;
+    ledger
+        .step(mandate.facility, 5, 111, ActionV1::Observe(report))
+        .unwrap();
     // Replacing the first recovery close cannot supply the second one.
-    assert_eq!(ready(&l), (Black, 0, 42));
-    x.quarter += 1;
-    x.version = 1;
-    x.available_at = 210;
-    x.expires_at = 300;
-    x.fresh_exits = 2;
-    l.step(m.facility, 5, 210, ActionV1::Observe(x)).unwrap();
-    assert_eq!(ready(&l), (Green, 1000, 42));
-    assert_eq!(l.replay.book.guidance_period(210), Ok(3));
+    assert_eq!(ready(&ledger), (Black, 0, 42));
+    report.quarter += 1;
+    report.version = 1;
+    report.available_at = 210;
+    report.expires_at = 300;
+    report.fresh_exits = 2;
+    ledger
+        .step(mandate.facility, 5, 210, ActionV1::Observe(report))
+        .unwrap();
+    assert_eq!(ready(&ledger), (Green, 1000, 42));
+    assert_eq!(ledger.replay.book.guidance_period(210), Ok(3));
     // An unassessable correction must displace the healthy vintage even
     // across journal replay. The old budget cannot authorize a reservation.
-    let old = x;
-    x.version += 1;
-    x.capital.earmarks = x.capital.cash + 1;
-    l.step(m.facility, 5, 211, ActionV1::Observe(x)).unwrap();
-    let close = l.replay.book.exposure().guidance.unwrap();
+    let old = report;
+    report.version += 1;
+    report.capital.earmarks = report.capital.cash + 1;
+    ledger
+        .step(mandate.facility, 5, 211, ActionV1::Observe(report))
+        .unwrap();
+    let close = ledger.replay.book.exposure().guidance.unwrap();
     assert_eq!(
         (close.version, close.budget, close.reserves),
-        (x.version, 0, None)
+        (report.version, 0, None)
     );
-    assert_eq!(l.replay.book.guidance_period(211), Err(R::InvalidTerms));
     assert_eq!(
-        l.step(m.facility, 5, 212, ActionV1::Observe(old)),
+        ledger.replay.book.guidance_period(211),
+        Err(R::InvalidTerms)
+    );
+    assert_eq!(
+        ledger.step(mandate.facility, 5, 212, ActionV1::Observe(old)),
         Err(R::Stale)
     );
-    x.version += 1;
-    x.capital = healthy;
-    l.step(m.facility, 5, 213, ActionV1::Observe(x)).unwrap();
-    assert_eq!(ready(&l), (Green, 1000, 42));
-    assert_eq!(l.replay.book.guidance_period(213), Ok(3));
+    report.version += 1;
+    report.capital = healthy;
+    ledger
+        .step(mandate.facility, 5, 213, ActionV1::Observe(report))
+        .unwrap();
+    assert_eq!(ready(&ledger), (Green, 1000, 42));
+    assert_eq!(ledger.replay.book.guidance_period(213), Ok(3));
 }

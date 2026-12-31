@@ -1600,25 +1600,34 @@ impl OwnerDirectory {
     /// # Errors
     /// Refuses unsafe or changed files/ancestors and native removal/durability errors.
     pub fn remove_regular(&self, name: impl AsRef<OsStr>) -> io::Result<Option<FileIdentity>> {
-        self.remove_regular_observed(name, |_| Ok(()))
+        self.remove_regular_checked(name.as_ref(), None)
     }
 
-    /// Remove a regular file as in [`Self::remove_regular`] and observe its exact identity
-    /// once the native removal is validated, before the directory durability barrier.
+    /// Unlink a regular file as in [`Self::remove_regular`], without its directory sync, and
+    /// observe its exact identity once the native removal is validated.
     ///
-    /// An absent name produces no observation. The observer can invalidate readers of
-    /// the old file, but cannot infer durable removal. On failure after observation,
-    /// retry the directory sync even if the name is already absent.
+    /// One successful [`Self::sync`] makes every unlink before it durable, so a caller that
+    /// removes many files owes one sync for all of them. Until then a power failure can bring
+    /// back any of the names. An absent name produces no observation: it may be an earlier
+    /// unlink whose sync failed, so the caller still owes the sync. The observer can invalidate
+    /// readers of the old file, but cannot infer durable removal.
     ///
     /// # Errors
-    /// Returns validation, removal, observer and durability errors. An observer error
-    /// stops the operation before the barrier without rolling back the removal.
-    pub fn remove_regular_observed(
+    /// Returns validation and removal errors. The file can already be unlinked; the observer has
+    /// then seen it unless the removal itself could not be validated.
+    pub fn unlink_regular(
         &self,
         name: impl AsRef<OsStr>,
-        removed: impl FnOnce(FileIdentity) -> io::Result<()>,
+        unlinked: impl FnOnce(FileIdentity),
     ) -> io::Result<Option<FileIdentity>> {
-        self.remove_regular_checked(name.as_ref(), None, removed)
+        let name = checked_name(name.as_ref())?;
+        self.revalidate()?;
+        let result = self.inner.unlink_regular_native(name);
+        if let Ok(Some(identity)) = &result {
+            unlinked(*identity);
+        }
+        self.revalidate()?;
+        result
     }
 
     /// Remove a regular file only when it still matches the retained snapshot.
@@ -1631,7 +1640,7 @@ impl OwnerDirectory {
         name: impl AsRef<OsStr>,
         expected: &FileSnapshot,
     ) -> io::Result<bool> {
-        self.remove_regular_checked(name.as_ref(), Some(&expected.inner), |_| Ok(()))
+        self.remove_regular_checked(name.as_ref(), Some(&expected.inner))
             .map(|identity| identity.is_some())
     }
 
@@ -1639,11 +1648,10 @@ impl OwnerDirectory {
         &self,
         name: &OsStr,
         expected: Option<&platform::FileSnapshot>,
-        removed: impl FnOnce(FileIdentity) -> io::Result<()>,
     ) -> io::Result<Option<FileIdentity>> {
         let name = checked_name(name)?;
         self.revalidate()?;
-        let result = self.inner.remove_regular_native(name, expected, removed);
+        let result = self.inner.remove_regular_native(name, expected);
         self.revalidate()?;
         result
     }

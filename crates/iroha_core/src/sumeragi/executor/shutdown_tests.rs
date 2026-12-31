@@ -74,7 +74,7 @@ impl Drop for ShutdownOwner {
     }
 }
 
-const WAIT: Duration = Duration::from_secs(10);
+const WAIT: Duration = crate::unit_test_support::HANG_LIMIT;
 
 #[test]
 fn chain_drop_waits_for_original_worker_and_removes_temporary_storage() {
@@ -88,7 +88,7 @@ fn chain_drop_waits_for_original_worker_and_removes_temporary_storage() {
                 if worker_armed.load(Ordering::Acquire) {
                     let _ = at_exit.send(());
                     // A failed fixture/thread spawn cannot leave this test gated forever.
-                    let _ = released.recv_timeout(WAIT);
+                    let _ = released.recv_timeout(crate::unit_test_support::HOLD_LIMIT);
                 }
             });
             let config = TestChainConfig::new(World::new(), 1_000);
@@ -169,7 +169,7 @@ fn shutdown_drains_accepted_work_and_abandoned_reply_while_world_is_held() {
                 Box::new(move |original| {
                     assert!(original.is_err(), "no invented prepared execution");
                     entered.send(()).unwrap();
-                    let _ = released.recv_timeout(WAIT);
+                    let _ = released.recv_timeout(crate::unit_test_support::HOLD_LIMIT);
                 }),
             ))
             .unwrap();

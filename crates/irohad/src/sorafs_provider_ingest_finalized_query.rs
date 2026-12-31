@@ -1071,7 +1071,7 @@ impl ArchivedProviderIngestFinalizedLedgerV1 {
         if self.archive.capture_suspended() {
             return Ok(false);
         }
-        match self.qualify_live_with_view_observed(
+        let attempt = match self.qualify_live_with_view_observed(
             #[cfg(test)]
             interleave,
         ) {
@@ -1094,7 +1094,8 @@ impl ArchivedProviderIngestFinalizedLedgerV1 {
                     self.awaiting_genesis_activation_ready(error)
                 }
             },
-        }
+        };
+        retry_after_local_refusal(attempt)
     }
 
     fn awaiting_genesis_activation_ready(
@@ -1989,6 +1990,28 @@ fn map_archive_capture_source_page(
         ),
     )
 }
+/// A local capacity refusal (`ExecutionDeferred`, which authorizes only a fresh local attempt)
+/// or a busy archive index keeps the gate closed for this attempt; the next attempt retries.
+/// Startup and the worker tick both wait instead of stopping the node. Authentication,
+/// corruption and lag errors still fail closed.
+fn retry_after_local_refusal(
+    attempt: Result<bool, ProviderIngestFinalizedArchiveErrorV1>,
+) -> Result<bool, ProviderIngestFinalizedArchiveErrorV1> {
+    match attempt {
+        Err(
+            error @ (ProviderIngestFinalizedArchiveErrorV1::Deferred(_)
+            | ProviderIngestFinalizedArchiveErrorV1::IndexBusy { .. }),
+        ) => {
+            iroha_logger::warn!(
+                %error,
+                "SoraFS provider-ingest archive activation waits: local refusal, retrying on the next attempt"
+            );
+            Ok(false)
+        }
+        attempt => attempt,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2468,6 +2491,42 @@ mod tests {
             replayed.archive().health_generation().unwrap(),
             generation + 1
         );
+    }
+    /// run-h: a startup certified-chain walk filled the State's IVM execution pool and the
+    /// gate's capacity refusal stopped the node (and once failed Torii startup). A local
+    /// refusal only keeps the gate closed for that attempt; the next attempt activates.
+    #[test]
+    fn a_full_execution_pool_defers_activation_instead_of_failing_closed() {
+        use iroha_core::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
+
+        let root = physical_tempdir().unwrap();
+        let mut chain =
+            CertifiedTestChain::start(TestChainConfig::new(World::new(), 1_000)).unwrap();
+        let prepared = prepare_provider_ingest_finalized_archive_v1(
+            &archive_config(),
+            chain.network_id(),
+            ProviderId::new([0x52; 32]),
+            root.path(),
+            chain.state(),
+            chain.kura(),
+            &[],
+            None,
+        )
+        .unwrap();
+        chain.commit_at(2_000, Vec::new());
+        prepared
+            .archive()
+            .capture_certified_view(&chain.state().query_view(), chain.kura())
+            .unwrap();
+        let reader = prepared.runtime_query();
+        let pool = chain.state().ivm_execution_budget();
+        let full = pool
+            .try_reserve_bytes(pool.limit_bytes() - pool.reserved_bytes())
+            .unwrap();
+        let deferred = reader.activation_ready();
+        assert!(matches!(deferred, Ok(false)), "{deferred:?}");
+        drop(full);
+        assert!(reader.activation_ready().unwrap());
     }
     #[test]
     fn certified_state_before_archive_capture_defers_activation_then_requalifies() {

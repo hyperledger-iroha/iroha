@@ -95,7 +95,7 @@ fn g03_zero_capacity_excludes_sponsored_assets_and_honors_remaining_loss_cover()
     book.applications[0].cost.purpose = CostPurposeV1::ExistingAsset;
     book.applications[2].cost.first_loss = 3;
     assert_eq!(
-        book.clear(&mandate, 59)
+        book.clear(&mandate, 57)
             .unwrap()
             .into_values()
             .collect::<Vec<_>>(),
@@ -105,6 +105,26 @@ fn g03_zero_capacity_excludes_sponsored_assets_and_honors_remaining_loss_cover()
     assert!(book.clear(&mandate, 59).unwrap().values().all(|n| *n == 0));
     book.applications[0].cost.sponsored = 126;
     assert_eq!(book.validate(), Err(RefusalV1::Evidence));
+}
+
+#[test]
+fn g03_positive_awards_leave_time_to_file_choose_and_reserve() {
+    let (mut mandate, mut book) = batch(150);
+    // A filing in the seal block can close quotes one height later and
+    // select the winner the following height. Expiry itself is too late.
+    assert_eq!(book.clear(&mandate, 57).unwrap()[&identity(1)], 60);
+    for late in [58, 59] {
+        assert_eq!(book.clear(&mandate, late), Err(RefusalV1::Expired));
+    }
+    mandate.review = 28;
+    book.mandate = mandate.id().unwrap();
+    assert_eq!(book.clear(&mandate, 26).unwrap()[&identity(1)], 60);
+    assert_eq!(book.clear(&mandate, 27), Err(RefusalV1::Expired));
+    // Reporting only exclusions creates no right to a subsequent filing.
+    book.policy.backed = 0;
+    mandate.rules.priority = digest(&book.policy).unwrap();
+    book.mandate = mandate.id().unwrap();
+    assert!(book.clear(&mandate, 28).unwrap().values().all(|&n| n == 0));
 }
 
 #[test]

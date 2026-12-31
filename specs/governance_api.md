@@ -673,8 +673,45 @@ Code Size Cap
 An observed attempt may report `ECONOMIC_MANDATE`. Both generic Parliament
 draft routes refuse that proposal. Opening the attempt requires a signed
 `ExecuteEconomicOperationV1` with `ActionV1::CreateEconomicAttempt` on a root
-that has selected the producer finance instruction. This binds the attempt
-to the facility, its mandate and the signer's operation identifier.
+that has selected the producer finance instruction. Derive the proposal content
+ID from `ProposalKind::EconomicMandate`. Use the bytes returned by
+`checked_anonymous_governance_attempt_id_v1(content_id, attempt_sequence)`
+for `OperationV1.operation`. A retry preserves the content ID and gets a
+distinct attempt ID. Opening an attempt creates no payment receipt.
+
+Before admission, each newly named officer or reviewer accepts the exact
+`EconomicMotionV1`. Use the initial proposal and the signed facility
+view with `AccountClient::economic_office_acceptances` to list the
+people who must accept. Use `AccountClient::prepare_office_acceptance`
+to pin the reviewed motion digest. Run
+`iroha app gov economics accept-office --proposal FILE` to preview the
+nominee's offices and `motion_id`. Add `--predecessor FILE` for a successor.
+Adding `--reviewed HEX` emits the unsigned operation.
+The unsigned request is `ActionV1::AcceptOffice { motion }` with canonical
+motion bytes. Set `facility` and `business` to the facility, `mandate` to the
+new terms digest, `operation` to the motion digest and `prior` to zero.
+An acceptance is indexed by motion and signer. It is irrevocable and
+has no financial effect. The same signature covers subsequent stages of
+that text and round. A changed motion or round needs fresh acceptance.
+Once an attempt opens, each signed nominee must keep that account ID
+until 90 days after the latest opening. An open vote also prevents any
+excluded person from deleting or replacing their ID.
+An incumbent retaining the same office under a mandate still in force,
+and the proposer signing the motion, need no separate acceptance.
+The [voting rules](sora_parliament_economics.md#economic-voting-rules)
+define the exclusions and the limits on retries.
+
+Use `AccountClient::prepare_economic_attempt` with a signed facility view,
+the incumbent mandate for a successor, the full proposal, its reviewed
+content ID and the zero-based attempt sequence. The CLI fetches that view
+when running `iroha app gov economics attempt --proposal FILE --sequence 0`.
+Include `--predecessor FILE` for a successor. Adding `--reviewed HEX` emits
+the unsigned operation after checking the pin. The mandate sequence, ballot
+attempt number and servicing revision are independent. The wallet checks
+the next height against the inclusive mandate review deadline. Suspension
+and termination remain possible after it. Neither preview nor
+preparation checks release qualification, election history or voting eligibility.
+Core enforces those rules before opening the ballot.
 
 All seven routes require a canonical account signature or witness, have no
 query parameters, and return a single canonical `application/x-norito` frame
@@ -685,7 +722,7 @@ payment or substitute for a finality proof.
 
 | Signed GET route | Record in `governance::economics::reads` |
 | --- | --- |
-| `/v1/gov/economics/facilities/{id}` | `FacilityReadV1` carries the current mandate digest, action, review and admission heights, denomination, limits, revision and accumulated amounts. |
+| `/v1/gov/economics/facilities/{id}` | `FacilityReadV1` carries the current mandate digest, action, review and admission heights, denomination, limits, revision and accumulated amounts. It also binds the authenticated account and its private `claimable` amount. |
 | `/v1/gov/economics/mandates/{id}` | `MandateReadV1` carries financing totals and application counts under one original mandate digest, including servicing after succession. |
 | `/v1/gov/economics/orders/{id}` | `OrderReadV1` carries the original mandate digest, facility, last committed stage, due height, arrears, balances, losses, recovery and fees. Arrears equal outstanding principal strictly after the due height. |
 | `/v1/gov/economics/receipts/{id}` | `ReceiptReadV1` carries one operation outcome. A petition receipt includes its dated status. Civic receipts omit transfer details, request digests and per-operation balances. |
@@ -693,10 +730,11 @@ payment or substitute for a finality proof.
 | `/v1/gov/economics/facilities/{id}/participation` | `ParticipationReadV1` carries aggregate service reports only. `Pending` applies through the last service block, `Capacity` suppresses an undersized cohort and `Closed` indicates no experiment. |
 | `/v1/gov/economics/facilities/{id}/participation/me` | `OwnParticipationReadV1` binds the verified account to its own invitation and current backing. The caller cannot select another account. |
 
-The [Node client](../javascript/iroha_js/README.md#signed-economic-reads)
-returns each signed query's original Norito bytes. The [Rust client](../crates/iroha/src/client/economics.rs)
-decodes the typed response and checks the requested subject and network.
-Both clients bound responses to 32 KiB.
+The [Node client](../javascript/iroha_js/README.md#signed-economic-reads),
+Python, Kotlin and Swift return each signed query's original Norito bytes.
+The [Rust client](../crates/iroha/src/client/economics.rs) decodes the typed
+response and checks the requested subject and network. All five clients
+bound responses to 32 KiB.
 
 Use `Client::get_own_economic_participation` or
 `iroha app gov economics own-participation --id <facility-id>` to read the
@@ -709,7 +747,9 @@ can be `Ordinary`, `Advance` with the assigned amount, or `Alternate`. It
 remains visible after a response and establishes neither attendance nor
 an unpaid balance. Backing reports principal, personal or pooled funding,
 and the earliest withdrawal height subject to other holds. Neither a
-backing allocation nor an invitation grants a vote.
+backing allocation nor an invitation grants a vote. A cohort’s `paid` counts
+advances actually received and reimbursements paid or reserved for the
+person who earned them. A later collection never counts twice.
 
 Use `Client::get_economic_mandate` or `iroha app gov economics mandate --id <mandate-digest>`
 to read a single origination ledger. Starting from the head's mandate, follow
@@ -721,9 +761,33 @@ performs this check and emits the head only on success. A change in committed
 height during traversal fails the check. The observations provide a consistency
 check without certifying the remote State.
 Across versions, sum loan balances in the same asset and
-scale. Add the single facility administration reserve to summed order custody
-to reproduce the head's financial custody. Each mandate's `totals.administration`
-is zero. All versions share facility limits, including any lifetime usage.
+scale. Add the administration reserve and `reserved_payouts` once to summed
+order custody to reproduce the head's financial custody. Individual mandate
+rows set both to zero. All versions share facility limits, including any
+lifetime usage.
+
+A facility response is private to its signer, even for an absent facility.
+The fields are `network`, `height`, `facility`, `account`, `head` and `claimable`.
+Clients must verify the account and avoid shared caches. An absent head
+has zero claimable cash. A present head includes financial reserves inside
+`totals.custody`. Those reserves cannot secure new obligations. The signer's
+`claimable` includes both financial and restricted civic credit and can exceed
+the public financial subtotal. No other payee's credit is exposed.
+
+`AccountClient::prepare_economic_claim` checks a signed read, a reviewed
+current mandate digest, a new operation ID and a positive amount in minor
+units. `ActionV1::ClaimReserved(amount)` has no destination field. Set
+`business` to the facility and `prior` to its observed revision. Only the
+original beneficiary can collect, in whole or part, including after closure.
+If another operation advances the facility revision first, even in the same
+block, Core refuses the stale claim without reducing the credit. After a
+confirmed refusal, refresh the signed read and review the remaining amount
+and mandate before preparing a new claim. If submission status is unknown,
+reconcile the original operation ID first.
+Execution rechecks the remaining credit, mandatory enrollment, incoming availability and holding
+limits. A refused claim cannot turn into another credit. A successful claim
+reduces financial credit first and then restricted civic credit. Neither
+principal nor fee income is counted twice.
 
 Each accepted application counts once in `filed`. Subtract `live` to obtain
 the total of `refused`, `declined`, `withdrawn`, `lapsed`, `upfront_only`,
@@ -745,6 +809,12 @@ For productive lending, open junior principal equals junior releases less
 write-offs and ordinary repayments. Later recoveries also return capital
 but cannot reduce open principal again. Each order shows remaining protection
 and counts unresolved external claims without identifying the counterparties.
+The 16 slots of `status.external` correspond to the original schedule. Empty
+slots include domestic milestones without external terms. The CLI omits
+empty slots and reports a one-based `milestone`. Each entry shows the deadline,
+local and common consent, optional foreign consent, residual risk bearer,
+cover, finality, open dispute and disposition. Absent foreign consent means
+there is no foreign role. A named party that has yet to sign reports false.
 The four settlement counts distinguish pending, covered, expired and compensated
 milestones. `contested_claims` counts unresolved objections independently.
 `fee_waived` records a creditor's explicit surrender after sunset. It is
@@ -774,16 +844,33 @@ commitments identify materials whose availability the designated auditor
 attests before closing a hearing. The public `attested_root` identifies that
 exact docket revision. Another publication clears it. Public receipts and
 dockets omit proposed hearing orders until the panel reaches quorum.
-Source evidence stays in its originating
-data space. The aggregate service read uses the committed view height. Results
+Source evidence stays in its originating data space.
+
+For independent document review, retain the author-bound `docket.status.record`
+and the CLI's `docket.materials_digest`. The latter is the economic digest
+of the canonical Norito tuple of domain bytes
+`iroha.governance.economics.materials.v1`, network, facility, case, record
+and publications in order. Author identities stay private, so the ordered
+public list alone cannot authenticate the record. The Rust method
+`Client::verify_economic_materials` checks both pins against a fresh signed
+read, all required document classes, publication links and the archive files.
+Each name is the lowercase hexadecimal `Hash::new` of the exact bytes.
+Its local result leaves the auditor's attestation and outstanding objections
+unchanged.
+
+The aggregate service read uses the committed view height. Results
 become available after the inclusive claim deadline without a subsequent
 civic transaction. Original invitation cohorts include nonresponses and
-remain separate from substitution counts. The report withholds
-`alternate_paid` when fewer substitutes were invited than the cohort floor.
+remain separate from substitution counts. Only actual invitations count in
+`alternates`. Below the cohort floor the whole alternate cohort is absent.
+At the floor its response, attendance, departure, completion, unanswered
+question and payment totals are visible, including zero payments.
 
 The producer can preview a financing application with
 `iroha app gov economics application --mandate FILE --order FILE --operation HEX --language ja`.
 The CLI reads bounded canonical `MandateV1` and `CommitmentV1` frames locally.
+For each external milestone it displays the original bills, denomination
+digests, required roles, risk bearer and the terms digest used for consent.
 It fetches only the signed facility head. English (`en`, the default) and
 Japanese (`ja`) show the same principal in minor units and term in days.
 `repayment_window` also shows the actual and maximum number of blocks
@@ -810,7 +897,13 @@ intake window at the next height. The public head omits the civic policy.
 Core verifies that the policy exists and checks its separate filing deadline.
 Renewal of the administrative reserve does not block existing appeals.
 Both return unsigned payloads with an explicit `FeePaymentIntent`. A fee
-sponsor can cover consent without becoming a filing delegate. A delegate
+sponsor can cover consent without becoming a filing delegate. For a sponsored
+filing Core reads the fee program owner and revision from the admitted fee
+intent. The program owner must have current accreditation in this facility.
+A wallet sponsor without that standing cannot fund the filing. The applicant
+can still pay directly. Core checks the owner's control group for conflicts
+and retains the revision for replay after program closure. A sponsor of a later
+procedural step does not become the filing sponsor. A delegate
 can submit only the exact filing approved by the applicant and independently
 confirmed in Core. Direct and delegated submissions derive the same case
 digest. Each accepted operation consumes its own identifier and advances

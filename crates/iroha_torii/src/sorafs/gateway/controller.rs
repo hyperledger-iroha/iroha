@@ -443,7 +443,7 @@ mod tests {
             .expect("initially qualified TLS automation"),
         );
         let exit = tokio::time::timeout(
-            Duration::from_secs(1),
+            crate::test_utils::HANG_LIMIT,
             handle.spawn(MaybeTelemetry::disabled(), ShutdownSignal::new()),
         )
         .await

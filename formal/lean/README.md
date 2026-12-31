@@ -46,6 +46,8 @@ lake env leanchecker Kotodama.CoreReturn
 lake env leanchecker Kotodama.ReturnBudget
 lake env leanchecker Kotodama.Dispatch
 lake env leanchecker Kotodama.TraceBudget
+lake env leanchecker Kotodama.PaymentWindow
+lake env leanchecker Kotodama.PaymentWindowCases
 lake env leanchecker Kotodama.NativeQueue
 lake env leanchecker Kotodama.OracleTrace
 lake env leanchecker Kotodama.StateRead.Budget
@@ -65,6 +67,7 @@ lake env python3 -B ../../scripts/formal/kotodama_state_mutations.py
 lake env python3 -B ../../scripts/formal/kotodama_dispatch_mutations.py
 lake env python3 -B ../../scripts/formal/kotodama_trace_mutations.py
 lake env python3 -B ../../scripts/formal/kotodama_oracle_trace_mutations.py
+lake env python3 -B ../../scripts/formal/kotodama_payment_window_mutations.py
 ```
 
 The [two-guard model](Kotodama/GuardedFlow.lean) checks every edge and price
@@ -103,6 +106,30 @@ prefix reaches an unmetered body trap after reserving the remaining gas, the
 whole effective budget can be consumed. The model assumes the supplied events
 and callback inputs faithfully describe the execution. Its publication bit
 does not prove rollback of storage in the ledger.
+
+For [one pending payment](Kotodama/PaymentWindow.lean), `funds_iff` reconciles
+the next signed fee limit with prior rejection burns. A successful VM can
+still produce artifacts that fail validation or application. In that case
+`artifact_rejection` keeps the VM result, rules out business publication
+and prices the measured work once if rejection settlement is funded and
+the attempt survives. `reserveWrites` checks controller writes in order.
+Only the authority's first-use record sits outside the signed work limit.
+`reservation_refund` subtracts admitted instruction records from the
+remaining VM allowance. `denied_prefix` keeps those charges after a
+later write fails. `accepted_receipt` includes all the requested writes
+on a published success. [DirectBudget](Kotodama/DirectBudget.lean) separates
+this case from a VM trap and from overflow after successful application.
+`payment_window` uses a finite sum of fee limits and preserves nonnegative
+sender and receiver balances through the deadline. It assumes a checked
+driver, ledger and event correspondence, and [conditional service](../../specs/kotodama_liveness.md#finite-retry-funding)
+including successful application if reached at the selected opportunity.
+A VM trap can also satisfy this application condition. The dispatch path
+must separately establish VM success.
+The [two-attempt examples](Kotodama/PaymentWindowCases.lean) exercise both
+payers after a trap and after a rejected application. The
+[mutation check](../../scripts/formal/kotodama_payment_window_mutations.py)
+covers both record limits, reservation order, unspent gas, principal, fee
+payer, SCALL entry, refund, final limit, application verdict and publication.
 
 The Rust kernel's certificate test copies the pinned Lake project files and
 Kotodama sources into a private temporary directory for each invocation.
@@ -148,7 +175,14 @@ results assume decoded requests, the exact custody payload length, no
 open transfer batch and successful non-gas checks except for emptiness.
 
 `Mixed.success_iff` combines those native queues with formula-18 calls
-and ordinary debits in any order on a prescribed finite path. The peak
+and ordinary debits in any order on a prescribed finite path. This
+includes staged Oracle subscriptions. `subscription_step` derives the
+SCALL outcome from the measured instruction list. `subscription_stage`
+matches it to the retained queue after successful preparation.
+`subscription_error` and `subscription_sticky` connect queue restoration
+to the direct rejection rule after any successful prefix. They assume the
+reported document or output error and exclude callback unwind. Local
+refusals produce no row. The peak
 includes each preparation floor, each quote and the net cost of work
 already completed. `Mixed.first_failure` and `Mixed.rejection` give the
 paid prefix, the first refusal and the projected rejection charge.
@@ -371,15 +405,18 @@ and production qualification remain governed by their on-chain and release rules
 | Retained bootstrap authority | `BootstrapRust.creator_refines` checks that a direct, global submission has either the required account or role grant, or the proposer named by the retained and activated plan. `RustRefinement.bootstrap_publication` connects a successful G3 publication to this exact retained plan and both successful identity computations. The proof uses the certificate decoder, canonical encoders and signature verifier as inputs. |
 | Permissioned data space administration | `ChildAdminRefinement.raw_authorize_refines` relates certificate verification, nonce consumption and schedule, cancel or administrator rotation to the ISI model in both directions. `cannot_reuse_nonce` excludes replay of a spent certificate even with a new outer signature. Successful verification requires the committed root, the threshold of distinct ordered signers and a spendable nonce. The projection assumes an ordered due index and the native identity, signature and successor checks. |
 | Registered obligations | `ObligationRust.activation_preserves_live` derives preservation for every live World record when activation uses the registered-obligation check. The proof covers capture grouping, lookup of captured implementations, reconstruction of the execution context and rejection of a broken binding. It assumes canonical sorted tables, faithful descriptor classification and enough fuel for the finite dependency walk. |
+| Constitutional voting | [EconomicRoll](ParliamentUpgrade/EconomicRoll.lean) proves the 24-person minimum, disjoint seat bounds across bodies and retries, the retained population test, whole-roll approval and the seven-day and 90-day boundaries. The [source projection](ParliamentUpgrade/Economics.lean) checks the actual filter, threshold, coverage and retry decisions under authenticated register and board observations. A closed election still requires its own certificate and production qualification. |
 | Economic authority | `Economics.authority` and `unavailable` bind G3 admission to the release qualification and original certificate. `receipt_link`, `constitutional_chain` and `independent_draw` cover typed predecessor joins, unchanged text, both elapsed intervals and exclusions before the second draw. `succession` requires prior extinction and a new manager for transfer. `ParliamentSupport.supported_economic_activation` retains the handler for pending motions. |
+| Economic proposers | `Iroha.Isi.Governance.Economics.proposer_checked` requires the signer’s own qualifying bond and excludes any economic attempt already due from that signer across all facilities. `no_second_proposal` rules out an immediate second opening even under a fresh ID. `SnapshotHeightRefinement.world_open_proposers` proves the corresponding uniqueness check on restore. |
 | Administration consent | `Economics.new_consent` and `pause_cannot_clear_renewal` prevent an amendment, transfer or pause from carrying old funding consent into new work. `replacement`, `unpaid_service_blocks_exit`, `owner_exit` and `refund_destination` check the staged movements, the service hold and the original owner's refund under authenticated signing and atomic application. |
 | Paid-cost clearing | `Economics.paid_clearing`, `auditor_seal` and `reimbursement` check the signed seal, every requested amount, total backing, expiry and rounded first-loss protection. Eligible applications and the rank-indexed allocation map are inputs. |
 | New productive commitments | `Economics.current_guidance` and `auditor_seal` require a current positive quota for reservation and positive awards. `Iroha.Isi.Governance.Economics.fresh_risk_checked` covers subscription and reservation. `exact_budget` verifies one final floor across all five factors, and `reserve_stop` proves a hard breach yields zero credit. Calendar lookup, four path factors, checked balances, history continuity and the two map walks are input observations. The G3 projection checks the stored budget, brake state, reserve history and dated slot arithmetic. |
 | Delayed draws and operator exit | `Economics.delayed_first_issue` bounds the first positive draw with the original carry, regardless of preceding empty quarters. `Iroha.Isi.Governance.Economics.workout_after_due` proves that the original custodian may record overdue principal only after sunset, without cash movements. The instruction examples exercise servicing during a dispute. |
 | Restricted execution and unstarted orders | `Iroha.Isi.Governance.Economics.restriction_checked` checks every active restriction on both sides of the selected binding. Under closed admission only a recorded obligation can advance. Completion-only execution admits just its completion steps. `lapsed_settlement` permits only custodian cancellation once an unstarted reservation lapses. `lapsed_refund` requires a successful expiry to discharge all undrawn claims once external holds clear. These statements assume faithful record presence, height, mandate and settlement observations. |
 | Origination and fee closure | `Iroha.Isi.Governance.Economics.order_cash_isolated` proves that posting an order preserves custody outside its original mandate, given a bounded reconciled opening balance. The source-derived `ParliamentUpgrade.Economics.origin_isolation` proves the same property for every one of the 16 order balance columns. `origin_identity` checks the identifier bindings and separation of the administration reserve. Outcome counts, row validation and case status depend on authenticated host data and have Rust reconciliation checks. `waiver_checked` requires the original payee, a repaid principal, the exact positive fee and sunset. It closes the order without changing the ledger. |
+| Reserved payouts | `Iroha.Isi.Governance.Economics.payout_other`, `collection_supply`, `debt_retained` and `payout_keeps_custody` cover collection by the original owner, unchanged supply and retained balances. The model assumes authentic cash-leg identities and receiver decisions at the original execution. `ParliamentUpgrade.Economics.payout_coverage` checks the segregated reserves. `withheld_order_debit` uses custody net of reserved payouts for order attribution. |
 | Financial balances | `Iroha.Isi.Governance.Economics.civic_preserves_financial_balance` proves that a successful civic transfer preserves the financial custody projection used for heads and non-civic receipts. This property covers the projected amount only. The signed journal and the asset ledger still record individual transfers. |
-| Facility limits | `Economics.four_limits` proves simultaneous gross issuance, outstanding principal, lifetime release and loss bounds on the same validated book. `funded` proves zero issue, reservation and retirement for subscribed funding. `reservation`, `failed_reservation`, `junior_principal` and `serviced` separate funded junior money from senior risk and cluster exposure. `contention` and `loss_exchange` use ordered reservations in one denomination. `ObligationRust.activation_keeps_economic_completion` rejects an upgrade that breaks the observed servicing path. |
+| Facility limits | `Economics.four_limits` proves simultaneous gross issuance, outstanding principal, lifetime release and loss bounds on the same validated book. `funded` proves zero issue, reservation and retirement for subscribed funding. `reservation`, `failed_reservation`, `junior_principal` and `serviced` separate funded junior money from senior risk and cluster exposure. `balanced_producers` checks that group totals include every producer and obey the concentration ceiling. `reservation_pins` and `producer_pinned` prevent a producer from changing groups while principal remains outstanding or undrawn. `serviced` removes each producer and group entry independently at zero. The model assumes distinct map keys and accurate identity disclosures and discharge lookups. `contention` and `loss_exchange` use ordered reservations in one denomination. `ObligationRust.activation_keeps_economic_completion` rejects an upgrade that breaks the observed servicing path. |
 | Exact pulse holds | `Iroha.Isi.Governance.EconomicPulse` models the inactive C3 expiry proposal after admission and pulse verification. `expiry_is_final`, `preserves_budget_and_slot`, `exact_result_wins` and `other_still_holds` protect the original attempt, retry budget, available result and other claims. `installed_wait` preserves the current indefinite wait. Lean and the Rust test `pulse_observations_match_lean_boundary_cases` check the same 120 observations in `fixtures/governance/parliament_civic_pulse.tsv`. |
 | Economic account retention | The instruction models `Iroha.Isi.Account.EconomicRetention`, `ControllerReplaceCatalog` and `AccountRemovalCatalog` use the authenticated reference counts and bounded due index. Successful removal and replacement exclude retained obligations. Releasing one owner's share preserves another's hold. |
 
@@ -387,8 +424,32 @@ The [civic servicing projection](ParliamentUpgrade/EconomicParticipation.lean) c
 investigation shortfall, distinct bases for panel votes, a representable permissionless
 close after the final inclusive block, exact pay or release of the reserve, fixed refund
 destinations, the prohibition on renewing a released pool hold and native pulse alignment.
-It assumes correct classification of eligible cases, attested evidence, owners and duties.
+It checks fee sponsor provenance and recusal against a retained program revision.
+Only invited substitutes contribute to the alternate denominator. Suppression of a
+small cohort leaves the exact private payment liability in the cash reconciliation.
+These results assume authenticated fee admission, immutable revision history,
+correct classification of eligible cases, attested evidence, owners and duties.
 Its Rust references are source review anchors. The generated G3 translation has separate scope.
+
+The [instruction model](Iroha/Isi/Governance/Economics.lean) proves that release
+against a named foreign counterparty requires all three consents and final cover.
+This assumes the host authenticates the original commercial terms and signers.
+The G3 translation checks positive award and quote windows, preflight lookups,
+retained titles and invalidation of guidance after a path change. Global index
+contents and correct assembly of independent per-facility histories remain inputs.
+
+The [economic instruction model](Iroha/Isi/Governance/Economics.lean) assumes an exact projection of
+the transaction’s current registry in distinct account order, including record owners, bond amounts
+and the attempt’s frozen minimum in common units. It checks membership before voting recusals.
+The due index and ID lookups must include earlier staged writes. Only nonterminal economic attempts
+count. The host supplies identity and policy decoding, fresh attempt IDs, the remaining admission
+checks including lineage and capacity, and atomic retention of nominee accounts. A local deferral
+does not count as successful admission.
+
+During confirmation, [`Anonymous.confirmationDecision`](Iroha/Isi/Governance/AnonSubmit.lean)
+preserves a deferred read as an error. A missing required roll gives no decision. Only a successful
+lookup can yield an actual capacity refusal. `retry_requires_history` rules out a successful retry
+registration when required history is missing.
 
 The economic projection takes the canonical account roll, checked role disclosures, original board
 recovery, exact selection and currency checks, map scans and transaction isolation as inputs. It

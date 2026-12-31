@@ -1618,7 +1618,7 @@ impl Directory {
 
     // The public removal bracket owns full entry and every-result exit custody.
     pub(super) fn remove_private_native(&self, name: &OsStr) -> io::Result<bool> {
-        self.remove_file_native(name, true, None, LinkPolicy::Single, |_| Ok(()))
+        self.remove_file_native(name, true, None, LinkPolicy::Single)
             .map(|removed| removed.is_some())
     }
 
@@ -1627,7 +1627,7 @@ impl Directory {
         name: &OsStr,
         expected: &FileSnapshot,
     ) -> io::Result<bool> {
-        self.remove_file_native(name, true, Some(expected), LinkPolicy::Single, |_| Ok(()))
+        self.remove_file_native(name, true, Some(expected), LinkPolicy::Single)
             .map(|removed| removed.is_some())
     }
 
@@ -1635,13 +1635,17 @@ impl Directory {
         &self,
         name: &OsStr,
         expected: Option<&FileSnapshot>,
-        removed: impl FnOnce(FileIdentity) -> io::Result<()>,
     ) -> io::Result<Option<FileIdentity>> {
-        self.remove_file_native(name, false, expected, LinkPolicy::Single, removed)
+        self.remove_file_native(name, false, expected, LinkPolicy::Single)
+    }
+
+    /// The removal of [`Self::remove_regular_native`] without its directory sync.
+    pub(super) fn unlink_regular_native(&self, name: &OsStr) -> io::Result<Option<FileIdentity>> {
+        self.unlink_file_native(name, false, None, LinkPolicy::Single)
     }
 
     pub(super) fn remove_build_output_native(&self, name: &OsStr) -> io::Result<bool> {
-        self.remove_file_native(name, false, None, LinkPolicy::Counted, |_| Ok(()))
+        self.remove_file_native(name, false, None, LinkPolicy::Counted)
             .map(|removed| removed.is_some())
     }
 
@@ -1651,7 +1655,20 @@ impl Directory {
         private: bool,
         expected: Option<&FileSnapshot>,
         links: LinkPolicy,
-        removed: impl FnOnce(FileIdentity) -> io::Result<()>,
+    ) -> io::Result<Option<FileIdentity>> {
+        let removed = self.unlink_file_native(name, private, expected, links)?;
+        if removed.is_some() {
+            sync_directory_metadata(&self.current().file)?;
+        }
+        Ok(removed)
+    }
+
+    fn unlink_file_native(
+        &self,
+        name: &OsStr,
+        private: bool,
+        expected: Option<&FileSnapshot>,
+        links: LinkPolicy,
     ) -> io::Result<Option<FileIdentity>> {
         let snapshot = |file: &File| {
             if private {
@@ -1746,9 +1763,6 @@ impl Directory {
                 return Err(changed());
             }
         }
-        drop(file);
-        removed(before.0.id)?;
-        sync_directory_metadata(&self.current().file)?;
         Ok(Some(before.0.id))
     }
 

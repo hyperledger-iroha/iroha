@@ -93,9 +93,11 @@ witness "iroha.governance.parliament.anonymous.attempt.create.v1" := create_succ
 example : (CreateAttempt.exec env (m 14) { request with isSccp := true } 0).succeeds (mk a0) = false :=
   by decide +kernel
 
-def economicEnv : Env :=
+def economic (stage : EconomicStage) : Env :=
   { env with
-    economic := fun _ => some ⟨[m 11], (· == [m 12, m 13, m 14, m 15]), [m 14], fun _ => some 100⟩ }
+    economic := fun _ => some ⟨[m 11], stage, some 20, fun _ => some 100⟩ }
+
+def economicEnv := economic .second
 
 example : (CreateAttempt.exec economicEnv (m 14) request 0).succeeds (mk a0) = false :=
   by decide +kernel
@@ -103,10 +105,245 @@ example : (CreateAttempt.exec economicEnv (m 14) request 0).succeeds (mk a0) = f
 example : (Submit.exec economicEnv (m 11) aid (.escalateRisk 1) true).succeeds (mk a0) = false :=
   by decide +kernel
 
-example : candidates economicEnv (st a0) a0 = [m 12, m 13, m 15] := by decide +kernel
+-- Without the authenticated predecessor there is no invitation pool.
+example : candidates economicEnv (st a0) a0 = [] := by decide +kernel
 
 example : economicCheck economicEnv a0 (.endorsePublicFinding 500 99) = false ∧
     economicCheck economicEnv a0 (.endorsePublicFinding 500 100) = true := by decide +kernel
+
+/-- The motion's roll consists of accounts 20 through 43. Account 20
+served in the first assembly. Account 44 joined at the review block. -/
+def roll : List AccountId := (List.range 24).map (fun i => m (20 + i))
+
+def initialAssembly : Attempt :=
+  { a0 with
+    id := 20
+    status := .enacted
+    generations := [{ drawn with candidates := roll }]
+    bodies := [(.rules, { rulesBody with seats := [seat 20] })] }
+
+def constitutional (a : Attempt) (accounts : List AccountId) : World State :=
+  { mk a with fam :=
+    { st a with
+      citizens := accounts.map (fun who => (who, 20))
+      registeredAt := fun who => some (if who.id == 44 then 90 else 89)
+      progress := fun _ => some { reviewHeight := 90, currentSince := 975 }
+      publicFit := fun _ _ => some (3, 1)
+      attempts := fun i => if i = 20 then some initialAssembly else (st a).attempts i } }
+
+def assembly : Attempt :=
+  { a0 with policy :=
+    { policy with
+      required := [.rules, .policy, .confirmation]
+      target := fun _ => 4 } }
+
+def assent : Attempt :=
+  { assembly with policy :=
+    { assembly.policy with
+      invitationMs := weekMs
+      target := fun b => if b == .policy then 24 else 4
+      alternateCap := fun _ => 0 } }
+
+example :
+    let w := constitutional assembly ([m 11] ++ roll ++ [m 44])
+    let run := fun a => (Submit.exec (economic .first) (m 11) aid .registerInitialSortition true)
+      |>.succeeds (constitutional assembly a)
+    candidates (economic .first) w.fam assembly = roll ∧
+      run (roll ++ [m 44]) = true ∧ run (roll.drop 1 ++ [m 44]) = false := by
+  decide +kernel
+
+-- Neither a late entrant nor a first-assembly member can fill a second
+-- assembly seat. Assent invites the first member again. On a retry, the
+-- original assembly itself uses the stored roll, not the review cutoff.
+example :
+    let s := (constitutional assembly (roll ++ [m 44])).fam
+    let retry := { assembly with generations := initialAssembly.generations }
+    candidates economicEnv s assembly = roll.drop 1 ∧
+      candidates (economic .citizens) s assent = roll ∧
+      confirmationPool (economic .citizens) s assent = [] ∧
+      candidates (economic .first) { s with registeredAt := fun _ => some 99 } retry = roll := by
+  decide +kernel
+
+/-- The first attempt lapsed without a request. The second requested a draw
+and failed to pass. The third retries the whole first assembly. -/
+def repeatedFirst : Attempt := { assembly with id := aid + 2, sequence := 2 }
+
+def repeatedWorld (accounts : List AccountId) (missing noRequest : Bool) : World State :=
+  let w := constitutional repeatedFirst accounts
+  let lapsed := { assembly with status := .rejected }
+  let failed := { assembly with
+    id := aid + 1, sequence := 1, status := .rejected,
+    generations := if noRequest then [] else
+      [{ drawn with candidates := roll.take 8 }, { drawn with candidates := roll }] }
+  { w with fam := { w.fam with
+    due := [repeatedFirst.id]
+    attempts := fun i =>
+      if i = aid then (if missing then none else some lapsed)
+      else if i = aid + 1 then some failed
+      else if i = repeatedFirst.id then some repeatedFirst else none } }
+
+-- Eight of the original members can still staff the fitted juries. A new
+-- registrant cannot supply the eighth seat, even with an old enough bond.
+example :
+    let draw := fun accounts missing noRequest =>
+      (Submit.exec (economic .first) (m 11) repeatedFirst.id .registerInitialSortition true)
+        |>.succeeds (repeatedWorld accounts missing noRequest)
+    let withEntrant := roll.drop 1 ++ [m 45]
+    let s := (repeatedWorld withEntrant false false).fam
+    candidates (economic .first) s repeatedFirst = roll.drop 1 ∧
+      draw (roll.take 8) false false = true ∧
+      draw (roll.take 7 ++ [m 45]) false false = false ∧
+      draw withEntrant false true = true ∧
+      draw (roll ++ [m 45]) true false = false ∧
+      draw (roll ++ [m 45]) true true = false := by decide +kernel
+
+-- Only a new motion round can start over. A missing prefix does not
+-- permit another registration cutoff or let a later request replace it.
+example :
+    let s := (repeatedWorld (roll ++ [m 44, m 45]) true false).fam
+    let laterRound := { assembly with content := 99, id := env.attemptId 99 0 }
+    rollOf env s repeatedFirst = .missing ∧
+      candidates (economic .first) s repeatedFirst = [] ∧
+      rollOf env s laterRound = .untaken ∧
+      candidates (economic .first) s laterRound = roll ++ [m 45] := by decide +kernel
+
+-- Later stages inherit the earliest 24, even if only 16 were available
+-- to the assembly that passed. Its seated members are excluded for the
+-- second assembly. The 90-day clock still starts at its own opening.
+example :
+    let s := (repeatedWorld (roll ++ [m 45]) false false).fam
+    let passed := { repeatedFirst with
+      status := .enacted, createdAt := 150, generations := [{ drawn with candidates := roll.take 16 }],
+      bodies := initialAssembly.bodies }
+    let next := { assent with content := 99, id := env.attemptId 99 0 }
+    let state := { s with attempts := put s.attempts passed.id (some passed) }
+    let later := fun stage =>
+      { env with economic := fun _ => some ⟨[m 11], stage, some passed.id, fun _ => some 100⟩ }
+    candidates (later .second) state next = roll.drop 1 ∧
+      candidates (later .citizens) state next = roll ∧
+      requestCheck (later .citizens) state next .registerInitialSortition = true ∧
+      citizenApproval assent.policy passed.createdAt (150 + motionMs) 16 true false = true ∧
+      citizenApproval assent.policy passed.createdAt (151 + motionMs) 16 true false = false := by
+  decide +kernel
+
+/-! ## Binding jury capacity and seating -/
+
+-- Even a large electorate cannot raise the approved seat ceilings.
+example :
+    let requestDraw := fun (which : Env) (small : Body) =>
+      let p := { assembly.policy with target := fun b => if b == small then 3 else 4 }
+      (Submit.exec which (m 11) aid .registerInitialSortition true).succeeds
+        (constitutional { assembly with policy := p } roll)
+    requestDraw (economic .first) .policy = false ∧
+      requestDraw economicEnv .confirmation = false ∧
+      requestDraw (economic .first) .rules = true ∧
+      requestDraw (economic .ordinary) .confirmation = true := by decide +kernel
+
+def juryElection (b : Body) (sequence : Nat) : Election :=
+  ⟨b, sequence, 7040, [seat 21, seat 22, seat 23, seat 24], [seat 25],
+    [21, 22, 23], [24], none⟩
+
+-- Three acceptances produce a redraw on either binding body of both
+-- assemblies. An accepted alternate in rank order supplies the fourth.
+example :
+    let decision := juryElection .policy 0
+    let confirmation := juryElection .confirmation 0
+    let three := { decision with closed := some true }
+    let filled := { decision with accepted := [25, 23, 22, 21], closed := some false }
+    let roster := { rulesBody with seats := [seat 21, seat 22, seat 23, seat 25] }
+    let sealedAttempt := { assembly with bodies := [(.policy, roster)] }
+    seating (economic .first) assembly decision = .insufficient ∧
+      seating economicEnv assembly confirmation = .insufficient ∧
+      restoredClose (economic .first) assembly three .insufficient = true ∧
+      restoredClose economicEnv assembly three .empty = false ∧
+      restoredClose economicEnv assembly { decision with closed := some false } .sealed = false ∧
+      seating economicEnv assembly filled = .sealed ∧
+      restoredClose economicEnv sealedAttempt filled .sealed = true ∧
+      restoredClose economicEnv sealedAttempt { filled with accepted := [21, 22, 23] } .sealed = false ∧
+      seating economicEnv assembly (juryElection .rules 0) = .sealed ∧
+      seating (economic .ordinary) assembly decision = .sealed ∧
+      seating (economic .citizens) assent decision = .sealed ∧
+      seating env assembly decision = .sealed := by decide +kernel
+
+def policySeated : Attempt :=
+  { assembly with bodies := [(.policy, { rulesBody with seats := [seat 21, seat 22, seat 23, seat 24] })] }
+
+-- Confirmation at closure needs four *other* members. Its first request
+-- cannot be an evidence record, whereas a strictly later retry may be.
+example :
+    let s := fun n => (constitutional policySeated (roll.drop 1 |>.take n)).fam
+    let make := fun sequence height n status =>
+      let e : Election := ⟨.confirmation, sequence, 8000, [], [], [], [], none⟩
+      let g : Generation := ⟨height, 109, (roll.drop 5).take n, [e], status⟩
+      restoredConfirmation economicEnv policySeated 100 sequence g
+    confirmationAvailable economicEnv (s 7) policySeated = false ∧
+      confirmationAvailable economicEnv (s 8) policySeated = true ∧
+      confirmationAvailable (economic .ordinary) (s 7) policySeated = true ∧
+      make 0 100 3 (.evidence 1000) = false ∧ make 0 100 3 .awaiting = false ∧
+      make 0 100 4 .awaiting = true ∧ make 0 101 4 .awaiting = false ∧
+      make 1 100 3 (.evidence 1000) = false ∧ make 1 101 3 (.evidence 1000) = true ∧
+      make 1 101 3 .awaiting = false ∧ make 1 101 4 (.evidence 1000) = false := by
+  decide +kernel
+
+/-- Actual signed retry dispatch. The first draw left a missing roster,
+and the eligible population may since have fallen. -/
+def retryJury (which : Env) (b : Body) (members : Nat) : Option GStatus :=
+  let selected := juryElection .policy 0
+  let policyElection := { selected with closed := some true, accepted := [21, 22] }
+  let confirmed := { selected with closed := some false, accepted := [21, 22, 23, 24], declined := [] }
+  let confirmation : Election :=
+    ⟨.confirmation, 0, 7041, [seat 25, seat 26, seat 27, seat 28], [], [25, 26], [], some true⟩
+  let a := if b == .confirmation then policySeated else assembly
+  let initial := if (which.economic a.content).any (fun e => e.stage == .second)
+    then roll.drop 1 else roll
+  let gs : List Generation := if b == .confirmation then
+    [⟨90, 99, roll.drop 5, [confirmation], .drawn 900 true⟩,
+      ⟨70, 79, initial, [confirmed], .drawn 700 true⟩]
+    else [⟨90, 99, initial, [policyElection], .drawn 900 true⟩]
+  let w := constitutional { a with generations := gs, riskLocked := true } ((roll.drop 1).take members)
+  match (Submit.exec which (m 11) aid .registerSortitionRetry true).run w with
+  | .error _ => none
+  | .ok (_, next) => ((next.fam.attempts aid).bind (·.generations.head?)).map Generation.status
+
+example :
+    retryJury (economic .first) .policy 3 = some (.evidence 1000) ∧
+      retryJury economicEnv .policy 4 = some .awaiting ∧
+      retryJury economicEnv .confirmation 7 = some (.evidence 1000) ∧
+      retryJury economicEnv .confirmation 8 = some .awaiting ∧
+      retryJury (economic .ordinary) .policy 3 = some .awaiting ∧
+      retryJury env .policy 3 = some .awaiting := by decide +kernel
+
+def citizenDraw (accounts : List AccountId) : Option Nat :=
+  match (Submit.exec (economic .citizens) (m 11) aid .registerInitialSortition true).run
+      (constitutional assent accounts) with
+  | .ok (_, w) => w.fam.citizenCounts aid
+  | .error _ => none
+
+-- Both two-thirds tests matter independently. A recused citizen is
+-- excluded from the denominator of the contemporary representation test.
+example :
+    let left := roll.take 16
+    let entrants := (List.range 9).map (fun i => m (44 + i))
+    citizenDraw (roll.take 15) = none ∧
+      citizenDraw ([m 11] ++ left ++ entrants.take 8) = some 24 ∧
+      citizenDraw (left ++ entrants) = none := by decide +kernel
+
+example :
+    let w := constitutional assembly roll
+    let atTime := fun t => { w with fam := { w.fam with now := t } }
+    let submit := fun e t => (Submit.exec e (m 11) aid .registerInitialSortition true).succeeds
+      (atTime t)
+    let endMs := 975 + weekMs
+    submit (economic .first) (endMs - 1) = true ∧ submit (economic .first) endMs = false ∧
+      submit env endMs = true ∧ (lapseRequest (economic .first) (atTime endMs).fam assembly).isSome ∧
+      (lapseRequest env (atTime endMs).fam assembly).isNone := by decide +kernel
+
+example :
+    let decideVote := citizenApproval assent.policy 50
+    decideVote (50 + motionMs) 16 true false = true ∧
+      decideVote (51 + motionMs) 16 true false = false ∧
+      decideVote (50 + motionMs) 15 true false = false ∧
+      decideVote (50 + motionMs) 16 true true = false := by decide +kernel
 
 /-- A runtime upgrade attempt is created by its proposer from the one-use signed original 77. -/
 theorem runtime_succeeds :
@@ -175,8 +412,10 @@ theorem creation_budget_boundary :
 
 def tight : Attempt := { a0 with policy := maximumPolicy, proposalBytes := 350000 }
 def smallPool : List AccountId := [m 11, m 12]
-def first : Attempt := (initialSortition env.electionId tight aid 90 900 true smallPool).2
-def second : Attempt := (retrySortition env.electionId first aid 100 1000 true smallPool).2
+def first : Attempt :=
+  (initialSortition (leastJury env tight) env.electionId tight aid 90 900 true smallPool).2
+def second : Attempt :=
+  (retrySortition (leastJury env first) env.electionId first aid 100 1000 (st first).snapshotOk smallPool).2
 
 /-! ## Proposal-wide redraw lineage across attempt retries -/
 
@@ -187,8 +426,9 @@ def priorAttempt (ceiling : Nat) (runtime : Bool) : Attempt :=
     policy := { policy with maxRetries := 1, maxRedraws := ceiling }
     isRuntime := runtime
     operator := if runtime then some (m 11) else none }
-  let start := (initialSortition env.electionId base aid 90 900 true smallPool).2
-  { (retrySortition env.electionId start aid 95 950 true smallPool).2 with status := .rejected }
+  let start := (initialSortition (leastJury env base) env.electionId base aid 90 900 true smallPool).2
+  { (retrySortition (leastJury env start) env.electionId start aid 95 950
+      (st start).snapshotOk smallPool).2 with status := .rejected }
 
 def retryWorld (prior current : Nat) (runtime : Bool) : World State :=
   let w := mk (priorAttempt prior runtime)
@@ -245,13 +485,14 @@ theorem prospective_exhaustion :
     second.reservation = some ⟨4524848, 12261376⟩ ∧ second.redraws = 1 ∧
     second.exhausted = true ∧ second.status = .active ∧
     (RegisterSortitionRetry.exec env (m 14) aid true).succeeds (smallWorld second 101) = false ∧
-    (retrySortition env.electionId second aid 101 1100 true smallPool).2.reservation = none := by
+    (retrySortition (leastJury env second) env.electionId second aid 101 1100 (st second).snapshotOk
+      smallPool).2.reservation = none := by
   decide +kernel
 
 /-- A grown pool charges the larger snapshot and invitations. Only a separate
 Confirmation generation can use the remaining Confirmation reservation. -/
 theorem grown_retry_and_confirmation :
-    let grown := (retrySortition env.electionId first aid 100 1000 true
+    let grown := (retrySortition (leastJury env first) env.electionId first aid 100 1000 (st first).snapshotOk
       (eligible (st first) first.policy.minimumBond)).2
     let confirm : Generation :=
       ⟨120, 129, smallPool, [⟨.confirmation, 0, 8000, [], [], [], [], none⟩], .evidence 1200⟩

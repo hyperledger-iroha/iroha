@@ -552,9 +552,10 @@ impl BodyStore for FileBodyStore {
                     self.custody.revalidate()?;
                     directory.visit_entries(|body| {
                         self.custody.revalidate()?;
-                        directory.remove_regular(body)?;
+                        directory.unlink_regular(body, |_| ())?;
                         Ok(())
                     })?;
+                    directory.sync()?;
                     self.custody.revalidate()?;
                     // remove_empty syncs this exact retained parent after unlink. Each
                     // later height removal does the same under the operation lock.
@@ -590,26 +591,30 @@ impl BodyStore for FileBodyStore {
         };
         let display = self.dir.join(&name);
         self.faults.before(FsStep::Remove, &display)?;
+        let late = cfg!(all(test, sumeragi_core_mutation = "HC829"));
+        let mut unlinked = Vec::new();
         for hash in hashes {
             self.custody.revalidate()?;
             // A retry after a failed directory sync can see an absent name and
             // cannot recover the removed identity. Notify at the validated unlink.
-            let late = cfg!(all(test, sumeragi_core_mutation = "HC829"));
-            let removed = directory.remove_regular_observed(hex::encode(hash.0), |file| {
-                if !late {
+            directory.unlink_regular(hex::encode(hash.0), |file| {
+                if late {
+                    unlinked.push((*hash, file));
+                } else {
                     self.custody.released(height, *hash, file);
                 }
-                self.faults.before(FsStep::SyncDir, &display)?;
-                self.custody.revalidate()
             })?;
-            if late && let Some(file) = removed {
-                self.custody.released(height, *hash, file);
-            }
         }
-        // Also cover a retry where all the requested names are already absent.
+        // One sync serves the whole release. This lock also admits every body read, so a sync
+        // for each file would stop serving for as long as a full store takes to flush one by
+        // one. A crash can bring back any of these bodies; each was releasable by itself. The
+        // sync also covers a retry where all the requested names are already absent.
         self.faults.before(FsStep::SyncDir, &display)?;
         self.custody.revalidate()?;
         directory.sync()?;
+        for (hash, file) in unlinked {
+            self.custody.released(height, hash, file);
+        }
         self.custody.revalidate()
     }
 

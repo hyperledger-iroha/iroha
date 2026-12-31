@@ -124,7 +124,9 @@ fn spawn_loop_fixture(reached: mpsc::Sender<()>, release: mpsc::Receiver<()>) ->
                 loop_inputs: loop_inputs.clone(),
             })
             .unwrap_or_else(|_| panic!("original fixture inspection receiver"));
-        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        started
+            .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+            .unwrap();
         let admitted: Vec<_> = receiver.try_iter().collect();
         counted
             .send(
@@ -149,7 +151,7 @@ fn spawn_loop_fixture(reached: mpsc::Sender<()>, release: mpsc::Receiver<()>) ->
     });
     LoopSession {
         fixture: fixture_receiver
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(crate::unit_test_support::HANG_LIMIT)
             .unwrap(),
         start,
         counts,
@@ -176,7 +178,7 @@ impl Clock for DispatchClock {
             self.reached.send(()).unwrap();
             self.release
                 .lock()
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(crate::unit_test_support::HOLD_LIMIT)
                 .expect("the test releases the actual event loop after inspecting dispatch");
         }
         self.due
@@ -242,8 +244,11 @@ fn actual_run_loop_bounds_transactions_before_due_tick_dispatch() {
     assert!(oracle.core().next_wakeup() > due);
 
     session.start.send(()).unwrap();
-    let transaction_notifications = session.counts.recv_timeout(Duration::from_secs(5)).unwrap();
-    let rendezvous = probe.recv_timeout(Duration::from_secs(5));
+    let transaction_notifications = session
+        .counts
+        .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+        .unwrap();
+    let rendezvous = probe.recv_timeout(crate::unit_test_support::HANG_LIMIT);
     let observed_persist: Vec<_> = fixture.persisted.try_iter().collect();
     let observed_exec: Vec<_> = fixture.executed.try_iter().collect();
     let observed_serve: Vec<_> = fixture.served.try_iter().collect();
@@ -507,15 +512,18 @@ fn spawn_leader_loop(recovery_in_flight: bool) -> LeaderLoop {
                 net,
             ))
             .unwrap_or_else(|_| panic!("leader loop inspection receiver"));
-        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        started
+            .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+            .unwrap();
         shared.wake.bind_current();
         kernel
             .exec
             .bind_release_waker(shared.wake.clone().into_waker());
         run_loop(kernel, &response_receiver, &shared, &clock, &workers)
     });
-    let (handle, shared, executed, persisted, served, net) =
-        received.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (handle, shared, executed, persisted, served, net) = received
+        .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+        .unwrap();
     LeaderLoop {
         handle,
         shared,
@@ -539,7 +547,9 @@ fn actual_run_loop_reopens_transactions_before_build_and_preserves_empty_arrival
         fixture.handle.transactions_available();
     }
     fixture.start.send(()).unwrap();
-    let first = fixture.executed.recv_timeout(Duration::from_secs(5));
+    let first = fixture
+        .executed
+        .recv_timeout(crate::unit_test_support::HANG_LIMIT);
     if matches!(first, Ok(ExecOp::DriveApplicationControl(_))) {
         fixture
             .handle
@@ -549,7 +559,9 @@ fn actual_run_loop_reopens_transactions_before_build_and_preserves_empty_arrival
             )))
             .unwrap();
     }
-    let build = fixture.executed.recv_timeout(Duration::from_secs(5));
+    let build = fixture
+        .executed
+        .recv_timeout(crate::unit_test_support::HANG_LIMIT);
     let mut second = Err(mpsc::RecvTimeoutError::Timeout);
     if matches!(build, Ok(ExecOp::Build { .. })) {
         // The worker already holds the exact operation and can have read an empty queue.
@@ -561,7 +573,9 @@ fn actual_run_loop_reopens_transactions_before_build_and_preserves_empty_arrival
             .inputs
             .send(Input::Done(Completion::Exec(ExecDone::Built(Ok(None)))))
             .unwrap();
-        second = fixture.executed.recv_timeout(Duration::from_secs(5));
+        second = fixture
+            .executed
+            .recv_timeout(crate::unit_test_support::HANG_LIMIT);
         if matches!(second, Ok(ExecOp::DriveApplicationControl(_))) {
             // The Tick also queued its normal application drive. Complete that original
             // operation so the fair scheduler can dispatch the renewed payload request.
@@ -572,7 +586,9 @@ fn actual_run_loop_reopens_transactions_before_build_and_preserves_empty_arrival
                     ExecDone::ApplicationControlDriven(Ok(None)),
                 )))
                 .unwrap();
-            second = fixture.executed.recv_timeout(Duration::from_secs(5));
+            second = fixture
+                .executed
+                .recv_timeout(crate::unit_test_support::HANG_LIMIT);
         }
     }
     let sent = fixture.net.sent();
@@ -646,7 +662,7 @@ fn actual_run_loop_drains_terminal_recovery_before_due_tick_dispatch() {
         .lock()
         .as_ref()
         .is_none_or(|status| status.halted != halt)
-        && began.elapsed() < Duration::from_secs(5)
+        && began.elapsed() < crate::unit_test_support::HANG_LIMIT
     {
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -722,7 +738,7 @@ impl Clock for BuildDispatchClock {
                     if !self.paused_build.swap(true, Ordering::AcqRel) {
                         self.release
                             .lock()
-                            .recv_timeout(Duration::from_secs(5))
+                            .recv_timeout(crate::unit_test_support::HANG_LIMIT)
                             .expect("the test releases the first actual Build dispatch turn");
                     }
                 }
@@ -815,9 +831,10 @@ fn actual_run_loop_retains_build_arrival_before_dispatch_turn_finishes() {
             .bind_release_waker(shared.wake.clone().into_waker());
         run_loop(kernel, &response_receiver, &shared, &clock, &workers)
     });
-    let (handle, shared, budget, original_bytes, persisted, served, net) =
-        received.recv_timeout(Duration::from_secs(5)).unwrap();
-    let first = builds.recv_timeout(Duration::from_secs(5));
+    let (handle, shared, budget, original_bytes, persisted, served, net) = received
+        .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+        .unwrap();
+    let first = builds.recv_timeout(crate::unit_test_support::HANG_LIMIT);
     if first.is_ok() {
         // Clock rendezvous holds the actual loop after dispatch, before its turn finishes.
         for _ in 0..4_096 {
@@ -829,7 +846,7 @@ fn actual_run_loop_retains_build_arrival_before_dispatch_turn_finishes() {
             .unwrap();
     }
     let released = release.send(());
-    let next_build = builds.recv_timeout(Duration::from_secs(5));
+    let next_build = builds.recv_timeout(crate::unit_test_support::HANG_LIMIT);
     handle.inputs.send(Input::Stop).unwrap();
     let ended = event_loop.join();
     let sent = net.sent();

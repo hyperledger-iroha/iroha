@@ -1509,11 +1509,19 @@
       "A future authenticated checkpoint must state its height, block hash and certified result, how they are authenticated against the genesis-bound committee schedule, and the suffix it verifies: the blocks after the checkpoint, replayed and compared with their certificates.",
       "It verifies nothing below its height and cannot retroactively validate discarded history."
     ],
-    "section_sha256": "6c15c535da93b637e6c69d241069bbbda220e10788952607afaa4138e46318cd",
+    "section_sha256": "d8f764dda5a35136d358af5a743834c6e2647c8f53533eddba663fe5ef235a40",
     "anchors": [
       {
         "path": "crates/iroha_core/src/sumeragi/node.rs",
         "contains": "// Replay what Kura holds above the applied tip."
+      },
+      {
+        "path": "crates/iroha_core/src/sumeragi/node.rs",
+        "contains": ".authenticate_restored_keyed_state()"
+      },
+      {
+        "path": "crates/iroha_core/src/state/deserialize_core.rs",
+        "contains": "&NodeHistory,"
       },
       {
         "path": "crates/iroha_core/src/state/deserialize_core.rs",
@@ -1532,6 +1540,22 @@
         "contains": "return Err(TipRestoreError::GenesisReplayRequired);"
       },
       {
+        "path": "crates/iroha_core/src/state/native_execution_tip.rs",
+        "contains": "\"Taira recovery requires a current snapshot above the archived prefix\".into(),"
+      },
+      {
+        "path": "crates/iroha_core/src/state/taira_successor/source.rs",
+        "contains": "impl SnapshotHistory for SourceHistory<'_> {"
+      },
+      {
+        "path": "crates/iroha_core/src/state/taira_successor/source.rs",
+        "contains": "pins.check_root(root)?;"
+      },
+      {
+        "path": "crates/irohad/src/taira_cut_refusal.rs",
+        "contains": "!iroha_core::sumeragi::node::TAIRA_CUT_SOURCE,"
+      },
+      {
         "path": "crates/iroha_core/src/state/world_projection.rs",
         "contains": "//! TODO(S9): State-level canonical fields outside World (transaction membership,"
       },
@@ -1541,7 +1565,7 @@
       }
     ],
     "owner": "outside-zk-plan:consensus",
-    "summary": "Nonempty World-only snapshots require native certified replay. Keyed snapshot resume authenticates the native prefix and requires a cold capture of the complete selected State to match the certified successor parent root before replaying the suffix. The offline Taira conversion has no certified successor to compare with; it requires a keyed State bound to the audited archive and signed records, and ordinary node startup refuses its store. Current-candidate checkpoint and crash/publication qualification remains open. The checkpoint rule still requires an explicit verified suffix and cannot validate discarded history."
+    "summary": "Nonempty World-only snapshots require native certified replay. Keyed snapshot resume authenticates the native prefix and requires a cold capture of the complete selected State to match the certified successor parent root before replaying the suffix. The one-time offline source at the end of the original Taira archive has no certified successor: it verifies the archive from genesis and requires a keyed State with the signed reservations, the migration receipt and the State root that the four validators of its last block signed. No node build contains it. Current-candidate checkpoint and crash/publication qualification remains open. The checkpoint rule still requires an explicit verified suffix and cannot validate discarded history."
   },
   "test_prerequisites": [
     {

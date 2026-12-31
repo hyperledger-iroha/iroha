@@ -913,6 +913,40 @@ fn authentication_options_reports_challenge_rng_failure() {
     assert_eq!(auth.challenges.lock().len(), 0);
 }
 #[test]
+fn one_client_cannot_take_every_pending_login_challenge() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let mut config = base_operator_auth_config(
+        Vec::new(),
+        OperatorAuthLockout::default(),
+        vec![OperatorWebAuthnAlgorithm::Es256],
+    );
+    config.ephemeral_state_capacity = NonZeroUsize::new(32).expect("non-zero capacity");
+    let auth = build_operator_auth(&(config), tempdir.path());
+    auth.credentials_write()
+        .expect("credential lock")
+        .push(StoredCredential {
+            id: vec![1],
+            public_key: Vec::new(),
+            alg: OperatorWebAuthnAlgorithm::Es256,
+            sign_count: 0,
+            created_at_ms: 0,
+        });
+    let client = |key: &str| AuthContext {
+        key: key.to_owned(),
+        enrollment_authority: EnrollmentAuthority::None,
+    };
+    for _ in 0..2 {
+        auth.webauthn_authentication_options(&client("flood"))
+            .expect("within the share of one client");
+    }
+    let error = auth
+        .webauthn_authentication_options(&client("flood"))
+        .expect_err("the client already holds its share");
+    assert_eq!(error.code, "operator_auth_state_capacity_exhausted");
+    auth.webauthn_authentication_options(&client("operator"))
+        .expect("another client still gets a challenge");
+}
+#[test]
 fn challenge_and_session_admission_fail_closed_at_capacity() {
     let tempdir = tempfile::tempdir().expect("tempdir");
     let mut config = base_operator_auth_config(

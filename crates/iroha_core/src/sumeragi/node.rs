@@ -2713,9 +2713,12 @@ mod tests {
         );
         let handle = peer.node.handle();
         let peers = vec![peer];
-        wait_until(&peers, Duration::from_secs(30), "observer ready", || {
-            handle.ready()
-        });
+        wait_until(
+            &peers,
+            crate::unit_test_support::HANG_LIMIT,
+            "observer ready",
+            || handle.ready(),
+        );
         let status = handle.status().unwrap();
         assert!(status.abstaining && !status.unanchored && status.signer.is_none());
         shutdown(peers);
@@ -2727,7 +2730,7 @@ mod tests {
         let chain = chain(4, 200);
         let disks = disks(&chain);
         let validators = start_all(&chain, &disks, true);
-        let startup_deadline = Instant::now() + Duration::from_secs(5);
+        let startup_deadline = Instant::now() + crate::unit_test_support::HANG_LIMIT;
         for validator in &validators {
             let handle = validator.node.handle();
             while !handle.driver.ready() && Instant::now() < startup_deadline {
@@ -3181,13 +3184,16 @@ mod tests {
         // applied it, Alice's transactions stay on lane 0.
         for message in ["before the lane 1", "before the lane 2"] {
             let hash = submit(&chain, &validators, message);
-            wait_until(&validators, Duration::from_secs(30), message, || {
-                committed_everywhere(&validators, hash)
-            });
+            wait_until(
+                &validators,
+                crate::unit_test_support::HANG_LIMIT,
+                message,
+                || committed_everywhere(&validators, hash),
+            );
         }
         wait_until(
             &validators,
-            Duration::from_secs(30),
+            crate::unit_test_support::HANG_LIMIT,
             "every validator runs the lane",
             || {
                 validators
@@ -3234,7 +3240,7 @@ mod tests {
         assert_eq!(frontier(&validators), merged);
         wait_until(
             &validators,
-            Duration::from_secs(30),
+            crate::unit_test_support::HANG_LIMIT,
             "every validator runs the lane again",
             || {
                 validators
@@ -3269,7 +3275,7 @@ mod tests {
         let node = &observers[0].node;
         wait_until(
             &observers,
-            Duration::from_secs(30),
+            crate::unit_test_support::HANG_LIMIT,
             "seated observer replay",
             || {
                 committed_everywhere(&observers, hash)
@@ -3539,7 +3545,7 @@ mod tests {
         );
         wait_until(
             &validators,
-            Duration::from_secs(30),
+            crate::unit_test_support::HANG_LIMIT,
             "every validator stops the retired lane",
             || running(&validators) == vec![0; 4],
         );
@@ -3588,7 +3594,7 @@ mod tests {
         let hash = submit(&chain, &validators, "after idle");
         wait_until(
             &validators,
-            Duration::from_secs(30),
+            crate::unit_test_support::HANG_LIMIT,
             "real work after idle",
             || committed_everywhere(&validators, hash),
         );
@@ -3618,7 +3624,7 @@ mod tests {
         let hash = submit(&chain, &validators, "after idle restart");
         wait_until(
             &validators,
-            Duration::from_secs(30),
+            crate::unit_test_support::HANG_LIMIT,
             "real work after restart",
             || committed_everywhere(&validators, hash),
         );
@@ -3646,7 +3652,7 @@ mod tests {
         let hash = submit(&chain, &validators, "before the snapshot");
         wait_until(
             &validators,
-            Duration::from_secs(30),
+            crate::unit_test_support::HANG_LIMIT,
             "work before the snapshot",
             || committed_everywhere(&validators, hash),
         );
@@ -3656,7 +3662,7 @@ mod tests {
         let hash = submit(&chain, &validators, "after the snapshot");
         wait_until(
             &validators,
-            Duration::from_secs(30),
+            crate::unit_test_support::HANG_LIMIT,
             "work after the snapshot",
             || committed_everywhere(&validators, hash),
         );
@@ -3676,7 +3682,7 @@ mod tests {
         let hash = submit(&chain, &validators, "after the restart");
         wait_until(
             &validators,
-            Duration::from_secs(30),
+            crate::unit_test_support::HANG_LIMIT,
             "work after the restart",
             || committed_everywhere(&validators, hash),
         );
@@ -3699,7 +3705,7 @@ mod tests {
         let hash = submit(&chain, &validators, "original context archive restart");
         wait_until(
             &validators,
-            Duration::from_secs(30),
+            crate::unit_test_support::HANG_LIMIT,
             "archive source committed",
             || committed_everywhere(&validators, hash),
         );
@@ -3735,7 +3741,7 @@ mod tests {
         let hash = submit(&chain, &validators, "work after context archive repair");
         wait_until(
             &validators,
-            Duration::from_secs(30),
+            crate::unit_test_support::HANG_LIMIT,
             "work after replay",
             || committed_everywhere(&validators, hash),
         );
@@ -3789,7 +3795,7 @@ mod tests {
         let hash = submit(&chain, &validators, "certified replay input");
         wait_until(
             &validators,
-            Duration::from_secs(30),
+            crate::unit_test_support::HANG_LIMIT,
             "replay input committed",
             || committed_everywhere(&validators, hash),
         );
@@ -3996,7 +4002,7 @@ mod tests {
             let hash = submit(&chain, &validators, &format!("before restart {index}"));
             wait_until(
                 &validators,
-                Duration::from_secs(30),
+                crate::unit_test_support::HANG_LIMIT,
                 &format!("transaction {index} before restart commits"),
                 || committed_everywhere(&validators, hash),
             );
@@ -4006,7 +4012,7 @@ mod tests {
         // Applied transactions leave every queue.
         wait_until(
             &validators,
-            Duration::from_secs(10),
+            crate::unit_test_support::HANG_LIMIT,
             "queues drained",
             || {
                 validators
@@ -4025,7 +4031,7 @@ mod tests {
         let hash = submit(&chain, &validators, "after restart");
         wait_until(
             &validators,
-            Duration::from_secs(30),
+            crate::unit_test_support::HANG_LIMIT,
             "transaction committed",
             || committed_everywhere(&validators, hash),
         );

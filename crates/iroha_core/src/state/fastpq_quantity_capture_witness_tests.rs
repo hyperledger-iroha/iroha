@@ -93,7 +93,7 @@ fn captured_complete_source_keeps_original_graph_and_credits_after_state_drop() 
     );
     drop(retirement_pin);
     // Drive the actual grace period before requiring the whole State pool empty.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + crate::unit_test_support::HANG_LIMIT;
     while pool.reserved_bytes() != 0 {
         assert!(
             std::time::Instant::now() < deadline,

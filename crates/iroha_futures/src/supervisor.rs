@@ -96,6 +96,9 @@ impl Supervisor {
     ///
     /// # Errors
     /// If any child panicked during execution or exited/aborted before shutdown signal being sent.
+    ///
+    /// # Panics
+    /// Resumes an internal supervisor task's panic after requesting child cancellation.
     pub async fn start(mut self) -> Result<()> {
         // technically - should work without this check too
         if self.children.is_empty() {
@@ -278,6 +281,15 @@ impl LoopBuilder {
         let exit_wait1 = exit_signal.clone();
         let exit_wait2 = exit_signal.clone();
         self.set.spawn(async move {
+            let abort_child = || {
+                task_abort_handle.abort();
+                // A finished child can still be waiting for its monitor to
+                // deliver a panic to the exit queue. Only detach a child
+                // whose work can still hold up bounded shutdown.
+                if !task_abort_handle.is_finished() {
+                    monitor_abort_handle.abort();
+                }
+            };
             tokio::select! {
                () = exit_wait1.notified() => {
                    // exit
@@ -286,8 +298,7 @@ impl LoopBuilder {
                    match on_shutdown {
                         OnShutdown::Abort => {
                             iroha_logger::debug!("Shutdown signal received, aborting...");
-                            task_abort_handle.abort();
-                            monitor_abort_handle.abort();
+                            abort_child();
                         }
                         OnShutdown::Drain => {
                             // The child owns a non-preemptible operation. Keep its monitor
@@ -299,8 +310,7 @@ impl LoopBuilder {
                             iroha_logger::debug!(?duration, "Shutdown signal received, waiting for child shutdown...");
                             if timeout(duration, exit_wait2.notified()).await.is_err() {
                                 iroha_logger::debug!(expected = ?duration, "Child shutdown took longer than expected, aborting...");
-                                task_abort_handle.abort();
-                                monitor_abort_handle.abort();
+                                abort_child();
                             }
                         }
                     }
@@ -339,7 +349,7 @@ impl SupervisorLoop {
                     if let Err(err) = result
                         && err.is_panic()
                     {
-                        iroha_logger::error!(?err, "Supervisor-spawned task panicked; it is probably a bug");
+                        std::panic::resume_unwind(err.into_panic());
                     }
                 }
                 // this should finish when all task monitors finish
@@ -959,6 +969,53 @@ mod tests {
             contexts.next().is_none(),
             "only the injected panic is reported"
         );
+    }
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_preserves_completed_panic_when_exit_queue_is_full() {
+        for policy in [OnShutdown::Abort, SHUTDOWN_WITHIN_TICK] {
+            let signal = ShutdownSignal::new();
+            let mut builder = LoopBuilder::new(signal.clone());
+            // Prevent the monitor from delivering its result until the shutdown
+            // handler has finished, regardless of which task is polled first.
+            builder.exit = mpsc::channel(1);
+            builder
+                .exit
+                .0
+                .try_send(ChildExit {
+                    name: "other",
+                    result: ChildExitResult::Ok,
+                })
+                .unwrap();
+            let child =
+                tokio::spawn(async { std::panic::resume_unwind(Box::new("private payload")) });
+            while !child.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            builder.monitor_single(Child::new(child, policy));
+            signal.send();
+            builder.set.join_next().await.unwrap().unwrap();
+
+            let report = builder
+                .into_loop()
+                .run()
+                .await
+                .expect_err("the child had already panicked before shutdown");
+            assert!(matches!(
+                report.current_contexts().next(),
+                Some(Error::ChildPanicked)
+            ));
+        }
+    }
+    #[tokio::test]
+    async fn supervisor_internal_panic_preserves_its_payload() {
+        let mut builder = LoopBuilder::new(ShutdownSignal::new());
+        builder.set.spawn(async {
+            std::panic::resume_unwind(Box::new(42_u32));
+        });
+        let failure = tokio::spawn(builder.into_loop().run())
+            .await
+            .expect_err("an internal monitor failure cannot be a clean shutdown");
+        assert_eq!(failure.into_panic().downcast_ref::<u32>(), Some(&42));
     }
     #[tokio::test]
     async fn supervisor_sends_shutdown_when_some_task_exits() {

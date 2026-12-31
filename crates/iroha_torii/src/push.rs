@@ -3245,7 +3245,7 @@ mod tests {
                 )
                 .await
                 .expect("write redirect response");
-            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            tokio::time::timeout(crate::test_utils::HANG_LIMIT, listener.accept())
                 .await
                 .is_ok()
         });
@@ -3592,7 +3592,7 @@ mod tests {
                     if let Some(owner) = replayed.as_mut() {
                         owner.replay_successor(&chain);
                     }
-                    tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
                         while bridge.applied_block_cursor.lock().height != 2 {
                             tokio::task::yield_now().await;
                         }
@@ -3699,7 +3699,7 @@ mod tests {
                 corrupt[0] ^= 0xff;
                 fs::write(&path, corrupt).unwrap();
             }
-            let terminal = tokio::time::timeout(Duration::from_secs(10), &mut worker).await;
+            let terminal = tokio::time::timeout(crate::test_utils::HANG_LIMIT, &mut worker).await;
             if missing {
                 fs::rename(&saved, &path).unwrap();
             } else {
@@ -3759,7 +3759,7 @@ mod tests {
                 .start_event_worker(Arc::clone(chain.state()), &(events), shutdown.clone())
                 .unwrap()
                 .unwrap();
-            let terminal = tokio::time::timeout(Duration::from_secs(10), &mut worker).await;
+            let terminal = tokio::time::timeout(crate::test_utils::HANG_LIMIT, &mut worker).await;
             shutdown.send();
             let exit = match terminal {
                 Ok(exit) => exit.unwrap(),
@@ -3819,7 +3819,7 @@ mod tests {
         write_direct_regular_file(path, bytes).expect("write raw push fixture");
     }
     async fn wait_for_cursor(bridge: &PushBridge, expected_height: u64) {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
             loop {
                 if bridge.applied_block_cursor.lock().height == expected_height {
                     break;
@@ -3867,7 +3867,7 @@ mod tests {
             "Kura reconciliation must keep a lagged worker alive"
         );
         shutdown.send();
-        let exit = tokio::time::timeout(Duration::from_secs(1), worker)
+        let exit = tokio::time::timeout(crate::test_utils::HANG_LIMIT, worker)
             .await
             .expect("worker must stop after shutdown")
             .expect("worker join");
@@ -4264,7 +4264,7 @@ mod tests {
         let watchdog_shutdown = shutdown.clone();
         let watchdog = std::thread::spawn(move || {
             if matches!(
-                wait_watchdog.recv_timeout(Duration::from_secs(5)),
+                wait_watchdog.recv_timeout(crate::test_utils::HANG_LIMIT),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout)
             ) {
                 watchdog_shutdown.send();
@@ -4474,7 +4474,7 @@ mod tests {
             let watchdog_shutdown = shutdown.clone();
             let watchdog = std::thread::spawn(move || {
                 if matches!(
-                    wait_watchdog.recv_timeout(Duration::from_secs(5)),
+                    wait_watchdog.recv_timeout(crate::test_utils::HANG_LIMIT),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout)
                 ) {
                     watchdog_shutdown.send();
@@ -5024,7 +5024,7 @@ mod tests {
         );
         drop(held);
         assert!(
-            tokio::time::timeout(Duration::from_secs(1), &mut retry)
+            tokio::time::timeout(crate::test_utils::HANG_LIMIT, &mut retry)
                 .await
                 .unwrap()
         );
@@ -5048,7 +5048,7 @@ mod tests {
         );
         shutdown.send();
         assert!(
-            !tokio::time::timeout(Duration::from_secs(1), &mut retry)
+            !tokio::time::timeout(crate::test_utils::HANG_LIMIT, &mut retry)
                 .await
                 .unwrap()
         );

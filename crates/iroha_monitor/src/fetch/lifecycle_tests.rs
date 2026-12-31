@@ -5,11 +5,12 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::oneshot,
+    task::JoinHandle,
 };
 
 // Long-running HTTP servers need cancellation. A panic always fails the test,
 // even if the server stopped before we could request cancellation.
-async fn finish_server(server: JoinHandle<()>, cancel: bool) {
+pub(crate) async fn finish_server(server: JoinHandle<()>, cancel: bool) {
     if cancel {
         server.abort();
     }
@@ -33,6 +34,46 @@ async fn server_join_preserves_the_original_panic_payload() {
         .await
         .unwrap_err();
     assert_eq!(error.into_panic().downcast_ref::<u32>(), Some(&42));
+}
+
+#[tokio::test]
+async fn poller_panic_reaches_the_monitor_with_or_without_another_sender() {
+    for keep_open in [true, false] {
+        let (tx, rx) = mpsc::channel(1);
+        let _other_peer = keep_open.then_some(tx);
+        let mut workers = JoinSet::new();
+        workers.spawn(async {
+            // Let recv observe a closed channel before the last join is ready.
+            tokio::task::yield_now().await;
+            std::panic::resume_unwind(Box::new(42_u32));
+        });
+        let mut fetcher = PeerFetcher { rx, workers };
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            tokio::spawn(async move { fetcher.recv().await }),
+        )
+        .await
+        .expect("worker failure must wake the monitor")
+        .expect_err("a panic must not become a normal end of updates");
+        assert_eq!(error.into_panic().downcast_ref::<u32>(), Some(&42));
+    }
+}
+
+#[tokio::test]
+async fn final_poll_is_delivered_before_clean_channel_closure() {
+    let (tx, rx) = mpsc::channel(1);
+    let mut workers = JoinSet::new();
+    workers.spawn(async move {
+        tx.send(PeerUpdate {
+            index: 3,
+            snapshot: PeerSnapshot::default(),
+        })
+        .await
+        .unwrap();
+    });
+    let mut fetcher = PeerFetcher { rx, workers };
+    assert_eq!(fetcher.recv().await.unwrap().index, 3);
+    assert!(fetcher.recv().await.is_none());
 }
 
 async fn request_headers(stream: &mut TcpStream) -> String {

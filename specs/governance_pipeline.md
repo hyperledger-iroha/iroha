@@ -1076,19 +1076,64 @@ assent. The first two G3 receipts approve identical text on the same expected he
 the facility. Each later stage names the preceding attempt and waits its published interval from the
 receipt clock. [Core](../crates/iroha_core/src/governance/economic_authority.rs) excludes the
 proposer and all incumbent and proposed officers, including civic officers, before any invitation.
-The second draw also excludes all seated members of the first assembly. The reviewed electorate is
-the ordered eligible bonded roll after mandatory recusals, within the anonymous ballot limit of
-3–1,000 accounts. The assent attempt requires a separate Policy ballot seating that complete roll.
-Any missing seat or insufficient disjoint Confirmation capacity prevents enactment. An advisory
-referendum cannot replace this ballot.
+The second draw also excludes everyone seated in the first assembly. An advisory referendum cannot
+replace the ballot of the citizens.
 
-Two electorate rules still need an explicit decision before qualification. Each stage checks the
-same digest against the live eligible roll before excluding the first assembly. A single change
-to that roll can therefore prevent the next stage, even on an extinction motion. The first assembly
-does not lock everyone's bonds through assent. Also, the proposer cannot append arbitrary recusals,
-but naming a proposed officer or civic reviewer excludes that account without its prior acceptance.
-The owner must decide whether to reserve the roll across stages and whether nominees must first
-consent to exclusion. Until then, tests must preserve the current rule and disclose both effects.
+**Voter roll.** Core takes the [roll](../crates/iroha_core/src/governance/economic_authority/roll.rs)
+in the block that records the first draw request of the first assembly: every account with an
+eligible bond, registered below the block where the review of the motion began, without the
+excluded people. The first candidate list of that attempt is the roll, so State needs no second
+copy. A repeated first assembly, the second assembly, every retry, confirmation and the vote of the
+citizens invite only people on that roll who are eligible at their own draw request. Someone who
+joins or leaves in between changes nothing for the others. A roll outside 24 to 1,000 people is
+refused with the reason, at admission and at the first draw request.
+
+**Assembly sizes.** The first assembly fits its policy to the roll `n`. All its bodies, the Policy
+Jury and the Confirmation Jury together seat at most `P = floor(n / 3)` different people. The
+Confirmation Jury gets `max(4, floor(P / 3))` seats and the Policy Jury the rest, up to the committed
+general targets. Four is the smallest jury that one absent person cannot stop, and twice four people
+are a third of 24. A committed jury target below four is refused, never raised. If fewer than four
+people take their seat in a jury of an assembly, that jury is drawn again. The general sizes and
+other proposal kinds do not change. A second or repeated assembly also uses `P`.
+
+**Vote of the citizens.** It seats the whole roll. At least `ceil(2n / 3)` ballots of the roll must be
+accepted, abstentions included. At its first draw request `ceil(2n / 3)` people of the roll must be
+left, and they must be at least two thirds of everyone eligible at that block. State keeps that count,
+which a later register cannot show, and restore checks the rule again. Citizens have seven days to
+take their seat. A retry gets its own seven days. A narrow yes has no confirmation, because every
+citizen was already asked.
+
+**Clock and rounds.** A later vote opens within 90 days of the opening of the first assembly that
+passed, and the vote of the citizens must also close within them. One that opens in time and closes
+later has no effect, and a late block does not extend the 90 days. A decided no at any stage ends the
+motion. An attempt without a decision may be repeated. The same
+proposer may start the same text as the next `round` 90 days after the last opening of the round
+before, at any of its three votes.
+
+**Slots.** Only a citizen with an eligible bond opens an economic attempt, one at a time. A new motion
+needs a free slot below `K - 1`, so a later stage always finds one that new economic motions leave
+free. Runtime upgrades and SCCP actions share the slots and keep their rule. An economic attempt that
+waits seven days for a draw request that anyone could make ends through `LapseRequest`, without a
+decision. A request at or after that deadline is refused, also when the block that ends the attempt is
+late.
+
+**Named officers.** Naming someone removes them from the voters of that motion only after they signed
+[`AcceptOffice`](../crates/iroha_core/src/smartcontracts/isi/producer_finance/office.rs) for its exact
+text and round. Without every signature the motion is refused. The proposer signs the motion itself.
+An officer who keeps the same office under a mandate in force does not sign again, so no officer can
+veto the motion that ends their power. A terminated mandate has no officers left.
+
+A deleted or replaced account ID cannot take an office, so one person who signed could void three
+votes. A motion that names an account that does not exist is therefore refused when it opens. From
+then on nobody who signed for it can delete their account or change its ID until 90 days after its
+last opening. While one of its votes is open, the same holds for everyone it excludes from the
+voters. Under a new ID an excluded person could vote. A signature for a motion that never opens holds
+nothing.
+
+Admission, the draw requests and restore call the same functions in
+[`economic_authority`](../crates/iroha_core/src/governance/economic_authority.rs). Restore refuses a
+record that the live rules would have refused. These rules limit what one account can do. A third of
+the roll can still stop a motion, and three citizens can occupy every slot open to new motions.
 
 Every amendment uses the material-change procedure. There is no classification that lets a
 proposer skip the second assembly by calling an amendment minor. Suspension and resumption

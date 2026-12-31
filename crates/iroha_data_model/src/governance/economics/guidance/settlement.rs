@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Decode, Encode, RefusalV1 as R, reserve_room, sum};
-use crate::governance::economics::Id;
+use crate::governance::economics::{Id, digest};
 
 /// Limit on distinct titles in a single settlement book.
 pub const MAX_SETTLEMENT_TITLES: usize = 96;
@@ -53,6 +53,17 @@ pub enum SettlementKindV1 {
     },
 }
 
+/// Commercial party accepting the residual risk of non-atomic delivery.
+/// This is a contractual allocation, never an authorization to debit the party.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::guidance::SettlementRiskV1")]
+pub enum SettlementRiskV1 {
+    /// The local buyer accepts the outstanding risk.
+    Local,
+    /// The named foreign counterparty accepts the outstanding risk.
+    Foreign,
+}
+
 /// A single precommitted claim. Role identities are digests of canonical accounts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::governance::economics::guidance::SettlementTermsV1")]
@@ -75,6 +86,11 @@ pub struct SettlementTermsV1 {
     pub local: Id,
     /// Mandate auditor attesting common consent.
     pub common: Id,
+    /// Independent foreign counterparty. Mandatory for imports. Other instruments
+    /// may name a foreign party when they cross a border.
+    pub foreign: Option<Id>,
+    /// The risk bearer specified before any consent or payment.
+    pub residual_risk: SettlementRiskV1,
     /// Frozen commercial terms.
     pub kind: SettlementKindV1,
 }
@@ -87,6 +103,16 @@ impl SettlementTermsV1 {
     /// Rejects omitted evidence, role overlap and invalid amounts or currencies.
     pub fn validate(&self) -> Result<(), R> {
         let roles = [self.custodian, self.inspector, self.local, self.common];
+        match self.foreign {
+            None if matches!(self.kind, SettlementKindV1::Import { .. })
+                || self.residual_risk == SettlementRiskV1::Foreign =>
+            {
+                return Err(R::InvalidTerms);
+            }
+            Some(party) if party == [0; 32] => return Err(R::InvalidTerms),
+            Some(party) if roles.contains(&party) => return Err(R::Conflict),
+            _ => {}
+        }
         if self.deadline == 0
             || self.deadline >= u64::MAX - 1
             || [self.mandate, self.order, self.claim, self.currency].contains(&[0; 32])
@@ -126,6 +152,17 @@ impl SettlementTermsV1 {
         };
         valid.then_some(()).ok_or(R::InvalidTerms)
     }
+
+    /// Bind each institution's consent to this exact claim, bill and risk allocation.
+    ///
+    /// # Errors
+    /// Refuses invalid or unencodable terms.
+    pub fn consent(&self) -> Result<SettlementChangeV1, R> {
+        self.validate()?;
+        Ok(SettlementChangeV1::Consent {
+            terms: digest(self)?,
+        })
+    }
 }
 
 /// Custodian classification of a uniquely encumbered receipt.
@@ -146,8 +183,11 @@ pub enum SettlementSourceV1 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::governance::economics::guidance::SettlementChangeV1")]
 pub enum SettlementChangeV1 {
-    /// Independent acceptance of the same complete terms by local or common authority.
-    Consent,
+    /// Independent acceptance by the local, common or named foreign party.
+    Consent {
+        /// Digest of the complete SettlementTermsV1, including the risk bearer.
+        terms: Id,
+    },
     /// Verify a distinct existing lock before counting its value.
     Pledge {
         /// Globally unique encumbrance or underlying receipt.
@@ -264,6 +304,8 @@ pub struct SettlementViewV1 {
     pub local: bool,
     /// Common institution accepted the terms.
     pub common: bool,
+    /// None for a domestic contract. A named party must consent separately.
+    pub foreign: Option<bool>,
     /// Reproduction, file manifest and rights verified by the inspector.
     pub reproduced: bool,
     /// Original external bill after substitution or accepted offsets.
@@ -367,6 +409,7 @@ impl SettlementV1 {
         };
         let mut projection = Projection {
             view: SettlementViewV1 {
+                foreign: t.foreign.map(|_| false),
                 due,
                 local_due,
                 gap: due,
@@ -445,23 +488,30 @@ impl Projection {
         let change = event.action.change;
         let actor = event.actor;
         let signer = match change {
-            Consent if actor == t.common => t.common,
-            Consent | AcceptParts { .. } => t.local,
+            Consent { .. } if actor == t.common || Some(actor) == t.foreign => actor,
+            Consent { .. } | AcceptParts { .. } => t.local,
             InspectParts { .. } | Reproduce { .. } => t.inspector,
             _ => t.custodian,
         };
         if actor != signer {
             return Err(R::Unauthorized);
         }
-        if !(v.local && v.common) && !matches!(change, Consent | Cancel) {
+        if !(v.local && v.common && v.foreign != Some(false))
+            && !matches!(change, Consent { .. } | Cancel)
+        {
             return Err(R::Pending);
         }
         match change {
-            Consent => {
+            Consent { terms } => {
+                if digest(t)? != terms {
+                    return Err(R::Evidence);
+                }
                 let flag = if actor == t.local {
                     &mut v.local
-                } else {
+                } else if actor == t.common {
                     &mut v.common
+                } else {
+                    v.foreign.as_mut().ok_or(R::Unauthorized)?
                 };
                 if *flag {
                     return Err(R::Duplicate);

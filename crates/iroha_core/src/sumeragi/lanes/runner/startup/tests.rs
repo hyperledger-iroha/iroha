@@ -9,7 +9,7 @@ use std::{
 };
 
 fn completion(pending: &mut PendingDriver) -> Option<StartupPoll> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::unit_test_support::HANG_LIMIT;
     loop {
         let observed = pending.poll();
         if !matches!(observed, StartupPoll::Pending) {
@@ -52,7 +52,7 @@ fn original_record_log_os_failure_retries_same_stage_and_store() {
             Ok(None)
         },
     ).unwrap();
-    let first = receive.recv_timeout(Duration::from_secs(5));
+    let first = receive.recv_timeout(crate::unit_test_support::HANG_LIMIT);
     let restored = std::fs::remove_dir(records.log_path());
     let result = completion(&mut pending);
     drop(pending);

@@ -1352,6 +1352,58 @@ mod tests {
         });
     }
     #[test]
+    fn schedule_hash_binds_the_pair_root_charge_and_byte_linear_call() {
+        // Reconstruct the governed extension independently of the registry.
+        // The existing schedule and all predecessor records stay unchanged.
+        let policy = crate::SyscallPolicy::AbiV1AxtPair;
+        let hash = schedule_hash_for_policy(policy).expect("pair schedule");
+        let mut expected = canonical_gas_schedule_descriptor();
+        assert_ne!(descriptor_hash(&expected), hash);
+        let root = expected.parameters.len();
+        expected.parameters.push(GasParameter {
+            name: "axt_pair_prepared_single_blob_root_pointer_v1",
+            value: 55,
+        });
+        let number = 0xB6;
+        let slot = expected
+            .syscalls
+            .binary_search_by_key(&number, |record| record.number)
+            .expect_err("the predecessor cannot stage a pair");
+        let pair = SyscallMeteringRecord {
+            number,
+            metering: 0,       // Reserved
+            gas_class: 5,      // LedgerWrite
+            quote_strategy: 0, // InputOutputBounded
+            formula: 0,        // ByteLinear
+            parameters: 0,     // HostByte
+            minimum_gas: 16,
+            native: None,
+        };
+        let live = crate::host::host_syscall_metering_spec(policy, number).unwrap();
+        assert_eq!(metering_record(&live), pair);
+        expected.syscalls.insert(slot, pair);
+        assert_eq!(descriptor_hash(&expected), hash);
+        for (name, price) in [("host_byte_base", 16), ("syscall_per_byte", 1)] {
+            let mut changed = expected.clone();
+            let parameter = changed
+                .parameters
+                .iter_mut()
+                .find(|p| p.name == name)
+                .unwrap();
+            assert_eq!(parameter.value, price);
+            parameter.value += 1;
+            assert_ne!(descriptor_hash(&changed), hash);
+        }
+        let mut changed = expected.clone();
+        changed.parameters[root].value += 1;
+        assert_ne!(descriptor_hash(&changed), hash);
+        let mut changed = expected.clone();
+        changed.syscalls[slot].minimum_gas += 1;
+        assert_ne!(descriptor_hash(&changed), hash);
+        expected.syscalls.remove(slot);
+        assert_ne!(descriptor_hash(&expected), hash);
+    }
+    #[test]
     fn schedule_hash_binds_exhaustive_syscall_metering_records() {
         let canonical = canonical_gas_schedule_descriptor();
         assert_eq!(

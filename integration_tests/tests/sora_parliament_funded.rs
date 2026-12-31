@@ -89,10 +89,8 @@ async fn reject_sample_draw(
     let mut context = None;
     for peer in network.peers() {
         let (_, certified) = finality::certified_block(network, &peer.client(), height).await?;
-        assert_eq!(
-            *context.get_or_insert(certified.context_id()),
-            certified.context_id()
-        );
+        let observed = certified.context_id();
+        assert_eq!(*context.get_or_insert(observed), observed);
         let block = certified.block();
         let [TransactionEntrypoint::External(input)] = block.external_entrypoints_slice() else {
             return Err(eyre!("expected the refused draw as the sole signed input"));

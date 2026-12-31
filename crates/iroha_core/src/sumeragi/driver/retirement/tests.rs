@@ -60,7 +60,7 @@ fn admit(
     RetirementJob::admit(store.clone(), store.instance, budget, Backoff::default())
 }
 fn finished(thread: &JoinHandle<()>) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + crate::unit_test_support::HANG_LIMIT;
     while !thread.is_finished() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -251,7 +251,7 @@ fn original_joiner_physically_joins_workers_before_running_exact_publication() {
     let early = calls.recv_timeout(Duration::from_millis(30));
     let premature = early.is_ok();
     let _ = release.send(());
-    let call = early.or_else(|_| calls.recv_timeout(Duration::from_secs(5)));
+    let call = early.or_else(|_| calls.recv_timeout(crate::unit_test_support::HANG_LIMIT));
     control.stop();
     let join_result = thread.join();
     assert!(join_result.is_ok());
@@ -296,7 +296,7 @@ fn final_shutdown_wakes_original_capacity_wait_and_releases_exact_retained_owner
     let joiner = super::super::DriverJoiner::start(Some(job)).unwrap();
     control.retire();
     let thread = joiner.handoff(Vec::new()).ok().unwrap();
-    let observed = observation.recv_timeout(Duration::from_secs(5));
+    let observed = observation.recv_timeout(crate::unit_test_support::HANG_LIMIT);
     control.stop();
     let stopped = finished(&thread);
     // Cleanup does not depend on the wake under test, and precedes assertions.
@@ -471,7 +471,9 @@ fn original_joiner_retries_capacity_only_after_real_release_on_the_same_thread()
                     .unwrap();
                 // Exercise both release-before-registration and ordinary parked retry.
                 // A failed parent observation still cannot leave this worker blocked.
-                let _ = resumed.lock().recv_timeout(Duration::from_secs(5));
+                let _ = resumed
+                    .lock()
+                    .recv_timeout(crate::unit_test_support::HOLD_LIMIT);
             }
             match result {
                 Ok(original) => {
@@ -489,7 +491,7 @@ fn original_joiner_retries_capacity_only_after_real_release_on_the_same_thread()
         let original_thread = joiner.thread.thread().id();
         control.retire();
         let thread = joiner.handoff(Vec::new()).ok().unwrap();
-        let first = refusal_seen.recv_timeout(Duration::from_secs(5));
+        let first = refusal_seen.recv_timeout(crate::unit_test_support::HANG_LIMIT);
         let (premature, attempts_before_release) = if release_before_refusal_returns {
             let pending = completion_seen.try_recv();
             let count = attempts.load(Ordering::SeqCst);
@@ -504,7 +506,7 @@ fn original_joiner_retries_capacity_only_after_real_release_on_the_same_thread()
             drop(held);
             (pending.is_ok(), count)
         };
-        let completion = completion_seen.recv_timeout(Duration::from_secs(5));
+        let completion = completion_seen.recv_timeout(crate::unit_test_support::HANG_LIMIT);
         control.stop();
         // Independent cleanup unpark cannot manufacture a successful assertion below.
         thread.thread().unpark();
@@ -557,7 +559,7 @@ fn original_worker_panic_never_authorizes_publication_or_retirement_success() {
     });
     control.retire();
     let thread = joiner.handoff(vec![first, last]).ok().unwrap();
-    let first_ended = observed.recv_timeout(Duration::from_secs(5));
+    let first_ended = observed.recv_timeout(crate::unit_test_support::HANG_LIMIT);
     let pending_last_join = !thread.is_finished();
     let calls_before_join = calls.load(Ordering::SeqCst);
     let _ = release.send(());
@@ -615,7 +617,7 @@ fn retirement_waits_for_every_original_append_permit_before_native_continuation(
     let after_one = calls.recv_timeout(Duration::from_millis(30));
     let complete_with_last = control.complete();
     drop(last);
-    let actual = calls.recv_timeout(Duration::from_secs(5));
+    let actual = calls.recv_timeout(crate::unit_test_support::HANG_LIMIT);
     control.stop();
     let join_result = thread.join();
     drop(owner);
@@ -757,7 +759,7 @@ fn stop_before_or_during_original_binding_never_acknowledges_live_append_readine
             control.stop();
         }
         let joiner = super::super::DriverJoiner::start(Some(job)).unwrap();
-        let entered = observed.recv_timeout(Duration::from_secs(5));
+        let entered = observed.recv_timeout(crate::unit_test_support::HANG_LIMIT);
         let before_ready = original
             .owner
             .get()
@@ -811,11 +813,11 @@ fn final_stop_drains_original_append_permit_without_retrying_publication() {
     control.stop();
     let rejects_new = owner.admit_append().is_err();
     let thread = joiner.handoff(Vec::new()).ok().unwrap();
-    let early = observed.recv_timeout(Duration::from_secs(5));
+    let early = observed.recv_timeout(crate::unit_test_support::HANG_LIMIT);
     let premature = early.is_ok();
     let calls_while_held = calls.load(Ordering::SeqCst);
     drop(original);
-    let ended = early.or_else(|_| observed.recv_timeout(Duration::from_secs(5)));
+    let ended = early.or_else(|_| observed.recv_timeout(crate::unit_test_support::HANG_LIMIT));
     let join_result = thread.join();
     let resumed = control.complete() || calls.load(Ordering::SeqCst) != 0;
     drop((owner, control));
@@ -860,7 +862,7 @@ fn original_worker_panics_keep_secondary_payloads_until_every_physical_join_fini
         .handoff(std::mem::take(&mut workers.handles))
         .ok()
         .unwrap();
-    let entered = observed.recv_timeout(Duration::from_secs(5));
+    let entered = observed.recv_timeout(crate::unit_test_support::HANG_LIMIT);
     let early = workers.premature.load(Ordering::SeqCst);
     let retained = workers.budget.reserved_bytes();
     let uncompleted = !thread.is_finished();

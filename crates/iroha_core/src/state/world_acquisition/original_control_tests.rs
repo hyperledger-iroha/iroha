@@ -4,10 +4,7 @@ use super::*;
 use crate::state::{AnchorStorage, CommitteeStorage, World, sccp_forgery_custody::OffenceStorage};
 use iroha_allocation::{AllocationBudget, AllocationRefusal};
 use mv::cell::{Cell, CellPublicationSuccessor};
-use std::{
-    sync::{Arc, mpsc},
-    time::Duration,
-};
+use std::sync::{Arc, mpsc};
 
 fn world_on(source: &AllocationBudget) -> World {
     World::try_with_execution_budget([], [], [], source).unwrap()
@@ -184,7 +181,7 @@ fn insufficient_original_world_controls_refuse_before_any_held_writer_is_touched
             };
             sent.send(error).unwrap();
         });
-        let result = received.recv_timeout(Duration::from_secs(5));
+        let result = received.recv_timeout(crate::unit_test_support::HANG_LIMIT);
         // A regressed acquisition can finish after this drop, so the assertion
         // does not strand a writer thread even when it diagnoses the ordering bug.
         drop(held);

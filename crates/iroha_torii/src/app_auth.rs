@@ -60,7 +60,7 @@
 //! Some endpoints carry the same auth envelope inside a JSON body instead of HTTP headers. Those
 //! callers provide `account_id`, `timestamp_ms`, `nonce`, and exactly one proof field in the body,
 //! while the canonical message hashes the endpoint-defined unsigned body bytes.
-use crate::bounded_replay_cache::{InsertError as ReplayInsertError, ReplayCache};
+use crate::bounded_replay_cache::{InsertError as ReplayInsertError, ReplayCache, ReplayOwner};
 use axum::http::HeaderMap;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use iroha_config::parameters::{actual::AppApi as AppApiConfig, defaults};
@@ -2070,6 +2070,7 @@ struct CanonicalRequestReplayContext<'a> {
 
 fn check_replay(
     account: &AccountId,
+    registered: bool,
     nonce: &str,
     replay_cache: &ReplayCache,
     minimum_ttl: Duration,
@@ -2094,7 +2095,12 @@ fn check_replay(
     }) {
         return Ok(());
     }
-    match replay_cache.check_and_insert_digest_with_minimum_ttl(replay_key, minimum_ttl) {
+    let owner = ReplayOwner::of(account, registered).map_err(|_| {
+        crate::Error::Query(ValidationFail::QueryFailed(
+            iroha_data_model::query::error::QueryExecutionFail::CapacityLimit,
+        ))
+    })?;
+    match replay_cache.check_and_insert_with_minimum_ttl(replay_key, owner, minimum_ttl) {
         Ok(()) => Ok(()),
         Err(ReplayInsertError::Replay) => Err(crate::Error::Query(ValidationFail::NotPermitted(
             "request nonce already used".to_owned(),
@@ -2114,8 +2120,11 @@ fn check_replay(
     Ok(())
 }
 
+/// `registered` tells whether the ledger holds `account`. Requests of accounts that it does not
+/// hold share one part of the replay cache.
 fn finish_verified_canonical_request(
     account: AccountId,
+    registered: bool,
     signer: PublicKey,
     verified_signers: Vec<PublicKey>,
     offchain_signing_key: bool,
@@ -2128,7 +2137,14 @@ fn finish_verified_canonical_request(
     // this call. Publishing replay evidence is therefore the final fallible
     // admission step and cannot burn a valid nonce for a result-allocation
     // failure.
-    check_replay(&account, nonce, replay_cache, minimum_ttl, replay)?;
+    check_replay(
+        &account,
+        registered,
+        nonce,
+        replay_cache,
+        minimum_ttl,
+        replay,
+    )?;
     Ok(VerifiedCanonicalRequest {
         account,
         signer,
@@ -2224,6 +2240,7 @@ pub fn verify_canonical_body_request(
                 verified_signers.push(signer);
                 finish_verified_canonical_request(
                     account,
+                    true,
                     primary_signer,
                     verified_signers,
                     offchain_signing_key,
@@ -2525,6 +2542,7 @@ fn verify_present_canonical_credentials(
         let account = explicit_account.unwrap_or(witness.subject_account);
         return Ok(Some(finish_verified_canonical_request(
             account,
+            true,
             signer,
             verified_signers,
             false,
@@ -2581,6 +2599,7 @@ fn verify_present_canonical_credentials(
     verified_signers.push(signer);
     Ok(Some(finish_verified_canonical_request(
         account,
+        true,
         primary_signer,
         verified_signers,
         offchain_signing_key,
@@ -2693,6 +2712,7 @@ pub fn verify_fee_quote_canonical_request(
         verified_signers.push(signer);
         Ok(Some(finish_verified_canonical_request(
             account,
+            false,
             primary_signer,
             verified_signers,
             false,
@@ -5316,9 +5336,9 @@ mod tests {
         let cache = ReplayCache::new(Duration::from_secs(300), nonzero!(2_usize));
         let account = ALICE_ID.clone();
         let ttl = Duration::from_secs(300);
-        check_replay(&account, "protected-a", &cache, ttl, None).expect("first nonce");
-        check_replay(&account, "protected-b", &cache, ttl, None).expect("second nonce");
-        let saturated = check_replay(&account, "overflow", &cache, ttl, None)
+        check_replay(&account, true, "protected-a", &cache, ttl, None).expect("first nonce");
+        check_replay(&account, true, "protected-b", &cache, ttl, None).expect("second nonce");
+        let saturated = check_replay(&account, true, "overflow", &cache, ttl, None)
             .expect_err("full cache must reject");
         assert!(matches!(
             saturated,
@@ -5326,7 +5346,7 @@ mod tests {
                 iroha_data_model::query::error::QueryExecutionFail::CapacityLimit
             ))
         ));
-        let replay = check_replay(&account, "protected-a", &cache, ttl, None)
+        let replay = check_replay(&account, true, "protected-a", &cache, ttl, None)
             .expect_err("capacity pressure must preserve the first nonce");
         match replay {
             crate::Error::Query(ValidationFail::NotPermitted(message)) => {

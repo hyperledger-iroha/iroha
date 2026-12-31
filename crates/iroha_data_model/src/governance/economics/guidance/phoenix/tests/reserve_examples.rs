@@ -261,7 +261,7 @@ fn g06_regimes() {
         let mut previous = None;
         let mut rows = Vec::new();
         for (q, change) in g["closes"].as_array().unwrap().iter().enumerate() {
-            let field = |key: &str| change.get(key).unwrap_or(&g["base"][key]);
+            let field = |key: &str| change.get(key).unwrap_or_else(|| &g["base"][key]);
             let n = |key: &str| field(key).as_u64().unwrap();
             let capital = CapitalV1 {
                 cash: n("cash"),

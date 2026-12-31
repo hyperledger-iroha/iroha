@@ -935,10 +935,14 @@ fn parent_service_busy_view_keeps_completed_payload_and_original_preparation() {
                 let holder = scope.spawn(move || {
                     state.with_held_header_for_reader_test(|wait| {
                         ready_tx.send(wait).unwrap();
-                        release_rx.recv_timeout(Duration::from_secs(20)).is_ok()
+                        release_rx
+                            .recv_timeout(crate::unit_test_support::HOLD_LIMIT)
+                            .is_ok()
                     })
                 });
-                let original = ready_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+                let original = ready_rx
+                    .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+                    .unwrap();
                 let outcome = worker.build(4, 0, 1 << 20, 100);
                 // Release before assertions so unwinding cannot strand the actual guard.
                 release_tx.send(()).ok();
@@ -1187,10 +1191,14 @@ fn parent_service_validation_busy_view_retains_original_receipts_before_parent_l
                 let holder = scope.spawn(move || {
                     state.with_held_header_for_reader_test(|wait| {
                         ready_tx.send(wait).unwrap();
-                        release_rx.recv_timeout(Duration::from_secs(20)).is_ok()
+                        release_rx
+                            .recv_timeout(crate::unit_test_support::HOLD_LIMIT)
+                            .is_ok()
                     })
                 });
-                let original = ready_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+                let original = ready_rx
+                    .recv_timeout(crate::unit_test_support::HANG_LIMIT)
+                    .unwrap();
                 let outcome = worker.run_execution(&block, hash, false);
                 release_tx.send(()).ok();
                 assert!(

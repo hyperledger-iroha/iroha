@@ -147,7 +147,7 @@ impl StreamTokenReputationDeliveryV1 for ReputationProbe {
         if let Some((entered, resume)) = pause {
             entered.send(()).expect("foreground reached delivery");
             resume
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(crate::test_utils::HOLD_LIMIT)
                 .expect("release foreground");
         }
         if self
@@ -1195,7 +1195,7 @@ fn checked_background_defers_the_only_local_admission_and_recovers_its_callback_
     let (entered, resume) = reputation.pause_one_delivery();
     std::thread::scope(|scope| {
         let foreground = scope.spawn(|| capture.admit(&local, test_deadline()));
-        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        entered.recv_timeout(crate::test_utils::HANG_LIMIT).unwrap();
         assert_eq!(
             capture.reconcile_background().unwrap(),
             StreamTokenReconciliationOutcomeV1::ForegroundInProgress
@@ -1262,7 +1262,7 @@ fn checked_background_drains_a_later_row_beyond_the_foreground_one_record_page()
     let (entered, resume) = reputation.pause_one_delivery();
     std::thread::scope(|scope| {
         let foreground = scope.spawn(|| capture.admit(&local, test_deadline()));
-        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        entered.recv_timeout(crate::test_utils::HANG_LIMIT).unwrap();
         let later = provider.admit(&external, test_deadline()).unwrap().record;
         for expected in 1..=2 {
             assert_eq!(

@@ -86,7 +86,7 @@ test("economic reads sign exactly the seven GET paths and return the original by
 
 test("economic reads refuse all foreign networks, subjects, cases and accounts", async () => {
   const expected = Object.keys(reads).flatMap((name) => [`${name}.network`, `${name}.subject`]);
-  expected.push("petition.case", "own_participation.account");
+  expected.push("petition.case", "own_participation.account", "facility.account");
   assert.deepEqual(vectors.foreign.map((row) => `${row.name}.${row.identity}`).sort(), expected.sort());
   for (const { name, identity, frame_hex: hex } of vectors.foreign) {
     const [method, args] = reads[name];
@@ -142,6 +142,15 @@ test("economic reads check the exact header, checksum, alignment, height and fie
   ]) {
     const torii = client(async () => reply(bytes));
     await assert.rejects(torii.getEconomicOrderWireV1(id, { canonicalAuth }), reason);
+  }
+  const facilitySchema = schemaHashForTypeName("iroha_data_model::governance::economics::reads::FacilityReadV1");
+  const facilityPayload = frames.facility.subarray(NORITO_FRAME_HEADER_LENGTH + 8);
+  assert.equal(facilityPayload.at(-9), 8);
+  for (const count of [0, 7, 9]) {
+    const payload = Buffer.concat([facilityPayload.subarray(0, -9), Buffer.of(count), Buffer.alloc(count)]);
+    const altered = frameNoritoPayload(payload, facilitySchema, COMPACT_LEN_FLAG, 8);
+    const endpoint = client(async () => reply(altered));
+    await assert.rejects(endpoint.getEconomicFacilityWireV1(id, { canonicalAuth }), /claimable/u);
   }
   const unaligned = Buffer.from(frames.facility);
   unaligned[NORITO_FRAME_HEADER_LENGTH] = 1;

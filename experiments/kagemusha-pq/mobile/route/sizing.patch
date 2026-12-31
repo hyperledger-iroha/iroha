@@ -416,6 +416,13 @@
 +        ] {
              x.0[j] += F::ONE;
              assert!(x.corresponds(&word).is_err());
+@@ -554,2 +582,6 @@
+     Ok(scatter(&(0..WORDS).collect::<Vec<_>>(), &labels, WORDS)?.0)
+ }
++
++#[cfg(test)]
++#[path = "support.rs"]
++pub(super) mod support;
 --- a/src/recursive/whole/successor.rs
 +++ b/src/recursive/whole/successor.rs
 @@ -81,5 +81,5 @@

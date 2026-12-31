@@ -105,6 +105,71 @@ async fn pipeline_status_cache_records_block_event() {
     assert_eq!(stored.block_height, NonZeroU64::new(2));
 }
 #[tokio::test]
+async fn a_second_status_of_one_block_reads_no_history() {
+    let unavailable = mk_app_state_for_tests();
+    let (app, tx_hash, chain) = canonical_outcome_test_fixture(false);
+    let cache = &app.pipeline_status_cache;
+    let header = chain.committed(2).block().header();
+    let record = |status, state: &CoreState| {
+        cache.record_block_event(&BlockEvent { header, status }, state);
+        cache.lookup(&tx_hash).map(|entry| entry.kind)
+    };
+    assert_eq!(
+        record(BlockStatus::Committed, &app.state),
+        Some(PipelineStatusKind::Committed)
+    );
+    // Only the retained projection can still name the transaction.
+    let projected = {
+        let mut projected = cache.last_projected.lock();
+        let block = projected.as_mut().expect("the block was projected");
+        assert_eq!(block.block_hash, header.hash());
+        assert_eq!(block.transactions, [(tx_hash, None)]);
+        std::mem::take(&mut block.transactions)
+    };
+    assert_eq!(
+        record(BlockStatus::Applied, &app.state),
+        Some(PipelineStatusKind::Committed)
+    );
+    cache.last_projected.lock().as_mut().unwrap().transactions = projected;
+    // A State without the block does not accept the projection as its history.
+    assert_eq!(
+        record(BlockStatus::Applied, &unavailable.state),
+        Some(PipelineStatusKind::Committed)
+    );
+    assert_eq!(cache.pending_blocks.len(), 1);
+    assert_eq!(
+        record(BlockStatus::Applied, &app.state),
+        Some(PipelineStatusKind::Applied)
+    );
+    assert!(cache.pending_blocks.is_empty());
+}
+#[test]
+fn only_committed_block_statuses_read_history() {
+    let (block, _) = make_signed_block(1, None);
+    let event = |status| {
+        PipelineEventBox::from(BlockEvent {
+            header: block.header(),
+            status,
+        })
+    };
+    for (status, reads) in [
+        (BlockStatus::Created, false),
+        (BlockStatus::Approved, false),
+        (BlockStatus::Committed, true),
+        (BlockStatus::Applied, true),
+    ] {
+        assert_eq!(
+            super::reads_block_history(&EventBox::Pipeline(event(status))),
+            reads,
+            "{status:?}"
+        );
+    }
+    let batch = vec![event(BlockStatus::Created), event(BlockStatus::Applied)];
+    assert!(super::reads_block_history(&EventBox::PipelineBatch(
+        batch.into()
+    )));
+}
+#[tokio::test]
 async fn pipeline_status_cache_refreshes_pending_block() {
     let unavailable = mk_app_state_for_tests();
     let (app, tx_hash, chain) = canonical_outcome_test_fixture(false);
@@ -742,7 +807,7 @@ async fn pipeline_block_event_keeps_exact_writer_refusal_and_returns_before_publ
             pending.record_block_event(&event, &source);
             done_tx.send(()).unwrap();
         }));
-        (wait, done_rx.recv_timeout(Duration::from_secs(2)))
+        (wait, done_rx.recv_timeout(crate::test_utils::HANG_LIMIT))
     });
     job.unwrap().join().unwrap();
     assert!(

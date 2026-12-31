@@ -6958,7 +6958,8 @@ export class ToriiClient {
     // For an alias only the signing key's own ID can be checked locally. Use
     // the same admitted seed as buildCanonicalRequestHeaders, including for
     // the 64-byte seed + public key form checked when the request was signed.
-    const account = record === "OwnParticipationReadV1" && canonicalAuth.accountId.includes("@")
+    const privateView = record === "OwnParticipationReadV1" || record === "FacilityReadV1";
+    const account = privateView && canonicalAuth.accountId.includes("@")
       ? ed25519.getPublicKey(canonicalAuth.privateKey.subarray(0, 32))
       : canonicalAuth.accountId;
     return checkEconomicReadV1(
@@ -6966,7 +6967,7 @@ export class ToriiClient {
     );
   }
 
-  /** Read the current FacilityReadV1 frame, including admission and financial limits. */
+  /** Read the private FacilityReadV1 frame with the signer's claimable balance. */
   async getEconomicFacilityWireV1(facilityId, options) {
     const id = requireExactLowerHex32String(facilityId, "facilityId");
     return this.#readEconomicWireV1(`/v1/gov/economics/facilities/${id}`, "FacilityReadV1", [id], options);

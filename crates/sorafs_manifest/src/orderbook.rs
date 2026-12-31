@@ -13,7 +13,7 @@ use crate::{
 use blake3::Hasher;
 use ed25519_dalek::{PUBLIC_KEY_LENGTH, SIGNATURE_LENGTH, Signer, SigningKey};
 use norito::derive::{NoritoDeserialize, NoritoSerialize};
-use std::collections::BTreeSet;
+use std::{borrow::Cow, cmp::Reverse, collections::BTreeSet};
 use thiserror::Error;
 /// Schema version for [`OrderRequestV1`].
 pub const ORDERBOOK_ORDER_VERSION_V1: u8 = 1;
@@ -557,11 +557,6 @@ fn intersect_orderbook_decode_limits(limits: norito::DecodeLimits) -> norito::De
             .min(ORDERBOOK_PAYLOAD_DECODE_LIMITS_V1.max_nesting_depth()),
     )
 }
-#[derive(Debug, Clone)]
-struct WorkingOrderV1 {
-    order: OrderRequestV1,
-    sequence: u64,
-}
 /// Match one maker order with one taker order and return the deterministic fill.
 ///
 /// The fill uses the maker price, the minimum remaining quantity, and the maker
@@ -663,8 +658,9 @@ pub fn match_order_book_v1(
     let mut seen_order_ids = BTreeSet::new();
     let mut seen_sequences = BTreeSet::new();
     let mut expired_order_ids = Vec::new();
-    let mut bids = Vec::new();
-    let mut asks = Vec::new();
+    let mut hot = (Vec::new(), Vec::new());
+    let mut warm = (Vec::new(), Vec::new());
+    let mut archive = (Vec::new(), Vec::new());
     for entry in entries {
         entry.order.validate()?;
         if !seen_order_ids.insert(entry.order.order_id) {
@@ -681,78 +677,75 @@ pub fn match_order_book_v1(
             expired_order_ids.push((entry.sequence, entry.order.order_id));
             continue;
         }
-        let working = WorkingOrderV1 {
-            order: entry.order.clone(),
-            sequence: entry.sequence,
+        let (bids, asks) = match entry.order.tier {
+            OrderTierV1::Hot => &mut hot,
+            OrderTierV1::Warm => &mut warm,
+            OrderTierV1::Archive => &mut archive,
         };
-        match working.order.side {
-            OrderSideV1::Bid => bids.push(working),
-            OrderSideV1::Ask => asks.push(working),
+        match entry.order.side {
+            OrderSideV1::Bid => bids.push(entry),
+            OrderSideV1::Ask => asks.push(entry),
         }
     }
     let mut fills = Vec::new();
     let mut remaining = Vec::new();
-    for tier in [OrderTierV1::Hot, OrderTierV1::Warm, OrderTierV1::Archive] {
-        let mut tier_bids = bids
-            .iter()
-            .filter(|entry| entry.order.tier == tier)
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut tier_asks = asks
-            .iter()
-            .filter(|entry| entry.order.tier == tier)
-            .cloned()
-            .collect::<Vec<_>>();
-        sort_bids_by_price_time(&mut tier_bids);
-        sort_asks_by_price_time(&mut tier_asks);
-        while !tier_bids.is_empty() && !tier_asks.is_empty() {
-            if tier_bids[0].order.price_per_gib < tier_asks[0].order.price_per_gib {
+    let mut partials = Vec::new();
+    for (mut bids, mut asks) in [hot, warm, archive] {
+        // Sequence uniqueness makes each key total, including equal prices.
+        bids.sort_unstable_by_key(|entry| (Reverse(&entry.order.price_per_gib), entry.sequence));
+        asks.sort_unstable_by_key(|entry| (&entry.order.price_per_gib, entry.sequence));
+        // Advance past filled orders in O(1). Only a partial fill needs an
+        // owned copy of the head for the next trade ID and quantity check.
+        let mut bids = bids.into_iter().map(Cow::Borrowed).peekable();
+        let mut asks = asks.into_iter().map(Cow::Borrowed).peekable();
+        while let (Some(bid), Some(ask)) = (bids.peek_mut(), asks.peek_mut()) {
+            if bid.order.price_per_gib < ask.order.price_per_gib {
                 break;
             }
-            let maker_is_bid = tier_bids[0].sequence < tier_asks[0].sequence;
+            let maker_is_bid = bid.sequence < ask.sequence;
             let (maker, taker) = if maker_is_bid {
-                (&tier_bids[0].order, &tier_asks[0].order)
+                (&bid.order, &ask.order)
             } else {
-                (&tier_asks[0].order, &tier_bids[0].order)
+                (&ask.order, &bid.order)
             };
             let trade_id =
                 derive_orderbook_trade_id_v1(fills.len() as u64, maker, taker, timestamp_unix);
             let fill = match_orders_v1(maker, taker, trade_id, timestamp_unix)?;
-            if maker_is_bid {
-                tier_bids[0].order.remaining_gib = fill.maker_remaining_gib;
-                tier_asks[0].order.remaining_gib = fill.taker_remaining_gib;
+            let (bid_left, ask_left) = if maker_is_bid {
+                (fill.maker_remaining_gib, fill.taker_remaining_gib)
             } else {
-                tier_asks[0].order.remaining_gib = fill.maker_remaining_gib;
-                tier_bids[0].order.remaining_gib = fill.taker_remaining_gib;
+                (fill.taker_remaining_gib, fill.maker_remaining_gib)
+            };
+            if bid_left == 0 {
+                bids.next();
+            } else {
+                bid.to_mut().order.remaining_gib = bid_left;
+            }
+            if ask_left == 0 {
+                asks.next();
+            } else {
+                ask.to_mut().order.remaining_gib = ask_left;
             }
             fills.push(fill);
-            if tier_bids[0].order.remaining_gib == 0 {
-                tier_bids.remove(0);
-            }
-            if !tier_asks.is_empty() && tier_asks[0].order.remaining_gib == 0 {
-                tier_asks.remove(0);
+        }
+        // Each fill exhausts at least one head, so at most one changed
+        // order survives per tier. Keep those alive while sorting references.
+        for entry in bids.chain(asks) {
+            match entry {
+                Cow::Borrowed(entry) => remaining.push(entry),
+                Cow::Owned(entry) => partials.push(entry),
             }
         }
-        remaining.extend(
-            tier_bids
-                .into_iter()
-                .chain(tier_asks)
-                .filter(|entry| entry.order.remaining_gib > 0),
-        );
     }
-    remaining.sort_by(|lhs, rhs| {
-        lhs.sequence
-            .cmp(&rhs.sequence)
-            .then_with(|| lhs.order.order_id.cmp(&rhs.order.order_id))
-    });
-    expired_order_ids.sort_by(|(lhs_sequence, lhs_id), (rhs_sequence, rhs_id)| {
-        lhs_sequence
-            .cmp(rhs_sequence)
-            .then_with(|| lhs_id.cmp(rhs_id))
-    });
+    remaining.extend(&partials);
+    remaining.sort_unstable_by_key(|entry| entry.sequence);
+    expired_order_ids.sort_unstable_by_key(|(sequence, _)| *sequence);
     Ok(OrderBookMatchOutcomeV1 {
         fills,
-        remaining_orders: remaining.into_iter().map(|entry| entry.order).collect(),
+        remaining_orders: remaining
+            .into_iter()
+            .map(|entry| entry.order.clone())
+            .collect(),
         expired_order_ids: expired_order_ids
             .into_iter()
             .map(|(_, order_id)| order_id)
@@ -798,24 +791,6 @@ pub fn derive_orderbook_settlement_channel_id_v1(
         channel_id[31] = 1;
     }
     Ok(channel_id)
-}
-fn sort_bids_by_price_time(entries: &mut [WorkingOrderV1]) {
-    entries.sort_by(|lhs, rhs| {
-        rhs.order
-            .price_per_gib
-            .cmp(&lhs.order.price_per_gib)
-            .then_with(|| lhs.sequence.cmp(&rhs.sequence))
-            .then_with(|| lhs.order.order_id.cmp(&rhs.order.order_id))
-    });
-}
-fn sort_asks_by_price_time(entries: &mut [WorkingOrderV1]) {
-    entries.sort_by(|lhs, rhs| {
-        lhs.order
-            .price_per_gib
-            .cmp(&rhs.order.price_per_gib)
-            .then_with(|| lhs.sequence.cmp(&rhs.sequence))
-            .then_with(|| lhs.order.order_id.cmp(&rhs.order.order_id))
-    });
 }
 /// Return the gross value represented by a trade event.
 pub fn trade_gross_value_v1(trade: &TradeEventV1) -> Result<XorQuantity, OrderbookValidationError> {
@@ -2959,6 +2934,67 @@ mod tests {
         assert_eq!(outcome.remaining_orders.len(), 1);
         assert_eq!(outcome.remaining_orders[0].order_id, bid_id);
         assert_eq!(outcome.remaining_orders[0].remaining_gib, 3);
+    }
+    #[test]
+    fn match_order_book_tracks_partial_heads_and_fill_indices_across_tiers() {
+        let now = 1_700_000_000;
+        let first_ask = book_order(1, OrderSideV1::Ask, 900_000, 2);
+        let first_bid = book_order(2, OrderSideV1::Bid, 1_000_000, 5);
+        let second_ask = book_order(3, OrderSideV1::Ask, 900_000, 7);
+        let second_bid = book_order(4, OrderSideV1::Bid, 1_000_000, 1);
+        let mut warm_bid = book_order(5, OrderSideV1::Bid, 2_000_000, 1);
+        let mut warm_ask = book_order(6, OrderSideV1::Ask, 100_000, 1);
+        warm_bid.tier = OrderTierV1::Warm;
+        warm_ask.tier = OrderTierV1::Warm;
+        let mut archive = book_order(7, OrderSideV1::Bid, 3_000_000, 1);
+        archive.tier = OrderTierV1::Archive;
+        let entries = [
+            book_entry(warm_ask.clone(), 7),
+            book_entry(second_bid.clone(), 5),
+            book_entry(second_ask.clone(), 4),
+            book_entry(archive.clone(), 1),
+            book_entry(first_bid.clone(), 3),
+            book_entry(warm_bid.clone(), 6),
+            book_entry(first_ask.clone(), 2),
+        ];
+        let mut partial_bid = first_bid.clone();
+        partial_bid.remaining_gib = 3;
+        let mut partial_ask = second_ask.clone();
+        partial_ask.remaining_gib = 4;
+        let expected = [
+            (&first_ask, &first_bid),
+            (&partial_bid, &second_ask),
+            (&partial_ask, &second_bid),
+            (&warm_bid, &warm_ask),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (maker, taker))| {
+            let id = derive_orderbook_trade_id_v1(index as u64, maker, taker, now);
+            match_orders_v1(maker, taker, id, now).unwrap()
+        })
+        .collect::<Vec<_>>();
+        let outcome = match_order_book_v1(&entries, now).unwrap();
+        assert_eq!(outcome.fills, expected);
+        partial_ask.remaining_gib = 3;
+        assert_eq!(outcome.remaining_orders, [archive, partial_ask]);
+    }
+    #[test]
+    fn match_order_book_stops_on_self_trade_after_partial_fill() {
+        let bid = book_order(1, OrderSideV1::Bid, 1_000_000, 3);
+        let ask = book_order(2, OrderSideV1::Ask, 900_000, 1);
+        let mut own_ask = book_order(3, OrderSideV1::Ask, 900_000, 2);
+        own_ask.owner_account.clone_from(&bid.owner_account);
+        refresh_order_id(&mut own_ask);
+        let entries = [
+            book_entry(own_ask, 3),
+            book_entry(bid, 1),
+            book_entry(ask, 2),
+        ];
+        assert_eq!(
+            match_order_book_v1(&entries, 1_700_000_000),
+            Err(OrderbookValidationError::SelfTrade)
+        );
     }
     #[test]
     fn match_order_book_generated_streams_preserve_balance_and_no_crossing_remainder() {

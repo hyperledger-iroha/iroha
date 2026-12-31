@@ -1354,6 +1354,7 @@ attempt.
 | G2a rank 0 | `EndQualification` | `min(qualification_due_ms, early_close_ms)` | `(attempt, 1)` | 1 | The stage moves to the first required body |
 | G2a rank 0 | `AdvancePhase` | `min(phase_due_ms, early_close_ms)` of the current body | `(attempt, 2, body)` | 1 | The next phase, entered at `A` |
 | G2a rank 1 | `RejectExhausted` | The `t(B)` of the capacity evidence that exhausted a budget | `(attempt, 0)` | 1 | The attempt is rejected |
+| G2a rank 1 | `LapseRequest` | Economic attempts only: seven days without a draw request that anyone could make for the current body | `(attempt, 2, body)` | 1 | The attempt is rejected (`RequestLapsed`) |
 | G2a rank 1 | `CloseInvitations` | `invitation_close_ms` | `(attempt, 1, body)` | 8 | Seal and publish, or `NoRoster` |
 | G2a rank 2 | `ConcludeFinding` | `min(finding_close_ms, decided_ms)` | `(attempt, 0, body)` | 1 | The witness becomes the body's result, or the attempt is rejected |
 | G2b rank 4 | `CloseBallot` | `closing_ms` (section 3.4) | [sccp.md](sccp.md) section 4.7.2 | 16 | The closure record decides. A narrow Policy approval registers the Confirmation generation atomically and moves the stage to the Confirmation Jury, or ends the attempt `ConfirmationJuryCapacityUnavailable` |
@@ -1386,7 +1387,8 @@ attempt.
   current phase per body, one drawn election per body and one decision per
   public body. An item names the occurrence that made it due: `AdvancePhase`
   the phase it ends, `CloseInvitations` its election, `ConcludeFinding` its
-  body instance and `RejectExhausted` the slot of its evidence; an item whose
+  body instance, `RejectExhausted` the slot of its evidence and `LapseRequest`
+  the body that still waits; an item whose
   occurrence has passed is refused. When an item ends an attempt, the
   attempt's other occurrences lapse: they are neither processed nor charged,
   and a terminal attempt has no due item. A deadline that cannot be expressed

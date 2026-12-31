@@ -27,6 +27,7 @@ class Comparisons(unittest.TestCase):
             (bank, replace(service, authorized=False)),
             (bank, replace(service, participate=False)),
             (bank, replace(service, service=False)),
+            (bank, service, pilot.Provider("another-service", "another-group", True)),
         ):
             with self.assertRaises(ValueError):
                 replace(self.p, providers=providers).identity()
@@ -85,6 +86,45 @@ class Comparisons(unittest.TestCase):
             self.assertIsNone(result["quoted_saving_against_bank"])
         self.assertIsNone(pilot.scenario("withheld_consent")["reference_bank"])
 
+    def test_quote_must_survive_the_inclusive_reply_deadline(self):
+        last = self.p.deadline
+        on_time = replace(self.reply, received=last, valid_until=last)
+        self.assertEqual(on_time.status(self.p), "expired")
+        live = replace(on_time, valid_until=last + 1)
+        self.assertEqual(live.status(self.p), "eligible")
+        with self.assertRaisesRegex(ValueError, "preregistration"):
+            replace(self.p, due=last + 1).identity()
+
+    def test_shadow_price_must_be_executable_at_selection(self):
+        for expiry, expected in [(10, None), (11, 800)]:
+            quote = replace(self.reply, fx=pilot.Fx(expires=expiry))
+            receipts = pilot.compare(self.p, [quote], None)["receipts"]
+            row = next(r for r in receipts if r["provider"] == quote.provider)
+            self.assertEqual(row["shadow_xor_for_1600_outside_units"], expected)
+
+    def test_an_incomplete_comparison_cannot_settle(self):
+        late = pilot.scenario("late_quote")
+        self.assertNotIn("settlement", late)
+        self.assertEqual(late["outcome"], "insufficient-responses")
+        other = pilot.Provider("second-bank", "another-group", False)
+        p = replace(self.p, providers=(pilot.BANK, other, pilot.SERVICE))
+        bank = replace(self.reply, invitation=p.identity())
+        second = replace(bank, provider=other.name)
+        service = replace(bank, provider=pilot.SERVICE.name)
+        for excluded in ([], [replace(service, received=11, refusal="capacity")],
+                         [replace(service, valid_until=10)], [replace(service, refusal="")]):
+            with self.assertRaisesRegex(ValueError, "insufficient-responses"):
+                pilot.FundedOrder(p, [bank, second, *excluded], bank.provider)
+        refusal = replace(service, received=p.deadline, refusal="capacity")
+        order = pilot.FundedOrder(p, [bank, refusal], bank.provider)
+        self.assertEqual(order.accepted_at, p.deadline + 1)
+        order.prefund()
+        order.samples(True)
+        order.report(True, True)
+        with self.assertRaises(ValueError):
+            order.settle(p.deadline)
+        self.assertEqual(order.settle(order.accepted_at)["new_supply"], 0)
+
     def test_incumbent_win_refusals_and_rejected_offers(self):
         bank = pilot.scenario("bank_wins")
         self.assertEqual(bank["receipts"][0]["provider"], pilot.BANK.name)
@@ -112,6 +152,9 @@ class Comparisons(unittest.TestCase):
         losing = case["receipts"][1]
         self.assertEqual(losing["provider"], "cooperative")
         self.assertEqual(losing["status"], "unconsented-title")
+        self.assertEqual(losing["interest"], "design rights buyer")
+        service = case["receipts"][2]
+        self.assertEqual((service["provider"], service["status"]), (pilot.SERVICE.name, "refused"))
         self.assertEqual((losing["principal"], losing["fee"], losing["designer_asks"]), (800, 20, 400))
         self.assertEqual(case["settlement"]["design_rights"], "designer")
         self.assertIsNone(case["quoted_saving_against_bank"])
@@ -129,7 +172,8 @@ class Comparisons(unittest.TestCase):
         self.assertIsNone(private["quoted_saving_against_bank"])
 
     def test_no_early_or_duplicate_draw_or_report(self):
-        order = pilot.FundedOrder(self.reply, self.p)
+        service = pilot.Reply(pilot.SERVICE.name, self.p.identity())
+        order = pilot.FundedOrder(self.p, [self.reply, service], self.reply.provider)
         with self.assertRaises(ValueError):
             order.samples(True)
         order.prefund()

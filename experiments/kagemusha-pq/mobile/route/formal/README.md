@@ -34,6 +34,40 @@ when both pads vary. These are marginal statements. Simultaneous
 disclosure, conditioning on the seals and sampling points as functions
 of those seals all fall outside these conclusions.
 
+## Compact support, direct split and packed evaluations
+
+[Support](Support.lean) checks the 92 label positions, 44 anchor
+corrections, 18-word block, both physical anchor addresses and the
+occupied + 456 width. Given correct ordinary-slot ranks, disjoint
+placement and a zero omitted suffix, `complete` establishes the
+reconstruction and the transpose for arbitrary weights. The starting
+class count comes from the Rust layout.
+
+[MiddleFold](MiddleFold.lean) proves the division-free merge of two
+halves and the support bounds. At length m the low polynomial has
+support below m and the high polynomial below m − 1. The induction
+matches the forward coefficient vector with the reversed weight vector
+and preserves the middle coefficient. The two cubics enter only at
+the end. [MiddleUnique](MiddleUnique.lean) uses the polynomial root
+bound to prove coefficientwise agreement of the two honest constructions
+when n = 2ᵏ > 4 and 2n distinct field elements exist. Both honest
+identities hold at every point. For an arbitrary fixed candidate with
+both supports below n, `direct_unique` requires agreement at 2n + 1
+distinct points. The sampled evaluations alone do not meet that premise.
+
+[CubicMap](CubicMap.lean) proves the four-coefficient shift, the
+four-column multiplication map and one binary merge at any root of
+the common quartic. The merge assumes both child identities. The
+coefficient result above uses the separate polynomial argument.
+
+[PackedClaim](PackedClaim.lean) proves linearity, evaluation through
+the common remainders and exact equality between a weighted stream of
+3n + 8 terms and the three equations. `parents` keeps both parent
+checks independent. It assumes the specified embeddings, weights
+and vector lengths. The arithmetic results do not certify the Rust
+multiplication tables, witness assignment, active flags, hiding or
+knowledge of any commitment preimage.
+
 ## Three points and one combined masked side
 
 [Quartic](Quartic.lean) embeds both tests in the affine family

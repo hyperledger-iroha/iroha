@@ -2,14 +2,14 @@
 //! is not a certificate or an authorization to execute a transaction.
 
 use super::{
-    CurrencyV1, FacilityReceiptV1, FundingV1, Id, LimitsV1, MandateV1, PurposeV1, RefusalV1,
-    StageV1, TotalsV1,
+    CurrencyV1, FacilityReceiptV1, FinalityV1, FundingV1, Id, LimitsV1, MandateV1, PurposeV1,
+    RefusalV1, StageV1, TotalsV1,
     authority::EconomicActionV1,
     civic::{
         CivicReceiptV1, MAX_MATERIALS, ParticipationReportV1, PetitionPhaseV1, PetitionStatusV1,
         PublicationV1,
     },
-    guidance::{BASIS, CapitalResultV1, RegimeV1},
+    guidance::{BASIS, CapitalResultV1, RegimeV1, SettlementRiskV1},
     read_frame,
 };
 use crate::{NetworkId, account::AccountId};
@@ -134,15 +134,30 @@ impl ParticipationReadV1 {
         result: Result<ParticipationReportV1, RefusalV1>,
     ) -> Result<Self, RefusalV1> {
         let (report, refusal) = match result {
-            Ok(r)
-                if r.prepaid.invited >= 2
-                    && r.ordinary.invited >= 2
-                    && (r.alternate_paid.is_none()
-                        || u32::from(r.before_seal) + u32::from(r.after_seal) >= 2) =>
-            {
+            Ok(r) => {
+                let substitutes = r
+                    .before_seal
+                    .checked_add(r.after_seal)
+                    .ok_or(RefusalV1::Evidence)?;
+                if r.prepaid.invited < 2
+                    || r.ordinary.invited < 2
+                    || !r.prepaid.consistent()
+                    || !r.ordinary.consistent()
+                    || usize::from(r.prepaid.invited)
+                        + usize::from(r.ordinary.invited)
+                        + usize::from(substitutes)
+                        > super::civic::MAX_CIVIC_ACCOUNTS
+                    || r.alternates.is_some_and(|group| {
+                        group.invited < 2
+                            || group.invited != substitutes
+                            || !group.consistent()
+                            || group.paid != 0 && group.attended == 0
+                    })
+                {
+                    return Err(RefusalV1::Evidence);
+                }
                 (Some(r), None)
             }
-            Ok(_) => return Err(RefusalV1::Evidence),
             Err(code @ (RefusalV1::Closed | RefusalV1::Pending | RefusalV1::Capacity)) => {
                 (None, Some(code))
             }
@@ -393,9 +408,11 @@ impl TotalsV1 {
         let exposure = senior + n(t.undrawn - t.junior_undrawn);
         // Any reduction of senior risk must be backed by separate first-loss
         // cash. Unused protection and deposits can leave more cash in custody.
+        // Reserved income remains in custody but cannot back new principal.
         if senior + n(collected) + n(t.realized - t.recovered) != n(t.released - t.junior_released)
             || n(t.at_risk) > exposure
-            || n(t.administration) + n(prefunded) + exposure > n(t.custody) + n(t.at_risk)
+            || n(t.administration) + n(t.reserved_payouts) + n(prefunded) + exposure
+                > n(t.custody) + n(t.at_risk)
         {
             return Err(RefusalV1::Evidence);
         }
@@ -520,11 +537,51 @@ pub struct FacilityReadV1 {
     pub height: u64,
     /// Queried facility.
     pub facility: Id,
+    /// Account authenticated by the signed request, even on an absent head.
+    pub account: AccountId,
     /// Absent for an uninstalled facility.
     pub head: Option<FacilityHeadV1>,
+    /// Income reserved for the authenticated viewer alone. This includes any
+    /// private civic payments and can exceed the public financial reserve.
+    /// An observation confers no entitlement to payment.
+    pub claimable: u64,
 }
 
 impl FacilityReadV1 {
+    /// Prepare a partial or full claim against the exact reviewed mandate.
+    /// An expired or suspended power can still discharge existing obligations.
+    /// Only Core can resolve the signed claimant's balance and receiving limits.
+    ///
+    /// # Errors
+    /// Refuses an absent or changed head, an inconsistent balance, inert
+    /// identifiers, zero or more than the viewer's observed claimable amount.
+    pub fn claim_operation(
+        &self,
+        reviewed: Id,
+        operation: Id,
+        amount: u64,
+    ) -> Result<super::OperationV1, RefusalV1> {
+        let head = self.head.as_ref().ok_or(RefusalV1::Closed)?;
+        head.validate_exposure()?;
+        if [self.facility, head.mandate, operation].contains(&[0; 32]) || amount == 0 {
+            return Err(RefusalV1::InvalidTerms);
+        }
+        if head.mandate != reviewed {
+            return Err(RefusalV1::Stale);
+        }
+        if amount > self.claimable {
+            return Err(RefusalV1::Limit);
+        }
+        Ok(super::OperationV1 {
+            facility: self.facility,
+            mandate: head.mandate,
+            business: self.facility,
+            operation,
+            prior: head.revision,
+            action: super::ActionV1::ClaimReserved(amount),
+        })
+    }
+
     /// Bind a reviewed civic request to the latest observed terms and revision.
     /// The caller provides a fresh operation identifier. Transaction signature,
     /// applicable deadline, conflict and role checks remain mandatory in Core.
@@ -563,6 +620,7 @@ impl FacilityReadV1 {
         network: NetworkId,
         height: u64,
         facility: Id,
+        account: AccountId,
         row: Option<FacilitySummaryV1>,
     ) -> Result<Self, RefusalV1> {
         let head = if let Some((m, action, totals, revision, exposure)) = row {
@@ -594,8 +652,56 @@ impl FacilityReadV1 {
             network,
             height,
             facility,
+            account,
             head,
+            claimable: 0,
         })
+    }
+}
+
+/// Disposition of the local draw associated with a non-atomic exchange.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::reads::ExternalDispositionV1")]
+pub enum ExternalDispositionV1 {
+    /// No payment, cancellation or completed reconciliation.
+    Open,
+    /// The local draw was paid.
+    Released,
+    /// External reconciliation or closure rules exclude further payment.
+    Cancelled,
+}
+
+/// Public role and status of one outside bill. The original contracting
+/// parties can look up the account for this role in their private terms.
+/// The proposed risk allocation binds only after all consents are present.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::governance::economics::reads::ExternalClaimV1")]
+pub struct ExternalClaimV1 {
+    /// Inclusive release deadline in block heights.
+    pub deadline: u64,
+    /// Buyer accepted these terms.
+    pub local_consent: bool,
+    /// Common authority accepted these terms.
+    pub common_consent: bool,
+    /// Absent for a domestic contract. A named counterparty must sign separately.
+    pub foreign_consent: Option<bool>,
+    /// Commercial party carrying the residual risk under the agreed terms.
+    pub residual_risk: SettlementRiskV1,
+    /// Both bills have executable cover and the finding has not been cancelled.
+    pub backed: bool,
+    /// Custody or compensation finding, distinct from payment of the draw.
+    pub finality: Option<FinalityV1>,
+    /// The milestone has an unresolved objection.
+    pub contested: bool,
+    /// Disposition of the draw.
+    pub disposition: ExternalDispositionV1,
+}
+
+impl ExternalClaimV1 {
+    /// All required parties accepted the same bill and risk allocation.
+    #[must_use]
+    pub fn accepted(&self) -> bool {
+        self.local_consent && self.common_consent && self.foreign_consent != Some(false)
     }
 }
 
@@ -652,6 +758,74 @@ pub struct OrderStatusV1 {
     pub compensated_settlements: u64,
     /// Unresolved objections, counted independently of settlement status.
     pub contested_claims: u64,
+    /// Outside bills, by the original schedule index. No identities or evidence.
+    pub external: [Option<ExternalClaimV1>; 16],
+}
+
+impl OrderStatusV1 {
+    // Domestic draws can contribute to each finality count as well.
+    // Every unresolved outside bill must be represented exactly once.
+    fn valid_external(&self, height: u64) -> bool {
+        let mut open = 0;
+        let mut contested = 0;
+        let mut pending = 0;
+        let mut covered = 0;
+        let mut expired = 0;
+        let mut compensated = 0;
+        for bill in self.external.iter().flatten() {
+            if bill.deadline == 0
+                || bill.deadline > self.due
+                || (bill.residual_risk == SettlementRiskV1::Foreign
+                    && bill.foreign_consent.is_none())
+                // Cancellation withdraws executable cover. A historical finding
+                // of coverage still requires the original parties' consents.
+                || ((bill.backed || bill.finality == Some(FinalityV1::Covered))
+                    && !bill.accepted())
+                || (matches!(self.stage, StageV1::Quoting | StageV1::Selected)
+                    && (bill.disposition != ExternalDispositionV1::Open
+                        || bill.local_consent
+                        || bill.common_consent
+                        || bill.foreign_consent == Some(true)))
+                || (bill.finality == Some(FinalityV1::Expired) && height <= bill.deadline)
+            {
+                return false;
+            }
+            match bill.disposition {
+                ExternalDispositionV1::Open => {
+                    if !matches!(
+                        self.stage,
+                        StageV1::Quoting | StageV1::Selected | StageV1::Reserved | StageV1::Working
+                    ) || (bill.finality == Some(FinalityV1::Covered) && !bill.backed)
+                    {
+                        return false;
+                    }
+                    open += 1;
+                }
+                ExternalDispositionV1::Released => {
+                    if !bill.backed || bill.contested || bill.finality != Some(FinalityV1::Covered)
+                    {
+                        return false;
+                    }
+                }
+                ExternalDispositionV1::Cancelled if bill.backed => return false,
+                ExternalDispositionV1::Cancelled => {}
+            }
+            contested += u64::from(bill.contested);
+            match bill.finality {
+                Some(FinalityV1::Covered) => covered += 1,
+                Some(FinalityV1::Pending) => pending += 1,
+                Some(FinalityV1::Expired) => expired += 1,
+                Some(FinalityV1::Compensated) => compensated += 1,
+                None => {}
+            }
+        }
+        open == self.unresolved_external_claims
+            && contested <= self.contested_claims
+            && pending <= self.pending_settlements
+            && covered <= self.covered_settlements
+            && expired <= self.expired_settlements
+            && compensated <= self.compensated_settlements
+    }
 }
 
 /// Observation of a specific order, including typed absence.
@@ -688,7 +862,8 @@ impl OrderReadV1 {
                 + u128::from(s.covered_settlements)
                 + u128::from(s.expired_settlements)
                 + u128::from(s.compensated_settlements);
-            if s.order != order
+            if !s.valid_external(height)
+                || s.order != order
                 || (s.fee_waived != 0
                     && (s.fees_paid != 0
                         || s.stage != StageV1::Closed
@@ -701,7 +876,13 @@ impl OrderReadV1 {
                 || s.junior_open > s.outstanding
                 || s.junior_undrawn > s.undrawn
                 || s.junior_recovered > s.junior_lost
-                || settlements > 16
+                || settlements
+                    + s.external
+                        .iter()
+                        .flatten()
+                        .filter(|bill| bill.finality.is_none())
+                        .count() as u128
+                    > 16
                 || s.contested_claims > 16
                 || s.unresolved_external_claims > 16
                 || s.stage != StageV1::Working
@@ -710,7 +891,6 @@ impl OrderReadV1 {
                     s.stage,
                     StageV1::Quoting | StageV1::Selected | StageV1::Reserved
                 ) && settlements != 0
-                || s.stage == StageV1::Closed && s.unresolved_external_claims != 0
                 || s.arrears != arrears
             {
                 return Err(RefusalV1::Evidence);
@@ -881,7 +1061,9 @@ mod tests {
             7,
             ExposureV1::default(),
         );
-        let mut view = FacilityReadV1::project(network, 45, facility, Some(row)).unwrap();
+        let mut view =
+            FacilityReadV1::project(network, 45, facility, row.0.manager.clone(), Some(row))
+                .unwrap();
         let action = CivicActionV1::ReturnSubscription(sample_mandate().manager);
         let request = view.civic_operation([12; 32], &action).unwrap();
         assert_eq!(request.business, facility);
@@ -898,6 +1080,113 @@ mod tests {
             view.civic_operation([12; 32], &action),
             Err(RefusalV1::Closed)
         );
+    }
+
+    #[test]
+    fn claim_binds_only_the_signers_amount_and_observed_revision() {
+        use crate::governance::economics::{ActionV1, OperationV1};
+        let network = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
+            Hash::prehashed([19; 32]),
+        ));
+        let m = sample_mandate();
+        let id = m.id().unwrap();
+        let facility = m.facility;
+        let totals = TotalsV1 {
+            custody: 3,
+            reserved_payouts: 3,
+            ..Default::default()
+        };
+        let row = (
+            m,
+            EconomicActionV1::Terminate,
+            totals,
+            14,
+            ExposureV1::default(),
+        );
+        let mut view =
+            FacilityReadV1::project(network, 700, facility, row.0.manager.clone(), Some(row))
+                .unwrap();
+        let operation = [12; 32];
+        assert_eq!(view.claimable, 0);
+        assert_eq!(
+            view.claim_operation(id, operation, 1),
+            Err(RefusalV1::Limit)
+        );
+        // A viewer may also be owed private civic income.
+        view.claimable = 8;
+        assert_eq!(
+            read_frame::<FacilityReadV1>(&frame(&view).unwrap()),
+            Ok(view.clone())
+        );
+        for amount in [1, 8] {
+            let request = view.claim_operation(id, operation, amount).unwrap();
+            assert_eq!(
+                request,
+                OperationV1 {
+                    facility,
+                    business: facility,
+                    mandate: id,
+                    operation,
+                    prior: 14,
+                    action: ActionV1::ClaimReserved(amount),
+                }
+            );
+            assert_eq!(
+                read_frame::<OperationV1>(&frame(&request).unwrap()),
+                Ok(request)
+            );
+        }
+        assert_eq!(
+            view.claim_operation(id, operation, 0),
+            Err(RefusalV1::InvalidTerms)
+        );
+        assert_eq!(
+            view.claim_operation(id, [0; 32], 1),
+            Err(RefusalV1::InvalidTerms)
+        );
+        assert_eq!(
+            view.claim_operation([17; 32], operation, 1),
+            Err(RefusalV1::Stale)
+        );
+        assert_eq!(
+            view.claim_operation(id, operation, 9),
+            Err(RefusalV1::Limit)
+        );
+        view.head.as_mut().unwrap().totals.custody -= 1;
+        assert_eq!(
+            view.claim_operation(id, operation, 1),
+            Err(RefusalV1::Evidence)
+        );
+        view.head = None;
+        assert_eq!(
+            view.claim_operation(id, operation, 1),
+            Err(RefusalV1::Closed)
+        );
+    }
+
+    #[test]
+    fn reserved_income_cannot_back_undrawn_principal_or_first_loss() {
+        for funding in [FundingV1::Subscribed, FundingV1::Productive] {
+            let mut t = TotalsV1 {
+                administration: 4,
+                reserved_payouts: 7,
+                undrawn: 10,
+                at_risk: 8,
+                custody: 4 + 7 + 2,
+                ..Default::default()
+            };
+            if funding == FundingV1::Subscribed {
+                t.custody += t.undrawn;
+            } else {
+                t.reserved_issue = t.undrawn;
+            }
+            assert_eq!(t.validate_principal(funding), Ok(()));
+            t.reserved_payouts += 1;
+            assert_eq!(t.validate_principal(funding), Err(RefusalV1::Evidence));
+            t.reserved_payouts = u64::MAX;
+            t.custody = u64::MAX;
+            assert_eq!(t.validate_principal(funding), Err(RefusalV1::Evidence));
+        }
     }
 
     #[test]
@@ -1046,10 +1335,11 @@ mod tests {
             1,
             ExposureV1::default(),
         );
-        let mut h = FacilityReadV1::project(network, 100, facility, Some(row))
-            .unwrap()
-            .head
-            .unwrap();
+        let mut h =
+            FacilityReadV1::project(network, 100, facility, row.0.manager.clone(), Some(row))
+                .unwrap()
+                .head
+                .unwrap();
         h.funding = FundingV1::Productive;
         h.limits.gross_issue = 500;
         assert!(h.exposure.guidance.is_none());
@@ -1202,6 +1492,7 @@ mod tests {
             expired_settlements: 1,
             compensated_settlements: 1,
             contested_claims: 0,
+            external: [None; 16],
         };
         let observe = |height, row| OrderReadV1::project(network, height, order, row);
         assert!(observe(99, None).unwrap().status.is_none());
@@ -1212,6 +1503,104 @@ mod tests {
         let view = observe(89, Some(s)).unwrap();
         assert_eq!(view.status.unwrap().stage, StageV1::Current);
         assert_eq!(read_frame::<OrderReadV1>(&frame(&view).unwrap()), Ok(view));
+        let mut position = s;
+        let bill = ExternalClaimV1 {
+            deadline: 75,
+            local_consent: true,
+            common_consent: true,
+            foreign_consent: Some(true),
+            residual_risk: SettlementRiskV1::Foreign,
+            backed: true,
+            finality: Some(FinalityV1::Covered),
+            contested: false,
+            disposition: ExternalDispositionV1::Released,
+        };
+        position.external[15] = Some(bill);
+        let mut cancelled = position;
+        let historical = ExternalClaimV1 {
+            disposition: ExternalDispositionV1::Cancelled,
+            backed: false,
+            ..bill
+        };
+        cancelled.external[15] = Some(historical);
+        assert!(observe(89, Some(cancelled)).is_ok());
+        cancelled.external[15] = Some(ExternalClaimV1 {
+            foreign_consent: Some(false),
+            ..historical
+        });
+        assert_eq!(observe(89, Some(cancelled)), Err(RefusalV1::Evidence));
+        let mut reopened = position;
+        reopened.unresolved_external_claims = 1;
+        reopened.external[15] = Some(ExternalClaimV1 {
+            disposition: ExternalDispositionV1::Open,
+            ..bill
+        });
+        for stage in [
+            StageV1::Current,
+            StageV1::Workout,
+            StageV1::Impaired,
+            StageV1::Closed,
+        ] {
+            reopened.stage = stage;
+            assert_eq!(observe(89, Some(reopened)), Err(RefusalV1::Evidence));
+        }
+        reopened.stage = StageV1::Working;
+        assert!(observe(89, Some(reopened)).is_ok());
+        let projected = observe(89, Some(position)).unwrap();
+        let bytes = frame(&projected).unwrap();
+        assert_eq!(read_frame::<OrderReadV1>(&bytes).unwrap(), projected);
+        for inconsistent in [
+            ExternalClaimV1 {
+                foreign_consent: None,
+                ..bill
+            },
+            ExternalClaimV1 {
+                foreign_consent: Some(false),
+                ..bill
+            },
+            ExternalClaimV1 {
+                local_consent: false,
+                ..bill
+            },
+            ExternalClaimV1 {
+                common_consent: false,
+                ..bill
+            },
+            ExternalClaimV1 {
+                contested: true,
+                ..bill
+            },
+            ExternalClaimV1 {
+                deadline: 89,
+                ..bill
+            },
+            ExternalClaimV1 {
+                disposition: ExternalDispositionV1::Open,
+                ..bill
+            },
+            ExternalClaimV1 {
+                disposition: ExternalDispositionV1::Cancelled,
+                ..bill
+            },
+            ExternalClaimV1 {
+                backed: false,
+                ..bill
+            },
+            ExternalClaimV1 {
+                finality: Some(FinalityV1::Expired),
+                ..bill
+            },
+        ] {
+            position.external[15] = Some(inconsistent);
+            assert_eq!(observe(89, Some(position)), Err(RefusalV1::Evidence));
+        }
+        position.external = [Some(bill); 16];
+        assert_eq!(observe(89, Some(position)), Err(RefusalV1::Evidence));
+        position.covered_settlements = 16;
+        position.expired_settlements = 0;
+        position.compensated_settlements = 0;
+        let full = observe(89, Some(position)).unwrap();
+        assert_eq!(read_frame::<OrderReadV1>(&frame(&full).unwrap()), Ok(full));
         let active = OrderStatusV1 {
             stage: StageV1::Working,
             pending_settlements: 13,
@@ -1286,6 +1675,8 @@ mod tests {
 
     #[test]
     fn participation_read_suppresses_small_groups_and_keeps_errors_distinct() {
+        use crate::governance::economics::civic::CohortV1;
+
         let network = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
             Hash::prehashed([29; 32]),
         ));
@@ -1304,18 +1695,46 @@ mod tests {
             Ok(public)
         );
         totals.before_seal = 1;
-        totals.alternate_paid = Some(0);
+        totals.alternates = Some(CohortV1 {
+            invited: 1,
+            ..Default::default()
+        });
         assert_eq!(project(Ok(totals)), Err(RefusalV1::Evidence));
         totals.after_seal = 1;
+        assert_eq!(project(Ok(totals)), Err(RefusalV1::Evidence));
+        let group = CohortV1 {
+            invited: 2,
+            declined: 1,
+            ..Default::default()
+        };
+        totals.alternates = Some(group);
         let zero = project(Ok(totals)).unwrap();
         assert_eq!(
             read_frame::<ParticipationReadV1>(&frame(&zero).unwrap())
                 .unwrap()
                 .report
                 .unwrap()
-                .alternate_paid,
-            Some(0)
+                .alternates,
+            Some(group)
         );
+        for bad in [
+            CohortV1 {
+                invited: 3,
+                ..group
+            },
+            CohortV1 {
+                available: 2,
+                ..group
+            },
+            CohortV1 {
+                attended: 1,
+                ..group
+            },
+            CohortV1 { paid: 1, ..group },
+        ] {
+            totals.alternates = Some(bad);
+            assert_eq!(project(Ok(totals)), Err(RefusalV1::Evidence));
+        }
         let observation = PetitionReadV1 {
             network,
             height: 10,
@@ -1453,13 +1872,21 @@ mod tests {
             2,
             ExposureV1::default(),
         );
-        let view = FacilityReadV1::project(network, 100, facility, Some(row.clone())).unwrap();
+        let absent =
+            FacilityReadV1::project(network, 100, facility, m.auditor.clone(), None).unwrap();
+        assert_eq!(absent.account, m.auditor);
+        assert!(absent.head.is_none());
+        assert_eq!(absent.claimable, 0);
+        let view =
+            FacilityReadV1::project(network, 100, facility, m.manager.clone(), Some(row.clone()))
+                .unwrap();
+        assert_eq!(view.account, m.manager);
         assert_eq!(
             read_frame::<FacilityReadV1>(&frame(&view).unwrap()),
             Ok(view)
         );
         assert_eq!(
-            FacilityReadV1::project(network, 100, [0; 32], Some(row)),
+            FacilityReadV1::project(network, 100, [0; 32], m.manager.clone(), Some(row)),
             Err(RefusalV1::Evidence)
         );
         let movement = CivicTransferV1 {
