@@ -21,6 +21,7 @@ import {
   registerConnectSession,
   resolveConnectLaunchUri,
   resolveConnectLaunchUriForProtocol,
+  resolveConnectQrUri,
 } from "@iroha/iroha-js/connect-browser";
 import { ToriiBrowserClient } from "@iroha/iroha-js/torii-browser";
 
@@ -48,4 +49,5 @@ export default Object.freeze({
   registerConnectSession,
   resolveConnectLaunchUri,
   resolveConnectLaunchUriForProtocol,
+  resolveConnectQrUri,
 });

@@ -47,6 +47,9 @@ export function createFakeSdk(options = {}) {
     resolveConnectLaunchUriForProtocol(role, preview, session, protocol) {
       return sdk.resolveConnectLaunchUri(role, preview, session).replace(/^iroha:/u, `${protocol}:`);
     },
+    resolveConnectQrUri(session) {
+      return `${session.wallet_uri}&v=2`;
+    },
     createAccountInspector(inspectorOptions) {
       calls.inspector.push(inspectorOptions);
       return async () => ({});

@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { IrohaConnectController } from "../src/controller.js";
+import { encodeQr } from "../src/qr.js";
 import sdk, { createAccountInspector } from "../src/sdk.js";
 import { waitFor } from "./helpers/wait.js";
 
@@ -103,6 +104,7 @@ test("the default bindings cover everything the controller needs", () => {
     "deleteConnectSession",
     "resolveConnectLaunchUri",
     "resolveConnectLaunchUriForProtocol",
+    "resolveConnectQrUri",
     "createConnectCanonicalRequestAuth",
     "createAccountInspector",
   ]) {
@@ -129,7 +131,7 @@ test("pairing uses the real SDK preview, Torii registration and launch URIs", as
   pending.catch(() => undefined);
   await waitFor(() => controller.state.status === "awaiting", { label: "awaiting" });
 
-  const { sid, walletUri, launchUri } = controller.state;
+  const { sid, walletUri, launchUri, qrUri } = controller.state;
   const register = requests[0];
   assert.equal(register.method, "POST");
   assert.equal(register.path, "/v1/connect/session");
@@ -149,6 +151,16 @@ test("pairing uses the real SDK preview, Torii registration and launch URIs", as
   const launch = new URL(launchUri);
   assert.equal(launch.protocol, "irohaconnect:");
   assert.equal(launch.search, wallet.search);
+  // The QR code names the same session without the ML-KEM key, which the wallet gets in the Open frame.
+  const scanned = new URL(qrUri);
+  assert.equal(scanned.protocol, "iroha:");
+  const expected = Object.fromEntries(wallet.searchParams);
+  delete expected.app_pk;
+  assert.deepEqual(Object.fromEntries(scanned.searchParams), { ...expected, v: "2" });
+  assert.ok(qrUri.length < 360, `${qrUri.length} characters`);
+  const modules = (uri) => encodeQr(uri, { level: "M" }).size;
+  assert.ok(modules(qrUri) <= 77, `${modules(qrUri)} modules`);
+  assert.ok(modules(walletUri) >= 165, "the full link is what made the code dense");
 
   const [socket] = RecordingWebSocket.instances;
   assert.equal(socket.url, `wss://taira.sora.org/v1/connect/ws?sid=${encodeURIComponent(sid)}&role=app`);

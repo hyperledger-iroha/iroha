@@ -4,29 +4,36 @@ import java.net.URI
 import java.net.URISyntaxException
 import java.net.URLDecoder
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import org.hyperledger.iroha.sdk.core.model.NetworkId
 import org.hyperledger.iroha.sdk.crypto.Blake2b
 
-/** Parsed wallet-role request from an `iroha://connect?...` deep link. */
+/**
+ * Parsed wallet-role request from an `iroha://connect?...` deep link or QR code.
+ *
+ * Version 1 carries the application key. Version 2, for QR codes, leaves it out: the key then comes from the
+ * application's `Open` frame, and [acceptOpen] takes it only if `sid` is the hash of the network, that key and the nonce.
+ */
 class ConnectWalletRequest private constructor(
     @JvmField val sidBase64Url: String,
     sessionId: ByteArray,
     @JvmField val token: String,
     @JvmField val relayToken: String,
     @JvmField val networkId: NetworkId,
-    appPublicKey: ByteArray,
+    launchAppPublicKey: ByteArray?,
     nonce: ByteArray,
     @JvmField val baseUri: URI,
     @JvmField val webSocketUri: URI,
 ) {
     private val _sessionId: ByteArray = sessionId.copyOf()
-    private val _appPublicKey: ByteArray = appPublicKey.copyOf()
+    private val launchAppPublicKey: ByteArray? = launchAppPublicKey?.copyOf()
     private val _nonce: ByteArray = nonce.copyOf()
-    private val openAccepted = AtomicBoolean(false)
+    private val openedAppPublicKey = AtomicReference<ByteArray?>(null)
 
     fun sessionId(): ByteArray = _sessionId.clone()
-    fun appPublicKey(): ByteArray = _appPublicKey.clone()
+
+    /** The application key, or null while a version 2 link still waits for its `Open` frame. */
+    fun appPublicKey(): ByteArray? = (openedAppPublicKey.get() ?: launchAppPublicKey)?.clone()
     fun nonce(): ByteArray = _nonce.clone()
 
     /** Validates and consumes the one permitted application `Open` frame for this request. */
@@ -41,13 +48,15 @@ class ConnectWalletRequest private constructor(
         }
         val open = frame.open
             ?: throw ConnectProtocolException("Expected a Connect Open control frame")
-        if (!open.appPublicKey().contentEquals(_appPublicKey)) {
-            throw ConnectProtocolException("Connect Open app_pk does not match the launch request")
-        }
         if (open.networkId != networkId) {
             throw ConnectProtocolException("Connect Open network_id does not match the launch request")
         }
-        if (!openAccepted.compareAndSet(false, true)) {
+        // The sid is the hash of the network, the key and the nonce, so no other key passes, whether or not the link had one.
+        val appPublicKey = open.appPublicKey()
+        if (!ConnectCrypto.deriveSessionId(networkId, appPublicKey, _nonce).contentEquals(_sessionId)) {
+            throw ConnectProtocolException("Connect Open app_pk does not match the launch request")
+        }
+        if (!openedAppPublicKey.compareAndSet(null, appPublicKey)) {
             throw ConnectProtocolException("Connect Open was already accepted")
         }
         return open
@@ -66,13 +75,12 @@ class ConnectWalletRequest private constructor(
         permissionsHash: ByteArray?,
         proofHash: ByteArray?,
     ): ByteArray {
-        if (!openAccepted.get()) {
-            throw ConnectProtocolException("Connect Open must be accepted before approval")
-        }
+        val appPublicKey = openedAppPublicKey.get()
+            ?: throw ConnectProtocolException("Connect Open must be accepted before approval")
         return ConnectCrypto.buildApprovePreimage(
             networkId,
             _sessionId,
-            _appPublicKey,
+            appPublicKey,
             walletCiphertext,
             accountId,
             accountPublicKey,
@@ -129,8 +137,10 @@ class ConnectWalletRequest private constructor(
             if (relayToken.isNullOrBlank() || relayToken.trim() != relayToken) {
                 throw ConnectProtocolException("Missing required query parameter: relay")
             }
-            if (query["v"] != "1") {
-                throw ConnectProtocolException("Connect v must be exactly 1")
+            val keyInLink = when (query["v"]) {
+                "1" -> true
+                "2" -> false
+                else -> throw ConnectProtocolException("Connect v must be exactly 1 or 2")
             }
             if (query["role"] != "wallet") {
                 throw ConnectProtocolException("Connect role must be exactly wallet")
@@ -142,21 +152,21 @@ class ConnectWalletRequest private constructor(
             } catch (ex: IllegalArgumentException) {
                 throw ConnectProtocolException("Connect network_id is not canonical", ex)
             }
-            val appPublicKey = decodeBase64Url(
-                query["app_pk"]
-                    ?: throw ConnectProtocolException("Missing required query parameter: app_pk"),
-                "app_pk",
-            )
+            if (keyInLink != query.containsKey("app_pk")) {
+                throw ConnectProtocolException("Connect app_pk belongs to version 1 links, and only to them")
+            }
+            val appPublicKey = query["app_pk"]?.let { decodeBase64Url(it, "app_pk") }
             val nonce = decodeBase64Url(
                 query["nonce"]
                     ?: throw ConnectProtocolException("Missing required query parameter: nonce"),
                 "nonce",
             )
-            if (appPublicKey.size != ConnectCrypto.APP_KEY_BYTES || nonce.size != 16) {
+            if (nonce.size != 16 || appPublicKey != null && appPublicKey.size != ConnectCrypto.APP_KEY_BYTES) {
                 throw ConnectProtocolException("Connect app_pk and nonce must decode to 1184 and 16 bytes")
             }
-            val expectedSid = ConnectCrypto.deriveSessionId(networkId, appPublicKey, nonce)
-            if (!sessionId.contentEquals(expectedSid)) {
+            if (appPublicKey != null &&
+                !sessionId.contentEquals(ConnectCrypto.deriveSessionId(networkId, appPublicKey, nonce))
+            ) {
                 throw ConnectProtocolException("Connect sid does not match network_id, app_pk, and nonce")
             }
             val base = resolveBaseUri(query["node"], defaultBaseUri)
