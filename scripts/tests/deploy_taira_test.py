@@ -28,6 +28,7 @@ DIGESTS = {name: ("%064x" % i) for i, (name, _) in enumerate(host.guest.UPDATE_B
 NEXT = deploy.constants.network_id_from_genesis_hash("1"*64)
 THIRD = deploy.constants.network_id_from_genesis_hash("5"*64)
 OPERATOR = "ed0120" + "A"*64
+GOVERNOR = "ed0120" + "C"*64
 PROOF = dict(commit=OLD, receipt_sha256="c"*64, network_id=NETWORK)
 
 
@@ -362,9 +363,10 @@ class Controller(unittest.TestCase):
             self.assertEqual(deploy.read(self.state / "network.json")["network_id"], NETWORK)
         self.assertFalse(list(self.state.glob("attempt-*/completed.json")))
 
-    def approve_exception(self, network=NETWORK, key=OPERATOR):
+    def approve_exception(self, network=NETWORK, key=OPERATOR, governor=None):
         self.enterContext(patch.object(host.guest, "REPLACEABLE_TAIRA", NETWORK))
         self.args.replace_network, self.args.sccp_operator_public_key = network, key
+        self.args.fhe_governor_public_key = governor
 
     def replaced(self, attempt_args, **changes):
         """Return what the host reports after the approved replacement."""
@@ -451,6 +453,20 @@ class Controller(unittest.TestCase):
             deploy.deploy(self.args)
         self.build.assert_not_called()
 
+    def test_fhe_governor_travels_only_with_the_approved_replacement(self):
+        self.approve_exception(governor=GOVERNOR)
+        record = dict(network_id=NETWORK, sccp_operator=OPERATOR, commit=REV)
+        self.assertEqual(deploy.approved_replacement(self.args, REV), record | dict(fhe_governor=GOVERNOR))
+        self.approve_exception()
+        self.assertEqual(deploy.approved_replacement(self.args, REV), record)
+        for network, key, governor, reason in ((None, None, GOVERNOR, "requires --replace"),
+                                               (NETWORK, None, GOVERNOR, "sccp-operator"),
+                                               (NETWORK, OPERATOR, "ed0120" + "b"*64, "fhe-governor")):
+            self.approve_exception(network, key, governor)
+            with self.subTest(reason=reason), self.assertRaisesRegex(RuntimeError, reason):
+                deploy.approved_replacement(self.args, REV)
+        self.remote.assert_not_called()
+
     def test_plan_names_the_replacement_and_refuses_any_other_network(self):
         argv = ["deploy", "--plan-only", "--sccp-operator-public-key", OPERATOR, "--replace-network"]
         stream = io.StringIO()
@@ -460,6 +476,11 @@ class Controller(unittest.TestCase):
         self.assertNotIn("compatible update", stream.getvalue())
         self.assertIn(f"Replace {host.guest.REPLACEABLE_TAIRA} with an empty genesis", stream.getvalue())
         self.assertIn(OPERATOR, stream.getvalue())
+        self.assertNotIn("FHE", stream.getvalue())
+        seated = [*argv[:2], "--fhe-governor-public-key", GOVERNOR, *argv[2:], host.guest.REPLACEABLE_TAIRA]
+        with contextlib.redirect_stdout(stream), patch.object(sys, "argv", seated):
+            deploy.main()
+        self.assertIn(f"FHE test policy governor {GOVERNOR}", stream.getvalue())
         for other in (NETWORK, NEXT):
             with patch.object(sys, "argv", [*argv, other]), self.assertRaisesRegex(RuntimeError, "one other Taira"):
                 deploy.main()
@@ -1401,6 +1422,7 @@ class Host(unittest.TestCase):
             vacant.assert_not_called()
             self.bind.assert_not_called()
             self.assertEqual(prepare.call_args.kwargs["sccp_operator"], OPERATOR)
+            self.assertNotIn("fhe_governor", prepare.call_args.kwargs)
             self.assertEqual([call.args for call in routes.call_args_list],
                              [(capability, host.RUNTIME / "authority")] * 2)
             self.assertEqual(deploy.read(host.RUNTIME / ("cutover-" + "1"*32) / "owner-decision.json"),
@@ -1422,9 +1444,14 @@ class Host(unittest.TestCase):
                 run("5")
             self.assertEqual(events, [])
             for bad in (dict(replacement, commit=OLD), dict(replacement, sccp_operator="key"),
-                        dict(replacement, extra=1)):
+                        dict(replacement, fhe_governor="key"), dict(replacement, extra=1)):
                 with self.assertRaisesRegex(RuntimeError, "invalid approved"):
                     host.initialize(REV, "2"*64, "cutover-" + "6"*32, DIGESTS, replacement=bad)
+            # The optional FHE governor reaches the genesis with the operator.
+            prepare.return_value, replacement["fhe_governor"] = {"network_id": NEXT}, GOVERNOR
+            run("9")
+            self.assertEqual({key: prepare.call_args.kwargs[key] for key in ("sccp_operator", "fhe_governor")},
+                             dict(sccp_operator=OPERATOR, fhe_governor=GOVERNOR))
 
     def test_fresh_uses_the_verified_import_and_returns_only_the_native_outcome(self):
         import taira_deploy_genesis as generator
