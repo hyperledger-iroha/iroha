@@ -1737,7 +1737,8 @@
     "crates/norito/src/core.rs::fn default_encode_flags()": "3a3588e4951a9b54db420a10cf827b57ef6da546fbea2da27db764a666297e22",
     "crates/norito/src/core.rs::fn encode_varint(": "3fff843e83f5b745bda3d80de77003491e19dbb2b4b7f2144bc64f5047354154",
     "crates/norito/src/core.rs::fn write_len_with_flags<": "9637358f522694b59653477e1d3635b20e3021fc8f6dc96a1fc791dd477e2474",
-    "crates/norito/src/core.rs::fn write_seq_len<": "f38b88e12a32a264c63771bfd1c1e101c470d0ba6a0f259cbef7be066ee5fb10"
+    "crates/norito/src/core.rs::fn write_seq_len<": "70a2f0e979d08c80c29b76676846ba50dbafbeb3490d5c5fb8eadabb10b42663",
+    "crates/norito/src/core.rs::fn write_seq_len_with_flags<": "c64502d14bda016248a5daf3bc16f1d267a3def2c5cb4b158e07de14b4802ae3"
   },
   "Fastpq.Security.NoritoScope": {
     "crates/fastpq_prover/src/backend/deep_proof.rs::const MAX_ALLOCATION_CHARGES:": "f2e326846efb45fa7c858c9b95d9d8d348ccffad365ab7cb7bf557569886a741",
@@ -1787,7 +1788,8 @@
     "crates/fastpq_prover/src/backend/deep_proof.rs::struct RowOpening {": "0337752d1238617dab7d2996deddb8221d2181bd9171849f72ec25a5e3384b05",
     "crates/norito/src/core.rs::fn decode_context_field_into(": "620ae834a533d1f08dfc292d0c3faa2defcab2e3b378acd2b4545fef65ceb9c6",
     "crates/norito/src/core.rs::fn decode_sequence_values<": "573aef096996b4796c9fb1d9f0ce3f09aed6c90c2ca5d98e2be75239251bccc5",
-    "crates/norito/src/core.rs::fn decode_vec_from_slice_serial<": "86b57af3a6368aa093ae9c65a32742f7fa878e728a6b2fcf73de3536267a66bb",
+    "crates/norito/src/core.rs::fn decode_typed_sequence<": "647b7b360f1dcff43b7a0194e8077695612cb44b1a1ec56c0c4b557499a43a65",
+    "crates/norito/src/core.rs::fn decode_vec_from_slice_serial<": "8358bba0f21d2245a7d622e0b7cb430426089b7d3c91e5ffad4d848f9fabe0dd",
     "crates/norito/src/core.rs::fn inspect_field_len(": "58e4e1e11dd57ba2d52d99d539b37278e3ff10b78a1b30a97456c128ab030149",
     "crates/norito/src/core.rs::fn plan(&self)": "c765b5b3afeb016b5a6f092aa979fdcc3561f07909a6aac9267ebecc1557280b",
     "crates/norito/src/core.rs::fn read_charged_field_len(": "849d78c48880eea2ede3a34cc45db17b13cdb3452a835d2548d575d5241b3bcf",
@@ -1797,7 +1799,8 @@
     "crates/norito/src/core.rs::fn reserve_decode_sequence_storage<": "0885ee6f4af1595672f2e21d656b9f0632691723a1558337a70a5d4d726209f3",
     "crates/norito/src/core.rs::fn visit_sequence_plan<": "4048a23b4be16c595efc5ef598f210b2a30bb96370368bbe4242716d40c6beb2",
     "crates/norito/src/core.rs::struct SequenceSpan {": "2d90bcf408a5a3504a2ebba5b85e31416726d411064a32cd74fc5456b44562a7",
-    "crates/norito/src/core/collection.rs::impl<T> DecodeCollection<T> for Vec<T>": "aa45206f95001f06199b9ac490a0689ae7e38bc392b2ca7e482ad5fc2738a3ce"
+    "crates/norito/src/core/collection.rs::impl<T> DecodeCollection<T> for Vec<T>": "aa45206f95001f06199b9ac490a0689ae7e38bc392b2ca7e482ad5fc2738a3ce",
+    "crates/norito/src/core/scalar_sequence.rs::const fn select<": "0d2803f293f1139a3909617f7786bf61e2bffc8fe7af57a6d36e9e97854198bc"
   },
   "Fastpq.Security.NoritoScopeVerifier": {
     "crates/fastpq_prover/src/backend/compact_public_api.rs::fn verify_frame_committed(": "1f9fbd01f0ecc511487378ef0bad4552cb0b1d38b6296f5fb2213e42ed53466c",
@@ -2504,12 +2507,15 @@
     "crates/fastpq_prover/src/backend/transcript_profile.rs::const FRAMING_VERSION:": "6b637ad200062a839bd193f4555b43f6371d181c2bc1aab7a667e5ef88d034a8",
     "crates/norito/src/core.rs::fn schema_hash_with_domain(": "a3257d9d1251ac296e4a170ca488b0b29c13a19b8d3e2cf2b0f341ee67e83126",
     "crates/norito/src/core.rs::fn write_byte_slice(": "06e4816a6f0cc972f87728cc02e60c50d8af15c202f32d990751ccb4c1290dcc",
+    "crates/norito/src/core.rs::fn write_sequence_slice<": "3fb15e8af3ea60c419e01049238216603c088bab3906001455a1603765f87928",
     "crates/norito/src/core.rs::impl SequenceShape {": "238e0bd601870a1cfd3546061968c2847901f57c5b1c3008c5689f28bc5b24c3",
-    "crates/norito/src/core.rs::impl<T: SerializePayload, const N: usize> SerializePayload for [T; N] {": "03d06db39b183f394c06a472db6458de72c13c8891ed02c56f3915834d49fdb9",
+    "crates/norito/src/core.rs::impl<T: SerializePayload, const N: usize> SerializePayload for [T; N] {": "ebd07e65d1c3f1b08e77f4abddb5fb4c8534186a5079d2f5d6e3709e02d546e0",
     "crates/norito/src/core.rs::impl<T: SerializePayload> SerializePayload for Option<T> {": "ec91f178345d3bc5f2bc17158843d1013328660120c769768efa285177a7e403",
-    "crates/norito/src/core.rs::impl<T: SerializePayload> SerializePayload for Vec<T> {": "fb9936fed0bc98d2508d0f11850c49349642ad3fee5b65945f4bf62c33aecd74",
+    "crates/norito/src/core.rs::impl<T: SerializePayload> SerializePayload for Vec<T> {": "52781e1bb9e267fb21c9c067f0b9ce41721da649f4ef8041299da32c18db86b9",
     "crates/norito/src/core.rs::macro_rules! impl_text_payload {": "8dfe1562ca38740e62796eeb42d7d694ffbc192a481026d5c219468ad7dba6d0",
     "crates/norito/src/core.rs::struct Header {": "f97bad01d2c059c89f642e295c9c8439c7df903a42fd70053050049a967d9fe1",
+    "crates/norito/src/core/scalar_sequence.rs::fn encode<": "100dbb5b4ee9b6c4b4adc2453ee34c649b4e7863cabb5102ff09e7fb1a320c66",
+    "crates/norito/src/core/scalar_sequence.rs::fn write_blocks<": "4bf876dcd02e9a5ba3100d1a080117ae2a9c217b5a6443a5f13a449aa66bf5cf",
     "crates/norito_derive/src/lib.rs::fn framed_field_len_add(": "a1e359c74aa13959a19b42cc60bdec1299d7c22031099ac08ebbee917d838a0a",
     "crates/norito_derive/src/lib.rs::fn serialize_framed_field(": "534b5a2ecdec4e3642aaf6826f5000dfce465c4fc386bcbef5d897bb11e570a4",
     "crates/norito_derive/src/lib.rs::fn u8_array_len(": "3f41926b981a4000b2643ed8c220508c9f5f3b52fb11f1d09fa7cc6e229d85a1"
