@@ -552,8 +552,8 @@ fn prepare_fresh(
     let bls = peers
         .iter()
         .map(|peer| BlsEntry {
-            bls_pk: peer.bls_public_key.to_string(),
-            pop_hex: format!("0x{}", hex::encode(&peer.bls_pop)),
+            consensus_key: peer.public_key.to_string(),
+            pop_hex: format!("0x{}", hex::encode(&peer.consensus_pop)),
         })
         .collect::<Vec<_>>();
     let owner_literal = owner.account_id.to_string();

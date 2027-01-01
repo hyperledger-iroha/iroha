@@ -664,8 +664,7 @@ struct Peer {
     soranet_transport_private_key: iroha_crypto::ExposedPrivateKey,
     streaming_public_key: iroha_crypto::PublicKey,
     streaming_private_key: iroha_crypto::ExposedPrivateKey,
-    bls_public_key: iroha_crypto::PublicKey,
-    bls_pop: Vec<u8>,
+    consensus_pop: Vec<u8>,
     runtime_signer_public_key: iroha_crypto::PublicKey,
     runtime_signer_private_key: iroha_crypto::ExposedPrivateKey,
     api_port: u16,
@@ -698,7 +697,7 @@ impl GenesisValidator for Peer {
         &self.public_key
     }
     fn pop(&self) -> &[u8] {
-        &self.bls_pop
+        &self.consensus_pop
     }
     fn account_id(&self, taira: bool) -> AccountId {
         self.validator_account_id(taira)
@@ -752,7 +751,7 @@ struct ResolvedHosts {
 }
 #[derive(Debug, Clone)]
 struct BlsEntry {
-    bls_pk: String,
+    consensus_key: String,
     pop_hex: String,
 }
 /// Generate a self-contained localnet: configs, genesis, client config, scripts.
@@ -869,6 +868,35 @@ pub fn generate_network_with_faucet<T: Write>(
     runtime_foundation: Option<CustomParameter>,
     taira_max_validators: Option<NonZeroU16>,
 ) -> Result<()> {
+    generate_network_with_validators(
+        opts,
+        writer,
+        chain_id,
+        configured_discriminant,
+        faucet_signer,
+        runtime_foundation,
+        taira_max_validators,
+        Algorithm::BlsNormal,
+    )
+}
+
+/// Prepare a network with a homogeneous consensus committee. The ML-DSA variant
+/// prepares four Taira seats for the final, separately signed founding ceremony.
+///
+/// # Errors
+/// Rejects other algorithms and ML-DSA outside Taira before creating files.
+/// Propagates the generation errors of [`generate_network_with_faucet`].
+#[allow(clippy::too_many_arguments)]
+pub fn generate_network_with_validators<T: Write>(
+    opts: &NetworkOptions,
+    writer: &mut BufWriter<T>,
+    chain_id: Option<&str>,
+    configured_discriminant: Option<u16>,
+    faucet_signer: FaucetSigner,
+    runtime_foundation: Option<CustomParameter>,
+    taira_max_validators: Option<NonZeroU16>,
+    validator_algorithm: Algorithm,
+) -> Result<()> {
     init_instruction_registry();
     let chain_id = resolve_network_chain_id(chain_id)?;
     let client_algorithm = match faucet_signer {
@@ -884,6 +912,11 @@ pub fn generate_network_with_faucet<T: Write>(
     let chain_discriminant =
         resolve_localnet_chain_discriminant(&chain_id, configured_discriminant)?;
     let taira = chain_id == PUBLIC_TAIRA_CHAIN_ID;
+    ensure!(
+        validator_algorithm == Algorithm::BlsNormal
+            || (validator_algorithm == Algorithm::MlDsa && taira),
+        "`--mldsa-validators` requires the canonical Taira chain"
+    );
     let hosts = validate_localnet_options(opts)?;
     let runtime_foundation = if taira {
         ensure!(
@@ -945,7 +978,8 @@ pub fn generate_network_with_faucet<T: Write>(
     // rendering/parsing peer configs is too late: the genesis and alias intent
     // have already serialized account IDs by then.
     let _chain_discriminant = chain_discriminant.map(ChainDiscriminantGuard::enter);
-    let peers = build_peers(
+    let peers = build_validator_peers(
+        validator_algorithm,
         opts.peers.get(),
         seed_bytes,
         opts.base_api_port,
@@ -1053,7 +1087,12 @@ pub fn generate_network_with_faucet<T: Write>(
     )?;
     // Reset history lives beside network directories, so replacing a network cannot
     // erase the consumed nonce or final signed identity of an earlier reset.
-    let sccp_reset = if taira {
+    let sccp_reset = if validator_algorithm == Algorithm::MlDsa {
+        // The intermediate block has the final epoch schedule. Initialize SCCP
+        // only once the outbound seats and reset nonce can be signed together.
+        genesis = crate::genesis::sccp::with_profile_timing(genesis)?.build_raw()?;
+        None
+    } else if taira {
         let history = out_dir
             .parent()
             .ok_or_else(|| eyre!("Taira output has no parent"))?
@@ -1070,7 +1109,7 @@ pub fn generate_network_with_faucet<T: Write>(
             .append_parameter(Parameter::Custom(foundation))
             .build_raw()?;
     }
-    genesis = validate_localnet_crypto_policy(genesis, Algorithm::BlsNormal)?;
+    genesis = validate_localnet_crypto_policy(genesis, validator_algorithm)?;
     let alias_setup_request =
         localnet_alias_setup_request(&genesis_account_id, &client_identity.account_id, taira)?;
     let append_alias_setup_to_current_transaction = matches!(
@@ -1100,8 +1139,8 @@ pub fn generate_network_with_faucet<T: Write>(
     let bls_entries = peers
         .iter()
         .map(|p| BlsEntry {
-            bls_pk: p.bls_public_key.to_string(),
-            pop_hex: format!("0x{}", hex::encode(&p.bls_pop)),
+            consensus_key: p.public_key.to_string(),
+            pop_hex: format!("0x{}", hex::encode(&p.consensus_pop)),
         })
         .collect::<Vec<_>>();
     let client_account_literal = client_identity.account_literal(chain_discriminant);
@@ -1397,10 +1436,21 @@ fn localnet_tx_gossip_overrides(block_cadence_ms: u64) -> Option<LocalnetTxGossi
     })
 }
 fn build_peers(count: u16, seed: Option<&[u8]>, base_api: u16, base_p2p: u16) -> Result<Vec<Peer>> {
+    build_validator_peers(Algorithm::BlsNormal, count, seed, base_api, base_p2p)
+}
+
+fn build_validator_peers(
+    algorithm: Algorithm,
+    count: u16,
+    seed: Option<&[u8]>,
+    base_api: u16,
+    base_p2p: u16,
+) -> Result<Vec<Peer>> {
     (0..count)
         .map(|nth| {
-            let (bls_public, bls_secret, pop) = generate_bls_key_pair(seed, &nth.to_be_bytes())
-                .wrap_err_with(|| format!("failed to generate BLS key pair for peer {nth}"))?;
+            let (public_key, private_key, pop) =
+                crate::localnet::generate_validator_key_pair(algorithm, seed, &nth.to_be_bytes())
+                    .wrap_err_with(|| format!("failed to generate consensus key pair for peer {nth}"))?;
             let (soranet_transport_public_key, soranet_transport_private_key) =
                 generate_soranet_transport_key_pair(seed, &nth.to_be_bytes()).wrap_err_with(
                     || format!("failed to generate SoraNet transport key pair for peer {nth}"),
@@ -1419,14 +1469,13 @@ fn build_peers(count: u16, seed: Option<&[u8]>, base_api: u16, base_p2p: u16) ->
                     format!("failed to generate Taira runtime signer key pair for peer {nth}")
                 })?;
             Ok(Peer {
-                public_key: bls_public.clone(),
-                private_key: bls_secret,
+                public_key,
+                private_key,
                 soranet_transport_public_key,
                 soranet_transport_private_key,
                 streaming_public_key,
                 streaming_private_key,
-                bls_public_key: bls_public,
-                bls_pop: pop,
+                consensus_pop: pop,
                 runtime_signer_public_key,
                 runtime_signer_private_key,
                 api_port: base_api + nth,
@@ -2132,7 +2181,7 @@ fn render_peer_config(
         .iter()
         .map(|entry| {
             let mut t = Table::new();
-            t.insert("public_key".into(), Value::String(entry.bls_pk.clone()));
+            t.insert("public_key".into(), Value::String(entry.consensus_key.clone()));
             t.insert(
                 "pop_hex".into(),
                 Value::String(entry.pop_hex.trim_start_matches("0x").to_owned()),
@@ -5772,23 +5821,6 @@ pub fn generate_genesis_key_pair(
     };
     let (public_key, private_key) = key_pair.into_parts();
     Ok((public_key, ExposedPrivateKey(private_key)))
-}
-fn generate_bls_key_pair(
-    base_seed: Option<&[u8]>,
-    extra_seed: &[u8],
-) -> Result<(iroha_crypto::PublicKey, ExposedPrivateKey, Vec<u8>)> {
-    let kp = match base_seed {
-        Some(seed) => {
-            let material = seed.iter().chain(extra_seed).copied().collect::<Vec<_>>();
-            iroha_crypto::KeyPair::try_from_seed(material, iroha_crypto::Algorithm::BlsNormal)?
-        }
-        None => {
-            iroha_crypto::KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::BlsNormal)?
-        }
-    };
-    let pop = iroha_crypto::bls_normal_pop_prove(kp.private_key())?;
-    let (public_key, private_key) = kp.into_parts();
-    Ok((public_key, ExposedPrivateKey(private_key), pop))
 }
 fn require_taira_private_output_outside_git(path: &Path) -> Result<()> {
     let absolute = if path.is_absolute() {

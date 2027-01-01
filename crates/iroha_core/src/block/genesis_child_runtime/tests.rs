@@ -950,3 +950,16 @@ fn global_installation_is_pristine_scoped_and_rollback_safe(parameter: CustomPar
     );
     assert_eq!(state.state_view_generation(), generation);
 }
+
+#[test]
+fn threshold_poll_roster_is_authenticated_from_signed_genesis() {
+    use iroha_data_model::sumeragi_finality::test_fixtures::NativeFinalityFixture;
+
+    let keys = [[1; 40], [2; 40], [3; 40], [4; 40]];
+    let enrolled = NativeFinalityFixture::start_pq_xmss_at("application-polls", 1, &keys);
+    require_poll_roster(enrolled.genesis()).unwrap();
+    let missing = NativeFinalityFixture::start_mldsa_npos("application-polls");
+    assert!(require_poll_roster(missing.genesis()).is_err());
+    let other = NativeFinalityFixture::start_pq_beacon("application-polls");
+    assert!(require_poll_roster(other.genesis()).is_err());
+}

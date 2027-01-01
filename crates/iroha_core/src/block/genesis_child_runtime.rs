@@ -103,14 +103,16 @@ fn child_admin_error(error: ChildAdminErrorV1) -> BlockValidationError {
     }
 }
 
-fn signed_scope(block: &SignedBlock) -> Result<SumeragiRootScope, BlockValidationError> {
+fn original_genesis_read<T>(
+    read: impl FnOnce() -> Result<T, iroha_data_model::sumeragi_finality::GenesisReadError>,
+) -> Result<T, BlockValidationError> {
     use crate::execution_attempt::{ExecutionAttemptError, genesis_read_attempt_error};
     use iroha_data_model::sumeragi_finality::GenesisReadError;
 
     // Only the original JSON decoder error belongs to this decode scope. Preserve the
     // other typed failures for the same genesis classifier used by startup and replay.
-    let metadata = norito::core::classify_decode_attempt(|| {
-        match iroha_data_model::sumeragi_finality::signed_genesis_consensus_metadata(block) {
+    norito::core::classify_decode_attempt(|| {
+        match read() {
             Err(GenesisReadError::Json(original)) => Err(original.into_core_error()),
             result => Ok(result),
         }
@@ -123,8 +125,33 @@ fn signed_scope(block: &SignedBlock) -> Result<SumeragiRootScope, BlockValidatio
                 BlockValidationError::ExecutionDeferred(reason)
             }
         }
+    })
+}
+
+fn signed_scope(block: &SignedBlock) -> Result<SumeragiRootScope, BlockValidationError> {
+    let metadata = original_genesis_read(|| {
+        iroha_data_model::sumeragi_finality::signed_genesis_consensus_metadata(block)
     })?;
     Ok(metadata.sumeragi_context.root_scope)
+}
+
+fn require_poll_roster(block: &SignedBlock) -> Result<(), BlockValidationError> {
+    let signed = original_genesis_read(|| {
+        iroha_data_model::sumeragi_finality::authenticated_genesis(block)
+    })?;
+    // The authenticated reader has already checked one authority across the
+    // complete block and bound each XMSS key to its ML-DSA committee seat.
+    if signed.metadata().sumeragi_context.root_scope != SumeragiRootScope::Global
+        || signed.xmss_roster().is_none()
+        || !block.external_transactions().next().is_some_and(|tx| {
+            tx.authority().single_key_algorithm() == Ok(iroha_crypto::Algorithm::MlDsa)
+        })
+    {
+        return Err(invalid(
+            "threshold polls require global ML-DSA genesis and the signed XMSS roster",
+        ));
+    }
+    Ok(())
 }
 
 fn selection_identity(selection: &RootSelectionV1) -> Result<SelectionId, BlockValidationError> {
@@ -207,6 +234,11 @@ impl AuthenticatedGenesisOutputSource {
             let foundation = compiled_foundation(parameter).map_err(invalid)?;
             if scope != SumeragiRootScope::Global {
                 return Err(invalid("a child genesis cannot select a global foundation"));
+            }
+            if crate::runtime::catalog::single_rebind::threshold_poll_owner(&foundation.selection)
+                .map_err(|error| invalid(error.to_string()))?
+            {
+                require_poll_roster(block)?;
             }
             Recipe::Global(foundation.identity)
         };

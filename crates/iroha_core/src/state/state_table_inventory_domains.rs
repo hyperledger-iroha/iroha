@@ -84,6 +84,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         literals: &[
             r"iroha.governance.application_polls.v1",
             r"iroha.governance.application_polls_mldsa.v1",
+            r"iroha.governance.application_polls_mldsa_threshold.v1",
             r"iroha.npos.election.v1",
             r"iroha.soracloud.inrou_watermarks.v1",
             r"iroha.staking.commission.v1",

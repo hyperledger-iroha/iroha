@@ -5,7 +5,7 @@ use clap::{Args as ClapArgs, Subcommand, ValueEnum};
 use color_eyre::eyre::{Result, eyre};
 use iroha_deploy::sora_network::{
     DEFAULT_BIND_HOST, DEFAULT_CHAIN_ID, DEFAULT_PUBLIC_HOST, FaucetSigner, NetworkOptions,
-    SoraProfile, generate_network_with_faucet, validate_beacon_launch,
+    SoraProfile, generate_network_with_validators, validate_beacon_launch,
 };
 use std::{
     io::{BufWriter, Write},
@@ -155,6 +155,9 @@ pub struct Args {
     /// Taira still starts with four validators. Defaults to four.
     #[arg(long, value_name = "COUNT")]
     taira_max_validators: Option<NonZeroU16>,
+    /// Prepare Taira for ML-DSA-65 consensus and a separate SCCP signing roster.
+    #[arg(long, conflicts_with = "ed25519_faucet")]
+    mldsa_validators: bool,
     /// Absolute path of an owner-only file holding the UTF-8 seed for deterministic keys.
     ///
     /// The file holds one line of text and only its owner may access it (mode 0600 or 0400).
@@ -201,6 +204,7 @@ impl<T: Write> RunArgs<T> for Args {
             ed25519_faucet,
             peers,
             taira_max_validators,
+            mldsa_validators,
             seed_file,
             chain_id,
             chain_discriminant,
@@ -236,7 +240,7 @@ impl<T: Write> RunArgs<T> for Args {
         let foundation = runtime_foundation
             .map(NetworkFoundation::parameter)
             .transpose()?;
-        generate_network_with_faucet(
+        generate_network_with_validators(
             &opts,
             writer,
             Some(&chain_id),
@@ -244,6 +248,11 @@ impl<T: Write> RunArgs<T> for Args {
             signer,
             foundation,
             taira_max_validators,
+            if mldsa_validators {
+                iroha_crypto::Algorithm::MlDsa
+            } else {
+                iroha_crypto::Algorithm::BlsNormal
+            },
         )?;
         if matches!(
             runtime_foundation,
@@ -713,6 +722,29 @@ mod tests {
             );
             assert!(!output.exists());
         }
+    }
+
+    #[test]
+    fn mldsa_validators_require_taira_before_creating_output() {
+        let parent = tempfile::tempdir().unwrap();
+        let output = parent.path().join("network");
+        let args = [
+            "kagami-sora-network-test",
+            "--out-dir",
+            output.to_str().unwrap(),
+            "--profile",
+            "nexus",
+            "--mldsa-validators",
+        ];
+        let parsed = TestArgs::try_parse_from(args).unwrap();
+        assert!(parsed.generate.mldsa_validators);
+        let error = parsed
+            .generate
+            .run(&mut BufWriter::new(Vec::new()))
+            .unwrap_err();
+        assert!(error.to_string().contains("--mldsa-validators"));
+        assert!(!output.exists());
+        assert!(TestArgs::try_parse_from(args.into_iter().chain(["--ed25519-faucet"])).is_err());
     }
 
     #[test]

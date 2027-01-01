@@ -243,7 +243,7 @@ fn localnet_signed_topology_establishes_exact_bls_generation_zero() {
         .expect("signed BLS registrations are the sole genesis validator authority");
     let mut expected = peers
         .iter()
-        .map(|peer| (PeerId::new(peer.public_key.clone()), peer.bls_pop.clone()))
+        .map(|peer| (PeerId::new(peer.public_key.clone()), peer.consensus_pop.clone()))
         .collect::<Vec<_>>();
     expected.sort_by(|left, right| left.0.cmp(&right.0));
     assert_eq!(epoch.committee.len(), 4);
@@ -604,6 +604,46 @@ fn assert_signed_taira_election_ceiling(block: &iroha_data_model::block::SignedB
         }
     }
     assert_eq!(ceilings, [limit]);
+}
+
+#[test]
+fn generated_taira_mldsa_roster_authenticates_all_four_seats_before_seating() {
+    let temporary = crate::sora_network::localnet_test_helpers::private_tempdir().unwrap();
+    let output = temporary.path().join("network");
+    let options = canonical_taira_options(&output, "native-mldsa-committee");
+    generate_network_with_validators(
+        &options,
+        &mut BufWriter::new(Vec::new()),
+        Some(PUBLIC_TAIRA_CHAIN_ID),
+        None,
+        FaucetSigner::NetworkDefault,
+        None,
+        None,
+        Algorithm::MlDsa,
+    )
+    .expect("prepare ML-DSA-65 seats");
+    let signed = read_signed_genesis(&output.join("genesis.signed.nrt")).unwrap();
+    let voters =
+        iroha_core::sumeragi::schedule::genesis_validators(&iroha_genesis::GenesisBlock(signed))
+            .unwrap();
+    assert_eq!(voters.len(), 4);
+    let peers = build_validator_peers(
+        Algorithm::MlDsa,
+        4,
+        options.seed.as_deref().map(str::as_bytes),
+        options.base_api_port,
+        options.base_p2p_port,
+    )
+    .unwrap();
+    for peer in &peers {
+        assert_eq!(peer.public_key.algorithm(), Algorithm::MlDsa);
+        let proof = voters.get(&PeerId::new(peer.public_key.clone())).unwrap();
+        iroha_crypto::consensus_pop_verify(&peer.public_key, proof).unwrap();
+        assert_eq!(proof, &peer.consensus_pop);
+    }
+    let manifest = RawGenesisTransaction::from_path(output.join("genesis.json")).unwrap();
+    assert!(!crate::genesis::sccp::is_enabled(&manifest));
+    validate_localnet_crypto_policy(manifest, Algorithm::MlDsa).unwrap();
 }
 
 #[test]

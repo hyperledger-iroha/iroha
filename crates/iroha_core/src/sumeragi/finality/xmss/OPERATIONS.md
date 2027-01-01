@@ -18,8 +18,12 @@ The worker reconstructs upper levels from `public-cache.bin` against the
 verified genesis root and refuses a missing or inconsistent cache.
 The protected key seed never leaves the validator.
 
-Join exactly one row per signed ML-DSA seat, in the native committee order,
-and insert `sumeragi_xmss_v1` once with the NPoS threshold beacon. Omit sumeragi_pq_beacon. Independently
+Use `kagami genesis sign --xmss-roster "$public_rows"` with the usual signing
+arguments. Supply a compact JSON array of all four enrollment rows. Each
+object contains only `validator` followed by `xmss_key_hex`. The signer orders
+the credentials by native committee position, inserts `sumeragi_xmss_v1`
+once, and verifies that mapping in the signed bytes before publication.
+Select the NPoS threshold beacon and omit `sumeragi_pq_beacon`. Independently
 compare every local key with signed genesis before starting the validators.
 
 ## State and rollback

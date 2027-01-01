@@ -531,6 +531,13 @@ fn check_transition_support(
             self.added.get(id).or_else(|| self.published.definition(id))
         }
     }
+    if !super::catalog::single_rebind::preserves_poll_foundation(previous, &applied.selection)
+        .map_err(|reason| Error::InvariantViolation(reason.to_string().into()))?
+    {
+        return Err(Error::InvariantViolation(
+            "the signed threshold poll foundation must be preserved".into(),
+        ));
+    }
     super::catalog::ivm_c10::validate_transition(previous, &applied.selection)
         .map_err(|reason| Error::InvariantViolation(reason.into()))?;
     super::keyed_state::validate_transition_with_definitions(
