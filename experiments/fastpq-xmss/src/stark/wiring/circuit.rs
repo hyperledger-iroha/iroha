@@ -213,7 +213,7 @@ impl Circuit {
         }
     }
 
-    /// Padded votes use the actual zero input and Keccak(0) output.
+    /// Missing logical rows project to zero on both sides of the opening.
     pub(super) fn project(&self, states: [&[State]; 2]) -> Vec<F> {
         let mut p = vec![F::ZERO; self.width];
         for (i, v) in p[..LINEAR].iter_mut().enumerate() {

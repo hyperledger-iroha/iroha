@@ -2,7 +2,7 @@
 //! weight. Shared-path equations must cancel across votes, so they carry
 //! only the real-vote selector. Both selectors exclude the padded suffix.
 
-use super::{Circuit, F, GROUPS, LOCAL, STRIDE, State, decode, position};
+use super::{Circuit, F, LOCAL, Layout, State, decode};
 use fastpq_xmss_kernel::{Transcript, VerifierError};
 use fiat_shamir_prover::ProverState;
 use primitives::{
@@ -49,17 +49,22 @@ fn active_prefix(point: &[F], count: usize) -> F {
     below
 }
 
-fn rows(circuit: &Circuit, alpha: &[F], count: usize, x: &[State], y: &[State]) -> Vec<Vec<F>> {
-    let blocks = x.len() / STRIDE;
+fn rows(circuit: &Circuit, alpha: &[F], layout: &Layout, x: &[State], y: &[State]) -> Vec<Vec<F>> {
+    let count = layout.offsets[1];
     eq_table_serial(alpha)
         .into_par_iter()
         .enumerate()
         .map(|(v, weight)| {
-            // Real padding is still committed and has Keccak(0) output.
-            // The fourth group has no physical slots and projects to zero.
-            let mut p = if v < GROUPS * blocks {
+            let mut p = if v < count {
                 let gather = |states: &[State]| -> [State; LOCAL] {
-                    std::array::from_fn(|row| states[position(v, blocks, row)])
+                    std::array::from_fn(|row| {
+                        let run = layout.interval(row);
+                        if v < run.len() {
+                            states[run.start + v]
+                        } else {
+                            [0; 25]
+                        }
+                    })
                 };
                 circuit.project([&gather(x), &gather(y)])
             } else {
@@ -113,11 +118,11 @@ pub(super) fn prove(
     ps: &mut ProverState,
     circuit: &Circuit,
     alpha: &[F],
-    count: usize,
+    layout: &Layout,
     x: &[State],
     y: &[State],
 ) -> Vec<F> {
-    let mut rows = rows(circuit, alpha, count, x, y);
+    let mut rows = rows(circuit, alpha, layout, x, y);
     let mut point = Vec::with_capacity(alpha.len());
     while rows.len() > 1 {
         let width = rows[0].len();
