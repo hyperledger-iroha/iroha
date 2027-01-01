@@ -14,6 +14,10 @@ categories = ["cryptography"]
 [lints]
 workspace = true
 
+[features]
+# Expose the per-budget scratch rendezvous to dependent crates' unit tests.
+test-scratch-observation = []
+
 # Every entry below is already in the workspace lockfile; the crate adds no
 # external package. pasta_curves is a differential test oracle only and never
 # appears in this crate's public types.
