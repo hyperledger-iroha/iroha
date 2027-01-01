@@ -427,6 +427,7 @@ fn malformed_result_preimage_remains_terminal_storage_corruption() {
 #[test]
 fn stored_certificate_allocator_refusal_keeps_original_read_and_retries() {
     use crate::test_allocations::refuse_one_layout_during;
+    use iroha_sumeragi::types::Bitmap;
     let (block, source, crypto, root_scope) = fixture();
     let budget = AllocationBudget::new(1 << 25);
     let mut read = FixtureRead::new(
@@ -436,8 +437,10 @@ fn stored_certificate_allocator_refusal_keeps_original_read_and_retries() {
         crypto.clone(),
         root_scope,
     );
+    // The decoder reserves the exact signer bitmap of this committee.
+    let bitmap = Bitmap::new(source.config().committee.n());
     let (result, refused) =
-        refuse_one_layout_during(std::alloc::Layout::array::<u8>(8).unwrap(), || {
+        refuse_one_layout_during(std::alloc::Layout::for_value(bitmap.as_bytes()), || {
             read.poll(&budget)
         });
     assert!(
