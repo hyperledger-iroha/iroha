@@ -2875,6 +2875,11 @@ pub mod sumeragi {
         "bridge.finality_interval.read",
         "/v1/bridge/finality/interval/{from}/{to}",
     );
+    /// Read a precomputed auxiliary proof for an inclusive interval of committed votes.
+    pub const XMSS_PROOF: RouteDescriptor = public_get(
+        "sumeragi.xmss_proof.read",
+        "/v1/sumeragi/xmss/{first}/{last}",
+    );
     /// Read a challenge-bound node-signed durable-tip finality attestation.
     pub const BRIDGE_FINALITY_ATTESTATION: RouteDescriptor = public_get(
         "bridge.finality_attestation.read",
@@ -2918,6 +2923,7 @@ pub mod sumeragi {
         PRIVATE_ROOT_ANCHOR,
         BRIDGE_FINALITY,
         BRIDGE_FINALITY_INTERVAL,
+        XMSS_PROOF,
         BRIDGE_FINALITY_ATTESTATION,
         BRIDGE_FINALITY_ATTESTATION_LATEST,
         BRIDGE_FINALITY_BUNDLE,

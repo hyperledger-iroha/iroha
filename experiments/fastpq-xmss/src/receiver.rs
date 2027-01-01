@@ -20,6 +20,12 @@ mod stark;
 use lean_xmss::{LeanXmssPublicKey as Key, Message, PUB_KEY_SIZE};
 use primitives::hash::shake256;
 
+#[cfg(feature = "prover")]
+pub use lean_xmss::{
+    LeanXmssExpandedSecretKey as ValidatorKey, LeanXmssSignature as AttestationSignature, SIG_SIZE,
+    sign as sign_at_index, verify as verify_at_index,
+};
+
 /// The development relation supports at most 21 signatures per QC.
 pub const MAX_SEATS: usize = 31;
 /// Maximum consecutive QCs in an independently verified batch.

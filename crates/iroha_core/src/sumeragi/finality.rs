@@ -8,6 +8,7 @@ pub(crate) use cursor::NativeGenesisExecutionV1;
 mod interval;
 mod interval_budget;
 pub mod pq;
+pub mod xmss;
 mod profile;
 pub use profile::native_finality_frame_budget_bytes;
 mod proof_destination;
