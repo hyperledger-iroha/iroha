@@ -608,7 +608,8 @@ jobs:
     runs-on: ubuntu-24.04
     # The longest Deploy test retains 64 genuine expiry intervals. Keep it
     # independent of the other node builds and allow its full campaign budget.
-    timeout-minutes: ${{ startsWith(matrix.lane, 'node') && 360 || 240 }}
+    # The Kagemusha proof suite was still passing tests at the four-hour cutoff.
+    timeout-minutes: ${{ startsWith(matrix.lane, 'node') && 360 || matrix.lane == 'execution-kagemusha' && 300 || 240 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.rust_changes.outputs.swap_matrix) }}

@@ -5,6 +5,30 @@ use crate::{session, source::SourceId};
 
 const MIXED_DEPTH: u32 = 32_768;
 
+#[test]
+fn clone_children_preserve_pending_siblings_and_the_traversal_buffer() {
+    let mut values = vec![
+        CloneValue::Type(TypeExpr::Path("pending".into())),
+        CloneValue::Expr(Expr::String("first".into())),
+        CloneValue::Expr(Expr::String("second".into())),
+    ];
+    let storage = values.as_ptr();
+    let suffix = values[1..].as_ptr();
+    assert!(take_clone_children(&mut values, 0).next().is_none());
+    let children = take_clone_children(&mut values, 2);
+    assert_eq!(children.as_slice().as_ptr(), suffix);
+    let expressions = children.map(CloneValue::into_expr).collect::<Vec<_>>();
+    assert_eq!(
+        expressions,
+        [Expr::String("first".into()), Expr::String("second".into())]
+    );
+    assert_eq!(values.as_ptr(), storage);
+    assert_eq!(
+        values.pop().unwrap().into_type(),
+        TypeExpr::Path("pending".into())
+    );
+}
+
 fn source(index: u32) -> SourceRange {
     SourceRange::new(SourceId(7), TextRange::new(index * 2, index * 2 + 1))
 }
@@ -112,7 +136,7 @@ fn change_mixed_leaf(mut ty: &mut TypeExpr) {
 #[test]
 fn mixed_type_clone_and_equality_preserve_provenance_without_workers() {
     let original = mixed_type(MIXED_DEPTH);
-    session::reset_compiler_worker_spawn_count();
+    session::reset_compiler_worker_handoff_count();
     let mut cloned = original.clone();
     let equal = original == cloned;
     let independent = mixed_leaf(&original).as_ptr() != mixed_leaf(&cloned).as_ptr();
@@ -127,13 +151,13 @@ fn mixed_type_clone_and_equality_preserve_provenance_without_workers() {
     assert!(changed, "deep type differences must affect equality");
     assert!(original_retained);
     assert!(clone_changed);
-    assert_eq!(session::compiler_worker_spawn_count(), 0);
+    assert_eq!(session::compiler_worker_handoff_count(), 0);
 }
 
 #[test]
 fn mixed_expression_and_statement_roots_use_the_same_work_list() {
     let expression = expression_with_type(mixed_type(MIXED_DEPTH), MIXED_DEPTH);
-    session::reset_compiler_worker_spawn_count();
+    session::reset_compiler_worker_handoff_count();
     let cloned_expression = expression.clone();
     let expressions_equal = expression == cloned_expression;
     drop_expression_iterative(cloned_expression);
@@ -148,7 +172,7 @@ fn mixed_expression_and_statement_roots_use_the_same_work_list() {
         tail: None,
     });
     assert!(statements_equal);
-    assert_eq!(session::compiler_worker_spawn_count(), 0);
+    assert_eq!(session::compiler_worker_handoff_count(), 0);
 }
 
 #[test]
@@ -220,7 +244,7 @@ fn parsed_capacity_expressions_clone_on_the_caller_stack() {
     let source =
         format!("seiyaku Mixed {{ hajimari() {{ let List<int, {capacity}> value = []; }} }}");
     let parsed = crate::parser::parse(&source).expect("parse mixed capacity and typed-let owners");
-    session::reset_compiler_worker_spawn_count();
+    session::reset_compiler_worker_handoff_count();
     let cloned = parsed.clone();
     let equal = parsed == cloned;
     drop_program_iterative(cloned);
@@ -229,5 +253,5 @@ fn parsed_capacity_expressions_clone_on_the_caller_stack() {
         equal,
         "parsed mixed-capacity AST identity must be preserved"
     );
-    assert_eq!(session::compiler_worker_spawn_count(), 0);
+    assert_eq!(session::compiler_worker_handoff_count(), 0);
 }

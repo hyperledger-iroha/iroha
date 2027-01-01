@@ -1289,9 +1289,9 @@ fn parsed_source_cache_drops_boundary_ast_on_a_small_caller() {
         .name("kotodama-small-cache-owner".to_owned())
         .stack_size(128 * 1024)
         .spawn(move || {
-            crate::session::reset_compiler_worker_spawn_count();
+            crate::session::reset_compiler_worker_handoff_count();
             drop(cache);
-            assert_eq!(crate::session::compiler_worker_spawn_count(), 0);
+            assert_eq!(crate::session::compiler_worker_handoff_count(), 0);
         })
         .expect("spawn small cache owner")
         .join()

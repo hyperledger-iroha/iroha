@@ -11098,13 +11098,21 @@ fn anonymous_ballot_tags_hash_records_the_anonymous_tables_keep() {
     // Core's SIMD feature forwards arithmetic acceleration only. Its tests
     // separately add the fixed-tape fixtures with the PARL/TEST/* tags above.
     let manifest = source("crates/iroha_core/Cargo.toml");
+    let simd = r#"simd = [
+  "iroha_primitives/simd-accel",
+  "iroha_core_privacy/simd",
+  "iroha_parliament_ballot/accel",
+]"#;
+    let (before, after) = manifest
+        .split_once(simd)
+        .expect("review Core's SIMD dependencies");
     assert_eq!(
-        manifest
+        before
             .lines()
+            .chain(after.lines())
             .filter(|line| line.contains("iroha_parliament_ballot"))
             .collect::<Vec<_>>(),
         [
-            r#"simd = ["iroha_primitives/simd-accel", "iroha_core_privacy/simd", "iroha_parliament_ballot/accel"]"#,
             "iroha_parliament_ballot = { workspace = true }",
             "iroha_parliament_ballot = { workspace = true, features = [\"test-fixtures\"] }",
         ],
@@ -11152,9 +11160,15 @@ fn anonymous_ballot_tags_hash_records_the_anonymous_tables_keep() {
     // proof results only for identical frames and contexts. Neither the pool nor its
     // admission test fixture owns a State table or contributes a World commitment.
     // The codec refusal adapter borrows the original local cause through typed ballot errors.
+    // Application polls use the existing smart_contract_state table. The queue
+    // prechecks their envelopes before admission without storing a second board.
     assert_eq!(
         node_uses,
         [
+            (
+                "crates/iroha_core/src/governance/application_poll.rs",
+                "use iroha_parliament_ballot::{"
+            ),
             (
                 "crates/iroha_core/src/governance/parliament_anonymous.rs",
                 "use iroha_parliament_ballot::board::{BoardErrorV1, RegistrationLedgerErrorV1, SealErrorV1};"
@@ -11182,6 +11196,10 @@ fn anonymous_ballot_tags_hash_records_the_anonymous_tables_keep() {
             (
                 "crates/iroha_core/src/queue/anonymous_ballots.rs",
                 "use iroha_parliament_ballot::{"
+            ),
+            (
+                "crates/iroha_core/src/queue/anonymous_ballots.rs",
+                "use iroha_parliament_ballot::application::{Error as Verification, precheck};"
             ),
             (
                 "crates/iroha_core/src/queue/anonymous_ballots/verifier.rs",

@@ -187,8 +187,14 @@ pub fn is_reserved_source_declaration(name: &str, is_function: bool) -> bool {
 /// The set is derived from the builtin registry, so a declaration can never
 /// shadow the namespace of a nominal value the compiler folds.
 pub fn is_compile_time_nominal_type(name: &str) -> bool {
-    Builtin::all()
-        .any(|builtin| builtin.is_compile_time_nominal() && builtin.signature().return_type == name)
+    static NOMINAL_TYPES: std::sync::LazyLock<std::collections::BTreeSet<&'static str>> =
+        std::sync::LazyLock::new(|| {
+            Builtin::all()
+                .filter(|builtin| builtin.is_compile_time_nominal())
+                .map(|builtin| builtin.signature().return_type)
+                .collect()
+        });
+    NOMINAL_TYPES.contains(name)
 }
 /// Return whether a declared source type collides with an active or retired
 /// compiler-owned type spelling.
@@ -224,6 +230,18 @@ mod tests {
         ] {
             assert!(!is_reserved_source_declaration(name, true), "{name}");
         }
+    }
+
+    #[test]
+    fn nominal_type_index_matches_the_complete_builtin_registry() {
+        for builtin in Builtin::all() {
+            let name = builtin.signature().return_type;
+            let expected = Builtin::all().any(|candidate| {
+                candidate.is_compile_time_nominal() && candidate.signature().return_type == name
+            });
+            assert_eq!(is_compile_time_nominal_type(name), expected, "{name}");
+        }
+        assert!(!is_compile_time_nominal_type("NoSuchNominalType"));
     }
 
     #[test]

@@ -27,7 +27,7 @@ def test_pr_node_build_reclaims_only_hosted_linux_tools_before_cache_restore():
     steps = re.split(r"(?m)^      - ", job)[1:]
     (reserve,) = (step for step in steps if "sudo rm" in step)
     assert "if: matrix.lane == 'node'" in reserve
-    assert "timeout-minutes: ${{ startsWith(matrix.lane, 'node') && 360 || 240 }}" in job
+    assert "timeout-minutes: ${{ startsWith(matrix.lane, 'node') && 360 || matrix.lane == 'execution-kagemusha' && 300 || 240 }}" in job
     assert workflow.count('--deploy-slice "${{ matrix.deploy_slice }}"') == 1
     assert '--checks clippy,build,test,doc\n          --deploy-slice "${{ matrix.deploy_slice }}"' in job
     assert "RUNNER_ENVIRONMENT: ${{ runner.environment }}" in reserve

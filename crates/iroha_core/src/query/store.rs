@@ -1477,11 +1477,14 @@ mod tests {
             .unwrap()
             .continue_cursor
             .unwrap();
+        let expired_at = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .expect("test clock can represent the previous millisecond");
         store
             .queries
             .get_mut(&cursor.query)
             .unwrap()
-            .last_access_time = Instant::now() - Duration::from_millis(1);
+            .last_access_time = expired_at;
         let worker = Arc::clone(&store).spawn_pruning_task();
         tokio::time::timeout(Duration::from_secs(5), async {
             while store.query_slots.load(Ordering::Acquire) != 0 {
