@@ -1133,6 +1133,8 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
     // The handler resolves the same binding during advert admission and placement reconciliation.
     let inrou_advert: InstructionHandler =
         dispatch_instruction::<iroha_data_model::isi::soracloud::AdvertiseSoracloudInrouHost>;
+    // The account variant resolves this same owner before interpreting the enrollment key.
+    let application_poll: InstructionHandler = dispatch_instruction::<SetKeyValueBox>;
     let citizen_referenda: InstructionHandler = dispatch_citizen_referenda;
     let unclassified_pool: InstructionHandler = private_settlement::refuse_unclassified_pool;
     let native_game_import: InstructionHandler =
@@ -1199,6 +1201,10 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
                 crate::runtime::catalog::additions::STAKING_COMMISSION.rebinds[0],
                 validator,
             )]),
+        ),
+        (
+            crate::runtime::catalog::additions::APPLICATION_POLLS.module,
+            std::collections::BTreeMap::from([(SetKeyValueBox::WIRE_ID, application_poll)]),
         ),
         (
             crate::runtime::catalog::additions::INROU_WATERMARKS.module,

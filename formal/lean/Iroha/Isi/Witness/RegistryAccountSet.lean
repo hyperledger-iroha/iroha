@@ -1,9 +1,8 @@
 import Iroha.Isi.Witness.RegistryBase
 import Iroha.Isi.Registry.MetadataAccountSet
 
-/-! Success witness of account metadata setting through the retail-aware handler: an ordinary
-key (not the retail enrollment key) written by the account itself. The retail tables are inert on
-this path and are given neutral values. -/
+/-! An ordinary account metadata write and a governed poll registration. Both use the
+account itself as authority and leave the retail tables untouched. -/
 
 namespace Iroha.Isi.Witness.Registry
 open Iroha Iroha.Isi.Registry.Metadata Iroha.Isi.Registry.Metadata.Retail
@@ -21,11 +20,28 @@ def retailTables : Tables :=
    ⟨none, fun _ => false, fun _ => 0⟩⟩
 
 def retailAcctWorld : World Retail.State :=
-  ⟨aliceLedger, emptyAuthz, ⟨⟨⟨5, 3, none⟩, fun _ _ => none⟩, retailTables⟩⟩
+  ⟨aliceLedger, emptyAuthz, ⟨⟨⟨5, 3, none⟩, fun _ _ => none⟩, retailTables, ApplicationPoll.inactive⟩⟩
 
 theorem set_account_key_succeeds :
     (Retail.exec alice alice "memo" "\"new\"").succeeds retailAcctWorld = true := by decide +kernel
 
 witness "iroha.set_key_value" / "Account" := set_account_key_succeeds
+
+/-- One decoded registration with opening time 1, closing time 2 and commitment 1.
+The codec projects its session digest to 7. -/
+private def registration : String :=
+  "\"" ++ String.ofList (List.replicate 128 '0') ++ "00000000000000010000000000000002" ++
+    String.ofList (List.replicate 255 '0') ++ "1\""
+
+private def pollWorld : World Retail.State :=
+  {retailAcctWorld with fam := {retailAcctWorld.fam with polls :=
+    ⟨true, true, fun v => if v == registration then some ⟨7, 1, 2, 1⟩ else none,
+     (·.id), fun _ => true, fun _ => .absent⟩}}
+
+/-- A first registration succeeds and replay of the same registration fails. -/
+theorem poll_registration_once :
+    let register := Retail.exec alice alice ApplicationPoll.enrollment registration
+    register.succeeds pollWorld = true ∧ (register *> register).succeeds pollWorld = false := by
+  decide +kernel
 
 end Iroha.Isi.Witness.Registry

@@ -38,10 +38,8 @@ impl<R: Read> MapStream<R> {
 
     fn finish(mut self) -> Result<(), Error> {
         let _layout = core::DecodeFlagsGuard::enter(self.flags);
-        while self.remaining != 0 {
-            self.reader.read_map_field(self.flags, &mut self.key)?;
-            self.reader.read_map_field(self.flags, &mut self.value)?;
-            self.remaining -= 1;
+        if self.remaining != 0 {
+            self.reader.drain_map_entries(self.flags, self.remaining)?;
         }
         self.reader.verify_frame()
     }

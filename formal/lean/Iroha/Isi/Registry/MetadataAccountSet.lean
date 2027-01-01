@@ -1,15 +1,47 @@
 import Iroha.Isi.Registry.MetadataEnrollment
 
-/-! Boxed account metadata, including native retail enrollment. The combined step relation uses
-one shared account table for ordinary writes and removals. -/
+/-! Boxed account metadata, retail enrollment and governed application poll registration.
+The combined step relation uses one shared account table for ordinary writes and removals. -/
 namespace Iroha.Isi.Registry.Metadata.Retail
+
+/-- Even a delegate allowed to modify metadata cannot enroll another signer. A successful
+registration updates only the named poll, leaving metadata and retail enrollment untouched. -/
+theorem application_enrollment (a d v) {w w' : World State}
+    (active : w.fam.polls.selected = true)
+    (h : (exec a d ApplicationPoll.enrollment v).run w = .ok ((),w')) :
+    a = d ∧ w.fam.polls.installed = true ∧
+    ∃ id b, ApplicationPoll.prepare w.fam.polls w.fam.retail.time d v = some (id,b) ∧
+      w' = {w with fam := {w.fam with polls := {w.fam.polls with
+        boards := put w.fam.polls.boards id (.value b)}}} := by
+  obtain ⟨g, rfl⟩ := (ok_iff _ _ _ _ _ _).1 h
+  have distinct : ApplicationPoll.enrollment ≠ Account.enrollment := by decide
+  have self := g (a == d, .policy) (by simp [guards, distinct, active])
+  have installed := g (w.fam.polls.installed, .policy) (by simp [guards, distinct, active])
+  have prepared := g ((ApplicationPoll.prepare w.fam.polls w.fam.retail.time d v).isSome, .policy)
+    (by simp [guards, distinct, active])
+  refine ⟨by simpa using self, installed, ?_⟩
+  cases hp : ApplicationPoll.prepare w.fam.polls w.fam.retail.time d v with
+  | none => simp [hp] at prepared
+  | some p =>
+    rcases p with ⟨id,b⟩
+    exact ⟨id,b,rfl, by simp [successor, distinct, active, ApplicationPoll.install, hp]⟩
+
+/-- An inactive selection leaves the application key on the ordinary metadata path. -/
+theorem inactive_application_key (a d v) (w w' : World State) (inactive : w.fam.polls.selected = false) :
+    (exec a d ApplicationPoll.enrollment v).run w = .ok ((),w') ↔
+    (∀ g ∈ Account.ordinaryGuards (project w) a d ApplicationPoll.enrollment (some v), g.1 = true) ∧
+    w' = {w with fam := {w.fam with base := Account.after w.fam.base d ApplicationPoll.enrollment (some v)}} := by
+  have distinct : ApplicationPoll.enrollment ≠ Account.enrollment := by decide
+  rw [ok_iff]
+  simp [guards, successor, distinct, inactive]
 
 theorem preserves_record (a d k v) {w w' : World State}
     (h : (exec a d k v).run w = .ok ((),w')) (key : Nat) (r : Record)
     (old : w.fam.retail.records key = .value r) : w'.fam.retail.records key = .value r := by
   obtain ⟨_, rfl⟩ := (ok_iff _ _ _ _ _ _).1 h
   by_cases ordinary : k ≠ Account.enrollment
-  · simpa [successor, ordinary] using old
+  · rw [successor, if_neg ordinary]
+    split <;> exact old
   have same : k = Account.enrollment := Classical.byContradiction ordinary
   subst k
   by_cases hit : key = w.fam.retail.codec.accountDigest d
@@ -128,24 +160,26 @@ def erase (a d : AccountId) (k : String) : Prog State Unit :=
   update (fun w => Account.ordinaryGuards (project w) a d k none)
     (fun w => {w.fam with base := Account.after w.fam.base d k none})
 
-/-- The removal step is exactly the projected registered removal with the retail tables framed. -/
+/-- The projected removal leaves both native enrollment tables untouched. -/
 theorem erase_eq (a d k) (w w' : World State) : (erase a d k).run w = .ok ((),w') ↔
-    (Account.remove a d k).run (project w) = .ok ((),project w') ∧ w'.fam.retail = w.fam.retail := by
+    (Account.remove a d k).run (project w) = .ok ((),project w') ∧
+    w'.fam.retail = w.fam.retail ∧ w'.fam.polls = w.fam.polls := by
   rw [Account.remove_ok]
   unfold erase
   rw [update_ok]
   constructor
   · rintro ⟨g, rfl⟩
-    exact ⟨⟨g,rfl⟩,rfl⟩
-  · rintro ⟨⟨g,hp⟩,hr⟩
+    exact ⟨⟨g,rfl⟩,rfl,rfl⟩
+  · rintro ⟨⟨g,hp⟩,hr,hb⟩
     refine ⟨g,?_⟩
     cases w with | mk l z s =>
       cases w' with | mk l' z' s' =>
-        cases s with | mk b t =>
-          cases s' with | mk b' t' =>
+        cases s with | mk b t p =>
+          cases s' with | mk b' t' p' =>
             simp only [project, World.mk.injEq] at hp
             obtain ⟨rfl,rfl,rfl⟩ := hp
             cases hr
+            cases hb
             rfl
 
 inductive Step : World State → World State → Prop
@@ -161,10 +195,25 @@ theorem reachable_records {w w' : World State} (h : Reach Step w w') (key : Nat)
   | next _ hs ih =>
     cases hs with
     | set a d k v ex => exact preserves_record a d k v ex key r ih
-    | remove a d k ex => simpa [((erase_eq _ _ _ _ _).1 ex).2] using ih
+    | remove a d k ex => simpa [((erase_eq _ _ _ _ _).1 ex).2.1] using ih
 
 isi "iroha.set_key_value" / "Account" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/account.rs::impl Execute for SetKeyValue<Account>",
+    "crates/iroha_core/src/governance/application_poll.rs::pub(crate) const ENROLL:",
+    "crates/iroha_core/src/governance/application_poll.rs::const PREFIX:",
+    "crates/iroha_core/src/governance/application_poll.rs::const LIMIT:",
+    "crates/iroha_core/src/governance/application_poll.rs::const MAX_STORED_POLL_BYTES:",
+    "crates/iroha_core/src/governance/application_poll.rs::pub(crate) fn selected(",
+    "crates/iroha_core/src/runtime/catalog/single_rebind.rs::pub fn application_polls_enabled(",
+    "crates/iroha_core/src/governance/application_poll.rs::fn available(",
+    "crates/iroha_core/src/tx.rs::pub(crate) fn anonymous_ballot_entrypoint_installed(",
+    "crates/iroha_core/src/runtime.rs::pub(crate) fn parliament_anonymous_installed(",
+    "crates/iroha_core/src/governance/application_poll.rs::fn key(",
+    "crates/iroha_core/src/governance/application_poll.rs::fn decode(",
+    "crates/iroha_core/src/governance/application_poll.rs::fn encode(",
+    "crates/iroha_core/src/governance/application_poll.rs::fn register(",
+    "crates/iroha_core/src/governance/application_poll.rs::fn registration(",
+    "crates/iroha_core/src/governance/application_poll.rs::pub(crate) fn enroll(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn validate_initial_native_instruction_authority(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn can_modify_account_metadata(",
     "crates/iroha_core/src/executor.rs::fn execute_initial_instruction(",
@@ -213,6 +262,7 @@ isi "iroha.set_key_value" / "Account" where
   effects := [within]
   authority := [authority]
   invariant := [preserves_record, already_enrolled]
-  property := [first_enrollment, wrong_issuer_refused, issuer_token_enrolls]
+  property := [first_enrollment, wrong_issuer_refused, issuer_token_enrolls,
+    application_enrollment, inactive_application_key]
 
 end Iroha.Isi.Registry.Metadata.Retail

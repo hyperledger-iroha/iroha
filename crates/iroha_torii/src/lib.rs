@@ -30410,6 +30410,67 @@ fn anonymous_family_projection_response(bytes: Vec<u8>) -> Response {
     response
 }
 
+/// Return a complete, height-bound poll. There is no lookup by voter or nullifier.
+#[cfg(feature = "app_api")]
+async fn handler_gov_application_poll_read(
+    State(app): State<SharedAppState>,
+    headers: axum::http::HeaderMap,
+    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    AxPath(session): AxPath<String>,
+) -> Result<Response, Error> {
+    use iroha_core::state::StateReadOnly as _;
+    check_access(
+        &app,
+        &headers,
+        Some(remote.ip()),
+        "v1/gov/anonymous-ballots/polls/{session}",
+    )
+    .await?;
+    let mut id = [0; 32];
+    if session.len() != 64
+        || session.bytes().any(|b| b.is_ascii_uppercase())
+        || hex::decode_to_slice(&session, &mut id).is_err()
+    {
+        return Err(crate::routing::conversion_error(
+            "expected a 32-byte lowercase hexadecimal poll session".to_owned(),
+        ));
+    }
+    let unavailable = || {
+        Error::Query(iroha_data_model::ValidationFail::InternalError(
+            "application poll state unavailable".into(),
+        ))
+    };
+    let permit = Arc::clone(&app.anonymous_ballot_ingress_inflight)
+        .try_acquire_owned()
+        .map_err(|_| Error::ProofRateLimited {
+            endpoint: "gov/anonymous-ballots/polls",
+            retry_after_secs: 1,
+        })?;
+    let worker = panic_recovery::spawn_blocking_recoverable(move || {
+        let _permit = permit;
+        let view = app.state.query_view();
+        let now = view
+            .authenticated_query_ledger_time_ms()
+            .ok_or_else(unavailable)?;
+        let value = iroha_core::governance::application_poll::project(
+            view.world(),
+            id,
+            now,
+            view.height() as u64,
+        )
+        .map_err(|_| unavailable())?;
+        let mut response = JsonBody(value).into_response();
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+        Ok(response)
+    });
+    panic_recovery::join_recoverable(worker)
+        .await
+        .map_err(|_| unavailable())?
+}
+
 /// GET `/v1/gov/anonymous-ballots/boards/{scope}` — the public board of one ballot scope
 /// (`gov::handle_gov_anonymous_ballot_board_read`).
 #[cfg(feature = "app_api")]
@@ -40732,6 +40793,7 @@ impl Torii {
                 GOV_ANONYMOUS_PARLIAMENT_TRANSITION_DRAFT => canonical_account_post(gov::anonymous_drafts::transition, app_state, runtime_governance_body_limit);
                 GOV_ANONYMOUS_PARLIAMENT_CREDENTIAL_DRAFT => canonical_account_post(gov::anonymous_drafts::credential, app_state, runtime_governance_body_limit);
                 GOV_ANONYMOUS_BALLOT_SUBMIT => limited_unauthenticated_post(handler_gov_anonymous_ballot_submit, anonymous_ballot_body_limit);
+                GOV_ANONYMOUS_BALLOT_POLL_READ => public_get(handler_gov_application_poll_read);
                 GOV_ANONYMOUS_BALLOT_BOARD_READ => public_get(handler_gov_anonymous_ballot_board_read);
                 GOV_ANONYMOUS_BALLOT_ATTEMPT_READ => public_get(handler_gov_anonymous_parliament_attempt_read);
                 VALIDATION_FEE_CURRENT_POLICY_PROOF => canonical_account_post(validation_fee_api::handler_current_policy_proof, app_state, runtime_governance_body_limit);

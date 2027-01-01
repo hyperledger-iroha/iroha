@@ -2,8 +2,8 @@
 //!
 //! The predecessor is the baseline with Parliament activated at 2291 and account
 //! signing keys at 3720, optionally followed by separately governed restricted-read
-//! delegation and keyless citizen referenda. On Taira 2536 the certified SoraFS
-//! repair can follow keyless referenda and precede delegation. Its two timed-OVN
+//! delegation, keyless citizen referenda and application polls. On Taira 2536 the
+//! certified SoraFS repair follows keyless referenda before delegation or polls. Its two timed-OVN
 //! interfaces closed at 2291.
 //! Ironwood replaces both event grammars. The new interfaces must therefore be
 //! closed at the same boundary that first installs them. The repair certificate
@@ -12,8 +12,8 @@
 use super::*;
 use crate::runtime::catalog::{
     additions::{
-        ACCOUNT_SIGNING_KEYS, Addition, CITIZEN_REFERENDA_KEYLESS, PARLIAMENT_ANONYMOUS,
-        RESTRICTED_DATASPACE_READ, SORAFS_REPAIR,
+        ACCOUNT_SIGNING_KEYS, APPLICATION_POLLS, Addition, CITIZEN_REFERENDA_KEYLESS,
+        PARLIAMENT_ANONYMOUS, RESTRICTED_DATASPACE_READ, SORAFS_REPAIR,
     },
     parliament_runtime_enactment::{TIMED_OVN_ADMISSION_WIRE_IDS, require_production_support},
 };
@@ -46,13 +46,14 @@ fn check_closures(selection: &RootSelectionV1, height: u64) -> Result<(), Catalo
     Ok(())
 }
 
-/// Replay just the two reviewed optional additions, never an arbitrary set of active modules.
-/// They commute and neither changes a restriction height. The identity check below compares
+/// Replay only the reviewed optional additions, never an arbitrary set of active modules.
+/// They commute and preserve restriction heights. The identity check below compares
 /// the whole root, including every storage owner, service, restriction and binding.
 #[derive(Clone, Copy)]
 pub(super) struct Additions {
     reads: bool,
     referenda: bool,
+    polls: bool,
 }
 
 impl Additions {
@@ -61,6 +62,7 @@ impl Additions {
             .then_some(RESTRICTED_DATASPACE_READ)
             .into_iter()
             .chain(self.referenda.then_some(CITIZEN_REFERENDA_KEYLESS))
+            .chain(self.polls.then_some(APPLICATION_POLLS))
     }
 }
 
@@ -147,6 +149,7 @@ pub(super) fn additions(
         return Ok(Some(Additions {
             reads: false,
             referenda: false,
+            polls: false,
         }));
     }
     let owns = |wire: &str, module: &str| {
@@ -156,6 +159,7 @@ pub(super) fn additions(
     };
     let additions = Additions {
         reads: owns("iroha.grant", RESTRICTED_DATASPACE_READ.module),
+        polls: owns(APPLICATION_POLLS.rebinds[0], APPLICATION_POLLS.module),
         referenda: owns(
             "iroha.governance.citizen_referendum.create.v1",
             CITIZEN_REFERENDA_KEYLESS.module,
@@ -169,7 +173,7 @@ pub(super) fn additions(
     {
         return Ok(None);
     }
-    if (!additions.reads && !additions.referenda)
+    if (!additions.reads && !additions.referenda && !additions.polls)
         || !owns(
             "iroha.account.signing_key.set.v1",
             ACCOUNT_SIGNING_KEYS.module,
@@ -200,7 +204,9 @@ pub(super) fn additions(
             repaired,
             additions
                 .reads
-                .then_some((RESTRICTED_DATASPACE_READ, height)),
+                .then_some((RESTRICTED_DATASPACE_READ, height))
+                .into_iter()
+                .chain(additions.polls.then_some((APPLICATION_POLLS, height))),
         )?
     } else {
         compose(

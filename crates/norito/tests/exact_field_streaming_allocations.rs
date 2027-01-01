@@ -87,6 +87,64 @@ fn single_allocation_block(encode: impl Fn() -> Vec<u8>) -> Vec<u8> {
 }
 
 #[test]
+fn finishing_unread_large_fields_uses_no_heap_scratch() {
+    use norito::{StreamMapIter, StreamSeqIter, to_bytes};
+    use std::io::Cursor;
+
+    let data = vec![0xa5_u8; 1024 * 1024 + 1];
+    let seq = to_bytes(&vec![vec![1_u8], data.clone()]).unwrap();
+    let map = to_bytes(&BTreeMap::from([(1_u8, vec![2_u8]), (3, data)])).unwrap();
+    let mut seq = StreamSeqIter::<Vec<u8>>::new(Cursor::new(seq)).unwrap();
+    let mut map = StreamMapIter::<u8, Vec<u8>>::new_btree(Cursor::new(map)).unwrap();
+    assert_eq!(seq.next().unwrap().unwrap(), [1]);
+    assert_eq!(map.next().unwrap().unwrap(), (1, vec![2]));
+    assert_eq!(allocations_during(|| seq.finish().unwrap()), 0);
+    assert_eq!(allocations_during(|| map.finish().unwrap()), 0);
+}
+
+#[test]
+fn stream_map_and_byte_vector_reserve_exact_storage_or_report_refusal() {
+    use norito::{StreamMapIter, stream_vec_collect_from_reader, to_bytes};
+    use std::io::Cursor;
+
+    let frame = to_bytes(&BTreeMap::from([(1_u8, 2_u32)])).unwrap();
+    let open = || StreamMapIter::<u8, u32>::new_btree(Cursor::new(frame.clone())).unwrap();
+    let mut iter = open();
+    REQUESTED_ALLOCATION_BYTES.set(0);
+    let calls = allocations_during(|| assert_eq!(iter.next().unwrap().unwrap(), (1, 2)));
+    assert_eq!(calls, 2);
+    assert_eq!(REQUESTED_ALLOCATION_BYTES.get(), 5);
+
+    let mut iter = open();
+    let size = REFUSE_SIZE.replace(4);
+    let matches = MATCHES_BEFORE_REFUSAL.replace(0);
+    let result = iter.next();
+    REFUSE_SIZE.set(size);
+    MATCHES_BEFORE_REFUSAL.set(matches);
+    assert!(matches!(
+        result,
+        Some(Err(Error::AllocationFailed { bytes: 4 }))
+    ));
+    assert!(iter.next().is_none());
+    assert!(matches!(iter.finish(), Err(Error::LengthMismatch)));
+
+    for n in [3, 64 * 1024 + 1] {
+        let data = vec![42_u8; n];
+        let frame = to_bytes(&data).unwrap();
+        let read = || stream_vec_collect_from_reader::<_, u8>(frame.as_slice());
+        let bytes = read().unwrap();
+        assert_eq!(bytes, data);
+        assert_eq!(bytes.capacity(), n);
+        let size = REFUSE_SIZE.replace(n);
+        let matches = MATCHES_BEFORE_REFUSAL.replace(0);
+        let result = read();
+        REFUSE_SIZE.set(size);
+        MATCHES_BEFORE_REFUSAL.set(matches);
+        assert!(matches!(result, Err(Error::AllocationFailed { bytes }) if bytes == n as u64));
+    }
+}
+
+#[test]
 fn ncb_materialization_rejects_expansion_before_allocating_and_reports_allocator_refusal() {
     use norito::{DecodeLimits, columnar::*, with_decode_limits};
 
@@ -116,6 +174,268 @@ fn ncb_materialization_rejects_expansion_before_allocating_and_reports_allocator
         MATCHES_BEFORE_REFUSAL.set(matches);
         assert!(
             matches!(result, Err(Error::AllocationFailed { bytes: demand }) if demand == bytes as u64)
+        );
+    }
+}
+
+fn assert_exact_destination<T>(size_bytes: usize, decode: impl Fn() -> Result<T, Error>) {
+    REQUESTED_ALLOCATION_BYTES.set(0);
+    let calls = allocations_during(|| drop(decode().unwrap()));
+    assert_eq!(calls, usize::from(size_bytes != 0));
+    assert_eq!(REQUESTED_ALLOCATION_BYTES.get(), size_bytes);
+    if size_bytes != 0 {
+        let size = REFUSE_SIZE.replace(size_bytes);
+        let matches = MATCHES_BEFORE_REFUSAL.replace(0);
+        let result = decode();
+        REFUSE_SIZE.set(size);
+        MATCHES_BEFORE_REFUSAL.set(matches);
+        assert!(
+            matches!(result, Err(Error::AllocationFailed { bytes }) if bytes == size_bytes as u64)
+        );
+    }
+}
+
+#[test]
+fn short_byte_collections_request_only_the_admitted_destination() {
+    use norito::core::{
+        DecodeFromSlice, WireLayout, WireLayoutGuard, decode_element_sequence_from_slice_serial,
+    };
+    use std::collections::{BinaryHeap, VecDeque};
+
+    for count in 0..=8 {
+        let mut raw = vec![count as u8];
+        raw.resize(count + 1, 42);
+        let _dense = WireLayoutGuard::enter(WireLayout::Dense);
+        assert_exact_destination(count, || Vec::<u8>::decode_from_slice(&raw));
+        assert_exact_destination(count, || VecDeque::<u8>::decode_from_slice(&raw));
+        assert_exact_destination(count, || BinaryHeap::<u8>::decode_from_slice(&raw));
+
+        let _compact = WireLayoutGuard::enter(WireLayout::Compact);
+        let mut framed = (count as u64).to_le_bytes().to_vec();
+        for _ in 0..count {
+            framed.extend_from_slice(&[1, 42]);
+        }
+        assert_exact_destination(count, || {
+            decode_element_sequence_from_slice_serial::<u8>(&framed)
+        });
+        assert_exact_destination(count, || VecDeque::<u8>::decode_from_slice(&framed));
+        assert_exact_destination(count, || BinaryHeap::<u8>::decode_from_slice(&framed));
+    }
+}
+
+#[test]
+fn scalar_slice_writes_reserve_one_exact_buffer_before_emission() {
+    use norito::core::{WireLayout, WireLayoutGuard, encoded_payload_len};
+
+    let values = (0..1025_u32).collect::<Vec<_>>();
+    let single = vec![42_u32];
+    for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+        let _layout = WireLayoutGuard::enter(layout);
+        for value in [
+            &values as &dyn norito::SerializePayload,
+            &[42_u64; 257],
+            &[42_u32; 1],
+            &single,
+        ] {
+            let expected = encoded_payload_len(value).unwrap();
+            assert_exact_destination(expected, || {
+                let mut out = Vec::new();
+                let result = serialize_to_buffer(value, &mut out);
+                assert_eq!(out.len(), if result.is_ok() { expected } else { 0 });
+                result
+            });
+        }
+    }
+}
+
+#[cfg(feature = "json")]
+#[test]
+fn typed_native_scalars_skip_temporary_heap_strings() {
+    use norito::json::{JsonDeserialize, Value};
+    let signed = Value::from(i64::MIN);
+    let float = Value::from(1.25e20_f64);
+    let unsigned = Value::from(42_u64);
+    let convert = || {
+        assert_eq!(i64::json_from_value(&signed).unwrap(), i64::MIN);
+        assert_eq!(f64::json_from_value(&float).unwrap(), 1.25e20);
+        assert_eq!(u16::json_from_value(&unsigned).unwrap(), 42);
+    };
+    convert();
+    assert_eq!(allocations_during(convert), 0);
+}
+
+#[test]
+fn scalar_sequences_allocate_only_the_exact_destination_after_framing() {
+    use norito::core::{
+        DecodeFromSlice, WireLayout, WireLayoutGuard, decode_element_sequence_from_slice_serial,
+    };
+    use std::collections::{BinaryHeap, VecDeque};
+
+    for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+        let _layout = WireLayoutGuard::enter(layout);
+        for count in [0, 1, 3, 16384] {
+            let mut input = Vec::new();
+            serialize_to_buffer(&vec![42u32; count], &mut input).unwrap();
+            let bytes = count * size_of::<u32>();
+            assert_exact_destination(bytes, || Vec::<u32>::decode_from_slice(&input));
+            assert_exact_destination(bytes, || {
+                decode_element_sequence_from_slice_serial::<u32>(&input)
+            });
+            assert_exact_destination(bytes, || VecDeque::<u32>::decode_from_slice(&input));
+            assert_exact_destination(bytes, || BinaryHeap::<u32>::decode_from_slice(&input));
+            if count != 0 {
+                input.pop();
+                let calls = allocations_during(|| {
+                    assert!(matches!(
+                        Vec::<u32>::decode_from_slice(&input),
+                        Err(Error::LengthMismatch)
+                    ));
+                });
+                assert_eq!(calls, 0, "truncated input must not allocate a span table");
+                // The queue admits its destination first, even for late truncation.
+                REQUESTED_ALLOCATION_BYTES.set(0);
+                let calls = allocations_during(|| {
+                    assert!(matches!(
+                        VecDeque::<u32>::decode_from_slice(&input),
+                        Err(Error::LengthMismatch)
+                    ));
+                });
+                assert_eq!(calls, 1);
+                assert_eq!(REQUESTED_ALLOCATION_BYTES.get(), bytes);
+            }
+        }
+    }
+}
+
+#[test]
+fn binary_json_writers_propagate_digit_refusals_without_allocating() {
+    use norito::{
+        core::DecodeResourceError,
+        json::{self, BoundedJsonError, JsonWriteSink},
+    };
+
+    const REFUSAL: BoundedJsonError =
+        BoundedJsonError::DecodeResource(DecodeResourceError::AllocationFailed { bytes: 731 });
+    struct RefuseDigit(Option<usize>);
+    impl JsonWriteSink for RefuseDigit {
+        fn push(&mut self, ch: char) -> Result<(), BoundedJsonError> {
+            assert!(self.0.is_none(), "writer continued after refusal");
+            if ch == '"' {
+                return Ok(());
+            }
+            // Exclude serializer setup and frame identity initialization.
+            self.0 = Some(ALLOCATIONS.get());
+            Err(REFUSAL)
+        }
+        fn push_str(&mut self, text: &str) -> Result<(), BoundedJsonError> {
+            text.chars().try_for_each(|ch| self.push(ch))
+        }
+    }
+    fn check(write: impl FnOnce(&mut dyn JsonWriteSink) -> Result<(), BoundedJsonError>) {
+        let mut sink = RefuseDigit(None);
+        let mut result = Ok(());
+        let calls = allocations_during(|| result = write(&mut sink));
+        assert_eq!(result, Err(REFUSAL));
+        assert_eq!(sink.0, Some(calls));
+    }
+
+    struct IgnoreErrors;
+    impl norito::NoritoSchema for IgnoreErrors {
+        fn nominal_name() -> String {
+            "norito.test.IgnoreErrors".into()
+        }
+    }
+    impl SerializePayload for IgnoreErrors {
+        fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+            let _ = writer.write_all(b"abc");
+            let _ = writer.write_all(b"def");
+            Ok(())
+        }
+    }
+    check(|sink| json::write_base64_json_to(b"abc", sink));
+    check(|sink| json::write_upper_hex_json_string_to(b"abc", sink));
+    check(|sink| json::write_bare_norito_base64_json_to(&IgnoreErrors, sink));
+    check(|sink| json::write_frame_base64_json_to(&7_u64, sink));
+    check(|sink| json::write_frame_json_hex_to(&7_u64, sink));
+}
+
+#[test]
+fn bounded_binary_json_allocates_only_the_exact_output() {
+    use norito::json::{self, BoundedJsonError, JsonSerialize, JsonWriteSink};
+
+    struct Base64<'a>(&'a [u8]);
+    impl JsonSerialize for Base64<'_> {
+        fn json_serialize(&self, output: &mut String) {
+            json::write_base64_json(self.0, output);
+        }
+        fn json_serialize_to(&self, sink: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
+            json::write_base64_json_to(self.0, sink)
+        }
+    }
+    fn check(value: &dyn JsonSerialize, len: usize) {
+        let output =
+            single_allocation_block(|| json::to_json_bounded(value, len).unwrap().into_bytes());
+        assert_eq!(output.len(), len);
+        let calls = allocations_during(|| {
+            assert_eq!(
+                json::to_json_bounded(value, len - 1),
+                Err(BoundedJsonError::BodyTooLarge)
+            );
+        });
+        assert_eq!(calls, 0);
+    }
+    const DATA: &[u8; 65_537] = &[0xff; 65_537];
+    check(DATA, 2 + 2 * DATA.len());
+    let len = 2 + 4 * DATA.len().div_ceil(3);
+    check(&Base64(DATA), len);
+    let bytes = single_allocation_block(|| {
+        let mut text = String::new();
+        json::write_base64_json(DATA, &mut text);
+        text.into_bytes()
+    });
+    assert_eq!(
+        bytes,
+        json::to_json_bounded(&Base64(DATA), len)
+            .unwrap()
+            .as_bytes()
+    );
+}
+
+#[test]
+fn json_skip_reports_allocation_refusals_for_frames_tables_and_diagnostics() {
+    use norito::{core::owned_hash_table_allocation_bytes, json};
+    use std::borrow::Cow;
+
+    let small = r#"{"a":1}"#;
+    REQUESTED_ALLOCATION_BYTES.set(0);
+    assert_eq!(
+        allocations_during(|| json::validate_json(small).unwrap()),
+        1
+    );
+    let frame = REQUESTED_ALLOCATION_BYTES.get();
+    let wide = r#"{"a":0,"b":0,"c":0,"d":0,"e":0,"f":0,"g":0,"h":0}"#;
+    let key = "k".repeat(1031);
+    let duplicate = format!(r#"{{"{key}":0,"{key}":1}}"#);
+    for (input, bytes) in [
+        (small, frame),
+        (
+            wide,
+            owned_hash_table_allocation_bytes::<Cow<'_, str>>(5).unwrap(),
+        ),
+        (
+            wide,
+            owned_hash_table_allocation_bytes::<Cow<'_, str>>(8).unwrap(),
+        ),
+        (duplicate.as_str(), key.len()),
+    ] {
+        let size = REFUSE_SIZE.replace(bytes);
+        let matches = MATCHES_BEFORE_REFUSAL.replace(0);
+        let result = json::validate_json(input);
+        REFUSE_SIZE.set(size);
+        MATCHES_BEFORE_REFUSAL.set(matches);
+        assert!(
+            matches!(result, Err(json::Error::AllocationFailed)),
+            "{result:?}"
         );
     }
 }
@@ -156,6 +476,91 @@ fn fixed_ncb_integer_columns_borrow_at_every_alignment() {
         });
         assert_eq!(calls, 0);
     }
+}
+
+#[test]
+fn integer_rows_use_one_allocation_and_reject_impossible_extents_without_it() {
+    use norito::{aos, columnar::*};
+
+    let rows: Vec<_> = (0..521u32)
+        .map(|i| (u64::from(i), i * 500, i % 3 == 0))
+        .collect();
+    for (ids, values) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut tagged = vec![ADAPTIVE_TAG_NCB];
+        tagged.extend(encode_ncb_u64_u32_bool(&rows, ids, values));
+        let mut decoded = Vec::new();
+        REQUESTED_ALLOCATION_BYTES.set(0);
+        let calls = allocations_during(|| {
+            decoded = decode_rows_u64_u32_bool_adaptive(&tagged).unwrap();
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(
+            REQUESTED_ALLOCATION_BYTES.get(),
+            std::mem::size_of_val(rows.as_slice())
+        );
+        assert_eq!(decoded, rows);
+
+        // Enough for all IDs, too little for even the shortest value column.
+        let ids_len = if ids {
+            8 + rows.len() - 1
+        } else {
+            8 * rows.len()
+        };
+        tagged.truncate(1 + 8 + ids_len + 4);
+        assert_eq!(
+            allocations_during(|| {
+                assert!(matches!(
+                    decode_rows_u64_u32_bool_adaptive(&tagged),
+                    Err(Error::LengthMismatch)
+                ));
+                assert!(matches!(
+                    view_ncb_u64_u32_bool(&tagged[1..]),
+                    Err(Error::LengthMismatch)
+                ));
+            }),
+            0
+        );
+    }
+    let mut tagged = vec![ADAPTIVE_TAG_NCB];
+    tagged.extend(encode_ncb_u64_u32_bool(&rows, true, true));
+    let mut body = aos::encode_rows_u64_u32_bool(&rows);
+    let old_size = REFUSE_SIZE.replace(std::mem::size_of_val(rows.as_slice()));
+    let old_matches = MATCHES_BEFORE_REFUSAL.replace(0);
+    let columnar = decode_rows_u64_u32_bool_adaptive(&tagged);
+    let fixed = aos::decode_rows_u64_u32_bool(&body);
+    body.pop();
+    let truncated = aos::decode_rows_u64_u32_bool(&body);
+    REFUSE_SIZE.set(old_size);
+    MATCHES_BEFORE_REFUSAL.set(old_matches);
+    for result in [fixed, columnar] {
+        assert!(matches!(result, Err(Error::AllocationFailed { .. })));
+    }
+    assert!(truncated.is_err() && !matches!(truncated, Err(Error::AllocationFailed { .. })));
+}
+
+#[test]
+fn invalid_last_dictionary_code_rejects_before_copying_repeated_names() {
+    use norito::columnar::*;
+
+    let name = "雪".repeat(1024);
+    let rows = [(3, name.as_str(), 4, false); 257];
+    let mut tagged = vec![ADAPTIVE_TAG_NCB];
+    let policy = ComboPolicy::default()
+        .with_dictionary(true)
+        .with_id_delta(false)
+        .with_u32_delta(false);
+    tagged.extend(encode_ncb_u64_str_u32_bool_with_policy(&rows, policy));
+    let last = tagged.len() - rows.len().div_ceil(8) - rows.len() * 4 - 4;
+    tagged[last..last + 4].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        allocations_during(|| {
+            assert!(matches!(
+                decode_rows_u64_str_u32_bool_adaptive(&tagged),
+                Err(Error::LengthMismatch)
+            ));
+        }),
+        0
+    );
 }
 
 #[test]
@@ -351,6 +756,35 @@ fn enum_and_integer_writers_size_deltas_without_temporary_columns() {
         &tagged[1..],
         ncb::encode_ncb_u64_enum_bool(&codes, true, false, true)
     );
+}
+
+#[test]
+fn sequential_enum_rows_allocate_only_results_and_nonempty_names() {
+    use norito::columnar::*;
+
+    let rows: Vec<_> = (0..257u32)
+        .map(|i| {
+            let value = match i % 4 {
+                0 => EnumBorrow::Name("雪"),
+                1 => EnumBorrow::Name(""),
+                _ => EnumBorrow::Code(i),
+            };
+            (u64::from(i), value, false)
+        })
+        .collect();
+    for dictionary in [false, true] {
+        let mut tagged = vec![ADAPTIVE_ENUM_TAG_NCB];
+        tagged.extend(encode_ncb_u64_enum_bool(&rows, false, dictionary, false));
+        let mut result = Vec::new();
+        let calls =
+            allocations_during(|| result = decode_rows_u64_enum_bool_adaptive(&tagged).unwrap());
+        assert_eq!(calls, 1 + 65);
+        assert!(
+            result
+                .into_iter()
+                .eq(rows.iter().map(|&(id, value, b)| (id, value.into(), b)))
+        );
+    }
 }
 
 #[test]

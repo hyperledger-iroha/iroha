@@ -24,7 +24,7 @@ fn root(nodes: Vec<CallTypeNodeV1>) -> (IVM, u64) {
     let shape = layouts.callable(0).unwrap().frame;
     let mut vm = IVM::new(1_000_000);
     vm.call_layouts = Some(layouts);
-    vm.contract_interface = Some(crate::prepared::shared_metadata(interface, true));
+    vm.contract_interface = Some(crate::prepared::shared_metadata(interface));
     let base = vm.alloc_heap((shape.result_words * 8) as u64).unwrap();
     vm.memory
         .call_frames
@@ -380,7 +380,7 @@ fn nested_argument_fault_keeps_caller_frame_and_never_publishes_results() {
         },
     });
     vm.call_layouts = Some(CallLayouts::prepare(&interface, None).unwrap());
-    vm.contract_interface = Some(crate::prepared::shared_metadata(interface, true));
+    vm.contract_interface = Some(crate::prepared::shared_metadata(interface));
     vm.strict_return_integrity = true;
     let caller = vm.memory.stack_top() - 128;
     let sum = vm.alloc_heap(16).unwrap();

@@ -14,7 +14,18 @@ use super::{Error, MAX_JSON_VALUE_NESTING_DEPTH, Value, ensure_json_value_depth}
 ///
 /// # Panics
 /// Panics only if an internal traversal frame is unexpectedly uninitialized.
+#[inline]
 pub fn ensure(value: &Value) -> Result<(), Error> {
+    match value {
+        Value::Array(items) if !items.is_empty() => ensure_tree(value),
+        Value::Object(entries) if !entries.is_empty() => ensure_tree(value),
+        _ => ensure_json_value_depth(1),
+    }
+}
+
+// Keep the fixed stack of iterators off scalar and empty-container paths.
+#[inline(never)]
+fn ensure_tree(value: &Value) -> Result<(), Error> {
     enum Children<'a> {
         Array(core::slice::Iter<'a, Value>),
         Object(std::collections::btree_map::Values<'a, String, Value>),

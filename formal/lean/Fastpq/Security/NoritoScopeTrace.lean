@@ -2,8 +2,10 @@ import Fastpq.Security.NoritoScope
 import Fastpq.Security.NoritoProof
 
 /-! Resource events for a canonical q77 DTO. Struct members are borrowed.
-A vector charges its count, span array, every element's declared payload,
-and the typed destination. Its children are then visited serially. The
+The vectors contain digests, field elements and records. None advertises
+a built-in scalar width, so the serial reader uses the general sequence
+plan. It charges the count, span array, every element's declared payload
+and the typed destination before visiting the children in order. The
 register sizes depend on Rust's target layout. -/
 
 -- Rust: crates/norito/src/core.rs::fn read_sequence_source(
@@ -15,6 +17,9 @@ register sizes depend on Rust's target layout. -/
 -- Rust: crates/norito/src/core.rs::fn reserve_decode_sequence_storage<
 -- Rust: crates/norito/src/core.rs::fn visit_sequence_plan<
 -- Rust: crates/norito/src/core.rs::fn decode_vec_from_slice_serial<
+-- Rust: crates/norito/src/core.rs::fn decode_typed_sequence<
+-- Rust: crates/norito/src/core.rs::const __NORITO_SCALAR_WIDTH: Option<usize> = None
+-- Rust: crates/norito/src/core/scalar_sequence.rs::fn select<
 -- Rust: crates/norito/src/core.rs::fn inspect_field_len(
 -- Rust: crates/norito/src/core.rs::fn decode_context_field_into(
 -- Rust: crates/norito/src/core.rs::struct SequenceSpan {

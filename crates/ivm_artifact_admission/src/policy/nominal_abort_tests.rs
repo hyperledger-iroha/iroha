@@ -25,6 +25,21 @@ fn ops(words: &[u32]) -> Vec<DecodedOp> {
         })
         .collect()
 }
+// Observe every reached instruction in the graph-level assertions.
+fn reach_all(
+    decoded: &[DecodedOp],
+    root: u64,
+    name: &str,
+) -> Result<Reachability, ContractArtifactError> {
+    let mut visits = vec![
+        Visit {
+            is_entrypoint: true,
+            seen_from: None
+        };
+        decoded.len()
+    ];
+    reachable_syscalls(decoded, root, name, &mut visits)
+}
 fn shared_words() -> Vec<u32> {
     [
         enc::encode_jump(wide::control::JAL, 0, 2),
@@ -45,9 +60,95 @@ fn graph_roots(decoded: &[DecodedOp], entries: &BTreeSet<u64>) -> BTreeSet<u64> 
     roots
 }
 fn proven(decoded: &[DecodedOp], entries: &BTreeSet<u64>) -> BTreeSet<u64> {
-    let instructions = decoded.iter().map(|op| (op.pc, op)).collect();
-    shared_nominal_abort_tail_pcs(decoded, &instructions, &graph_roots(decoded, entries))
+    shared_nominal_abort_tail_pcs(decoded, &graph_roots(decoded, entries))
 }
+
+#[test]
+fn instruction_lookup_requires_an_exact_in_bounds_byte_pc() {
+    let decoded = ops(&[enc::encode_halt(), enc::encode_halt()]);
+    assert_eq!(instruction_at_pc(&[], 0), None);
+    assert_eq!(instruction_at_pc(&decoded, 0), Some((0, &decoded[0])));
+    assert_eq!(instruction_at_pc(&decoded, 4), Some((1, &decoded[1])));
+    for pc in [1, 2, 3, 5, 6, 7, 8, 1 << 34, u64::MAX] {
+        assert_eq!(instruction_at_pc(&decoded, pc), None);
+        let error = reach_all(&decoded, pc, "source").err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("non-instruction pc {pc}"))
+        );
+    }
+}
+
+#[test]
+fn dead_transfers_still_require_valid_targets_and_fallthroughs() {
+    let profile = ValidationProfile::Production(ivm_abi::SyscallPolicy::AbiV1);
+    for (word, reason) in [
+        (
+            enc::encode_jump(wide::control::JAL, 0, 1),
+            "target 8 from pc 4",
+        ),
+        (
+            enc::encode_branch(wide::control::BEQ, 0, 0, -1),
+            "fallthrough 8 from pc 4",
+        ),
+    ] {
+        let decoded = ops(&[enc::encode_halt(), word]);
+        assert_eq!(
+            reach_all(&decoded, 0, "source").unwrap().entrypoint_pcs,
+            BTreeSet::from([0])
+        );
+        let error = validate_bytecode_security(&decoded, false, profile).unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+}
+
+#[test]
+fn entrypoint_visits_are_independent_and_follow_private_loops() {
+    let decoded = ops(&[
+        enc::encode_jump(wide::control::JAL, 0, 2),
+        enc::encode_jump(wide::control::JAL, 0, 1),
+        enc::encode_scall(syscalls::SYSCALL_STATE_SET),
+        enc::encode_branch(wide::control::BEQ, 0, 0, -1),
+        enc::encode_halt(),
+    ]);
+    let mut visits = vec![Visit::default(); decoded.len()];
+    for index in [0, 1, 4] {
+        visits[index].is_entrypoint = true;
+    }
+    for root in [0, 4] {
+        let reach = reachable_syscalls(&decoded, root, "source", &mut visits).unwrap();
+        assert_eq!(reach.entrypoint_pcs, BTreeSet::from([root, 16]));
+        assert_eq!(
+            reach.syscalls,
+            BTreeSet::from([syscalls::SYSCALL_STATE_SET])
+        );
+    }
+    let reach = reachable_syscalls(&decoded, 16, "target", &mut visits).unwrap();
+    assert_eq!(reach.entrypoint_pcs, BTreeSet::from([16]));
+    assert!(reach.syscalls.is_empty());
+}
+
+#[test]
+fn invalid_roots_and_unreachable_direct_calls_still_fail_ownership() {
+    let decoded = ops(&[
+        enc::encode_halt(),
+        enc::encode_jump(wide::control::JAL, 1, 1),
+        enc::encode_halt(),
+    ]);
+    for root in [1, 12, u64::MAX] {
+        let error =
+            validate_nonrecursive_direct_calls(&decoded, &BTreeSet::from([root])).unwrap_err();
+        assert!(error.to_string().contains("reaches non-instruction pc"));
+    }
+    let error = validate_nonrecursive_direct_calls(&decoded, &BTreeSet::from([0])).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("direct call at pc 4 is unreachable")
+    );
+}
+
 fn assert_shared_refusal(words: &[u32], roots: &BTreeSet<u64>) {
     let decoded = ops(words);
     assert!(
@@ -78,7 +179,7 @@ fn exact_terminal_abort_suffix_alone_may_be_shared_without_call_or_return() {
     .unwrap();
     validate_nonrecursive_direct_calls(&decoded, &roots).unwrap();
     for root in roots {
-        let reach = reachable_syscalls(&decoded, root, "source").unwrap();
+        let reach = reach_all(&decoded, root, "source").unwrap();
         assert_eq!(
             reach.syscalls,
             BTreeSet::from([
@@ -86,7 +187,10 @@ fn exact_terminal_abort_suffix_alone_may_be_shared_without_call_or_return() {
                 syscalls::SYSCALL_CONTRACT_ABORT
             ])
         );
-        assert_eq!(reach.pcs, BTreeSet::from([root, 8, 12, 16, 20, 24, 28]));
+        assert_eq!(
+            reach.entrypoint_pcs,
+            BTreeSet::from([root, 8, 12, 16, 20, 24, 28])
+        );
     }
 }
 
@@ -186,7 +290,7 @@ fn terminal_abort_suffix_does_not_relax_original_direct_recursion_or_unknown_sys
         enc::encode_scall(0x00ff_ffff),
     ]);
     assert_eq!(
-        reachable_syscalls(&unknown, 0, "source").unwrap().pcs,
+        reach_all(&unknown, 0, "source").unwrap().entrypoint_pcs,
         BTreeSet::from([0])
     );
     assert!(
@@ -206,8 +310,8 @@ fn terminal_abort_reachability_keeps_prior_effects_and_stops_before_following_en
     let abort = enc::encode_scall(syscalls::SYSCALL_CONTRACT_ABORT);
     let write = enc::encode_scall(syscalls::SYSCALL_STATE_SET);
     let after = ops(&[abort, write, enc::encode_halt()]);
-    let reach = reachable_syscalls(&after, 0, "source").unwrap();
-    assert_eq!(reach.pcs, BTreeSet::from([0]));
+    let reach = reach_all(&after, 0, "source").unwrap();
+    assert_eq!(reach.entrypoint_pcs, BTreeSet::from([0]));
     assert_eq!(
         reach.syscalls,
         BTreeSet::from([syscalls::SYSCALL_CONTRACT_ABORT])
@@ -221,8 +325,8 @@ fn terminal_abort_reachability_keeps_prior_effects_and_stops_before_following_en
     .unwrap();
     validate_nonrecursive_direct_calls(&after, &BTreeSet::from([0, 4])).unwrap();
     let before = ops(&[write, abort, enc::encode_halt()]);
-    let reach = reachable_syscalls(&before, 0, "source").unwrap();
-    assert_eq!(reach.pcs, BTreeSet::from([0, 4]));
+    let reach = reach_all(&before, 0, "source").unwrap();
+    assert_eq!(reach.entrypoint_pcs, BTreeSet::from([0, 4]));
     assert!(validate_view_effects("source", &reach.syscalls).is_err());
 }
 
@@ -374,9 +478,9 @@ fn current_compiler_complete_cross_function_nominal_abort_artifact_is_admissible
         .iter()
         .find(|entry| entry.name == "hajimari")
         .unwrap();
-    let reach = reachable_syscalls(&decoded, main.entry_pc, "main").unwrap();
-    assert!(tail.is_subset(&reach.pcs));
-    assert!(!reach.pcs.contains(&hajimari.entry_pc));
+    let reach = reach_all(&decoded, main.entry_pc, "main").unwrap();
+    assert!(tail.is_subset(&reach.entrypoint_pcs));
+    assert!(!reach.entrypoint_pcs.contains(&hajimari.entry_pc));
     let owners = output
         .report
         .budget_report

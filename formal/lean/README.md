@@ -5398,6 +5398,14 @@ identities. For a refusal it compares the exact error class and drops the transa
 The projection omits events, permission epochs, cache invalidations and the per-transaction
 counters of account admission. The lifecycle cases explicitly identify the indexes they observe.
 
+The account metadata vectors use a root with application polls inactive. In
+`MetadataAccountSet`, an active root routes `app_poll_register_v1` to self-enrollment and
+rejects it if the anonymous ballot service is missing. The model checks the registration window,
+capacity and seat uniqueness, and proves that a successful registration updates only the
+selected poll. Runtime selection, typed decoding, digests and encoding are inputs to the model.
+The `poll_registration_once` theorem in `Witness/RegistryAccountSet.lean` exercises the first
+registration and its replay.
+
 The Lean witnesses and focused Rust tests also exercise two cases outside these vector worlds.
 
 - Direct account registration and fresh native multisig registration count the members of the

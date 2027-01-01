@@ -82,6 +82,10 @@ pub(crate) fn state_map_key_schema(ty: &Embedded) -> Result<StateValueSchemaV1, 
     Ok(StateValueSchemaV1 { nodes })
 }
 
+// Only the fixed Int leaf and its canonical hash outlive a call. No heap
+// backing, VM reservation, contract metadata or record bytes escape.
+static INT_KEY_SCHEMA: std::sync::OnceLock<([Node; 1], [u8; 32])> = std::sync::OnceLock::new();
+
 /// Validate the exact canonical state record while its decoded graph remains in
 /// one bounded scope funded from the executing VM's original allocation pool.
 pub(super) fn validate_key_record(
@@ -109,12 +113,27 @@ pub(super) fn validate_key_record(
         })
         .transpose()
         .map_err(|cause| VMError::Deferred(VmDeferral::AllocationDeferred(cause)))?;
-    let schema = super::state_map_key_schema(ty)?;
-    let schema_bytes = norito::encode_canonical(&schema).map_err(codec_error)?;
-    if schema_bytes.len() > MAX_STATE_VALUE_SCHEMA_BYTES {
-        return Err(VMError::Trap(VmTrap::NoritoInvalid));
-    }
-    let expected_hash = state_value_schema_hash_v1(&schema_bytes);
+    let schema;
+    let (nodes, expected_hash) = if matches!(ty, Embedded::Int)
+        && let Some((nodes, hash)) = INT_KEY_SCHEMA.get()
+    {
+        (nodes.as_slice(), *hash)
+    } else {
+        schema = super::state_map_key_schema(ty)?;
+        let schema_bytes = norito::encode_canonical(&schema).map_err(codec_error)?;
+        if schema_bytes.len() > MAX_STATE_VALUE_SCHEMA_BYTES {
+            return Err(VMError::Trap(VmTrap::NoritoInvalid));
+        }
+        let hash = state_value_schema_hash_v1(&schema_bytes);
+        // Publish only a successful construction. Concurrent first callers
+        // may compute the same schema, and a failed attempt remains retryable.
+        if matches!(ty, Embedded::Int)
+            && let [Node::Leaf(kind)] = schema.nodes.as_slice()
+        {
+            INT_KEY_SCHEMA.get_or_init(|| ([Node::Leaf(*kind)], hash));
+        }
+        (schema.nodes.as_slice(), hash)
+    };
     let context = match reservation.as_mut() {
         Some(reservation) => norito::core::DecodeBudgetContext::from_reservation(
             limits,
@@ -134,7 +153,7 @@ pub(super) fn validate_key_record(
             return Err(VMError::Trap(VmTrap::NoritoInvalid));
         }
         let mut atoms = record.atoms.iter();
-        for node in &schema.nodes {
+        for node in nodes {
             let Node::Leaf(kind) = node else {
                 continue;
             };

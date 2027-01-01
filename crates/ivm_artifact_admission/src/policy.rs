@@ -116,7 +116,14 @@ pub fn validate_contract_interface(
         ));
     }
     validate_bytecode_security(decoded, zk_enabled, profile)?;
-    let valid_pcs = decoded.iter().map(|op| op.pc).collect::<BTreeSet<_>>();
+    // Only public PCs are queried by the cross-entrypoint check below.
+    // Invalid and duplicate PCs are still rejected in declaration order.
+    let mut visits = vec![Visit::default(); decoded.len()];
+    for entrypoint in &contract_interface.entrypoints {
+        if let Some((index, _)) = instruction_at_pc(decoded, entrypoint.entry_pc) {
+            visits[index].is_entrypoint = true;
+        }
+    }
     let mut entrypoint_names = BTreeSet::new();
     let mut entrypoint_kinds = BTreeMap::new();
     let mut entrypoint_pcs = BTreeSet::new();
@@ -132,7 +139,7 @@ pub fn validate_contract_interface(
             )));
         }
         entrypoint_kinds.insert(entrypoint.name.clone(), entrypoint.kind);
-        if !valid_pcs.contains(&entrypoint.entry_pc) {
+        if instruction_at_pc(decoded, entrypoint.entry_pc).is_none() {
             return Err(ContractArtifactError::invalid(format!(
                 "entrypoint `{}` has invalid entry_pc {}",
                 entrypoint.name, entrypoint.entry_pc
@@ -144,8 +151,12 @@ pub fn validate_contract_interface(
                 entrypoint.name, entrypoint.entry_pc
             )));
         }
-        let reachability =
-            reachable_syscalls(decoded, entrypoint.entry_pc, entrypoint.name.as_str())?;
+        let reachability = reachable_syscalls(
+            decoded,
+            entrypoint.entry_pc,
+            entrypoint.name.as_str(),
+            &mut visits,
+        )?;
         if profile == ValidationProfile::KotoTest
             && reachability
                 .syscalls
@@ -298,6 +309,7 @@ pub fn validate_contract_interface(
         }
         entrypoint_reachability.insert(entrypoint.name.clone(), reachability);
     }
+    drop(visits);
     let mut callable_roots = entrypoint_pcs.clone();
     if profile == ValidationProfile::KotoTest {
         // The crate-private loader authenticates this compiler-owned sidecar. Private test
@@ -318,7 +330,8 @@ pub fn validate_contract_interface(
             .get(&caller.name)
             .expect("validated entrypoint reachability is retained");
         for target in &contract_interface.entrypoints {
-            if caller.name != target.name && reachability.pcs.contains(&target.entry_pc) {
+            if caller.name != target.name && reachability.entrypoint_pcs.contains(&target.entry_pc)
+            {
                 return Err(ContractArtifactError::invalid(format!(
                     "entrypoint `{}` reaches distinct entrypoint `{}` at pc {}; raw cross-entrypoint control flow bypasses dispatch authorization",
                     caller.name, target.name, target.entry_pc
@@ -394,12 +407,20 @@ fn is_canonical_entrypoint_name(name: &str) -> bool {
 fn is_canonical_seiyaku_name(name: &str) -> bool {
     is_canonical_source_type_declaration_name(name)
 }
+/// Both decoders emit one word per four bytes, starting at PC zero.
+/// Check the stored byte offset too, so unaligned PCs never alias a word.
+fn instruction_at_pc(decoded: &[DecodedOp], pc: u64) -> Option<(usize, &DecodedOp)> {
+    let index = usize::try_from(pc / 4).ok()?;
+    decoded
+        .get(index)
+        .filter(|op| op.pc == pc)
+        .map(|op| (index, op))
+}
 fn validate_bytecode_security(
     decoded: &[DecodedOp],
     zk_enabled: bool,
     profile: ValidationProfile,
 ) -> Result<(), ContractArtifactError> {
-    let instruction_boundaries = decoded.iter().map(|op| op.pc).collect::<BTreeSet<_>>();
     for op in decoded {
         let opcode = wide::opcode(op.inst);
         match wide::validate_word(op.inst) {
@@ -473,7 +494,7 @@ fn validate_bytecode_security(
                 op.pc
             )));
         };
-        if !instruction_boundaries.contains(&target) {
+        if instruction_at_pc(decoded, target).is_none() {
             return Err(ContractArtifactError::invalid(format!(
                 "control-flow target {target} from pc {} is not an instruction boundary",
                 op.pc
@@ -496,7 +517,7 @@ fn validate_bytecode_security(
                     op.pc
                 ))
             })?;
-            if !instruction_boundaries.contains(&fallthrough) {
+            if instruction_at_pc(decoded, fallthrough).is_none() {
                 return Err(ContractArtifactError::invalid(format!(
                     "control-flow fallthrough {fallthrough} from pc {} is not an instruction boundary",
                     op.pc
@@ -584,11 +605,7 @@ fn is_terminal_contract_abort(op: &DecodedOp) -> bool {
 /// Prove the one finite nominal-abort suffix independently of compiler metadata.
 /// Only its exact beginning may receive ordinary unconditional transfers; no
 /// callable root, middle target, extra effect, return or substituted word is shared.
-fn shared_nominal_abort_tail_pcs(
-    decoded: &[DecodedOp],
-    instructions: &BTreeMap<u64, &DecodedOp>,
-    roots: &BTreeSet<u64>,
-) -> BTreeSet<u64> {
+fn shared_nominal_abort_tail_pcs(decoded: &[DecodedOp], roots: &BTreeSet<u64>) -> BTreeSet<u64> {
     use ivm_abi::encoding::wide as encoding;
     if !decoded.iter().any(is_terminal_contract_abort) {
         return BTreeSet::new();
@@ -629,7 +646,10 @@ fn shared_nominal_abort_tail_pcs(
         {
             continue;
         }
-        let Some(previous) = start.checked_sub(4).and_then(|pc| instructions.get(&pc)) else {
+        let Some((_, previous)) = start
+            .checked_sub(4)
+            .and_then(|pc| instruction_at_pc(decoded, pc))
+        else {
             continue;
         };
         if !matches!(
@@ -650,10 +670,6 @@ fn validate_nonrecursive_direct_calls(
     decoded: &[DecodedOp],
     entrypoint_pcs: &BTreeSet<u64>,
 ) -> Result<(), ContractArtifactError> {
-    let instructions = decoded
-        .iter()
-        .map(|op| (op.pc, op))
-        .collect::<BTreeMap<_, _>>();
     let mut roots = entrypoint_pcs.clone();
     for op in decoded.iter().filter(|op| is_direct_call(op)) {
         let target = direct_control_flow_target(op).ok_or_else(|| {
@@ -664,15 +680,20 @@ fn validate_nonrecursive_direct_calls(
         })?;
         roots.insert(target);
     }
-    let terminal_tail_pcs = shared_nominal_abort_tail_pcs(decoded, &instructions, &roots);
-    let mut owners = BTreeMap::<u64, u64>::new();
+    let terminal_tail_pcs = shared_nominal_abort_tail_pcs(decoded, &roots);
+    let mut owners = vec![None; decoded.len()];
     let mut pending = roots
         .iter()
         .copied()
         .map(|root| (root, root))
         .collect::<VecDeque<_>>();
     while let Some((pc, owner)) = pending.pop_front() {
-        if let Some(previous) = owners.get(&pc).copied() {
+        let (index, op) = instruction_at_pc(decoded, pc).ok_or_else(|| {
+            ContractArtifactError::invalid(format!(
+                "function root {owner} reaches non-instruction pc {pc}"
+            ))
+        })?;
+        if let Some(previous) = owners[index] {
             if previous != owner && !terminal_tail_pcs.contains(&pc) {
                 return Err(ContractArtifactError::invalid(format!(
                     "ordinary control flow at pc {pc} is shared by function roots {previous} and {owner}; helper entry requires a direct call"
@@ -680,12 +701,7 @@ fn validate_nonrecursive_direct_calls(
             }
             continue;
         }
-        owners.insert(pc, owner);
-        let op = instructions.get(&pc).ok_or_else(|| {
-            ContractArtifactError::invalid(format!(
-                "function root {owner} reaches non-instruction pc {pc}"
-            ))
-        })?;
+        owners[index] = Some(owner);
         if is_terminal_contract_abort(op) {
             continue;
         }
@@ -732,8 +748,11 @@ fn validate_nonrecursive_direct_calls(
         .copied()
         .map(|root| (root, BTreeSet::<u64>::new()))
         .collect::<BTreeMap<_, _>>();
-    for op in decoded.iter().filter(|op| is_direct_call(op)) {
-        let Some(owner) = owners.get(&op.pc).copied() else {
+    for (op, owner) in decoded.iter().zip(owners) {
+        if !is_direct_call(op) {
+            continue;
+        }
+        let Some(owner) = owner else {
             return Err(ContractArtifactError::invalid(format!(
                 "direct call at pc {} is unreachable from every entrypoint or helper root",
                 op.pc
@@ -798,31 +817,39 @@ fn direct_control_flow_target(op: &DecodedOp) -> Option<u64> {
         .checked_add(i128::from(byte_offset))
         .and_then(|target| u64::try_from(target).ok())
 }
+#[derive(Clone, Copy, Default)]
+struct Visit {
+    is_entrypoint: bool,
+    // Each walk starts at a distinct entry_pc, checked before traversal.
+    seen_from: Option<u64>,
+}
 struct Reachability {
     syscalls: BTreeSet<u32>,
-    pcs: BTreeSet<u64>,
+    entrypoint_pcs: BTreeSet<u64>,
 }
 fn reachable_syscalls(
     decoded: &[DecodedOp],
     entry_pc: u64,
     entrypoint_name: &str,
+    visits: &mut [Visit],
 ) -> Result<Reachability, ContractArtifactError> {
-    let instructions = decoded
-        .iter()
-        .map(|op| (op.pc, op))
-        .collect::<BTreeMap<_, _>>();
     let mut pending = VecDeque::from([entry_pc]);
-    let mut visited = BTreeSet::new();
+    let mut entrypoint_pcs = BTreeSet::new();
     let mut syscalls = BTreeSet::new();
     while let Some(pc) = pending.pop_front() {
-        if !visited.insert(pc) {
-            continue;
-        }
-        let op = instructions.get(&pc).ok_or_else(|| {
+        let (index, op) = instruction_at_pc(decoded, pc).ok_or_else(|| {
             ContractArtifactError::invalid(format!(
                 "entrypoint `{entrypoint_name}` reaches non-instruction pc {pc}"
             ))
         })?;
+        let visit = &mut visits[index];
+        if visit.seen_from == Some(entry_pc) {
+            continue;
+        }
+        visit.seen_from = Some(entry_pc);
+        if visit.is_entrypoint {
+            entrypoint_pcs.insert(pc);
+        }
         if let Some(number) = wide::decoded_syscall_number(op.inst) {
             syscalls.insert(number);
         }
@@ -901,7 +928,7 @@ fn reachable_syscalls(
     }
     Ok(Reachability {
         syscalls,
-        pcs: visited,
+        entrypoint_pcs,
     })
 }
 fn validate_view_effects(

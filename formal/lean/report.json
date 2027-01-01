@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 4191,
+  "proved": 4193,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -46981,6 +46981,21 @@
    "model": "Iroha.Isi.Registry.Metadata.Retail.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/account.rs::impl Execute for SetKeyValue<Account>",
+    "crates/iroha_core/src/governance/application_poll.rs::pub(crate) const ENROLL:",
+    "crates/iroha_core/src/governance/application_poll.rs::const PREFIX:",
+    "crates/iroha_core/src/governance/application_poll.rs::const LIMIT:",
+    "crates/iroha_core/src/governance/application_poll.rs::const MAX_STORED_POLL_BYTES:",
+    "crates/iroha_core/src/governance/application_poll.rs::pub(crate) fn selected(",
+    "crates/iroha_core/src/runtime/catalog/single_rebind.rs::pub fn application_polls_enabled(",
+    "crates/iroha_core/src/governance/application_poll.rs::fn available(",
+    "crates/iroha_core/src/tx.rs::pub(crate) fn anonymous_ballot_entrypoint_installed(",
+    "crates/iroha_core/src/runtime.rs::pub(crate) fn parliament_anonymous_installed(",
+    "crates/iroha_core/src/governance/application_poll.rs::fn key(",
+    "crates/iroha_core/src/governance/application_poll.rs::fn decode(",
+    "crates/iroha_core/src/governance/application_poll.rs::fn encode(",
+    "crates/iroha_core/src/governance/application_poll.rs::fn register(",
+    "crates/iroha_core/src/governance/application_poll.rs::fn registration(",
+    "crates/iroha_core/src/governance/application_poll.rs::pub(crate) fn enroll(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn validate_initial_native_instruction_authority(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn can_modify_account_metadata(",
     "crates/iroha_core/src/executor.rs::fn execute_initial_instruction(",
@@ -47129,6 +47144,34 @@
      "kind": "property",
      "status": "proved",
      "title": "∀ (w : Iroha.World Iroha.Isi.Registry.Metadata.Retail.State) (a d : Iroha.AccountId) (domain : Nat) (v : String),\n  a ≠ d →\n    w.ledger.account a = true →\n      w.ledger.account d = true →\n        Iroha.Isi.Registry.Metadata.Retail.issuerDomain w.fam.retail d = some domain →\n          w.authz.direct a = [{ name := \"CanRegisterAccount\", scope := [domain] }] →\n            (w.fam.retail.codec.boolValue v == some true) = true →\n              w.fam.retail.retired (w.fam.retail.codec.accountDigest d) = false →\n                (Iroha.Isi.Registry.Metadata.Retail.saved w.fam.retail d).decodable = true →\n                  (∀ (g : Bool × Iroha.Err), g ∈ Iroha.Isi.Registry.Metadata.Retail.enrollChecks w d → g.fst = true) →\n                    (Iroha.Isi.Registry.Metadata.Retail.exec a d Iroha.Isi.Registry.Metadata.Account.enrollment v).run\n                        w =\n                      Except.ok\n                        ((),\n                          { ledger := w.ledger, authz := w.authz,\n                            fam := Iroha.Isi.Registry.Metadata.Retail.afterEnroll w d })",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Registry.Metadata.Retail.application_enrollment",
+     "kind": "property",
+     "status": "proved",
+     "title": "∀ (a d : Iroha.AccountId) (v : String) {w w' : Iroha.World Iroha.Isi.Registry.Metadata.Retail.State},\n  w.fam.polls.selected = true →\n    (Iroha.Isi.Registry.Metadata.Retail.exec a d Iroha.Isi.Registry.Metadata.Retail.ApplicationPoll.enrollment v).run\n          w =\n        Except.ok ((), w') →\n      a = d ∧\n        w.fam.polls.installed = true ∧\n          ∃ id b,\n            Iroha.Isi.Registry.Metadata.Retail.ApplicationPoll.prepare w.fam.polls w.fam.retail.time d v =\n                some (id, b) ∧\n              w' =\n                { ledger := w.ledger, authz := w.authz,\n                  fam :=\n                    have __src := w.fam;\n                    { base := __src.base, retail := __src.retail,\n                      polls :=\n                        have __src := w.fam.polls;\n                        { selected := __src.selected, installed := __src.installed, decode := __src.decode,\n                          signer := __src.signer, encode := __src.encode,\n                          boards :=\n                            Iroha.Isi.Registry.Metadata.put w.fam.polls.boards id\n                              (Iroha.Isi.Registry.Metadata.Retail.Cell.value b) } } }",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Registry.Metadata.Retail.inactive_application_key",
+     "kind": "property",
+     "status": "proved",
+     "title": "∀ (a d : Iroha.AccountId) (v : String) (w w' : Iroha.World Iroha.Isi.Registry.Metadata.Retail.State),\n  w.fam.polls.selected = false →\n    ((Iroha.Isi.Registry.Metadata.Retail.exec a d Iroha.Isi.Registry.Metadata.Retail.ApplicationPoll.enrollment v).run\n          w =\n        Except.ok ((), w') ↔\n      (∀ (g : Bool × Iroha.Err),\n          g ∈\n              Iroha.Isi.Registry.Metadata.Account.ordinaryGuards (Iroha.Isi.Registry.Metadata.Retail.project w) a d\n                Iroha.Isi.Registry.Metadata.Retail.ApplicationPoll.enrollment (some v) →\n            g.fst = true) ∧\n        w' =\n          { ledger := w.ledger, authz := w.authz,\n            fam :=\n              have __src := w.fam;\n              {\n                base :=\n                  Iroha.Isi.Registry.Metadata.Account.after w.fam.base d\n                    Iroha.Isi.Registry.Metadata.Retail.ApplicationPoll.enrollment (some v),\n                retail := __src.retail, polls := __src.polls } })",
      "location": null,
      "axioms": [
       "Classical.choice",

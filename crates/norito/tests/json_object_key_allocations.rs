@@ -224,16 +224,56 @@ mod json_cleanup_comb;
 use json_cleanup_comb::{CombContainer, deep_comb, pair};
 
 #[test]
-fn skipping_an_object_stores_each_decoded_key_once() {
-    let allocation = |length| {
-        let input = format!(r#"{{"{}":null}}"#, "k".repeat(length));
-        let (result, _, bytes) = measured(|| json::validate_json(&input));
+fn skipping_an_object_borrows_plain_keys_and_only_copies_escaped_text() {
+    let allocation = |key: &str| {
+        let input = format!(r#"{{"{key}":null}}"#);
+        let (result, calls, bytes) = measured(|| json::validate_json(&input));
         result.unwrap();
-        bytes
+        (calls, bytes)
     };
-    // The set node and the traversal stack have the same size in both cases.
-    let short = allocation(16);
-    assert_eq!(allocation(16 + 4096), short + 4096);
+    let (calls, frames) = allocation(&"k".repeat(16));
+    assert_eq!(calls, 1, "only the frame stack");
+    assert_eq!(allocation(&"k".repeat(16 + 4096)), (1, frames));
+    assert_eq!(allocation(r"k\u96ea"), (2, frames + "k雪".len()));
+
+    let input = format!(
+        "[{}]",
+        [r#"{"id":1,"name":"雪","a":0,"b":[]}"#; 1024].join(",")
+    );
+    let (result, calls, _) = measured(|| json::validate_json(&input));
+    result.unwrap();
+    assert_eq!(calls, 1, "small sibling objects share the frame stack");
+}
+
+#[test]
+fn skip_table_charges_match_physical_growth() {
+    use norito::core::{DecodeLimits, with_decode_limits_measured};
+
+    let limits = DecodeLimits::new(64, 16, 64, 1 << 20, 8);
+    for n in [4, 5, 7, 8, 14, 15, 28, 29] {
+        let keys = (0..n)
+            .map(|i| format!(r#""key{i}":0"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let input = format!("{{{keys}}}");
+        let ((result, _, bytes), usage) =
+            with_decode_limits_measured(limits, || measured(|| json::validate_json(&input)));
+        result.unwrap();
+        // Plain keys retain their logical byte charge even though they borrow.
+        let key_bytes: usize = (0..n).map(|i| format!("key{i}").len()).sum();
+        assert_eq!(usage.total_allocated_bytes(), bytes + key_bytes, "keys={n}");
+    }
+}
+
+#[test]
+fn skipping_keyless_values_needs_no_heap_storage() {
+    let input = format!(
+        "[{}]",
+        [r#"["\u96ea",{},null,true,-19,0,42]"#; 1024].join(",")
+    );
+    let (result, calls, bytes) = measured(|| json::validate_json(&input));
+    result.unwrap();
+    assert_eq!((calls, bytes), (0, 0));
 }
 
 #[test]

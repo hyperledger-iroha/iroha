@@ -736,6 +736,7 @@ fn the_block_budget_charges_one_reservation_and_the_copied_bytes_per_ballot() {
         check_block_ballot_budget(
             world.parameters(),
             |scope| world.parliament_anonymous_boards().get(scope),
+            |_| false,
             ballots.iter().copied(),
         )
     };
@@ -781,6 +782,41 @@ fn the_block_budget_charges_one_reservation_and_the_copied_bytes_per_ballot() {
     assert_eq!(
         check(&rows, &[&ballots[0], &ballots[1]]),
         Err(BallotBudgetErrorV1::Bytes { limit })
+    );
+}
+
+#[test]
+fn application_poll_context_bytes_bound_block_admission() {
+    // The minimum policy covers one maximal call. Use two distinct carriers to
+    // put the exact charge within the legal range, with reservations to spare.
+    let ballots = [envelope(AYE_0), envelope(AYE_1)];
+    let scope = ballots[0].envelope().unwrap().ballot.scope;
+    let required = ballots
+        .iter()
+        .map(|ballot| u64::try_from(ballot.as_bytes().len()).unwrap() + 100 * 128 + 64)
+        .sum::<u64>();
+    let (mut rows, _) = deliberating();
+    let mut check = |limit, selected| {
+        rows.ballot_budget = Some((8, limit));
+        let state = rows.state();
+        let view = state.view();
+        check_block_ballot_budget(
+            view.world().parameters(),
+            |_| None,
+            |candidate| selected && *candidate == scope,
+            &ballots,
+        )
+    };
+    assert_eq!(check(required, true), Ok(()));
+    assert_eq!(
+        check(required - 1, true),
+        Err(BallotBudgetErrorV1::Bytes {
+            limit: required - 1
+        })
+    );
+    assert_eq!(
+        check(required, false),
+        Err(BallotBudgetErrorV1::UnknownScope)
     );
 }
 

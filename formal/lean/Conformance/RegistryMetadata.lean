@@ -112,7 +112,7 @@ def RegistryCall.evaluate (call : RegistryCall) (auth : AccountId) (s : Registry
       codec := { Iroha.Isi.Witness.Registry.retailCodec with
         domain := fun n _ => n.toNat?
         boolValue := decodeBool
-        accountDigest := (·.id) } }⟩⟩
+        accountDigest := (·.id) } }, Retail.ApplicationPoll.inactive⟩⟩
   let obj : World Objects.State := ⟨ledger, authz, ⟨ctx, domainOwner, definitionOwner,
     fun | .domain n => s.fields .domain n | .definition d => s.fields .definition d.id,
     decodeAllowlist⟩⟩

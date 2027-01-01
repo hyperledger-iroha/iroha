@@ -9854,6 +9854,20 @@
     }
    },
    {
+    "id": "governance.application_poll.read",
+    "method": "GET",
+    "path": "/v1/gov/anonymous-ballots/polls/{session}",
+    "surface": "public",
+    "effect": "read",
+    "sdk": "false",
+    "product": "voting",
+    "does": "Read the complete application poll and its public records at one committed height.",
+    "operations": [],
+    "handler": {"path": "crates/iroha_torii/src/lib.rs", "symbol": "fn handler_gov_application_poll_read("},
+    "sdk_literal": "/v1/gov/anonymous-ballots/polls/",
+    "sdk_files": {"rust": [], "kotlin_java_android": [], "swift": [], "javascript": [], "python": [], "csharp": []}
+   },
+   {
     "id": "governance.anonymous_ballot.attempt.read",
     "method": "GET",
     "path": "/v1/gov/anonymous-ballots/attempts/{governance_attempt_id}",
@@ -13369,8 +13383,14 @@
    {
     "product": "voting",
     "owner_paths": ["crates/iroha_core/src/governance"],
-    "census": {"blake2b": 9, "iroha_hash": 10},
+    "census": {"blake2b": 9, "iroha_hash": 10, "sha2_256": 2},
     "native": [
+     {
+      "role": "application poll session, sealed roster, enrolling account and public record identifiers",
+      "algorithm": "SHA-256 over the concatenated input parts",
+      "path": "crates/iroha_core/src/governance/application_poll.rs",
+      "symbol": "fn digest(parts: &[&[u8]]) -> Id {"
+     },
      {
       "role": "governance hash scheme",
       "algorithm": "Blake2b-256",

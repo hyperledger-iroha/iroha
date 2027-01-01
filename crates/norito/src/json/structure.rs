@@ -20,6 +20,45 @@ fn after_quoted_string(bytes: &[u8], mut pos: usize) -> usize {
     bytes.len()
 }
 
+/// Refill the native parser's opening-order counts after lexical preflight
+/// has validated the entire immutable subtree. A nonempty container has one
+/// entry plus one per direct comma. Ignore punctuation in strings and keep
+/// tracking the outer counts even when nested containers exceed the window.
+pub(super) fn validated_container_counts(bytes: &[u8], counts: &mut [usize]) -> Option<usize> {
+    let mut slots = [0usize; MAX_JSON_VALUE_NESTING_DEPTH];
+    let mut depth = 0usize;
+    let mut recorded = 0;
+    let mut pos = 0;
+    while let Some(&byte) = bytes.get(pos) {
+        pos += 1;
+        match byte {
+            b'"' => pos = after_quoted_string(bytes, pos),
+            b'{' | b'[' => {
+                *slots.get_mut(depth)? = recorded;
+                depth += 1;
+                if let Some(count) = counts.get_mut(recorded) {
+                    pos = skip_json_whitespace(bytes, pos);
+                    *count = usize::from(!matches!(bytes.get(pos)?, b'}' | b']'));
+                    recorded += 1;
+                }
+            }
+            b',' => {
+                if let Some(count) = counts.get_mut(slots[depth.checked_sub(1)?]) {
+                    *count += 1;
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(recorded);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 pub(super) enum Boundary {
     Open { empty: bool },
     Close,
@@ -122,6 +161,25 @@ pub(super) fn pretty_format_minified_json(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refill_counts_match_preflight_across_window_and_string_boundaries() {
+        use super::super::preflight::{COUNT_SLOTS, value_profile_at_depth};
+
+        for n in 0..=COUNT_SLOTS * 2 {
+            let row = r#"{ "雪\\\",[]": [ "\u002c", { }, [  ], {}, 3.4e-1 ] }"#;
+            let input = format!(r#"[{}[{{"x":0}},1],2], [3,4]"#, format!("{row},").repeat(n));
+            let mut expected = [usize::MAX; COUNT_SLOTS];
+            let mut actual = expected;
+            let scan = value_profile_at_depth(&input, 0, 1, &mut expected).unwrap();
+            let len = (scan.profile.arrays() + scan.profile.objects()).min(COUNT_SLOTS);
+            assert_eq!(
+                validated_container_counts(input.as_bytes(), &mut actual),
+                Some(len)
+            );
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[test]
     fn format_and_depth_ignore_escaped_punctuation_across_word_boundaries() {

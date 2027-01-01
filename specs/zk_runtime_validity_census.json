@@ -6783,7 +6783,7 @@
    "gates": "Deciding an anonymous ballot can fail for this node alone: the board stored for its scope does not recompute, the proof verifier or a pinned frame cannot run, or an envelope or context cannot be decoded or encoded under local resources.",
    "decided_by": "BallotInputErrorV1::is_local and BallotBudgetErrorV1::is_local keep these refusals apart from the verdicts: block execution and block validation defer the block (ExecutionDeferral::VerifierArtifactsUnavailable) and never record a rejection or invalidate the block, and the queue's ballot partition returns Error::Deferred and reserves nothing.",
    "attribution": "read",
-   "note": "The identifiers are the Unavailable variants of BallotInputErrorV1 and BallotBudgetErrorV1, the protocol crate's VerificationUnavailableV1 and BallotExecutionErrorV1::Unavailable they carry, and the queue partition's `unavailable` helper that maps them to Error::Deferred. None reads configuration, a feature, an environment variable or a clock, and none is unfinished work: the verdicts of the same code (an invalid ballot invalidates its block; the two recorded ballot rejections) come from committed State and the carried bytes.",
+   "note": "The identifiers are the Unavailable variants of BallotInputErrorV1 and BallotBudgetErrorV1, the protocol crate's VerificationUnavailableV1 and BallotExecutionErrorV1::Unavailable they carry, and the queue partition's `unavailable` helper that maps them to Error::Deferred. None reads configuration, a feature, an environment variable or a clock, and none is unfinished work: the verdicts of the same code (an invalid ballot invalidates its block; the two recorded ballot rejections) come from committed State and the carried bytes. Scope dispatch decodes the envelope before execution and during the block budget check. A local decoding failure defers the block. For application polls, an unreadable stored poll or a local failure during the stamp or proof check also defers admission.",
    "tests": [
     {
      "path": "crates/iroha_core/src/governance/parliament_anonymous/ballot_input_tests.rs",
@@ -6795,8 +6795,8 @@
     }
    ],
    "sites": [
-    ["crates/iroha_core/src/governance/parliament_anonymous/ballot_input.rs", "unavailable", "unavailable", 15],
-    ["crates/iroha_core/src/queue/anonymous_ballots.rs", "unavailable", "unavailable", 6]
+    ["crates/iroha_core/src/governance/parliament_anonymous/ballot_input.rs", "unavailable", "unavailable", 19],
+    ["crates/iroha_core/src/queue/anonymous_ballots.rs", "unavailable", "unavailable", 10]
    ]
   },
   {
@@ -6809,10 +6809,10 @@
    "gates": "The queue's partition of signerless anonymous ballots: the typed refusal of a submission its admission checks reject (queue::Error::UnsupportedTransactionAdmission with the stable admission code) and the deadline of a resident ballot's queue residence.",
    "decided_by": "Committed State already decides it.",
    "attribution": "read",
-   "note": "Queue admission is this node's own decision of what it keeps, gossips and offers to a proposer; it never decides whether a ballot is valid. The `unsupported` hits are Error::UnsupportedTransactionAdmission, the queue's existing typed refusal, carrying the code of the ordered admission check that rejected the submission (size, canonical frame, network, scope, window, profile, stamp) or of a rejected proof; the same carried bytes are judged again by every validator at execution against committed State. The window status at admission and at the proposer's offer uses the local clock only to refuse or withhold a ballot early (a locally due or locally closed window); block execution decides the window from the canonical block time. The `deadline` hit is expiry_deadline_with_enqueue_timestamp, the local queue residence of an input without a creation time, as for a sealed commitment: it reclaims a carrier this node keeps and is no validity rule. Nothing here reads node configuration, a feature or an environment variable; the partition's working bounds are recorded in specs/zk_resource_contract.json.",
+   "note": "Queue admission is this node's own decision of what it keeps, gossips and offers to a proposer; it never decides whether a ballot is valid. The `unsupported` hits are Error::UnsupportedTransactionAdmission, the queue's existing typed refusal, carrying the code of the ordered admission check that rejected the submission (size, canonical frame, network, scope, window, profile, stamp) or of a rejected proof; the same carried bytes are judged again by every validator at execution against committed State. The window status at admission and at the proposer's offer uses the local clock only to refuse or withhold a ballot early (a locally due or locally closed window); block execution decides the window from the canonical block time. The `deadline` hit is expiry_deadline_with_enqueue_timestamp, the local queue residence of an input without a creation time, as for a sealed commitment: it reclaims a carrier this node keeps and is no validity rule. Nothing here reads node configuration, a feature or an environment variable; the partition's working bounds are recorded in specs/zk_resource_contract.json. For a registered application poll, the queue uses the same typed refusal for a closed window or an invalid stamp or proof. Execution rechecks the poll against committed state and the block timestamp.",
    "sites": [
     ["crates/iroha_core/src/queue/anonymous_ballots.rs", "time_budget", "deadline", 1],
-    ["crates/iroha_core/src/queue/anonymous_ballots.rs", "unavailable", "unsupported", 4]
+    ["crates/iroha_core/src/queue/anonymous_ballots.rs", "unavailable", "unsupported", 5]
    ]
   },
   {

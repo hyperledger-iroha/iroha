@@ -6698,6 +6698,19 @@ pub(crate) mod valid {
                         .parliament_anonymous_boards
                         .get_before_block(scope)
                 },
+                |scope| {
+                    crate::runtime::application_polls_enabled(
+                        state_block.world.runtime_selection.get_before_block(),
+                    )
+                    .unwrap_or(false)
+                        && state_block
+                            .world
+                            .smart_contract_state
+                            .get_before_block(&crate::governance::application_poll::scope_key(
+                                scope,
+                            ))
+                            .is_some()
+                },
                 ballots,
             )
             .map_err(|error| {

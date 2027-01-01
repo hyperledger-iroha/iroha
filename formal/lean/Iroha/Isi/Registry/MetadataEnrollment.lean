@@ -3,7 +3,7 @@ import Iroha.Isi.Registry.MetadataAccount
 import Iroha.Isi.Registry.MetadataFeePolicy
 import Iroha.Isi.Registry.MetadataReceiptTree
 
-/-! The retail enrollment branch of SetKeyValue<Account>. Protected tables below are disjoint
+/-! The native enrollment branches of SetKeyValue<Account>. Protected tables below are disjoint
 key ranges of smart_contract_state. Account-specific keys include the digest of the displayed ID,
 including in the frontier pair (billing month, digest). Existing decodable enrollment is accepted
 without consulting the policy, the balance or the receipt head. -/
@@ -61,9 +61,64 @@ structure Tables where
   headTree : Tree
   amx : Amx.Balances
 
+namespace ApplicationPoll
+
+def enrollment := "app_poll_register_v1"
+
+structure Registration where
+  session : Nat
+  opens : UInt64
+  closes : UInt64
+  commitment : Nat
+
+structure Board where
+  opens : UInt64
+  closes : UInt64
+  seats : List (Nat × Nat)
+  hasEntries : Bool
+
+/-- The two selection queries project errors to false. The registration decoder includes
+the JSON string check, 416 lowercase hex digits and the network-bound session derivation.
+Digests and fixed-width commitments are opaque identifiers, with zero preserved. A stored
+value denotes a board accepted by Poll::decode. Malformed boards are never reinitialized. -/
+structure Polls where
+  selected : Bool
+  installed : Bool
+  decode : String → Option Registration
+  signer : AccountId → Nat
+  encode : Board → Bool
+  boards : Nat → Cell Board
+
+def inactive : Polls :=
+  ⟨false, false, fun _ => none, fun _ => 0, fun _ => false, fun _ => .absent⟩
+
+/-- Enrollment only changes the seats of an empty ballot board. Its counts are therefore
+all zero. An existing board supplies its own window even when registering another seat. -/
+def prepare (s : Polls) (now : UInt64) (d : AccountId) (v : String) : Option (Nat × Board) := do
+  let r ← s.decode v
+  let b ← match s.boards r.session with
+    | .absent => some (Board.mk r.opens r.closes [] false)
+    | .malformed => none
+    | .value b => some b
+  guard (now < b.opens ∧ b.opens < b.closes ∧ b.hasEntries = false)
+  guard (b.seats.length < 100 ∧ r.commitment ≠ 0)
+  guard (!b.seats.any (fun x => x.1 == s.signer d || x.2 == r.commitment))
+  let seats := ((s.signer d, r.commitment) :: b.seats).mergeSort (fun x y => x.2 ≤ y.2)
+  let next := {b with seats := seats}
+  guard (s.encode next)
+  return (r.session, next)
+
+def install (s : Polls) (now : UInt64) (d : AccountId) (v : String) : Polls :=
+  match prepare s now d v with
+  | none => s
+  | some (id, b) => {s with boards := put s.boards id (.value b)}
+
+end ApplicationPoll
+
 structure State where
   base : Account.State
   retail : Tables
+  polls : ApplicationPoll.Polls
 
 def project (w : World State) : World Account.State := ⟨w.ledger,w.authz,w.fam.base⟩
 
@@ -161,10 +216,16 @@ def afterEnroll (w : World State) (d : AccountId) : State :=
 def guards (w : World State) (a d : AccountId) (k v : String) : Guards :=
   if k = Account.enrollment then
     Account.admission (project w) a d k true ++ initGuards w a d v ++ enrollChecks w d
+  else if k = ApplicationPoll.enrollment ∧ w.fam.polls.selected then
+    Account.admission (project w) a d k true ++
+      [(a == d, .policy), (w.fam.polls.installed, .policy),
+       ((ApplicationPoll.prepare w.fam.polls w.fam.retail.time d v).isSome, .policy)]
   else Account.ordinaryGuards (project w) a d k (some v)
 
 def successor (w : World State) (d : AccountId) (k v : String) : State :=
   if k = Account.enrollment then afterEnroll w d
+  else if k = ApplicationPoll.enrollment ∧ w.fam.polls.selected then
+    {w.fam with polls := ApplicationPoll.install w.fam.polls w.fam.retail.time d v}
   else {w.fam with base := Account.after w.fam.base d k (some v)}
 
 def exec (a d : AccountId) (k v : String) : Prog State Unit :=
@@ -176,8 +237,8 @@ theorem ok_iff (a d k v) (w w' : World State) :
 
 theorem within (a d k v) : (exec a d k v).Within Effects.tables := update_within _ _
 
-/-- An enrollment needs the issuer capability of the wallet's primary alias domain. Every other
-key needs ownership or the exact metadata permission. -/
+/-- Retail enrollment needs the issuer capability of the wallet's primary alias domain.
+Every other key passes ordinary admission. Active application polls also require self-enrollment. -/
 theorem authority (a d k v) {w w' : World State} (h : (exec a d k v).run w = .ok ((),w')) :
     (k ≠ Account.enrollment → w.fam.base.ctx.genesis = true ∨ a = d ∨
       w.ledger.account a = true ∧ w.authz.holds a ⟨"CanModifyAccountMetadata", [d.id]⟩ = true) ∧
@@ -189,7 +250,10 @@ theorem authority (a d k v) {w w' : World State} (h : (exec a d k v).run w = .ok
     apply Account.admission_authority (project w) a d k true (by simpa using he)
     intro p hp
     apply g
-    simp only [guards, if_neg he, Account.ordinaryGuards, List.mem_append]; grind
+    rw [guards, if_neg he]
+    split
+    · exact List.mem_append_left _ hp
+    · simp only [Account.ordinaryGuards, List.mem_append]; grind
   · rintro rfl
     have hi : ∀ p ∈ issuerGuards w a d, p.1 = true := fun p hp => g p (by simp [guards, initGuards, hp])
     have hs := hi (a != d, .policy) (by simp [issuerGuards])

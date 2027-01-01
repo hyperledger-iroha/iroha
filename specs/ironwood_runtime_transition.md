@@ -105,7 +105,8 @@ For [Taira 2536](ironwood_activation_runbook.md#public-taira-2536),
 the [constructor](../crates/iroha_core/src/runtime/ironwood/parliament.rs)
 reconstructs the Parliament and signing-key anchor, applies the selected
 additions in memory and compares the result with the entire predecessor.
-Read delegation and keyless citizen referenda can each be absent or present.
+Read delegation, keyless citizen referenda and [application polls](application_polls.md)
+can each be absent or present.
 The constructor carries forward exactly those selected groups under the new
 event grammar. It publishes only missing definitions and the required migration
 descriptor. The intermediate selections used to derive the target never execute.
@@ -149,8 +150,8 @@ the same sorted set in `native_world_schema_family_v1()`. Installation metadata
 retains its wire shape. A foreign installation anchor remains a singleton.
 
 For Taira, `B` denotes baseline storage, `P` anonymous Parliament, `K` the two
-account signing-key tables and `R` the two citizen referendum tables. Time and
-read delegation add no storage. The four permitted combinations of optional
+account signing-key tables and `R` the two citizen referendum tables. Time,
+read delegation and application polls install no new tables. The eight combinations of optional
 bindings therefore use two pairs of storage schemas.
 
 | Keyless citizen referenda | Before cutover | After cutover |

@@ -86,15 +86,18 @@ guard and share the aggregate budget.
 `cache_memory::memory_stats()` exposes retained/active bytes, their measured
 resident total, the peak measured reservation, and the number of active owners
 with an unmeasured dynamic footprint. Metadata which cannot be
-normalized into a measured Norito owner remains valid and uncacheable. Embedded
-trigger descriptors currently remain uncacheable because independently cloned
-JSON backing can outlive their aggregate metadata owner. Core skips insertion
+normalized into a measured Norito owner remains valid and uncacheable. A contract
+with triggers can enter the cache when every trigger uses a time filter without
+an explicit authority and every decoded JSON value has unique, uncharged backing.
+Cloning a value from this measured owner copies its text into independent storage.
+Ordinary JSON references and values charged to a finite pool still share their
+backing. Failed isolation discards the normalized copy and leaves the original
+metadata available for uncached execution. Core skips insertion
 of unmeasured contracts before evicting unrelated prepared artifacts or idle VMs.
 Cache-control blocks, shard arrays and eviction-registry capacity remain active
 infrastructure when retention is disabled. TODO: Complete active scratch
 ownership/admission and borrowed/evicted observability before treating these
-counters as a complete process-memory bound. Independently shared trigger metadata
-still needs its own allocation reservation.
+counters as a complete process-memory bound.
 
 Fallible physical call-frame allocation returns a typed local execution deferral,
 separate from deterministic guest bounds faults. Core preserves the reason across

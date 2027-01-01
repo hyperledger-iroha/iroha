@@ -521,12 +521,22 @@ unsafe fn skip_plain_avx2(mut rest: &[u8]) -> &[u8] {
     rest
 }
 
+/// Internal facts for consumers of a value prefix. Lexical readers accept
+/// numbers of any magnitude and never convert them during the scan.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ValueScan {
+    pub(super) profile: JsonPreflightProfile,
+    pub(super) end: usize,
+    pub(super) needs_number_check: bool,
+}
+
 struct Scanner<'a> {
     bytes: &'a [u8],
     offset: usize,
     root_depth: usize,
     limits: JsonPreflightLimits,
     profile: JsonPreflightProfile,
+    needs_number_check: bool,
     frames: [Frame; MAX_JSON_VALUE_NESTING_DEPTH],
     frame_len: usize,
 }
@@ -538,6 +548,7 @@ impl<'a> Scanner<'a> {
             root_depth,
             limits,
             profile: JsonPreflightProfile::default(),
+            needs_number_check: false,
             frames: [Frame::EMPTY; MAX_JSON_VALUE_NESTING_DEPTH],
             frame_len: 0,
         }
@@ -722,7 +733,7 @@ impl<'a> Scanner<'a> {
     fn parse_number(&mut self) -> Result<(), JsonPreflightError> {
         use super::number::{self, ScanMode, Syntax};
 
-        let (end, _) =
+        let (end, decimal) =
             number::scan(self.bytes, self.offset, ScanMode::Value).map_err(|(offset, issue)| {
                 let syntax = match issue {
                     Syntax::LeadingZero => JsonPreflightSyntax::LeadingZero,
@@ -732,6 +743,10 @@ impl<'a> Scanner<'a> {
                 };
                 JsonPreflightError::syntax(offset, syntax)
             })?;
+        // At most 19 bytes means at most 19 unsigned digits or 18 digits
+        // after a minus sign. Both fit their native integer ranges. Keep
+        // decimals, exponents and longer tokens with the shared converter.
+        self.needs_number_check |= decimal || end - self.offset > 19;
         self.offset = end;
         Ok(())
     }
@@ -870,7 +885,7 @@ impl<'a> Scanner<'a> {
         mut self,
         mode: ScanMode,
         counts: &mut [usize],
-    ) -> Result<(JsonPreflightProfile, usize), JsonPreflightError> {
+    ) -> Result<ValueScan, JsonPreflightError> {
         self.skip_whitespace();
         self.start_value()?;
         // The top frame is always between entries. Starting a nested value
@@ -922,7 +937,11 @@ impl<'a> Scanner<'a> {
                 return Err(self.error(JsonPreflightSyntax::TrailingCharacters));
             }
         }
-        Ok((self.profile, self.offset))
+        Ok(ValueScan {
+            profile: self.profile,
+            end: self.offset,
+            needs_number_check: self.needs_number_check,
+        })
     }
 }
 /// Validate and profile one complete JSON document without heap allocation.
@@ -947,7 +966,9 @@ pub fn preflight_slice(
             JsonPreflightSyntax::InvalidUtf8,
         ));
     }
-    let (mut profile, _) = Scanner::new(bytes, 0, 1, limits).run(ScanMode::Document, &mut [])?;
+    let mut profile = Scanner::new(bytes, 0, 1, limits)
+        .run(ScanMode::Document, &mut [])?
+        .profile;
     profile.raw_bytes = bytes.len();
     Ok(profile)
 }
@@ -957,7 +978,7 @@ fn profile_prefix(
     root_depth: usize,
     mode: ScanMode,
     counts: &mut [usize],
-) -> Result<(JsonPreflightProfile, usize), JsonPreflightError> {
+) -> Result<ValueScan, JsonPreflightError> {
     if root_depth == 0 || start > input.len() || !input.is_char_boundary(start) {
         return Err(JsonPreflightError::syntax(
             start.min(input.len()),
@@ -977,7 +998,7 @@ pub(super) fn value_profile_at_depth(
     start: usize,
     root_depth: usize,
     counts: &mut [usize],
-) -> Result<(JsonPreflightProfile, usize), JsonPreflightError> {
+) -> Result<ValueScan, JsonPreflightError> {
     profile_prefix(input, start, root_depth, ScanMode::ValuePrefix, counts)
 }
 pub(super) fn container_profile_at_depth(
@@ -985,7 +1006,8 @@ pub(super) fn container_profile_at_depth(
     start: usize,
     root_depth: usize,
 ) -> Result<(JsonPreflightProfile, usize), JsonPreflightError> {
-    profile_prefix(input, start, root_depth, ScanMode::ContainerPrefix, &mut [])
+    let scan = profile_prefix(input, start, root_depth, ScanMode::ContainerPrefix, &mut [])?;
+    Ok((scan.profile, scan.end))
 }
 #[cfg(test)]
 mod tests {
@@ -1176,7 +1198,8 @@ mod tests {
             "[8,9],".repeat(300)
         );
         let mut counts = [usize::MAX; COUNT_SLOTS];
-        let (profile, end) = value_profile_at_depth(&input, 0, 1, &mut counts).unwrap();
+        let ValueScan { profile, end, .. } =
+            value_profile_at_depth(&input, 0, 1, &mut counts).unwrap();
         assert_eq!(&input[end..], " next");
         assert_eq!(profile.root_container_entries(), 303);
         assert_eq!(&counts[..5], &[303, 2, 3, 0, 0]);
@@ -1391,7 +1414,9 @@ mod tests {
     fn prefix_scan_returns_exact_value_end() {
         let input = "  {\"a\":[1]} trailing";
         let start = input.find('{').expect("object start");
-        let (_, end) = value_profile_at_depth(input, start, 1, &mut []).expect("value boundary");
+        let end = value_profile_at_depth(input, start, 1, &mut [])
+            .expect("value boundary")
+            .end;
         assert_eq!(&input[start..end], "{\"a\":[1]}");
     }
     #[test]

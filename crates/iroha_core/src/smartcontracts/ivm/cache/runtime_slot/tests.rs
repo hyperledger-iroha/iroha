@@ -680,27 +680,30 @@ fn runtime_slot_shortage_declines_optional_retention_without_changing_completed_
 }
 
 #[test]
-fn trigger_metadata_stays_cold_without_evicting_warm_contracts_or_runtimes() {
+fn non_time_trigger_stays_cold_without_evicting_time_trigger_or_runtimes() {
     let _retention = retention();
     let budget = AllocationBudget::new(LIMIT);
     let mut cache = local_cache(&budget, 1);
     let shared = cache.prepared_contract_cache();
-    let program = contract_program();
+    let compile = |filter: &str| {
+        kotodama_lang::compiler::Compiler::new()
+            .compile_source(&format!(
+                r#"seiyaku Demo {{
+                    permission Trigger;
+                    kotoage fn run() authorize(Trigger) {{}}
+                    trigger wake -> run {{ on {filter}; metadata {{ tag: "alpha"; }} }}
+                }}"#,
+            ))
+            .unwrap()
+    };
+    let program = compile("time pre_commit");
     let warm = cache.summarize_program(&program).unwrap();
     assert!(warm.prepared_contract().has_measured_metadata());
     drop(warm.checkout_runtime(GAS, HEAP).unwrap());
     drop(cache.checkout_runtime(&warm, &program, GAS, HEAP).unwrap());
     let warm_bytes = budget.reserved_bytes();
 
-    let trigger = kotodama_lang::compiler::Compiler::new()
-        .compile_source(
-            r#"seiyaku Demo {
-                permission Trigger;
-                kotoage fn run() authorize(Trigger) {}
-                trigger wake -> run { on time pre_commit; metadata { tag: "alpha"; } }
-            }"#,
-        )
-        .unwrap();
+    let trigger = compile("data any");
     let cold = cache.summarize_program(&trigger).unwrap();
     assert!(!cold.prepared_contract().has_measured_metadata());
     assert!(!cold.prepared_contract().try_retain_allocations());
