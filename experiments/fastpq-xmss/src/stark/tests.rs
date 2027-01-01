@@ -234,7 +234,7 @@ fn dense_trace_binds_unaligned_runs_and_only_pads_the_suffix() {
 }
 
 #[test]
-fn split_trace_authenticates_both_roots_and_the_crossing_parent_row() {
+fn joint_opening_binds_both_sides_of_the_crossing_parent_row() {
     // A single full-committee QC places the split inside the fourth
     // XMSS parent row. Both domains must agree with one global vote proof.
     let (batch, sigs) = generate(31, 1);
@@ -249,15 +249,17 @@ fn split_trace_authenticates_both_roots_and_the_crossing_parent_row() {
     };
     assert!(proof.verify(&statement));
 
-    let mut swapped = proof.clone();
-    swapped.bytes[..64].rotate_left(32);
-    assert!(!swapped.verify(&statement));
-    for root in [0, 32] {
+    // One root and one OOD evaluation precede the common wiring and
+    // both reductions. No second root, extra opening or suffix is allowed.
+    for range in [0..32, 32..56, 56..80] {
         let mut missing = proof.clone();
-        missing.bytes.drain(root..root + 32);
+        missing.bytes.drain(range);
         assert!(!missing.verify(&statement));
     }
-    for pos in [0, 32, 64, 88, proof.proof_bytes() - 1] {
+    let mut extra = proof.clone();
+    extra.bytes.extend_from_within(0..32);
+    assert!(!extra.verify(&statement));
+    for pos in [0, 32, 56, proof.proof_bytes() / 2, proof.proof_bytes() - 1] {
         let mut changed = proof.clone();
         changed.bytes[pos] ^= 1;
         assert!(!changed.verify(&statement));
@@ -270,5 +272,24 @@ fn split_trace_authenticates_both_roots_and_the_crossing_parent_row() {
         let bytes = prove_states(&statement, &states).unwrap();
         assert!(!Proof { bytes }.verify(&statement));
         states[rank * LOCAL + 97][0] ^= 1;
+    }
+}
+
+#[test]
+fn joint_opening_verifies_reversed_and_aligned_windows_inside_the_head() {
+    // Four validators make it inexpensive to exercise both ways of fitting
+    // a second reduction inside one block, including non-power-of-two votes.
+    for (qcs, head) in [(13, 4096), (25, 8192)] {
+        let (batch, signatures) = generate(4, qcs);
+        let statement = prepare(&batch).unwrap();
+        let layout = Layout::new(&statement).unwrap();
+        assert_eq!(layout.domains, [head, 1024]);
+        let stack = StackLayout::new(&layout.domain_logs()).unwrap();
+        assert_eq!(1 << stack.log, 64 * head);
+        let proof = prove(&batch, &signatures).unwrap();
+        assert!(proof.verify(&statement));
+        let mut truncated = proof.clone();
+        truncated.bytes.truncate(proof.proof_bytes() - 32);
+        assert!(!truncated.verify(&statement));
     }
 }

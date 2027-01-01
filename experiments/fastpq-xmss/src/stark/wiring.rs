@@ -19,11 +19,11 @@ use rayon::prelude::*;
 
 type State = [u64; 25];
 
-fn encode(x: F) -> E {
+pub(super) fn encode(x: F) -> E {
     E::new(x.c0, x.c1, x.c2)
 }
 
-fn decode(x: E) -> F {
+pub(super) fn decode(x: E) -> F {
     F::new(x.c0, x.c1, x.c2)
 }
 
