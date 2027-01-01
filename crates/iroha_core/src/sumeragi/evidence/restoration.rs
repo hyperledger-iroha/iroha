@@ -75,8 +75,8 @@ struct SccpJob {
     read: crate::sumeragi::runtime_availability::history::sccp::SccpHistoryRead,
     reducer: crate::smartcontracts::isi::sccp::forgery::SccpRestore,
 }
-/// An absent/early/non-Global original cut, a portable checkpoint or a predecessor
-/// prefix without a readable SCCP history cannot authenticate SCCP claims in either
+/// An absent/early/non-Global original cut, or a portable checkpoint store without its
+/// pre-checkpoint history, cannot authenticate SCCP claims in either
 /// current or predecessor state. Inspect the union of current and nonempty undo values:
 /// every value in that union occurs in one of the two exact cuts; undo `None` adds none.
 fn require_no_sccp_claims(state: &State) -> Result<(), EvidenceAdmissionError> {
@@ -172,42 +172,12 @@ impl RestorationRead {
         // TODO: authenticate SCCP claims on a portable store, either by transferring the
         // original archive interval or by starting the reducer from the certified checkpoint
         // State; until then a joined node refuses restoration once any SCCP claim exists.
-        let sccp = if let Some(approval) = view.kura().verified_adoption() {
-            // The certificate authenticates the predecessor decision and original wires,
-            // not the SCCP deltas. Preserve the original publication, gate and budget
-            // checks. Never give a predecessor body to the current genesis decoder.
-            HistoryCapture::for_sccp(state, view, generation)
-                .map_err(EvidenceAdmissionError::Source)?
-                .ok_or_else(|| invalid("adopted evidence lacks original native history"))?;
-            let predecessor = NativeExecutionTip::approved_predecessor(
-                view.kura(),
-                view.chain_id(),
-                view.network_id(),
-                view.block_hashes(),
-            )
-            .map_err(EvidenceAdmissionError::Invalid)?;
-            let root =
-                crate::sumeragi::certified_chain::authenticated_root(view).map_err(|error| {
-                    EvidenceAdmissionError::Source(error.map_rejection(std::io::Error::other))
-                })?;
-            if root != (approval.instance(), predecessor.root_scope())
-                || (view.height() == approval.facts().ledger_headers.len()
-                    && (view.native_execution_tip() != Some(predecessor)
-                        || view.native_execution_tip_predecessor.get().is_some()))
-            {
-                return Err(invalid("adopted evidence differs from the approved prefix"));
-            }
-            // TODO: start the reducer from authenticated predecessor generation, policy
-            // and offence state before permitting even a suffix-only SCCP claim.
-            require_no_sccp_claims(state)?;
-            None
-        } else if view.kura().checkpoint_prefix_height().is_none()
+        let sccp = if view.kura().checkpoint_prefix_height().is_none()
             && view.native_execution_tip().is_some_and(|tip| {
                 tip.height() >= 2
                     && tip.root_scope()
                         == iroha_data_model::block::consensus::SumeragiRootScope::Global
-            })
-        {
+            }) {
             let read = crate::sumeragi::runtime_availability::history::sccp::SccpHistoryRead::new(
                 HistoryCapture::for_sccp(state, view, generation)
                     .map_err(EvidenceAdmissionError::Source)?
@@ -406,60 +376,4 @@ pub(super) fn validate(state: &State) -> Result<(), EvidenceAdmissionError> {
         cache.restore = None;
     }
     result
-}
-
-#[test]
-fn adopted_checkpoint_requires_claim_free_current_and_undo_evidence() {
-    use crate::{
-        state::{
-            World,
-            deserialize::KuraSeed,
-            native_execution_tip::adoption_fixture,
-            sccp_forgery_custody::{MaxGenerationPredecessor, initialize_max},
-        },
-        sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
-    };
-    let mut world = World::new();
-    crate::runtime::keyed_state::install_for_test(&mut world);
-    let mut chain = CertifiedTestChain::start(TestChainConfig::new(world, 1_000)).unwrap();
-    chain.commit(Vec::new());
-    chain.commit(Vec::new());
-    let snapshot = adoption_fixture::snapshot(&chain);
-    let certificate = adoption_fixture::certificate(&chain);
-    let record = certificate.record;
-    let approval = certificate
-        .verify(record.network, &record.id().unwrap())
-        .unwrap();
-    chain.kura().install_verified_adoption(approval).unwrap();
-    let seed = KuraSeed {
-        execution_budget: AllocationBudget::new(
-            iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
-        ),
-        lane_manifests: chain.state().lane_manifests.read().clone(),
-        kura: chain.kura().clone(),
-        query_handle: crate::query::store::LiveQueryStore::start_test(),
-        #[cfg(feature = "telemetry")]
-        telemetry: crate::telemetry::StateTelemetry::default(),
-    };
-    let mut restored = seed
-        .into_state_from_json_str_with_configured_nexus(&snapshot, chain.state().nexus_snapshot())
-        .unwrap();
-    validate_persisted_records(&restored).expect("authenticated claim-free import");
-    let budget = restored
-        .world
-        .sccp_forgery_offences
-        .allocation_budget()
-        .clone();
-    for (current, undo) in [
-        (Some(1), MaxGenerationPredecessor::Unchanged),
-        (None, MaxGenerationPredecessor::Value(Some(1))),
-    ] {
-        restored.world.sccp_forgery_max_generation =
-            initialize_max(current, undo, &budget).unwrap();
-        let error = validate_persisted_records(&restored).unwrap_err();
-        assert!(
-            error.to_string().contains("no original Global history"),
-            "{error}"
-        );
-    }
 }

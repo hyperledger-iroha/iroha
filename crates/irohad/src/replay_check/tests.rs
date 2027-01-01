@@ -47,57 +47,27 @@ pub(super) fn populate_store(config: &Config, blocks: u64) {
 }
 
 #[test]
-fn pinned_adoption_refuses_portable_prefix_before_export_or_transport() {
-    let root = tempfile::tempdir().unwrap();
-    let mut config = store_config(root.path());
-    require_portable_history(&config).unwrap();
-    config.snapshot.upgrade_checkpoint =
-        iroha_config::parameters::user::SnapshotUpgradeCheckpoint {
-            height: Some(2),
-            block_hash: Some("01".repeat(32)),
-            adoption_record: Some("02".repeat(32)),
-        };
-    let destination = root.path().join("package");
-    let before = tree(root.path());
-    for refusal in [
-        run_runtime_checkpoint_export(&config, 3, &destination, None),
-        run_runtime_checkpoint_receive(&config, "invalid", None, &destination, None),
-    ] {
-        let error = refusal.unwrap_err();
-        assert!(
-            format!("{error:?}").contains("cannot authenticate a pinned adoption"),
-            "{error:?}"
-        );
-    }
-    assert!(!destination.exists());
-    assert_eq!(tree(root.path()), before);
-}
-
-#[test]
-fn replay_refuses_incomplete_adoption_before_releasing_an_export_or_changing_the_source() {
+fn replay_and_storage_refuse_a_checkpoint_of_another_network() {
     let root = tempfile::tempdir().unwrap();
     let mut config = store_config(root.path());
     populate_store(&config, 2);
     let before = tree(root.path());
-    config.kura.init_mode = InitMode::Strict;
-    config.genesis.file = None;
-    config.snapshot.mode = SnapshotMode::Readonly;
     config.snapshot.upgrade_checkpoint =
         iroha_config::parameters::user::SnapshotUpgradeCheckpoint {
             height: Some(2),
             block_hash: Some("01".repeat(32)),
-            adoption_record: None,
         };
-    for (pin, reason) in [
-        (None, "needs adoption_record"),
-        (Some("02".repeat(32)), "reading adoption certificate"),
-    ] {
-        config.snapshot.upgrade_checkpoint.adoption_record = pin;
-        let error = check_replay_then(&config, |_| panic!("unapproved replay released an export"))
-            .unwrap_err();
-        assert!(format!("{error:?}").contains(reason), "{error:?}");
-        assert_eq!(tree(root.path()), before);
+    let replay = check_replay_then(&config, |_| panic!("refused replay released an export"))
+        .map(|_| ())
+        .unwrap_err();
+    let floor = runtime_floor_attestation::replay_exact_checkpoint(&config, 1)
+        .map(|_| ())
+        .unwrap_err();
+    let storage = crate::compatibility_probe::check_storage(&config).unwrap_err();
+    for error in [format!("{replay:?}"), format!("{floor:?}"), storage] {
+        assert!(error.contains("only the original Taira network"), "{error}");
     }
+    assert_eq!(tree(root.path()), before);
 }
 
 #[test]
@@ -113,11 +83,9 @@ fn replayed_adoption_anchor_requires_the_operator_checkpoint_even_after_snapshot
     let mut configured = UpgradeCheckpoint {
         height: anchor.record.height,
         block_hash: anchor.record.block_hash,
-        adoption_record: None,
     };
-    let height = u64::try_from(state.committed_height()).unwrap();
-    require_restored_adoption(state, network, Some(&configured), Some(height)).unwrap();
-    assert!(require_restored_adoption(state, network, Some(&configured), None).is_err());
+    require_restored_adoption(state, network, Some(&configured), true).unwrap();
+    assert!(require_restored_adoption(state, network, Some(&configured), false).is_err());
     require_replayed_anchor(state, network, Some(&configured)).unwrap();
     assert!(require_replayed_anchor(state, network, None).is_err());
     configured.block_hash[0] ^= 1;
@@ -185,8 +153,7 @@ fn configuration_template_keeps_original_funding_without_claiming_executed_histo
     let budget = AllocationBudget::new(config.pipeline.ivm_execution_max_bytes);
     let before = tree(root.path());
     let template =
-        state_configuration_template(&config, &kura, &budget, Some(genesis), chain.network_id())
-            .unwrap();
+        state_configuration_template(&config, &kura, &budget, genesis, chain.network_id()).unwrap();
     assert!(template.ivm_execution_budget().same_pool(&budget));
     assert_eq!(template.committed_height(), 0);
     assert!(template.view().native_execution_tip().is_none());
@@ -288,18 +255,6 @@ fn adopted_replay_and_storage_require_the_original_checkpoint_before_genesis_dec
     populate_store(&config, 1);
     let before = tree(root.path());
     assert!(commissioned_history(&config).unwrap().is_none());
-    config.kura.init_mode = InitMode::Strict;
-    config.genesis.file = None;
-    config.snapshot.mode = SnapshotMode::Readonly;
-    config.snapshot.upgrade_checkpoint =
-        iroha_config::parameters::user::SnapshotUpgradeCheckpoint {
-            height: Some(3),
-            block_hash: Some("11".repeat(32)),
-            adoption_record: Some("22".repeat(32)),
-        };
-    let missing = crate::compatibility_probe::check_storage(&config).unwrap_err();
-    assert!(missing.contains("adoption certificate"), "{missing}");
-    assert_eq!(tree(root.path()), before);
     config.genesis.expected_hash = iroha_crypto::HashOf::from_untyped_unchecked(
         iroha_crypto::Hash::prehashed(iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1),
     );

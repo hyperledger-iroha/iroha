@@ -1,6 +1,6 @@
-//! Offline readback of the two restored Taira stores. Keep historical decoding
-//! in the adoption importer. This exporter never reconstructs a transaction,
-//! reads a key, signs, or copies rows from the staged proof inventory.
+//! Offline readback of the two restored Taira stores. This exporter never
+//! reconstructs a transaction, reads a key, signs, or copies rows from the
+//! staged proof inventory.
 
 use super::{Config, MatchedReplay, ReplayCheckStart, sorafs_authority_inspect};
 use iroha_data_model::sumeragi_finality::MAX_FINALITY_BLOCK_BYTES;

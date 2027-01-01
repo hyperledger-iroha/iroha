@@ -237,9 +237,7 @@ public sealed class AggregateSpec : IEquatable<AggregateSpec>
             switch (member.Name)
             {
                 case "group_by":
-                    groupBy = member.Value.ValueKind == JsonValueKind.Null
-                        ? ImmutableArray<FieldPath>.Empty
-                        : ReadFieldList(member.Value, "group_by");
+                    groupBy = ReadFieldList(member.Value, "group_by");
                     break;
                 case "metrics":
                     metrics = member.Value.ValueKind == JsonValueKind.Null

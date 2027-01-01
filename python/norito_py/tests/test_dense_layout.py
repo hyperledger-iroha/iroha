@@ -20,7 +20,7 @@ from norito.codec import (
 )
 from norito.compression import compress_zstd, decompress_zstd
 from norito.crc64 import crc64
-from norito.errors import DecodeError, NoritoError, UnsupportedVersionError
+from norito.errors import DecodeError, LengthMismatchError, NoritoError, UnsupportedVersionError
 from norito.header import COMPACT_LEN, NoritoHeader
 from norito.varint import VarintError, append_varint, decode_varint, encode_varint, iter_varints
 
@@ -305,6 +305,15 @@ class DenseLayoutTests(unittest.TestCase):
         self.assertEqual(decompress_zstd(compress_zstd(b"hello")), b"hello")
         with self.assertRaises(NoritoError):
             decompress_zstd(compress_zstd(b"hello"), target_size=6)
+        with self.assertRaises(NoritoError):
+            decompress_zstd(compress_zstd(b"hello"), target_size=4)
+        self.assertEqual(decompress_zstd(compress_zstd(b""), target_size=0), b"")
+        # A small frame may not choose how much memory the decoder allocates.
+        bomb = compress_zstd(bytes(64 * 1024 * 1024 + 1))
+        self.assertLess(len(bomb), 16 * 1024)
+        for size in (None, 5, 64 * 1024 * 1024 + 1):
+            with self.assertRaises(LengthMismatchError):
+                decompress_zstd(bomb, target_size=size)
         for bad in (frame[:-1], frame + b"\x00", frame[:40] + b"\x00" + frame[40:]):
             with self.assertRaises(NoritoError):
                 decode(bad, adapter)

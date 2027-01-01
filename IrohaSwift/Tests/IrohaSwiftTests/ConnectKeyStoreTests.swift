@@ -25,6 +25,107 @@ final class ConnectKeyStoreTests: XCTestCase {
         XCTAssertEqual(firstPair.publicKey, secondPair.publicKey)
         XCTAssertEqual(firstPair.privateKey, secondPair.privateKey)
         XCTAssertEqual(firstAttestation, secondAttestation)
+
+        // The entry holds the private key: other local users must not read it.
+        for name in ["wallet.json", ".integrity.key"] {
+            let attributes = try FileManager.default.attributesOfItem(
+                atPath: dir.appendingPathComponent(name).path
+            )
+            XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600, name)
+        }
+        XCTAssertEqual(try Set(FileManager.default.contentsOfDirectory(atPath: dir.path)),
+                       ["wallet.json", ".integrity.key"])
+    }
+
+    private func mode(of url: URL) throws -> Int? {
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        return (attributes[.posixPermissions] as? NSNumber)?.intValue
+    }
+
+    private func setMode(_ mode: Int, of url: URL) throws {
+        try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: mode)],
+                                              ofItemAtPath: url.path)
+    }
+
+    func testReadTightensAnExistingKeyFile() throws {
+        let url = try temporaryDirectory().appendingPathComponent("wallet.json")
+        try Data("secret".utf8).write(to: url)
+        for mode in [0o644, 0o640, 0o604, 0o600] {
+            try setMode(mode, of: url)
+            XCTAssertEqual(try readOwnerOnlyFile(at: url), Data("secret".utf8))
+            XCTAssertEqual(try self.mode(of: url), 0o600, String(mode, radix: 8))
+        }
+    }
+
+    func testReadReturnsNilOnlyForAMissingKeyFile() throws {
+        let dir = try temporaryDirectory()
+        XCTAssertNil(try readOwnerOnlyFile(at: dir.appendingPathComponent("absent.json")))
+
+        let empty = dir.appendingPathComponent("empty.json")
+        try Data().write(to: empty)
+        XCTAssertEqual(try readOwnerOnlyFile(at: empty), Data())
+
+        XCTAssertThrowsError(try readOwnerOnlyFile(at: dir)) { error in
+            guard case ConnectKeyStoreError.corrupt = error else {
+                return XCTFail("expected corrupt for a directory, got \(error)")
+            }
+        }
+    }
+
+    func testReadRefusesASymbolicLinkAndLeavesItsTargetAlone() throws {
+        let dir = try temporaryDirectory()
+        let target = dir.appendingPathComponent("target")
+        try Data("secret".utf8).write(to: target)
+        try setMode(0o644, of: target)
+        let store = ConnectKeyStore(directory: dir, configuration: .init(preferKeychain: false))
+
+        for destination in [target, dir.appendingPathComponent("absent")] {
+            let link = dir.appendingPathComponent("wallet.json")
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: destination)
+            let reads: [() throws -> Void] = [
+                { _ = try readOwnerOnlyFile(at: link) },
+                { _ = try store.generateOrLoad(label: "wallet") },
+            ]
+            for read in reads {
+                XCTAssertThrowsError(try read()) { error in
+                    guard case ConnectKeyStoreError.corrupt = error else {
+                        return XCTFail("expected corrupt for a symbolic link, got \(error)")
+                    }
+                }
+            }
+            try store.delete(label: "wallet")
+            XCTAssertThrowsError(try FileManager.default.destinationOfSymbolicLink(atPath: link.path))
+        }
+        XCTAssertEqual(try mode(of: target), 0o644)
+        XCTAssertEqual(try Data(contentsOf: target), Data("secret".utf8))
+    }
+
+    func testLoadTightensAnExistingEntry() throws {
+        try requireNativeTestCapability(
+            NoritoNativeBridge.shared.isConnectCryptoAvailable,
+            "NoritoBridge connect crypto symbols not linked"
+        )
+        let dir = try temporaryDirectory()
+        let store = ConnectKeyStore(directory: dir, configuration: .init(preferKeychain: false))
+        let (pair, _) = try store.generateOrLoad(label: "wallet")
+        let entry = dir.appendingPathComponent("wallet.json")
+        try setMode(0o644, of: entry)
+
+        XCTAssertEqual(try store.generateOrLoad(label: "wallet").0, pair)
+        XCTAssertEqual(try mode(of: entry), 0o600)
+    }
+
+    func testOnlyAKeyStoredWithUserPresenceMayPromptWhenRead() {
+        let silent = ConnectKeyStore.keychainReadContext(for: .default)
+        XCTAssertTrue(silent.interactionNotAllowed)
+
+        // Such a key cannot be read at all while interaction is off.
+        let prompting = ConnectKeyStore.keychainReadContext(
+            for: .init(requireBiometrics: true, authenticationReason: "Sign in to Example")
+        )
+        XCTAssertFalse(prompting.interactionNotAllowed)
+        XCTAssertEqual(prompting.localizedReason, "Sign in to Example")
+        XCTAssertFalse(ConnectKeyStore.Configuration.default.authenticationReason.isEmpty)
     }
 
     func testRejectsInvalidLabel() throws {

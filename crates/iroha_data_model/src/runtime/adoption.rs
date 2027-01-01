@@ -3,11 +3,9 @@
 //! This module verifies signatures and exact all-member coverage only. It does not
 //! authenticate the supplied committee, certify governance, verify a State import,
 //! or authorize startup. In particular, all validator signatures do not replace
-//! the independently authenticated authorizing governance record. A startup consumer
-//! must join those independent authorities and the complete-State proof.
-//!
-//! [`certificate`] joins the statements with the facts about the predecessor chain and the
-//! operator's pin. Startup also checks the local journal and the restored State.
+//! the independently authenticated authorizing governance record. A future startup
+//! consumer must join those independent authorities and the complete-State proof.
+//! No consumer or unchecked startup capability is introduced here.
 
 use std::collections::BTreeSet;
 
@@ -15,8 +13,6 @@ use iroha_crypto::{PrivateKey, PublicKey, Signature};
 use norito::codec::{Decode, Encode};
 
 use super::lifecycle::{AdoptionRecordV1, LifecycleSignatureError, committee_digest};
-
-pub mod certificate;
 
 /// Signature purpose distinct from release support, the record ID, and consensus votes.
 pub const ADOPTION_ATTESTATION_DOMAIN: &[u8] = b"iroha:runtime:adoption-attestation:v1\0";

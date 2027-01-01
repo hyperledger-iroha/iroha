@@ -88,6 +88,73 @@ mod preauth_connection_lifetime_tests {
         request
     }
     #[tokio::test]
+    async fn a_submission_counts_against_the_client_that_sent_its_request() {
+        use iroha_core::queue::SubmissionSource;
+        use ordinary_transaction_ingress::submission_source;
+
+        // Submissions are pushed from the handler and from its physical worker.
+        async fn probe() -> String {
+            let permit = try_acquire_transaction_ingress_compute(&Arc::new(Semaphore::new(1)))
+                .expect("compute permit");
+            let (in_worker, _permit) =
+                run_transaction_ingress_compute_job(permit, "fixture_worker_failed", || {
+                    Ok(submission_source())
+                })
+                .await
+                .expect("worker");
+            assert_eq!(in_worker, submission_source());
+            format!("{in_worker:?}")
+        }
+        let router =
+            Router::new()
+                .route("/hold", get(probe))
+                .layer(axum::middleware::from_fn_with_state(
+                    app_with_per_ip_cap(),
+                    enforce_preauth,
+                ));
+        let client =
+            |address: &str| SubmissionSource::client(address.parse().expect("client address"));
+
+        let mcp = {
+            let mut request = request_with_remote("203.0.113.10", "203.0.113.99");
+            request.extensions_mut().insert(mcp::InternalMcpDispatch);
+            request
+        };
+        for (request, expected) in [
+            // The trusted proxy names its client, and any other sender only itself.
+            (
+                request_with_remote("127.0.0.1", "203.0.113.10"),
+                client("203.0.113.10"),
+            ),
+            (
+                request_with_remote("127.0.0.1", "203.0.113.11"),
+                client("203.0.113.11"),
+            ),
+            (
+                request_with_remote("198.51.100.7", "203.0.113.10"),
+                client("198.51.100.7"),
+            ),
+            // One IPv6 network is one client.
+            (
+                request_with_remote("127.0.0.1", "2001:db8:1:2::1"),
+                client("2001:db8:1:2::"),
+            ),
+            (
+                request_with_remote("127.0.0.1", "2001:db8:1:2:ffff::9"),
+                client("2001:db8:1:2::"),
+            ),
+            // An MCP tool call keeps the client of its outer request.
+            (mcp, client("203.0.113.10")),
+        ] {
+            let response = router.clone().oneshot(request).await.expect("response");
+            assert_eq!(response.status(), StatusCode::OK);
+            let source = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(source, format!("{expected:?}").as_bytes());
+        }
+        // Work outside a request has no name.
+        assert_eq!(submission_source(), SubmissionSource::default());
+    }
+    #[tokio::test]
     async fn solo_heavy_query_wave_reaches_the_queue_through_preauth() {
         let mut app = crate::mk_app_state_for_tests();
         let state = Arc::get_mut(&mut app).expect("unique test app");

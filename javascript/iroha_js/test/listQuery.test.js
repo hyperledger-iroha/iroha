@@ -401,6 +401,7 @@ test("aggregates reject unknown members, bound their size and validate their pat
   const count = { alias: "n", fn: "count" };
   const rejected = [
     [{ aggregate: { groupby: ["a"], metrics: [count] } }, /unknown member `groupby`/u],
+    [{ aggregate: { group_by: null, metrics: [count] } }, /`group_by` must be an array/u],
     [{ aggregate: { metrics: [{ ...count, feild: "a" }] } }, /unknown metrics\[0\] member `feild`/u],
     [{ aggregate: { group_by: "abcdefghi".split(""), metrics: [count] } }, /`group_by` lists at most 8 fields/u],
     [
@@ -518,6 +519,30 @@ test("field paths are quoted where text is parsed and raw where a path is its ow
   assert.deepEqual(
     ListQuery.from({ aggregate: { groupBy: ["metadata.ui-order"], metrics: [{ alias: "n", fn: "sum", field: "metadata.ui-order" }] } }).toJSON(),
     { aggregate: { group_by: ["metadata.ui-order"], metrics: [{ alias: "n", fn: "sum", field: "metadata.ui-order" }] } },
+  );
+});
+
+test("GET rejects structured filter literals while POST preserves them", () => {
+  for (const filter of [
+    field("metadata.tags").eq({ active: true }),
+    field("id").exists().and(field("metadata.tags").in([["a", "b"]]).not()),
+  ]) {
+    const query = ListQuery.from({ filter });
+    assert.deepEqual(query.toJSON(), { filter: filter.toJSON() });
+    assert.throws(
+      () => query.toQueryPairs(),
+      (error) => assertListQueryError(error, "invalid_filter", "filter"),
+    );
+  }
+});
+
+test("GET rejects a comma inside a selected field while POST preserves the field", () => {
+  const select = ["id", "metadata.a,b"];
+  const query = ListQuery.fromJSON({ select });
+  assert.deepEqual(query.toJSON(), { select });
+  assert.throws(
+    () => query.toQueryPairs(),
+    (error) => assertListQueryError(error, "invalid_select", "select"),
   );
 });
 

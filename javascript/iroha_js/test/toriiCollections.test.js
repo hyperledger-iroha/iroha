@@ -274,15 +274,35 @@ for (const [name, makeClient] of CLIENTS) {
     assert.equal(calls.length, 3);
   });
 
-  test(`${name}: a page that repeats its cursor is rejected instead of looping`, async () => {
+  test(`${name}: aborting mid-page stops delivery of buffered rows`, async () => {
+    const { calls, fetchImpl } = recordingFetch(() =>
+      jsonResponse({ items: [{ id: "a" }, { id: "b" }], next_cursor: null }),
+    );
+    const controller = new AbortController();
+    const items = makeClient(fetchImpl).nfts.iterate({}, { signal: controller.signal });
+    assert.deepEqual((await items.next()).value, { id: "a" });
+    controller.abort(new Error("stop paging"));
+    await assert.rejects(items.next(), (error) => error === controller.signal.reason);
+    assert.equal(calls.length, 1);
+  });
+
+  test(`${name}: editing a yielded page does not change the next request`, async () => {
+    const { calls, fetchImpl } = recordingFetch((_call, index) =>
+      jsonResponse({ items: [], next_cursor: index === 1 ? "c1" : null }),
+    );
+    const pages = makeClient(fetchImpl).nfts.pages();
+    const first = await pages.next();
+    first.value.nextCursor = null;
+    assert.equal((await pages.next()).done, false);
+    assert.equal(JSON.parse(calls[1].body).cursor, "c1");
+    assert.equal((await pages.next()).done, true);
+  });
+
+  test(`${name}: a page that repeats its cursor is rejected before yielding its rows`, async () => {
     const { fetchImpl } = recordingFetch(() => jsonResponse({ items: [{ id: "a" }], next_cursor: "same" }));
     const client = makeClient(fetchImpl);
     await assert.rejects(
-      (async () => {
-        for await (const _item of client.rwas.iterate({ cursor: "same" })) {
-          // drain
-        }
-      })(),
+      client.rwas.iterate({ cursor: "same" }).next(),
       (error) => error instanceof ToriiError && error.code === "invalid_response",
     );
   });

@@ -168,6 +168,15 @@ class ListQueryGoldenVectorsTest {
     }
 
     @Test
+    fun selectedFieldContainingACommaRequiresPost() {
+        val query = listQuery { select("id", "metadata.city,label") }
+        assertEquals("""{"select":["id","metadata.city,label"]}""", query.toString())
+        assertEquals(query, ListQuery.fromJson(query.toJson()))
+        assertEquals("invalid_select", assertFailsWith<ListQueryException> { query.toQueryPairs() }.code)
+        assertEquals("select=id%2Cmetadata.city", listQuery { select("id", "metadata.city") }.toQueryString())
+    }
+
+    @Test
     fun invalidBodiesAreRejectedWithTheSameCode() {
         for (case in array("query_body_errors")) {
             case as JsonObject

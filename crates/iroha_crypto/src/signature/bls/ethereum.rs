@@ -42,13 +42,61 @@ pub fn ethereum_bls_pop_fast_aggregate_verify(
     message: &[u8],
     signature: &[u8; 96],
 ) -> Result<(), Error> {
-    if public_keys.is_empty() {
-        return Err(Error::BadSignature);
+    let keys = public_keys
+        .iter()
+        .map(|public_key| parse_public_key(public_key).ok());
+    verify_aggregate(keys, message, signature)
+}
+/// Decoded public keys of one sync committee, in committee order.
+///
+/// Decoding a compressed key takes a square root and a subgroup check, which is nearly the whole
+/// cost of a fast aggregate verification over hundreds of keys. The same committee signs for more
+/// than a day, so its owner decodes it once. A key that fails `KeyValidate` stays in its position
+/// and refuses exactly the verifications that select it, as decoding it there would.
+pub struct EthereumBlsCommitteeKeys(Vec<Option<G1Affine>>);
+impl EthereumBlsCommitteeKeys {
+    /// Decode `public_keys`, or return `None` when their memory cannot be reserved.
+    #[must_use]
+    pub fn decode<'a>(public_keys: impl ExactSizeIterator<Item = &'a [u8; 48]>) -> Option<Self> {
+        let mut keys = Vec::new();
+        keys.try_reserve_exact(public_keys.len()).ok()?;
+        keys.extend(public_keys.map(|public_key| parse_public_key(public_key).ok()));
+        Some(Self(keys))
     }
+    /// Return the first position whose key fails
+    /// [`ethereum_bls_pop_validate_public_key`].
+    #[must_use]
+    pub fn first_invalid(&self) -> Option<usize> {
+        self.0.iter().position(Option::is_none)
+    }
+    /// Verify one aggregate signature of the `positions` over `message`, exactly as
+    /// [`ethereum_bls_pop_fast_aggregate_verify`] does for their compressed keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BadSignature`] where that function does, and for a position outside the
+    /// committee.
+    pub fn fast_aggregate_verify(
+        &self,
+        positions: impl Iterator<Item = usize>,
+        message: &[u8],
+        signature: &[u8; 96],
+    ) -> Result<(), Error> {
+        let keys = positions.map(|position| self.0.get(position).copied().flatten());
+        verify_aggregate(keys, message, signature)
+    }
+}
+/// Verify `signature` over `message` under the sum of `public_keys`; `None` is an invalid key.
+fn verify_aggregate(
+    public_keys: impl Iterator<Item = Option<G1Affine>>,
+    message: &[u8],
+    signature: &[u8; 96],
+) -> Result<(), Error> {
     let mut aggregate_public_key = G1Projective::identity();
     for public_key in public_keys {
-        aggregate_public_key += parse_public_key(public_key)?;
+        aggregate_public_key += public_key.ok_or(Error::BadSignature)?;
     }
+    // Also refuses an empty selection.
     if bool::from(aggregate_public_key.is_identity()) {
         return Err(Error::BadSignature);
     }
@@ -146,6 +194,46 @@ mod tests {
         assert!(ethereum_bls_pop_validate_public_key(&malformed_public_key).is_err());
         assert!(
             ethereum_bls_pop_fast_aggregate_verify(&[public_key], message, &malformed_signature)
+                .is_err()
+        );
+    }
+    #[test]
+    fn decoded_committee_decides_like_the_compressed_keys() {
+        let message = b"decoded committee";
+        let signer = |secret| key_and_signature(secret, message);
+        let ((a, sign_a), (b, sign_b)) = (signer(31), signer(37));
+        let negated_a = (-(G1Projective::generator() * Scalar::from(31_u64)))
+            .to_affine()
+            .to_compressed();
+        let committee = [a, b, a, [0xff; 48], negated_a];
+        let keys = EthereumBlsCommitteeKeys::decode(committee.iter()).expect("decode");
+        assert_eq!(keys.first_invalid(), Some(3));
+        let valid = EthereumBlsCommitteeKeys::decode(committee[..3].iter()).expect("decode");
+        assert_eq!(valid.first_invalid(), None);
+        let compress = |signature: G2Projective| signature.to_affine().to_compressed();
+        let mut accepted = 0;
+        for signature in [
+            compress(sign_a),
+            compress(sign_a + sign_b),
+            compress(sign_a + sign_b + sign_a),
+            compress(G2Projective::identity()),
+            [0xff; 96],
+        ] {
+            for selection in 0_u32..1 << committee.len() {
+                let positions = (0..committee.len()).filter(|index| selection >> index & 1 == 1);
+                let selected: Vec<_> = positions.clone().map(|index| committee[index]).collect();
+                let decision = keys.fast_aggregate_verify(positions, message, &signature);
+                assert_eq!(
+                    decision.is_ok(),
+                    ethereum_bls_pop_fast_aggregate_verify(&selected, message, &signature).is_ok(),
+                    "selection {selection:05b}"
+                );
+                accepted += usize::from(decision.is_ok());
+            }
+        }
+        assert!(accepted >= 4, "honest selections verify: {accepted}");
+        assert!(
+            keys.fast_aggregate_verify([5].into_iter(), message, &compress(sign_a))
                 .is_err()
         );
     }

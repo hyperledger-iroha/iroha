@@ -237,6 +237,17 @@ impl<T> ExecutionBuffer<T> {
         capacity: usize,
         lease: &mut ExecutionMemoryLease,
     ) -> Result<Self, PrepaidBufferError> {
+        Self::new_with(capacity, lease, ChargedBuffer::from_reservation)
+    }
+
+    fn new_with(
+        capacity: usize,
+        lease: &mut ExecutionMemoryLease,
+        allocate: impl FnOnce(
+            usize,
+            &mut AllocationReservation,
+        ) -> Result<ChargedBuffer<T>, PrepaidBufferError>,
+    ) -> Result<Self, PrepaidBufferError> {
         let layout = Layout::array::<T>(capacity).map_err(|_| {
             PrepaidBufferError::Allocation(iroha_allocation::ChargedBufferError::Admission(
                 AllocationRefusal::DemandOverflow,
@@ -245,7 +256,7 @@ impl<T> ExecutionBuffer<T> {
         // Claim both owners before the physical allocation. On refusal, the
         // active accounting owner drops without retaining or publishing bytes.
         let retention = crate::cache_memory::MemoryReservation::active(layout.size());
-        let storage = ChargedBuffer::from_reservation(capacity, &mut lease.reservation)?;
+        let storage = allocate(capacity, &mut lease.reservation)?;
         Ok(Self { storage, retention })
     }
 
@@ -314,21 +325,13 @@ impl<T> ExecutionBuffer<T> {
 }
 
 impl ExecutionBuffer<u8> {
-    /// Fill the fixed, prepaid backing without allocating a temporary image.
+    /// Fixed, prepaid zero bytes. A guest image is megabytes of which a run touches
+    /// a few pages, so the allocator supplies the zeroes instead of a write here.
     pub(crate) fn zeroed(
         capacity: usize,
         lease: &mut ExecutionMemoryLease,
     ) -> Result<Self, PrepaidBufferError> {
-        let mut buffer = Self::new(capacity, lease)?;
-        let zeros = [0_u8; 4096];
-        while buffer.storage.as_slice().len() < capacity {
-            let remaining = capacity - buffer.storage.as_slice().len();
-            buffer
-                .storage
-                .append(&zeros[..remaining.min(zeros.len())])
-                .expect("fixed prepaid backing has sufficient capacity");
-        }
-        Ok(buffer)
+        Self::new_with(capacity, lease, ChargedBuffer::zeroed_from_reservation)
     }
 }
 

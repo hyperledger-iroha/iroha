@@ -4,6 +4,11 @@ All notable changes to `@iroha/iroha-js` are documented in this file.
 
 ## [Unreleased]
 
+- `ToriiClient` and `ToriiBrowserClient` refuse a redirect of any request that carries a
+  credential header or private key material. Fetch would send `X-API-Token` and the body on to
+  the new host. An event stream fails when one frame exceeds 8 Mi characters.
+  `SoranetPuzzleClient` refuses every redirect.
+
 - Browser contract deployment validates the lowercase, marked block hash returned by Torii deployment state.
 
 - `getBlock` returns `createdAt: null` for a block whose time Torii does not know (an empty

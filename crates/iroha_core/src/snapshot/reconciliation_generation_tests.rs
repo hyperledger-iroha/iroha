@@ -1,40 +1,4 @@
 #[test]
-fn adopted_checkpoint_selects_only_the_approved_tip_before_the_first_successor() {
-    use iroha_data_model::runtime::adoption::certificate::test_fixtures::synthetic_adoption_certificate;
-    let (certificate, _) = synthetic_adoption_certificate();
-    let record = certificate.record;
-    let approval = certificate
-        .verify(record.network, &record.id().unwrap())
-        .unwrap();
-    let count = usize::try_from(record.height).unwrap();
-    let manifest = EmergencyFastSnapshotManifestV1 {
-        version: SNAPSHOT_FAST_MANIFEST_VERSION,
-        payload_len: 1,
-        chain_id: approval.facts().chain_id.clone(),
-        network_id: record.network,
-        committed_height: record.height,
-        tip_hash: Some(approval.checkpoint_header().hash()),
-        sccp_policy_hash: crate::state::sccp_genesis_policy_hash_v1(),
-    };
-    let check = |manifest: &EmergencyFastSnapshotManifestV1| {
-        require_certified_successor(manifest, count, Some(&approval))
-    };
-    check(&manifest).unwrap();
-    assert!(require_certified_successor(&manifest, count, None).is_err());
-    let mut changed = manifest.clone();
-    changed.chain_id = ChainId::from("other-chain");
-    assert!(check(&changed).is_err());
-    changed = manifest.clone();
-    changed.network_id = snapshot_test_network_id();
-    assert!(check(&changed).is_err());
-    changed = manifest;
-    changed.tip_hash = Some(approval.facts().ledger_headers[0].hash());
-    assert!(check(&changed).is_err());
-    changed.committed_height += 1;
-    assert!(require_certified_successor(&changed, count + 1, Some(&approval)).is_err());
-}
-
-#[test]
 fn initial_snapshot_generation_owned_root_without_current_is_not_found() {
     let root = tempdir().expect("owned empty snapshot root");
     for with_reset_marker in [false, true] {
@@ -70,7 +34,7 @@ fn unpointed_signed_generation_discovery_keeps_custody_identity_and_floor_checks
     let chain = ChainId::from(TEST_CHAIN_ID);
     let network = snapshot_test_network_id();
     let candidates =
-        restorable_snapshot_generations(root.path(), 1, 0, key.public_key(), &chain, network, None)
+        restorable_snapshot_generations(root.path(), 1, 0, key.public_key(), &chain, network)
             .unwrap()
             .unwrap();
     assert_eq!(
@@ -91,7 +55,7 @@ fn unpointed_signed_generation_discovery_keeps_custody_identity_and_floor_checks
         Err(TryReadError::NotFound),
     ));
     assert!(
-        restorable_snapshot_generations(root.path(), 1, 1, key.public_key(), &chain, network, None)
+        restorable_snapshot_generations(root.path(), 1, 1, key.public_key(), &chain, network)
             .unwrap()
             .unwrap()
             .names
@@ -104,25 +68,16 @@ fn unpointed_signed_generation_discovery_keeps_custody_identity_and_floor_checks
             0,
             key.public_key(),
             &ChainId::from("foreign"),
-            network,
-            None,
+            network
         )
         .unwrap()
         .is_none()
     );
     let wrong_key = checked_random_snapshot_keypair();
     assert!(
-        restorable_snapshot_generations(
-            root.path(),
-            1,
-            0,
-            wrong_key.public_key(),
-            &chain,
-            network,
-            None
-        )
-        .unwrap()
-        .is_none()
+        restorable_snapshot_generations(root.path(), 1, 0, wrong_key.public_key(), &chain, network)
+            .unwrap()
+            .is_none()
     );
     std::fs::write(
         root.path().join(SNAPSHOT_CURRENT_FILE_NAME),
@@ -151,8 +106,7 @@ fn unpointed_signed_generation_discovery_rejects_directory_aliases() {
             0,
             key.public_key(),
             &ChainId::from(TEST_CHAIN_ID),
-            snapshot_test_network_id(),
-            None,
+            snapshot_test_network_id()
         ),
         Err(TryReadError::SnapshotBindingChanged(_)),
     ));

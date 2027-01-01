@@ -313,7 +313,7 @@ def test_public_status_rejects_native_batch_outcomes() -> None:
 def test_contract_wait_rejects_noncanonical_embedded_transaction_hash(
     embedded_hash: object,
 ) -> None:
-    client = ToriiClient("http://torii.example", session=FakeSession([]), max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=FakeSession([]), max_retries=0, chain_discriminant=753)
     response = {
         "tx_hash_hex": embedded_hash,
         "pipeline_status": {
@@ -339,7 +339,7 @@ def test_contract_wait_rejects_noncanonical_embedded_transaction_hash(
 
 
 def test_contract_wait_requires_exact_hash_field_and_pipeline_binding() -> None:
-    client = ToriiClient("http://torii.example", session=FakeSession([]), max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=FakeSession([]), max_retries=0, chain_discriminant=753)
     tx_hash = "ab" * 32
     exact_status = {
         "hash": tx_hash,
@@ -367,7 +367,7 @@ def test_contract_wait_requires_exact_hash_field_and_pipeline_binding() -> None:
 def test_contract_wait_uses_only_exact_authoritative_applied_embedded_status(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    client = ToriiClient("http://torii.example", session=FakeSession([]), max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=FakeSession([]), max_retries=0, chain_discriminant=753)
     tx_hash = "ab" * 32
     queued = {
         "hash": tx_hash,
@@ -468,7 +468,7 @@ def test_signed_role_scoped_escrow_queries_use_native_query_payloads(
         },
     }
     session = FakeSession([_response(response_payload), _response(response_payload)])
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     seller_records = client.list_asset_escrows_by_seller(
         seller=_account_address(0x22),
@@ -492,7 +492,7 @@ def test_signed_role_scoped_escrow_queries_use_native_query_payloads(
         b"buyer-query",
     ]
     assert query_network_ids == [NETWORK_ID, NETWORK_ID]
-    assert [call["url"] for call in session.calls] == ["http://torii.example/v1/query"] * 2
+    assert [call["url"] for call in session.calls] == ["https://torii.example/v1/query"] * 2
 
 
 @pytest.mark.parametrize(
@@ -522,7 +522,7 @@ def test_public_query_helpers_reject_raw_network_bytes_before_native_dispatch(
     monkeypatch.setitem(sys.modules, f"{PURE_PACKAGE}.crypto", crypto)
 
     session = FakeSession([])
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
     calls = (
         lambda: client.get_asset_escrow(
             escrow_id="escrow",
@@ -562,7 +562,7 @@ def test_public_query_helpers_reject_legacy_network_keyword_aliases(
     retired_key: str,
 ) -> None:
     session = FakeSession([])
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
     calls = (
         lambda: client.get_asset_escrow(
             escrow_id="escrow",
@@ -661,7 +661,7 @@ def test_verified_committed_transaction_joins_signed_query_to_required_finality_
             _norito_response(b"transaction-response"),
         ]
     )
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
     verified = client.get_verified_committed_transaction(
         transaction_hash=transaction_hash,
@@ -968,7 +968,7 @@ def test_contract_intents_prepare_ordered_batch_and_keep_signing_local(
     session = FakeSession(
         [_response(_prepared_batch_response([first, second], instruction))]
     )
-    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753)
     draft = FakeDraft()
     submitted: dict[str, Any] = {}
     client._transaction_draft = lambda **kwargs: draft
@@ -1004,7 +1004,7 @@ def test_contract_intents_prepare_ordered_batch_and_keep_signing_local(
 
 def test_single_contract_call_is_the_local_batch_convenience_form() -> None:
     client = ToriiClient(
-        "http://torii.example",
+        "https://torii.example",
         session=FakeSession([]),
         max_retries=0,
         chain_discriminant=753,
@@ -1038,7 +1038,7 @@ def test_single_contract_call_is_the_local_batch_convenience_form() -> None:
 
 
 def test_verified_committed_transaction_requires_explicit_trust_before_request() -> None:
-    client = ToriiClient("http://torii.example", session=FakeSession([]), max_retries=0, chain_discriminant=753)
+    client = ToriiClient("https://torii.example", session=FakeSession([]), max_retries=0, chain_discriminant=753)
     with pytest.raises(TypeError, match="required keyword-only"):
         client.get_verified_committed_transaction(
             transaction_hash="11" * 32, authority="authority@payments",

@@ -1535,11 +1535,22 @@ fn token_commands(workspace: &Workspace) -> Vec<Vec<String>> {
             &hash,
         ],
         vec!["app", "status", "--manifest", text(&app)],
+        vec!["agent", "status"],
+        vec!["agent", "mailbox-status", "--apartment-name", "desk"],
+        vec![
+            "agent",
+            "restart",
+            "--apartment-name",
+            "desk",
+            "--reason",
+            "maintenance",
+        ],
+        vec!["model", "training-job-status", "--job-id", "job-1"],
     ]
     .into_iter()
     .map(|command| {
         let mut command = command.into_iter().map(str::to_owned).collect::<Vec<_>>();
-        if command[0] == "service" {
+        if matches!(command[0].as_str(), "service" | "model") {
             command.extend(["--service-name".to_owned(), SERVICE.to_owned()]);
         }
         command
@@ -1549,8 +1560,6 @@ fn token_commands(workspace: &Workspace) -> Vec<Vec<String>> {
 
 #[test]
 fn every_command_reads_its_token_from_a_file_and_never_prints_it() {
-    use iroha_fs::{PrivateDirectory, PublishMode};
-
     let (workspace, _) = ivm_workspace("revision_token_file");
     app_scaffold_args(
         workspace.dir.join("app"),
@@ -1566,12 +1575,7 @@ fn every_command_reads_its_token_from_a_file_and_never_prints_it() {
     .unwrap();
     let key = soracloud_fixture_key_pair(0x73);
     install_mock_submission_config(&AccountId::new(key.public_key().clone()), &key);
-    let root = tempfile::tempdir().unwrap();
-    let private = PrivateDirectory::open_or_create(root.path().join("private")).unwrap();
-    private
-        .write_atomic("token", b"fixture-token\n", PublishMode::CreateNew)
-        .unwrap();
-    let token = private.path().join("token");
+    let token = token_file("fixture-token\n");
     let echo = |path: &str| {
         (
             path.to_owned(),
@@ -1582,45 +1586,35 @@ fn every_command_reads_its_token_from_a_file_and_never_prints_it() {
             },
         )
     };
+    let training_job =
+        format!("/v1/soracloud/training/job/status?service_name={SERVICE}&job_id=job-1");
     for command in token_commands(&workspace) {
-        for option in [
-            ["--api-token-file", text(&token)],
-            ["--api-token", "fixture-token"],
-        ] {
-            let server = MockHttpServer::start(BTreeMap::from([
-                echo(STATUS),
-                echo("/v1/soracloud/apps/status"),
-                echo("/v1/soracloud/apps/travel_ops/status"),
-                echo("/v1/soracloud/service/config/delete"),
-                echo("/v1/soracloud/service/secret/delete"),
-                echo("/v1/soracloud/service/secret/set"),
-            ]));
-            let mut arguments = command.iter().map(String::as_str).collect::<Vec<_>>();
-            arguments.extend(["--torii-url", &server.base_url]);
-            arguments.extend(option);
-            let error = parse(&arguments)
-                .run(&mut PublisherContext::new(&key, Some(sponsor())))
-                .unwrap_err();
-            let error = format!("{error:#}\n{error:?}");
-            assert!(!error.contains("fixture-token"), "{command:?}: {error}");
-            let requests = server.requests();
-            assert!(!requests.is_empty(), "{command:?} sent nothing: {error}");
-            assert!(
-                requests
-                    .iter()
-                    .all(|request| request.api_token.as_deref() == Some("fixture-token")),
-                "{command:?}"
-            );
-        }
-        // One credential source only.
-        let mut both = command.iter().map(String::as_str).collect::<Vec<_>>();
-        both.extend(["--torii-url", "http://127.0.0.1:1", "--api-token", "x"]);
-        both.extend(["--api-token-file", text(&token)]);
+        let server = MockHttpServer::start(BTreeMap::from([
+            echo(STATUS),
+            echo("/v1/soracloud/apps/status"),
+            echo("/v1/soracloud/apps/travel_ops/status"),
+            echo("/v1/soracloud/service/config/delete"),
+            echo("/v1/soracloud/service/secret/delete"),
+            echo("/v1/soracloud/service/secret/set"),
+            echo("/v1/soracloud/agent/status"),
+            echo("/v1/soracloud/agent/mailbox/status?apartment_name=desk"),
+            echo("/v1/soracloud/agent/restart"),
+            echo(&training_job),
+        ]));
+        let mut arguments = command.iter().map(String::as_str).collect::<Vec<_>>();
+        arguments.extend(["--torii-url", &server.base_url]);
+        arguments.extend(["--api-token-file", text(&token.path)]);
+        let error = parse(&arguments)
+            .run(&mut PublisherContext::new(&key, Some(sponsor())))
+            .unwrap_err();
+        let error = format!("{error:#}\n{error:?}");
+        assert!(!error.contains("fixture-token"), "{command:?}: {error}");
+        let requests = server.requests();
+        assert!(!requests.is_empty(), "{command:?} sent nothing: {error}");
         assert!(
-            <crate::Args as clap::Parser>::try_parse_from(
-                ["iroha", "soracloud"].into_iter().chain(both)
-            )
-            .is_err(),
+            requests
+                .iter()
+                .all(|request| request.api_token.as_deref() == Some("fixture-token")),
             "{command:?}"
         );
     }

@@ -596,7 +596,7 @@ bb0: _5 = no_retag copy ((*_1).0: &@Vec<types::Hash32>); _4 = <@Vec<Hash32> as D
 bb1: _0 = core::slice::<impl [Hash32]>::contains(copy _4, copy _2) => bb2;
 bb2: return;""",
     'enter': """bb22: Core.hint = move _42; Core.awaiting = const false; Core.height = copy _2; Core.view = const @enterView_u64; _46 = round::<impl Core>::reset_view(copy _1) => bb23;
-bb23: Core.late_entry = copy _3; _47 = @Option::<u64>::None; Core.timeout_view = move _47; _48 = @Option::<machine::Held>::None; drop(Core.proposal) => bb24;
+bb23: Core.late_entry = copy _3; _47 = @Option::<u64>::None; Core.timeout_view = move _47; _48 = @Option::<Held>::None; drop(Core.proposal) => bb24;
 bb24: Core.proposal = move _48; _49 = <Mine as Default>::default() => bb26;
 bb26: drop(Core.mine) => bb27;
 bb27: Core.mine = move _49; _51 = &mut Core.control_received; _50 = BTreeMap::<types::PublicKey, u64>::clear(move _51) => bb29;

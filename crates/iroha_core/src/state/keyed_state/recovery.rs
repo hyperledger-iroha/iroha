@@ -8,17 +8,12 @@ use crate::{
     sumeragi::certified_chain::{CertifiedBlock, CertifiedChain},
 };
 
-#[cfg(feature = "taira-cut")]
-#[path = "../taira_successor/published.rs"]
-mod taira_source;
-
 impl State {
     /// Authenticate a State decoded from a snapshot under the keyed commitment and install
     /// its published version (`specs/sumeragi.md` §16.5, E56). Returns whether a snapshot
     /// claim was discharged; a State that carries none is left untouched.
     ///
-    /// The approved import at H or the certified successor of the restored tip binds
-    /// `root(P_h)` over the whole selected
+    /// The certified successor of the restored tip binds `root(P_h)` over the whole selected
     /// schema as its parent State root. A cold build of that schema from the restored State
     /// must reproduce it, which covers the World and every State-level field: transaction
     /// membership, commit topologies, the canonical runtime, chain and network identity,
@@ -107,42 +102,6 @@ impl State {
             .checked_add(1)
             .filter(|_| usize::try_from(height) == Ok(hashes.len()))
             .ok_or_else(|| Error::Capture("snapshot history differs from its native tip".into()))?;
-        let adopted = self
-            .kura
-            .verified_adoption()
-            .filter(|approval| approval.record().height == height);
-        if let Some(approval) = adopted {
-            let tip = NativeExecutionTip::approved_predecessor(
-                &self.kura,
-                self.chain_id_ref(),
-                self.network_id_ref(),
-                hashes,
-            )
-            .map_err(Error::Capture)?;
-            if tip != claim.tip
-                || claim.certified.payload() != &approval.record().imported_state_root
-                || view
-                    .world()
-                    .runtime_selection()
-                    .id()
-                    .map_err(|e| Error::Capture(e.to_string()))?
-                    != approval.record().selection
-                || view.native_execution_tip_predecessor.get().is_some()
-            {
-                return Err(Error::Capture(
-                    "snapshot differs from the approved imported State".into(),
-                ));
-            }
-            if self
-                .kura
-                .exact_durable_blocks_count()
-                .map_err(|e| Error::Capture(e.to_string()))?
-                == hashes.len()
-            {
-                return Ok(*approval.checkpoint_header());
-            }
-            // If a successor now exists, the certified join below remains mandatory.
-        }
         let successor_hash = usize::try_from(successor)
             .ok()
             .and_then(std::num::NonZeroUsize::new)
@@ -183,9 +142,7 @@ impl State {
             ));
         }
         drop(next);
-        let header = if let Some(approval) = adopted {
-            *approval.checkpoint_header()
-        } else if self.kura.checkpoint_prefix_height() == Some(height) {
+        let header = if self.kura.checkpoint_prefix_height() == Some(height) {
             let portable = self
                 .kura
                 .walk_checkpoint_prefix_lookup(
@@ -387,42 +344,12 @@ impl State {
             .published_at(tip)
             .cloned()
             .ok_or_else(|| Error::Capture("missing original keyed State publication".into()))?;
-        // At the exact adoption height nothing has executed in the imported schema. A
-        // second cold capture must match both the installed cut and the approved root.
-        // Never invent a pre-tail execution or grant row-proof custody to this publication.
+        // Replay always executes the certified successor of a restored height, so the tip
+        // audited here was executed natively and retains its pre-tail version.
         let Some(execution) = cut.execution.as_ref() else {
-            let approval = self
-                .kura
-                .verified_adoption()
-                .filter(|approval| approval.record().height == tip.height())
-                .ok_or_else(|| {
-                    Error::Capture("keyed State restored at the Kura tip was never replayed".into())
-                })?;
-            let certified = KeyedStateRoot(approval.record().imported_state_root);
-            if self
-                .kura
-                .exact_durable_blocks_count()
-                .map_err(|e| Error::Capture(e.to_string()))?
-                != view.block_hashes().len()
-                || KeyedStateRoot(cut.published.root()) != certified
-            {
-                return Err(Error::Capture(
-                    "adoption is not the authenticated durable tip".into(),
-                ));
-            }
-            let header =
-                self.authenticated_snapshot_header(&view, RestoredKeyedClaim { tip, certified })?;
-            drop(view);
-            let (_, rebuilt) = self.cold_committed_keyed_image(tip, header)?;
-            let captured = KeyedStateRoot(rebuilt.root());
-            if captured != certified {
-                return Err(Error::RestoredKeyedMismatch {
-                    height: tip.height(),
-                    certified,
-                    captured,
-                });
-            }
-            return Ok(captured);
+            return Err(Error::Capture(
+                "keyed State restored at the Kura tip was never replayed".into(),
+            ));
         };
         // The original worker replayed this exact result. At genesis the signed body
         // authenticates only the input, so matching the locally reproduced R is essential.
@@ -438,13 +365,10 @@ impl State {
             let chain = CertifiedChain::new(&view).map_err(history_error)?;
             if tip.height() == 1 {
                 chain.committed(1).map_err(history_error)?
-            } else if view.kura().checkpoint_prefix_height() == Some(tip.height() - 1)
-                || view.kura().verified_adoption().is_some_and(|approval| {
-                    approval.record().height.checked_add(1) == Some(tip.height())
-                })
-            {
-                // An approved or portable parent has no current-format body. The sealed
-                // prefix verifies the actual successor frame, its header and exact-quorum QC.
+            } else if view.kura().checkpoint_prefix_height() == Some(tip.height() - 1) {
+                // The parent is a sealed portable checkpoint whose body and execution receipt the
+                // store omits. The portable native prefix verifies this actual successor frame,
+                // its header and its exact-quorum CommitQC against the sealed parent instead.
                 chain
                     .certified(tip.height())
                     .map_err(history_error)?
@@ -478,58 +402,6 @@ impl State {
         let header = block.block().header();
         drop(block);
         drop(view);
-        self.verify_cold_publication(&cut, execution, header)
-    }
-
-    /// Compare an isolated publication with the execution authenticated by the
-    /// archive walk. A restored publication without an original execution cannot
-    /// produce this evidence. This operation neither installs a cut nor claims it.
-    pub(crate) fn verify_taira_candidate_roots(
-        &self,
-        previous: NativeExecutionTip,
-        tip: NativeExecutionTip,
-        header: BlockHeader,
-        predecessor: KeyedStateRoot,
-        executed: KeyedStateRoot,
-    ) -> Result<KeyedStateRoot, WorldStateVerificationError> {
-        use WorldStateVerificationError as Error;
-        let view = self
-            .try_view_once()
-            .map_err(|e| Error::Capture(e.to_string()))?;
-        if !runtime::keyed_state::selected(view.world().runtime_selection())
-            || view.native_execution_tip() != Some(tip)
-            || view.latest_block_hash() != Some(tip.iroha_hash())
-            || header.hash() != tip.iroha_hash()
-            || header.prev_block_hash() != Some(previous.iroha_hash())
-            || previous.height().checked_add(1) != Some(tip.height())
-            || header.height().get() != tip.height()
-        {
-            return Err(Error::Capture(
-                "unrelated native candidate publication".into(),
-            ));
-        }
-        let cut = self
-            .keyed_versions
-            .lock()
-            .current
-            .as_ref()
-            .filter(|cut| cut.tip == tip)
-            .cloned()
-            .ok_or_else(|| Error::Capture("missing current keyed publication".into()))?;
-        drop(view);
-        let execution = cut
-            .execution
-            .as_ref()
-            .ok_or_else(|| Error::Capture("missing original candidate execution".into()))?;
-        if executed.payload() != &execution.root() {
-            return Err(Error::Capture("candidate execution root differs".into()));
-        }
-        // Check the exact H−1 publication retained by this execution. The
-        // pre-keyed case instead checks the original World accumulator and undo.
-        drop(
-            self.pq_predecessor_world(previous, tip, predecessor)
-                .map_err(Error::Capture)?,
-        );
         self.verify_cold_publication(&cut, execution, header)
     }
 
@@ -680,133 +552,6 @@ mod tests {
     }
 
     use crate::{snapshot::CapturedStateSnapshot, state::deserialize::StateRestoreError};
-
-    #[test]
-    fn adopted_checkpoint_authenticates_exact_import_before_first_successor() {
-        use crate::state::{native_execution_tip::adoption_fixture, upgrade_checkpoint};
-        let mut world = World::new();
-        runtime::keyed_state::install_for_test(&mut world);
-        let mut chain = CertifiedTestChain::start(TestChainConfig::new(world, 1_000)).unwrap();
-        chain.commit(Vec::new());
-        chain.commit(Vec::new());
-        let captured = CapturedStateSnapshot::capture(chain.state()).unwrap();
-        let imported = adoption_fixture::snapshot(&chain);
-        let certificate = adoption_fixture::certificate(&chain);
-        let record = certificate.record;
-        let configured = iroha_config::parameters::user::UpgradeCheckpoint {
-            height: record.height,
-            block_hash: record.block_hash,
-            adoption_record: Some(record.id().unwrap()),
-        };
-        let approval = certificate
-            .verify(record.network, configured.adoption_record.as_ref().unwrap())
-            .unwrap();
-        let header = *approval.checkpoint_header();
-        // A signed snapshot or a matching height/hash floor confers no import authority.
-        chain
-            .kura()
-            .set_upgrade_checkpoint(&upgrade_checkpoint::UpgradeCheckpointV1::from_config(
-                &configured,
-            ))
-            .unwrap();
-        assert!(matches!(
-            decode(&chain, &imported),
-            Err(StateRestoreError::SuccessorRequired { .. })
-        ));
-        chain.kura().install_verified_adoption(approval).unwrap();
-        assert!(
-            decode(&chain, captured.as_json()).is_err(),
-            "H-1 undo is not an imported execution"
-        );
-        let restored = decode(&chain, &imported).unwrap();
-        assert_eq!(restored.latest_block_header_fast(), Some(header));
-        assert!(
-            restored
-                .view()
-                .native_execution_tip_predecessor
-                .get()
-                .is_none()
-        );
-        assert!(
-            restored.verify_replayed_state_commitment().is_err(),
-            "undischarged import"
-        );
-        let check = |configured| {
-            upgrade_checkpoint::require_restored_adoption(
-                &restored,
-                &record.network,
-                configured,
-                Some(record.height),
-            )
-        };
-        check(Some(&configured)).unwrap();
-        assert!(check(None).is_err());
-        let mut foreign = configured;
-        foreign.adoption_record = Some([12; 32]);
-        assert!(check(Some(&foreign)).is_err());
-        assert!(restored.authenticate_restored_keyed_state().unwrap());
-        assert_eq!(
-            *restored
-                .verify_replayed_state_commitment()
-                .unwrap()
-                .payload(),
-            record.imported_state_root
-        );
-        assert!(
-            restored
-                .keyed_versions
-                .lock()
-                .current
-                .as_ref()
-                .unwrap()
-                .execution
-                .is_none()
-        );
-        crate::state::validator_committee::current_authority(&restored.view()).unwrap();
-        // This cell is outside World. A check of the predecessor World alone would miss it.
-        let mut topology = restored.commit_topology.block();
-        topology.get_mut().pop().unwrap();
-        topology.commit();
-        assert!(matches!(
-            restored.verify_replayed_state_commitment(),
-            Err(WorldStateVerificationError::RestoredKeyedMismatch { .. })
-        ));
-    }
-
-    #[test]
-    fn adopted_checkpoint_refuses_foreign_import_root_and_selection() {
-        use crate::state::native_execution_tip::adoption_fixture;
-        for changed_selection in [false, true] {
-            let mut world = World::new();
-            runtime::keyed_state::install_for_test(&mut world);
-            let mut chain = CertifiedTestChain::start(TestChainConfig::new(world, 1_000)).unwrap();
-            chain.commit(Vec::new());
-            let imported = adoption_fixture::snapshot(&chain);
-            let mut certificate = adoption_fixture::certificate(&chain);
-            if changed_selection {
-                certificate.record.selection.0[0] ^= 1;
-            } else {
-                certificate.record.imported_state_root[0] ^= 1;
-            }
-            adoption_fixture::sign(&mut certificate);
-            let record = certificate.record;
-            let approved = certificate
-                .verify(record.network, &record.id().unwrap())
-                .unwrap();
-            chain.kura().install_verified_adoption(approved).unwrap();
-            let restored = decode(&chain, &imported);
-            if changed_selection {
-                assert!(restored.is_err());
-            } else {
-                let restored = restored.unwrap();
-                assert!(matches!(
-                    restored.authenticate_restored_keyed_state(),
-                    Err(WorldStateVerificationError::RestoredKeyedMismatch { .. })
-                ));
-                assert!(restored.keyed_versions.lock().restored_claim().is_some());
-            }
-        }
-    }
 
     /// Decode a snapshot over the chain's Kura, then install the node configuration the
     /// source executed under, as the daemon does between the decode and node preparation.

@@ -10,7 +10,7 @@ use crate::{
     backend::{IpaBackend, traits::IpaGroup},
     errors::Error,
     ipa::{IpaProof, IpaProver, commit_vec},
-    ipa::{IpaVerifierWitness, derive_ipa_verifier_witness},
+    ipa::{IpaVerifierWitness, derive_ipa_verifier_witness, verify_ipa_equation},
     params::Params,
     transcript::Transcript,
 };
@@ -106,13 +106,7 @@ impl<B: IpaBackend> Polynomial<B> {
                 actual: self.len(),
             });
         }
-        // Build public vector b = [1, z, z^2, ..., z^{n-1}]
-        let mut b = Vec::with_capacity(n);
-        let mut pow = B::Scalar::one();
-        for _ in 0..n {
-            b.push(pow);
-            pow = pow.mul(z);
-        }
+        let b = evaluation_vector::<B>(n, z);
         let t = self.evaluate(z);
         Self::absorb_statement(params, transcript, z, p_g, t, metadata);
         let proof = IpaProver::<B>::prove(params, transcript, &self.coeffs, &b, p_g, t)?;
@@ -149,10 +143,9 @@ impl<B: IpaBackend> Polynomial<B> {
         proof: &IpaProof<B>,
         metadata: PolyOpenTranscriptMetadata,
     ) -> Result<(), Error> {
-        Self::derive_open_verifier_witness_with_metadata(
-            params, transcript, z, p_g, t, proof, metadata,
-        )
-        .map(|_| ())
+        let b = evaluation_vector::<B>(params.n(), z);
+        Self::absorb_statement(params, transcript, z, p_g, t, metadata);
+        verify_ipa_equation::<B>(params, transcript, &b, p_g, t, proof)
     }
     /// Derive the verifier witness for an opening proof while binding the
     /// supplied metadata into the Fiat-Shamir transcript.
@@ -174,13 +167,7 @@ impl<B: IpaBackend> Polynomial<B> {
         proof: &IpaProof<B>,
         metadata: PolyOpenTranscriptMetadata,
     ) -> Result<IpaVerifierWitness<B>, Error> {
-        let n = params.n();
-        let mut b = Vec::with_capacity(n);
-        let mut pow = B::Scalar::one();
-        for _ in 0..n {
-            b.push(pow);
-            pow = pow.mul(z);
-        }
+        let b = evaluation_vector::<B>(params.n(), z);
         Self::absorb_statement(params, transcript, z, p_g, t, metadata);
         let witness = derive_ipa_verifier_witness::<B>(params, transcript, &b, p_g, t, proof)?;
         if witness.accumulation.final_q == witness.accumulation.expected_term {
@@ -189,6 +176,16 @@ impl<B: IpaBackend> Polynomial<B> {
             Err(Error::VerificationFailed)
         }
     }
+}
+/// The public vector `[1, z, z^2, ..., z^{n-1}]` of an opening at `z`.
+fn evaluation_vector<B: IpaBackend>(n: usize, z: B::Scalar) -> Vec<B::Scalar> {
+    let mut powers = Vec::with_capacity(n);
+    let mut power = B::Scalar::one();
+    for _ in 0..n {
+        powers.push(power);
+        power = power.mul(z);
+    }
+    powers
 }
 fn absorb_optional_metadata(transcript: &mut Transcript, scope: &str, value: Option<[u8; 32]>) {
     let mut payload = [0u8; 33];

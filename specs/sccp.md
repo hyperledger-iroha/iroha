@@ -2680,7 +2680,8 @@ verify the deployment before the vote (§4.14.4).
     proof-carrying advances from its public RPC endpoints
     with the same `iroha_sccp_rpc` builders that wallets use (§8) and submits
     them as exempt `KeeperAdvance` transactions. Admission keeps at most one
-    pending exempt advance per `(authority, network)`, and the proposer
+    pending exempt advance per `(authority, network)` and never rate-limits
+    the node's own keeper (§4.19), and the proposer
     includes at most one exempt advance per network per block. It steps each
     advance to `max_advance_bytes` and drops, with a warning, an advance that
     still does not fit. Its submissions are verified like anyone's, so a lying
@@ -4372,8 +4373,56 @@ are per exempt kind, never across kinds: one keepalive per authority (the queue
 also drops keepalives that a newer tip makes not due), forgery evidence
 deduplicated by `(g, m, signers)` and against recorded offences (§4.9), one
 keeper advance per authority and network, and one self-claim per authority and
-per `message_id` (§4.12.4). Ingress MUST rate-limit unverifiable advances per
-peer connection. Every SCCP instruction routes to the universal data space.
+per `message_id` (§4.12.4). Every SCCP instruction routes to the universal data
+space.
+
+**Light-client ingress.** A keeper advance and a self-claim cost nothing until
+they are included, but pre-verification checks every signed step they carry.
+Pending limits name authorities, which a sender can make up, so they do not
+bound that work. Before a node verifies such a submission:
+
+1. It refuses a submission whose pending limit a queued transaction already
+   holds, whatever the submission carries.
+2. It asks a token bucket with the rate and burst of §4.9 (8 per second, burst
+   32), separate from the one for forgery evidence. One Ethereum update, one BSC
+   attestation or up to 1 024 Ed25519 checks cost one token, and every frame
+   costs at least one. The sources are:
+
+   - each peer that the World registers, for the gossip that it produces. A
+     relay hub does not answer for the messages that it forwards; their producer
+     signed them;
+   - each such peer again, for the submissions that it forwards from its own
+     Torii clients, which the forwarded request does not name;
+   - all clients together. A client is one IPv4 address or one IPv6 /64 network
+     that submits to this node's Torii, as `torii.transport.trusted_proxy_cidrs`
+     resolves it. Submissions without such a name, for example the gossip of
+     unregistered peers, whose identities cost nothing, count as one more client.
+
+   A source may start a submission while it owes fewer than 8 tokens, whatever
+   the others owe. The submission then owes its full cost, also above the burst,
+   and elapsed time repays all sources in equal parts. So all sources together
+   get 8 tokens per second, and none of them can keep another out.
+
+   The part of the clients repays them in equal parts again, and the limit of 8
+   tokens applies to each client. A sender can have many addresses, so the
+   clients also have one limit together: none of them starts a submission while
+   their debts, each counted as at least 1 and at most 8 tokens, sum to 32 or
+   more. One client therefore cannot keep another out, and at most 32 clients
+   owe anything, besides those whose claim is still being verified. Four clients
+   that keep their debts at 8 tokens or more do keep the other clients out, but
+   no peer, and they get no more work done.
+
+   A frame is charged before its verification. The charge is taken back only if
+   this node has no memory for the rows of the result. The verifier reserves them
+   before its first key or signature check. Memory that is refused later leaves
+   the charge, because such checks may have been made by then and a sender could
+   repeat them for nothing.
+
+The node's own keeper (§4.13.4) skips the bucket. A refusal is local and
+temporary (`429` at Torii): the node remembers nothing about the submission, so
+the same bytes can be admitted later. Block execution and block validation
+verify advances and proofs without pre-verification. Neither limit applies to
+them, so neither can change which blocks are valid.
 
 The only SCCP permission token is `CanProposeSccpRouteGovernance`, which only
 allows proposing. Its grant and revoke rule is `OnlyGenesis`

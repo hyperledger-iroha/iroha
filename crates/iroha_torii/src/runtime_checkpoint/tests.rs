@@ -249,11 +249,21 @@ async fn runtime_checkpoint_routes_authenticate_bound_inventory_and_retain_respo
         app.query_fanout_inflight.available_bytes() < available,
         "original pool credit lives through response drain"
     );
+    let unread = response
+        .extensions()
+        .get::<crate::UnreadQueryMemory>()
+        .expect("the unread response names its credit");
+    assert!(unread.charge_reader(&app, "192.0.2.1"));
+    assert_eq!(
+        app.query_delivery_shares.held("192.0.2.1"),
+        available - app.query_fanout_inflight.available_bytes()
+    );
     assert_eq!(
         &axum::body::to_bytes(response.into_body(), 7).await.unwrap()[..],
         b"bounded"
     );
     assert_eq!(app.query_fanout_inflight.available_bytes(), available);
+    assert_eq!(app.query_delivery_shares.held("192.0.2.1"), 0);
     let response = router
         .clone()
         .oneshot(request(

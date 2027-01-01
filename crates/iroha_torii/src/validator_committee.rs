@@ -377,17 +377,23 @@ pub async fn handler_validator_committee_status(
     rate_limit_requests_with_cost(&app, &key, FINALITY_HEAVY_QUERY_RATE_COST).await?;
     let admission = acquire_query_admission(app.as_ref(), true).await?;
     // This bodyless GET owns two native finality artifacts and potentially
-    // the entire pending DKG transcript. Use the configured finality ceiling
-    // with the committee's seven phases. Acquire exactly that working set
-    // from the shared pool before opening State, and retain it through egress.
-    let envelope = match CommitteeMemoryEnvelope::new(
-        app.finality_working_set_bytes,
-        app.torii_proxy_max_response_bytes,
-    ) {
-        Ok(envelope) => envelope,
-        Err(response) => return Ok(response),
+    // the entire pending DKG transcript. Use the configured finality ceiling,
+    // or what a busy pool has free, with the committee's seven phases. Acquire
+    // exactly that working set from the shared pool before opening State, and
+    // retain it through encoding.
+    let Some((credit, working_set_bytes)) = try_acquire_native_working_set(&app) else {
+        return Ok(query_fanout_memory_exhausted());
     };
-    let reservation = match try_acquire_query_memory_envelope(&app, envelope.reservation) {
+    let envelope =
+        match CommitteeMemoryEnvelope::new(working_set_bytes, app.torii_proxy_max_response_bytes) {
+            Ok(envelope) => envelope,
+            Err(response) => return Ok(response),
+        };
+    let reservation = match QueryFanoutMemoryReservation::from_admitted_fanout(
+        credit,
+        envelope.reservation,
+        app.query_fanout_inflight.generation(),
+    ) {
         Ok(reservation) => reservation,
         Err(response) => return Ok(response),
     };
@@ -418,7 +424,10 @@ pub async fn handler_validator_committee_status(
         true,
     )
     .await?;
-    Ok(hold_query_fanout_memory_in_response_body(
+    // The client is charged for what the finished response keeps. Until it reads the
+    // last byte, that is its exact buffer and controls, not the working set.
+    Ok(deliver_query_fanout_memory_in_response_body(
+        &app,
         response,
         reservation,
     ))

@@ -86,7 +86,7 @@ def test_draft_plain_ballot_requires_canonical_lossless_quantity() -> None:
             }
         )
     )
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     client.draft_plain_ballot(
         authority=CANONICAL_OWNER,
@@ -135,7 +135,7 @@ def test_draft_zk_ballot_v1_lock_hints_reject_noncanonical_quantity(
     amount: Any,
 ) -> None:
     session = RecordingSession()
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     with pytest.raises(RuntimeError, match="quantity"):
         client.draft_zk_ballot_v1(
@@ -177,7 +177,7 @@ def test_mock_server_accepts_canonical_zk_v1_ballot() -> None:
         )
         configured.raise_for_status()
 
-        result = ToriiClient(server.base_url).draft_zk_ballot_v1(
+        result = ToriiClient(server.base_url, allow_local_http=True).draft_zk_ballot_v1(
             authority=CANONICAL_OWNER,
             network_id=GOVERNANCE_NETWORK_ID,
             canonical_auth=_canonical_auth(),
@@ -232,7 +232,7 @@ def test_mock_server_rejects_retired_legacy_zk_ballot_route() -> None:
 def test_draft_zk_ballot_v1_rejects_incomplete_lock_hints() -> None:
     session = RecordingSession()
     session.queue(StubResponse(payload={"ok": True}))
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     with pytest.raises(RuntimeError, match="owner, amount, duration_blocks"):
         client.draft_zk_ballot_v1(
@@ -249,7 +249,7 @@ def test_draft_zk_ballot_v1_rejects_incomplete_lock_hints() -> None:
 def test_draft_zk_ballot_v1_rejects_noncanonical_owner() -> None:
     session = RecordingSession()
     session.queue(StubResponse(payload={"ok": True}))
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     with pytest.raises(RuntimeError, match="canonical I105 account id"):
         client.draft_zk_ballot_v1(
@@ -268,7 +268,7 @@ def test_draft_zk_ballot_v1_rejects_noncanonical_owner() -> None:
 def test_draft_zk_ballot_v1_normalizes_hex_hints() -> None:
     session = RecordingSession()
     session.queue(StubResponse(payload={"drafted": True, "tx_instructions": [{"wire_id": "CastZkBallotV1", "payload_hex": "00"}]}))
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     client.draft_zk_ballot_v1(
         authority=CANONICAL_OWNER,
@@ -293,7 +293,7 @@ def test_draft_zk_ballot_v1_normalizes_hex_hints() -> None:
 def test_draft_zk_ballot_v1_rejects_invalid_hex_hints() -> None:
     session = RecordingSession()
     session.queue(StubResponse(payload={"ok": True}))
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     with pytest.raises(RuntimeError, match="root_hint"):
         client.draft_zk_ballot_v1(
@@ -314,7 +314,7 @@ def test_subscription_plans_use_the_collection_contract() -> None:
         "items": [{"id": "plan#subs", "provider": provider, "billing": {}, "pricing": {"kind": "fixed"}}],
         "next_cursor": "next-plan", "total": 1,
     }))
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
     page = client.subscription_plans.list(filter=f'provider = "{provider}"', limit=10, include_total=True)
     assert page.total == 1
     assert page.next_cursor == "next-plan"
@@ -339,7 +339,7 @@ def test_create_subscription_plan_posts_payload() -> None:
             }
         )
     )
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     result = client.create_subscription_plan(
         authority=CANONICAL_OWNER,
@@ -365,7 +365,7 @@ def test_subscriptions_use_flat_collection_rows_and_cursor_paging() -> None:
         "next_cursor": "next-subscription",
     }))
     session.queue(StubResponse(payload={"items": [], "next_cursor": None}))
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
     rows = list(client.subscriptions.iter(filter='status = "active"', limit=25))
     assert rows[0]["id"] == "sub-1$subscriptions"
     assert rows[0]["status"] == "active"
@@ -379,7 +379,7 @@ def test_subscriptions_use_flat_collection_rows_and_cursor_paging() -> None:
 
 def test_subscriptions_reject_removed_paging_params() -> None:
     session = RecordingSession()
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
     with pytest.raises(TypeError):
         client.subscriptions.list(offset=0)
     assert session.calls == []
@@ -404,7 +404,7 @@ def test_create_subscription_posts_payload() -> None:
             }
         )
     )
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     result = client.create_subscription(
         authority=CANONICAL_OWNER,
@@ -438,7 +438,7 @@ def test_get_subscription_encodes_path_and_parses_response() -> None:
             }
         )
     )
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     record = client.get_subscription("sub-1$subscriptions")
 
@@ -450,7 +450,7 @@ def test_get_subscription_encodes_path_and_parses_response() -> None:
 def test_get_subscription_returns_none_on_404() -> None:
     session = RecordingSession()
     session.queue(StubResponse(status_code=404, payload=None))
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     assert client.get_subscription("sub-404$subscriptions") is None
 
@@ -466,7 +466,7 @@ def test_subscription_actions_post_payloads() -> None:
             "details": {},
             "tx_instructions": [{"wire_id": "set", "payload_hex": "00"}],
         }))
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     client.pause_subscription("sub-1", authority=CANONICAL_OWNER, canonical_auth=_canonical_auth())
     client.resume_subscription(
@@ -496,7 +496,7 @@ def test_subscription_actions_post_payloads() -> None:
 
 def test_record_subscription_usage_uses_canonical_quantity_boundary() -> None:
     session = RecordingSession()
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
     canonical_values = [
         "0",
         "12.5",

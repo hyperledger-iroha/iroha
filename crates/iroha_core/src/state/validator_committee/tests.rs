@@ -1,8 +1,5 @@
 //! Real BLS-generation and adaptive threshold-share tests for frozen committee preparation.
 
-#[cfg(feature = "taira-cut")]
-#[path = "tests/archived.rs"]
-mod archived;
 #[path = "tests/generation.rs"]
 mod generation;
 #[path = "tests/incumbent.rs"]

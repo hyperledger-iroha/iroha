@@ -66,7 +66,9 @@ _BINDINGS = {
     f"{CORE}/types.rs": ("pub type ValidatorIndex = u32;", "mod control_witness;",
                          "pub use control_witness::{ControlWitness, MAX_CONTROL_WITNESS_BYTES};"),
     "crates/iroha_core/src/lib.rs": ("#[cfg_attr(test, deny(clippy::large_stack_arrays))] pub mod sumeragi;",),
-    f"{NODE}/mod.rs": ("pub mod driver;", "pub mod records;", "pub mod node;", "pub mod crypto;", "pub mod executor;", "pub mod lanes;"),
+    f"{NODE}/mod.rs": ("pub mod driver;", "pub mod records;", "pub mod node;", "pub mod crypto;", "pub mod executor;", "pub mod lanes;",
+                       "pub mod certified_chain;"),
+    f"{NODE}/certified_chain.rs": ("mod taira_resume;",),
     f"{NODE}/lanes/mod.rs": ("pub mod runner;", "pub mod step;"),
     LANE_RUNNER: ("mod startup;",),
     EXECUTOR: ("pub(crate) mod publication;", "mod preparation;", "mod replay;"),
@@ -228,17 +230,6 @@ _WORKER_NEW = """fn new(driver: Driver<N, R, B, K, C, E>, config: DriverConfig, 
 # These complete items are reviewed source anchors. Their opaque helper calls,
 # filesystem and worker scheduling are interfaces to the proofs.
 _WIRING = {
-    # The import is an independently verified initial condition for the ordinary driver.
-    # Bind the actual branches that can supply its tip, record bytes and first parent root.
-    "approvedContinuity": (f"{NODE}/node/adoption.rs", None, "pub(super) fn continuity("),
-    "approvedActivation": (f"{NODE}/node/adoption.rs", "Continuity", "pub(super) fn confirm("),
-    "approvedInit": (f"{NODE}/node/adoption.rs", None, "pub(super) fn init("),
-    "approvedTip": ("crates/iroha_core/src/state/native_execution_tip.rs", "NativeExecutionTip", "pub(crate) fn approved_predecessor("),
-    "approvedSnapshot": ("crates/iroha_core/src/state/keyed_state/recovery.rs", "State", "fn authenticated_snapshot_header("),
-    "approvedContext": (TAIRA_RESUME, None, "pub(super) fn taira_root("),
-    "approvedBoundary": (f"{NODE}/certified_chain/taira_prefix.rs", "ArchiveBoundary", "pub(super) fn check("),
-    "approvedSource": (f"{NODE}/certified_chain/taira_prefix.rs", None, "pub(super) fn checked_root<'h>("),
-    "approvedExecution": (EXECUTOR, EXECUTOR_WORKER, "fn prepare_original_result("),
     "restartReplayRange": (f"{NODE}/node.rs", None, "fn prepare_with_checkpoint_writer_inner("),
     "restartGenesis": (f"{NODE}/node.rs", None, "fn prepare_genesis("),
     "restartReplayState": (f"{NODE}/node.rs", None, "fn prepare_restored("),
@@ -423,8 +414,6 @@ _WIRING = {
 # These are the reviewed lint/derive attributes directly on the selected item.
 # A cfg on the item, its impl, or the file module path changes its ownership check.
 _ATTRIBUTES = {
-    "approvedSnapshot": "#[inline(never)]",
-    "approvedInit": '#[expect(clippy::result_large_err, reason = "Retain original typed startup failures.")]',
     "installRecords": "#[allow(clippy::too_many_arguments)]",
     "installUnderLock": "#[allow(clippy::too_many_arguments)]",
     "restartReplayRange": '#[expect(clippy::result_large_err, reason = "Retain the original typed local refusal.")]',
@@ -486,7 +475,7 @@ _ARMS = {
 
 for key in ("guardSigningKey", "restartGenesis", "restartReplayWorker", "restartReplayRetire", "executorPrepareCall", "executorVerifyPrepared", "executorWorkerOrigin", "executorEncoder",
             "executorOperations", "executorAdmission", "executorWorkerCommit", "executorCommitWith", "executorCommitInner",
-            "executorFinish", "executorPrepareInner", "approvedExecution"):
+            "executorFinish", "executorPrepareInner"):
     _ATTRIBUTES[key] = _ATTRIBUTES["applyRecoveryRefusal"]
 
 _RULES.update(kura_append.RULES | kura_disk.RULES)

@@ -261,6 +261,15 @@ impl ReplayCache {
     ) -> Result<(), InsertError> {
         self.insert(key, Some(owner), Instant::now, |ttl| ttl.min(lifetime))
     }
+    /// The owner whose share holds the live evidence for `key`.
+    #[cfg(test)]
+    pub(crate) fn owner_of(&self, key: Hash) -> Option<ReplayOwner> {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.entries.get(&key).and_then(|entry| entry.owner)
+    }
     #[cfg(test)]
     fn check_and_insert_at(&self, key: &str, now: Instant) -> Result<(), InsertError> {
         // Callers may include an attacker-sized authority representation in
@@ -721,6 +730,37 @@ mod tests {
         assert_eq!(inner.entries.len(), 1);
         inner.prune_expired(entry.inserted_at + Duration::from_secs(70));
         assert!(inner.entries.is_empty() && inner.owners.is_empty());
+    }
+
+    #[test]
+    fn a_nonce_stays_consumed_when_its_owner_changes() {
+        let cache = ReplayCache::new(
+            Duration::from_secs(300),
+            NonZeroUsize::new(8).expect("non-zero"),
+        );
+        let registered = ReplayOwner::Registered(Hash::new(b"account"));
+        for (label, first, second) in [
+            (
+                "registered-between-uses",
+                ReplayOwner::Unregistered,
+                registered,
+            ),
+            (
+                "removed-between-uses",
+                registered,
+                ReplayOwner::Unregistered,
+            ),
+        ] {
+            let key = Hash::new(label.as_bytes());
+            cache
+                .check_and_insert_with_minimum_ttl(key, first, Duration::ZERO)
+                .expect("first use of the nonce");
+            assert_eq!(cache.owner_of(key), Some(first));
+            assert_eq!(
+                cache.check_and_insert_with_minimum_ttl(key, second, Duration::ZERO),
+                Err(InsertError::Replay)
+            );
+        }
     }
 
     #[test]

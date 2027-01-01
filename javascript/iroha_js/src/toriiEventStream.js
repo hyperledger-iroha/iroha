@@ -11,6 +11,16 @@ import { ToriiError } from "./toriiErrors.js";
 import { parseStrictLosslessJson } from "./strictLosslessJson.js";
 import { hasUnquotedLongInteger, toPlainJson } from "./query/page.js";
 
+// Count UTF-16 code units after normalizing line endings. The blank line
+// delimiter is excluded even when its two line endings arrive separately.
+export const SSE_FRAME_MAX_CHARS = 8 * 1024 * 1024;
+
+function requireBoundedSseFrame(length) {
+  if (length > SSE_FRAME_MAX_CHARS) {
+    throw new Error(`Torii SSE frame exceeds ${SSE_FRAME_MAX_CHARS} characters`);
+  }
+}
+
 function parseSseEventFrame(rawFrame) {
   let event = null;
   let id = null;
@@ -55,22 +65,23 @@ function createSseDecoder({ fatal = false } = {}) {
   const decoder = new TextDecoder("utf-8", { fatal });
   let buffer = "";
   let afterCr = false;
-  return (bytes) => {
+  return function* decode(bytes) {
     let chunk = decoder.decode(bytes, { stream: bytes !== undefined });
-    if (!chunk) return [];
+    if (!chunk) return;
     if (afterCr && chunk.startsWith("\n")) chunk = chunk.slice(1);
     afterCr = chunk.endsWith("\r");
     let start = Math.max(0, buffer.length - 1);
     buffer += chunk.replace(/\r\n?/gu, "\n");
-    const events = [];
     let end;
     while ((end = buffer.indexOf("\n\n", start)) !== -1) {
+      requireBoundedSseFrame(end);
       const event = parseSseEventFrame(buffer.slice(0, end));
-      if (event !== null) events.push(event);
       buffer = buffer.slice(end + 2);
       start = 0;
+      if (event !== null) yield event;
     }
-    return events;
+    // A final LF may be the first half of the blank line between frames.
+    requireBoundedSseFrame(buffer.endsWith("\n") ? buffer.length - 1 : buffer.length);
   };
 }
 
@@ -128,15 +139,13 @@ export async function* readSseEvents(body, {
         : await pending;
       rejectPending = undefined;
       throwIfAborted(signal);
-      if (result.done) {
-        finished = true;
-        decoder();
-        return;
-      }
-      for (const event of decoder(result.value)) {
-        throwIfAborted(signal);
+      const done = result.done;
+      if (done) finished = true;
+      for (const event of decoder(done ? undefined : result.value)) {
         yield event;
+        throwIfAborted(signal);
       }
+      if (done) return;
     }
   } finally {
     unsubscribe?.();

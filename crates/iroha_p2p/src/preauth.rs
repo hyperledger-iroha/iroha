@@ -24,7 +24,7 @@ pub fn canonical_remote_ip(ip: IpAddr) -> IpAddr {
 
 /// Who a connection counts against. One IPv6 customer owns a whole /64, so its addresses share
 /// one bound. Otherwise a single machine could fill every slot for unauthenticated peers.
-fn source_network(ip: IpAddr) -> IpAddr {
+pub fn source_network(ip: IpAddr) -> IpAddr {
     match canonical_remote_ip(ip) {
         IpAddr::V6(ip) => IpAddr::V6((u128::from(ip) & !u128::from(u64::MAX)).into()),
         ip @ IpAddr::V4(_) => ip,

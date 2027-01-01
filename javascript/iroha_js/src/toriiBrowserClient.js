@@ -1936,10 +1936,9 @@ export class ToriiBrowserClient {
       cache: "no-store",
       headers,
     };
-    const hasCanonicalNonce = Object.keys(headers).some(
-      (name) => name.toLowerCase() === "x-iroha-nonce",
-    );
-    if (normalizedOptions.oneShot === true || hasCanonicalNonce) {
+    // Fetch drops only Authorization on a cross-origin redirect and would carry
+    // the other credential headers to the new host.
+    if (normalizedOptions.oneShot === true || headersContainCredentials(headers)) {
       init.redirect = "error";
     }
     if (normalizedOptions.rawBody !== undefined) {
@@ -2061,7 +2060,13 @@ export class ToriiBrowserClient {
       const result = await fetchToriiResponse(
         this.#fetchImpl,
         url,
-        { method, cache: "no-store", headers, signal },
+        {
+          method,
+          cache: "no-store",
+          headers,
+          signal,
+          ...(headersContainCredentials(headers) ? { redirect: "error" } : {}),
+        },
         DEFAULT_SUCCESS_STATUSES,
         {
           maximumBodyBytes,
@@ -2185,6 +2190,8 @@ export class ToriiBrowserClient {
   /**
    * Page native bond records (`GET /v1/bonds`) as native snake_case JSON:
    * `{ items, nextCursor, total? }`, at most 20 records and 16 MiB per page.
+   * The configured canonical signer signs the three bond reads; an unsigned read
+   * sees public data spaces only.
    */
   async listBonds(options = {}) {
     const opts = requireSupportedOptions(
@@ -2193,6 +2200,7 @@ export class ToriiBrowserClient {
       new Set(["signal", "limit", "cursor", "filter"]),
     );
     const payload = await this._json("GET", "/v1/bonds", {
+      dataspaceVisible: true,
       signal: signalFrom(opts),
       params: bondRecordPageParams(opts, "listBonds"),
       maximumBodyBytes: BOND_RECORD_PAGE_MAX_BYTES,
@@ -2201,12 +2209,13 @@ export class ToriiBrowserClient {
     return normalizeBondRecordPage(payload, "bond page response");
   }
 
-  /** Fetch one native bond record (`GET /v1/bonds/{bond_id}`, at most 2 MiB); null when it is not registered. */
+  /** Fetch one native bond record (`GET /v1/bonds/{bond_id}`, at most 2 MiB); null when the reader sees no such bond. */
   async getBond(bondId, options = {}) {
     const bond = normalizeAssetDefinitionId(bondId, "getBond.bondId");
     const opts = signalOnlyOptions(options, "getBond options");
     let missing = false;
     const payload = await this._json("GET", `/v1/bonds/${encodeURIComponent(bond)}`, {
+      dataspaceVisible: true,
       signal: signalFrom(opts),
       maximumBodyBytes: BOND_RECORD_MAX_BYTES,
       successStatuses: [200, 404],
@@ -2225,7 +2234,7 @@ export class ToriiBrowserClient {
   /**
    * Page the record-date entitlements of one bond
    * (`GET /v1/bonds/{bond_id}/entitlements`), in cash-flow then holder order;
-   * null when the bond is not registered. At most 1000 rows and 4 MiB per page.
+   * null when the reader sees no such bond. At most 1000 rows and 4 MiB per page.
    */
   async getBondEntitlements(bondId, options = {}) {
     const bond = normalizeAssetDefinitionId(bondId, "getBondEntitlements.bondId");
@@ -2239,6 +2248,7 @@ export class ToriiBrowserClient {
       : normalizeAccountId(opts.holder, "getBondEntitlements.holder");
     let missing = false;
     const payload = await this._json("GET", `/v1/bonds/${encodeURIComponent(bond)}/entitlements`, {
+      dataspaceVisible: true,
       signal: signalFrom(opts),
       params: bondEntitlementPageParams({ ...opts, holder }, "getBondEntitlements"),
       maximumBodyBytes: BOND_ENTITLEMENT_PAGE_MAX_BYTES,
@@ -2543,6 +2553,7 @@ export class ToriiBrowserClient {
         headers: streamRequestHeaders(client.#defaultHeaders),
         signal,
       };
+      if (headersContainCredentials(init.headers)) init.redirect = "error";
       await client._applyDataspaceReadIdentity(url, init);
       const response = await fetchUntilAborted(client.#fetchImpl, url, {
         ...init, signal: callerSignal,

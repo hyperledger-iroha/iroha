@@ -618,6 +618,37 @@ mod tests {
         assert_eq!(vec, decoded);
     }
     #[test]
+    fn smallvec_bounds_the_declared_count_before_allocating() {
+        type Words = SmallVec<[u64; 2]>;
+        let decode = |bytes: &[u8]| <Words as ncore::DecodeFromSlice>::decode_from_slice(bytes);
+        let layouts = [ncore::WireLayout::Fixed, ncore::WireLayout::Dense];
+        for layout in layouts {
+            let _guard = ncore::WireLayoutGuard::enter(layout);
+            for count in [1_u64, 3, 1 << 61, u64::MAX] {
+                let mut bytes = Vec::new();
+                ncore::write_seq_len(&mut bytes, count).unwrap();
+                assert!(matches!(decode(&bytes), Err(ncore::Error::LengthMismatch)));
+            }
+            let mut bytes = Vec::new();
+            ncore::serialize_to_buffer(&Words::from(vec![1, 2, 3, 4]), &mut bytes).unwrap();
+            let limits = |elements, allocated| {
+                ncore::DecodeLimits::new(elements, usize::MAX, usize::MAX, allocated, usize::MAX)
+            };
+            let refused = ncore::with_decode_limits(limits(4, 31), || decode(&bytes));
+            assert!(matches!(
+                refused,
+                Err(error) if error.decode_resource_error().is_some()
+            ));
+            let refused = ncore::with_decode_limits(limits(3, usize::MAX), || decode(&bytes));
+            assert!(matches!(
+                refused,
+                Err(error) if error.decode_resource_error().is_some()
+            ));
+            let (value, used) = decode(&bytes).unwrap();
+            assert_eq!((value.0.as_slice(), used), (&[1, 2, 3, 4][..], bytes.len()));
+        }
+    }
+    #[test]
     fn smallstr_constructors_prefix_and_display() {
         let owned = SmallStr::from_string(String::from("ledger-alpha"));
         let borrowed = SmallStr::from_str("ledger-alpha");
@@ -1010,13 +1041,23 @@ mod small_vector {
     {
         fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), ncore::Error> {
             let dense = ncore::dense_layout_active();
-            let (len, width) = if dense {
-                ncore::read_seq_len_slice(bytes)?
-            } else {
-                read_fixed_len(bytes)?
-            };
+            let (len, width) = ncore::read_seq_len_slice(bytes)?;
             let mut tail = &bytes[width..];
-            let mut out = smallvec::SmallVec::<A>::with_capacity(len);
+            // Each element owns a length prefix, so the count is bounded by the
+            // bytes present before it sizes any storage.
+            let min_prefix = if dense { 1 } else { size_of::<u64>() };
+            if len > tail.len() / min_prefix {
+                return Err(ncore::Error::LengthMismatch);
+            }
+            let storage = len
+                .checked_mul(size_of::<A::Item>())
+                .ok_or(ncore::Error::LengthMismatch)?;
+            ncore::reserve_decode_allocation(storage)?;
+            let mut out = smallvec::SmallVec::<A>::new();
+            out.try_reserve_exact(len)
+                .map_err(|_| ncore::Error::AllocationFailed {
+                    bytes: storage as u64,
+                })?;
             for _ in 0..len {
                 let (elem_len, width) = if dense {
                     ncore::read_len_from_slice(tail)?

@@ -133,6 +133,7 @@ To reproduce the order bytes, follow the [replication order fixture instructions
 When a schema
 changes, refresh the relevant fixture directory and run the matching
 `iroha` command plus focused crate tests.
+Do not document retired generator names as required workflow.
 
 ## Cross-Language Contract
 

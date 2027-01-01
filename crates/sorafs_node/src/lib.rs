@@ -2612,9 +2612,11 @@ pub enum GovernancePublishError {
     Other(String),
 }
 /// One canonical publication-authority generation read through the retained Governance DAG root.
-#[derive(Debug, PartialEq, Eq)]
+///
+/// Clones share the canonical bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GovernanceDagPublicationSnapshotV1 {
-    canonical_bytes: Vec<u8>,
+    canonical_bytes: Arc<Vec<u8>>,
     store_generation: u64,
     store_record_digest: [u8; 32],
 }
@@ -3480,6 +3482,8 @@ pub struct NodeHandle {
     governance_runtime_root: Option<PathBuf>,
     governance_runtime_writer_root_guard: Option<GovernanceFilesystemRootGuard>,
     governance_runtime_read_root_guard: Option<GovernanceFilesystemRootGuard>,
+    /// The publication authority last loaded and verified through the read root.
+    governance_publication_snapshot: Arc<Mutex<Option<GovernanceDagPublicationSnapshotV1>>>,
     governance_dag_runtime_signer: Option<GovernanceRuntimeDagSigner>,
     governance_dag_runtime_checkpoint_store: Option<GovernanceRuntimeDagCheckpointStore>,
     governance_dag_mirror_reader: Arc<OnceLock<GovernanceDagMirrorReadHandleV1>>,
@@ -5835,6 +5839,7 @@ impl NodeHandle {
             governance_runtime_root: None,
             governance_runtime_writer_root_guard: None,
             governance_runtime_read_root_guard: None,
+            governance_publication_snapshot: Arc::new(Mutex::new(None)),
             governance_dag_runtime_signer: governance_dag_runtime_binding.clone(),
             governance_dag_runtime_checkpoint_store: governance_dag_checkpoint_store_binding
                 .clone(),
@@ -6103,17 +6108,32 @@ impl NodeHandle {
                     "Governance DAG runtime root has no retained read-only filesystem identity",
                 )
             })?;
-        governance::load_governance_publication_snapshot_v1(root_guard).map(|snapshot| {
-            snapshot.map(|snapshot| {
+        // Open readback routes ask for this state on every request, and it grows with each
+        // publication. A generation is loaded and verified once, by one caller.
+        let mut retained = self
+            .governance_publication_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(snapshot) = retained.as_ref()
+            && governance::governance_publication_is_current_v1(
+                root_guard,
+                snapshot.store_identity(),
+            )
+        {
+            return Ok(Some(snapshot.clone()));
+        }
+        *retained = None;
+        *retained =
+            governance::load_governance_publication_snapshot_v1(root_guard)?.map(|snapshot| {
                 let (canonical_bytes, store_generation, store_record_digest) =
                     snapshot.into_parts();
                 GovernanceDagPublicationSnapshotV1 {
-                    canonical_bytes,
+                    canonical_bytes: Arc::new(canonical_bytes),
                     store_generation,
                     store_record_digest,
                 }
-            })
-        })
+            });
+        Ok(retained.clone())
     }
     /// Read one typed runtime-DAG generation authenticated by the exact sealed
     /// producer checkpoint retained by this node.

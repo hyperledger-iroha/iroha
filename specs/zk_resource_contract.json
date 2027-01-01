@@ -6490,7 +6490,7 @@
         {
           "stage": "vm",
           "path": "crates/ivm/src/memory.rs",
-          "contains": "let start = (Memory::INPUT_START + offset) as usize;"
+          "contains": "let start = (Memory::INPUT_START + offset) as usize; let end = start + bytes.len();"
         }
       ],
       "tests": [
@@ -17054,6 +17054,16 @@
       }
     ],
     "excluded": [
+      {
+        "path": "crates/iroha_core/src/smartcontracts/isi/account.rs",
+        "reason": "Account queries probe the domain index for individual IDs when either set is small. Larger inputs use set intersection over the same index. Both plans admit the same predicates and return the same accounts.",
+        "symbols": [
+          "MAX_PROBE_FANOUT"
+        ],
+        "exprs": {
+          "MAX_PROBE_FANOUT": "8"
+        }
+      },
       {
         "path": "crates/iroha_core/src/gossiper.rs",
         "reason": "The frame byte quantum and maximum resend windows pace repeated delivery to each peer. The gossip worker retains eligible transactions across turns.",
@@ -29344,16 +29354,36 @@
       },
       {
         "path": "crates/iroha_core/src/queue/forgery_ingress.rs",
-        "reason": "Local SCCP evidence ingress denial-of-service controls: a charged LRU of 4096 exact forgery triples and an 8-per-second token bucket with burst 32. They refuse/restrict a local queue attempt before pairing; they neither certify an offence nor alter block execution validity. These product-specific ingress controls do not replace generic transaction, proof or allocation bounds.",
+        "reason": "Local SCCP evidence ingress denial-of-service control: a charged LRU of 4096 exact forgery triples. It refuses/restricts a local queue attempt before pairing; it neither certifies an offence nor alters block execution validity. This product-specific ingress control does not replace generic transaction, proof or allocation bounds.",
         "symbols": [
-          "CACHE_CAPACITY",
-          "TOKEN_NS",
-          "BURST_NS"
+          "CACHE_CAPACITY"
         ],
         "exprs": {
-          "CACHE_CAPACITY": "4_096",
+          "CACHE_CAPACITY": "4_096"
+        }
+      },
+      {
+        "path": "crates/iroha_core/src/queue/pairing_bucket.rs",
+        "reason": "Local SCCP ingress denial-of-service controls: an 8-per-second token bucket with burst 32, used once for forgery evidence and once for the light-client frames of keeper advances and self-claims, where a source starts nothing while it owes a quarter of the burst, and all Torii clients together start nothing while their debts, each counted as at least one token and at most a quarter of the burst, sum to the burst. They refuse/restrict a local queue attempt before its signature checks; they neither certify evidence nor alter block execution validity. These product-specific ingress controls do not replace generic transaction, proof or allocation bounds.",
+        "symbols": [
+          "TOKEN_NS",
+          "BURST_NS",
+          "SOURCE_SHARE_NS"
+        ],
+        "exprs": {
           "TOKEN_NS": "125_000_000",
-          "BURST_NS": "32 * TOKEN_NS"
+          "BURST_NS": "32 * TOKEN_NS",
+          "SOURCE_SHARE_NS": "BURST_NS / 4"
+        }
+      },
+      {
+        "path": "crates/iroha_core/src/queue/light_client_ingress.rs",
+        "reason": "Cost scale of the local SCCP light-client ingress bucket: one token pays for up to 1024 Ed25519 checks, the most validators that sign one TON block. It only weighs a local queue attempt before verification; the zk.sccp verifier limits still bound the work itself, and block execution validity does not depend on it.",
+        "symbols": [
+          "ED25519_CHECKS_PER_TOKEN"
+        ],
+        "exprs": {
+          "ED25519_CHECKS_PER_TOKEN": "1_024"
         }
       },
       {
@@ -29713,6 +29743,16 @@
         ],
         "exprs": {
           "MULTISIG_EXECUTE_TRIGGER_DISPLAY_MAX_ARGS_BYTES": "64 * 1024"
+        }
+      },
+      {
+        "reason": "Rate units of Torii's diagnostic proof-batch route: one for each started 256 elements of the domain of every proof. It only sets what a request takes from its client's token bucket; the batch, envelope and domain ceilings are listed elsewhere, and no block, wire or gas result depends on it.",
+        "path": "crates/iroha_torii/src/routing.rs",
+        "symbols": [
+          "ELEMENTS_PER_UNIT"
+        ],
+        "exprs": {
+          "ELEMENTS_PER_UNIT": "256"
         }
       },
       {
@@ -31008,58 +31048,6 @@
             "exprs": {
               "TAIRA_SNAPSHOT_BOUND": "if usize::BITS > 32 { 4 << 30 } else { usize::MAX }"
             }
-          },
-          {
-            "path": "crates/iroha_core/src/state/taira_successor/cold/rows.rs",
-            "symbols": [
-              "LIMIT"
-            ],
-            "exprs": {
-              "LIMIT": "crate::snapshot::TAIRA_SNAPSHOT_BOUND"
-            }
-          },
-          {
-            "path": "crates/iroha_core/src/state/taira_successor/encoding.rs",
-            "symbols": [
-              "LIMIT"
-            ],
-            "exprs": {
-              "LIMIT": "crate::snapshot::TAIRA_SNAPSHOT_BOUND"
-            }
-          },
-          {
-            "path": "crates/iroha_core/src/state/taira_successor/npos.rs",
-            "symbols": [
-              "MAX_REGISTRY_FIELD"
-            ],
-            "exprs": {
-              "MAX_REGISTRY_FIELD": "1 << 20"
-            }
-          },
-          {
-            "path": "crates/iroha_core/src/state/taira_successor.rs",
-            "symbols": [
-              "MAX_COMPONENT",
-              "MAX_TRANSACTIONS"
-            ],
-            "exprs": {
-              "MAX_COMPONENT": "crate::snapshot::TAIRA_SNAPSHOT_BOUND",
-              "MAX_TRANSACTIONS": "1 << 24"
-            }
-          }
-        ]
-      },
-      {
-        "reason": "RESERVES names the public lane stake reserves column used in offline Taira restoration. Its value is a field name.",
-        "files": [
-          {
-            "path": "crates/iroha_core/src/state/taira_successor/npos.rs",
-            "symbols": [
-              "RESERVES"
-            ],
-            "exprs": {
-              "RESERVES": "\"public_lane_stake_reserves\""
-            }
           }
         ]
       },
@@ -31073,20 +31061,6 @@
             ],
             "exprs": {
               "MAX_TEST_CHILD_LAUNCHES": "8"
-            }
-          }
-        ]
-      },
-      {
-        "reason": "CAPACITY_OWNER names the metadata entry that holds the owner account of a stored SoraFS capacity declaration. The offline Taira restoration finds and rewrites that one entry when the owner receives a new account identifier. Its value is a metadata key.",
-        "files": [
-          {
-            "path": "crates/iroha_core/src/state/taira_successor/encoding.rs",
-            "symbols": [
-              "CAPACITY_OWNER"
-            ],
-            "exprs": {
-              "CAPACITY_OWNER": "\"sorafs.owner_account_id\""
             }
           }
         ]
@@ -31241,16 +31215,6 @@
         ]
       },
       {
-        "reason": "The safety record handover checks the public key length in a local predecessor record. This check only governs which stored record the validator may read for its key and instance.",
-        "path": "crates/iroha_sumeragi/src/safety/predecessor.rs",
-        "symbols": [
-          "MAX_KEY_BYTES"
-        ],
-        "exprs": {
-          "MAX_KEY_BYTES": "128"
-        }
-      },
-      {
         "reason": "The synthetic Taira finality fixture starts from the archived block at height 31. This test height selects the sample boundary and sets no resource budget.",
         "path": "crates/iroha_data_model/src/sumeragi_finality/test_fixtures/taira_cut.rs",
         "symbols": [
@@ -31258,30 +31222,6 @@
         ],
         "exprs": {
           "LAST_ARCHIVED": "31"
-        }
-      },
-      {
-        "reason": "Offline installation checks the existing encoding boundary file of a stopped Taira store before publishing the cut. The ceiling applies only to that local file.",
-        "path": "crates/iroha_core/src/kura/taira_append.rs",
-        "symbols": [
-          "ENCODING_PINS_MAX_BYTES"
-        ],
-        "exprs": {
-          "ENCODING_PINS_MAX_BYTES": "1024"
-        }
-      },
-      {
-        "reason": "The Taira lane inventory reads one archived finality proof at a time and checks native contexts and stored lane frames under local memory limits. A refusal stops the archive check without changing the limits for current proposals or proof verification.",
-        "path": "crates/iroha_core/src/sumeragi/lanes/original/table.rs",
-        "symbols": [
-          "PROOF_LIMIT",
-          "CONTEXT_LIMIT",
-          "READ_BUDGET"
-        ],
-        "exprs": {
-          "PROOF_LIMIT": "MAX_FINALITY_BLOCK_BYTES + 1024 * 1024",
-          "CONTEXT_LIMIT": "NonZeroUsize::new(64 * 1024 * 1024).unwrap()",
-          "READ_BUDGET": "512 * 1024 * 1024"
         }
       },
       {
@@ -31537,6 +31477,16 @@
         "exprs": {
           "SAMPLES": "16"
         }
+      },
+      {
+        "path": "crates/iroha_torii/src/torii_app_routed_read_http.rs",
+        "reason": "First step of the node-local retention credit of one application request body. It decides how much of the existing body pool a request owns before its first byte arrives; the endpoint's body limit and the pool's size are unchanged and have their own owners.",
+        "symbols": [
+          "APP_ROUTED_READ_BODY_INITIAL_CREDIT_BYTES"
+        ],
+        "exprs": {
+          "APP_ROUTED_READ_BODY_INITIAL_CREDIT_BYTES": "8 * 1024"
+        }
       }
     ],
     "literals": {
@@ -31544,6 +31494,17 @@
       "minimum": 2,
       "why": "A comparison with 0 or 1 tests presence, emptiness, sign or a single item. It is not a size, count or work bound and is not scanned.",
       "groups": [
+        {
+          "reason": "Torii sorts larger numeric and case-sensitive string membership lists for binary search. Smaller lists use linear search. The threshold selects a lookup algorithm without changing admission, result order or the query charge.",
+          "files": [
+            {
+              "path": "crates/iroha_torii/src/collections/engine.rs",
+              "sites": {
+                "len >= 32": 1
+              }
+            }
+          ]
+        },
         {
           "reason": "An identifier claim must have an original lease of at most two minutes. Restoration checks the interval between verification and expiry independently of work and payload budgets.",
           "files": [
@@ -32844,12 +32805,6 @@
               }
             },
             {
-              "path": "crates/iroha_torii/src/routing.rs",
-              "sites": {
-                "ttl_ms > 86_400_000": 1
-              }
-            },
-            {
               "path": "crates/iroha_torii/src/sorafs/gateway/compliance.rs",
               "sites": {
                 "self.max_catalog_validity_secs > 30 * 24 * 60 * 60": 1,
@@ -33559,12 +33514,6 @@
             },
             {
               "path": "crates/iroha_torii/src/game.rs",
-              "sites": {
-                ".take(129)": 1
-              }
-            },
-            {
-              "path": "crates/iroha_torii/src/nft_market.rs",
               "sites": {
                 ".take(129)": 1
               }
@@ -36684,33 +36633,9 @@
               }
             },
             {
-              "path": "crates/iroha_core/src/state/taira_successor/cold/reader.rs",
-              "sites": {
-                "height < 2": 1
-              }
-            },
-            {
-              "path": "crates/iroha_core/src/state/taira_successor.rs",
-              "sites": {
-                "through < 2": 1
-              }
-            },
-            {
               "path": "crates/iroha_core/src/sumeragi/certified_chain/state_certificate.rs",
               "sites": {
                 "count < 2": 1
-              }
-            },
-            {
-              "path": "crates/iroha_core/src/kura/taira_append.rs",
-              "sites": {
-                "checkpoint.height < 2": 1
-              }
-            },
-            {
-              "path": "crates/iroha_core/src/sumeragi/node/taira_cut.rs",
-              "sites": {
-                "height > self.archived.height() + 2": 1
               }
             }
           ]
@@ -36722,17 +36647,6 @@
               "path": "crates/iroha_core/src/smartcontracts/isi/sorafs/reliability.rs",
               "sites": {
                 "u64::from_str_radix(deadline, 16).map_err(|_| invalid())? >= now": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "The offline Taira restoration maps the name of a rejected World field to a diagnostic category. These comparisons decide whether that category replaces the general one and select the store label printed with it. The refusal is already decided, and they bound no size, count or work.",
-          "files": [
-            {
-              "path": "crates/iroha_core/src/state/taira_successor/cold.rs",
-              "sites": {
-                "category >= 279": 2
               }
             }
           ]

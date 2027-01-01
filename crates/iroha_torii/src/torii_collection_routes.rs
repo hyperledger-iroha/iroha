@@ -379,22 +379,8 @@ async fn execute_routed_collection_read(
     finish_torii_read_result(result, routing_decision, routed_by)
 }
 
-/// Execute a collection read served by this node alone (no fan-out).
-#[cfg(feature = "app_api")]
-async fn execute_direct_collection_read(
-    app: &SharedAppState,
-    target: routing::collection_sources::CollectionTarget,
-    query: ListQuery,
-) -> Result<Response, Error> {
-    execute_scoped_direct_collection_read(
-        app,
-        target,
-        query,
-        routing::DataspaceReadVisibility::new(std::collections::BTreeSet::new(), true),
-    )
-    .await
-}
-
+/// Execute a collection read served by this node alone (no fan-out) under the caller's
+/// visibility.
 #[cfg(feature = "app_api")]
 async fn execute_scoped_direct_collection_read(
     app: &SharedAppState,

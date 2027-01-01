@@ -146,8 +146,8 @@ pub mod bls {
 #[cfg(feature = "bls")]
 pub use self::signature::bls::{
     BlsNormal, BlsNormalPrivateKey, BlsNormalPublicKey, BlsSmall, BlsSmallPrivateKey,
-    BlsSmallPublicKey, ETHEREUM_BLS_POP_DST, ethereum_bls_pop_fast_aggregate_verify,
-    ethereum_bls_pop_validate_public_key,
+    BlsSmallPublicKey, ETHEREUM_BLS_POP_DST, EthereumBlsCommitteeKeys,
+    ethereum_bls_pop_fast_aggregate_verify, ethereum_bls_pop_validate_public_key,
 };
 #[cfg(all(feature = "bls", feature = "pqc"))]
 /// ML-DSA-65 consensus signatures of the hybrid post-quantum Sumeragi suite
@@ -1568,7 +1568,7 @@ pub fn pqc_verify_prepared_batch_deterministic(
 }
 
 /// Deterministic BLS (normal) batch verification wrapper.
-/// Verifies each signature independently using `w3f_bls` (public key in G1, signature in G2).
+/// Verifies each signature independently (public key in G1, signature in G2).
 ///
 /// # Errors
 /// Returns `Err(Error::BadSignature)` on empty input, length mismatches, or if any
@@ -1590,13 +1590,12 @@ pub fn bls_normal_verify_batch_deterministic(
         .zip(signatures.iter())
         .zip(public_keys.iter())
     {
-        let vk = signature::bls::BlsNormal::parse_public_key(pk)?;
-        signature::bls::BlsNormal::verify(m, s, &vk)?;
+        signature::bls::BlsNormal::verify_encoded(m, s, pk)?;
     }
     Ok(())
 }
 /// Deterministic BLS (small) batch verification wrapper.
-/// Verifies each signature independently using `w3f_bls` tiny variant.
+/// Verifies each signature independently (public key in G2, signature in G1).
 ///
 /// # Errors
 /// Returns `Err(Error::BadSignature)` on empty input, length mismatches, or if any
@@ -1618,8 +1617,7 @@ pub fn bls_small_verify_batch_deterministic(
         .zip(signatures.iter())
         .zip(public_keys.iter())
     {
-        let vk = signature::bls::BlsSmall::parse_public_key(pk)?;
-        signature::bls::BlsSmall::verify(m, s, &vk)?;
+        signature::bls::BlsSmall::verify_encoded(m, s, pk)?;
     }
     Ok(())
 }
@@ -2239,9 +2237,8 @@ pub fn bls_normal_pop_verify(pk: &PublicKey, pop: &[u8]) -> Result<(), Error> {
     {
         return Ok(());
     }
-    let vk = signature::bls::BlsNormal::parse_public_key(pk_bytes)?;
     let msg_hashed = bls_pop_message_hash(pk_bytes);
-    signature::bls::BlsNormal::verify(&msg_hashed, pop, &vk)?;
+    signature::bls::BlsNormal::verify_encoded(&msg_hashed, pop, pk_bytes)?;
     if let Ok(mut cache) = bls_pop_cache().lock() {
         cache.remember(Algorithm::BlsNormal, pk_bytes, pop);
     }
@@ -2286,9 +2283,8 @@ pub fn bls_small_pop_verify(pk: &PublicKey, pop: &[u8]) -> Result<(), Error> {
     {
         return Ok(());
     }
-    let vk = signature::bls::BlsSmall::parse_public_key(pk_bytes)?;
     let msg_h = bls_pop_message_hash(pk_bytes);
-    signature::bls::BlsSmall::verify(&msg_h, pop, &vk)?;
+    signature::bls::BlsSmall::verify_encoded(&msg_h, pop, pk_bytes)?;
     if let Ok(mut cache) = bls_pop_cache().lock() {
         cache.remember(Algorithm::BlsSmall, pk_bytes, pop);
     }

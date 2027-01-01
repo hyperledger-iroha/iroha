@@ -1688,10 +1688,15 @@ pub mod crypto {
         InvalidContentKeyState(&'static str),
     }
     /// Session transport keys derived for a given endpoint role.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
     pub struct TransportKeys {
         pub send: [u8; 32],
         pub recv: [u8; 32],
+    }
+    impl core::fmt::Debug for TransportKeys {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("TransportKeys").finish_non_exhaustive()
+        }
     }
     fn gck_associated_data(content_key_id: u64, valid_from_segment: u64) -> [u8; 23] {
         let mut ad = [0u8; 23];
@@ -2146,6 +2151,14 @@ pub mod crypto {
         ) -> Vec<u8> {
             let aad = gck_associated_data(content_key_id, valid_from_segment);
             seal(suite, transport_key, nonce, &aad, gck_plaintext).expect("manual gck encrypt")
+        }
+        #[test]
+        fn transport_keys_debug_omits_both_keys() {
+            let keys = TransportKeys {
+                send: [0xE1; 32],
+                recv: [0xE2; 32],
+            };
+            assert_eq!(format!("{keys:?}"), "TransportKeys { .. }");
         }
         #[test]
         fn every_aead_operation_checks_the_nonce_length_of_its_suite() {

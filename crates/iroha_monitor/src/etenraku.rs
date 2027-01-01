@@ -12,7 +12,12 @@
 //! ends on the strings. The live renderer and the optional MIDI export share
 //! the same note events and tempo map.
 use eyre::Result;
-use std::{cmp::Ordering, f32::consts::PI};
+use std::{
+    cmp::Ordering,
+    f32::consts::PI,
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 /// One percussion cycle: four measures of four slow beats (haya-yohyōshi).
 pub const HYOSHI_BEATS: f32 = 16.0;
@@ -958,7 +963,40 @@ const MIDI_TRACKS: [MidiTrackConfig; 6] = [
         expression: 112,
     },
 ];
-pub fn write_demo_midi_file() -> Result<String> {
+/// The built-in score in a file of this process, for an external player; removed on drop.
+///
+/// Other accounts can write in a shared temporary directory. The name is therefore random and
+/// the file must be new: under a fixed name, a link that another account left there would make
+/// this process overwrite the file that the link names.
+pub struct DemoMidiFile(PathBuf);
+impl DemoMidiFile {
+    /// Create a file that did not exist in `directory` and write `score` to it.
+    fn create(directory: &Path, score: &[u8]) -> io::Result<Self> {
+        let path = directory.join(format!(
+            "iroha_monitor_etenraku_{:032x}.mid",
+            rand::random::<u128>()
+        ));
+        Self::create_at(path, score)
+    }
+    fn create_at(path: PathBuf, score: &[u8]) -> io::Result<Self> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        let owned = Self(path);
+        io::Write::write_all(&mut file, score)?;
+        Ok(owned)
+    }
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for DemoMidiFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+pub fn write_demo_midi_file() -> Result<DemoMidiFile> {
     let (events, timeline) = synth_events();
     let ticks_per_beat = MIDI_TICKS_PER_BEAT;
     let seconds_per_beat = timeline.average_seconds_per_beat();
@@ -1012,9 +1050,7 @@ pub fn write_demo_midi_file() -> Result<String> {
         let encoded = encode_midi_track(track_events);
         write_track_chunk(&mut file, &encoded);
     }
-    let path = std::env::temp_dir().join("iroha_monitor_etenraku.mid");
-    std::fs::write(&path, &file)?;
-    Ok(path.to_string_lossy().into_owned())
+    Ok(DemoMidiFile::create(&std::env::temp_dir(), &file)?)
 }
 pub fn synth_events() -> (Vec<SequenceEvent>, ScoreTimeline) {
     let timeline = ScoreTimeline::new();
@@ -1430,8 +1466,8 @@ mod tests {
 
     #[test]
     fn midi_file_is_written() {
-        let path = write_demo_midi_file().expect("midi generation");
-        let bytes = std::fs::read(path).expect("read generated midi");
+        let score = write_demo_midi_file().expect("midi generation");
+        let bytes = std::fs::read(score.path()).expect("read generated midi");
         assert!(bytes.starts_with(b"MThd"), "midi header must be present");
         assert_eq!(u16::from_be_bytes([bytes[8], bytes[9]]), 1);
         assert_eq!(u16::from_be_bytes([bytes[10], bytes[11]]), 7);
@@ -1440,6 +1476,25 @@ mod tests {
                 .windows("Hichiriki".len())
                 .any(|window| window == b"Hichiriki"),
             "multitrack export should name melodic tracks"
+        );
+        let path = score.path().to_owned();
+        drop(score);
+        assert!(!path.exists(), "the file leaves with its owner");
+    }
+
+    #[test]
+    fn midi_export_never_opens_an_existing_name() {
+        let first = write_demo_midi_file().expect("first export");
+        let second = write_demo_midi_file().expect("second export");
+        assert_ne!(first.path(), second.path());
+        let before = std::fs::read(first.path()).expect("read the first export");
+        let refused = DemoMidiFile::create_at(first.path().to_owned(), b"replacement")
+            .err()
+            .expect("an existing name is refused");
+        assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read(first.path()).expect("the refusal keeps the file"),
+            before
         );
     }
 

@@ -198,7 +198,7 @@ pub fn handle_runtime_attest_anchor(
         signer.ok_or_else(|| refused("this node holds no runtime attestation key".to_owned()))?;
     let view = state.view();
     let network = *view.network_id();
-    let configured = kura.adoption_authority();
+    let configured = kura.upgrade_checkpoint();
     let history =
         CertifiedChain::new(&view).map_err(|error| refused(format!("certified chain: {error}")))?;
     let record = adoption_record(&history, &network, configured)

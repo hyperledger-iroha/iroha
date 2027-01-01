@@ -1,37 +1,5 @@
 //! Parent-QC byte/JSON parity, exact finite-pool refusal and original full-source controls.
 use super::*;
-
-#[test]
-fn approved_parent_copy_binds_original_certificate_pool_and_qc_across_refusal() {
-    use crate::runtime::adoption::certificate::test_fixtures::synthetic_adoption_certificate;
-    let (certificate, _) = synthetic_adoption_certificate();
-    let network = certificate.record.network;
-    let pin = certificate.record.id().unwrap();
-    let verify = || Arc::new(certificate.clone().verify(network, &pin).unwrap());
-    let original = verify();
-    let other = verify();
-    let pool = AllocationBudget::new(1 << 20);
-    let copy = PreparedParentServiceCommitQc::from_adoption(&original, &pool);
-    let (copy, error) = copy.finish_adoption(&other, &pool).err().unwrap();
-    assert!(matches!(error, Error::SourceChanged));
-    let (copy, error) = copy
-        .finish_adoption(&original, &AllocationBudget::new(1 << 20))
-        .err()
-        .unwrap();
-    assert!(matches!(error, Error::ForeignPool));
-    let held = pool.try_reserve_bytes(1 << 20).unwrap();
-    let (copy, error) = copy.finish_adoption(&original, &pool).err().unwrap();
-    assert!(matches!(error, Error::Admission(_)));
-    drop(held);
-    let copy = copy.finish_adoption(&original, &pool).ok().unwrap();
-    assert!(copy.admitted_to(&pool));
-    assert_eq!(
-        copy.as_slice(),
-        norito::encode_canonical(&certificate.facts.commit_qc).unwrap()
-    );
-    drop(copy);
-    assert_eq!(pool.reserved_bytes(), 0);
-}
 use norito::{
     SerializePayload,
     core::{DecodeFlagsGuard, Encoder, header_flags},

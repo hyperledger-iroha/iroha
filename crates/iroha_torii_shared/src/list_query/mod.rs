@@ -508,7 +508,8 @@ impl ListQuery {
     /// Encode as `GET` parameters (not yet percent-encoded).
     ///
     /// # Errors
-    /// Aggregates have no URL form; use `POST /query` for them.
+    /// Aggregates, structured filter literals and selected paths containing
+    /// commas require a JSON body sent through `POST /query`.
     pub fn to_query_pairs(&self) -> Result<Vec<(&'static str, String)>, ListQueryError> {
         if self.aggregate.is_some() {
             return Err(ListQueryError::new(
@@ -518,12 +519,24 @@ impl ListQuery {
         }
         let mut pairs = Vec::new();
         if let Some(filter) = &self.filter {
+            if filter.has_structured_literal() {
+                return Err(ListQueryError::new(
+                    "filter",
+                    "object and array literals require the JSON form through POST /query",
+                ));
+            }
             pairs.push(("filter", filter.to_string()));
         }
         if !self.sort.is_empty() {
             pairs.push(("sort", sort_to_string(&self.sort)));
         }
         if let Some(select) = &self.select {
+            if select.iter().any(|field| field.0.contains(',')) {
+                return Err(ListQueryError::new(
+                    "select",
+                    "selecting a field with a comma requires POST /query",
+                ));
+            }
             pairs.push((
                 "select",
                 select
@@ -953,6 +966,31 @@ mod tests {
             ]
         );
         assert_eq!(ListQuery::from_query_pairs(pairs).expect("decode"), query);
+    }
+
+    #[test]
+    fn get_rejects_structured_literals_but_post_preserves_them() {
+        for expr in [
+            field("metadata.tags").eq(norito::json!({"active": true})),
+            field("id").exists() & !field("metadata.tags").is_in([norito::json!(["a", "b"])]),
+        ] {
+            let query = ListQuery::new().filter(expr);
+            assert_eq!(
+                ListQuery::from_json_value(query.to_json_value()).unwrap(),
+                query
+            );
+            assert_eq!(query.to_query_pairs().unwrap_err().code(), "invalid_filter");
+        }
+    }
+
+    #[test]
+    fn get_rejects_commas_in_selected_fields_but_post_preserves_them() {
+        let query = ListQuery::new().select(["id", "metadata.a,b"]);
+        assert_eq!(
+            ListQuery::from_json_value(query.to_json_value()).unwrap(),
+            query
+        );
+        assert_eq!(query.to_query_pairs().unwrap_err().code(), "invalid_select");
     }
 
     #[test]

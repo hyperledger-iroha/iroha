@@ -370,7 +370,6 @@ use crate::smartcontracts::isi::sorafs_authority::{
     SorafsAuthorityHeadV1, SorafsAuthorityLeaseV1, SorafsAuthorityProposalRecordV1,
 };
 pub(crate) mod taira_opening;
-pub mod taira_successor;
 pub mod upgrade_checkpoint;
 #[cfg(test)]
 mod world_view_admission_parameters_tests;
@@ -25850,7 +25849,8 @@ impl WorldTransaction<'_, '_> {
             }
         }
     }
-    fn refresh_account_scope_directory_entry(&mut self, account_id: &AccountId) {
+    /// Recompute an account's data spaces and domain memberships, or remove them if it is gone.
+    pub(crate) fn refresh_account_scope_directory_entry(&mut self, account_id: &AccountId) {
         let previous = self.account_scope_directory.get(account_id).cloned();
         if let Some(entry) = derive_account_scope_directory_entry(self, account_id) {
             self.replace_account_scope_accounts_index_entry(
@@ -26015,6 +26015,7 @@ impl WorldTransaction<'_, '_> {
         };
         let Some(manifests) = self.space_directory_manifests.get(&uaid) else {
             self.uaid_dataspaces.remove(uaid);
+            self.refresh_account_scope_directory_entry(&account_id);
             return;
         };
         let mut bindings = UaidDataspaceBindings::default();
@@ -30935,30 +30936,21 @@ impl State {
         let stateless_cache_cap = pipeline.stateless_cache_cap;
         let pipeline_cache_size = pipeline.cache_size;
         let durable_height = exact_durable_height;
-        // A stopped-store rehearsal creates a blank template at the durable tip before
-        // loading the approved State. At H only the authenticated ledger header is readable.
-        let latest_block_header = if let Some(approval) = kura
-            .verified_adoption()
-            .filter(|approval| usize::try_from(approval.record().height) == Ok(durable_height))
-        {
-            Some(*approval.checkpoint_header())
-        } else {
-            NonZeroUsize::new(durable_height)
-                .map(|height| kura.get_block(height, &execution_budget))
-                .transpose()
-                .map_err(|error| match error {
-                    crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
-                        MergeLedgerCommitError::ExecutionDeferred(reason)
-                    }
-                    crate::execution_attempt::ExecutionAttemptError::Rejected(error) => {
-                        MergeLedgerCommitError::ExecutionStatePublication(format!(
-                            "cannot read original latest block: {error}"
-                        ))
-                    }
-                })?
-                .flatten()
-                .map(|block| block.header())
-        };
+        let latest_block_header = NonZeroUsize::new(durable_height)
+            .map(|height| kura.get_block(height, &execution_budget))
+            .transpose()
+            .map_err(|error| match error {
+                crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
+                    MergeLedgerCommitError::ExecutionDeferred(reason)
+                }
+                crate::execution_attempt::ExecutionAttemptError::Rejected(error) => {
+                    MergeLedgerCommitError::ExecutionStatePublication(format!(
+                        "cannot read original latest block: {error}"
+                    ))
+                }
+            })?
+            .flatten()
+            .map(|block| block.header());
         let tiered_backend = Arc::new(PublicationMutex::new(TieredStateBackend::default()));
         let tiered_snapshot_worker = TieredSnapshotWorker::new(
             Arc::clone(&tiered_backend),
@@ -39624,8 +39616,6 @@ pub trait StateReadOnly: WorldStateSnapshot {
     }
     /// Creation time of the latest committed block. Returns none if genesis is not committed.
     ///
-    /// An approved import retains H in the predecessor layout. Its certificate
-    /// and this view's native execution tip must agree before lending H's clock.
     /// A portable checkpoint store omits the body of its checkpoint H permanently.
     /// Complete-State restoration authenticated H's header and clock through the portable
     /// successor and published them as the original native execution tip, so while H is the
@@ -39644,33 +39634,6 @@ pub trait StateReadOnly: WorldStateSnapshot {
     > {
         let height = self.height();
         if height > 0
-            && let Some(approval) = self.kura().verified_adoption()
-            && let Some(header) = approval.ledger_header(height as u64)
-        {
-            let hash = header.hash();
-            let time = header.creation_time();
-            if height as u64 != approval.record().height
-                || self.chain_id() != &approval.facts().chain_id
-                || self.network_id() != &approval.record().network
-                || self.latest_block_hash() != Some(hash)
-                || self.native_execution_tip().is_none_or(|tip| {
-                    tip.height() != approval.record().height
-                        || tip.iroha_hash() != hash
-                        || tip.core_hash() != approval.core_hash()
-                        || tip.result() != approval.result()
-                        || tip.root_scope() != approval.facts().root_scope
-                        || Duration::from_millis(tip.creation_time_ms()) != time
-                })
-            {
-                return Err(CanonicalHistoryError::BodyUnavailable {
-                    height: height as u64,
-                    expected_hash: hash,
-                }
-                .into());
-            }
-            return Ok(Some(time));
-        }
-        if height > 0
             && self.kura().checkpoint_prefix_height() == u64::try_from(height).ok()
             && let Some(native) = self.native_execution_tip().filter(|native| {
                 u64::try_from(height).ok() == Some(native.height())
@@ -39678,14 +39641,6 @@ pub trait StateReadOnly: WorldStateSnapshot {
             })
         {
             return Ok(Some(Duration::from_millis(native.creation_time_ms())));
-        }
-        // The run at the cut: A is archived, and its audited header gives the clock.
-        #[cfg(feature = "taira-cut")]
-        if let Some(archived) = self.kura().taira_cut_tip().filter(|archived| {
-            u64::try_from(height).ok() == Some(archived.height())
-                && Some(archived.block_hash()) == self.latest_block_hash()
-        }) {
-            return Ok(Some(archived.header().creation_time()));
         }
         Ok(self
             .latest_block()?
@@ -49534,26 +49489,6 @@ pub(crate) mod deserialize {
     use iroha_model_base::topology::LaneId;
     include!("state/deserialize_core.rs");
     include!("state/deserialize_world.rs");
-
-    /// Reopen a locally built World through the ordinary bounded index and
-    /// native validation path. A component has no certified height or tip.
-    pub(super) fn reopen_taira_world(
-        input: &str,
-        budget: &iroha_allocation::AllocationBudget,
-    ) -> Result<World, StateRestoreError> {
-        let ivm = IVM::new(0);
-        let map =
-            SnapshotJsonMap::parse_admitted(input, "world", canonical_world_field_order(), budget)?;
-        parse_world_for_chain(
-            budget,
-            map,
-            &IvmSeed {
-                ivm: &ivm,
-                _marker: PhantomData,
-            },
-            None,
-        )
-    }
 }
 include!("state/default_oracle.rs");
 #[cfg(test)]

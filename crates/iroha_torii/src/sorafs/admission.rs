@@ -61,8 +61,8 @@ pub(super) fn current_transport_admission(
 }
 
 /// Providers whose admission one certified view authenticates together. The shared
-/// reader gives each call one cumulative read allowance, and a signed-genesis admission
-/// rereads the genesis frame inside it, so a group stays far below the provider bound.
+/// reader gives each call one cumulative read allowance for the genesis frame, read at
+/// most once, and every provider's records, so a group stays far below the provider bound.
 const ADMISSION_GROUP_PROVIDERS: usize = 16;
 
 #[cfg(test)]

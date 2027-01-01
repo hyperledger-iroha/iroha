@@ -3467,17 +3467,27 @@ impl PorMerkleTree {
     }
     /// Returns the `(chunk, segment, leaf)` tuple for the provided flattened leaf index.
     #[must_use]
-    pub fn leaf_path(&self, mut leaf_index: usize) -> Option<(usize, usize, usize)> {
-        for (chunk_idx, chunk) in self.chunks.iter().enumerate() {
-            for (segment_idx, segment) in chunk.segments.iter().enumerate() {
-                let leaf_len = segment.leaves.len();
-                if leaf_index < leaf_len {
-                    return Some((chunk_idx, segment_idx, leaf_index));
-                }
-                leaf_index -= leaf_len;
-            }
-        }
-        None
+    pub fn leaf_path(&self, leaf_index: usize) -> Option<(usize, usize, usize)> {
+        // Every segment holds at least one leaf and the flat indices count up through the whole
+        // tree, so both levels are searched by the index of their first leaf.
+        let flat_index = u64::try_from(leaf_index).ok()?;
+        let starts_at_or_before = |segment: &PorSegment| {
+            segment
+                .leaves
+                .first()
+                .is_some_and(|leaf| leaf.flat_index <= flat_index)
+        };
+        let chunk_index = self
+            .chunks
+            .partition_point(|chunk| chunk.segments.first().is_some_and(starts_at_or_before))
+            .checked_sub(1)?;
+        let segments = &self.chunks.get(chunk_index)?.segments;
+        let segment_index = segments
+            .partition_point(starts_at_or_before)
+            .checked_sub(1)?;
+        let leaves = &segments.get(segment_index)?.leaves;
+        let position = usize::try_from(flat_index - leaves.first()?.flat_index).ok()?;
+        (position < leaves.len()).then_some((chunk_index, segment_index, position))
     }
     /// Constructs a PoR proof for the specified chunk/segment/leaf tuple.
     pub fn try_prove_leaf(
@@ -8089,6 +8099,30 @@ mod tests {
             assert_eq!(proof.segment_index, segment_idx);
             assert_eq!(proof.leaf_index, leaf_idx);
         }
+    }
+    #[test]
+    fn leaf_path_resolves_every_flat_index_and_no_other() {
+        let vectors = FixtureProfile::SF1_V1.generate_vectors();
+        let mut store = ChunkStore::new();
+        store.ingest_bytes(&vectors.input).expect("ingest fixture");
+        let tree = store.por_tree();
+        assert!(tree.chunks().len() > 1, "fixture spans several chunks");
+        let mut flat = 0usize;
+        for (chunk_index, chunk) in tree.chunks().iter().enumerate() {
+            for (segment_index, segment) in chunk.segments.iter().enumerate() {
+                for leaf_index in 0..segment.leaves.len() {
+                    assert_eq!(
+                        tree.leaf_path(flat),
+                        Some((chunk_index, segment_index, leaf_index))
+                    );
+                    flat += 1;
+                }
+            }
+        }
+        assert_eq!(flat, tree.leaf_count());
+        assert_eq!(tree.leaf_path(flat), None);
+        assert_eq!(tree.leaf_path(usize::MAX), None);
+        assert_eq!(ChunkStore::new().por_tree().leaf_path(0), None);
     }
     #[test]
     fn por_sampling_collision_resolution_is_deterministic_and_bounded() {

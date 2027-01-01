@@ -5952,6 +5952,16 @@ state_test! { sync account_scope_directory_tracks_manifest_driven_uaid_binding_c
         ]),
         "manifest-driven UAID binding changes should refresh the account scope directory",
     );
+    stx.world.space_directory_manifests.remove(uaid);
+    stx.world.rebuild_space_directory_bindings(uaid);
+    assert!(stx.world.uaid_dataspaces.get(&uaid).is_none());
+    let mut expected = AccountScopeDirectoryEntry::default();
+    expected.ensure_dataspace(DataSpaceId::UNIVERSAL);
+    assert_eq!(
+        stx.world.account_scope_directory().get(&account_id),
+        Some(&expected),
+        "removing the last manifest must clear its data space from the cached scope",
+    );
 }
 pub(super) fn make_tlv(ty: PointerType, payload: &[u8]) -> Vec<u8> {
     let mut tlv = Vec::with_capacity(7 + payload.len() + 32);

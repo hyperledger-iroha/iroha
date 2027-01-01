@@ -87,14 +87,7 @@ fn a_node_signs_an_anchor_only_if_its_store_agrees_with_every_field() {
     let (record, store, configured) = adoption(&keys);
     let sign =
         |record: &AdoptionRecordV1, store: &Store, configured: Option<&UpgradeCheckpointV1>| {
-            attest_anchor(
-                store,
-                &network(),
-                configured.map(AdoptionAuthority::Taira),
-                &committee,
-                record,
-                &keys[0],
-            )
+            attest_anchor(store, &network(), configured, &committee, record, &keys[0])
         };
     let signed = sign(&record, &store, Some(&configured)).expect("the store agrees");
     assert!(signed.verify_for(&record).is_ok());
@@ -105,7 +98,7 @@ fn a_node_signs_an_anchor_only_if_its_store_agrees_with_every_field() {
         attest_anchor(
             &store,
             &network(),
-            Some(AdoptionAuthority::Taira(&configured)),
+            Some(&configured),
             &committee,
             &record,
             &outsider
@@ -118,7 +111,7 @@ fn a_node_signs_an_anchor_only_if_its_store_agrees_with_every_field() {
         attest_anchor(
             &store,
             &elsewhere,
-            Some(AdoptionAuthority::Taira(&configured)),
+            Some(&configured),
             &committee,
             &record,
             &keys[0]
@@ -137,11 +130,7 @@ fn a_node_signs_an_anchor_only_if_its_store_agrees_with_every_field() {
         Err(RecordAttestationError::History(_))
     ));
     assert_eq!(
-        adoption_record(
-            &store,
-            &elsewhere,
-            Some(AdoptionAuthority::Taira(&configured))
-        ),
+        adoption_record(&store, &elsewhere, Some(&configured)),
         Err(RecordAttestationError::NotAdopted)
     );
     let mut authorized = record;
@@ -178,11 +167,7 @@ fn a_node_derives_the_adoption_record_from_its_own_store() {
     let committee = committee(&keys);
     let (record, store, configured) = adoption(&keys);
     assert_eq!(
-        adoption_record(
-            &store,
-            &network(),
-            Some(AdoptionAuthority::Taira(&configured))
-        ),
+        adoption_record(&store, &network(), Some(&configured)),
         Ok(record),
         "every field comes from the store, the configuration and the release"
     );
@@ -191,14 +176,9 @@ fn a_node_derives_the_adoption_record_from_its_own_store() {
         attest_anchor(
             &store,
             &network(),
-            Some(AdoptionAuthority::Taira(&configured)),
+            Some(&configured),
             &committee,
-            &adoption_record(
-                &store,
-                &network(),
-                Some(AdoptionAuthority::Taira(&configured))
-            )
-            .unwrap(),
+            &adoption_record(&store, &network(), Some(&configured)).unwrap(),
             &keys[2]
         )
         .is_ok()
@@ -210,11 +190,7 @@ fn a_node_derives_the_adoption_record_from_its_own_store() {
     let mut another_block = configured;
     another_block.block_hash = HashOf::from_untyped_unchecked(Hash::prehashed([9; 32]));
     assert!(matches!(
-        adoption_record(
-            &store,
-            &network(),
-            Some(AdoptionAuthority::Taira(&another_block))
-        ),
+        adoption_record(&store, &network(), Some(&another_block)),
         Err(RecordAttestationError::History(_))
     ));
     // A store that does not hold the first foundation block states no record.
@@ -225,71 +201,9 @@ fn a_node_derives_the_adoption_record_from_its_own_store() {
         committees: store.committees.clone(),
     };
     assert!(matches!(
-        adoption_record(
-            &without_successor,
-            &network(),
-            Some(AdoptionAuthority::Taira(&configured))
-        ),
+        adoption_record(&without_successor, &network(), Some(&configured)),
         Err(RecordAttestationError::History(_))
     ));
-}
-
-#[test]
-fn attest_refuses_a_record_other_than_the_pinned_one() {
-    use iroha_data_model::runtime::adoption::certificate::test_fixtures::synthetic_adoption_certificate;
-
-    let (certificate, keys) = synthetic_adoption_certificate();
-    let record = certificate.record;
-    let pin = record.id().unwrap();
-    let approval = certificate.verify(record.network, &pin).unwrap();
-    let authority = Some(AdoptionAuthority::Approved(&approval));
-    let mut store = Store::default();
-    store.blocks.insert(record.height, (record.block_hash, 0));
-    store
-        .parent_world_roots
-        .insert(record.height + 1, record.imported_state_root);
-    let sign = |store: &Store, record: &AdoptionRecordV1| {
-        attest_anchor(
-            store,
-            &record.network,
-            authority,
-            approval.committee(),
-            record,
-            &keys[0],
-        )
-    };
-    sign(&store, &record).unwrap().verify_for(&record).unwrap();
-    for other in [
-        AdoptionRecordV1 {
-            authorization: [0; 32],
-            ..record
-        },
-        AdoptionRecordV1 {
-            authorization: [7; 32],
-            ..record
-        },
-        AdoptionRecordV1 {
-            selection: SelectionId([8; 32]),
-            ..record
-        },
-        AdoptionRecordV1 {
-            network: network(),
-            ..record
-        },
-        AdoptionRecordV1 {
-            predecessor_world_root: [0; 32],
-            ..record
-        },
-    ] {
-        assert!(sign(&store, &other).is_err());
-    }
-    store.parent_world_roots.insert(record.height + 1, [0; 32]);
-    assert!(sign(&store, &record).is_err());
-    store
-        .parent_world_roots
-        .insert(record.height + 1, record.imported_state_root);
-    store.blocks.clear();
-    assert!(sign(&store, &record).is_err());
 }
 
 #[test]

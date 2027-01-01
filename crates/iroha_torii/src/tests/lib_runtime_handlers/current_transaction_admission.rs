@@ -866,6 +866,56 @@ async fn the_anonymous_ballot_route_decides_a_body_without_any_caller_credential
     );
 }
 
+/// Anybody may open a submission, and the route has few permits: an upload that never ends must
+/// not hold one of them.
+#[cfg(all(feature = "connect", feature = "app_api"))]
+#[tokio::test]
+async fn stalled_ballot_uploads_hold_no_ballot_permit() {
+    use futures::StreamExt as _;
+    use tower::ServiceExt as _;
+    let (app, _, _, _) = lifecycle_ordinary_fixture(true);
+    let submit = route_catalog::runtime_governance::GOV_ANONYMOUS_BALLOT_SUBMIT;
+    let router = axum::Router::new()
+        .route(
+            submit.path(),
+            axum::routing::post(super::handler_gov_anonymous_ballot_submit),
+        )
+        .with_state(app.clone());
+    let post = |body: Body| {
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri(submit.path())
+            .header(
+                axum::http::header::CONTENT_TYPE,
+                crate::utils::NORITO_MIME_TYPE,
+            );
+        router.clone().oneshot(request.body(body).unwrap())
+    };
+    let permits = app.anonymous_ballot_ingress_inflight.available_permits();
+    let mut stalled = Vec::new();
+    for _ in 0..=permits {
+        let start = futures::stream::iter([Ok::<_, std::io::Error>(
+            axum::body::Bytes::from_static(b"ballot"),
+        )]);
+        let mut upload = Box::pin(post(Body::from_stream(
+            start.chain(futures::stream::pending()),
+        )));
+        assert!(futures::poll!(upload.as_mut()).is_pending());
+        stalled.push(upload);
+    }
+    assert_eq!(
+        app.anonymous_ballot_ingress_inflight.available_permits(),
+        permits
+    );
+    let response = post(Body::from(vec![0x5a; 512])).await.unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::BAD_REQUEST,
+        "a complete body is decided while others stall"
+    );
+    drop(stalled);
+}
+
 /// Both ballot bounds are global: they hold before any body byte is read, whatever the caller
 /// says about itself, and a throttled submission spends no ordinary transaction permit.
 #[cfg(all(feature = "connect", feature = "app_api"))]

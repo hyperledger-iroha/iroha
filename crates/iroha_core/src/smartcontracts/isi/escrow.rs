@@ -421,27 +421,11 @@ fn has_permission(
     authority: &AccountId,
     permission_name: &str,
 ) -> bool {
-    let has_named_permission = |permission: &Permission| permission.name() == permission_name;
-    if state_transaction
-        .world
-        .account_permissions
-        .get(authority)
-        .is_some_and(|permissions| permissions.iter().any(has_named_permission))
-    {
-        return true;
-    }
-    state_transaction
-        .world
-        .account_roles
-        .iter()
-        .filter_map(|(role_key, ())| {
-            if &role_key.account == authority {
-                state_transaction.world.roles.get(&role_key.id)
-            } else {
-                None
-            }
-        })
-        .any(|role| role.permissions().any(has_named_permission))
+    crate::smartcontracts::isi::helpers::account_holds(
+        &state_transaction.world,
+        authority,
+        |permission: &Permission| permission.name() == permission_name,
+    )
 }
 fn custody_asset(record: &AssetEscrowRecord) -> AssetId {
     AssetId::new(record.asset_definition.clone(), record.custody.clone())
@@ -5613,6 +5597,35 @@ mod tests {
             balance(&tx, &seller, &asset_definition),
             Quantity::from(60_u32)
         );
+    }
+    /// The court permission counts when the authority's own role carries it, and no other
+    /// account's role does.
+    #[test]
+    fn dispute_permission_comes_from_the_authority_roles() {
+        let state = State::new_for_testing(
+            crate::state::World::default(),
+            crate::kura::Kura::blank_kura_for_testing(),
+            crate::query::store::LiveQueryStore::start_test(),
+        );
+        let mut block = state.block(block_header(&state, 0));
+        let mut stx = block.transaction();
+        let court = fixture_account("role-court");
+        let other = fixture_account("role-other");
+        let role_id: iroha_data_model::role::RoleId = "COURT".parse().expect("role id");
+        stx.world.roles.insert(
+            role_id.clone(),
+            iroha_data_model::role::Role {
+                id: role_id.clone(),
+                permissions: Permissions::from([CanResolveEscrowDispute.into()]),
+                permission_epochs: BTreeMap::new(),
+            },
+        );
+        stx.world.account_roles.insert(
+            crate::role::RoleIdWithOwner::new(court.clone(), role_id),
+            (),
+        );
+        assert!(has_permission(&stx, &court, CAN_RESOLVE_ESCROW_DISPUTE));
+        assert!(!has_permission(&stx, &other, CAN_RESOLVE_ESCROW_DISPUTE));
     }
     #[test]
     fn escrow_dispute_requires_court_permission_and_valid_split() {

@@ -2557,8 +2557,9 @@ drafts are separate. A candidate certificate cannot authorize enactment.
   `anonymous_ballot_proof`: no principal, an unauthenticated public mutation
   that only this route may claim. The handler reads no token, account,
   cookie or caller address, and on a global root the deployment API token is
-  not required for it. It takes a permit and one global submission rate of
-  its own before it buffers the body
+  not required for it. It has permits and one global submission rate of its
+  own. A throttled submission is refused before its body is buffered, and a
+  permit is taken for a complete body only, so a stalled upload holds none
   (`[torii.anonymous_ballot_ingress]`: `max_concurrent_compute_jobs`,
   `max_body_bytes`, `submissions_per_sec`, `submission_burst`) and never an
   ordinary transaction permit. An admitted ballot, a pending nullifier and a

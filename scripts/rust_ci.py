@@ -989,7 +989,6 @@ TEST_FEATURES = (
     ("iroha_release_bundle", "iroha_release_bundle/dev-tools"),
     ("iroha_native_source_delivery", "iroha_native_source_delivery/dev-tools"),
     ("iroha_core", "iroha_core/dev-tools"),
-    ("iroha_adoption_import", "iroha_adoption_import/adoption-tools"),
 )
 
 
@@ -1035,8 +1034,7 @@ def commands_for_checks(
         elif check == "build":
             commands.append(["cargo", "build", "--locked", *package_args])
         elif check == "test":
-            # Test routes opt into Torii fixtures and optional binaries with unit tests,
-            # including the offline adoption tools. A self
+            # Test routes opt into Torii fixtures and optional binaries with unit tests. A self
             # dev-dependency would also compile its owning mutation feature as a library.
             selected_test_features = [
                 feature for package, feature in TEST_FEATURES if package in packages

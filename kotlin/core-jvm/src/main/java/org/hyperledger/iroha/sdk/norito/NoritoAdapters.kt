@@ -405,9 +405,9 @@ object NoritoAdapters {
 
         override fun decode(decoder: NoritoDecoder): Map<K, V> {
             val length = decoder.readCount()
-            require(length <= Int.MAX_VALUE) { "Map too large" }
-            // Every dense entry takes at least two bytes: its key and value prefixes.
-            require(!decoder.denseLayoutActive() || length <= decoder.remaining()) {
+            // Every entry takes at least its key and value length prefixes.
+            val minSize = 2 * if (decoder.compactLenActive()) 1 else Long.SIZE_BYTES
+            require(length <= decoder.remaining() / minSize) {
                 "Map count exceeds the payload"
             }
             return decodeDelimited(decoder, length.toInt())

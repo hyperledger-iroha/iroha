@@ -8,6 +8,7 @@ import { gzipSync } from "node:zlib";
 
 import { ToriiClient, TransactionStatusError } from "../src/toriiClient.js";
 import { ToriiBrowserClient } from "../src/toriiBrowserClient.js";
+import { readSseEvents, SSE_FRAME_MAX_CHARS } from "../src/toriiEventStream.js";
 import { NexusAppClient } from "../src/nexusApp.js";
 import { NoritoRpcClient } from "../src/noritoRpcClient.js";
 import { TORII_TEST_NATIVE_BINDING } from "../src/toriiTestHooks.js";
@@ -834,6 +835,35 @@ function sseResponse(chunks, { onCancel } = {}) {
     { status: 200, headers: { "content-type": "text/event-stream" } },
   );
 }
+
+test("SSE accepts a frame at the limit when the blank line spans reads", async () => {
+  const frame = 'data: {"n":1}\n:'.padEnd(SSE_FRAME_MAX_CHARS, "x");
+  for (const chunks of [[frame + "\n", "\n"], [frame + "\r", "\n\r\n"]]) {
+    const events = readSseEvents(sseResponse(chunks).body, { throwIfAborted() {} });
+    assert.deepEqual((await events.next()).value.data, { n: 1 });
+    await events.return();
+  }
+});
+
+test("SSE delivers earlier events before an oversized frame in the same read", async () => {
+  const oversized = ":".padEnd(SSE_FRAME_MAX_CHARS + 1, "x");
+  for (const ending of ["\n\n", ""]) {
+    let cancelled = 0;
+    const response = sseResponse(['data: {"n":1}\n\n' + oversized + ending], {
+      onCancel: () => { cancelled += 1; },
+    });
+    const events = readSseEvents(response.body, { throwIfAborted() {} });
+    assert.deepEqual((await events.next()).value.data, { n: 1 });
+    await assert.rejects(events.next(), /SSE frame exceeds/u);
+    assert.equal(cancelled, 1);
+  }
+});
+
+test("SSE flushes strict UTF-8 validation at EOF", async () => {
+  const body = new Response(Uint8Array.of(0xc2)).body;
+  const events = readSseEvents(body, { fatal: true, throwIfAborted() {} });
+  await assert.rejects(events.next(), TypeError);
+});
 
 for (const Client of [ToriiClient, ToriiBrowserClient]) {
   test(Client.name + " splits SSE at blank lines across UTF-8, CRLF, CR and LF chunks", async () => {

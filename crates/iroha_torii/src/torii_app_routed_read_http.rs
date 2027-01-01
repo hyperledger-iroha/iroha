@@ -706,22 +706,43 @@ async fn serve_app_routed_read_with_admission(
             )
         })
         .peekable();
-    // Acquire retention credit before execution credit, and keep it through
-    // every retry. Neither pool waits while holding credit needed by a request
-    // acquiring the pools in the opposite order.
+    // Read the complete body before asking for execution credit. The client decides how
+    // slowly a body arrives, so a stalled one may hold only the retention credit of the
+    // bytes it has sent, never a working set that complete requests need. The credit is
+    // kept through every retry. Neither pool waits while holding credit needed by a
+    // request acquiring the pools in the opposite order.
     let destination_bytes = if accepts_body {
         preflight_declared_body_bytes.unwrap_or(body_limit)
     } else {
         0
     };
-    let mut body_memory = match acquire_app_routed_read_body_memory(&app, destination_bytes).await {
-        Ok(memory) => Some(memory),
+    let body_memory = match acquire_app_routed_read_body_memory(&app, destination_bytes).await {
+        Ok(memory) => memory,
         Err(response) => return response,
     };
     let canonical_auth = Arc::new(std::sync::OnceLock::new());
     let (parts, unread_body) = request.into_parts();
-    let mut unread_body = Some(unread_body);
-    let mut admitted_body = None;
+    let admitted_body = match tokio::time::timeout(
+        endpoint.body_read_timeout(app.app_api_routed_read_body_read_timeout),
+        collect_app_routed_read_body(
+            unread_body,
+            body_limit,
+            preflight_declared_body_bytes,
+            body_memory,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(body)) => body,
+        Ok(Err(response)) => return response,
+        Err(_) => {
+            return torii_proxy_error_response(
+                StatusCode::REQUEST_TIMEOUT,
+                "request_body_timeout",
+                "The application routed-read body did not complete before its absolute deadline.",
+            );
+        }
+    };
     let _inventory_identity = (endpoint.endpoint, endpoint.decoder.typed_request_name());
     loop {
         let working_set = working_sets
@@ -761,69 +782,27 @@ async fn serve_app_routed_read_with_admission(
                 reservation,
             );
         }
-        let body = if let Some(body) = &admitted_body {
-            // A retry re-reads the exact bytes the smaller owner already admitted.
-            AdmittedAppRoutedReadBody::clone(body)
-        } else {
-            let body_limit = if accepts_body {
-                endpoint.body_limit(
-                    decode_plan
-                        .raw_input_limit_bytes
-                        .saturating_sub(target_bytes),
-                )
-            } else {
-                0
-            };
-            let declared_body_bytes = match if accepts_body {
-                preflight_app_routed_read_content_length(&parts.headers, body_limit)
-            } else {
-                preflight_bodyless_app_routed_read(&parts.headers)
-            } {
-                Ok(declared) => declared,
-                Err(response) => {
-                    return hold_query_fanout_memory_in_response_body(response, reservation);
-                }
-            };
-            let Some(unread) = unread_body.take() else {
-                return hold_query_fanout_memory_in_response_body(
-                    torii_proxy_error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "internal_server_error",
-                        "The routed-read body was consumed without an admitted copy.",
-                    ),
-                    reservation,
-                );
-            };
-            match tokio::time::timeout(
-                endpoint.body_read_timeout(app.app_api_routed_read_body_read_timeout),
-                collect_app_routed_read_body(
-                    unread,
-                    body_limit,
-                    declared_body_bytes,
-                    body_memory
-                        .take()
-                        .expect("the unread body owns its retention credit"),
-                ),
+        let body_limit = if accepts_body {
+            endpoint.body_limit(
+                decode_plan
+                    .raw_input_limit_bytes
+                    .saturating_sub(target_bytes),
             )
-            .await
-            {
-                Ok(Ok(body)) => {
-                    admitted_body = Some(body.clone());
-                    body
-                }
-                Ok(Err(response)) => {
-                    return hold_query_fanout_memory_in_response_body(response, reservation);
-                }
-                Err(_) => {
-                    let response = torii_proxy_error_response(
-                        StatusCode::REQUEST_TIMEOUT,
-                        "request_body_timeout",
-                        "The admitted application routed-read body did not complete before its absolute deadline.",
-                    );
-                    return hold_query_fanout_memory_in_response_body(response, reservation);
-                }
-            }
+        } else {
+            0
         };
+        if admitted_body.bytes.len() > body_limit {
+            return hold_query_fanout_memory_in_response_body(
+                app_routed_read_request_capacity_response(
+                    "raw body bytes",
+                    admitted_body.bytes.len(),
+                    body_limit,
+                ),
+                reservation,
+            );
+        }
+        // Every attempt decodes the exact bytes that were admitted once.
+        let body = AdmittedAppRoutedReadBody::clone(&admitted_body);
         let mut request = Request::from_parts(parts.clone(), Body::from(body.bytes.clone()));
         if accepts_body {
             request.extensions_mut().insert(body);
@@ -1007,10 +986,10 @@ async fn collect_app_routed_read_body(
     declared_bytes: Option<usize>,
     memory: AppRoutedReadBodyMemory,
 ) -> Result<AdmittedAppRoutedReadBody, Response> {
-    // A missing Content-Length owns the entire P-sized destination while the
-    // stream is collected. A non-empty exact owner moves into the request
-    // extension and replacement body; a zero-length owner is dropped only
-    // after EOF and replaced by the canonical static empty `Bytes` value.
+    // Storage and its credit grow with the bytes that have arrived, up to the declared
+    // length or, without Content-Length, the whole limit. A non-empty exact owner moves
+    // into the request extension and replacement body; a zero-length owner is dropped
+    // only after EOF and replaced by the canonical static empty `Bytes` value.
     let destination_bytes = declared_bytes.unwrap_or(limit);
     if destination_bytes != memory.capacity_bytes {
         return Err(torii_proxy_error_response(
@@ -1019,22 +998,9 @@ async fn collect_app_routed_read_body(
             "The routed-read body destination differs from its reserved memory.",
         ));
     }
-    let storage = torii_allocate_exact_bytes(destination_bytes).map_err(|error| match error {
-        norito::json::BoundedJsonError::AllocationFailed => torii_proxy_error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "route_unavailable",
-            "The admitted application request destination could not be allocated.",
-        ),
-        _ => app_routed_read_request_capacity_response(
-            "raw body bytes",
-            destination_bytes,
-            destination_bytes,
-        ),
-    })?;
     let mut owner = ExactAppRoutedReadBody {
-        storage,
-        len: 0,
-        _memory: memory,
+        storage: Vec::new(),
+        memory,
     };
     let mut body = body;
     while let Some(frame) = body.frame().await {
@@ -1049,7 +1015,7 @@ async fn collect_app_routed_read_body(
         if data.is_empty() {
             continue;
         }
-        let next = owner.len.checked_add(data.len()).ok_or_else(|| {
+        let next = owner.storage.len().checked_add(data.len()).ok_or_else(|| {
             app_routed_read_request_capacity_response(
                 "raw body bytes",
                 limit.saturating_add(1),
@@ -1063,24 +1029,32 @@ async fn collect_app_routed_read_body(
                 destination_bytes,
             ));
         }
-        for (slot, byte) in owner.storage[owner.len..next].iter_mut().zip(data.iter()) {
-            slot.write(*byte);
+        if !owner.memory.cover(next) {
+            return Err(app_routed_read_deadline_response());
         }
-        owner.len = next;
+        let unused = owner.memory.charged_bytes - owner.storage.len();
+        owner.storage.try_reserve_exact(unused).map_err(|_| {
+            torii_proxy_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "route_unavailable",
+                "The admitted application request destination could not be allocated.",
+            )
+        })?;
+        owner.storage.extend_from_slice(&data);
     }
     if let Some(declared_bytes) = declared_bytes
-        && owner.len != declared_bytes
+        && owner.storage.len() != declared_bytes
     {
         return Err(torii_proxy_error_response(
             StatusCode::BAD_REQUEST,
             "request_body_invalid",
             format!(
                 "The request body length differs from Content-Length (actual {}, declared {declared_bytes}).",
-                owner.len
+                owner.storage.len()
             ),
         ));
     }
-    let bytes = if owner.len == 0 {
+    let bytes = if owner.storage.is_empty() {
         Bytes::new()
     } else {
         Bytes::from_owner(owner)
@@ -1099,41 +1073,106 @@ fn app_routed_read_body_error_response() -> Response {
     )
 }
 struct ExactAppRoutedReadBody {
-    storage: Box<[std::mem::MaybeUninit<u8>]>,
-    len: usize,
+    storage: Vec<u8>,
     // Declared last: storage is freed before its original pool credit returns.
-    _memory: AppRoutedReadBodyMemory,
+    memory: AppRoutedReadBodyMemory,
 }
 
+/// Credit that a request body owns before its first byte arrives.
+///
+/// It covers ordinary requests in one step. A larger body must send bytes to own more, so a
+/// client that announces a large body and then stalls does not take the pool from others.
+const APP_ROUTED_READ_BODY_INITIAL_CREDIT_BYTES: usize = 8 * 1024;
+
+/// Retention credit of one body, charged for the bytes that arrive and not for the bytes that
+/// the client announces.
 struct AppRoutedReadBodyMemory {
+    pool: ByteWeightedMemoryPool,
+    /// Upper bound of `charged_bytes`: the declared length or the endpoint's limit.
     capacity_bytes: usize,
-    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    charged_bytes: usize,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+impl AppRoutedReadBodyMemory {
+    /// Credit that a body of up to `capacity_bytes` owns before its first byte.
+    fn initial_bytes(capacity_bytes: usize) -> usize {
+        capacity_bytes.min(APP_ROUTED_READ_BODY_INITIAL_CREDIT_BYTES)
+    }
+    /// Take the first part of a body's credit from `pool` without waiting for it.
+    fn try_new(pool: &ByteWeightedMemoryPool, capacity_bytes: usize) -> Option<Self> {
+        let mut memory = Self {
+            pool: pool.clone(),
+            capacity_bytes,
+            charged_bytes: 0,
+            permit: None,
+        };
+        memory
+            .cover(Self::initial_bytes(capacity_bytes))
+            .then_some(memory)
+    }
+    /// Own credit for the first `needed` body bytes, which must not exceed the capacity.
+    ///
+    /// Growth doubles, so a body is charged at most twice what it sent. While others hold part of
+    /// the pool a smaller step may still fit, but no step is so small that copying the body into
+    /// its new storage would cost quadratic time. Growth never waits: two half-received bodies
+    /// that wait for each other's credit would both run into the deadline.
+    fn cover(&mut self, needed: usize) -> bool {
+        if needed > self.charged_bytes {
+            for divisor in [1, 2, 4, 8] {
+                let step = self.charged_bytes / divisor;
+                let target = needed
+                    .max(self.charged_bytes.saturating_add(step))
+                    .min(self.capacity_bytes);
+                if self.grow_to(target) {
+                    break;
+                }
+            }
+        }
+        needed <= self.charged_bytes
+    }
+    fn grow_to(&mut self, target: usize) -> bool {
+        let Some(credit) = target
+            .checked_sub(self.charged_bytes)
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .and_then(|additional| self.pool.try_acquire_parts([additional]))
+        else {
+            return false;
+        };
+        match &mut self.permit {
+            Some(permit) => permit.merge(credit),
+            None => self.permit = Some(credit),
+        }
+        self.charged_bytes = target;
+        true
+    }
 }
 
+/// Queue for the first part of a body's retention credit.
 async fn acquire_app_routed_read_body_memory(
     app: &SharedAppState,
     capacity_bytes: usize,
 ) -> Result<AppRoutedReadBodyMemory, Response> {
-    let permit = if capacity_bytes == 0 {
+    let pool = app.app_routed_read_body_inflight.clone();
+    let charged_bytes = AppRoutedReadBodyMemory::initial_bytes(capacity_bytes);
+    let permit = if charged_bytes == 0 {
         None
     } else {
         Some(
-            acquire_query_pool_credit_from(app, &app.app_routed_read_body_inflight, capacity_bytes)
+            acquire_query_pool_credit_from(app, &pool, charged_bytes)
                 .await
                 .ok_or_else(app_routed_read_deadline_response)?,
         )
     };
     Ok(AppRoutedReadBodyMemory {
+        pool,
         capacity_bytes,
-        _permit: permit,
+        charged_bytes,
+        permit,
     })
 }
 impl AsRef<[u8]> for ExactAppRoutedReadBody {
-    #[allow(unsafe_code)]
     fn as_ref(&self) -> &[u8] {
-        // SAFETY: the collector initializes exactly `len` leading bytes before
-        // constructing the owner-backed `Bytes`, and never mutates it later.
-        unsafe { std::slice::from_raw_parts(self.storage.as_ptr().cast::<u8>(), self.len) }
+        &self.storage
     }
 }
 #[cfg(all(test, feature = "app_api"))]

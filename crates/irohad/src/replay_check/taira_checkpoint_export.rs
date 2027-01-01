@@ -4,12 +4,8 @@
 //! a checkpoint above the last archived block. No server answer may select that checkpoint.
 //!
 //! The report of this command is what the exporting host says. It proves nothing to the
-//! publisher of a client release. The publisher runs `taira-checkpoint-check` on their own
-//! machine. That program computes the same values from the file and compares its encoding
-//! boundary with the handoff that the four validators signed. Only then does the file ship,
-//! together with that boundary.
-//!
-//! Compare every field down to `context_id` with independent validators, never the file. Two
+//! publisher of a client release. The publisher must compare every field down to `context_id`
+//! with independent validators before the file ships, but never the file itself. Two
 //! honest validators can keep different valid signer sets for the same decision, so their files
 //! at one height can differ. The SHA-256 identifies this one file on its way into the release.
 //!
@@ -31,11 +27,9 @@ pub(crate) struct TairaCheckpointOptions {
     /// After matched replay of a stopped store of the original Taira network, export the
     /// portable checkpoint at this height above the last archived block. For a client release
     /// use the second block above it, which all four validators signed. The third is allowed.
-    /// The signed handoff proves no higher tip.
     /// Prints the encoding boundary, the height, the block hash, the certified result and
     /// context, and the SHA-256 of the file. Compare all but the SHA-256 with independent
-    /// validators: honest stores can hold different signer sets. Then check the file with
-    /// taira-checkpoint-check on the publisher's own machine before a client release ships it.
+    /// validators before a client release ships it: honest stores can hold different signer sets.
     /// Signs nothing. The export uses no key, but the process reads the consensus and transport
     /// keys that the configuration names. Prefer a copy of the stopped store on another host.
     #[arg(long, value_name = "HEIGHT", value_parser = clap::value_parser!(u64).range(1..),
@@ -104,12 +98,12 @@ fn prepare(matched: &MatchedReplay<'_>, height: u64, file: &str) -> Result<Prepa
     {
         return Err("Taira checkpoint replay tip or configured genesis mismatch".into());
     }
+    let checkpoint = build_taira_checkpoint(&view, height).map_err(|error| error.to_string())?;
     let boundary = matched
         .state
         .kura()
         .taira_encoding_boundary()
         .ok_or("missing Taira archive boundary")?;
-    let checkpoint = build_taira_checkpoint(&view, height).map_err(|error| error.to_string())?;
     let bytes = checkpoint
         .encode_canonical()
         .map_err(|error| error.to_string())?;

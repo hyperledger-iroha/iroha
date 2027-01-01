@@ -703,6 +703,68 @@ async fn transaction_details_full_carrier_respects_explicit_query_memory() {
     assert_eq!(original.block().encode_wire().unwrap(), original_wire);
 }
 
+/// The body of a details response keeps the complete query owner of its read. A client that does
+/// not read it must pay for that memory from its own share.
+#[tokio::test]
+async fn unread_transaction_details_are_charged_to_the_client_that_reads_them() {
+    let (mut chain, key) = bounded_status_chain();
+    let transaction = chain.sign(
+        &key,
+        [Log::new(Level::INFO, "details".to_owned()).into()],
+        1_001,
+    );
+    assert_eq!(
+        chain.commit_at(10_000, vec![transaction.clone()]),
+        vec![true]
+    );
+    let authority = AccountId::new(key.public_key().clone());
+    let app = bounded_status_app(&chain, None);
+    let pool = &app.query_fanout_inflight;
+    let held = || pool.capacity_bytes() - pool.available_bytes();
+    assert_eq!(held(), 0);
+    for format in [
+        crate::utils::ResponseFormat::Json,
+        crate::utils::ResponseFormat::Norito,
+    ] {
+        let owner =
+            crate::history_producer::HistoryProducerOwner::authentication_read(&app).unwrap();
+        let response = pipeline_transaction_details_http_response(
+            &app,
+            &authority,
+            transaction.hash_as_entrypoint(),
+            format,
+            &owner,
+        )
+        .expect("the details fit the default owner");
+        drop(owner);
+        let unread = held();
+        assert_ne!(unread, 0, "the unread body keeps the memory of its read");
+
+        // What `charge_query_delivery` does with every response.
+        let token = response
+            .extensions()
+            .get::<crate::QueryFanoutMemoryReservation>()
+            .expect("the response names the memory that its body keeps")
+            .clone();
+        assert!(token.charge_reader(&app, "192.0.2.1"));
+        assert_eq!(
+            app.query_delivery_shares.held("192.0.2.1"),
+            unread.min(pool.capacity_bytes() / crate::QUERY_DELIVERY_SHARE_DIVISOR)
+        );
+        assert!(
+            crate::history_producer::HistoryProducerOwner::from_reservation(&token).is_err(),
+            "the token admits no further read"
+        );
+        drop(token);
+
+        let bytes = torii_body_bytes(response, "transaction details").await;
+        assert!(!bytes.is_empty());
+        drop(bytes);
+        assert_eq!(held(), 0);
+        assert_eq!(app.query_delivery_shares.held("192.0.2.1"), 0);
+    }
+}
+
 #[tokio::test]
 async fn transaction_details_exact_cap_funds_the_complete_response() {
     use iroha_core::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};

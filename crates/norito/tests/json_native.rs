@@ -495,6 +495,35 @@ fn assert_exact_u128_value(value: &Value, expected: u128) {
 }
 
 #[test]
+fn to_value_validates_custom_output_and_preserves_float_spelling() {
+    struct Literal<'a>(&'a str);
+    impl json::JsonSerialize for Literal<'_> {
+        fn json_serialize(&self, out: &mut String) {
+            out.push_str(self.0);
+        }
+    }
+    let depth = json::MAX_JSON_VALUE_NESTING_DEPTH;
+    let nested = format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
+    for text in [
+        "-9223372036854775809",
+        "340282366920938463463374607431768211456",
+        "true false",
+        &nested,
+    ] {
+        let expected = json::parse_value(text).unwrap_err();
+        let actual = json::to_value(&Literal(text)).unwrap_err();
+        assert_eq!(actual.to_string(), expected.to_string());
+    }
+    for float in [-0.0_f64, 1.0, f64::INFINITY, f64::NAN] {
+        let input = Value::from(float);
+        let text = json::to_json(&input).unwrap();
+        let converted = json::to_value(&input).unwrap();
+        assert_eq!(converted, json::parse_value(&text).unwrap());
+        assert_eq!(json::to_json(&converted).unwrap(), text);
+    }
+}
+
+#[test]
 fn u128_owned_value_paths_preserve_exact_integer_text() {
     for expected in [u128::from(u64::MAX) + 1, u128::MAX] {
         let expected_json = expected.to_string();

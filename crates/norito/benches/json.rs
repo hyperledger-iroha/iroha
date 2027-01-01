@@ -115,11 +115,73 @@ fn bench_parse_value(c: &mut Criterion) {
     group.finish();
 }
 #[cfg(all(feature = "json", feature = "bench-internal"))]
+fn bench_to_value(c: &mut Criterion) {
+    use std::hint::black_box;
+
+    use norito::json::{self, JsonSerialize, Value};
+
+    // Mirror Torii's json_entry success path and runtime_pressure fields without a
+    // dependency on the server. json_object converts each pair again before object().
+    fn entry(key: &str, value: &impl JsonSerialize) -> (String, Value) {
+        (key.into(), json::to_value(value).unwrap())
+    }
+    fn fields(height: u64) -> Vec<(String, Value)> {
+        vec![
+            entry("enabled", &true),
+            entry("observed_height", &height),
+            entry("service_revisions", &48_u64),
+            entry("apartments", &125_u64),
+            entry("max_load_factor_bps", &7342_u16),
+            entry("authoritative_pending_mailbox_messages", &17_u64),
+            entry("bundle_cache_misses", &2_u64),
+            entry("artifact_cache_misses", &0_u64),
+        ]
+    }
+
+    let mut group = c.benchmark_group("json_to_value");
+    let height = 12_345_678_u64;
+    group.bench_function("u64", |b| {
+        b.iter(|| json::to_value(black_box(&height)).unwrap())
+    });
+    let numbers = (height..height + 1024).collect::<Vec<_>>();
+    let flags = (0..1024).map(|i| i % 2 == 0).collect::<Vec<_>>();
+    group.throughput(Throughput::Elements(1024));
+    group.bench_function("array_u64", |b| {
+        b.iter(|| json::array(black_box(&numbers)).unwrap())
+    });
+    group.bench_function("array_bool", |b| {
+        b.iter(|| json::array(black_box(&flags).iter().copied()).unwrap())
+    });
+    let counts = [
+        ("active_capability_adverts", 16_u64),
+        ("placed_host_count", 12),
+        ("desired_replica_count", 160),
+        ("assigned_replica_count", 152),
+        ("healthy_replica_count", 150),
+    ];
+    group.throughput(Throughput::Elements(5));
+    group.bench_function("object_u64", |b| {
+        b.iter(|| json::object(black_box(counts)).unwrap())
+    });
+    group.throughput(Throughput::Elements(8));
+    group.bench_function("torii_entries", |b| b.iter(|| fields(black_box(height))));
+    group.bench_function("torii_object", |b| {
+        b.iter(|| {
+            let pairs = fields(black_box(height))
+                .into_iter()
+                .map(|(key, value)| (key, json::to_value(&value).unwrap()));
+            json::object(pairs).unwrap()
+        })
+    });
+    group.finish();
+}
+#[cfg(all(feature = "json", feature = "bench-internal"))]
 criterion_group!(
     benches,
     bench_json,
     bench_bounded_strings,
-    bench_parse_value
+    bench_parse_value,
+    bench_to_value
 );
 #[cfg(all(feature = "json", feature = "bench-internal"))]
 criterion_main!(benches);

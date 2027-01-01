@@ -8,18 +8,6 @@ public let ToriiAccountIdHeader = "X-Account-Id"
 public let ToriiDataspaceIdHeader = "X-Dataspace-Id"
 public let ToriiAccountOnboardingTokenHeader = "X-Iroha-Onboarding-Token"
 
-private final class ToriiRejectRedirectTaskDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    static let shared = ToriiRejectRedirectTaskDelegate()
-
-    func urlSession(_ session: URLSession,
-                    task: URLSessionTask,
-                    willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest,
-                    completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(nil)
-    }
-}
-
 public struct ToriiClientAuthentication: Equatable, Sendable {
     public let headers: [String: String]
 
@@ -18669,8 +18657,11 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
 
     @discardableResult
     public func getSubscription(subscriptionId: String,
+                                canonicalAuth: ToriiCanonicalRequestAuth? = nil,
                                 completion: @escaping (Result<ToriiSubscriptionRecord?, Swift.Error>) -> Void) -> Task<Void, Never> {
-        runTask(completion) { try await self.getSubscription(subscriptionId: subscriptionId) }
+        runTask(completion) {
+            try await self.getSubscription(subscriptionId: subscriptionId, canonicalAuth: canonicalAuth)
+        }
     }
 
     @discardableResult
@@ -19329,7 +19320,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                                           "Accept": "application/json",
                                           ToriiAccountOnboardingTokenHeader: exactOnboardingToken
                                       ])
-        let (data, response) = try await send(request, rejectRedirects: true)
+        let (data, response) = try await send(request)
         let redactedData = Self.redactingJSON(data, sensitiveValue: exactOnboardingToken)
         try ensureStatus(
             response,
@@ -19390,7 +19381,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                 ToriiAccountOnboardingTokenHeader: exactOnboardingToken
             ]
         )
-        let (data, response) = try await send(request, rejectRedirects: true)
+        let (data, response) = try await send(request)
         let redactedData = Self.redactingJSON(data, sensitiveValue: exactOnboardingToken)
         try ensureStatus(
             response,
@@ -19480,7 +19471,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
             canonicalAuth: canonicalAuth
         )
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        let (data, response) = try await send(request, rejectRedirects: true)
+        let (data, response) = try await send(request)
         try ensureStatus(response, equals: 200, responseBody: data)
         guard response.value(forHTTPHeaderField: "Content-Type") == "application/json" else {
             throw ToriiClientError.invalidPayload(
@@ -19575,7 +19566,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                 ToriiAccountOnboardingTokenHeader: exactOnboardingToken
             ]
         )
-        let (data, response) = try await send(request, rejectRedirects: true)
+        let (data, response) = try await send(request)
         let redactedData = Self.redactingJSON(data, sensitiveValue: exactOnboardingToken)
         guard response.statusCode == 200 || response.statusCode == 202 else {
             throw apiError(response, responseBody: redactedData, sensitiveValue: exactOnboardingToken)
@@ -19616,7 +19607,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                 "Accept": "application/json"
             ]
         )
-        let (data, response) = try await send(request, rejectRedirects: true)
+        let (data, response) = try await send(request)
         try ensureStatus(response, equals: 200, responseBody: data)
         let result = try decodeJSON(
             ToriiAccountFaucetPreparedTransactionV1.self,
@@ -19654,7 +19645,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                 "Accept": "application/json"
             ]
         )
-        let (data, response) = try await send(request, rejectRedirects: true)
+        let (data, response) = try await send(request)
         guard response.statusCode == 200 || response.statusCode == 202 else {
             throw apiError(response, responseBody: data)
         }
@@ -20306,11 +20297,23 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                                             assetDefinitionId: assetDefinitionId)
     }
 
-    public func getSubscription(subscriptionId: String) async throws -> ToriiSubscriptionRecord? {
+    /// Read one subscription.
+    ///
+    /// The request is signed with `canonicalAuth`, or with `canonicalRequestAuth` when only that
+    /// is configured. An unsigned read sees public data spaces only.
+    public func getSubscription(
+        subscriptionId: String,
+        canonicalAuth: ToriiCanonicalRequestAuth? = nil
+    ) async throws -> ToriiSubscriptionRecord? {
         let normalizedId = try ToriiRequestValidation.normalizedNonEmpty(subscriptionId,
                                                                          field: "subscriptionId")
-        let encoded = encodePathComponent(normalizedId)
-        let request = try makeRequest(path: "/v1/subscriptions/\(encoded)")
+        let path = "/v1/subscriptions/\(encodePathComponent(normalizedId))"
+        let request: URLRequest
+        if let canonicalAuth = canonicalAuth ?? canonicalRequestAuth {
+            request = try makeCanonicalAccountRequest(path: path, canonicalAuth: canonicalAuth)
+        } else {
+            request = try makeRequest(path: path)
+        }
         let (data, response) = try await send(request)
         if response.statusCode == 404 {
             return nil
@@ -20406,8 +20409,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         )
         let data = try await data(
             for: request,
-            acceptedStatus: 200..<201,
-            rejectRedirects: true
+            acceptedStatus: 200..<201
         )
         return try decodeJSON(ToriiVpnProfile.self, from: data)
     }
@@ -20443,8 +20445,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         )
         let data = try await data(
             for: request,
-            acceptedStatus: 201..<202,
-            rejectRedirects: true
+            acceptedStatus: 201..<202
         )
         return try decodeJSON(ToriiVpnQuote.self, from: data)
     }
@@ -20460,8 +20461,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         )
         let data = try await data(
             for: request,
-            acceptedStatus: 201..<202,
-            rejectRedirects: true
+            acceptedStatus: 201..<202
         )
         return try decodeJSON(ToriiVpnSession.self, from: data)
     }
@@ -20474,7 +20474,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         let request = try requireSecureVpnRequest(
             makeVpnRequest(path: "/v1/vpn/sessions/\(encoded)", canonicalAuth: canonicalAuth)
         )
-        let (data, response) = try await send(request, rejectRedirects: true)
+        let (data, response) = try await send(request)
         if response.statusCode == 404 {
             return nil
         }
@@ -20496,8 +20496,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         )
         let data = try await data(
             for: request,
-            acceptedStatus: 201..<202,
-            rejectRedirects: true
+            acceptedStatus: 201..<202
         )
         return try decodeJSON(ToriiVpnReceipt.self, from: data)
     }
@@ -20508,8 +20507,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         )
         let data = try await data(
             for: request,
-            acceptedStatus: 200..<201,
-            rejectRedirects: true
+            acceptedStatus: 200..<201
         )
         return try decodeJSON(ToriiVpnReceiptListResponse.self, from: data)
     }
@@ -21636,20 +21634,34 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
 
     @discardableResult
     public func getConfidentialAssetPolicy(assetDefinitionId: String,
+                                           canonicalAuth: ToriiCanonicalRequestAuth? = nil,
                                            completion: @escaping (Result<ToriiConfidentialAssetPolicy, Swift.Error>) -> Void) -> Task<Void, Never> {
         runTask(completion) {
-            try await self.getConfidentialAssetPolicy(assetDefinitionId: assetDefinitionId)
+            try await self.getConfidentialAssetPolicy(assetDefinitionId: assetDefinitionId,
+                                                      canonicalAuth: canonicalAuth)
         }
     }
 
-    public func getConfidentialAssetPolicy(assetDefinitionId: String) async throws -> ToriiConfidentialAssetPolicy {
+    /// Read the confidential policy of one asset definition.
+    ///
+    /// The request is signed with `canonicalAuth`, or with `canonicalRequestAuth` when only that
+    /// is configured. An unsigned read sees public data spaces only.
+    public func getConfidentialAssetPolicy(
+        assetDefinitionId: String,
+        canonicalAuth: ToriiCanonicalRequestAuth? = nil
+    ) async throws -> ToriiConfidentialAssetPolicy {
         let trimmed = assetDefinitionId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw ToriiClientError.invalidPayload("assetDefinitionId must be a non-empty string.")
         }
         let encoded = encodePathComponent(trimmed)
         let path = "/v1/confidential/assets/\(encoded)/transitions"
-        let request = try makeRequest(path: path)
+        let request: URLRequest
+        if let canonicalAuth = canonicalAuth ?? canonicalRequestAuth {
+            request = try makeCanonicalAccountRequest(path: path, canonicalAuth: canonicalAuth)
+        } else {
+            request = try makeRequest(path: path)
+        }
         let data = try await data(for: request)
         return try decodeJSON(ToriiConfidentialAssetPolicy.self, from: data)
     }
@@ -23047,6 +23059,11 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         )
     }
 
+    /// Largest event-stream event. A node that never ends an event would otherwise grow the
+    /// buffer until the app is killed. A line has no smaller limit: Torii sends an explorer
+    /// instruction, which can hold a contract of several MiB, as one `data:` line.
+    static let eventStreamEventMaximumBytes = 8 * 1024 * 1024
+
     /// Largest error body read from a rejected event-stream request.
     private static let eventStreamErrorBodyMaximumBytes = 64 * 1024
 
@@ -23115,6 +23132,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                     }
 
                     var buffer: [String] = []
+                    var bufferedBytes = 0
                     var lineAccumulator = Data()
                     var byteIterator = bytes.makeAsyncIterator()
                     while let byte = try await byteIterator.next() {
@@ -23128,11 +23146,19 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                                     continuation.yield(event)
                                 }
                                 buffer.removeAll(keepingCapacity: true)
+                                bufferedBytes = 0
                             } else {
                                 buffer.append(rawLine)
                             }
                             lineAccumulator.removeAll(keepingCapacity: true)
                         } else {
+                            guard bufferedBytes < Self.eventStreamEventMaximumBytes else {
+                                bytes.task.cancel()
+                                throw ToriiClientError.invalidPayload(
+                                    "Torii event stream event exceeded its size limit"
+                                )
+                            }
+                            bufferedBytes += 1
                             lineAccumulator.append(byte)
                         }
                     }
@@ -24143,21 +24169,10 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                 throw error
             }
 
-            var data = Data()
-            data.reserveCapacity(min(declaredLength ?? 64 * 1024, 64 * 1024))
-            do {
-                for try await byte in bytes {
-                    guard data.count < maximumBytes else {
-                        bytes.task.cancel()
-                        throw ToriiClientError.invalidPayload(
-                            "\(context) response exceeded the \(maximumBytes)-byte limit"
-                        )
-                    }
-                    data.append(byte)
-                }
-            } catch {
-                bytes.task.cancel()
-                throw error
+            guard let data = try await bytes.collect(maximumBytes: maximumBytes) else {
+                throw ToriiClientError.invalidPayload(
+                    "\(context) response exceeded the \(maximumBytes)-byte limit"
+                )
             }
 
             let contentEncoding = http.value(forHTTPHeaderField: "Content-Encoding")?
@@ -24817,8 +24832,10 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         }
     }
 
-    private func send(_ request: URLRequest,
-                      rejectRedirects: Bool = true) async throws -> (Data, HTTPURLResponse) {
+    /// Largest response body of a route without a smaller contract, as in the other SDKs.
+    static let responseMaximumBytes = 64 * 1024 * 1024
+
+    private func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         if let url = request.url,
            let violation = IrohaTransportSecurity.httpViolation(context: "ToriiClient",
                                                                 baseURL: baseURL,
@@ -24829,15 +24846,23 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         }
         do {
             let observedAtLocalMs = currentEpochMs()
-            let delegate: URLSessionTaskDelegate? = rejectRedirects
-                ? ToriiRejectRedirectTaskDelegate.shared
-                : nil
-            let (data, response) = try await session.data(for: request, delegate: delegate)
+            let (bytes, response) = try await session.bytes(
+                for: request,
+                delegate: ToriiRejectRedirectTaskDelegate.shared
+            )
             guard let http = response as? HTTPURLResponse else {
+                bytes.task.cancel()
                 throw ToriiClientError.invalidResponse
+            }
+            guard let data = try await bytes.collect(maximumBytes: Self.responseMaximumBytes) else {
+                throw ToriiClientError.invalidPayload(
+                    "Torii response exceeded the \(Self.responseMaximumBytes)-byte limit"
+                )
             }
             recordObservedServerClock(from: http, observedAtLocalMs: observedAtLocalMs)
             return (data, http)
+        } catch let error as ToriiClientError {
+            throw error
         } catch {
             if error is CancellationError || Self.isCancelledTransportError(error) {
                 throw CancellationError()
@@ -25253,9 +25278,8 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
 
     private func data(for request: URLRequest,
                       acceptedStatus: Range<Int> = 200..<300,
-                      allowEmptyBody: Bool = false,
-                      rejectRedirects: Bool = true) async throws -> Data {
-        let (data, response) = try await send(request, rejectRedirects: rejectRedirects)
+                      allowEmptyBody: Bool = false) async throws -> Data {
+        let (data, response) = try await send(request)
         try ensureStatus(response, in: acceptedStatus, responseBody: data)
         if data.isEmpty && !allowEmptyBody {
             throw ToriiClientError.emptyBody

@@ -1185,7 +1185,7 @@ fn read_prepared_collection_source(
             )
             .map_while(|(id, nft)| {
                 let row = if visibility.allows_nft(&world, id) {
-                    subscription_collection_row(&world, id, &nft.owned_by, &nft.content)
+                    subscription_collection_row(&world, visibility, id, &nft.owned_by, &nft.content)
                 } else {
                     Ok(None)
                 };
@@ -1301,12 +1301,11 @@ fn read_prepared_collection_source(
                     descending,
                 )
                 .map(|(id, record)| {
-                    bond_record_row(record).map(|row| {
-                        (
-                            entry_after_cursor(id, after.as_ref(), descending),
-                            Some(row),
-                        )
-                    })
+                    let row = visibility
+                        .allows_asset_definition(&world, id)
+                        .then(|| bond_record_row(record))
+                        .transpose()?;
+                    Ok((entry_after_cursor(id, after.as_ref(), descending), row))
                 }),
                 &mut failure,
             );
@@ -1329,6 +1328,8 @@ fn read_prepared_collection_source(
                 ))
             })?;
             let world = state.world_view();
+            // An entitlement names a holder of the bond, so the rule of `AssetHolders` applies.
+            let readable = visibility.in_world(&world);
             let scan = prepared.ordered_scan();
             let after = cursor_key(scan.and_then(|scan| scan.after), |id| {
                 parse_bond_entitlement_id(&bond, id)
@@ -1347,7 +1348,9 @@ fn read_prepared_collection_source(
             let rows = entries.map(|(id, entitlement)| {
                 (
                     entry_after_cursor(id, after.as_ref(), descending),
-                    Some(bond_entitlement_row(entitlement)),
+                    readable
+                        .allows_account(&id.holder)
+                        .then(|| bond_entitlement_row(entitlement)),
                 )
             });
             if scan.is_some() {
@@ -1375,9 +1378,13 @@ fn read_prepared_collection_source(
                         after.as_ref(),
                         scan.is_some_and(|scan| scan.descending),
                     ),
-                    Some(repo_agreement_projection_to_query_row(
-                        &RepoAgreementProjection::from_agreement(agreement),
-                    )),
+                    visibility
+                        .allows_repo_agreement(&world, agreement)
+                        .then(|| {
+                            repo_agreement_projection_to_query_row(
+                                &RepoAgreementProjection::from_agreement(agreement),
+                            )
+                        }),
                 )
             });
             if scan.is_some() {
@@ -2288,6 +2295,7 @@ fn nft_row(
 /// Flatten subscription state into the common collection row contract.
 fn subscription_collection_row(
     world: &impl WorldReadOnly,
+    visibility: &DataspaceReadVisibility,
     id: &NftId,
     owner: &AccountId,
     metadata: &Metadata,
@@ -2296,12 +2304,7 @@ fn subscription_collection_row(
         return Ok(None);
     };
     let invoice = subscription_invoice_from_metadata(metadata)?;
-    let plan = world
-        .asset_definitions()
-        .get(&subscription.plan_id)
-        .map(|definition| subscription_plan_from_metadata(definition.metadata()))
-        .transpose()?
-        .flatten();
+    let plan = visible_subscription_plan(world, visibility, &subscription.plan_id)?;
     let mut row = dto_row(&subscription);
     row.insert("id".into(), Value::from(id.to_string()));
     row.insert("owned_by".into(), Value::from(owner.to_string()));

@@ -154,7 +154,6 @@ HOSTILE_CARGO_ENVIRONMENT = frozenset(
 FORBIDDEN_FEATURES = (
     'irohad_lib feature "mutation-testing"',
     'iroha feature "test-fixtures"',
-    'iroha_core feature "taira-cut"',
     'iroha_core feature "iroha-core-tests"',
     'iroha_core_zk feature "test-utils"',
     'iroha_core_privacy feature "test-utils"',

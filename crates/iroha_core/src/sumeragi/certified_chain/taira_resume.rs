@@ -64,9 +64,6 @@ pub(super) fn taira_context(
     view: &(impl StateReadOnly + ?Sized),
 ) -> Result<Option<PrefixVerifierContext>, ExecutionAttemptError<ChainReadError>> {
     let kura = view.kura();
-    if kura.verified_adoption().is_some() {
-        return taira_root(view).map(|root| root.map(|r| r.context()));
-    }
     if !kura.has_taira_archive() {
         return Ok(None);
     }
@@ -151,36 +148,12 @@ pub(super) fn taira_root(
     view: &(impl StateReadOnly + ?Sized),
 ) -> Result<Option<TairaRoot>, ExecutionAttemptError<ChainReadError>> {
     let kura = view.kura();
-    #[cfg(feature = "taira-cut")]
-    if kura.taira_cut_decisions().is_some() {
-        return super::taira_cut::cut_root(view).map(Some);
-    }
     let Some(root) = TairaRoot::from_kura(kura)? else {
         return Ok(None);
     };
     let foreign = || ChainReadError::ForeignGenesis;
     let cut = kura.upgrade_checkpoint().ok_or_else(foreign)?;
     let tip = view.native_execution_tip().ok_or_else(foreign)?;
-    if let Some(approval) = root.approved() {
-        if tip.height() < cut.height
-            || usize::try_from(tip.height()).ok() != Some(view.height())
-            || tip.root_scope() != approval.facts().root_scope
-            || view.latest_block_hash() != Some(tip.iroha_hash())
-            || (tip.height() == cut.height
-                && (tip.iroha_hash(), tip.core_hash(), tip.result()) != root.decision())
-            || crate::runtime::checkpoint::committed_anchor(view.world())
-                .is_some_and(|anchor| &anchor.record != approval.record())
-        {
-            return Err(foreign().into());
-        }
-        return checked_root(
-            kura,
-            view.chain_id(),
-            view.network_id(),
-            &|i| view.block_hashes().get(i),
-            &view.execution_budget(),
-        );
-    }
     if crate::runtime::checkpoint::committed_anchor(view.world()).is_none_or(|anchor| {
         anchor.record.height != cut.height || &anchor.record.block_hash != cut.block_hash.as_ref()
     }) || tip.root_scope() != SumeragiRootScope::Global

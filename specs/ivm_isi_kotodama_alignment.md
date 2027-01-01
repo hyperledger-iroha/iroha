@@ -175,6 +175,10 @@ identity and unfinished hook; resumption never replays a completed initializer.
 Every prepared call binds the lifecycle revision. Both active and suspended
 replacements preserve all existing complete durable schemas, and added scalar
 values must pass canonical runtime validation before `kaizen` completes.
+The stored artifact being replaced must itself pass admission. If this release
+does not implement its ABI, or its bytes and manifest do not verify, every
+replacement at that address is refused and its binding and state stay unchanged,
+also while the address is suspended.
 
 An instance permission name identifies the same role across replacements.
 Only the current account owner or a holder of the exact scoped token may grant

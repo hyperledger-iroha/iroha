@@ -274,7 +274,6 @@ pub struct BlockStore {
     fast_prevalidated_count: Option<u64>,
     /// Exact historical Taira adoption source for strict prefix audits only.
     taira_history: Option<Arc<TairaArchiveV1>>,
-    adoption: Option<Arc<VerifiedAdoption>>,
     /// Reverified portable omission boundary; never native full-body authority.
     checkpoint_prefix: Option<checkpoint_prefix::InstalledPrefix>,
     commit_marker_count: u64,

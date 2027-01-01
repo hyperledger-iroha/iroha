@@ -58,6 +58,7 @@ pub async fn read_attestation(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let memory = crate::QueryFanoutMemoryReservation::new(memory);
+    let unread = memory.unread();
     let budget = iroha_allocation::AllocationBudget::new(bytes);
     let runtime = tokio::runtime::Handle::current();
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -142,6 +143,7 @@ pub async fn read_attestation(
     {
         Ok(Ok(Ok(Some(body)))) => {
             let mut response = Response::new(axum::body::Body::from(Bytes::from_owner(body)));
+            response.extensions_mut().insert(unread);
             response.headers_mut().insert(
                 axum::http::header::CONTENT_TYPE,
                 axum::http::HeaderValue::from_static("application/x-norito"),

@@ -34,48 +34,6 @@ pub(crate) fn committed_identity(
     if height == 0 || height > state.height() as u64 {
         return Err(ChainReadError::NotInView { height }.into());
     }
-    if let Some(approval) = state
-        .kura()
-        .verified_adoption()
-        .filter(|a| height <= a.record().height)
-    {
-        let absent = || ChainReadError::Archived { height };
-        let root = taira_resume::taira_root(state)?.ok_or_else(absent)?;
-        let header = *approval.ledger_header(height).ok_or_else(absent)?;
-        if usize::try_from(height - 1)
-            .ok()
-            .and_then(|i| state.block_hashes().get(i).copied())
-            != Some(header.hash())
-        {
-            return Err(ChainReadError::NotInView { height }.into());
-        }
-        let (core, result) = if height == root.last_archived() {
-            (approval.core_hash(), approval.result())
-        } else if height == 1 {
-            (
-                Hash32(*approval.record().network.as_bytes()),
-                Hash32(approval.facts().genesis.result),
-            )
-        } else {
-            // Only the attested next Core header binds both parts of a prior identity.
-            let index = (height + 1)
-                .checked_sub(approval.first_core_height())
-                .and_then(|i| usize::try_from(i).ok())
-                .ok_or_else(absent)?;
-            let next = approval
-                .facts()
-                .core_headers
-                .get(index)
-                .filter(|h| h.height == height + 1)
-                .ok_or_else(absent)?;
-            (next.parent_hash, next.parent_result)
-        };
-        return Ok(CommittedIdentity {
-            header,
-            core,
-            result,
-        });
-    }
     if state
         .kura()
         .checkpoint_prefix_height()

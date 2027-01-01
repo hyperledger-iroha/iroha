@@ -60,7 +60,7 @@ def _sumeragi_native_evidence_record(
 
 def test_operator_reads_reject_missing_or_fallback_auth_before_dispatch() -> None:
     missing_session = RecordingSession()
-    missing_client = ToriiClient("http://node.test", session=missing_session)
+    missing_client = ToriiClient("https://node.test", session=missing_session)
     with pytest.raises(ValueError, match="ToriiOperatorSigningContext"):
         missing_client.get_sumeragi_status()
     assert missing_session.calls == []
@@ -68,7 +68,7 @@ def test_operator_reads_reject_missing_or_fallback_auth_before_dispatch() -> Non
     fallback_session = RecordingSession()
     fallback_session.headers["Authorization"] = "Bearer retired"
     fallback_client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=fallback_session,
         operator_signing_context=_operator_context(),
     )
@@ -78,7 +78,7 @@ def test_operator_reads_reject_missing_or_fallback_auth_before_dispatch() -> Non
 
     precomputed_session = RecordingSession()
     precomputed_client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=precomputed_session,
         operator_signing_context=_operator_context(),
     )
@@ -116,7 +116,7 @@ def test_list_sumeragi_evidence_signs_canonical_query_and_parses_records() -> No
     )
     captured: List[bytes] = []
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         operator_signing_context=_operator_context(captured),
     )
@@ -207,7 +207,7 @@ def test_sumeragi_evidence_reads_enforce_strict_bounded_json(
     session = RecordingSession()
     session.queue(response)
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         operator_signing_context=_operator_context(),
     )
@@ -231,7 +231,7 @@ def test_evidence_preserves_unattributed_certificate_safety_violation() -> None:
     session = RecordingSession()
     session.queue(StubResponse(payload={"total": 1, "items": [record]}))
     client = ToriiClient(
-        "http://node.test", session=session, operator_signing_context=_operator_context()
+        "https://node.test", session=session, operator_signing_context=_operator_context()
     )
     parsed = client.list_sumeragi_evidence().items[0]
     assert parsed.value.class_ == "conflicting_certificates"
@@ -254,7 +254,7 @@ def test_empty_offenders_require_exact_certificate_safety_violation(
     session = RecordingSession()
     session.queue(StubResponse(payload={"total": 1, "items": [record]}))
     client = ToriiClient(
-        "http://node.test", session=session, operator_signing_context=_operator_context()
+        "https://node.test", session=session, operator_signing_context=_operator_context()
     )
     with pytest.raises(RuntimeError, match="offenders must contain"):
         client.list_sumeragi_evidence()

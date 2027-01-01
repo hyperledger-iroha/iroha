@@ -1444,8 +1444,8 @@ fn render_docker_compose(spec: &ProfileSpec, peers: &[PeerMaterial]) -> String {
       - ./genesis.json:/config/genesis.json:ro
       - ./genesis.signed.nrt:/config/genesis.signed.nrt:ro{genesis_identity_volume}{runtime_secrets_volume}
     ports:
-      - "{torii_port}:{torii_port}"
-      - "{p2p_port}:{p2p_port}"
+      - "127.0.0.1:{torii_port}:{torii_port}"
+      - "127.0.0.1:{p2p_port}:{p2p_port}"
     networks:
       profile:
         ipv4_address: {peer_ip}
@@ -3195,6 +3195,16 @@ mod tests {
             rendered.matches("ipv4_address: 172.28.0.").count(),
             peers.len()
         );
+        for (peer_index, peer) in peers.iter().enumerate() {
+            let (_, p2p_port) = peer.address.rsplit_once(':').expect("peer port");
+            let torii_port = 8080 + peer_index;
+            assert!(
+                rendered.contains(&format!(
+                    "    ports:\n      - \"127.0.0.1:{torii_port}:{torii_port}\"\n      - \"127.0.0.1:{p2p_port}:{p2p_port}\"\n"
+                )),
+                "ports must be published on the loopback interface: {rendered}"
+            );
+        }
         assert!(rendered.contains("./peer0.toml:/config/config.toml:ro"));
         assert_eq!(
             rendered

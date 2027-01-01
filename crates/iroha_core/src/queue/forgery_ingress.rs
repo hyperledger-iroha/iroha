@@ -20,9 +20,12 @@
 //! the node's own keeper, which verifies each certificate before it submits, therefore
 //! skips both and still pays the full pairing ([`SubmissionOrigin::LocalKeeper`]).
 
-use std::time::Instant;
+use std::{net::IpAddr, time::Instant};
 
-use super::{Error, Queue};
+use super::{
+    Error, Queue,
+    pairing_bucket::{PairingBucket, TOKEN_NS},
+};
 use crate::{
     smartcontracts::isi::sccp::{
         admission::{SccpAdmissionKeysV1, SccpExemptClassV1},
@@ -31,14 +34,14 @@ use crate::{
     state::{StateReadOnly, StateView, sccp_forgery_custody::ForgeryStorageError},
 };
 use iroha_allocation::{AllocationBudget, AllocationRefusal, ChargedBuffer, ChargedBufferError};
+use iroha_crypto::HashOf;
 use iroha_data_model::{
     isi::sccp::SubmitSccpForgeryEvidenceV1,
     transaction::{Executable, SignedTransaction},
 };
+use iroha_model_base::peer::PeerId;
 
 const CACHE_CAPACITY: usize = 4_096;
-const TOKEN_NS: u64 = 125_000_000;
-const BURST_NS: u64 = 32 * TOKEN_NS;
 
 /// Typed native ingress refusal. This local result never certifies an offence.
 #[derive(Debug, thiserror::Error)]
@@ -76,6 +79,10 @@ pub enum ForgeryIngressError {
     /// The node-wide pairing token bucket has no token.
     #[error("SCCP forgery pairing rate limit")]
     RateLimited,
+    /// The source of a keeper advance or self-claim, or all sources together, still owe for
+    /// earlier light-client verification (§4.19).
+    #[error("SCCP light-client verification rate limit")]
+    LightClientRateLimited,
 }
 
 impl ForgeryIngressError {
@@ -102,7 +109,10 @@ impl ForgeryIngressError {
     /// Whether node-local repeat/rate state refused this attempt.
     #[must_use]
     pub const fn is_throttled(&self) -> bool {
-        matches!(self, Self::Seen | Self::RateLimited)
+        matches!(
+            self,
+            Self::Seen | Self::RateLimited | Self::LightClientRateLimited
+        )
     }
 
     fn into_queue(self) -> Error {
@@ -121,16 +131,55 @@ impl ForgeryIngressError {
     }
 }
 
-/// Who submits a transaction to this node's queue. Only the forgery ingress reads it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Who submits a transaction to this node's queue. Only the SCCP ingress limits read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum SubmissionOrigin {
-    /// Torii, P2P gossip and every other source outside this node: the repeat cache
-    /// and the node-wide pairing bucket apply.
+    /// Gossip of unregistered peers, Torii submissions without a known address and every other
+    /// source outside this node: the repeat cache and the pairing buckets apply. The light-client
+    /// bucket counts all of it as one client.
     Remote,
+    /// A submission of the Torii client at this address: as `Remote`, but the light-client bucket
+    /// counts each address on its own, within one limit for all clients.
+    Client(IpAddr),
+    /// A submission that this registered peer forwards for one of its own Torii clients. The
+    /// light-client bucket counts it apart from the gossip of the same peer.
+    Forwarder(HashOf<PeerId>),
+    /// Gossip that this registered peer produced, whoever relayed it: as `Remote`, but the
+    /// light-client bucket counts each registered peer on its own.
+    Peer(HashOf<PeerId>),
     /// This node's own SCCP keeper (`Queue::push_local_keeper_with_state`). Its bounded
-    /// watch paces it and it verifies each certificate first, so its evidence skips the
-    /// cache and bucket that remote floods share. Every other check and the pairing stay.
+    /// watch paces it and it verifies each certificate and advance first, so its submissions
+    /// skip the cache and the buckets that remote floods share. Every other check stays.
     LocalKeeper,
+}
+
+/// Who sent a transaction to this node's Torii, as far as Torii knows.
+///
+/// The default is a sender without a name. All of these share one allowance. This only selects
+/// whose allowance the light-client work of a fee-exempt submission uses (`specs/sccp.md` §4.19).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubmissionSource(pub(super) SubmissionOrigin);
+
+impl Default for SubmissionSource {
+    fn default() -> Self {
+        Self(SubmissionOrigin::Remote)
+    }
+}
+
+impl SubmissionSource {
+    /// The client at `address`. The caller names a client that has many addresses, such as an
+    /// IPv6 prefix, by one of them.
+    #[must_use]
+    pub const fn client(address: IpAddr) -> Self {
+        Self(SubmissionOrigin::Client(address))
+    }
+
+    /// The registered peer that forwards the submission of one of its own Torii clients. The
+    /// caller has authenticated `peer` and checked that it is registered.
+    #[must_use]
+    pub fn forwarder(peer: &PeerId) -> Self {
+        Self(SubmissionOrigin::Forwarder(HashOf::new(peer)))
+    }
 }
 
 /// The LRU key of one submission: the `(g, m, signers)` triple of spec §4.9 and the
@@ -154,8 +203,8 @@ impl IngressKey {
 /// No route, peer, `StateView`, queue clear or tip change resets it.
 pub(super) struct ForgeryIngressState {
     seen: ChargedBuffer<IngressKey>,
-    last_refill: Instant,
-    credit_ns: u64,
+    /// Every remote source together.
+    pairings: PairingBucket<()>,
 }
 
 impl ForgeryIngressState {
@@ -168,8 +217,7 @@ impl ForgeryIngressState {
         })?;
         Ok(Self {
             seen,
-            last_refill: now,
-            credit_ns: BURST_NS,
+            pairings: PairingBucket::full(now),
         })
     }
 
@@ -181,19 +229,11 @@ impl ForgeryIngressState {
         }
         // Take the token BEFORE remembering the key: a rate refusal is no verdict on the
         // evidence, so it stays unseen and a later retry reaches the pairing.
-        // Monotonic time prevents wall-clock rollback from minting tokens.
-        let elapsed = now.saturating_duration_since(self.last_refill);
-        if now >= self.last_refill {
-            self.last_refill = now;
-        }
-        let refill = u64::try_from(elapsed.as_nanos())
-            .unwrap_or(u64::MAX)
-            .min(BURST_NS);
-        self.credit_ns = self.credit_ns.saturating_add(refill).min(BURST_NS);
-        if self.credit_ns < TOKEN_NS {
+        self.pairings.refill(now);
+        if self.pairings.free_ns() < TOKEN_NS {
             return Err(ForgeryIngressError::RateLimited);
         }
-        self.credit_ns -= TOKEN_NS;
+        self.pairings.owe((), 1);
         // Remember the key before the pairing, so concurrent exact repeats share this one
         // pairing while it runs. A refused signature stays seen under its own digest only.
         if self.seen.as_slice().len() == CACHE_CAPACITY {
@@ -313,7 +353,7 @@ impl Queue {
         }
         // Forgers can flood remote ingress to keep the shared bucket empty; the node's own
         // keeper must not queue behind them, so only remote submissions are throttled.
-        let throttled = origin == SubmissionOrigin::Remote;
+        let throttled = origin != SubmissionOrigin::LocalKeeper;
         if throttled {
             self.observe_forgery(key, &budget, Instant::now())?;
         }

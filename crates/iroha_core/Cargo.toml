@@ -67,12 +67,6 @@ test-network-private-settlement-evidence = []
 # uses this to derive proof-valid beacon and TLE shares for its exact validator seat;
 # default/node/release feature sets never include it.
 test-network-parliament-signers = []
-# Non-shipping one-time source for the governed cut of the original Taira network.
-# It lets the separate program `taira-cut-run` (working choice 17) execute, vote and
-# finish A+1 and A+2 on a private copy of a store that ends at A, the last archived
-# block. The node package never enables it, so a node start keeps every refusal.
-# TODO: remove with its gated code after the adoption.
-taira-cut = []
 runtime = ["json", "bls", "zk-ipa-native"]
 node = [
     "runtime",

@@ -461,7 +461,7 @@ def test_sorafs_orderbook_read_helpers_build_paths_and_normalize_payloads() -> N
         )
     )
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         operator_signing_context=_operator_context(),
     )
@@ -529,7 +529,7 @@ def test_sorafs_orderbook_read_helpers_build_paths_and_normalize_payloads() -> N
 
 def test_sorafs_orderbook_checks_complete_groups_before_field_ranges() -> None:
     session = RecordingSession()
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
     events = client.list_sorafs_orderbook_events
     with pytest.raises(ValueError, match="requires expected_finalized_height"):
         events(expected_finalized_height=0, after_block_height=1)
@@ -544,7 +544,7 @@ def test_sorafs_orderbook_checks_complete_groups_before_field_ranges() -> None:
 
 
 def test_sorafs_orderbook_read_helpers_validate_options_and_cache_status() -> None:
-    client = ToriiClient("http://node.test", session=RecordingSession())
+    client = ToriiClient("https://node.test", session=RecordingSession())
 
     with pytest.raises(ValueError, match="1..=500"):
         client.list_sorafs_orderbook_events(limit=0)
@@ -573,7 +573,7 @@ def test_sorafs_orderbook_read_helpers_validate_options_and_cache_status() -> No
 
     session = RecordingSession()
     session.queue(StubResponse(status_code=304))
-    cached_client = ToriiClient("http://node.test", session=session)
+    cached_client = ToriiClient("https://node.test", session=session)
 
     assert cached_client.list_sorafs_orderbook_events(if_none_match='"same"') is None
     assert session.calls[0]["headers"]["If-None-Match"] == '"same"'
@@ -667,7 +667,7 @@ def test_sorafs_orderbook_page_contract(
     if items == "orders":
         payload["status"] = payloads["status"]
     session = RecordingSession()
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     resource = "book" if items == "orders" else items
     session.queue(StubResponse())
@@ -1865,7 +1865,7 @@ def test_list_peers_returns_typed_records() -> None:
         )
     )
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         operator_signing_context=_operator_context(),
     )
@@ -1875,7 +1875,7 @@ def test_list_peers_returns_typed_records() -> None:
     assert peers[0].public_key_hex == "ed01"
     call = session.calls[0]
     assert call["method"] == "GET"
-    assert call["url"] == "http://node.test/v1/peers"
+    assert call["url"] == "https://node.test/v1/peers"
     assert call["params"] == {}
     assert call["data"] is None
     assert call["allow_redirects"] is False
@@ -2613,7 +2613,7 @@ def test_authority_fee_quote_requires_exact_decision_and_no_capacities(
 def test_fee_quote_rejects_authority_substitution_before_dispatch() -> None:
     session = RecordingSession()
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         operator_signing_context=_operator_context(),
     )
@@ -3050,7 +3050,7 @@ def test_call_contract_posts_selector_payload_and_parses_response(call_payload: 
         )
     )
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         local_signing_context=_local_signing_context(),
     )
@@ -3133,7 +3133,7 @@ def test_call_contract_rejects_ambiguous_payload_before_dispatch(
 ) -> None:
     session = RecordingSession()
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         local_signing_context=_local_signing_context(),
     )
@@ -3173,7 +3173,7 @@ def test_call_contract_rejects_untrusted_intent_before_dispatch(mismatch: str) -
         )
     session = RecordingSession()
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         local_signing_context=_local_signing_context(),
     )
@@ -3216,7 +3216,7 @@ def test_call_contract_rejects_rehashed_unsigned_payload_substitution(
         )
     )
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         local_signing_context=_local_signing_context(),
     )
@@ -3249,7 +3249,7 @@ def test_call_contract_rejects_rehashed_retired_admission_slots(
         )
     )
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         local_signing_context=_local_signing_context(),
     )
@@ -3286,7 +3286,7 @@ def test_call_contract_rejects_colluding_response_and_receipt_substitution(
     session = RecordingSession()
     session.queue(StubResponse(payload=response))
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         local_signing_context=_local_signing_context(),
     )
@@ -3336,7 +3336,7 @@ def test_call_contract_rejects_tampered_operation_receipt(
     session = RecordingSession()
     session.queue(StubResponse(payload=response))
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         local_signing_context=_local_signing_context(),
     )
@@ -3372,7 +3372,7 @@ def test_call_contract_unsigned_draft_requires_trusted_intent() -> None:
         )
     )
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         local_signing_context=_local_signing_context(),
     )
@@ -3664,7 +3664,7 @@ def test_call_contract_preserves_shared_rust_argument_record_fixture() -> None:
         )
     )
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         local_signing_context=_local_signing_context(),
     )
@@ -3705,7 +3705,7 @@ def test_call_contract_posts_exact_sponsor_program_and_rejects_adversarial_spons
         )
     )
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         local_signing_context=_local_signing_context(),
     )
@@ -3739,7 +3739,7 @@ def test_call_contract_posts_exact_sponsor_program_and_rejects_adversarial_spons
 def test_call_contract_rejects_missing_entrypoint_and_non_positive_gas_before_dispatch() -> None:
     session = RecordingSession()
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         local_signing_context=_local_signing_context(),
     )
@@ -3782,7 +3782,7 @@ def test_call_contract_response_requires_operation_receipt() -> None:
 
 
 def test_call_contract_rejects_ambiguous_selector() -> None:
-    client = ToriiClient("http://node.test", session=RecordingSession())
+    client = ToriiClient("https://node.test", session=RecordingSession())
 
     with pytest.raises(ValueError, match="exactly one of contract_address or contract_alias"):
         client.prepare_contract_call(
@@ -3797,7 +3797,7 @@ def test_call_contract_rejects_ambiguous_selector() -> None:
 
 def test_call_contract_rejects_padded_selectors_before_dispatch() -> None:
     session = RecordingSession()
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     with pytest.raises(ValueError, match="prepare_contract_call\\.contract_address must not contain surrounding whitespace"):
         client.prepare_contract_call(
@@ -3828,7 +3828,7 @@ def test_call_contract_rejects_noncanonical_alias_before_dispatch(
     contract_alias: str,
 ) -> None:
     session = RecordingSession()
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     with pytest.raises(ValueError, match="contract_alias"):
         client.prepare_contract_call(
@@ -3872,7 +3872,7 @@ def test_get_governance_contract_parses_response() -> None:
             },
         )
     )
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     result = client.get_governance_contract(
         "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw",
@@ -3888,7 +3888,7 @@ def test_get_governance_contract_parses_response() -> None:
     assert result.lifecycle.pending_owner == "parliament"
     assert result.public_entrypoints == ["transfer", "view_balance"]
     assert session.calls[0]["url"] == (
-        "http://node.test/v1/gov/contracts/"
+        "https://node.test/v1/gov/contracts/"
         "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw"
     )
 
@@ -4046,7 +4046,7 @@ def test_governance_contract_transport_rejects_duplicate_lifecycle_keys() -> Non
             headers={"Content-Type": "application/json"},
         )
     )
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     with pytest.raises(RuntimeError, match="duplicate JSON object member `revision`"):
         client.get_governance_contract(
@@ -4074,7 +4074,7 @@ def test_governance_contract_transport_rejects_duplicate_lifecycle_keys() -> Non
 )
 def test_governance_selectors_reject_before_transport(selector: str) -> None:
     session = RecordingSession()
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     operations = [
         lambda: client.get_governance_locks(selector, canonical_auth=_governance_auth()),
@@ -4122,7 +4122,7 @@ def test_governance_selector_accepts_exact_boundaries() -> None:
 )
 def test_governance_proposal_ids_reject_before_transport(proposal_id: str) -> None:
     session = RecordingSession()
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     with pytest.raises(RuntimeError, match="lowercase 32-byte hex"):
         client.get_governance_proposal(
@@ -4173,7 +4173,7 @@ def test_get_governance_locks_returns_typed_lossless_quantity() -> None:
         StubResponse(payload=_governance_locks_payload(CANONICAL_LARGE_FRACTION))
     )
     result = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
     ).get_governance_locks("ref-1", canonical_auth=_governance_auth())
 
@@ -4192,7 +4192,7 @@ def test_get_governance_locks_accepts_explicit_null_custody() -> None:
     payload["locks"][CANONICAL_OWNER]["custody"] = None
     session = RecordingSession()
     session.queue(StubResponse(payload=payload))
-    result = ToriiClient("http://node.test", session=session).get_governance_locks(
+    result = ToriiClient("https://node.test", session=session).get_governance_locks(
         "ref-1", canonical_auth=_governance_auth()
     )
 
@@ -4207,7 +4207,7 @@ def test_get_governance_locks_requires_strict_nullable_custody() -> None:
     session = RecordingSession()
     session.queue(StubResponse(payload=missing))
     with pytest.raises(RuntimeError, match="custody"):
-        ToriiClient("http://node.test", session=session).get_governance_locks(
+        ToriiClient("https://node.test", session=session).get_governance_locks(
             "ref-1", canonical_auth=_governance_auth()
         )
 
@@ -4216,7 +4216,7 @@ def test_get_governance_locks_requires_strict_nullable_custody() -> None:
     session = RecordingSession()
     session.queue(StubResponse(payload=extra))
     with pytest.raises(RuntimeError, match="exactly"):
-        ToriiClient("http://node.test", session=session).get_governance_locks(
+        ToriiClient("https://node.test", session=session).get_governance_locks(
             "ref-1", canonical_auth=_governance_auth()
         )
 
@@ -4225,7 +4225,7 @@ def test_get_governance_locks_requires_strict_nullable_custody() -> None:
     session = RecordingSession()
     session.queue(StubResponse(payload=incomplete))
     with pytest.raises(RuntimeError, match="exactly"):
-        ToriiClient("http://node.test", session=session).get_governance_locks(
+        ToriiClient("https://node.test", session=session).get_governance_locks(
             "ref-1", canonical_auth=_governance_auth()
         )
 
@@ -4234,7 +4234,7 @@ def test_get_governance_locks_requires_strict_nullable_custody() -> None:
     session = RecordingSession()
     session.queue(StubResponse(payload=wrong))
     with pytest.raises(RuntimeError, match="escrowed"):
-        ToriiClient("http://node.test", session=session).get_governance_locks(
+        ToriiClient("https://node.test", session=session).get_governance_locks(
             "ref-1", canonical_auth=_governance_auth()
         )
 
@@ -4245,7 +4245,7 @@ def test_get_governance_locks_requires_strict_nullable_custody() -> None:
     session = RecordingSession()
     session.queue(StubResponse(payload=padded))
     with pytest.raises(RuntimeError, match="whitespace"):
-        ToriiClient("http://node.test", session=session).get_governance_locks(
+        ToriiClient("https://node.test", session=session).get_governance_locks(
             "ref-1", canonical_auth=_governance_auth()
         )
 
@@ -4257,7 +4257,7 @@ def test_get_governance_locks_requires_strict_nullable_custody() -> None:
 def test_get_governance_locks_rejects_noncanonical_quantity(amount: Any) -> None:
     session = RecordingSession()
     session.queue(StubResponse(payload=_governance_locks_payload(amount)))
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     with pytest.raises(RuntimeError, match="quantity|Quantity"):
         client.get_governance_locks("ref-1", canonical_auth=_governance_auth())
@@ -4274,7 +4274,7 @@ def test_get_governance_locks_rejects_noncanonical_slashed_quantity(
     payload["locks"][CANONICAL_OWNER]["slashed"] = slashed
     session = RecordingSession()
     session.queue(StubResponse(payload=payload))
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     with pytest.raises(RuntimeError, match="quantity"):
         client.get_governance_locks("ref-1", canonical_auth=_governance_auth())
@@ -4295,7 +4295,7 @@ def test_propose_contract_deploy_uses_canonical_first_release_contract() -> None
             }
         )
     )
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     result = client.propose_contract_deploy(
         canonical_auth=_governance_auth(),
@@ -4323,7 +4323,7 @@ def test_propose_contract_deploy_uses_canonical_first_release_contract() -> None
 
 
 def test_propose_contract_deploy_has_no_retired_lifecycle_parameters() -> None:
-    client = ToriiClient("http://node.test", session=RecordingSession())
+    client = ToriiClient("https://node.test", session=RecordingSession())
     base = {
         "canonical_auth": _governance_auth(),
         "contract_alias": "router::universal",
@@ -4351,7 +4351,7 @@ def test_propose_contract_deploy_rejects_noncanonical_typed_fields(
     field: str, value: Any
 ) -> None:
     session = RecordingSession()
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
     request = {
         "canonical_auth": _governance_auth(),
         "contract_alias": "router::universal",
@@ -4385,7 +4385,7 @@ def test_propose_contract_deploy_rejects_noncanonical_instruction_payload(
             }
         )
     )
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     with pytest.raises(RuntimeError, match="lowercase even-length hex"):
         client.propose_contract_deploy(
@@ -4420,7 +4420,7 @@ def test_list_telemetry_peers_info_parses_payload() -> None:
             ]
         )
     )
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
     peers = client.list_telemetry_peers_info()
 
     assert len(peers) == 1
@@ -4440,7 +4440,7 @@ def test_list_telemetry_peers_info_parses_payload() -> None:
 def test_list_telemetry_peers_info_rejects_non_list_payload() -> None:
     session = RecordingSession()
     session.queue(StubResponse(payload={"not": "a list"}))
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     try:
         client.list_telemetry_peers_info()
@@ -4466,7 +4466,7 @@ def test_list_telemetry_peers_info_rejects_camelcase_config_fields() -> None:
             ]
         )
     )
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     try:
         client.list_telemetry_peers_info()
@@ -4479,10 +4479,10 @@ def test_list_telemetry_peers_info_rejects_camelcase_config_fields() -> None:
 def test_get_health_status_returns_plain_text() -> None:
     session = RecordingSession()
     session.queue(StubResponse(text="Healthy", headers={"Content-Type": "text/plain; charset=utf-8"}))
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     assert client.get_health_status() == "Healthy"
-    assert session.calls[0]["url"] == "http://node.test/health"
+    assert session.calls[0]["url"] == "https://node.test/health"
     assert session.calls[0]["method"] == "GET"
     assert session.calls[0]["headers"]["Accept"] == "text/plain"
 
@@ -4508,10 +4508,10 @@ def test_retired_runtime_upgrade_manifest_surface_is_absent() -> None:
 def test_get_node_version_returns_signed_block_wire_version_as_text() -> None:
     session = RecordingSession()
     session.queue(StubResponse(text="1", headers={"Content-Type": "text/plain; charset=utf-8"}))
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     assert client.get_node_version() == "1"
-    assert session.calls[0]["url"] == "http://node.test/v1/api/version"
+    assert session.calls[0]["url"] == "https://node.test/v1/api/version"
     assert session.calls[0]["method"] == "GET"
     assert session.calls[0]["headers"]["Accept"] == "text/plain, application/json"
 
@@ -4519,12 +4519,12 @@ def test_get_node_version_returns_signed_block_wire_version_as_text() -> None:
 def test_get_node_version_rejects_unapplied_genesis() -> None:
     session = RecordingSession()
     session.queue(StubResponse(503, text="genesis not applied"))
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     with pytest.raises(ToriiUnavailableError) as error:
         client.get_node_version()
     assert error.value.status == 503
-    assert [call["url"] for call in session.calls] == ["http://node.test/v1/api/version"]
+    assert [call["url"] for call in session.calls] == ["https://node.test/v1/api/version"]
 
 
 @pytest.mark.parametrize(
@@ -4534,11 +4534,11 @@ def test_get_node_version_rejects_unapplied_genesis() -> None:
 def test_plain_text_probes_reject_empty_responses(method: str, path: str) -> None:
     session = RecordingSession()
     session.queue(StubResponse(text=" \r\n"))
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     with pytest.raises(RuntimeError, match=f"^{path} response was empty$"):
         getattr(client, method)()
-    assert [call["url"] for call in session.calls] == ["http://node.test" + path]
+    assert [call["url"] for call in session.calls] == ["https://node.test" + path]
 
 
 def test_get_time_now_parses_snapshot() -> None:
@@ -4552,7 +4552,7 @@ def test_get_time_now_parses_snapshot() -> None:
             }
         )
     )
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     snapshot = client.get_time_now()
 
@@ -4588,7 +4588,7 @@ def test_get_time_status_parses_histogram_payload() -> None:
         )
     )
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         operator_signing_context=_operator_context(),
     )
@@ -4641,7 +4641,7 @@ def explorer_qr_payload() -> Dict[str, Any]:
 def test_get_explorer_account_qr_parses_payload_and_params(explorer_qr_payload) -> None:
     session = RecordingSession()
     session.queue(StubResponse(payload=explorer_qr_payload))
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
     account_id = explorer_qr_payload["canonical_id"]
 
     qr = client.get_explorer_account_qr(account_id)
@@ -4686,7 +4686,7 @@ def test_get_explorer_account_qr_optionally_signs_exact_final_path(explorer_qr_p
 
 def test_get_explorer_account_qr_requires_i105_before_http() -> None:
     session = RecordingSession()
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
     for invalid in ("operator@banka.universal", "operator@universal", " " + CANONICAL_OWNER):
         with pytest.raises(ValueError):
             client.get_explorer_account_qr(invalid)
@@ -4695,7 +4695,7 @@ def test_get_explorer_account_qr_requires_i105_before_http() -> None:
 
 def test_get_explorer_account_qr_binds_request_and_rejects_duplicate_keys(explorer_qr_payload) -> None:
     session = RecordingSession()
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
     session.queue(StubResponse(payload=explorer_qr_payload))
     with pytest.raises(ValueError, match="requested account"):
         client.get_explorer_account_qr(CANONICAL_OWNER)
@@ -4707,7 +4707,7 @@ def test_get_explorer_account_qr_binds_request_and_rejects_duplicate_keys(explor
 
 def test_get_explorer_account_qr_refuses_alternate_shapes(explorer_qr_payload) -> None:
     session = RecordingSession()
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
     account_id = explorer_qr_payload["canonical_id"]
     camel_case = dict(explorer_qr_payload)
     camel_case["canonicalId"] = camel_case.pop("canonical_id")
@@ -4730,7 +4730,7 @@ def test_get_explorer_account_qr_refuses_alternate_shapes(explorer_qr_payload) -
 
 def test_get_explorer_account_qr_rejects_invalid_svg_layout(explorer_qr_payload) -> None:
     session = RecordingSession()
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
     svg = explorer_qr_payload["svg"]
     total = 25 + 4 * explorer_qr_payload["qr_version"]
     first = "M4,4h1v1h-1z"
@@ -4779,7 +4779,7 @@ def test_get_node_capabilities_parses_snapshot() -> None:
             }
         )
     )
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     capabilities = client.get_node_capabilities(canonical_auth=_governance_auth())
 
@@ -4838,6 +4838,7 @@ def test_contract_helpers_against_mock_server() -> None:
         client = ToriiClient(
             server.base_url,
             local_signing_context=_local_signing_context(),
+            allow_local_http=True,
         )
         call = client.prepare_contract_call(
             canonical_auth=_contract_auth(),
@@ -5114,7 +5115,7 @@ def test_get_runtime_abi_active_parses_payload() -> None:
             }
         )
     )
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     snapshot = client.get_runtime_abi_active(canonical_auth=_governance_auth())
 
@@ -5131,7 +5132,7 @@ def test_get_runtime_abi_hash_parses_payload() -> None:
             }
         )
     )
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     result = client.get_runtime_abi_hash()
 
@@ -5154,7 +5155,7 @@ def test_get_runtime_metrics_parses_payload() -> None:
             }
         )
     )
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     metrics = client.get_runtime_metrics(canonical_auth=_governance_auth())
 
@@ -5333,7 +5334,7 @@ def test_get_runtime_release_names_each_selection_the_release_cannot_execute() -
     session = RecordingSession()
     session.queue(StubResponse(payload=_runtime_release_payload()))
     client = ToriiClient(
-        "http://node.test", session=session, operator_signing_context=_operator_context()
+        "https://node.test", session=session, operator_signing_context=_operator_context()
     )
 
     report = client.get_runtime_release()
@@ -5379,7 +5380,7 @@ def test_get_runtime_release_rejects_inexact_reports(overrides: Dict[str, Any], 
     session = RecordingSession()
     session.queue(StubResponse(payload=_runtime_release_payload(**overrides)))
     client = ToriiClient(
-        "http://node.test", session=session, operator_signing_context=_operator_context()
+        "https://node.test", session=session, operator_signing_context=_operator_context()
     )
 
     with pytest.raises(RuntimeError, match=message):
@@ -5394,7 +5395,7 @@ def test_attest_runtime_upgrade_admits_only_the_node_signed_attestation() -> Non
     session = RecordingSession()
     session.queue(StubResponse(payload=attestation))
     client = ToriiClient(
-        "http://node.test", session=session, operator_signing_context=_operator_context()
+        "https://node.test", session=session, operator_signing_context=_operator_context()
     )
 
     draft = client.attest_runtime_upgrade("cd" * 32)
@@ -5411,7 +5412,7 @@ def test_attest_runtime_upgrade_admits_only_the_node_signed_attestation() -> Non
 
 def test_runtime_upgrade_routes_are_operator_routes() -> None:
     session = RecordingSession()
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     for call in (
         client.list_runtime_upgrades,
@@ -5436,7 +5437,7 @@ def test_list_runtime_upgrades_parses_selection_and_change_sets() -> None:
     session = RecordingSession()
     session.queue(StubResponse(payload=payload))
     client = ToriiClient(
-        "http://node.test", session=session, operator_signing_context=_operator_context()
+        "https://node.test", session=session, operator_signing_context=_operator_context()
     )
 
     snapshot = client.list_runtime_upgrades()
@@ -5565,7 +5566,7 @@ def test_list_runtime_upgrades_rejects_malformed_and_retired_snapshots(
     session = RecordingSession()
     session.queue(StubResponse(payload=payload))
     client = ToriiClient(
-        "http://node.test", session=session, operator_signing_context=_operator_context()
+        "https://node.test", session=session, operator_signing_context=_operator_context()
     )
 
     with pytest.raises(RuntimeError, match=message):
@@ -5576,7 +5577,7 @@ def test_propose_runtime_upgrade_posts_change_set_as_given() -> None:
     session = RecordingSession()
     session.queue(StubResponse(payload=_runtime_tx_response("aa" * 32)))
     client = ToriiClient(
-        "http://node.test", session=session, operator_signing_context=_operator_context()
+        "https://node.test", session=session, operator_signing_context=_operator_context()
     )
     change_set = _runtime_change_set(240)
 
@@ -5597,7 +5598,7 @@ def test_propose_runtime_upgrade_carries_release_signer_endorsements() -> None:
     session = RecordingSession()
     session.queue(StubResponse(payload=_runtime_tx_response("aa" * 32)))
     client = ToriiClient(
-        "http://node.test", session=session, operator_signing_context=_operator_context()
+        "https://node.test", session=session, operator_signing_context=_operator_context()
     )
     change_set = _runtime_change_set(240)
     endorsement = {
@@ -5621,7 +5622,7 @@ def test_propose_runtime_upgrade_carries_release_signer_endorsements() -> None:
 def test_propose_runtime_upgrade_requires_a_change_set_object() -> None:
     session = RecordingSession()
     client = ToriiClient(
-        "http://node.test", session=session, operator_signing_context=_operator_context()
+        "https://node.test", session=session, operator_signing_context=_operator_context()
     )
 
     with pytest.raises(TypeError, match="runtime change set must be a JSON object"):
@@ -5634,7 +5635,7 @@ def test_cancel_runtime_upgrade_posts_change_set_id() -> None:
     session = RecordingSession()
     session.queue(StubResponse(payload=_runtime_tx_response("dd" * 32)))
     client = ToriiClient(
-        "http://node.test", session=session, operator_signing_context=_operator_context()
+        "https://node.test", session=session, operator_signing_context=_operator_context()
     )
 
     response = client.cancel_runtime_upgrade("aa" * 32)
@@ -5652,7 +5653,7 @@ def test_cancel_runtime_upgrade_posts_change_set_id() -> None:
 def test_cancel_runtime_upgrade_requires_an_exact_change_set_id(change_set_id: Any) -> None:
     session = RecordingSession()
     client = ToriiClient(
-        "http://node.test", session=session, operator_signing_context=_operator_context()
+        "https://node.test", session=session, operator_signing_context=_operator_context()
     )
 
     with pytest.raises(RuntimeError, match="exact lowercase 32-byte hex string"):
@@ -5691,7 +5692,7 @@ def test_get_uaid_portfolio_parses_payload() -> None:
             }
         )
     )
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     response = client.get_uaid_portfolio(uaid_literal)
 
@@ -5725,7 +5726,7 @@ def test_get_uaid_portfolio_reports_nested_errors(accounts: Any, error: str) -> 
     }
     session = RecordingSession()
     session.queue(StubResponse(payload=payload))
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     with pytest.raises(RuntimeError) as failure:
         client.get_uaid_portfolio(uaid)
@@ -5735,7 +5736,7 @@ def test_get_uaid_portfolio_reports_nested_errors(accounts: Any, error: str) -> 
 def test_get_uaid_portfolio_rejects_noncanonical_literal_before_dispatch() -> None:
     uaid_hex = "ab" * 32
     session = RecordingSession()
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     for literal in [
         uaid_hex,
@@ -5763,7 +5764,7 @@ def test_get_uaid_portfolio_encodes_asset_id_filter() -> None:
             }
         )
     )
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     client.get_uaid_portfolio(uaid_literal, asset_id=CANONICAL_ASSET_ID)
 
@@ -5773,7 +5774,7 @@ def test_get_uaid_portfolio_encodes_asset_id_filter() -> None:
 def test_get_uaid_portfolio_rejects_padded_asset_id_before_dispatch() -> None:
     uaid_literal = "uaid:" + "ab" * 32
     session = RecordingSession()
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     with pytest.raises(ValueError, match="uaid portfolio asset_id must not contain surrounding whitespace"):
         client.get_uaid_portfolio(uaid_literal, asset_id=f" {CANONICAL_ASSET_ID}")
@@ -5785,7 +5786,7 @@ def test_get_uaid_portfolio_rejects_padded_asset_id_before_dispatch() -> None:
 
 
 def test_get_uaid_portfolio_rejects_invalid_lsb() -> None:
-    client = ToriiClient("http://node.test", session=RecordingSession())
+    client = ToriiClient("https://node.test", session=RecordingSession())
     invalid = "uaid:" + "10" * 32
     with pytest.raises(RuntimeError, match="least significant bit"):
         client.get_uaid_portfolio(invalid)
@@ -5812,7 +5813,7 @@ def test_get_uaid_bindings_fetches_dataspace_accounts() -> None:
             }
         )
     )
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     bindings = client.get_uaid_bindings(uaid_literal)
 
@@ -5842,7 +5843,7 @@ def test_get_uaid_bindings_rejects_padded_account() -> None:
             }
         )
     )
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     with pytest.raises(ValueError, match="must not contain surrounding whitespace"):
         client.get_uaid_bindings(uaid_literal)
@@ -5888,7 +5889,7 @@ def _uaid_manifests_payload(uaid_literal: str) -> Dict[str, Any]:
 def test_uaid_manifest_collection_rejects_record_for_another_uaid() -> None:
     session = RecordingSession()
     session.queue(StubResponse(payload=_uaid_manifests_payload("uaid:" + "cd" * 32)))
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
     with pytest.raises(ValueError, match="requested UAID"):
         client.uaid_manifests("uaid:" + "ab" * 32).list()
 
@@ -5898,7 +5899,7 @@ def test_uaid_manifests_parses_payload_and_filters() -> None:
     manifest_hash = "dd" * 32
     session = RecordingSession()
     session.queue(StubResponse(payload=_uaid_manifests_payload(uaid_literal)))
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     manifests = client.uaid_manifests(uaid_literal).list(
         filter='dataspace_id = 9 and status = "Active"', limit=25,
@@ -5925,7 +5926,7 @@ def test_uaid_manifests_parses_payload_and_filters() -> None:
 @pytest.mark.parametrize("kwargs", [{"offset": 0}, {"count_mode": "exact"}, {"dataspace_id": 9}])
 def test_uaid_manifests_reject_removed_params_before_dispatch(kwargs: Dict[str, Any]) -> None:
     session = RecordingSession()
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
     with pytest.raises(TypeError):
         client.uaid_manifests("uaid:" + "cd" * 32).list(**kwargs)
     assert session.calls == []
@@ -5960,7 +5961,7 @@ def test_uaid_manifests_rejects_noncanonical_response_shapes(
     mutation(payload)
     session = RecordingSession()
     session.queue(StubResponse(payload=payload))
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     with pytest.raises((TypeError, ValueError, RuntimeError)):
         client.uaid_manifests(uaid_literal).list()
@@ -5998,7 +5999,7 @@ def test_get_configuration_returns_snapshot() -> None:
             }
         )
     )
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     snapshot = client.get_configuration()
 
@@ -6030,7 +6031,7 @@ def test_status_rejects_retired_commitment_projections(field_name: str, value: o
     payload[field_name] = value
     session = RecordingSession()
     session.queue(StubResponse(payload=payload))
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
     with pytest.raises(RuntimeError, match=f"retired field `{field_name}`"):
         client.get_status_snapshot()
 
@@ -6039,14 +6040,14 @@ def test_get_status_snapshot_parses_payload_and_computes_metrics() -> None:
     session = RecordingSession()
     session.queue(StubResponse(payload=_status_payload(queue_size=4, approved=3, rejected=1, views=2)))
     session.queue(StubResponse(payload=_status_payload(queue_size=9, approved=5, rejected=2, views=5)))
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     first = client.get_status_snapshot()
     second = client.get_status_snapshot()
 
     assert [call["url"] for call in session.calls] == [
-        "http://node.test/status",
-        "http://node.test/status",
+        "https://node.test/status",
+        "https://node.test/status",
     ]
     assert first.status.queue_size == 4
     assert first.status.queue_queued == 2
@@ -6228,7 +6229,7 @@ def test_get_sumeragi_params_parses_the_served_snapshot() -> None:
     session = RecordingSession()
     session.queue(StubResponse(payload=served))
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         operator_signing_context=_operator_context(),
     )
@@ -6261,7 +6262,7 @@ def test_get_sumeragi_bls_keys_parses_map() -> None:
         )
     )
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         operator_signing_context=_operator_context(),
     )
@@ -6277,7 +6278,7 @@ def test_get_sumeragi_evidence_count_returns_int() -> None:
     session = RecordingSession()
     session.queue(StubResponse(payload={"count": 42}))
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         operator_signing_context=_operator_context(),
     )
@@ -6292,7 +6293,7 @@ def test_get_sumeragi_evidence_count_rejects_non_success_with_valid_body() -> No
     session = RecordingSession()
     session.queue(StubResponse(status_code=503, payload={"count": 0}))
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         operator_signing_context=_operator_context(),
     )
@@ -6308,7 +6309,7 @@ def test_get_sumeragi_evidence_count_rejects_noncanonical_envelope(
     session = RecordingSession()
     session.queue(StubResponse(payload=payload))
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         operator_signing_context=_operator_context(),
     )
@@ -6492,7 +6493,7 @@ def test_sumeragi_evidence_rejects_invalid_penalty_status(
 
 
 def test_list_sumeragi_evidence_validates_limit() -> None:
-    client = ToriiClient("http://node.test")
+    client = ToriiClient("https://node.test")
 
     try:
         client.list_sumeragi_evidence(limit=2000)
@@ -6503,7 +6504,7 @@ def test_list_sumeragi_evidence_validates_limit() -> None:
 
 
 def test_list_sumeragi_evidence_validates_offset_and_kind() -> None:
-    client = ToriiClient("http://node.test")
+    client = ToriiClient("https://node.test")
 
     with pytest.raises(RuntimeError, match="offset must be in 0..=10000"):
         client.list_sumeragi_evidence(offset=10_001)
@@ -6530,7 +6531,7 @@ def test_get_time_now_parses_snapshot_alt_values() -> None:
             }
         )
     )
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     snapshot = client.get_time_now()
 
@@ -6559,7 +6560,7 @@ def test_get_time_status_parses_diagnostics() -> None:
         )
     )
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         operator_signing_context=_operator_context(),
     )
@@ -6654,7 +6655,7 @@ def test_connect_app_registry_and_policy_helpers() -> None:
             }
         )
     )
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     page = client.list_connect_apps(limit=5, cursor="start")
     assert page.total == 1
@@ -6697,7 +6698,7 @@ def test_iterate_connect_apps_pages_and_limit() -> None:
             }
         )
     )
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     apps = list(client.iterate_connect_apps(limit=2))
 
@@ -6728,7 +6729,7 @@ def test_iterate_connect_apps_consumes_all_pages_when_unbounded() -> None:
             }
         )
     )
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     apps = list(client.iterate_connect_apps(page_size=1))
 
@@ -6740,7 +6741,7 @@ def test_iterate_connect_apps_consumes_all_pages_when_unbounded() -> None:
 
 def test_iterate_connect_apps_zero_limit_does_not_request_a_page() -> None:
     session = RecordingSession()
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     assert list(client.iterate_connect_apps(limit=0)) == []
     assert session.calls == []
@@ -6766,7 +6767,7 @@ def test_iterate_connect_apps_rejects_invalid_arguments_before_dispatch(
     argument: str, value: Any, error: type[Exception]
 ) -> None:
     session = RecordingSession()
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     with pytest.raises(error, match=argument):
         list(client.iterate_connect_apps(**{argument: value}))
@@ -6784,7 +6785,7 @@ def test_iterate_connect_apps_caps_each_page_to_remaining_limit() -> None:
                 }
             )
         )
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     assert len(list(client.iterate_connect_apps(limit=3, page_size=2))) == 3
     assert [call["params"]["limit"] for call in session.calls] == [2, 2, 1]
@@ -6800,7 +6801,7 @@ def test_iterate_connect_apps_rejects_cursor_cycles(
     session = RecordingSession()
     for cursor in returned_cursors:
         session.queue(StubResponse(payload={"items": [], "next_cursor": cursor}))
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     with pytest.raises(RuntimeError, match="duplicate cursor"):
         list(client.iterate_connect_apps(cursor=initial_cursor))
@@ -6811,7 +6812,7 @@ def test_iterate_connect_apps_continues_after_empty_page_with_new_cursor() -> No
     session = RecordingSession()
     session.queue(StubResponse(payload={"items": [], "next_cursor": "c1"}))
     session.queue(StubResponse(payload={"items": [{"app_id": "app-1"}]}))
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     assert [app.app_id for app in client.iterate_connect_apps()] == ["app-1"]
     assert len(session.calls) == 2
@@ -6833,7 +6834,7 @@ def test_connect_admission_manifest_helpers() -> None:
     }
     session.queue(StubResponse(payload=manifest_payload))
     session.queue(StubResponse(payload=manifest_payload))
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     manifest = client.get_connect_admission_manifest()
     assert manifest.version == 2
@@ -6878,7 +6879,7 @@ def test_status_snapshot_parses_mode_and_consensus_caps() -> None:
             }
         )
     )
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     snapshot = client.get_status_snapshot()
 
@@ -7011,7 +7012,7 @@ def test_sumeragi_native_evidence_rejects_invalid_offender_attribution(mutation:
 
 def test_retired_generic_multisig_proposal_has_no_shipping_base_api() -> None:
     session = RecordingSession()
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
     for name in ("propose_multisig", "multisig_instruction_b64", "_parse_multisig_response"):
         assert not hasattr(ToriiClient, name)
         assert not hasattr(client, name)
@@ -7072,7 +7073,7 @@ def _lane_evidence_scope() -> Dict[str, Any]:
 def _read_sccp_evidence(item: Dict[str, Any], kind: Optional[str] = None) -> Any:
     session = RecordingSession()
     session.queue(StubResponse(payload={"total": 1, "items": [item]}))
-    client = ToriiClient("http://node.test", session=session, operator_signing_context=_operator_context())
+    client = ToriiClient("https://node.test", session=session, operator_signing_context=_operator_context())
     page = client.list_sumeragi_evidence(kind=kind)
     assert session.calls[0]["params"] == {}
     assert session.calls[0]["url"].endswith("/v1/sumeragi/evidence" + (f"?kind={kind}" if kind is not None else ""))

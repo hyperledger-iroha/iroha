@@ -11,12 +11,11 @@ Purpose
     (hash and burn index) in table order, its exact amount, whether it is
     consumed, its holds, whether it is payable, and its resolution, and for the
     claims which are mints of another asset and which are XOR mints by an
-    account that is not an approved claim signer. The adoption
-    import's claim path (`iroha_adoption_import::sora2_claim`) and
-    `scripts/sora2_claim_recipient_table.py` are both tested against the file.
+    account that is not an approved claim signer.
+    `scripts/sora2_claim_recipient_table.py` is tested against the file.
 
 Pinned answers
-    The answers are written in this program, not taken from either
+    The answers are written in this program, not taken from the
     implementation: a re-keying vector's answer is the one
     `fixtures/account/rekey_vectors.json` records (its new ID and class, its
     refusal category, or a derived account), a commitment vector's ID is the one

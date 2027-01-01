@@ -327,8 +327,8 @@ impl RuntimeAdoptionAnchorV1 {
         if self.record.network != *network {
             return Err(CheckpointError::Network);
         }
-        // All validators attest to the exact authorized record. Local pins and certificate
-        // files are checked before signing and never enter replicated execution.
+        // All validators attest to the exact record. Node configuration is checked before
+        // signing and never enters replicated execution.
         let taira = *network.as_bytes() == crate::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1;
         if (self.record.authorization == [0; 32]) != taira {
             return Err(CheckpointError::Authorization);

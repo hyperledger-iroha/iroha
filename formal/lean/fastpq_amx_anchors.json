@@ -2507,7 +2507,7 @@
     "crates/norito/src/core.rs::impl SequenceShape {": "238e0bd601870a1cfd3546061968c2847901f57c5b1c3008c5689f28bc5b24c3",
     "crates/norito/src/core.rs::impl<T: SerializePayload, const N: usize> SerializePayload for [T; N] {": "03d06db39b183f394c06a472db6458de72c13c8891ed02c56f3915834d49fdb9",
     "crates/norito/src/core.rs::impl<T: SerializePayload> SerializePayload for Option<T> {": "ec91f178345d3bc5f2bc17158843d1013328660120c769768efa285177a7e403",
-    "crates/norito/src/core.rs::impl<T: SerializePayload> SerializePayload for Vec<T> {": "4d54a321085a00e2ba3d54843651f1e1b5880d76b93a720860179817aabd510a",
+    "crates/norito/src/core.rs::impl<T: SerializePayload> SerializePayload for Vec<T> {": "fb9936fed0bc98d2508d0f11850c49349642ad3fee5b65945f4bf62c33aecd74",
     "crates/norito/src/core.rs::macro_rules! impl_text_payload {": "8dfe1562ca38740e62796eeb42d7d694ffbc192a481026d5c219468ad7dba6d0",
     "crates/norito/src/core.rs::struct Header {": "f97bad01d2c059c89f642e295c9c8439c7df903a42fd70053050049a967d9fe1",
     "crates/norito_derive/src/lib.rs::fn framed_field_len_add(": "a1e359c74aa13959a19b42cc60bdec1299d7c22031099ac08ebbee917d838a0a",

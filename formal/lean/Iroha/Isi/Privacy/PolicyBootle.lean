@@ -184,7 +184,11 @@ isi "iroha.privacy.register_bootle_lantern_issuer_policy.v1" where
     "crates/iroha_core_privacy/src/privacy_state.rs::pub fn privacy_bootle_lantern_issuer_policy_count_v1(",
     "crates/iroha_core_privacy/src/privacy_state.rs::pub fn bootle_lantern_issuer_policy_governance(",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation",
-    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance"]
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {"]
   model := register
   characterization := [register_ok]
   effects := [register_effects]
@@ -220,7 +224,11 @@ isi "iroha.privacy.rotate_bootle_lantern_issuer_policy.v1" where
     "crates/iroha_core_privacy/src/privacy_state.rs::pub fn load_privacy_bootle_lantern_issuer_policy_v1(",
     "crates/iroha_core_privacy/src/privacy_state.rs::pub fn bootle_lantern_issuer_policy_governance(",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation",
-    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance"]
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {"]
   model := rotate
   characterization := [rotate_ok]
   effects := [rotate_effects]
@@ -256,7 +264,11 @@ isi "iroha.privacy.revoke_bootle_lantern_issuer_policy.v1" where
     "crates/iroha_core_privacy/src/privacy_state.rs::pub fn load_privacy_bootle_lantern_issuer_policy_v1(",
     "crates/iroha_core_privacy/src/privacy_state.rs::pub fn bootle_lantern_issuer_policy_governance(",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation",
-    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance"]
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {"]
   model := revoke
   characterization := [revoke_ok]
   effects := [revoke_effects]

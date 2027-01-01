@@ -268,13 +268,7 @@ impl Memory {
         } else {
             0
         };
-        let output_start = Memory::OUTPUT_START as usize;
-        let output_end = output_start + Memory::OUTPUT_SIZE as usize;
-        let output_rows = if self.output_cursor != 0
-            || self.data[output_start..output_end]
-                .iter()
-                .any(|byte| *byte != 0)
-        {
+        let output_rows = if self.output_needs_reset() {
             Memory::OUTPUT_SIZE as usize
         } else {
             0
@@ -574,19 +568,26 @@ impl Memory {
         self.committed_tree()?;
         Ok(self.root)
     }
+    #[expect(
+        clippy::inline_always,
+        reason = "keep the single-leaf path in scalar stores where the write size is constant"
+    )]
+    #[inline(always)]
     fn update_merkle(&mut self, start: usize, len: usize) {
-        const CHUNK: usize = 32;
         let end = start.saturating_add(len);
         let heap_start = Memory::HEAP_START as usize;
         let heap_end = heap_start + Memory::HEAP_MAX_SIZE as usize;
         if start < heap_end && end > heap_start {
             self.heap_contains_data = true;
         }
-        let first = start / CHUNK;
-        let last = end.div_ceil(CHUNK);
-        for i in first..last {
-            self.dirty_chunks.insert(i);
-            self.modified_chunks.insert(i);
+        let first = start / MERKLE_CHUNK_BYTES;
+        let end_leaf = end.div_ceil(MERKLE_CHUNK_BYTES);
+        if end_leaf == first + 1 {
+            self.dirty_chunks.insert(first);
+            self.modified_chunks.insert(first);
+        } else {
+            self.dirty_chunks.insert_range(first..end_leaf);
+            self.modified_chunks.insert_range(first..end_leaf);
         }
         // Mark the leaves pending so the next root request (or a commit into
         // allocated storage) rehashes them.
@@ -1268,13 +1269,19 @@ impl Memory {
         let used = usize::try_from(self.output_cursor).unwrap_or(Memory::OUTPUT_SIZE as usize);
         &self.data[start..start.saturating_add(used)]
     }
+    /// A zero cursor still requires checking the entire physical OUTPUT region.
+    /// The OR reduction lets the compiler vectorize the common all-zero scan.
+    #[inline]
+    fn output_needs_reset(&self) -> bool {
+        self.output_cursor != 0 || self.read_output().iter().fold(0u8, |acc, &byte| acc | byte) != 0
+    }
     /// Clear the OUTPUT region and reset the append-only cursor.
     pub(crate) fn clear_output(&mut self) -> Result<(), VMError> {
-        let start = Memory::OUTPUT_START as usize;
-        let end = start + Memory::OUTPUT_SIZE as usize;
-        if self.output_cursor == 0 && self.data[start..end].iter().all(|b| *b == 0) {
+        if !self.output_needs_reset() {
             return Ok(());
         }
+        let start = Memory::OUTPUT_START as usize;
+        let end = start + Memory::OUTPUT_SIZE as usize;
         if let Some(recorder) = &self.diagnostic_access_recorder {
             recorder.record_zero_fill(
                 Memory::OUTPUT_START,
@@ -1451,17 +1458,27 @@ impl Memory {
         if !self.call_frames.is_empty() {
             return Err(unavailable());
         }
-        let data = if let Some(lease) = lease.as_deref_mut() {
-            let mut copied =
-                ExecutionBuffer::new(self.data.len(), lease).map_err(|_| unavailable())?;
-            copied.append(&self.data).map_err(|_| unavailable())?;
-            MemoryImage::Funded(copied)
+        let mut data = if let Some(lease) = lease.as_deref_mut() {
+            MemoryImage::Funded(
+                ExecutionBuffer::zeroed(self.data.len(), lease).map_err(|_| unavailable())?,
+            )
         } else {
-            let mut copied = crate::cache_memory::OwnedAllocation::try_zeroed(self.data.len())
-                .map_err(|_| unavailable())?;
-            copied.copy_from_slice(&self.data);
-            MemoryImage::Local(copied)
+            MemoryImage::Local(
+                crate::cache_memory::OwnedAllocation::try_zeroed(self.data.len())
+                    .map_err(|_| unavailable())?,
+            )
         };
+        if self.tree.is_some() {
+            data.copy_from_slice(&self.data);
+        } else {
+            // Without Merkle storage the pending leaves are relative to the zero
+            // image, so every other leaf is still zero and need not be copied.
+            for index in self.dirty_chunks.iter() {
+                let start = index * MERKLE_CHUNK_BYTES;
+                let end = (start + MERKLE_CHUNK_BYTES).min(self.data.len());
+                data[start..end].copy_from_slice(&self.data[start..end]);
+            }
+        }
         let access_logs = if let Some(logs) = &self.access_logs {
             Some(MemoryAccessLogs {
                 reads: Mutex::new(
@@ -2507,6 +2524,78 @@ mod tests {
         );
     }
     #[test]
+    fn clean_output_skips_reset_with_no_recorder_capacity() {
+        let mut memory = Memory::new_with_stack_limit(Memory::MIN_STACK_SIZE).unwrap();
+        let recorder =
+            DiagnosticMemoryAccessRecorder::try_new(0, &AllocationBudget::new(0)).unwrap();
+        recorder.begin_run(false).unwrap();
+        memory
+            .install_diagnostic_access_recorder(recorder.shared())
+            .unwrap();
+
+        memory.preflight_diagnostic_program_load(0).unwrap();
+        memory.clear_output().unwrap();
+        assert!(recorder.is_empty());
+        assert_eq!(memory.output_used_len(), 0);
+        assert!(memory.read_output().iter().all(|&byte| byte == 0));
+        assert!(!memory.dirty);
+        assert!(memory.dirty_chunks.is_empty());
+        assert!(memory.modified_chunks.is_empty());
+    }
+
+    #[test]
+    fn output_reset_accounts_for_stray_bytes_and_zero_writes() {
+        use crate::execution_memory_recorder::DiagnosticMemoryAccess;
+
+        let start = Memory::OUTPUT_START as usize;
+        let size = Memory::OUTPUT_SIZE as usize;
+        for stray in [Some(0), Some(size / 2), Some(size - 1), None] {
+            let mut memory = Memory::new_with_stack_limit(Memory::MIN_STACK_SIZE).unwrap();
+            if let Some(offset) = stray {
+                memory.data[start + offset] = 0x80;
+                assert_eq!(memory.output_used_len(), 0);
+            } else {
+                memory.store_u8(Memory::OUTPUT_START, 0).unwrap();
+                assert_eq!(memory.output_used_len(), 1);
+            }
+            let budget = AllocationBudget::new(size * size_of::<DiagnosticMemoryAccess>());
+            let recorder = DiagnosticMemoryAccessRecorder::try_new(size, &budget).unwrap();
+            recorder.begin_run(false).unwrap();
+            memory
+                .install_diagnostic_access_recorder(recorder.shared())
+                .unwrap();
+
+            // Exactly one reset fits, with no room for even one CODE byte.
+            assert!(matches!(
+                memory.preflight_diagnostic_program_load(1),
+                Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
+                    crate::error::ExecutionDeferral::ActiveMemoryCapacity
+                )))
+            ));
+            memory.preflight_diagnostic_program_load(0).unwrap();
+            assert!(recorder.is_empty());
+            memory.clear_output().unwrap();
+
+            assert_eq!(memory.output_used_len(), 0);
+            assert!(memory.read_output().iter().all(|&byte| byte == 0));
+            assert!(memory.dirty);
+            assert_eq!(memory.dirty_ranges(), [(start, start + size)]);
+            assert_eq!(memory.dirty_chunks, memory.modified_chunks);
+            assert_eq!(memory.dirty_chunks.len(), size / MERKLE_CHUNK_BYTES);
+            assert_eq!(memory.modified_chunks.len(), size / MERKLE_CHUNK_BYTES);
+            recorder.with_records(|rows| {
+                assert_eq!(rows.len(), size);
+                for (offset, row) in rows.iter().enumerate() {
+                    assert_eq!(row.kind, DiagnosticMemoryAccessKind::OutputReset);
+                    assert_eq!(row.address, (start + offset) as u64);
+                    assert_eq!(row.before, if stray == Some(offset) { 0x80 } else { 0 });
+                    assert_eq!(row.after, 0);
+                }
+            });
+        }
+    }
+
+    #[test]
     fn program_heap_clear_scrubs_inactive_capacity_and_resets_allocator() {
         let mut memory = Memory::new();
         memory
@@ -2644,6 +2733,36 @@ mod tests {
         drop(worker);
         assert_eq!(budget.reserved_bytes(), 0);
     }
+    #[test]
+    fn bulk_writes_match_per_leaf_tracking_across_commits() {
+        let mut memory = Memory::new_with_stack_limit(Memory::MIN_STACK_SIZE).unwrap();
+        let mut pending = DirtyChunks::new(memory.merkle_leaf_count(), None).unwrap();
+        let mut modified = DirtyChunks::new(memory.merkle_leaf_count(), None).unwrap();
+        for writes in [
+            [(32, 0), (33, 0), (2047, 4099), (31, 2)],
+            [(65_536, 0), (2048, 4096), (4095, 2), (0, 65_536)],
+        ] {
+            for (offset, len) in writes {
+                memory.preload_input(offset, &vec![0xa5; len]).unwrap();
+                let start = (Memory::INPUT_START + offset) as usize;
+                // As in the original loop, an unaligned empty write marks one leaf.
+                let leaves = start / 32..(start + len).div_ceil(32);
+                pending.extend(leaves.clone());
+                modified.extend(leaves);
+                assert!(memory.dirty);
+                assert_eq!(memory.dirty_chunks, pending);
+                assert_eq!(memory.dirty_chunks.len(), pending.len());
+                assert_eq!(memory.modified_chunks, modified);
+                assert_eq!(memory.modified_chunks.len(), modified.len());
+            }
+            assert_eq!(memory.root().unwrap(), canonical_root(&memory));
+            pending.clear();
+            assert!(memory.dirty_chunks.is_empty());
+            assert_eq!(memory.modified_chunks, modified);
+            assert_eq!(memory.modified_chunks.len(), modified.len());
+        }
+    }
+
     #[test]
     fn dirty_ranges_coalesce_across_bitmap_words_in_memory_order() {
         let mut memory = Memory::new_with_stack_limit(Memory::MIN_STACK_SIZE).unwrap();

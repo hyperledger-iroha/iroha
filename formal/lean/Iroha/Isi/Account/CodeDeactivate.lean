@@ -146,6 +146,12 @@ isi "iroha.instruction.v1::smart_contract_code::DeactivateContractInstance" wher
     "crates/iroha_core/src/smartcontracts/isi/triggers/set.rs::pub fn remove(&mut self, id: &TriggerId)",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::pub(crate) fn remove_c10_trigger(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::pub(crate) fn remove_trigger_associated_permissions_for_ids(",
+    "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn is_permission_trigger_associated_with_any(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn remove_matching_permissions(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for_account(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for<'a, I>(",
+    "crates/iroha_core/src/state.rs::fn mark_dirty(&mut self, account:",
+    "crates/iroha_core/src/state.rs::fn mark_accounts_dirty<'a, I>(",
     "crates/iroha_core/src/runtime/deferred_consent.rs::pub(crate) fn remove("]
   model := exec
   characterization := [ok_iff]

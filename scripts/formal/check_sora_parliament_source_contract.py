@@ -513,9 +513,6 @@ def require_parliament_identifiers(
 
 SUMERAGI_SOURCE_DIR = "crates/iroha_core/src/sumeragi"
 SUMERAGI_MODULE_ROOT = SUMERAGI_SOURCE_DIR + "/mod.rs"
-# The Taira cut's SCCP reader lives with State but is compiled as a child of
-# the Sumeragi archive reader. Remove this input with the cut module.
-SUMERAGI_SCCP_SOURCE = "crates/iroha_core/src/state/taira_successor/source_sccp.rs"
 # Modules compiled only for tests: unit-test modules and the certified test-chain
 # harness. Every other module declaration, gated or not, is production code.
 TEST_ONLY_MODULE_GATES = (
@@ -526,14 +523,12 @@ MODULE_DECLARATION = re.compile(r"(?<![A-Za-z0-9_])mod\s+([A-Za-z_][A-Za-z0-9_]*
 
 
 def sumeragi_sources() -> dict[str, str]:
-    """Read the driver and its external SCCP module, keyed by repository path."""
+    """Read every module of the driver, keyed by repository path."""
     directory = ROOT / SUMERAGI_SOURCE_DIR
-    sources = {
+    return {
         path.relative_to(ROOT).as_posix(): read(path.relative_to(ROOT).as_posix())
         for path in sorted(directory.rglob("*.rs"))
     }
-    sources[SUMERAGI_SCCP_SOURCE] = read(SUMERAGI_SCCP_SOURCE)
-    return sources
 
 
 def sumeragi_production_modules(sources: dict[str, str]) -> dict[str, str]:
@@ -1735,6 +1730,9 @@ ANONYMOUS_BALLOT_HANDLER_FORBIDDEN = (
     "transaction_ingress_compute_inflight", "try_acquire_transaction_ingress_compute",
     "HeaderMap", "remote_addr", "RemoteAddr", "ConnectInfo", "cookie", "authorization",
 )
+ANONYMOUS_BALLOT_UNADDRESSED_BODY_READ = re.compile(
+    r"(?<=\bread_unverified_body)\(\s*&app,\s*&HeaderMap::new\(\),\s*request\.into_body\(\),"
+)
 
 
 def require_anonymous_ballot_public_route() -> None:
@@ -1829,6 +1827,11 @@ def require_anonymous_ballot_public_route() -> None:
         if compact_rust(torii).count(compact_rust(mount)) != 1:
             raise RuntimeError(f"{torii_path}: anonymous-ballot {tag} mount changed")
         body = mask_rust(rust_item(torii, f"async fn {handler}(", torii_path))
+        # The shared body reader charges the client address that its header map names. This
+        # handler must pass an empty map, and it may name `HeaderMap` for nothing else.
+        body, readers = ANONYMOUS_BALLOT_UNADDRESSED_BODY_READ.subn("(", body)
+        if readers != 1 or len(re.findall(r"\bread_\w*body\w*", body)) != 1:
+            raise RuntimeError(f"{torii_path}: {handler} must read its body once, without a caller address")
         for forbidden in ANONYMOUS_BALLOT_HANDLER_FORBIDDEN:
             if re.search(rf"\b{re.escape(forbidden)}\b", body):
                 raise RuntimeError(

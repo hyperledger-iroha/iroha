@@ -10,6 +10,7 @@ use crate::{
     norito_helpers as nh,
 };
 use core::num::NonZeroUsize;
+mod verify_equation_tests;
 static PARAMS_REGISTRY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn sample_pallas_coeffs(n: usize) -> Vec<pallas::Scalar> {
     (0..n)

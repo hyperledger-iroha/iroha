@@ -127,6 +127,10 @@ pub use backend::air;
 pub use backend::offline_compact;
 #[cfg(any(test, feature = "dev-tools"))]
 pub use backend::preflight_native_v1_gpu_backend;
+#[cfg(feature = "dev-tools")]
+pub use backend::xmss_path::XmssPathPlan;
+#[cfg(feature = "dev-tools")]
+pub use backend::xmss_stark::{XmssGate, XmssRelation, XmssWire};
 pub use backend::{
     ExecutionMode, PoseidonExecutionMode, clear_execution_mode_observer,
     set_execution_mode_observer,

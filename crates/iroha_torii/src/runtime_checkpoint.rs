@@ -272,6 +272,7 @@ async fn handle(
         .await
         .ok_or_else(native_projection_response::capacity)?;
     let memory = QueryFanoutMemoryReservation::new(memory);
+    let unread = memory.unread();
     // This sub-budget cannot exceed the original query pool credit retained through HTTP drain.
     let budget = AllocationBudget::new(bytes);
     let worker_app = app.clone();
@@ -289,10 +290,11 @@ async fn handle(
         )
     })
     .await;
-    let (response, package_height) = match result {
+    let (mut response, package_height) = match result {
         Ok(Ok(result)) => result.map_err(Error::from)?,
         _ => return Err(unavailable("runtime_checkpoint_worker_unavailable")),
     };
+    response.extensions_mut().insert(unread);
     let response =
         proof_response_with_exact_egress(&app, &headers, Some(remote.ip()), route, response, true)
             .await?;

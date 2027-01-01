@@ -988,8 +988,8 @@ const register = buildRegisterBondInstruction({ bondId: bond, terms });
 const claim = buildClaimBondCashflowInstruction({ bondId: bond, index: 0, holder });
 ```
 
-`ToriiClient.getBond(bondId)` (`GET /v1/bonds/{bond_id}`, null when not
-registered) returns the native `BondRecord` JSON: `{ id, vault, terms, state:
+`ToriiClient.getBond(bondId)` (`GET /v1/bonds/{bond_id}`, null when the reader
+sees no such bond) returns the native `BondRecord` JSON: `{ id, vault, terms, state:
 { lifecycle, outstanding_units, redeemed_units, retired_units, transfers_frozen,
 cashflows }
 }`, each cash flow carrying its effective `terms`, `status`, the `recording`
@@ -1001,6 +1001,11 @@ pages the holders of record (`GET /v1/bonds/{bond_id}/entitlements`, at most
 1000 rows): `{ id, bond, index, holder, units, amount, claimed, claimed_at_ms
 }`. `ToriiBrowserClient` has the same three methods; responses are size
 capped and shape checked.
+
+These reads show public data spaces. `canonicalRequestAuth` on either client, or
+the `canonicalAuth` option of the three `ToriiClient` methods, signs the read and
+adds the restricted data spaces that the account may read. A bond that the reader
+may not see is reported like one that is not registered.
 
 `reviewTransactionPayload` renders a `bond` row for every bond instruction.
 Registration rows list the terms and every scheduled cash flow. Pass
@@ -2189,6 +2194,10 @@ Subscription plans are stored on asset definitions and billed by triggers. Use
 `bill_for.period = "previous_period"` to charge in arrears (for example, bill
 on the first for last month's usage); fixed-price plans typically bill the next
 period in advance.
+
+`subscriptionPlans`, `subscriptions` and `getSubscription` read public data spaces. A
+`canonicalAuth` option, or `canonicalRequestAuth` on the client, signs the read and adds the
+restricted data spaces that the account may read.
 
 The methods that create, change, charge or record usage for a subscription do not
 submit anything. Each one returns an unsigned draft, and the ledger changes only

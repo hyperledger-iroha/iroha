@@ -33,7 +33,6 @@ pub(crate) mod native_game_capture;
 pub(crate) mod obligations;
 mod parliament_candidate_activation;
 pub(crate) mod restricted_dataspace_read;
-pub mod retired_host_profile;
 pub(crate) mod retirement;
 pub mod soracloud_service_permission;
 pub(crate) mod sorafs_authority;

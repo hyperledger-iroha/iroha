@@ -80,7 +80,7 @@ def send(url, *, duration=30, session=None, max_body=256 * 1024, deadline_ns=Non
         session=session, method="POST", url=url + "/v1/nexus/staking/prepare",
         headers={"Content-Type": "application/x-norito", "Authorization": "Bearer disposable-test"},
         body=b"exact request", timeout=duration, deadline_ns=deadline_ns,
-        max_body=max_body, media_type="application/x-norito",
+        max_body=max_body, media_type="application/x-norito", allow_local_http=True,
     )
 
 
@@ -99,6 +99,21 @@ def test_bounded_requests_preserves_prepared_wire_and_reaps_success(children):
     assert children[0].args == [
         sys.executable, "-I", "-B", owner.__file__, "--worker"
     ]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the Windows owner starts its worker suspended")
+def test_bounded_requests_reports_a_worker_that_ends_before_reading_the_request(children, monkeypatch):
+    start = owner.subprocess.Popen
+
+    def ended_worker(_command, **kwargs):
+        process = start([sys.executable, "-I", "-S", "-c", "raise SystemExit(1)"], **kwargs)
+        process.wait()
+        return process
+
+    monkeypatch.setattr(owner.subprocess, "Popen", ended_worker)
+    with pytest.raises(requests.ConnectionError, match="bounded Requests worker did not complete"):
+        send("http://127.0.0.1:9")
+    assert len(children) == 1
 
 
 @pytest.mark.parametrize("duration,latest,status", [
@@ -469,6 +484,43 @@ def test_bounded_requests_preserves_original_environment_netrc_auth_and_prepared
         assert response.request.url == server["url"] + path
         assert response.request.body == body
         response.close()
+    assert len(children) == 1
+
+
+@pytest.mark.parametrize("source", ["session", "environment"])
+def test_bounded_requests_keep_credentials_from_a_proxy_on_another_machine(source, monkeypatch, children):
+    proxy = "http://proxy.invalid:3128"
+    session = requests.Session()
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    if source == "session":
+        session.trust_env = False
+        session.proxies = {"http": proxy}
+    else:
+        for name in ("HTTP_PROXY", "http_proxy"):
+            monkeypatch.setenv(name, proxy)
+    with observation_server() as server:
+        with pytest.raises(ValueError, match="through a proxy on another machine"):
+            send(server["url"], session=session)
+        assert server["calls"] == []
+    assert len(children) == (0 if source == "session" else 1)
+
+
+def test_bounded_requests_never_send_netrc_credentials_over_http_to_another_machine(tmp_path, monkeypatch, children):
+    netrc = tmp_path / "netrc"
+    netrc.write_text("machine torii.invalid login disposable password exact-secret\n")
+    netrc.chmod(0o600)
+    monkeypatch.setenv("NETRC", str(netrc))
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.setenv(name, "torii.invalid")
+    session = requests.Session()
+    with pytest.raises(ValueError, match="refuses to send credentials over http"):
+        owner.send_bounded_request(
+            session=session, method="POST", url="http://torii.invalid/v1/nexus/staking/prepare",
+            headers={"Content-Type": "application/x-norito"}, body=b"exact request", timeout=30,
+            deadline_ns=time.monotonic_ns() + 30_000_000_000, max_body=1024,
+            media_type="application/x-norito",
+        )
     assert len(children) == 1
 
 

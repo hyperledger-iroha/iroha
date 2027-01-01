@@ -2297,7 +2297,6 @@ def test_mobile_test_tool_classification_does_not_exempt_other_builds(
 @pytest.mark.parametrize(
     "owner,feature",
     (
-        ("iroha_core", "taira-cut"),
         ("iroha_core", "iroha-core-tests"),
         ("iroha_data_model", "test-fixtures"),
     ),
@@ -2360,12 +2359,11 @@ def test_forbidden_feature_detection_rejects_core_test_surface() -> None:
     "marker",
     (
         None,
-        'iroha_core feature "taira-cut"',
         'iroha_core feature "iroha-core-tests"',
         'iroha_data_model feature "test-fixtures"',
     ),
 )
-def test_daemon_rejects_transitive_adoption_or_fixture_features(
+def test_daemon_rejects_transitive_fixture_features(
     monkeypatch, capsys, marker: str | None
 ) -> None:
     checker = load_checker()

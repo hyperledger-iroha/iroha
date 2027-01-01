@@ -4277,8 +4277,6 @@ def test_sumeragi_driver_reads_no_parliament_state_and_is_connected() -> None:
     for path in (
         SUMERAGI_ROOT, guard.EPOCH_BEACON_PATH, guard.BEACON_PRODUCER_PATH,
         guard.BEACON_READINESS_PATH, LANE_EXECUTOR_PATH, guard.SCHEDULE_EXECUTION_PATH,
-        guard.SUMERAGI_SCCP_SOURCE,
-        "crates/iroha_core/src/sumeragi/certified_chain/taira_cut/parent_service.rs",
     ):
         assert path in modules
     for path in (
@@ -4298,8 +4296,6 @@ def test_sumeragi_driver_reads_no_parliament_state_and_is_connected() -> None:
     LANE_EXECUTOR_PATH, guard.SCHEDULE_EXECUTION_PATH, guard.BEACON_PRODUCER_PATH,
     guard.BEACON_READINESS_PATH, guard.EPOCH_BEACON_PATH, SUMERAGI_ROOT,
     "crates/iroha_core/src/sumeragi/epoch_beacon/control.rs",
-    guard.SUMERAGI_SCCP_SOURCE,
-    "crates/iroha_core/src/sumeragi/certified_chain/taira_cut/parent_service.rs",
 ))
 def test_sumeragi_driver_rejects_a_parliament_read_in_any_production_module(path: str) -> None:
     """A governance accessor, field or type in live driver code is refused wherever it is."""
@@ -4365,7 +4361,7 @@ def test_sumeragi_driver_scan_follows_declarations_not_file_names(
     '#[path = "../state/absent.rs"]',
     '#[path = "/outside.rs"]',
     '#[path = "other.rs"]\n#[path = "hidden.rs"]',
-    '#[cfg_attr(feature = "taira-cut", path = "hidden.rs")]',
+    '#[cfg_attr(feature = "telemetry", path = "hidden.rs")]',
     '#[path = "hi dden.rs"]',
 ))
 def test_sumeragi_driver_refuses_unresolved_or_ambiguous_paths(attribute: str) -> None:
@@ -5687,9 +5683,17 @@ _BALLOT_GOV = "crates/iroha_torii/src/gov.rs"
      "    let format = early_rejection_response_format(request.headers());\n"
      "    let _ = validate_api_token(app.as_ref(), request.headers());\n    let throttled = ||",
      "reads a caller credential or an ordinary permit: validate_api_token"),
-    (_BALLOT_TORII, "        .anonymous_ballot_ingress_inflight\n        .clone()\n        .try_acquire_owned()",
-     "        .transaction_ingress_compute_inflight\n        .clone()\n        .try_acquire_owned()",
+    (_BALLOT_TORII, "        app.anonymous_ballot_ingress_inflight\n            .clone()\n            .acquire_owned()",
+     "        app.transaction_ingress_compute_inflight\n            .clone()\n            .acquire_owned()",
      "reads a caller credential or an ordinary permit: transaction_ingress_compute_inflight"),
+    # The shared body reader gets an empty header map, so it learns no caller address.
+    (_BALLOT_TORII, "        &HeaderMap::new(),\n        request.into_body(),\n        app.anonymous_ballot_max_body_bytes,",
+     "        request.headers(),\n        request.into_body(),\n        app.anonymous_ballot_max_body_bytes,",
+     "must read its body once, without a caller address"),
+    (_BALLOT_TORII, "    let format = early_rejection_response_format(request.headers());\n    let throttled = || Error::ProofRateLimited",
+     "    let caller: &HeaderMap = request.headers();\n"
+     "    let format = early_rejection_response_format(caller);\n    let throttled = || Error::ProofRateLimited",
+     "reads a caller credential or an ordinary permit: HeaderMap"),
     # The account-authenticated entrypoint route stays closed, before any token is read.
     (_BALLOT_TORII, 'code: "anonymous_ballot_route_required",', 'code: "anonymous_ballot_accepted_here",',
      "must refuse a ballot before any token"),

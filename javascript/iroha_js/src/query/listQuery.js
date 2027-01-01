@@ -515,18 +515,23 @@ export class ListQuery {
   /**
    * `GET` parameters (not yet percent-encoded) in canonical order.
    *
-   * @throws {ListQueryError} for aggregates, which have no URL form
+   * @throws {ListQueryError} for aggregates, structured filter literals or
+   *   selected field names containing commas, which require POST /query
    */
   toQueryPairs() {
     if (this.aggregate !== undefined) {
       throw new ListQueryError("aggregate", "aggregates are only available through POST /query");
     }
     const pairs = [];
-    if (this.filter !== undefined) {
-      pairs.push(["filter", typeof this.filter === "string" ? this.filter : this.filter.toString()]);
-    }
+    const filter = filterQueryText(this.filter);
+    if (filter !== undefined) pairs.push(["filter", filter]);
     if (this.sort.length > 0) pairs.push(["sort", sortToString(this.sort)]);
-    if (this.select !== undefined) pairs.push(["select", this.select.join(",")]);
+    if (this.select !== undefined) {
+      if (this.select.some((path) => path.includes(","))) {
+        throw new ListQueryError("select", "selecting a field with a comma requires POST /query");
+      }
+      pairs.push(["select", this.select.join(",")]);
+    }
     if (this.limit !== undefined) pairs.push(["limit", String(this.limit)]);
     if (this.cursor !== undefined) pairs.push(["cursor", this.cursor]);
     if (this.includeTotal) pairs.push(["include_total", "true"]);
@@ -631,7 +636,7 @@ function decodeAggregateMember(value) {
     throw new ListQueryError("aggregate", "`aggregate` must be an object");
   }
   rejectUnknownMembers(value, AGGREGATE_MEMBERS, "aggregate", "member");
-  const groupByValue = value.group_by ?? [];
+  const groupByValue = Object.hasOwn(value, "group_by") ? value.group_by : [];
   if (!Array.isArray(groupByValue) || groupByValue.some((path) => typeof path !== "string")) {
     throw new ListQueryError("aggregate", "`group_by` must be an array of field names");
   }

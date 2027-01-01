@@ -3128,18 +3128,7 @@ impl Iroha {
                     .attach("native handshake requires exact signed genesis")
             })
         };
-        let config_caps = if let Some(approved) = kura.verified_adoption() {
-            if emergency_fast || effective_genesis.is_some() || prepared_sumeragi.is_none() {
-                return Err(Report::new(StartError::InitKura)
-                    .attach("approved handshake requires completed strict adoption"));
-            }
-            build_adoption_consensus_config_caps(
-                &state.nexus_snapshot(),
-                approved,
-                compliance_policy_digest,
-                lane_manifest_policy_digest,
-            )
-        } else if let Some(origin) = kura.taira_origin() {
+        let config_caps = if let Some(origin) = kura.taira_origin() {
             if emergency_fast || effective_genesis.is_some() || prepared_sumeragi.is_none() {
                 return Err(Report::new(StartError::InitKura)
                     .attach("Taira handshake requires completed strict adoption"));
@@ -9186,10 +9175,10 @@ fn run_main_with_config_guard(
                 }
             }
         };
-        pq_launcher::signing_records::admit_start(
-            config,
+        pq_launcher::seat::admit_start(
+            NetworkId::from_genesis_hash(config.genesis.expected_hash),
+            &config.sumeragi.records_dir,
             args.startup.sumeragi_assert_fresh_key,
-            args.startup.sumeragi_storage_restored,
         )
         .map_err(Report::new)
         .change_context(MainError::IrohaStart)
@@ -9828,29 +9817,6 @@ fn build_signed_genesis_consensus_config_caps(
     Ok(iroha_p2p::ConsensusConfigCaps {
         execution_policy_hash: metadata.sumeragi_context.execution_policy_hash,
         native_config_fingerprint: native_config_fingerprint.into(),
-        nexus_policy_digest: local.nexus_policy_digest,
-        host_profiles: local.host_profiles,
-    })
-}
-
-/// Authenticate the original handshake without decoding the predecessor's genesis body.
-/// Its root fee identities use the same approved account mapping as the State import.
-fn build_adoption_consensus_config_caps(
-    nexus: &iroha_config::parameters::actual::Nexus,
-    approval: &iroha_data_model::runtime::adoption::certificate::VerifiedAdoption,
-    compliance_policy_digest: Option<[u8; 32]>,
-    lane_manifest_policy_digest: Option<[u8; 32]>,
-) -> ReportResult<iroha_p2p::ConsensusConfigCaps, StartError> {
-    let genesis = &approval.facts().genesis;
-    let local = build_local_handshake_inputs(
-        nexus,
-        Some(&genesis.fee_policy),
-        compliance_policy_digest,
-        lane_manifest_policy_digest,
-    )?;
-    Ok(iroha_p2p::ConsensusConfigCaps {
-        execution_policy_hash: genesis.handshake.sumeragi_context.execution_policy_hash,
-        native_config_fingerprint: genesis.config_fingerprint.into(),
         nexus_policy_digest: local.nexus_policy_digest,
         host_profiles: local.host_profiles,
     })

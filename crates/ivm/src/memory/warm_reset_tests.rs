@@ -182,3 +182,50 @@ fn reset_between_images_with_different_allocation_states_keeps_stale_leaves_pend
     let mut expected = template.try_clone_for_runtime_template(None).unwrap();
     assert_eq!(worker.root().unwrap(), expected.root().unwrap());
 }
+
+#[test]
+fn template_copy_reads_only_pending_leaves_without_merkle_storage() {
+    // A byte written behind the write API is not a pending leaf. A copy that
+    // carried it would have copied the whole image instead of the written leaves.
+    let unwritten = usize::try_from(Memory::HEAP_START).unwrap() + 2 * MERKLE_CHUNK_BYTES;
+    for state in [
+        TemplateState::Deferred,
+        TemplateState::AllocatedClean,
+        TemplateState::AllocatedPending,
+    ] {
+        let mut source = template_in(state);
+        source.load_code(&[0xc3; 70]).unwrap();
+        source.preload_input(5, &[0x3c; 40]).unwrap();
+        let copy = source.try_clone_for_runtime_template(None).unwrap();
+        assert_eq!(&*copy.data, &*source.data, "{state:?}");
+
+        source.data[unwritten] = 0x5a;
+        let copy = source.try_clone_for_runtime_template(None).unwrap();
+        // With Merkle storage the pending leaves do not describe the image.
+        let copied_whole = source.merkle_storage_allocated();
+        assert_eq!(
+            copy.data[unwritten],
+            if copied_whole { 0x5a } else { 0 },
+            "{state:?}"
+        );
+    }
+}
+
+#[test]
+fn funded_template_copy_matches_its_source() {
+    let budget = AllocationBudget::new(64 * 1024 * 1024);
+    let mut source = Memory::new_with_stack_limit_funded(Memory::MIN_STACK_SIZE, &budget).unwrap();
+    source.load_code(&[0xc3; 70]).unwrap();
+    for &address in &ADDRESSES {
+        source.store_u8(address, 0x99).unwrap();
+    }
+    let mut lease =
+        ExecutionMemoryLease::reserve(&budget, source.runtime_template_memory_plan().unwrap())
+            .unwrap();
+    let mut copy = source
+        .try_clone_for_runtime_template(Some(&mut lease))
+        .unwrap();
+    assert_eq!(lease.remaining_bytes(), 0);
+    assert_eq!(&*copy.data, &*source.data);
+    assert_eq!(copy.root().unwrap(), source.root().unwrap());
+}

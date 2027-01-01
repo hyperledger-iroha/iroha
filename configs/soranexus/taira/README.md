@@ -64,8 +64,8 @@ one only for [the network the owner approved](../../../docs/source/taira_release
 
 Use the [lower-level updater](../../../docs/source/taira_release.md#lower-level-updater-and-recovery)
 with the same `--expected-signer` used for preparation. It stops before
-changing services if replay fails. Continuing that ledger across the account
-change requires a separately governed [handoff](../../../docs/source/taira_release.md#offline-handoff-for-the-original-network).
+changing services if replay fails. This release cannot continue that ledger
+across the account change.
 
 If the checkout's validator launcher has changed, pass
 `--retained-renderer /absolute/path/to/installed/taira_validator_unit.py`

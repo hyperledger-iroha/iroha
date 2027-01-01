@@ -693,8 +693,33 @@ fn write_f64_to<S: JsonWriteSink + ?Sized>(
         output.push_str(formatted)
     }
 }
+/// Kept in this private module so custom writers always use their JSON text.
+pub struct Scalar(pub(super) Value);
+
+impl Scalar {
+    // Match number::parse, including the storage variant for positive signed
+    // integers and for wide inputs whose decimal text fits in a u64.
+    #[inline]
+    fn number(number: native::Number) -> Option<Self> {
+        use native::Number::{F64, I64, U64, U128};
+
+        Some(Self(Value::Number(match number {
+            I64(n) if n >= 0 => U64(n as u64),
+            U128(n) if n <= u128::from(u64::MAX) => U64(n as u64),
+            F64(_) => return None,
+            n => n,
+        })))
+    }
+}
+
 /// Typed, straight-line JSON writer with an opt-in checked sink path.
 pub trait FastJsonWrite {
+    /// Forward built-in scalar writers through the `JsonSerialize` blanket impl.
+    #[doc(hidden)]
+    #[inline]
+    fn __norito_fast_json_scalar(&self) -> Option<Scalar> {
+        None
+    }
     /// Fixed JSON object field order, when independent of the serialized value.
     ///
     /// Derived named structs report their emitted fields after renaming and
@@ -742,6 +767,14 @@ pub fn write_json_unbounded<T: FastJsonWrite + ?Sized>(value: &T, output: &mut S
         .expect("checked JSON writer must accept the unbounded sink");
 }
 impl FastJsonWrite for Value {
+    #[inline]
+    fn __norito_fast_json_scalar(&self) -> Option<Scalar> {
+        match *self {
+            Value::Bool(b) => b.__norito_json_scalar(),
+            Value::Number(n) => Scalar::number(n),
+            _ => None,
+        }
+    }
     fn write_json(&self, output: &mut String) {
         write_value_to(self, &mut UnboundedJsonSink::new(output), usize::MAX)
             .expect("an ordinary string accepts every JSON value");
@@ -760,6 +793,10 @@ impl<T: JsonSerialize + ?Sized> FastJsonWrite for Box<T> {
 }
 /// Bridge: any type with a typed writer can serve as a JSON serializer.
 impl<T: FastJsonWrite> JsonSerialize for T {
+    #[inline]
+    fn __norito_json_scalar(&self) -> Option<Scalar> {
+        self.__norito_fast_json_scalar()
+    }
     fn json_serialize(&self, output: &mut String) {
         self.write_json(output)
     }
@@ -768,6 +805,10 @@ impl<T: FastJsonWrite> JsonSerialize for T {
     }
 }
 impl JsonSerialize for bool {
+    #[inline]
+    fn __norito_json_scalar(&self) -> Option<Scalar> {
+        Some(Scalar(Value::Bool(*self)))
+    }
     fn json_serialize(&self, output: &mut String) {
         output.push_str(if *self { "true" } else { "false" });
     }
@@ -787,6 +828,10 @@ macro_rules! impl_nonzero_json {
     ($($ty:ty),+ $(,)?) => {$(impl_nonzero_json!(@one $ty);)+};
     (@one $ty:ty) => {
         impl JsonSerialize for $ty {
+            #[inline]
+            fn __norito_json_scalar(&self) -> Option<Scalar> {
+                self.get().__norito_json_scalar()
+            }
             fn json_serialize(&self, output: &mut String) {
                 self.get().json_serialize(output);
             }
@@ -919,6 +964,10 @@ impl<T: JsonSerialize> JsonSerialize for Vec<T> {
 macro_rules! integer_writers {
     ($wide:ty, $write:ident, $checked:ident, $visit:ident; $($ty:ty),+ $(,)?) => {$(
         impl FastJsonWrite for $ty {
+            #[inline]
+            fn __norito_fast_json_scalar(&self) -> Option<Scalar> {
+                Scalar::number(native::Number::from(*self as $wide))
+            }
             fn write_json(&self, output: &mut String) {
                 super::$write(output, *self as $wide);
             }
@@ -1018,6 +1067,10 @@ impl FastJsonWrite for f64 {
     }
 }
 impl<T: FastJsonWrite + ?Sized> FastJsonWrite for &T {
+    #[inline]
+    fn __norito_fast_json_scalar(&self) -> Option<Scalar> {
+        (**self).__norito_fast_json_scalar()
+    }
     fn write_json(&self, output: &mut String) {
         (**self).write_json(output);
     }
@@ -1026,6 +1079,10 @@ impl<T: FastJsonWrite + ?Sized> FastJsonWrite for &T {
     }
 }
 impl<T: FastJsonWrite + ?Sized> FastJsonWrite for &mut T {
+    #[inline]
+    fn __norito_fast_json_scalar(&self) -> Option<Scalar> {
+        (**self).__norito_fast_json_scalar()
+    }
     fn write_json(&self, output: &mut String) {
         (**self).write_json(output);
     }

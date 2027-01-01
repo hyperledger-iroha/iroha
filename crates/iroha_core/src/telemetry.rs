@@ -94,8 +94,6 @@ use norito::streaming::{
     TelemetryNetworkStats, TelemetrySecurityStats,
 };
 #[cfg(feature = "telemetry")]
-use std::collections::btree_map::Entry as BTreeEntry;
-#[cfg(feature = "telemetry")]
 use std::sync::Mutex;
 #[cfg_attr(not(feature = "telemetry"), allow(unused_imports))]
 use std::time::Duration;
@@ -3939,26 +3937,44 @@ impl core::ops::Deref for StateTelemetry {
         self.metrics.as_ref()
     }
 }
+/// One reporting session's contribution to the active parity gauge.
+/// The session owns this guard, so retirement and shutdown both release it.
+#[cfg(feature = "telemetry")]
+pub(crate) struct StreamingFecParity {
+    metrics: Arc<Metrics>,
+    bucket: &'static str,
+}
+#[cfg(feature = "telemetry")]
+impl core::fmt::Debug for StreamingFecParity {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("StreamingFecParity")
+            .field(&self.bucket)
+            .finish()
+    }
+}
+#[cfg(feature = "telemetry")]
+impl Drop for StreamingFecParity {
+    fn drop(&mut self) {
+        self.metrics
+            .streaming_fec_parity_current
+            .with_label_values(&[self.bucket])
+            .dec();
+    }
+}
 /// Streaming telemetry helper capturing Norito streaming metrics.
 #[cfg(feature = "telemetry")]
 #[derive(Clone)]
 pub struct StreamingTelemetry {
     metrics: Arc<Metrics>,
     enabled: bool,
-    parity_buckets: Arc<Mutex<BTreeMap<PeerId, &'static str>>>,
     rekeys_total: Arc<AtomicU64>,
     gck_rotations_total: Arc<AtomicU64>,
 }
 #[cfg(feature = "telemetry")]
 impl core::fmt::Debug for StreamingTelemetry {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let parity_buckets_len = self
-            .parity_buckets
-            .try_lock()
-            .map_or(0, |guard| guard.len());
         f.debug_struct("StreamingTelemetry")
             .field("enabled", &self.enabled)
-            .field("parity_buckets_len", &parity_buckets_len)
             .field("rekeys_total", &self.rekeys_total.load(Ordering::Relaxed))
             .field(
                 "gck_rotations_total",
@@ -4001,7 +4017,6 @@ impl StreamingTelemetry {
         Self {
             metrics,
             enabled,
-            parity_buckets: Arc::new(Mutex::new(BTreeMap::new())),
             rekeys_total: Arc::new(AtomicU64::new(0)),
             gck_rotations_total: Arc::new(AtomicU64::new(0)),
         }
@@ -4188,8 +4203,8 @@ impl StreamingTelemetry {
     [inc_storage_budget_exceeded(component: &'static str) =>
         .storage_budget_exceeded_total.with_label_values(&[component]).inc();]
     }
-    /// Update the active parity bucket for the given peer.
-    pub fn record_fec_parity(&self, peer: &PeerId, parity: u8) {
+    /// Update the active parity bucket while the reporting session is locked.
+    pub(crate) fn record_fec_parity(&self, current: &mut Option<StreamingFecParity>, parity: u8) {
         if !self.is_enabled() {
             return;
         }
@@ -4201,33 +4216,19 @@ impl StreamingTelemetry {
             4 => "4",
             _ => "ge5",
         };
-        let mut guard = self
-            .parity_buckets
-            .lock()
-            .expect("streaming parity bucket map poisoned");
-        match guard.entry(peer.clone()) {
-            BTreeEntry::Occupied(mut entry) => {
-                let previous = *entry.get();
-                if previous != bucket {
-                    self.metrics
-                        .streaming_fec_parity_current
-                        .with_label_values(&[previous])
-                        .dec();
-                    self.metrics
-                        .streaming_fec_parity_current
-                        .with_label_values(&[bucket])
-                        .inc();
-                    entry.insert(bucket);
-                }
-            }
-            BTreeEntry::Vacant(entry) => {
-                self.metrics
-                    .streaming_fec_parity_current
-                    .with_label_values(&[bucket])
-                    .inc();
-                entry.insert(bucket);
-            }
+        if current.as_ref().is_some_and(|active| {
+            active.bucket == bucket && Arc::ptr_eq(&active.metrics, &self.metrics)
+        }) {
+            return;
         }
+        *current = Some(StreamingFecParity {
+            metrics: Arc::clone(&self.metrics),
+            bucket,
+        });
+        self.metrics
+            .streaming_fec_parity_current
+            .with_label_values(&[bucket])
+            .inc();
     }
     streaming_telemetry_enabled_metric_methods! {
     /// Increment the sent datagram counter by the provided delta.
@@ -8399,6 +8400,33 @@ mod tests {
         telemetry.record_energy_stats(&energy_stats);
         assert_eq!(metrics.streaming_energy_encoder_mw.get_sample_count(), 1);
         assert_eq!(metrics.streaming_energy_decoder_mw.get_sample_count(), 1);
+    }
+    #[test]
+    #[cfg(feature = "telemetry")]
+    fn streaming_fec_parity_moves_one_session_between_buckets() {
+        let metrics = Arc::new(Metrics::default());
+        let count = |bucket: &str| {
+            metrics
+                .streaming_fec_parity_current
+                .with_label_values(&[bucket])
+                .get()
+        };
+        let mut session = None;
+        StreamingTelemetry::new(Arc::clone(&metrics), false).record_fec_parity(&mut session, 2);
+        assert!(session.is_none());
+        assert_eq!(count("2"), 0);
+
+        let telemetry = StreamingTelemetry::new(Arc::clone(&metrics), true);
+        telemetry.record_fec_parity(&mut session, 2);
+        telemetry.record_fec_parity(&mut session, 2);
+        assert_eq!(count("2"), 1);
+        telemetry.record_fec_parity(&mut session, 5);
+        telemetry.record_fec_parity(&mut session, u8::MAX);
+        assert_eq!(count("2"), 0);
+        assert_eq!(count("ge5"), 1);
+        assert!(format!("{session:?}").contains("ge5"));
+        drop(session);
+        assert_eq!(count("ge5"), 0);
     }
     #[test]
     #[cfg(feature = "telemetry")]

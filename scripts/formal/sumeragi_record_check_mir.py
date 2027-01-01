@@ -868,8 +868,8 @@ def decode_program(lib):
 
 CALLEES = {
     "SafetyRecord::decode": "read_record",
-    "SafetyRecord::check_consistency": ["record_round_certificates_verify", "predecessor::decode", "decode"],
-    "read_record": ["restore", "give_back"],
+    "SafetyRecord::check_consistency": ["record_round_certificates_verify", "decode"],
+    "read_record": "restore",
     "recommit_candidate": "restore",
     "check_recommit": "restore",
     "round::<impl Core>::take_restore": "enter_height",

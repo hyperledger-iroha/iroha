@@ -43,7 +43,7 @@ def test_publish_space_directory_manifest_posts_payload() -> None:
     session = RecordingSession()
     session.queue(StubResponse(status_code=200, payload=app_api_transaction_draft()))
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         local_signing_context=ToriiLocalSigningContext(GOVERNANCE_NETWORK_ID),
     )
@@ -89,7 +89,7 @@ def test_revoke_space_directory_manifest_posts_payload() -> None:
     session = RecordingSession()
     session.queue(StubResponse(status_code=200, payload=app_api_transaction_draft()))
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         local_signing_context=ToriiLocalSigningContext(GOVERNANCE_NETWORK_ID),
     )
@@ -139,7 +139,7 @@ def test_space_directory_drafts_reject_authority_substitution_before_dispatch(
 ) -> None:
     session = RecordingSession()
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         local_signing_context=ToriiLocalSigningContext(GOVERNANCE_NETWORK_ID),
     )
@@ -195,7 +195,7 @@ def test_space_directory_signature_is_bound_to_exact_genesis() -> None:
 def test_space_directory_rejects_same_label_foreign_genesis_before_dispatch() -> None:
     session = RecordingSession()
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         local_signing_context=ToriiLocalSigningContext(GOVERNANCE_NETWORK_ID),
     )

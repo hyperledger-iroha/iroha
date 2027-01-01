@@ -14,7 +14,11 @@ use iroha_core::sumeragi::{
     records::{FileRecordStore, register_generated_key},
 };
 use iroha_crypto::ExposedPrivateKey;
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    fs::{File, TryLockError},
+    path::PathBuf,
+    sync::Arc,
+};
 
 /// The seat's next node key, in the format that `private_key_file` accepts.
 const NODE_KEY: &str = "validator.key";
@@ -119,6 +123,49 @@ enum FreshKey {
 
 pub(super) fn is_original(network: NetworkId) -> bool {
     network.as_bytes() == &TAIRA_NETWORK_ID_V1
+}
+
+/// Admit a start of the original network, whose validator keys have signed. Every other
+/// network returns before any file access.
+///
+/// The start may not call such a key unused, and it locks the signing records until this
+/// process ends. The store's own `.kura.lock` does not cover them: `sumeragi.records_dir` may
+/// be configured apart from the store, so two nodes with their own stores could share records.
+///
+/// # Errors
+/// The fresh-key assertion, or another process that holds the records.
+pub(crate) fn admit_start(
+    network: NetworkId,
+    records: &Path,
+    assert_fresh: bool,
+) -> io::Result<()> {
+    if !is_original(network) {
+        return Ok(());
+    }
+    if assert_fresh {
+        return Err(refused(
+            "--sumeragi-assert-fresh-key is forbidden here: this network's keys have signed",
+        ));
+    }
+    // The system releases the lock when the process ends. A declared restoration that follows
+    // renames the folder, and the lock stays with the renamed one.
+    std::mem::forget(lock_records(records)?);
+    Ok(())
+}
+
+/// Lock the records folder itself without waiting. A seat without one has nothing to lock.
+fn lock_records(records: &Path) -> io::Result<Option<File>> {
+    if !records.is_dir() {
+        return Ok(None);
+    }
+    let folder = File::open(records)?;
+    match folder.try_lock() {
+        Ok(()) => Ok(Some(folder)),
+        Err(TryLockError::WouldBlock) => Err(refused(
+            "another process uses the signing records of this seat; stop it first",
+        )),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
 }
 
 fn contains_all(directory: &PrivateDirectory, names: &[&str]) -> io::Result<bool> {
@@ -245,9 +292,6 @@ pub(crate) fn dispatch_command_if_requested(build: CompiledBuildMetadata) -> Opt
             println!("{}", execution_boundaries(&plan, request.height)?);
             Ok(())
         }));
-    }
-    if command == "signing-records" {
-        return Some(super::signing_records::command());
     }
     if command == "policy-sections" {
         return Some(super::policy_sections::command(build));

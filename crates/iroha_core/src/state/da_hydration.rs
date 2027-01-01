@@ -492,30 +492,17 @@ impl State {
         Ok(commitments.is_some())
     }
 
-    /// Both the original Taira audit and the pinned adoption certificate reject every
-    /// archived header with a DA commitment or pin hash. Empty bundles have no index
-    /// effects. Bind each skipped slot to the committed State and durable journal again.
-    fn archived_heights_without_da(
+    /// Count the leading heights that the original Taira archive proves to have no DA bundle.
+    ///
+    /// The count is zero on every other network. The strict startup audit authenticated each
+    /// archived header and found no commitment or pin hash. A body that agrees with such a
+    /// header has no bundle, or an empty one, and neither changes an index. The State hash of
+    /// each height is still compared to the journal, as it is when a body is read.
+    fn archived_taira_heights_without_da(
         &self,
         committed: &[HashOf<BlockHeader>],
     ) -> Result<usize, DaIndexHydrationError> {
-        let approved = self.kura.verified_adoption();
-        let last_archived = if let Some(approval) = approved {
-            if self.network_id_ref() != &approval.record().network
-                || self.chain_id_ref() != &approval.facts().chain_id
-                || self.kura.has_taira_archive()
-                || self.kura.checkpoint_prefix_height().is_some()
-            {
-                return Err(DaIndexHydrationFailure::Storage {
-                    height: NonZeroU64::MIN,
-                    reason: "DA predecessor certificate belongs to another history".into(),
-                }
-                .into());
-            }
-            approval.record().height
-        } else if let Some(height) = self.kura.taira_heights_without_da() {
-            height
-        } else {
+        let Some(last_archived) = self.kura.taira_heights_without_da() else {
             return Ok(0);
         };
         let count = usize::try_from(last_archived)
@@ -524,38 +511,6 @@ impl State {
         for (index, expected) in committed[..count].iter().enumerate() {
             let slot = NonZeroUsize::MIN.saturating_add(index);
             let height = NonZeroU64::MIN.saturating_add(index as u64);
-            if let Some(approval) = approved {
-                let header = approval
-                    .ledger_header(height.get())
-                    .ok_or(DaIndexHydrationFailure::MissingBlock { height })?;
-                let actual = header.try_hash().map_err(|error| {
-                    use iroha_data_model::transaction::signed::EncodeRefusal;
-                    match crate::tx::encode_refusal_deferral(EncodeRefusal::classify(&error)) {
-                        Some(reason) => DaIndexHydrationError::Deferred(reason.into()),
-                        None => DaIndexHydrationFailure::Storage {
-                            height,
-                            reason: "the approved DA header has no canonical encoding".into(),
-                        }
-                        .into(),
-                    }
-                })?;
-                if actual != *expected {
-                    return Err(DaIndexHydrationFailure::BlockHashMismatch {
-                        height,
-                        expected: *expected,
-                        actual,
-                    }
-                    .into());
-                }
-                if header.da_commitments_hash().is_some() || header.da_pin_intents_hash().is_some()
-                {
-                    return Err(DaIndexHydrationFailure::Storage {
-                        height,
-                        reason: "approved predecessor needs an authenticated DA bundle".into(),
-                    }
-                    .into());
-                }
-            }
             let actual = self
                 .kura
                 .get_durable_block_hash(slot)
@@ -597,12 +552,7 @@ impl State {
             .collect::<BTreeMap<_, _>>();
         let mut hydrated = HydratedDaIndexes::new(lane_config, &incarnation_resets);
         let journal_path = self.da_shard_cursor_journal_path();
-        // An approved prefix certifies that there are no DA bundles through H. A local
-        // cursor journal cannot introduce an earlier commitment or suppress a current one.
-        // Restore canonical resets from State and replay every current bundle after H.
-        let persisted_journal = if journal_path.as_os_str().is_empty()
-            || self.kura.verified_adoption().is_some()
-        {
+        let persisted_journal = if journal_path.as_os_str().is_empty() {
             None
         } else {
             match DaShardCursorJournal::load(lane_config, &journal_path) {
@@ -698,7 +648,7 @@ impl State {
         })?;
         let begin = match portable {
             Some(proof) => proof.checkpoint().header().height().get() as usize,
-            None => self.archived_heights_without_da(&committed_hash_prefix)?,
+            None => self.archived_taira_heights_without_da(&committed_hash_prefix)?,
         };
         for (idx, expected_hash) in committed_hash_prefix.iter().enumerate().skip(begin) {
             let height = idx + 1;

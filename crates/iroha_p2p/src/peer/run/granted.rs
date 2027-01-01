@@ -1,7 +1,7 @@
 //! Mandatory grant-framed peer lifetime, after the authenticated identity handshake.
 use super::super::receive_credit::{negotiation, stream::CreditStream};
 use super::*;
-use crate::TransportAdmissionClass as Class;
+use crate::{TransportAdmissionClass as Class, network::sampled_log::warn_sampled};
 use std::task::Poll;
 
 /// A pending FIFO already registered this task's waker. Only its first rank
@@ -233,7 +233,11 @@ pub(super) async fn run<T: Pload + ClassifyTopic, E: Enc, P: Entrypoint<E>>(
                     ready
                 }
                 Ok(Err(error)) => {
-                    iroha_logger::warn!(?error, "Failure during handshake.");
+                    if inbound_auth_completion.is_some() {
+                        warn_sampled!(?error, "Failure during inbound handshake.");
+                    } else {
+                        iroha_logger::warn!(?error, "Failure during outbound handshake.");
+                    }
                     HANDSHAKE_FAILURES.fetch_add(1, Ordering::Relaxed);
                     match error {
                         Error::HandshakeBadPreface => { HSE_PREFACE.fetch_add(1, Ordering::Relaxed); },
@@ -251,7 +255,11 @@ pub(super) async fn run<T: Pload + ClassifyTopic, E: Enc, P: Entrypoint<E>>(
                     return;
                 },
                 Err(_) => {
-                    iroha_logger::warn!(?authentication_deadline, "Peer exhausted its authentication deadline");
+                    if inbound_auth_completion.is_some() {
+                        warn_sampled!(?authentication_deadline, "Inbound peer exhausted its authentication deadline");
+                    } else {
+                        iroha_logger::warn!(?authentication_deadline, "Outbound peer exhausted its authentication deadline");
+                    }
                     HANDSHAKE_FAILURES.fetch_add(1, Ordering::Relaxed);
                     HSE_TIMEOUT.fetch_add(1, Ordering::Relaxed);
                     return;

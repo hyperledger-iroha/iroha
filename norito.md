@@ -402,6 +402,10 @@ The advertised layout determines every length prefix.
   A full run includes the charge for the next byte when one is available.
   `SmallVec` always frames its elements, with fixed-width prefixes in both
   minor-0 layouts and varints in dense.
+  For slices of fixed-width little-endian primitives, the unmetered buffer
+  writer can group multiple frames in one write. Each element keeps its
+  own length prefix and exact payload bits. The metered writer still visits
+  each element, and streaming preserves the order of prefix and payload writes.
 
 Encoders never trust a declared length and never retain a second copy of the
 encoded payload. How a length-delimited field obtains its length depends on the
@@ -1141,14 +1145,21 @@ hiding beneath a typed outer object or array.
 
 Lexical preflight keeps one fixed-stack entry per open array or object. The
 native `Value` parser retains the first 64 container counts in opening order
-and refills this fixed buffer at the next unrecorded subtree. It still charges
-each count immediately before reserving that container's storage. Document
+and refills this fixed buffer at the next unrecorded subtree. For up to four
+nested refills it also keeps the count of the longest container at each depth,
+so a deeply nested document is not scanned again at every level. It still
+charges each count immediately before reserving that container's storage. Document
 and single-value scans reject trailing commas immediately. When counting
 entries for a typed visitor, the scanner leaves that error to the visitor
 to report on the next entry request or when the visitor finishes.
 Preflight, the token reader and native value parsing share the number
 grammar. Range checks happen during conversion, so a reader can return
 the original spelling of a number outside the native range.
+
+Outside a decode scope, `json::to_value` can construct built-in integer and
+boolean values directly. It chooses the same number variant as parsing the
+decimal spelling. Custom writers, floating-point values and conversions under
+active decode limits still use the JSON parser.
 
 JSON decoding also enforces every active `DecodeLimits` nesting budget against
 the complete structure before allocating decoder storage. The root requires no

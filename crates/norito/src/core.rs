@@ -130,6 +130,9 @@ mod payload_tests;
 #[cfg(test)]
 #[path = "core/scalar_field_tests.rs"]
 mod scalar_field_tests;
+#[cfg(test)]
+#[path = "core/scalar_slice_tests.rs"]
+mod scalar_slice_tests;
 pub mod simd_crc64;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub use simd_crc64::crc64_neon;
@@ -2709,8 +2712,8 @@ fn write_byte_slice(
 
 /// Longest record field whose length and enclosing length are one-byte varints.
 const BYTE_RECORD_MAX_LEN: usize = 126;
-/// Bytes of framed records gathered before each write.
-const BYTE_RECORD_BLOCK: usize = 2048;
+/// Bytes of framed records or scalar elements gathered before each write.
+const FRAMED_ELEMENT_BLOCK: usize = 2048;
 
 /// Emit `[len = N + 1][len = N][N raw bytes]` elements in blocks.
 ///
@@ -2726,7 +2729,7 @@ where
     I: Iterator,
     I::Item: std::borrow::Borrow<T>,
 {
-    let mut block = [0_u8; BYTE_RECORD_BLOCK];
+    let mut block = [0_u8; FRAMED_ELEMENT_BLOCK];
     let mut used = 0;
     for item in items {
         count.accept()?;
@@ -2816,8 +2819,8 @@ where
 /// Write an element sequence held in one slice.
 ///
 /// The bytes, errors and charges are those of [`write_element_sequence`] over
-/// `items.iter()`. Dense byte elements are written directly from the slice. Other layouts
-/// frame each byte and preserve bounded work and count charges.
+/// `items.iter()`. Dense byte elements are written directly from the slice. Fixed-width
+/// primitives can share a block of framed elements in an unmetered buffer.
 ///
 /// # Errors
 /// Returns serialization errors or a changed second-pass length. Discard the incomplete
@@ -2830,7 +2833,57 @@ where
     if let Some(bytes) = T::__norito_byte_elements(items) {
         return write_byte_slice(writer, bytes, SequenceShape::Elements);
     }
-    write_element_sequence::<T, _>(writer, items.iter())
+    T::__norito_write_framed_slice(writer, items)
+}
+
+/// The entire payload of an LE primitive is its fixed-width bit pattern.
+/// No scalar enters a value depth guard or needs a replay slot for its length.
+fn write_scalar_slice<T: SerializePayload + Copy, const N: usize>(
+    writer: &mut Encoder<'_>,
+    items: &[T],
+    to_le_bytes: impl Fn(T) -> [u8; N],
+) -> Result<(), Error> {
+    // Keep each charged visit and each comparison against a declared child length.
+    if items.len() < 2
+        || encode_work::thread_accounting_active()
+        || decode_limits_active()
+        || writer.compares_in_place()
+    {
+        return write_element_sequence::<T, _>(writer, items.iter());
+    }
+    write_entry_count(writer, items.len())?;
+    let flags = effective_layout_flags();
+    validate_layout_code(flags)?;
+    if writer.in_place_frame_bytes().is_none() {
+        // A combined write could hit an enclosing length bound before an earlier
+        // I/O error. Keep the original two writes, skipping only the measurement.
+        for item in items {
+            write_len_with_flags(writer, N as u64, flags)?;
+            // Preserve immutable streams' delegation to the sink's write_all.
+            if !writer.write_measured_immutable_child(item, N)? {
+                write_counted_payload(item, writer, N)?;
+            }
+        }
+        return Ok(());
+    }
+    let stride = len_prefix_len_with_flags(N, flags) + N;
+    let mut block = [0_u8; FRAMED_ELEMENT_BLOCK];
+    for run in items.chunks(block.len() / stride) {
+        let framed = &mut block[..run.len() * stride];
+        for (element, &item) in framed.chunks_exact_mut(stride).zip(run) {
+            // N <= 16. The fixed prefix has the same first byte, then zero padding.
+            element[0] = N as u8;
+            // A fixed-size store avoids a variable-length copy for every scalar.
+            *element
+                .last_chunk_mut::<N>()
+                .ok_or_else(|| Error::LengthMismatch)? = to_le_bytes(item);
+        }
+        writer.write_all(framed)?;
+    }
+    if compact_len_enabled_for_flags(flags) {
+        note_compact_len_emitted();
+    }
+    Ok(())
 }
 
 /// Only arrays omit the count. Only vectors store raw bytes in minor 0.
@@ -4431,6 +4484,16 @@ pub trait SerializePayload {
     {
         None
     }
+    /// Codec-internal framing after excluding raw byte slices. Only primitives
+    /// defined by `impl_le_scalar!` specialize the element writer.
+    #[doc(hidden)]
+    #[inline]
+    fn __norito_write_framed_slice(writer: &mut Encoder<'_>, items: &[Self]) -> Result<(), Error>
+    where
+        Self: Sized,
+    {
+        write_element_sequence::<Self, _>(writer, items.iter())
+    }
 }
 /// The only encoded field of a record, a `[u8; N]`.
 #[doc(hidden)]
@@ -5027,6 +5090,12 @@ macro_rules! impl_le_scalar {
                 writer.write_array(&self.to_le_bytes())?;
                 Ok(())
             }
+            fn __norito_write_framed_slice(
+                writer: &mut Encoder<'_>,
+                items: &[Self],
+            ) -> Result<(), Error> {
+                write_scalar_slice(writer, items, Self::to_le_bytes)
+            }
             fn encoded_len_hint(&self) -> Option<usize> {
                 Some(core::mem::size_of::<Self>())
             }
@@ -5611,7 +5680,7 @@ impl<T: SerializePayload> SerializePayload for Vec<T> {
         if let Some(bytes) = T::__norito_byte_elements(self) {
             return bytes.serialize(writer);
         }
-        write_element_sequence::<T, _>(writer, self.iter())
+        T::__norito_write_framed_slice(writer, self)
     }
     fn encoded_len_hint(&self) -> Option<usize> {
         sequence_encoded_len(self, SequenceShape::Vector, exact_or_hint)

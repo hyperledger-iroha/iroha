@@ -329,6 +329,9 @@ STATIC_DEFINITION = re.compile(
     r"(?:[ \t]*<[ \t]*((?:[A-Za-z_][A-Za-z_0-9]*::)*[A-Za-z_][A-Za-z_0-9]*))?",
     re.MULTILINE,
 )
+# A part of every text the two patterns above match, found much faster than the whole.
+_CONST_NAME = re.compile(r"const[ \t]+[A-Z]")
+_STATIC_NAME = re.compile(r"static[ \t]+[A-Z]")
 STATIC_STATE_HOLDER = re.compile(
     r"^(?:Atomic\w+|Mutex|RwLock|OnceLock|OnceCell|LazyLock|Lazy|Cell|RefCell|Condvar)$"
 )
@@ -352,6 +355,8 @@ DEFAULT_FN_DEFINITION = re.compile(
 INLINE_MODULE = re.compile(
     r"^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?mod[ \t]+\w+[ \t]*\{", re.MULTILINE
 )
+# A part of every text `INLINE_MODULE` matches, found much faster than the whole.
+_INLINE_MODULE_PART = re.compile(r"mod[ \t]+\w+[ \t]*\{")
 # Files a directory scope never scans: test, bench, example and fixture sources.
 TEST_FILE = re.compile(
     r"(?:^|/)(?:tests|benches|examples|fixtures)/|_tests?/"
@@ -660,12 +665,18 @@ def _normalized(text: str) -> str:
 
 # Everything in a Rust source that is not code: comments, string literals (raw ones
 # included) and character literals. A lifetime (`'a`) has no closing quote and is code.
+# Every alternative starts with a plain character, and what must stand in front of it is
+# checked behind that character: `re` then skips to the next `/`, `b`, `r` or quote
+# instead of trying every alternative at every position of a source. The other patterns
+# below that check the character in front of a word are written the same way.
+_STRING = r"\"(?:\\.|[^\"\\])*\""
+_CHARACTER = r"'(?:\\(?:u\{[0-9a-fA-F_]{1,8}\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'"
 _NON_CODE = re.compile(
     r"//[^\n]*"
     r"|/\*.*?\*/"
-    r"|(?<![A-Za-z0-9_])b?r(#*)\".*?\"\1"
-    r"|b?\"(?:\\.|[^\"\\])*\""
-    r"|b?'(?:\\(?:u\{[0-9a-fA-F_]{1,8}\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'",
+    r"|r(?<![A-Za-z0-9_]r)(#*)\".*?\"\1"
+    r"|b(?<![A-Za-z0-9_]b)r(#*)\".*?\"\2"
+    rf"|{_STRING}|b{_STRING}|{_CHARACTER}|b{_CHARACTER}",
     re.DOTALL,
 )
 _NOT_NEWLINE = re.compile(r"[^\n]")
@@ -926,6 +937,38 @@ def _crate_of(root: Path, file: Path) -> Path | None:
         directory = directory.parent
 
 
+# The static path of an `include!("..")` or a `#[path = ".."]`.
+_PATH_REFERENCE = re.compile(r"(?:include!\s*\(\s*|#\[\s*path\s*=\s*)\"([^\"]+\.rs)\"")
+_RESOLVED: dict = {}
+
+
+def _resolved(path: Path) -> Path:
+    """`path.resolve()`, asked once per path in one scan (`_SCAN_EPOCH`)."""
+    key = str(path)
+    known = _RESOLVED.get(key)
+    if known is None or known[0] != _SCAN_EPOCH[0]:
+        known = _RESOLVED[key] = (_SCAN_EPOCH[0], path.resolve())
+    return known[1]
+
+
+def _path_references(referrer: Path, text: str, file: Path) -> list:
+    """`(start, end)` of every reference in `text`, the code of `referrer`, to `file`."""
+    references = _TEXTS.get(
+        text,
+        "path_references",
+        lambda: tuple(
+            (match.start(), match.end(), match.group(1))
+            for match in _PATH_REFERENCE.finditer(text)
+        ),
+    )
+    wanted = _resolved(file)
+    return [
+        (start, end)
+        for start, end, literal in references
+        if _resolved(referrer.parent / literal) == wanted
+    ]
+
+
 def _crate_references(crate: Path) -> dict:
     """Every `include!("..")` and `#[path = ".."]` in the Rust files of `crate`.
 
@@ -947,9 +990,7 @@ def _crate_references(crate: Path) -> dict:
             # blanked in place, so a reference can be placed among its blocks.
             compiled_out = CFG_CONSTANT.search(raw) is not None
             text = comment_mask(raw) if compiled_out else LINE_COMMENT.sub("", raw)
-            for match in re.finditer(
-                r"(?:include!\s*\(\s*|#\[\s*path\s*=\s*)\"([^\"]+\.rs)\"", text
-            ):
+            for match in _PATH_REFERENCE.finditer(text):
                 if compiled_out and (
                     cfg_never(_item_head(text, match.start(), 160)) is not None
                     or any(
@@ -995,7 +1036,7 @@ def _declares_module(file: Path, name: str) -> bool:
         text = _code(file)
         _DECLARES[key] = False
         compiled_out = CFG_CONSTANT.search(text) is not None
-        for match in re.finditer(rf"\bmod\s+{re.escape(name)}\s*[;{{]", text):
+        for match in re.finditer(rf"mod(?<!\wmod)\s+{re.escape(name)}\s*[;{{]", text):
             head = text[max(0, match.start() - 200) : match.start()]
             head = head[max(head.rfind(";"), head.rfind("}"), head.rfind("{")) + 1 :]
             # `#[path = ".."] mod name;` names another file; `_referrers_by_path` reads it.
@@ -1256,7 +1297,7 @@ def cfg_requires_test(text: str) -> bool:
 
 _TEST_ONLY: dict = {}
 _MANIFEST_TEXT: dict = {}
-_MODULE_DECLARATION = re.compile(r"\bmod\s+([A-Za-z_][A-Za-z_0-9]*)\s*[;{]")
+_MODULE_DECLARATION = re.compile(r"mod(?<!\wmod)\s+([A-Za-z_][A-Za-z_0-9]*)\s*[;{]")
 
 
 def _module_declarations(text: str) -> dict:
@@ -1429,14 +1470,10 @@ def _read_chain_test_only(crate: Path, file: Path, seen: frozenset) -> bool | No
         if referrer == file:
             continue
         referrer_text = _code(referrer)
-        for match in re.finditer(
-            r"(?:include!\s*\(\s*|#\[\s*path\s*=\s*)\"([^\"]+\.rs)\"", referrer_text
-        ):
-            if (referrer.parent / match.group(1)).resolve() != file.resolve():
-                continue
-            head = _item_head(referrer_text, match.start())
-            tail = referrer_text[match.end() : match.end() + 300].split(";", 1)[0]
-            outer = enclosing_heads(referrer_text, match.start())
+        for start, end in _path_references(referrer, referrer_text, file):
+            head = _item_head(referrer_text, start)
+            tail = referrer_text[end : end + 300].split(";", 1)[0]
+            outer = enclosing_heads(referrer_text, start)
             if any(cfg_never(block) is not None for block in outer):
                 continue
             gated = (
@@ -1607,7 +1644,7 @@ def _chain_gates(crate: Path, file: Path, seen: frozenset) -> tuple | None:
                 continue
             _FEATURE_TRAIL.add(parent)
             parent_text = _code(parent)
-            for match in re.finditer(rf"\bmod\s+{re.escape(module)}\s*[;{{]", parent_text):
+            for match in re.finditer(rf"mod(?<!\wmod)\s+{re.escape(module)}\s*[;{{]", parent_text):
                 head = _item_head(parent_text, match.start())
                 outer = enclosing_heads(parent_text, match.start())
                 if (
@@ -1622,15 +1659,11 @@ def _chain_gates(crate: Path, file: Path, seen: frozenset) -> tuple | None:
             continue
         _FEATURE_TRAIL.add(referrer)
         referrer_text = _code(referrer)
-        for match in re.finditer(
-            r"(?:include!\s*\(\s*|#\[\s*path\s*=\s*)\"([^\"]+\.rs)\"", referrer_text
-        ):
-            if (referrer.parent / match.group(1)).resolve() != file.resolve():
-                continue
+        for start, end in _path_references(referrer, referrer_text, file):
             # The attributes before the reference and, for `#[path]`, up to its `mod`.
-            head = _item_head(referrer_text, match.start())
-            tail = referrer_text[match.end() : match.end() + 300].split(";", 1)[0]
-            outer = enclosing_heads(referrer_text, match.start())
+            head = _item_head(referrer_text, start)
+            tail = referrer_text[end : end + 300].split(";", 1)[0]
+            outer = enclosing_heads(referrer_text, start)
             if any(cfg_never(block, True) is not None for block in (head, tail, *outer)):
                 continue
             candidates.append(
@@ -2209,6 +2242,8 @@ def inline_test_modules(source: str) -> tuple:
 
 def _inline_test_modules(source: str) -> tuple:
     found = []
+    if _INLINE_MODULE_PART.search(source) is None:
+        return ()
     for match in INLINE_MODULE.finditer(source):
         # The attributes of the item: the text after the previous item or block ends,
         # with its line comments blanked in place so offsets stay those of the source.
@@ -2274,11 +2309,31 @@ def _strip_inline_tests(source: str) -> str:
 INTEGER_TYPE = r"(?:[ui](?:8|16|32|64|128|size)|(?:(?:core|std)::num::)?NonZero[A-Za-z0-9]+)"
 # An integer `const` or `static` item: the type is followed by `=` (its value) or `;` (a
 # trait constant). A const generic parameter (`const N: usize,`) is not an item.
-INTEGER_ITEM = re.compile(
-    r"(?:^|[{;])[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?(?:const|static)[ \t]+([A-Z][A-Z0-9_]*)[ \t]*:"
-    r"[ \t]*" + INTEGER_TYPE + r"\b[ \t]*(?=[=;\n])(?!\n[ \t]*[,>])",
-    re.MULTILINE,
+_INTEGER_ITEM = (
+    r"[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?(?:const|static)[ \t]+([A-Z][A-Z0-9_]*)[ \t]*:"
+    r"[ \t]*" + INTEGER_TYPE + r"\b[ \t]*(?=[=;\n])(?!\n[ \t]*[,>])"
 )
+INTEGER_ITEM = re.compile(r"(?:^|[{;])" + _INTEGER_ITEM, re.MULTILINE)
+# The same item anywhere but at the start of a text, where a line starts behind the
+# newline of the one before: `re` skips to the next of three characters.
+_LATER_INTEGER_ITEM = re.compile(r"[\n{;]" + _INTEGER_ITEM)
+# A part of every text `INTEGER_ITEM` matches, found much faster than the whole.
+_INTEGER_ITEM_PART = re.compile(r"(?:const|static)[ \t]+[A-Z][A-Z0-9_]*[ \t]*:")
+
+
+def _integer_items(text: str) -> tuple:
+    """Every item `INTEGER_ITEM` finds in `text`; most texts have none and are read once.
+
+    The match of an item that starts a line begins at the newline in front of the line.
+    """
+    if _INTEGER_ITEM_PART.search(text) is None:
+        return ()
+    first = INTEGER_ITEM.match(text)
+    if first is None:
+        return tuple(_LATER_INTEGER_ITEM.finditer(text))
+    return (first, *_LATER_INTEGER_ITEM.finditer(text, first.end()))
+
+
 # Names that mark a function as a limit, the lower-case form of `LIMIT_NAME`.
 LIMIT_FN_NAME = re.compile(
     r"(?:^|_)(?:max|maximum)(?:_|$)|limit|budget|ceiling|overhead|reserve"
@@ -2291,7 +2346,7 @@ LIMIT_FN_RETURN = (
     r"|(?:[A-Za-z_][A-Za-z_0-9]*::)*Result<\s*" + INTEGER_TYPE + r"\s*(?:,[^{;]*)?>)"
 )
 LIMIT_FN_DEFINITION = re.compile(
-    r"\bfn[ \t]+([a-z_][a-z0-9_]*)[ \t]*\(\s*\)\s*->\s*" + LIMIT_FN_RETURN + r"\s*\{"
+    r"fn(?<!\wfn)[ \t]+([a-z_][a-z0-9_]*)[ \t]*\(\s*\)\s*->\s*" + LIMIT_FN_RETURN + r"\s*\{"
 )
 _INTEGER = (
     r"(?:0x[0-9a-fA-F_]+|0b[01_]+|0o[0-7_]+|[0-9][0-9_]*)"
@@ -2300,7 +2355,7 @@ _INTEGER = (
 _INTEGER_TERM = re.compile(_INTEGER)
 # A literal bound: integer literals joined by `*` or `<<` (`4 * 1024 * 1024`, `1 << 20`).
 LITERAL_EXPRESSION = re.compile(rf"{_INTEGER}(?:\s*(?:\*|<<)\s*{_INTEGER})*")
-RELATIONAL = re.compile(r"(?<=\s)(?:<=|>=|<|>)(?=\s)")
+RELATIONAL = re.compile(r"[<>](?<=\s[<>])=?(?=\s)")
 # A cap written as a method (`a.min(b)`, `a.clamp(low, high)`, `items.take(n)`,
 # `buffer.truncate(n)`) and a comparison written as one (`a.lt(&b)`, `.le`, `.gt`, `.ge`).
 CAP_CALL = re.compile(r"\.\s*(min|max|clamp|take|truncate|lt|le|gt|ge)\s*\(")
@@ -2318,6 +2373,16 @@ CAP_FUNCTION = re.compile(
     r"(?:min|max|clamp|take|truncate|lt|le|gt|ge)"
     r"(?:\s*::\s*<[^;{}()]*>)?\s*\("
 )
+# A part of every text `CAP_FUNCTION` matches, found much faster than the whole: the name
+# of the call, which follows a `::` or no character of a name, method call or type.
+_CAP_FUNCTION_PART = re.compile(
+    "(?:"
+    + "|".join(
+        rf"{name}(?<![A-Za-z0-9_.>]{name})"
+        for name in ("min", "max", "clamp", "take", "truncate", "lt", "le", "gt", "ge")
+    )
+    + r")(?:\s*::\s*<[^;{}()]*>)?\s*\("
+)
 RANGE_TEST = re.compile(r"\)\s*\.\s*contains\s*\(")
 # One integer literal inside a larger expression: no part of a name, of a float
 # (`0.5`, `1e9`, `2f64`) or of a tuple field (`pair.0`); a range end (`..31`) is one.
@@ -2329,7 +2394,7 @@ _CLAUSE_HEAD = re.compile(r"(?:(?:else\s+)?if|while|return|match|move)\b\s*|\|[^
 # parameter of that form names no integer item and is dropped when names are attributed).
 _CONSTANT_NAME = re.compile(r"(?<![A-Za-z0-9_])([A-Z][A-Z0-9_]*)\b(?![ \t]*(?:::|\(|!|\{))")
 # A constant imported under another name: `use wire::ROWS as WIRE_ROWS;`.
-_USE_STATEMENT = re.compile(r"\buse\s[^;]*;")
+_USE_STATEMENT = re.compile(r"use(?<!\wuse)\s[^;]*;")
 _USE_ALIAS = re.compile(r"\b([A-Z][A-Z0-9_]*)\s+as\s+([A-Z][A-Z0-9_]*)\b")
 # The same name with the path in front of it: `ROWS`, `wire::ROWS`, `Header::SIZE`,
 # `<T as Shape>::ROWS`.
@@ -2718,6 +2783,8 @@ def _comparison_scan(source: str) -> dict:
     # where a receiver too long for the text of the site begins.
     regions: list = []
     for pattern in (CAP_CALL, CAP_FUNCTION):
+        if pattern is CAP_FUNCTION and _CAP_FUNCTION_PART.search(mask) is None:
+            continue
         for match in pattern.finditer(mask):
             close = _group_end(mask, match.end() - 1, "(", ")")
             if close < 0:
@@ -2809,6 +2876,7 @@ def _comparison_scan(source: str) -> dict:
     for alias in sorted(aliases.keys() & uses):
         uses.update(aliases[alias])
         plain.update(aliases[alias])
+    integer_items = _integer_items(mask)
     functions: dict = {}
     for match in LIMIT_FN_DEFINITION.finditer(mask):
         if LIMIT_FN_NAME.search(match.group(1)):
@@ -2819,10 +2887,10 @@ def _comparison_scan(source: str) -> dict:
     return {
         "uses": frozenset(uses),
         "plain": frozenset(plain),
-        "integers": tuple(dict.fromkeys(match.group(1) for match in INTEGER_ITEM.finditer(mask))),
+        "integers": tuple(dict.fromkeys(match.group(1) for match in integer_items)),
         "public": frozenset(
             match.group(1)
-            for match in INTEGER_ITEM.finditer(mask)
+            for match in integer_items
             if _PUBLIC_ITEM.search(match.group(0))
         ),
         "items": frozenset(match.group(1) for match in _ITEM_DEFINITION.finditer(mask)),
@@ -3015,7 +3083,7 @@ _WORKSPACES: dict = {}
 
 def _raw_integer_names(text: str) -> frozenset:
     """Names of the integer items a text may define, read without masking: a superset."""
-    return frozenset(match.group(1) for match in INTEGER_ITEM.finditer(text))
+    return frozenset(match.group(1) for match in _integer_items(text))
 
 
 class _Workspace:
@@ -3479,12 +3547,17 @@ def _scope_symbols(source: str, scope: dict, where: str) -> list:
                     f"{where}: a scope with its own `matching` pattern states `why`"
                 )
             pattern = re.compile(scope["matching"])
-        found = [(match.start(), match.group(1)) for match in CONST_DEFINITION.finditer(source)]
-        found.extend(
-            (match.start(), match.group(1))
-            for match in STATIC_DEFINITION.finditer(source)
-            if not _static_holds_state(match)
-        )
+        found = []
+        if _CONST_NAME.search(source) is not None:
+            found.extend(
+                (match.start(), match.group(1)) for match in CONST_DEFINITION.finditer(source)
+            )
+        if _STATIC_NAME.search(source) is not None:
+            found.extend(
+                (match.start(), match.group(1))
+                for match in STATIC_DEFINITION.finditer(source)
+                if not _static_holds_state(match)
+            )
         names = [name for _, name in sorted(found) if pattern.search(name)]
     elif kind == "default_fn":
         names = DEFAULT_FN_DEFINITION.findall(source)
@@ -3523,7 +3596,8 @@ def definition_spans(source: str, symbol: str) -> list:
 
 
 _ITEM_DEFINITION = re.compile(
-    r"\b(?:const|static)\s+([A-Za-z_][A-Za-z_0-9]*)\s*:" + _NOT_CONST_PARAMETER
+    r"(?:const(?<!\wconst)|static(?<!\wstatic))\s+([A-Za-z_][A-Za-z_0-9]*)\s*:"
+    + _NOT_CONST_PARAMETER
 )
 
 
@@ -3624,7 +3698,7 @@ def _find_symbol_spans(source: str, scope: dict, symbol: str, where: str) -> lis
             # second integer still requires its own classification.
             starts = {
                 source.find("=", match.end()) + 1
-                for match in INTEGER_ITEM.finditer(source)
+                for match in _integer_items(source)
                 if match.group(1) == symbol
                 and source[match.end():].lstrip().startswith("=")
             }

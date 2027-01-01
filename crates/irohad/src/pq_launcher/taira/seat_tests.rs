@@ -25,6 +25,36 @@ fn foreign() -> NetworkId {
     )))
 }
 
+#[test]
+fn a_seat_of_the_original_network_never_starts_as_a_fresh_key() {
+    let records = Path::new("no signing records");
+    let error = admit_start(original(), records, true).unwrap_err();
+    assert!(error.to_string().contains("keys have signed"), "{error}");
+    admit_start(original(), records, false).unwrap();
+    admit_start(foreign(), records, true).unwrap();
+}
+
+#[test]
+fn only_one_process_uses_the_signing_records_of_an_original_seat() {
+    let home = tempfile::tempdir().unwrap();
+    let records = home.path().join("records");
+    assert!(lock_records(&records).unwrap().is_none());
+    std::fs::create_dir(&records).unwrap();
+    let held = lock_records(&records).unwrap().unwrap();
+    let error = admit_start(original(), &records, false).unwrap_err();
+    assert!(error.to_string().contains("another process"), "{error}");
+    // No other network looks at the folder.
+    admit_start(foreign(), &records, false).unwrap();
+    // The lock follows a folder that a declared restoration sets aside.
+    let aside = home.path().join("records.aside");
+    std::fs::rename(&records, &aside).unwrap();
+    assert!(lock_records(&aside).is_err());
+    drop(held);
+    // An admitted start keeps the lock until its process ends.
+    admit_start(original(), &aside, false).unwrap();
+    assert!(lock_records(&aside).is_err());
+}
+
 /// One seat's working directory and the public facts of its configuration.
 struct Seat {
     home: tempfile::TempDir,

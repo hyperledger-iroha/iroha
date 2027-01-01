@@ -60,7 +60,11 @@ class NoritoRpcError(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class NoritoRpcConfig:
-    """Configuration shared with the canonical Torii HTTP transport."""
+    """Configuration shared with the canonical Torii HTTP transport.
+
+    ``auth_token`` and ``api_token`` need an ``https`` base URL, or ``allow_local_http=True`` for a
+    local development node.
+    """
 
     base_url: str
     timeout: float = 30.0
@@ -68,6 +72,7 @@ class NoritoRpcConfig:
     auth_token: Optional[str] = field(default=None, repr=False, compare=False)
     api_token: Optional[str] = field(default=None, repr=False, compare=False)
     max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES
+    allow_local_http: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.max_response_bytes, bool) or not isinstance(
@@ -118,6 +123,7 @@ class NoritoRpcClient:
             auth_token=config.auth_token,
             api_token=config.api_token,
             default_headers=config.default_headers,
+            allow_local_http=config.allow_local_http,
         )
 
     def __enter__(self) -> "NoritoRpcClient":

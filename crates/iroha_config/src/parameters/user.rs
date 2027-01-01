@@ -1229,7 +1229,7 @@ impl Root {
     }
     fn parse_with_files(self, files: &ConfigFiles<'_>) -> Result<actual::Root, ParseError> {
         let root = self.parse_with_genesis(files, Genesis::parse_with_file_source)?;
-        // Only a runtime configuration names its network, so the pin rule is checked here.
+        // Only a runtime configuration names its network, so this rule is checked here.
         root.snapshot
             .upgrade_checkpoint
             .checkpoint_for(&NetworkId::from_genesis_hash(root.genesis.expected_hash))
@@ -8341,7 +8341,7 @@ impl Confidential {
 }
 /// Norito streaming control-plane configuration.
 /// User-level configuration container for `Streaming`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Streaming {
     /// Hex-encoded Kyber public key used to encapsulate session material for viewers.
     pub kyber_public_key: Option<WithOrigin<String>>,
@@ -8363,6 +8363,26 @@ pub struct Streaming {
     pub sync: Option<WithOrigin<StreamingSync>>,
     /// Optional codec overrides (CABAC gating, trellis scopes, rANS tables).
     pub codec: Option<WithOrigin<StreamingCodec>>,
+}
+impl core::fmt::Debug for Streaming {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("Streaming")
+            .field("kyber_public_key", &self.kyber_public_key)
+            .field(
+                "kyber_secret_key",
+                &RedactedConfigSecret::present(self.kyber_secret_key.is_some()),
+            )
+            .field("kyber_suite", &self.kyber_suite)
+            .field("identity_public_key", &self.identity_public_key)
+            .field("identity_private_key", &self.identity_private_key)
+            .field("identity_private_key_file", &self.identity_private_key_file)
+            .field("session_store_dir", &self.session_store_dir)
+            .field("feature_bits", &self.feature_bits)
+            .field("sync", &self.sync)
+            .field("codec", &self.codec)
+            .finish()
+    }
 }
 impl ReadConfigTrait for Streaming {
     fn read(reader: &mut ConfigReader) -> FinalWrap<Self>
@@ -11889,6 +11909,26 @@ fn telemetry_integrity_debug_redacts_signing_key() {
 }
 #[cfg(test)]
 #[test]
+fn streaming_debug_redacts_the_kyber_secret_key() {
+    let secret = "5a".repeat(32);
+    let config = Streaming {
+        kyber_public_key: None,
+        kyber_secret_key: Some(WithOrigin::inline(secret.clone())),
+        kyber_suite: None,
+        identity_public_key: None,
+        identity_private_key: None,
+        identity_private_key_file: None,
+        session_store_dir: WithOrigin::inline(PathBuf::from("streaming")),
+        feature_bits: WithOrigin::inline(0),
+        sync: None,
+        codec: None,
+    };
+    let debug = format!("{config:?}");
+    assert!(!debug.contains(&secret));
+    assert!(debug.contains("[REDACTED; 1 configured]"));
+}
+#[cfg(test)]
+#[test]
 fn telemetry_signing_key_rejects_wrong_length() {
     let err = parse_telemetry_signing_key("deadbeef").expect_err("reject short key");
     assert!(err.contains("must be 32 bytes"));
@@ -12060,25 +12100,19 @@ pub struct Snapshot {
     #[config(nested)]
     pub upgrade_checkpoint: SnapshotUpgradeCheckpoint,
 }
-/// Last block a running network's predecessor release executed before the network adopted the
-/// live-upgrade foundation there (`specs/live_runtime_upgrades.md` §13).
+/// Last block the original Taira network's predecessor release executed before the network
+/// adopted the live-upgrade foundation there (`specs/live_runtime_upgrades.md` §13). No other
+/// network has one.
 ///
 /// Blocks at or below the checkpoint are the predecessor's history: this release never
-/// re-executes or replays them. An independently approved import can restore exactly at
-/// the checkpoint. Later snapshots require their certified successor. Startup refuses any
-/// mismatch between the stored block at `height` and this hash.
+/// re-executes or replays them, and it restores only a snapshot above them. Startup refuses
+/// any mismatch between the stored block at `height` and this hash.
 #[derive(Debug, Clone, Default, ReadConfig)]
 pub struct SnapshotUpgradeCheckpoint {
     /// Height of the last block the predecessor release executed.
     pub height: Option<u64>,
     /// Hex hash (64 digits) of that block.
     pub block_hash: Option<String>,
-    /// Hex identity (64 digits) of the approved adoption record. The original Taira network has
-    /// none; every other network with an upgrade checkpoint must set it.
-    ///
-    /// It is a trust anchor, like `genesis.expected_hash`: copy it from the approval, never
-    /// from the certificate that it authenticates.
-    pub adoption_record: Option<String>,
 }
 /// A validated [`SnapshotUpgradeCheckpoint`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12087,26 +12121,16 @@ pub struct UpgradeCheckpoint {
     pub height: u64,
     /// Hash of that block.
     pub block_hash: [u8; 32],
-    /// Pinned identity of the adoption record, `AdoptionRecordV1::id`.
-    pub adoption_record: Option<[u8; 32]>,
-}
-fn upgrade_checkpoint_digest(field: &str, value: &str) -> core::result::Result<[u8; 32], String> {
-    let mut bytes = [0_u8; 32];
-    hex::decode_to_slice(value.trim(), &mut bytes).map_err(|error| {
-        format!("snapshot.upgrade_checkpoint.{field} must be 64 hex digits: {error}")
-    })?;
-    Ok(bytes)
 }
 impl SnapshotUpgradeCheckpoint {
     /// The configured checkpoint, or `None` when this network has none.
     ///
     /// # Errors
-    /// Only one of `height` and `block_hash` is set, `adoption_record` is set without them, the
-    /// height is below 2 (genesis is always re-executed), a hash is not 64 hex digits, or the
-    /// adoption record is zero.
+    /// Only one of `height` and `block_hash` is set, the height is below 2 (genesis is always
+    /// re-executed), or the hash is not 64 hex digits.
     pub fn checkpoint(&self) -> core::result::Result<Option<UpgradeCheckpoint>, String> {
         let (height, block_hash) = match (self.height, self.block_hash.as_deref()) {
-            (None, None) if self.adoption_record.is_none() => return Ok(None),
+            (None, None) => return Ok(None),
             (Some(height), Some(block_hash)) => (height, block_hash),
             _ => {
                 return Err(
@@ -12117,45 +12141,36 @@ impl SnapshotUpgradeCheckpoint {
         if height < 2 {
             return Err("snapshot.upgrade_checkpoint.height must be at least 2".to_owned());
         }
-        let block_hash = upgrade_checkpoint_digest("block_hash", block_hash)?;
-        let adoption_record = self
-            .adoption_record
-            .as_deref()
-            .map(|value| upgrade_checkpoint_digest("adoption_record", value))
-            .transpose()?;
-        if adoption_record == Some([0; 32]) {
-            return Err("snapshot.upgrade_checkpoint.adoption_record must not be zero".to_owned());
-        }
+        let mut bytes = [0_u8; 32];
+        hex::decode_to_slice(block_hash.trim(), &mut bytes).map_err(|error| {
+            format!("snapshot.upgrade_checkpoint.block_hash must be 64 hex digits: {error}")
+        })?;
         Ok(Some(UpgradeCheckpoint {
             height,
-            block_hash,
-            adoption_record,
+            block_hash: bytes,
         }))
     }
-    /// The configured checkpoint under the pin rule of `network`.
+    /// The configured checkpoint of `network`.
     ///
-    /// The original Taira network adopted by node configuration alone, so it has no approved
-    /// record to pin. Any other network adopts only the record its operators pinned.
+    /// Only the original Taira network adopted the foundation over a predecessor's history.
+    /// Every other network starts from its own genesis and has no checkpoint.
     ///
     /// # Errors
-    /// [`Self::checkpoint`] fails, the pin is set on Taira, or it is missing elsewhere.
+    /// [`Self::checkpoint`] fails, or another network configures a checkpoint.
     pub fn checkpoint_for(
         &self,
         network: &NetworkId,
     ) -> core::result::Result<Option<UpgradeCheckpoint>, String> {
         let checkpoint = self.checkpoint()?;
-        let taira =
-            *network.as_bytes() == iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1;
-        match checkpoint {
-            Some(checkpoint) if taira && checkpoint.adoption_record.is_some() => Err(
-                "snapshot.upgrade_checkpoint.adoption_record must be absent on Taira".to_owned(),
-            ),
-            Some(checkpoint) if !taira && checkpoint.adoption_record.is_none() => Err(
-                "snapshot.upgrade_checkpoint needs adoption_record, the identity of the approved adoption record"
+        if checkpoint.is_some()
+            && *network.as_bytes() != iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1
+        {
+            return Err(
+                "snapshot.upgrade_checkpoint must be absent: only the original Taira network has one"
                     .to_owned(),
-            ),
-            _ => Ok(checkpoint),
+            );
         }
+        Ok(checkpoint)
     }
 }
 #[cfg(test)]
@@ -12168,14 +12183,6 @@ mod upgrade_checkpoint_tests {
         SnapshotUpgradeCheckpoint {
             height,
             block_hash: block_hash.map(str::to_owned),
-            adoption_record: None,
-        }
-    }
-
-    fn pinned(record: &str) -> SnapshotUpgradeCheckpoint {
-        SnapshotUpgradeCheckpoint {
-            adoption_record: Some(record.to_owned()),
-            ..checkpoint(Some(5518), Some(HASH))
         }
     }
 
@@ -12192,42 +12199,6 @@ mod upgrade_checkpoint_tests {
             .expect("configured");
         assert_eq!(parsed.height, 5518);
         assert_eq!(hex::encode(parsed.block_hash), HASH);
-        assert_eq!(parsed.adoption_record, None);
-        let parsed = pinned(&"ab".repeat(32))
-            .checkpoint()
-            .expect("valid pinned checkpoint")
-            .expect("configured");
-        assert_eq!(parsed.adoption_record, Some([0xAB; 32]));
-    }
-
-    #[test]
-    fn malformed_adoption_record_is_refused() {
-        for record in ["", "zz", &HASH[2..], &format!("{HASH}00")] {
-            let error = pinned(record).checkpoint().unwrap_err();
-            assert!(
-                error.contains("adoption_record must be 64 hex digits"),
-                "{record}: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn zero_adoption_record_is_refused() {
-        let error = pinned(&"00".repeat(32)).checkpoint().unwrap_err();
-        assert!(error.contains("must not be zero"), "{error}");
-    }
-
-    #[test]
-    fn adoption_record_needs_the_checkpoint_it_pins() {
-        for (height, block_hash) in [(None, None), (Some(5518), None), (None, Some(HASH))] {
-            let error = SnapshotUpgradeCheckpoint {
-                adoption_record: Some(HASH.to_owned()),
-                ..checkpoint(height, block_hash)
-            }
-            .checkpoint()
-            .unwrap_err();
-            assert!(error.contains("both height and block_hash"), "{error}");
-        }
     }
 
     #[test]
@@ -13619,7 +13590,7 @@ pub struct Torii {
     /// Maximum proof request payload size (bytes).
     #[config(default = "defaults::torii::PROOF_MAX_BODY_BYTES")]
     pub proof_max_body_bytes: Bytes,
-    /// Maximum proof-bearing request bodies buffered concurrently before handler admission.
+    /// Maximum authenticated proof-bearing requests in work at once.
     #[config(default = "defaults::torii::PROOF_BODY_MAX_INFLIGHT")]
     pub proof_body_max_inflight: NonZeroUsize,
     /// Absolute deadline for reading one admitted proof-bearing request body (milliseconds).
@@ -19218,7 +19189,7 @@ pub struct IsoCurrencyMinorUnit {
 /// User-level bounds of Torii's isolated anonymous-ballot ingress.
 #[derive(Debug, ReadConfig, Clone, Copy)]
 pub struct AnonymousBallotIngress {
-    /// Maximum number of concurrent ingress jobs (body read, decode, admission, proof).
+    /// Maximum number of concurrent ingress jobs (decode, admission, proof).
     #[config(default = "defaults::torii::ANONYMOUS_BALLOT_INGRESS_MAX_CONCURRENT_COMPUTE_JOBS")]
     pub max_concurrent_compute_jobs: NonZeroUsize,
     /// Largest accepted submission body in bytes; at most one canonical envelope frame.
