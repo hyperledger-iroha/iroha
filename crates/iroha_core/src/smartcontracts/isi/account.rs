@@ -211,6 +211,19 @@ pub mod isi {
                 key,
                 value,
             } = self;
+            if key.as_ref() == crate::governance::application_poll::ENROLL
+                && crate::governance::application_poll::selected(&state_transaction.world)
+            {
+                let registration = value.try_into_any_norito::<String>().map_err(|_| {
+                    Error::InvariantViolation("expected hexadecimal application enrollment".into())
+                })?;
+                return crate::governance::application_poll::enroll(
+                    state_transaction,
+                    authority,
+                    &account_id,
+                    &registration,
+                );
+            }
             if key.as_ref() == iroha_data_model::validation_fee::RETAIL_FEE_ENROLLMENT_METADATA_KEY
             {
                 if value.try_into_any_norito::<bool>().ok() != Some(true) {

@@ -10,7 +10,9 @@ use primitives::{
 };
 use rayon::prelude::*;
 
-use super::{Circuit, F, GROUP_BITS, GROUPS, LOCAL, STRIDE, State, circuit::BITS, decode, encode};
+use super::{
+    Circuit, F, GROUP_BITS, GROUPS, LOCAL, STRIDE, State, circuit::BITS, column, decode, encode,
+};
 
 const SLOT_LOG: usize = STRIDE.ilog2() as usize;
 
@@ -25,7 +27,7 @@ fn subset(weights: &[F]) -> [F; 256] {
 /// Evaluate every slot bit at the vote point. Eight votes at a time are
 /// transposed, then a subset lookup accumulates their field weights. This
 /// uses the pinned SIMD kernels where available and a portable fallback.
-fn at_blocks(states: &[State], eq: &[F]) -> Vec<F> {
+fn at_blocks(states: &[State], eq: &[F], padding: State) -> Vec<F> {
     let count = eq.len();
     debug_assert_eq!(states.len(), count * STRIDE);
     let tables: Vec<_> = eq[..count].chunks(8).map(subset).collect();
@@ -33,9 +35,16 @@ fn at_blocks(states: &[State], eq: &[F]) -> Vec<F> {
     out.par_chunks_exact_mut(BITS)
         .enumerate()
         .for_each(|(slot, dst)| {
+            let mut skipped = F::ZERO;
             for (group, table) in tables.iter().enumerate() {
                 let first = group * 8;
                 let votes = (count - first).min(8);
+                // Most shared path suffixes are entire groups of padding.
+                // Accumulate their common state once, including Keccak(0).
+                if (0..votes).all(|v| states[slot * count + first + v] == padding) {
+                    skipped += table[(1 << votes) - 1];
+                    continue;
+                }
                 for (lane, target) in dst.as_chunks_mut::<64>().0.iter_mut().enumerate() {
                     let mut bytes = [0; 64];
                     for (v, word) in bytes
@@ -45,12 +54,23 @@ fn at_blocks(states: &[State], eq: &[F]) -> Vec<F> {
                         .take(votes)
                         .enumerate()
                     {
-                        *word = states[(first + v) * STRIDE + slot][lane].to_le_bytes();
+                        *word = states[slot * count + first + v][lane].to_le_bytes();
+                    }
+                    if bytes == [0; 64] {
+                        continue;
                     }
                     let mut indices = [0; 64];
                     bit_transpose_64bytes(&bytes, &mut indices);
                     for (value, mask) in target.iter_mut().zip(indices) {
                         *value += table[mask as usize];
+                    }
+                }
+            }
+            if skipped != F::ZERO {
+                for (lane, mut word) in padding.into_iter().enumerate() {
+                    while word != 0 {
+                        dst[64 * lane + word.trailing_zeros() as usize] += skipped;
+                        word &= word - 1;
                     }
                 }
             }
@@ -95,15 +115,19 @@ pub(super) fn prove(
     let (blocks, high) = votes.split_at(votes.len() - GROUP_BITS);
     let eq = eq_table_serial(blocks);
     let groups = eq_table_serial(high);
-    let mut bits = [at_blocks(x, &eq), at_blocks(y, &eq)];
+    let mut padding = [0; 25];
+    primitives::hash::keccak_f(&mut padding);
+    let mut bits = [at_blocks(x, &eq, [0; 25]), at_blocks(y, &eq, padding)];
     // The vote point's high coordinates weight each local copy of the
     // circuit. No bit claim is made on the tail or the virtual fourth copy.
     let mut weights = circuit.weights(mix, None).map(|local| {
         let mut weights = vec![F::ZERO; STRIDE * BITS];
         for (i, &weight) in groups[..GROUPS].iter().enumerate() {
-            let chunk = &mut weights[i * LOCAL * BITS..][..LOCAL * BITS];
-            for (dest, &term) in chunk.iter_mut().zip(&local) {
-                *dest = weight * term;
+            for (row, terms) in local.as_chunks::<BITS>().0.iter().enumerate() {
+                let chunk = &mut weights[column(i, row) * BITS..][..BITS];
+                for (dest, &term) in chunk.iter_mut().zip(terms) {
+                    *dest = weight * term;
+                }
             }
         }
         weights
@@ -120,7 +144,7 @@ pub(super) fn prove(
         }
     }
     instance.reverse();
-    instance.extend_from_slice(blocks);
+    let instance = [blocks, &instance].concat();
     let [mut block_weights, weights] = weights;
     let input = dot(&block_weights, &bits[0]);
     let value = dot(&weights, &bits[1]);
@@ -161,13 +185,13 @@ pub(super) fn verify(
     let groups = eq_table_serial(high);
     let slots = eq_table_serial(&instance);
     let mut local = [F::ZERO; LOCAL];
-    for (chunk, &weight) in slots.as_chunks::<LOCAL>().0.iter().zip(&groups[..GROUPS]) {
-        for (dest, &term) in local.iter_mut().zip(chunk) {
-            *dest += weight * term;
+    for (i, &weight) in groups[..GROUPS].iter().enumerate() {
+        for (row, dest) in local.iter_mut().enumerate() {
+            *dest += weight * slots[column(i, row)];
         }
     }
     let [wx, wy] = circuit.weights(mix, Some(&local));
-    instance.extend_from_slice(blocks);
+    let instance = [blocks, &instance].concat();
     Ok((
         instance.into_iter().map(encode).collect(),
         wx.into_iter().map(encode).collect(),
@@ -175,4 +199,35 @@ pub(super) fn verify(
         wy.into_iter().map(encode).collect(),
         output,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn padding_groups_have_the_exact_bit_evaluations() {
+        let mut padding = [0; 25];
+        primitives::hash::keccak_f(&mut padding);
+        for count in [2, 16] {
+            let eq = (1..=count)
+                .map(|i| F::new(i as u64, 3, 5))
+                .collect::<Vec<_>>();
+            let mut states = vec![padding; count * STRIDE];
+            states[3 * count + 1][19] ^= 0x101;
+            states[7 * count + 1] = [0; 25];
+            let bits = at_blocks(&states, &eq, padding);
+            for row in [0, 3, 7] {
+                for bit in 0..BITS {
+                    let mut expected = F::ZERO;
+                    for (i, &w) in eq.iter().enumerate() {
+                        if states[row * count + i][bit / 64] >> (bit % 64) & 1 != 0 {
+                            expected += w;
+                        }
+                    }
+                    assert_eq!(bits[row * BITS + bit], expected);
+                }
+            }
+        }
+    }
 }

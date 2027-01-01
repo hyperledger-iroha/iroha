@@ -95,6 +95,7 @@ pub use decode_attempt::{classify_decode_attempt, decode_nested_attempt};
 mod byte_sequence;
 #[doc(hidden)]
 pub use byte_sequence::{decode_byte_element_sequence_into, inspect_framed_byte_elements};
+mod scalar_sequence;
 mod sequence_length;
 pub use sequence_length::SequencePayloadLength;
 mod payload_ref;
@@ -2370,7 +2371,16 @@ fn invalid_enum_tag() -> Error {
 /// Write a sequence count: a fixed `u64` in minor-0 layouts, a varint in the
 /// dense layout.
 pub fn write_seq_len<W: Write>(writer: &mut W, value: u64) -> std::io::Result<()> {
-    if dense_layout_active() {
+    write_seq_len_with_flags(writer, value, effective_layout_flags())
+}
+
+#[inline]
+fn write_seq_len_with_flags<W: Write>(
+    writer: &mut W,
+    value: u64,
+    flags: u8,
+) -> std::io::Result<()> {
+    if is_dense_layout_code(flags) {
         return write_varint_len(writer, value);
     }
     writer.write_all(&value.to_le_bytes())
@@ -2712,8 +2722,8 @@ fn write_byte_slice(
 
 /// Longest record field whose length and enclosing length are one-byte varints.
 const BYTE_RECORD_MAX_LEN: usize = 126;
-/// Bytes of framed records or scalar elements gathered before each write.
-const FRAMED_ELEMENT_BLOCK: usize = 2048;
+/// Bytes of framed records gathered before each write.
+const BYTE_RECORD_BLOCK: usize = 2048;
 
 /// Emit `[len = N + 1][len = N][N raw bytes]` elements in blocks.
 ///
@@ -2729,7 +2739,7 @@ where
     I: Iterator,
     I::Item: std::borrow::Borrow<T>,
 {
-    let mut block = [0_u8; FRAMED_ELEMENT_BLOCK];
+    let mut block = [0_u8; BYTE_RECORD_BLOCK];
     let mut used = 0;
     for item in items {
         count.accept()?;
@@ -2819,8 +2829,8 @@ where
 /// Write an element sequence held in one slice.
 ///
 /// The bytes, errors and charges are those of [`write_element_sequence`] over
-/// `items.iter()`. Dense byte elements are written directly from the slice. Fixed-width
-/// primitives can share a block of framed elements in an unmetered buffer.
+/// `items.iter()`. Dense byte elements are written directly from the slice. Unmetered
+/// buffers and streams can batch length-prefixed, fixed-width scalar elements.
 ///
 /// # Errors
 /// Returns serialization errors or a changed second-pass length. Discard the incomplete
@@ -2830,58 +2840,27 @@ pub fn write_element_slice<T>(writer: &mut Encoder<'_>, items: &[T]) -> Result<(
 where
     T: SerializePayload,
 {
-    if let Some(bytes) = T::__norito_byte_elements(items) {
-        return write_byte_slice(writer, bytes, SequenceShape::Elements);
-    }
-    T::__norito_write_framed_slice(writer, items)
+    write_sequence_slice(writer, items, SequenceShape::Elements)
 }
 
-/// The entire payload of an LE primitive is its fixed-width bit pattern.
-/// No scalar enters a value depth guard or needs a replay slot for its length.
-fn write_scalar_slice<T: SerializePayload + Copy, const N: usize>(
+#[inline]
+fn write_sequence_slice<T: SerializePayload>(
     writer: &mut Encoder<'_>,
     items: &[T],
-    to_le_bytes: impl Fn(T) -> [u8; N],
+    shape: SequenceShape,
 ) -> Result<(), Error> {
-    // Keep each charged visit and each comparison against a declared child length.
-    if items.len() < 2
-        || encode_work::thread_accounting_active()
-        || decode_limits_active()
-        || writer.compares_in_place()
-    {
+    if let Some(bytes) = T::__norito_byte_elements(items) {
+        return write_byte_slice(writer, bytes, shape);
+    }
+    if let Some(result) = T::__norito_write_scalar_slice(items, writer, shape.has_count()) {
+        return result;
+    }
+    if shape.has_count() {
         return write_element_sequence::<T, _>(writer, items.iter());
     }
-    write_entry_count(writer, items.len())?;
     let flags = effective_layout_flags();
-    validate_layout_code(flags)?;
-    if writer.in_place_frame_bytes().is_none() {
-        // A combined write could hit an enclosing length bound before an earlier
-        // I/O error. Keep the original two writes, skipping only the measurement.
-        for item in items {
-            write_len_with_flags(writer, N as u64, flags)?;
-            // Preserve immutable streams' delegation to the sink's write_all.
-            if !writer.write_measured_immutable_child(item, N)? {
-                write_counted_payload(item, writer, N)?;
-            }
-        }
-        return Ok(());
-    }
-    let stride = len_prefix_len_with_flags(N, flags) + N;
-    let mut block = [0_u8; FRAMED_ELEMENT_BLOCK];
-    for run in items.chunks(block.len() / stride) {
-        let framed = &mut block[..run.len() * stride];
-        for (element, &item) in framed.chunks_exact_mut(stride).zip(run) {
-            // N <= 16. The fixed prefix has the same first byte, then zero padding.
-            element[0] = N as u8;
-            // A fixed-size store avoids a variable-length copy for every scalar.
-            *element
-                .last_chunk_mut::<N>()
-                .ok_or_else(|| Error::LengthMismatch)? = to_le_bytes(item);
-        }
-        writer.write_all(framed)?;
-    }
-    if compact_len_enabled_for_flags(flags) {
-        note_compact_len_emitted();
+    for item in items {
+        write_framed_payload(writer, item, LengthPrefix::Layout(flags))?;
     }
     Ok(())
 }
@@ -3363,6 +3342,26 @@ where
     Ok((out, used))
 }
 
+#[inline]
+fn decode_typed_sequence<T>(
+    bytes: &[u8],
+    encoding: SequenceEncoding,
+) -> Result<(Vec<T>, usize), Error>
+where
+    T: for<'de> DeserializePayload<'de> + SerializePayload,
+{
+    // Byte hooks and tracing keep their own readers.
+    type Reader<T> = fn(&[u8], usize) -> Result<(Vec<T>, usize), Error>;
+    let scalar = const { scalar_sequence::select::<T, Reader<T>>(scalar_sequence::decode) };
+    if let Some((width, decode)) = scalar
+        && matches!(encoding, SequenceEncoding::Fields)
+        && !crate::debug_trace_enabled()
+    {
+        return decode(bytes, width);
+    }
+    decode_sequence_values(bytes, encoding)
+}
+
 /// Decode an element sequence from the front of `bytes`.
 ///
 /// Byte elements have individual length prefixes in minor 0 and are raw in
@@ -3383,7 +3382,7 @@ where
     } else {
         SequenceEncoding::FramedBytes
     };
-    decode_sequence_values(bytes, encoding)
+    decode_typed_sequence(bytes, encoding)
 }
 
 type ArrayDecoder<T, const N: usize> = fn(&[u8]) -> Result<([T; N], usize), Error>;
@@ -3444,7 +3443,7 @@ where
     } else {
         SequenceEncoding::Fields
     };
-    decode_sequence_values(bytes, encoding)
+    decode_typed_sequence(bytes, encoding)
 }
 impl SequenceHeader<'_> {
     fn decode_elements<T>(
@@ -4471,6 +4470,20 @@ pub trait SerializePayload {
         let _ = values;
         None
     }
+    /// Codec-internal batch writer for built-in scalars with a fixed wire width.
+    /// Other types retain the default so each element runs its own serializer.
+    #[doc(hidden)]
+    #[inline]
+    fn __norito_write_scalar_slice(
+        _values: &[Self],
+        _writer: &mut Encoder<'_>,
+        _with_count: bool,
+    ) -> Option<Result<(), Error>>
+    where
+        Self: Sized,
+    {
+        None
+    }
     /// Codec-internal view of a record whose only encoded field is a `[u8; N]`.
     ///
     /// Generated implementations return it for exactly those records, whose complete payload is
@@ -4483,16 +4496,6 @@ pub trait SerializePayload {
         Self: Sized,
     {
         None
-    }
-    /// Codec-internal framing after excluding raw byte slices. Only primitives
-    /// defined by `impl_le_scalar!` specialize the element writer.
-    #[doc(hidden)]
-    #[inline]
-    fn __norito_write_framed_slice(writer: &mut Encoder<'_>, items: &[Self]) -> Result<(), Error>
-    where
-        Self: Sized,
-    {
-        write_element_sequence::<Self, _>(writer, items.iter())
     }
 }
 /// The only encoded field of a record, a `[u8; N]`.
@@ -4528,15 +4531,9 @@ pub fn serialize_to_writer_exact<W: Write>(
     writer: &mut W,
     expected_len: usize,
 ) -> Result<(), Error> {
-    let mut exact = ExactLengthWriter::new(writer, expected_len);
-    let result = serialize_to_writer(value, &mut exact);
-    if exact.rejected_write() {
-        return Err(Error::LengthMismatch);
-    }
-    result?;
-    (exact.written_len() == expected_len)
-        .then_some(())
-        .ok_or_else(|| Error::LengthMismatch)
+    // Keep the bound visible to the encoder. Batching scalar fields across it
+    // could report a later length overrun before an earlier destination error.
+    Encoder::new(writer).with_exact_length(expected_len, |encoder| value.serialize(encoder))
 }
 // Call only after this codec path has measured this same value. The public
 // serialize_to_writer_exact seam deliberately always validates actual bytes:
@@ -5081,20 +5078,38 @@ impl<'a> DeserializePayload<'a> for u8 {
     }
 }
 
+// Use the scalar's wire conversion, including checked and pointer-sized types.
+macro_rules! scalar_slice_writer {
+    (|$value:ident| $wire:expr) => {
+        #[inline]
+        fn __norito_write_scalar_slice(
+            values: &[Self],
+            writer: &mut Encoder<'_>,
+            with_count: bool,
+        ) -> Option<Result<(), Error>> {
+            if values.is_empty() || !writer.can_batch_scalars() {
+                return None;
+            }
+            Some(scalar_sequence::encode(
+                values,
+                writer,
+                with_count,
+                |&$value| ($wire).to_le_bytes(),
+            ))
+        }
+    };
+}
+
 // Only fixed-width primitives whose entire bit pattern is the little-endian
 // payload belong here. u8 also implements the byte-sequence hooks above.
 macro_rules! impl_le_scalar {
     ($ty:ty) => {
         impl SerializePayload for $ty {
+            scalar_slice_writer!(|value| value);
+
             fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
                 writer.write_array(&self.to_le_bytes())?;
                 Ok(())
-            }
-            fn __norito_write_framed_slice(
-                writer: &mut Encoder<'_>,
-                items: &[Self],
-            ) -> Result<(), Error> {
-                write_scalar_slice(writer, items, Self::to_le_bytes)
             }
             fn encoded_len_hint(&self) -> Option<usize> {
                 Some(core::mem::size_of::<Self>())
@@ -5145,6 +5160,8 @@ impl_le_scalar!(f64);
 macro_rules! impl_checked_scalar {
     ($ty:ty as $wire:ty, |$value:ident| $to_wire:expr, |$scalar:ident| $from_wire:expr) => {
         impl SerializePayload for $ty {
+            scalar_slice_writer!(|$value| $to_wire);
+
             fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
                 let $value = *self;
                 <$wire as SerializePayload>::serialize(&$to_wire, writer)
@@ -5211,6 +5228,8 @@ fn bool_from_tag(tag: u8) -> Result<bool, Error> {
 }
 
 impl SerializePayload for char {
+    scalar_slice_writer!(|value| value as u32);
+
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
         writer.write_array(&(*self as u32).to_le_bytes())?;
         Ok(())
@@ -5579,14 +5598,7 @@ where
 
 impl<T: SerializePayload, const N: usize> SerializePayload for [T; N] {
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        if let Some(bytes) = T::__norito_byte_elements(self) {
-            return write_byte_slice(writer, bytes, SequenceShape::Array);
-        }
-        let flags = effective_layout_flags();
-        for item in self {
-            write_framed_payload(writer, item, LengthPrefix::Layout(flags))?;
-        }
-        Ok(())
+        write_sequence_slice(writer, self, SequenceShape::Array)
     }
     fn encoded_len_hint(&self) -> Option<usize> {
         sequence_encoded_len(self, SequenceShape::Array, exact_or_hint)
@@ -5675,12 +5687,7 @@ impl SerializePayload for &[u8] {
 
 impl<T: SerializePayload> SerializePayload for Vec<T> {
     fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        // `Vec<u8>` is the raw-byte layout. The hook borrows the bytes through
-        // the type system instead of casting on the strength of a type name.
-        if let Some(bytes) = T::__norito_byte_elements(self) {
-            return bytes.serialize(writer);
-        }
-        T::__norito_write_framed_slice(writer, self)
+        write_sequence_slice(writer, self, SequenceShape::Vector)
     }
     fn encoded_len_hint(&self) -> Option<usize> {
         sequence_encoded_len(self, SequenceShape::Vector, exact_or_hint)

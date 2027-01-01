@@ -134,6 +134,25 @@ fn json_depth_refusal_preserves_the_actual_attempt_owner() {
 }
 
 #[test]
+fn native_value_checks_late_peak_before_allocating_or_refilling_counts() {
+    let input = format!(
+        r#"[{}{{"a":[1,2,{{"b":true}}]}}]"#,
+        "[],".repeat(preflight::COUNT_SLOTS)
+    );
+    // The final boolean needs four levels beyond the root. A depth
+    // refusal must precede even the first array or parser-frame charge.
+    let (result, usage) =
+        crate::core::with_decode_limits_measured(DecodeLimits::new(256, 16, 256, 0, 3), || {
+            parse_value(&input)
+        });
+    assert_depth_refusal(result.unwrap_err(), 4, 3);
+    assert_eq!(usage.total_elements(), 0);
+    assert_eq!(usage.total_allocated_bytes(), 0);
+    let value = with_decode_limits_scope(depth_limit(4), || parse_value(&input)).unwrap();
+    assert_eq!(to_json(&value).unwrap(), input);
+}
+
+#[test]
 fn borrowed_and_skipped_values_check_the_peak_before_advancing_the_cursor() {
     let input = "  [[7]], 0";
     for mode in 0..3 {

@@ -173,12 +173,12 @@ fn packed_blocks_preserve_ordinals_and_cut_requested_shapes_fourfold() {
         });
         assert_eq!(dim.n() * 4, count.next_power_of_two() * 512);
         let mut seen = vec![false; dim.n()];
-        for v in 0..count {
-            let offset = position(v, dim.n_blocks());
-            assert!(offset % STRIDE + LOCAL <= STRIDE);
-            for flag in &mut seen[offset..offset + LOCAL] {
-                assert!(!*flag);
-                *flag = true;
+        for v in 0..GROUPS * dim.n_blocks() {
+            for row in 0..LOCAL {
+                let offset = position(v, dim.n_blocks(), row);
+                assert_eq!(offset % dim.n_blocks(), v % dim.n_blocks());
+                assert!(!seen[offset]);
+                seen[offset] = true;
             }
         }
     }
@@ -193,8 +193,9 @@ fn padded_and_virtual_groups_bind_a_non_power_of_two_batch() {
     let dim = shape(&statement);
     let trace = pack(&states, dim);
     for (v, vote) in states.as_chunks::<LOCAL>().0.iter().enumerate() {
-        let offset = position(v, dim.n_blocks());
-        assert_eq!(&trace[offset..offset + LOCAL], vote);
+        for (row, state) in vote.iter().enumerate() {
+            assert_eq!(&trace[position(v, dim.n_blocks(), row)], state);
+        }
     }
     let bytes = prove_states(&statement, &states).unwrap();
     assert!(Proof { bytes }.verify(&statement));

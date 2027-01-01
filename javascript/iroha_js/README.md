@@ -1898,6 +1898,7 @@ import {
   createConnectSessionPreview,
   registerConnectSession,
   resolveConnectLaunchUri,
+  resolveConnectQrUri,
   openConnectWebSocket,
 } from "@iroha/iroha-js/connect-browser";
 import { NetworkId } from "@iroha/iroha-js/browser";
@@ -1915,6 +1916,9 @@ const session = await registerConnectSession("https://taira.sora.org", preview, 
 const walletUri = resolveConnectLaunchUri("wallet", preview, session);
 // Launch IrohaConnect with the canonical one-time wallet URI from Torii.
 window.location.href = walletUri;
+// For a wallet on another device, draw this shorter link as a QR code instead. It leaves out `app_pk`,
+// which the wallet takes from the Open frame and checks against `sid`.
+const qrUri = resolveConnectQrUri(session);
 
 const socket = openConnectWebSocket(
   "https://taira.sora.org",

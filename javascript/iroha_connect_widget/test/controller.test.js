@@ -40,6 +40,7 @@ test("connect walks preparing, awaiting and connected with the SDK's exact input
   const state = controller.state;
   assert.equal(state.walletUri, "iroha://connect?sid=sid-1&role=wallet&token=wallet-1&relay=relay-1");
   assert.equal(state.launchUri, "irohaconnect://connect?sid=sid-1&role=wallet&token=wallet-1&relay=relay-1");
+  assert.equal(state.qrUri, "iroha://connect?sid=sid-1&role=wallet&token=wallet-1&relay=relay-1&v=2");
   assert.equal(state.sid, "sid-1");
   assert.equal(state.toriiUrl, TORII);
 

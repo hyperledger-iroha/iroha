@@ -6,7 +6,7 @@ mod circuit;
 mod slots;
 mod votes;
 
-use super::{GROUP_BITS, GROUPS, LOCAL, STRIDE, position};
+use super::{GROUP_BITS, GROUPS, LOCAL, STRIDE, column, position};
 use circuit::{CHALLENGES, Circuit, MIX_LOG};
 use fastpq_prover::XmssRelation;
 use fastpq_xmss_kernel::{E, Transcript, VerifierError, WiringClaims};

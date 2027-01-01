@@ -1,4 +1,4 @@
-//! The `Value` decoder's container counts against the decoder it replaced.
+//! The `Value` decoder's container counts against an uncached lexical scan.
 //!
 //! The earlier decoder scanned a subtree again each time its window of counts ran
 //! out. Skipping repeated scans must not change a value, an error, the cursor or
@@ -8,9 +8,9 @@ use super::{preflight::PREFIX_BYTES_SCANNED, *};
 use crate::core::{DecodeLimits, DecodeResourceError, with_decode_limits_measured};
 use std::fmt::Write as _;
 
-/// The decoder before counts were kept across scans, unchanged except for the
-/// arguments of `preflight_value`.
-mod original {
+/// Reference counts from a fresh lexical scan at every refill. Use the same
+/// parser walk so only the count source changes between the two runs.
+mod reference {
     use super::*;
 
     struct ContainerCounts {
@@ -20,7 +20,7 @@ mod original {
 
     impl ContainerCounts {
         fn scan(&mut self, p: &mut Parser<'_>) -> Result<JsonPreflightProfile, Error> {
-            let (profile, _) = p.preflight_value(1, &mut self.slots, &mut [])?;
+            let profile = p.preflight_value(1, &mut self.slots)?.profile;
             self.unread = 0..self.slots.len().min(profile.arrays() + profile.objects());
             Ok(profile)
         }
@@ -38,104 +38,18 @@ mod original {
     }
 
     pub(super) fn parse_value_container(p: &mut Parser<'_>) -> Result<Value, Error> {
-        use std::collections::btree_map::Entry;
-
         let mut counts = ContainerCounts {
             slots: [0; preflight::COUNT_SLOTS],
             unread: 0..0,
         };
         let profile = counts.scan(p)?;
-        let frame_capacity = profile.max_nesting_depth().saturating_sub(1);
-        let mut state = ValueParseState::with_frame_capacity(frame_capacity)?;
-        let mut next_depth = 1;
-        'parse: loop {
-            ensure_json_value_depth(next_depth)?;
-            p.skip_ws();
-            state.completed = match p.peek() {
-                Some(b'[') => {
-                    let entries = counts.next_entries(p)?;
-                    let values = try_decode_vec_with_capacity(entries)?;
-                    p.bump();
-                    if p.try_consume_char(b']')? {
-                        Value::Array(values)
-                    } else {
-                        let child_depth = next_depth.saturating_add(1);
-                        state.frames.push(ValueParseFrame::Array {
-                            values,
-                            child_depth,
-                        });
-                        next_depth = child_depth;
-                        continue 'parse;
-                    }
-                }
-                Some(b'{') => {
-                    let entries = counts.next_entries(p)?;
-                    crate::core::reserve_decode_btree_allocation::<String, Value>(entries)
-                        .map_err(Error::from_decode_resource)?;
-                    p.bump();
-                    if p.try_consume_char(b'}')? {
-                        Value::Object(Map::new())
-                    } else {
-                        let key = p.parse_object_key()?;
-                        let child_depth = next_depth.saturating_add(1);
-                        state.frames.push(ValueParseFrame::Object {
-                            values: Map::new(),
-                            key,
-                            child_depth,
-                        });
-                        next_depth = child_depth;
-                        continue 'parse;
-                    }
-                }
-                _ => p.parse_scalar_value()?,
-            };
-            loop {
-                let Some(frame) = state.frames.last_mut() else {
-                    return Ok(state.completed.take());
-                };
-                match frame {
-                    ValueParseFrame::Array {
-                        values,
-                        child_depth,
-                    } => {
-                        values.push(state.completed.take());
-                        if p.consume_separator_or_end(b']')? {
-                            next_depth = *child_depth;
-                            continue 'parse;
-                        }
-                    }
-                    ValueParseFrame::Object {
-                        values,
-                        key,
-                        child_depth,
-                    } => {
-                        match values.entry(std::mem::take(key)) {
-                            Entry::Vacant(slot) => {
-                                slot.insert(state.completed.take());
-                            }
-                            Entry::Occupied(slot) => {
-                                let (name, previous) = slot.remove_entry();
-                                drop_json_value_iteratively(previous);
-                                return Err(Error::duplicate_field(name));
-                            }
-                        }
-                        if p.consume_separator_or_end(b'}')? {
-                            *key = p.parse_object_key()?;
-                            next_depth = *child_depth;
-                            continue 'parse;
-                        }
-                    }
-                }
-                let frame = state.frames.pop().expect("completed JSON container");
-                state.completed = frame.finish();
-            }
-        }
+        parse_preflighted_container(p, profile, |p, _| counts.next_entries(p))
     }
 }
 
 type Decode = fn(&mut Parser<'_>) -> Result<Value, Error>;
 
-const DECODERS: [Decode; 2] = [parse_value_container, original::parse_value_container];
+const DECODERS: [Decode; 2] = [parse_value_container, reference::parse_value_container];
 
 /// Everything a caller can observe of one decode attempt.
 #[derive(Debug, PartialEq)]
@@ -175,7 +89,7 @@ fn compare(source: &str, limits: DecodeLimits) -> Outcome {
     current
 }
 
-/// Bytes scanned by the current and by the original decoder, with no active budget.
+/// Bytes scanned with cached and reference counts, with no active budget.
 fn bytes_scanned(source: &str) -> [usize; 2] {
     let [(current, scanned), (original, rescanned)] =
         DECODERS.map(|decode| attempt(source, decode));

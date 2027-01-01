@@ -54,20 +54,13 @@ pub fn drop_json_value_iteratively(mut pending: Value) {
 }
 
 pub(super) enum ValueParseFrame {
-    Array {
-        values: Vec<Value>,
-        child_depth: usize,
-    },
-    Object {
-        values: Map,
-        key: String,
-        child_depth: usize,
-    },
+    Array(Vec<Value>),
+    Object { values: Map, key: String },
 }
 impl ValueParseFrame {
     pub(super) fn finish(self) -> Value {
         match self {
-            Self::Array { values, .. } => Value::Array(values),
+            Self::Array(values) => Value::Array(values),
             Self::Object { values, .. } => Value::Object(values),
         }
     }

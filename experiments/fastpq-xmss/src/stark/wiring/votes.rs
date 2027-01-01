@@ -2,7 +2,7 @@
 //! weight. Shared-path equations must cancel across votes, so they carry
 //! only the real-vote selector. Both selectors exclude the padded suffix.
 
-use super::{Circuit, F, GROUPS, STRIDE, State, decode, position};
+use super::{Circuit, F, GROUPS, LOCAL, STRIDE, State, decode, position};
 use fastpq_xmss_kernel::{Transcript, VerifierError};
 use fiat_shamir_prover::ProverState;
 use primitives::{
@@ -58,8 +58,10 @@ fn rows(circuit: &Circuit, alpha: &[F], count: usize, x: &[State], y: &[State]) 
             // Real padding is still committed and has Keccak(0) output.
             // The fourth group has no physical slots and projects to zero.
             let mut p = if v < GROUPS * blocks {
-                let start = position(v, blocks);
-                circuit.project([&x[start..], &y[start..]])
+                let gather = |states: &[State]| -> [State; LOCAL] {
+                    std::array::from_fn(|row| states[position(v, blocks, row)])
+                };
+                circuit.project([&gather(x), &gather(y)])
             } else {
                 vec![F::ZERO; circuit.width]
             };

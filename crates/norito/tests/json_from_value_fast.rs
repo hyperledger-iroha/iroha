@@ -156,6 +156,36 @@ mod resource_budget {
     }
 
     #[test]
+    fn scalar_text_is_charged_before_the_typed_parser_runs() {
+        for (value, text) in [
+            (Value::Null, "null"),
+            (Value::Bool(false), "false"),
+            (
+                Value::from(u128::MAX),
+                "340282366920938463463374607431768211455",
+            ),
+            (Value::from(1.25e20), "1.25e+20"),
+        ] {
+            let expected = json::from_str::<i64>(text).unwrap_err();
+            for consuming in [false, true] {
+                let (result, usage) = convert::<i64>(&value, limits(0, 0, text.len()), consuming);
+                assert_eq!(result.unwrap_err().to_string(), expected.to_string());
+                assert_eq!(usage.total_allocated_bytes(), text.len());
+                let short = text.len() - 1;
+                let (result, usage) = convert::<i64>(&value, limits(0, 0, short), consuming);
+                assert_resource(
+                    result,
+                    DecodeResourceError::TotalAllocationExceeded {
+                        attempted: text.len() as u64,
+                        limit: short as u64,
+                    },
+                );
+                assert_eq!(usage.total_allocated_bytes(), 0);
+            }
+        }
+    }
+
+    #[test]
     fn integer_conversions_keep_their_original_scratch_charges() {
         use std::num::{NonZeroU16, NonZeroU32};
 
@@ -362,6 +392,69 @@ mod resource_budget {
             &Some(Box::new(expected)),
             storage + size_of::<Vec<Vec<u64>>>(),
         );
+    }
+
+    #[test]
+    fn native_copy_admits_depth_before_owners_and_preserves_late_refusals() {
+        let depth = json::MAX_JSON_VALUE_NESTING_DEPTH - 1;
+        let mut input = Value::from("leaf");
+        let mut bytes = "leaf".len();
+        for level in 0..depth {
+            bytes += 1; // One entry in each container.
+            input = if level % 2 == 0 {
+                bytes += size_of::<Value>();
+                Value::Array(vec![input])
+            } else {
+                bytes += owned_btree_allocation_bytes::<String, Value>(1).unwrap() + "key".len();
+                Value::Object(BTreeMap::from([(String::from("key"), input)]))
+            };
+        }
+
+        for consuming in [false, true] {
+            let copy = |field, storage, nesting| {
+                convert::<Value>(
+                    &input,
+                    DecodeLimits::new(1, field, depth, storage, nesting),
+                    consuming,
+                )
+            };
+            let (result, usage) = copy(4, bytes, depth);
+            assert_eq!(result.unwrap(), input);
+            assert_eq!(usage.total_elements(), depth);
+            assert_eq!(usage.total_allocated_bytes(), bytes);
+
+            let (result, usage) = copy(0, 0, depth - 1);
+            assert_resource(
+                result,
+                DecodeResourceError::NestingDepthExceeded {
+                    depth,
+                    limit: depth - 1,
+                    context: "decode budget",
+                },
+            );
+            assert_eq!(usage, DecodeAllocationUsage::default());
+
+            let (result, usage) = copy(3, bytes, depth);
+            assert_resource(
+                result,
+                DecodeResourceError::FieldLengthExceeded {
+                    length: 4,
+                    limit: 3,
+                },
+            );
+            assert_eq!(usage.total_elements(), depth);
+            assert_eq!(usage.total_allocated_bytes(), bytes - "leaf".len());
+
+            let (result, short_usage) = copy(4, bytes - 1, depth);
+            assert_resource(
+                result,
+                DecodeResourceError::TotalAllocationExceeded {
+                    attempted: u64::try_from(bytes).unwrap(),
+                    limit: u64::try_from(bytes - 1).unwrap(),
+                },
+            );
+            assert_eq!(short_usage, usage);
+        }
     }
 
     #[test]

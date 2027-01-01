@@ -49,8 +49,9 @@ fn assert_matches_walks(decoded: &[DecodedOp], entry_pcs: &[u64]) -> [usize; 3] 
         .collect();
     let program = ProgramReachability::new(decoded, &entrypoints);
     let mut seen = [0; 3];
-    for &entry_pc in entry_pcs {
-        let walked = reachable_syscalls(decoded, entry_pc, "walk");
+    for entrypoint in &entrypoints {
+        let entry_pc = entrypoint.entry_pc;
+        let walked = walk_entrypoint(decoded, &entrypoints, entrypoint);
         match program.reach_from(entry_pc) {
             Some(reached) => {
                 let walked = walked.unwrap_or_else(|error| {
@@ -58,7 +59,7 @@ fn assert_matches_walks(decoded: &[DecodedOp], entry_pcs: &[u64]) -> [usize; 3] 
                 });
                 let another = entry_pcs
                     .iter()
-                    .any(|other| *other != entry_pc && walked.pcs.contains(other));
+                    .any(|other| *other != entry_pc && walked.entrypoint_pcs.contains(other));
                 assert_eq!(reached.syscalls, walked.syscalls, "{entry_pc}: {decoded:?}");
                 assert_eq!(
                     reached.another_entrypoint, another,
@@ -74,6 +75,17 @@ fn assert_matches_walks(decoded: &[DecodedOp], entry_pcs: &[u64]) -> [usize; 3] 
         }
     }
     seen
+}
+
+#[test]
+fn program_and_walk_require_exact_zero_based_instruction_addresses() {
+    let decoded = ops(&[enc::encode_halt(), enc::encode_halt()]);
+    assert_eq!(
+        assert_matches_walks(&decoded, &[0, 1, 4, 8, u64::MAX]),
+        [2, 3, 0]
+    );
+    // A subslice starting at PC 4 cannot redefine the start of the executable.
+    assert_eq!(assert_matches_walks(&decoded[1..], &[4]), [0, 1, 0]);
 }
 
 #[test]
@@ -138,7 +150,7 @@ fn validate_by_walking(
     validate_bytecode_security(decoded, true, profile)?;
     let mut walks = BTreeMap::new();
     for entrypoint in &interface.entrypoints {
-        let reached = reachable_syscalls(decoded, entrypoint.entry_pc, &entrypoint.name)?;
+        let reached = walk_entrypoint(decoded, &interface.entrypoints, entrypoint)?;
         if entrypoint.kind == EntryPointKind::View {
             validate_view_effects(&entrypoint.name, &reached.syscalls)?;
         }
@@ -151,7 +163,11 @@ fn validate_by_walking(
     validate_callable_tables(interface, decoded, &roots, true)?;
     for caller in &interface.entrypoints {
         for target in &interface.entrypoints {
-            if caller.name != target.name && walks[&caller.name].pcs.contains(&target.entry_pc) {
+            if caller.name != target.name
+                && walks[&caller.name]
+                    .entrypoint_pcs
+                    .contains(&target.entry_pc)
+            {
                 return Err(ContractArtifactError::invalid(format!(
                     "entrypoint `{}` reaches distinct entrypoint `{}` at pc {}; raw cross-entrypoint control flow bypasses dispatch authorization",
                     caller.name, target.name, target.entry_pc

@@ -275,6 +275,12 @@ development fixtures. Add `--validator-algorithm ml-dsa` to exercise ML-DSA
 or `--consensus-mode npos --npos-epoch-blocks 8` for short epochs. Operator-signed
 networks use the [Kagami genesis tools](./crates/iroha_kagami/README.md).
 
+For local runtime benchmarks, `--ivm-cache-max-bytes 268435456` sets a 256 MiB
+retained IVM cache limit per peer. The launcher writes the limit under
+`[pipeline]` in each generated validator config before validation. File-based
+validator startup ignores environment overrides. Omit this option to keep
+the generated settings.
+
 To send confirmed test pings to that disposable localnet, set `IROHA_BIN` to
 the printed CLI binary and run `python3 scripts/load_test.py --config <client.toml>`
 with the printed client path. This uses Python 3.11 or later, requires an HTTP

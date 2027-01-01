@@ -5,7 +5,7 @@
 //! for each of them. Here instructions that reach each other share one set of facts,
 //! and a set is completed from the sets after it, so each edge is followed once.
 
-use super::{direct_control_flow_target, is_terminal_contract_abort};
+use super::{direct_control_flow_target, instruction_at_pc, is_terminal_contract_abort};
 use crate::DecodedOp;
 use ivm_abi::{instruction::wide, metadata::EmbeddedEntrypointDescriptor};
 use std::collections::BTreeSet;
@@ -111,11 +111,9 @@ impl<'a> ProgramReachability<'a> {
         self.syscalls.len().div_ceil(64)
     }
 
-    /// Position of the instruction at `pc` in the contiguous decoded stream.
+    /// Resolve roots and successors with the same word boundaries as admission.
     fn position(&self, pc: u64) -> Option<usize> {
-        let first = self.decoded.first()?.pc;
-        let index = usize::try_from(pc.checked_sub(first)? / 4).ok()?;
-        (self.decoded.get(index)?.pc == pc).then_some(index)
+        instruction_at_pc(self.decoded, pc).map(|(index, _)| index)
     }
 
     /// Next instructions of `op` and whether one of its edges has none.

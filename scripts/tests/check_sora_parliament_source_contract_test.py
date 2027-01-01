@@ -5648,6 +5648,7 @@ def test_anonymous_ballot_public_route_baseline_and_entrypoint() -> None:
     ]
     assert [row[1:3] for row in guard.ANONYMOUS_BALLOT_PUBLIC_READS] == [
         ("governance.anonymous_ballot.board.read", "/v1/gov/anonymous-ballots/boards/{scope}"),
+        ("governance.application_poll.read", "/v1/gov/anonymous-ballots/polls/{session}"),
         ("governance.anonymous_ballot.attempt.read",
          "/v1/gov/anonymous-ballots/attempts/{governance_attempt_id}"),
     ]
@@ -5709,6 +5710,14 @@ _BALLOT_GOV = "crates/iroha_torii/src/gov.rs"
      '"/v1/gov/anonymous-ballots/boards/{scope}/{nullifier}",', "route path set changed"),
     (_BALLOT_TORII, "public_get(handler_gov_anonymous_ballot_board_read);",
      "public_post(handler_gov_anonymous_ballot_board_read);", "BOARD_READ mount changed"),
+    (_BALLOT_CATALOG, '"/v1/gov/anonymous-ballots/polls/{session}",',
+     '"/v1/gov/anonymous-ballots/polls/{session}/{account}",', "route path set changed"),
+    (_BALLOT_TORII, "public_get(handler_gov_application_poll_read);",
+     "public_post(handler_gov_application_poll_read);", "POLL_READ mount changed"),
+    (_BALLOT_TORII, "Arc::clone(&app.anonymous_ballot_ingress_inflight)",
+     "Arc::clone(&app.transaction_ingress_compute_inflight)", "application poll must read one committed session"),
+    ("crates/iroha_core/src/governance/application_poll.rs", "hex::encode(seat.1)",
+     "hex::encode(seat.0)", "application poll must project bounded public records"),
     (_BALLOT_GOV, "pub fn handle_gov_anonymous_ballot_board_read(\n    state: &iroha_core::state::State,\n    scope: &str,\n)",
      "pub fn handle_gov_anonymous_ballot_board_read(\n    state: &iroha_core::state::State,\n    scope: &str,\n    nullifier: &str,\n)",
      "takes more than its one public path parameter"),

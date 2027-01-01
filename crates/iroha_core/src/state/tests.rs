@@ -17949,7 +17949,8 @@ state_test! { sync state_persists_query_projection_checkpoint_journal
     strict_single_lane_kura_fixture!(temp_dir, catalog, lane_config, kura);
     let state = blank_test_state_from_kura(&kura);
     let_row! { expected = QueryProjectionCheckpoint::from_index_status( QueryIndexStatus { indexed_height: 99, indexed_block_hash: Some(HashOf::from_untyped_unchecked(Hash::new([0xAA; 32]))), }, 1_714_000_999, vec![ crate::query::projection_checkpoint::QueryProjectionCheckpointShard { resource: crate::query::projection_checkpoint::QueryProjectionResourceKind::AssetHolders, partition_id: 4, asset_definition_id: Some("pkr#paynet".to_string()), manifest_digest: BlobDigest::new([0x11; 32]), storage_ticket: StorageTicketId::new([0x22; 32]), blob_hash: BlobDigest::new([0x33; 32]), }, ], ) };
-    state.persist_query_projection_checkpoint(Some(expected.clone()));
+    state.persist_query_projection_checkpoint(Some(expected.clone()))
+        .expect("persist checkpoint");
     assert_eq!(
         state.query_projection_checkpoint_snapshot(),
         Some(expected.clone())
@@ -17974,7 +17975,17 @@ state_test! { sync state_publish_query_projection_checkpoint_uses_current_index_
     let state = chain.state();
     let _kura = chain.kura();
     let committed = chain.genesis();
-    let_row! { checkpoint = state.publish_query_projection_checkpoint( 1_714_001_111, vec![ crate::query::projection_checkpoint::QueryProjectionCheckpointShard { resource: crate::query::projection_checkpoint::QueryProjectionResourceKind::Accounts, partition_id: 2, asset_definition_id: None, manifest_digest: BlobDigest::new([0x41; 32]), storage_ticket: StorageTicketId::new([0x42; 32]), blob_hash: BlobDigest::new([0x43; 32]), }, ], ) };
+    let checkpoint = state.publish_query_projection_checkpoint(
+        1_714_001_111,
+        vec![QueryProjectionCheckpointShard {
+            resource: crate::query::projection_checkpoint::QueryProjectionResourceKind::Accounts,
+            partition_id: 2,
+            asset_definition_id: None,
+            manifest_digest: BlobDigest::new([0x41; 32]),
+            storage_ticket: StorageTicketId::new([0x42; 32]),
+            blob_hash: BlobDigest::new([0x43; 32]),
+        }],
+    ).expect("publish checkpoint");
     assert_eq!(
         checkpoint.indexed_height,
         committed.header().height().get()
@@ -18059,12 +18070,14 @@ fn state_publish_query_projection_checkpoint_from_archives_rejects_mismatched_sn
     let_row! { err = state .publish_query_projection_checkpoint_from_archives( 1_714_002_333, vec![( archive, BlobDigest::new([0x72; 32]), StorageTicketId::new([0x73; 32]), )], ) .expect_err("mismatched snapshot must fail") };
     assert!(matches!(
         err,
-        crate::query::projection_checkpoint::QueryProjectionCheckpointPlanError::IndexedHeightMismatch {
-            resource:
-                crate::query::projection_checkpoint::QueryProjectionResourceKind::Accounts,
-            partition_id: 9,
-            ..
-        }
+        QueryProjectionCheckpointPublishError::Plan(
+            QueryProjectionCheckpointPlanError::IndexedHeightMismatch {
+                resource:
+                    crate::query::projection_checkpoint::QueryProjectionResourceKind::Accounts,
+                partition_id: 9,
+                ..
+            }
+        )
     ));
     assert!(state.query_projection_checkpoint_snapshot().is_none());
 }
@@ -31622,7 +31635,8 @@ state_test! { sync query_resource_inventory_tracks_real_marker_replacement_bytes
     assert_eq!(empty.index_bytes, 0);
     for (seed, shards) in [(1, 1), (2, 5), (3, 0), (4, 2)] {
         state.persist_query_index_status(u64::from(seed), None);
-        state.persist_query_projection_checkpoint(Some(state_journal_test_projection_checkpoint(seed, shards)));
+        state.persist_query_projection_checkpoint(Some(state_journal_test_projection_checkpoint(seed, shards)))
+            .expect("persist replacement checkpoint");
         let index_path = state.query_index_journal_path();
         let projection_path = state.query_projection_checkpoint_journal_path();
         let actual_bytes = std::fs::metadata(&index_path).expect("index metadata").len()
@@ -31669,6 +31683,41 @@ state_test! { sync query_resource_inventory_recovers_both_main_temp_pairs_withou
     assert_eq!(usage.cached_total_bytes, usage.exact_total_bytes);
 }
 
+state_test! { sync failed_projection_publication_preserves_previous_checkpoint_until_retry
+    let temp_dir = tempfile::tempdir().expect("temporary journal root");
+    let kura = state_journal_test_kura(&temp_dir.path().join("kura"));
+    let state = State::new_for_testing(World::default(), kura, LiveQueryStore::start_test());
+    let previous = state.publish_query_projection_checkpoint(1, Vec::new())
+        .expect("publish initial checkpoint");
+    let path = state.query_projection_checkpoint_journal_path();
+    let previous_bytes = std::fs::read(&path).expect("initial checkpoint");
+    let temporary = path.with_extension("norito.tmp");
+    std::fs::create_dir(&temporary).expect("block the checkpoint writer");
+    assert!(matches!(
+        state.publish_query_projection_checkpoint(2, Vec::new()),
+        Err(QueryProjectionCheckpointJournalError::Write { path, .. }) if path == temporary
+    ));
+    assert_eq!(state.query_projection_checkpoint_snapshot(), Some(previous.clone()));
+    assert!(matches!(
+        state.publish_query_projection_checkpoint_from_archives(3, Vec::new()),
+        Err(QueryProjectionCheckpointPublishError::Journal(
+            QueryProjectionCheckpointJournalError::Write { path, .. }
+        )) if path == temporary
+    ));
+    assert_eq!(state.query_projection_checkpoint_snapshot(), Some(previous));
+    assert_eq!(std::fs::read(&path).expect("preserved checkpoint"), previous_bytes);
+
+    std::fs::remove_dir(&temporary).expect("unblock the checkpoint writer");
+    let published = state.publish_query_projection_checkpoint_from_archives(3, Vec::new())
+        .expect("publish checkpoint after retry");
+    assert_eq!(published.emitted_at_unix, 3);
+    assert_eq!(state.query_projection_checkpoint_snapshot(), Some(published.clone()));
+    assert_eq!(
+        QueryProjectionCheckpointJournal::load(path).expect("reload checkpoint").snapshot(),
+        Some(published)
+    );
+}
+
 state_test! { sync failed_query_journal_publication_keeps_resource_inventory_unavailable
     use crate::kura::resource_inventory::Family;
     for projection in [false, true] {
@@ -31682,7 +31731,9 @@ state_test! { sync failed_query_journal_publication_keeps_resource_inventory_una
             .expect("valid empty marker baseline").persisted_entries, 0);
         std::fs::create_dir(&temporary).expect("inject blocked temporary-file publication");
         if projection {
-            state.persist_query_projection_checkpoint(Some(state_journal_test_projection_checkpoint(1, 1)));
+            state.persist_query_projection_checkpoint(Some(state_journal_test_projection_checkpoint(1, 1)))
+                .expect_err("blocked checkpoint write");
+            assert!(state.query_projection_checkpoint_snapshot().is_none());
         } else {
             state.persist_query_index_status(1, None);
         }

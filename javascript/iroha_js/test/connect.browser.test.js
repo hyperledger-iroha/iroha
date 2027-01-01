@@ -33,6 +33,7 @@ import {
   registerConnectSession,
   resolveConnectLaunchUri,
   resolveConnectLaunchUriForProtocol,
+  resolveConnectQrUri,
   rewriteConnectUriProtocol,
   toBase64Url,
   toHex,
@@ -915,6 +916,30 @@ test("resolveConnectLaunchUriForProtocol rewrites the selected launch URI", () =
     ),
     "irohaconnect://connect?sid=session&role=wallet&token=wallet-token",
   );
+});
+
+test("resolveConnectQrUri leaves the application key out of the wallet link and nothing else", () => {
+  const fields = {
+    sid: "c2lk",
+    network_id: "hash:00FF#1A2B",
+    nonce: "bm9uY2U",
+    node: "https://taira.sora.org:9445",
+    role: "wallet",
+    token: "wallet-token",
+    relay: "relay-token",
+  };
+  const link = (values) => `iroha://connect?${new URLSearchParams(values)}`;
+  const full = { ...fields, app_pk: "A".repeat(1579), v: "1" };
+  assert.equal(resolveConnectQrUri({ wallet_uri: link(full) }), link({ v: "2", ...fields }));
+
+  assert.throws(() => resolveConnectQrUri(null), /session\.wallet_uri/u);
+  // Only the full wallet link of a registered session has everything the short one promises.
+  for (const wrong of [{ v: "2" }, { role: "app" }, { app_pk: "" }]) {
+    assert.throws(() => resolveConnectQrUri({ wallet_uri: link({ ...full, ...wrong }) }), /version 1 wallet link/u);
+  }
+  for (const field of ["sid", "network_id", "nonce", "node", "token", "relay"]) {
+    assert.throws(() => resolveConnectQrUri({ wallet_uri: link({ ...full, [field]: "" }) }), new RegExp(field, "u"));
+  }
 });
 
 test("openConnectWebSocket sends the connect token as the first subprotocol", () => {

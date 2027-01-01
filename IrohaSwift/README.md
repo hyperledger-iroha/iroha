@@ -901,7 +901,8 @@ let transfer = TransferRequest(
     ttlMs: 60_000
 )
 let envelope = try sdk.buildSignedTransfer(transfer: transfer, signingKey: signingKey)
-try await sdk.submit(envelope: envelope)
+let status = try await sdk.submitAndWait(envelope: envelope)
+print("pipeline status:", status)
 
 // Interleave canonical instruction frames and deployed-contract calls in one
 // atomic transaction. All items share the signed gas limit.
@@ -922,21 +923,44 @@ let mixedEnvelope = try sdk.buildSignedExecutableBatch(
     feePayment: .authority(chargeLimits: [], gasLimit: 500_000),
     signingKey: signingKey
 )
-
-// Query pipeline status if needed
-torii.getTransactionStatus(hashHex: envelope.hashHex) { status in
-    print(status)
-}
-
-// Await pipeline completion using the helper.
-sdk.submitAndWait(envelope: envelope) { result in
-    print("pipeline status:", result)
-}
 ```
 
 Executable batches must be non-empty. Contract-call entries require a positive
 signature-bound gas limit and an exact lowercase V1 Bech32m contract address;
 invalid payloads are rejected before signing.
+
+### Review a transfer fee before submission
+
+Use the wallet's Ed25519 keypair and the network's signing context. Use the
+configured I105 `networkPrefix` for both sender and recipient. Preparation
+authenticates only a fee quote request and rejects drafts that already have
+charge limits.
+
+```swift
+let sender = try keypair.accountId(networkPrefix: networkPrefix)
+let payments = IrohaSDK(
+    baseURL: toriiURL,
+    localSigningContext: ToriiLocalSigningContext(networkId: networkId),
+    canonicalRequestAuth: ToriiCanonicalRequestAuth(
+        accountId: sender, privateKey: keypair.privateKeyBytes
+    )
+)
+let draft = TransferRequest(
+    networkId: networkId, authority: sender, assetDefinitionId: asset,
+    quantity: "1.23", destination: recipient,
+    feePayment: .authority(chargeLimits: [], gasLimit: 1_000), ttlMs: 60_000
+)
+let prepared = try await payments.prepareTransfer(draft, keypair: keypair)
+```
+
+Show the payer from `prepared.quote.intent` and all `prepared.chargeLimits`.
+These limits are signed maxima. Check ledger balances for the actual debit.
+After confirmation, persist `prepared.hashHex` and submit the exact signed bytes
+with `try await payments.submitAndWait(envelope: prepared.envelope)`.
+If the outcome is uncertain, look up the original hash with
+`try await payments.collections.getTransactionStatus(hashHex: prepared.hashHex)`.
+A timeout or missing status alone does not justify another payment.
+Ask for confirmation again if a new quote is needed.
 
 ### Cancel an asset lock with an exact state precondition
 
@@ -1975,6 +1999,40 @@ if #available(iOS 15, macOS 12, *) {
 }
 ```
 
+### Recovering a signed transaction after a timeout
+
+Persist the transaction hash and network with the payment intent **before** dispatch.
+Call `submitAndReconcile` once for that intent. The SDK polls the original hash after
+a valid acknowledgement, a POST timeout, a lost connection, or HTTP 408 or 504.
+These interruptions and offline errors during status reads consume attempts from
+one polling budget. The deadline starts after the submission attempt. A failure
+during the node compatibility check throws before submission or polling.
+
+```swift
+let options = PipelineStatusPollOptions(pollInterval: 1, timeout: 20, maxAttempts: 10)
+let outcome = try await sdk.submitAndReconcile(envelope: envelope, pollOptions: options)
+switch outcome {
+case .applied(let status):
+    print("Applied", status.hash)
+case .failed(let status):
+    print(status.status.kind, status.hash) // Rejected or Expired in global state
+case .unresolved(let hash, let attempts):
+    print("Still awaiting confirmation", hash, attempts)
+}
+```
+
+After a restart, cancellation or unresolved result, restore the original network
+and use only the saved hash. This call never signs or submits a transaction.
+
+```swift
+let outcomeAfterRestart = try await sdk.reconcileTransaction(hashHex: savedHash, pollOptions: options)
+```
+
+Keep the record until a definitive result is available. A missing status or a
+cache hint does not prove that a payment failed. Cancellation, invalid receipts,
+mismatched hashes and other validation errors still throw. An error after dispatch
+is not permission to submit again. Existing `submitAndWait` behavior is unchanged.
+
 ### Recovering a Nexus transfer
 
 Nexus transfer drafts use the current Unix time in milliseconds when
@@ -2015,10 +2073,11 @@ review rejects a missing or different witness. The signing prehash and
 external transaction ID remain bound to the payload.
 
 `FilePendingTransactionQueue` can persist signed envelopes for explicit application recovery,
-but `IrohaSDK` never drains or submits that archive. A signed transaction submission is one
-HTTP attempt: redirects, transport failures, and 429/5xx responses are surfaced immediately.
-After an ambiguous outcome, query pipeline status by the envelope hash before deciding whether
-to construct a new transaction or explicitly resubmit an archived envelope:
+but `IrohaSDK` never drains or submits that archive. Each submission makes at most one POST.
+`submit` and `submitAndWait` surface redirects, transport failures, and 429/5xx responses
+immediately. Only `submitAndReconcile` automatically checks the original hash after the
+interruptions described above. After an ambiguous outcome, use `reconcileTransaction`
+with the saved hash before deciding whether to submit another transaction.
 
 ```swift
 let archiveURL = FileManager.default

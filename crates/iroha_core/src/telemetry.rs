@@ -5504,6 +5504,7 @@ struct Actor {
     #[cfg(test)]
     status_reads: Vec<usize>,
     last_online_peers: BTreeSet<PeerId>,
+    account_gauge_labels: Vec<String>,
     online_peers: watch::Receiver<OnlinePeers>,
     local_peer_id: PeerId,
     metrics: Arc<Metrics>,
@@ -5740,26 +5741,13 @@ impl Actor {
             // These metrics may briefly lead "latest block" when the world snapshot is ahead;
             // that observation window should remain very narrow.
             self.metrics.domains.set(world_view.domains().len() as u64);
-            // Domains are registered by users: export a bounded label set, and
-            // count each domain from the account-scope index instead of visiting
-            // its accounts.
-            for domain in world_view.domains_iter().take(ACCOUNTS_GAUGE_MAX_DOMAINS) {
-                match self
-                    .metrics
-                    .accounts
-                    .get_metric_with_label_values(&[domain.id().name().as_ref()])
-                {
-                    Err(err) => {
-                        #[cfg(debug_assertions)]
-                        panic!("BUG: Failed to compose domains: {err}");
-                        #[cfg(not(debug_assertions))]
-                        iroha_logger::error!(?err, "Failed to compose domains")
-                    }
-                    Ok(metrics) => {
-                        metrics.set(domain_account_count(world_view, domain.id()) as u64);
-                    }
-                }
-            }
+            refresh_account_gauges(
+                &self.metrics,
+                &mut self.account_gauge_labels,
+                world_view
+                    .domains_iter()
+                    .map(|domain| (domain.id(), domain_account_count(world_view, domain.id()))),
+            );
             // Runtime: export the fixed v1 ABI version used by this release.
             self.metrics
                 .runtime_abi_version
@@ -6066,6 +6054,31 @@ impl Actor {
 /// Domains are registered on chain, so an unbounded label set would grow the
 /// metrics registry, every scrape and every status sync with each new domain.
 const ACCOUNTS_GAUGE_MAX_DOMAINS: usize = 256;
+/// Export the first domains in storage order, qualified by their owning data space.
+/// Remove displaced labels before adding new ones so concurrent scrapes retain
+/// unchanged gauges and the registry stays bounded even across domain churn.
+fn refresh_account_gauges<'a>(
+    metrics: &Metrics,
+    previous: &mut Vec<String>,
+    counts: impl Iterator<Item = (&'a DomainId, usize)>,
+) {
+    let current: BTreeMap<_, _> = counts
+        .take(ACCOUNTS_GAUGE_MAX_DOMAINS)
+        .map(|(domain, count)| (domain.to_string(), count))
+        .collect();
+    for label in previous.drain(..) {
+        if !current.contains_key(&label) {
+            let _ = metrics.accounts.remove_label_values(&[&label]);
+        }
+    }
+    for (label, count) in current {
+        metrics
+            .accounts
+            .with_label_values(&[&label])
+            .set(count as u64);
+        previous.push(label);
+    }
+}
 /// Number of accounts bound to `domain` through its account-scope index.
 ///
 /// The index is maintained with every alias, label and account change, so its
@@ -6238,6 +6251,7 @@ pub fn start(
                     #[cfg(test)]
                     status_reads: Vec::new(),
                     last_online_peers: BTreeSet::new(),
+                    account_gauge_labels: Vec::new(),
                     last_reported_block,
                     online_peers,
                     local_peer_id,
@@ -9655,6 +9669,40 @@ mod tests {
             2_000,
             "uptime reuses the cached genesis creation time"
         );
+    }
+    #[test]
+    fn account_gauges_distinguish_same_named_domains_in_different_data_spaces() {
+        let metrics = Metrics::default();
+        let retail = DomainId::try_new("shop", "retail").unwrap();
+        let universal = DomainId::try_new("shop", "universal").unwrap();
+        refresh_account_gauges(
+            &metrics,
+            &mut Vec::new(),
+            [(&retail, 2), (&universal, 5)].into_iter(),
+        );
+        let text = metrics.try_to_string().expect("export account counts");
+        assert!(text.contains("accounts{domain=\"shop.retail\"} 2\n"));
+        assert!(text.contains("accounts{domain=\"shop.universal\"} 5\n"));
+    }
+    #[test]
+    fn account_gauge_limit_holds_across_domain_churn() {
+        let metrics = Metrics::default();
+        let domains: Vec<_> = (0..=ACCOUNTS_GAUGE_MAX_DOMAINS)
+            .map(|index| DomainId::try_new(format!("shop{index:03}"), "retail").unwrap())
+            .collect();
+        let mut previous = Vec::new();
+        for current in [&domains[1..], &domains[..], &domains[..0]] {
+            refresh_account_gauges(&metrics, &mut previous, current.iter().map(|id| (id, 1)));
+            let text = metrics.try_to_string().expect("export account counts");
+            let rows: BTreeSet<_> = text
+                .lines()
+                .filter(|line| line.starts_with("accounts{"))
+                .collect();
+            assert_eq!(rows.len(), current.len().min(ACCOUNTS_GAUGE_MAX_DOMAINS));
+            for id in current.iter().take(ACCOUNTS_GAUGE_MAX_DOMAINS) {
+                assert!(rows.contains(format!("accounts{{domain=\"{id}\"}} 1").as_str()));
+            }
+        }
     }
     #[test]
     fn domain_account_count_reads_the_account_scope_index() {

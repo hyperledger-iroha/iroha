@@ -8,6 +8,7 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import org.hyperledger.iroha.sdk.testing.TestNetworkIds
 
@@ -124,6 +125,69 @@ class ConnectWalletRequestTest {
     }
 
     @Test
+    fun compactLinkTakesItsKeyFromTheOpenFrameThatMatchesTheSid() {
+        val otherKey = ConnectCrypto.generateKeyPair().publicKey()
+        val request = parseCompact()
+        assertNull(request.appPublicKey())
+        assertEquals(b64(sid), request.sidBase64Url)
+        assertFailsWith<ConnectProtocolException> {
+            request.buildApprovePreimage(ByteArray(1088) { 1 }, "account", ByteArray(1), null, null)
+        }
+
+        // A relay that puts its own valid key into the frame is refused, and that does not use up the request.
+        assertFailsWith<ConnectProtocolException> {
+            request.acceptOpen(ConnectFrameCodec.encodeOpenFrame(sid, otherKey, networkId))
+        }
+        assertFailsWith<ConnectProtocolException> {
+            request.acceptOpen(ConnectFrameCodec.encodeOpenFrame(sid, appPublicKey, TestNetworkIds.fromSeed(7)))
+        }
+        assertNull(request.appPublicKey())
+
+        val openFrame = ConnectFrameCodec.encodeOpenFrame(sid, appPublicKey, networkId)
+        request.acceptOpen(openFrame)
+        assertContentEquals(appPublicKey, request.appPublicKey())
+        assertFailsWith<ConnectProtocolException> { request.acceptOpen(openFrame) }
+
+        // The same session with another nonce has another sid, so the frame no longer fits.
+        val otherNonce = ByteArray(16) { (it + 1).toByte() }
+        val stale = ConnectWalletRequest.parse(
+            compactUri().replace("nonce=${b64(nonce)}", "nonce=${b64(otherNonce)}"),
+            URI("https://default.sora.org"),
+        )
+        assertFailsWith<ConnectProtocolException> { stale.acceptOpen(openFrame) }
+    }
+
+    @Test
+    fun theVersionSaysWhetherTheLinkCarriesTheKey() {
+        for (uri in listOf(
+            canonicalUri().replace("&v=1&", "&v=2&"),
+            compactUri().replace("&v=2&", "&v=1&"),
+            compactUri().replace("&v=2&", "&v=3&"),
+            compactUri().replace("&v=2&", "&"),
+        )) {
+            assertFailsWith<ConnectProtocolException>(uri) {
+                ConnectWalletRequest.parse(uri, URI("https://default.sora.org"))
+            }
+        }
+    }
+
+    @Test
+    fun bothLinksOfASessionGiveTheSameApprovalPreimage() {
+        val account = org.hyperledger.iroha.sdk.address.AccountAddress
+            .fromAccount(org.hyperledger.iroha.sdk.testing.TestEd25519Keys.publicKey(0x44), "ed25519")
+            .toI105(org.hyperledger.iroha.sdk.address.AccountAddress.DEFAULT_I105_DISCRIMINANT)
+        val accountKey = ConnectCrypto.accountPublicKeyFrame(
+            org.hyperledger.iroha.sdk.crypto.SigningAlgorithm.ED25519,
+            org.hyperledger.iroha.sdk.testing.TestEd25519Keys.publicKey(0x44),
+        )
+        val (full, compact) = listOf(parseRequest(), parseCompact()).map { request ->
+            request.acceptOpen(ConnectFrameCodec.encodeOpenFrame(sid, appPublicKey, networkId))
+            request.buildApprovePreimage(ByteArray(1088) { (it + 99).toByte() }, account, accountKey, null, null)
+        }
+        assertContentEquals(full, compact)
+    }
+
+    @Test
     fun approvalRequiresAcceptedOpenAndBindsRelayAuthorization() {
         val request = parseRequest()
         val walletCiphertext = ByteArray(1088) { (it + 99).toByte() }
@@ -171,6 +235,12 @@ class ConnectWalletRequestTest {
         canonicalUri(),
         URI("https://default.sora.org"),
     )
+
+    private fun parseCompact(): ConnectWalletRequest =
+        ConnectWalletRequest.parse(compactUri(), URI("https://default.sora.org"))
+
+    private fun compactUri(): String =
+        canonicalUri().replace("&app_pk=${b64(appPublicKey)}", "").replace("&v=1&", "&v=2&")
 
     private fun canonicalUri(
         network: org.hyperledger.iroha.sdk.core.model.NetworkId = networkId,

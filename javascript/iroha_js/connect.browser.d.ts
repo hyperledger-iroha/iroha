@@ -268,6 +268,13 @@ export function resolveConnectLaunchUriForProtocol(
   session?: Pick<BrowserConnectSessionResponse, "app_uri"> | null,
   protocol?: string,
 ): string;
+/**
+ * The wallet link of a registered session for a QR code: version 2, without `app_pk`. The wallet takes the
+ * key from the `Open` frame and must check it against `sid`.
+ */
+export function resolveConnectQrUri(
+  session: Pick<BrowserConnectSessionResponse, "wallet_uri">,
+): string;
 export function openConnectWebSocket(
   baseUrl: string,
   sid: string,

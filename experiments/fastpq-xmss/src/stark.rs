@@ -19,8 +19,8 @@ pub(crate) use public::{Statement, counts, prepare};
 
 const RATE_LOG: usize = 2;
 const DEPTH: usize = 12;
-// One physical Keccak block holds three logical votes. The two high
-// ordinal bits select a group within a block. The fourth group is virtual.
+// The two high ordinal bits select one of three groups of columns.
+// The fourth group is virtual. Low bits select a vote within a column.
 const STRIDE: usize = 512;
 const LOCAL: usize = 160;
 const GROUPS: usize = 3;
@@ -49,17 +49,36 @@ fn shape(statement: &Statement) -> Shape {
     Shape::new(statement.count.div_ceil(GROUPS).max(2) * STRIDE, DEPTH)
 }
 
-/// Writing ordinal v = group * blocks + block keeps the low vote
-/// coordinates identical to the high coordinates of the physical trace.
-fn position(v: usize, blocks: usize) -> usize {
-    (v % blocks) * STRIDE + (v / blocks) * LOCAL
+/// Put the first group (including all root owners for the long fixture)
+/// first. Interleave the other groups level by level, with authentication
+/// last. Any key can still use all 32 levels, including across a large gap.
+/// A zero suffix becomes repeated padding blocks for the Keccak prover.
+fn column(group: usize, row: usize) -> usize {
+    const USED: usize = 149;
+    if row >= USED {
+        return GROUPS * USED + group * (LOCAL - USED) + row - USED;
+    }
+    if group == 0 {
+        return row;
+    }
+    let rank = match row {
+        94..126 => USED - 32 + row - 94,
+        126.. => row - 32,
+        _ => row,
+    };
+    USED + (GROUPS - 1) * rank + group - 1
+}
+
+fn position(v: usize, blocks: usize, row: usize) -> usize {
+    column(v / blocks, row) * blocks + v % blocks
 }
 
 fn pack(inputs: &[[u64; 25]], shape: Shape) -> Vec<[u64; 25]> {
     let mut packed = vec![[0; 25]; shape.n()];
     for (v, vote) in inputs.as_chunks::<LOCAL>().0.iter().enumerate() {
-        let start = position(v, shape.n_blocks());
-        packed[start..start + LOCAL].copy_from_slice(vote);
+        for (row, &state) in vote.iter().enumerate() {
+            packed[position(v, shape.n_blocks(), row)] = state;
+        }
     }
     packed
 }
@@ -121,7 +140,10 @@ fn prove_states(statement: &Statement, inputs: &[[u64; 25]]) -> Option<Vec<u8>> 
     let mu = shape.stack_log();
     let config = verifier::derive_config(mu, RATE_LOG).ok()?;
     let mut storage = primitives::uninit_vec::<F64>(1 << mu);
-    let witness = Witness::generate(shape, &inputs, &mut storage);
+    // Only elide actual zero states. The full domain, including their
+    // permutation outputs, stays in both the commitment and the wiring.
+    let written = inputs.iter().rposition(|s| *s != [0; 25])? + 1;
+    let witness = Witness::generate(shape, &inputs[..written], &mut storage);
     // SAFETY: the pinned generator initializes the full stack, including
     // zero-padding unused slots and padding the final block of instances.
     // The slice has exactly 2^stack_log words and no spare tail.

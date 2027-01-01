@@ -49,7 +49,7 @@ impl<T> DecodeCollection<T> for Vec<T> {
 impl<T> DecodeCollection<T> for VecDeque<T> {
     fn reserve_output(count: usize) -> Result<Self, Error> {
         let bytes = reserve_decode_sequence_storage::<T>(count)?;
-        reserve_capacity(count, bytes, Self::try_reserve)
+        reserve_capacity(count, bytes, Self::try_reserve_exact)
     }
     fn push_decoded(&mut self, item: T) -> Result<(), Error> {
         self.push_back(item);
@@ -60,7 +60,7 @@ impl<T> DecodeCollection<T> for VecDeque<T> {
 impl<T: Ord> DecodeCollection<T> for BinaryHeap<T> {
     fn reserve_output(count: usize) -> Result<Self, Error> {
         let bytes = reserve_decode_sequence_storage::<T>(count)?;
-        reserve_capacity(count, bytes, Self::try_reserve)
+        reserve_capacity(count, bytes, Self::try_reserve_exact)
     }
     fn push_decoded(&mut self, item: T) -> Result<(), Error> {
         self.push(item);
@@ -129,6 +129,15 @@ where
     let header = SequenceHeader::inspect(bytes, 1)?;
     let mut output = C::reserve_output(header.count)?;
     header.charge_count()?;
+    type Reader<C> = fn(&SequenceHeader<'_>, usize, C) -> Result<(C, usize), Error>;
+    let scalar =
+        const { scalar_sequence::select::<T, Reader<C>>(scalar_sequence::decode_reserved::<T, C>) };
+    if let Some((width, decode)) = scalar
+        && !byte_sequence::is_dense_byte_sequence::<T>()
+        && !crate::debug_trace_enabled()
+    {
+        return decode(&header, width, output);
+    }
     let used = header.decode_elements(|item| output.push_decoded(item))?;
     Ok((output, used))
 }
@@ -224,6 +233,88 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scalar_queues_match_planned_fields_at_each_resource_boundary() {
+        type QueueReader = fn(&[u8]) -> Result<(VecDeque<u32>, usize), Error>;
+        fn planned(bytes: &[u8]) -> Result<(VecDeque<u32>, usize), Error> {
+            let header = SequenceHeader::inspect(bytes, 1)?;
+            let mut out = VecDeque::reserve_output(header.count)?;
+            header.charge_count()?;
+            let used = visit_sequence_plan(bytes, &header.plan()?, |item| out.push_decoded(item))?;
+            Ok((out, used))
+        }
+
+        for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+            let _layout = WireLayoutGuard::enter(layout);
+            let values = VecDeque::from([7u32, 0, u32::MAX]);
+            let mut wire = Vec::new();
+            serialize_to_buffer(&values, &mut wire).unwrap();
+            let end = wire.len();
+            wire.push(0xa5);
+            assert_eq!(
+                VecDeque::<u32>::decode_from_slice(&wire).unwrap(),
+                (values, end)
+            );
+            let total = 3 * (1 + size_of::<SequenceSpan>() + 2 * size_of::<u32>());
+            let limits = (0..=total).map(|n| DecodeLimits::new(3, 4, 3, n, 1));
+            for limit in limits.chain([
+                DecodeLimits::new(3, 3, 3, total, 1),
+                DecodeLimits::new(3, 4, 2, total, 1),
+                DecodeLimits::new(3, 4, 3, total, 0),
+            ]) {
+                let measure = |reader: QueueReader| {
+                    with_payload_ctx(&wire, || {
+                        let (result, usage) = with_decode_limits_measured(limit, || reader(&wire));
+                        (format!("{result:?}"), usage, payload_ctx_max_access())
+                    })
+                };
+                assert_eq!(
+                    measure(sequence::<u32, VecDeque<u32>>),
+                    measure(planned),
+                    "{layout:?} {limit:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_collections_validate_framing_before_first_insertion_error() {
+        for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+            let _layout = WireLayoutGuard::enter(layout);
+            let mut wire = Vec::new();
+            serialize_to_buffer(&vec![7u32, 7, 9], &mut wire).unwrap();
+            for result in [
+                BTreeSet::<u32>::decode_from_slice(&wire).map(drop),
+                HashSet::<u32>::decode_from_slice(&wire).map(drop),
+            ] {
+                assert!(matches!(result, Err(Error::LengthMismatch)));
+            }
+            let (list, used) = LinkedList::<u32>::decode_from_slice(&wire).unwrap();
+            assert_eq!(list, LinkedList::from([7, 7, 9]));
+            assert_eq!(used, wire.len());
+            let (heap, used) = BinaryHeap::<u32>::decode_from_slice(&wire).unwrap();
+            assert_eq!(heap.into_sorted_vec(), [7, 7, 9]);
+            assert_eq!(used, wire.len());
+
+            // The final oversized field must win over the duplicate second key.
+            let last_prefix = wire.len() - 4 - len_prefix_len_with_flags(4, layout.code());
+            wire[last_prefix] = 5;
+            let limits = DecodeLimits::new(3, 4, 3, 4096, 1);
+            for result in [
+                with_decode_limits(limits, || BTreeSet::<u32>::decode_from_slice(&wire)).map(drop),
+                with_decode_limits(limits, || HashSet::<u32>::decode_from_slice(&wire)).map(drop),
+            ] {
+                assert!(matches!(
+                    result,
+                    Err(Error::FieldLengthExceeded {
+                        length: 5,
+                        limit: 4
+                    })
+                ));
+            }
+        }
+    }
 
     #[test]
     fn duplicate_map_keys_have_the_same_cost_and_error_in_both_readers() {

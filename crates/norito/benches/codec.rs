@@ -45,6 +45,15 @@ fn bench_scalars(c: &mut Criterion, name: &str, values: &impl NoritoSerialize) {
 }
 #[cfg(feature = "bench-internal")]
 fn bench_codec(c: &mut Criterion) {
+    use norito::core::{
+        DecodeFromSlice, DecodeLimits, WireLayout, WireLayoutGuard, serialize_to_buffer,
+        with_decode_limits,
+    };
+    use std::{
+        collections::{BinaryHeap, VecDeque},
+        hint::black_box,
+    };
+
     bench_scalars(c, "u32_1", &vec![42_u32]);
     bench_scalars(c, "u32_16", &(0..16_u32).collect::<Vec<_>>());
     bench_scalars(c, "u16_4096", &(0..4096_u16).collect::<Vec<_>>());
@@ -97,6 +106,62 @@ fn bench_codec(c: &mut Criterion) {
         group.throughput(criterion::Throughput::Bytes(value.len() as u64));
         group.bench_function(format!("{kib}KiB"), |b| {
             b.iter(|| norito::decode_from_bytes::<Vec<u8>>(std::hint::black_box(&frame)).unwrap())
+        });
+    }
+    group.finish();
+
+    let mut group = c.benchmark_group("scalar_vector_encode");
+    for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+        let _layout = WireLayoutGuard::enter(layout);
+        for count in [1_u32, 128, 16_384] {
+            let values = (0..count).collect::<Vec<_>>();
+            let mut payload = Vec::new();
+            serialize_to_buffer(&values, &mut payload).unwrap();
+            group.throughput(criterion::Throughput::Elements(u64::from(count)));
+            group.bench_function(format!("{layout:?}/{count}"), |b| {
+                b.iter(|| {
+                    payload.clear();
+                    serialize_to_buffer(black_box(&values), &mut payload).unwrap();
+                    black_box(&payload);
+                })
+            });
+        }
+    }
+    group.finish();
+
+    let mut group = c.benchmark_group("scalar_vector_decode");
+    for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+        let _layout = WireLayoutGuard::enter(layout);
+        for count in [1, 128, 16_384] {
+            let values = (0..count as u32).collect::<Vec<_>>();
+            let mut payload = Vec::new();
+            serialize_to_buffer(&values, &mut payload).unwrap();
+            let decode = || Vec::<u32>::decode_from_slice(black_box(&payload));
+            assert_eq!(decode().unwrap(), (values, payload.len()));
+            let limits = DecodeLimits::new(count, 4, count, count * 32, 1);
+            group.throughput(criterion::Throughput::Elements(count as u64));
+            group.bench_function(format!("{layout:?}/{count}"), |b| {
+                b.iter(|| decode().unwrap())
+            });
+            group.bench_function(format!("{layout:?}/bounded/{count}"), |b| {
+                b.iter(|| with_decode_limits(limits, decode).unwrap())
+            });
+        }
+    }
+    group.finish();
+
+    let mut group = c.benchmark_group("scalar_collection_decode");
+    let values = (0..16_384u32).rev().collect::<VecDeque<_>>();
+    group.throughput(criterion::Throughput::Elements(values.len() as u64));
+    for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+        let _layout = WireLayoutGuard::enter(layout);
+        let mut payload = Vec::new();
+        serialize_to_buffer(&values, &mut payload).unwrap();
+        group.bench_function(format!("{layout:?}/deque"), |b| {
+            b.iter(|| VecDeque::<u32>::decode_from_slice(black_box(&payload)).unwrap())
+        });
+        group.bench_function(format!("{layout:?}/heap"), |b| {
+            b.iter(|| BinaryHeap::<u32>::decode_from_slice(black_box(&payload)).unwrap())
         });
     }
     group.finish();

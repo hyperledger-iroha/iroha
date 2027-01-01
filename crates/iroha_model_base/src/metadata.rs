@@ -153,10 +153,20 @@ impl norito::json::JsonDeserialize for Metadata {
     }
 }
 impl Metadata {
+    /// Isolate every freshly decoded value for one measured, immutable owner.
+    ///
+    /// Discard this candidate on failure, as earlier values may already be
+    /// isolated. The caller keeps the original metadata for the cold path.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn try_isolate_for_aggregate(&mut self) -> bool {
+        self.0.values_mut().all(Json::try_isolate_for_aggregate)
+    }
+
     /// Copy validated metadata while charging its complete retained graph.
     ///
-    /// The tree and any long names are new owners; canonical JSON shares exact
-    /// backing or copies its text without spare capacity, with the full charge.
+    /// The tree and any long names are new owners. Canonical JSON shares exact
+    /// standalone backing or copies its text without spare capacity, with the full charge.
     /// No sequence plan, staging vector or JSON parser graph is retained.
     ///
     /// # Errors

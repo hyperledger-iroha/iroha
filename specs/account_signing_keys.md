@@ -71,11 +71,12 @@ proposal, approval, notice, validator support and activation. Verify the active 
 binding before submitting a wallet registration. A fee quote does not verify that binding.
 
 After the [governed Time and Ironwood upgrade](ironwood_activation_runbook.md#public-taira-2536),
-the compact trigger witness identifies three to five active binding owners.
+the compact trigger witness identifies three to six active binding owners.
 The lifecycle bundle produces the trigger records, Parliament owns its four interfaces,
 and a separate implementation owns `iroha.account.signing_key.set.v1`. When selected,
-read delegation adds one owner for four operations and keyless citizen referenda
-add one owner for three. Core checks the selected signing-key interface and
+read delegation adds one owner for four operations, keyless citizen referenda
+add one owner for three, and [application polls](application_polls.md) add one
+owner for `iroha.set_key_value`. Core checks the selected signing-key interface and
 implementation against the release catalog. The Python SDK checks the services,
 lifecycle implementation and hash of the complete ordered bindings against the
 catalog-generated entry. A different signing-key interface or owner fails verification.

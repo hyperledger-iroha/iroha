@@ -288,3 +288,45 @@ fn entrypoints_sharing_one_large_helper_do_not_each_walk_it() {
             .all(|entry| entry.requires_private_inputs)
     );
 }
+
+#[test]
+fn overlapping_roots_distinguish_cycles_from_private_input_paths() {
+    let bytes = encoded(&[
+        enc::encode_branch(wide::control::BEQ, 2, 3, 2),
+        enc::encode_offset24(wide::control::JMP, 1),
+        enc::encode_offset24(wide::control::JMP, -1),
+        enc::encode_branch(wide::control::BEQ, 2, 3, 2),
+        enc::encode_offset24(wide::control::JMP, 1),
+        enc::encode_scall(crate::syscalls::SYSCALL_GET_PRIVATE_INPUT),
+        enc::encode_halt(),
+    ]);
+    let (instructions, graph) = instruction_graph(&bytes);
+    let descriptors = [
+        descriptor("cycle", 0),
+        descriptor("inside_cycle", 4),
+        // Both the direct branch and the path through PC 16 reach the syscall.
+        descriptor("branch", 12),
+        descriptor("fallthrough", 16),
+        descriptor("unrelated", 24),
+        descriptor("again", 12),
+    ];
+    let budget = AllocationBudget::new(4096);
+    for pool in [None, Some(&budget)] {
+        let index = Entrypoints::prepare(&descriptors, instructions, &graph, 0, pool).unwrap();
+        for (descriptor, expected) in descriptors
+            .iter()
+            .zip([false, false, true, true, false, true])
+        {
+            assert_eq!(
+                index
+                    .get(&descriptors, &descriptor.name)
+                    .unwrap()
+                    .requires_private_inputs,
+                expected,
+                "{}",
+                descriptor.name
+            );
+        }
+    }
+    assert_eq!(budget.reserved_bytes(), 0);
+}

@@ -4,8 +4,9 @@
 use std::collections::btree_map::Entry;
 
 use super::*;
-use additions::{INROU_WATERMARKS, NPOS_ELECTION, STAKING_COMMISSION};
+use additions::{APPLICATION_POLLS, INROU_WATERMARKS, NPOS_ELECTION, STAKING_COMMISSION};
 use build_memo::AccessProjection;
+use iroha_data_model::runtime::definition::RestrictionV1;
 
 fn failure(module: &str, reason: &'static str) -> CatalogError {
     CatalogError::Addition {
@@ -309,6 +310,24 @@ pub(crate) fn inrou_watermarks_enabled(selection: &RootSelectionV1) -> Result<bo
     selected(selection, INROU_WATERMARKS)
 }
 
+/// Whether this root admits application poll enrollment and ballots. The
+/// signerless route separately requires the anonymous ballot entrypoint.
+/// Publishing an implementation alone leaves historical roots unchanged.
+///
+/// # Errors
+/// The selected metadata instruction has an unknown or inconsistent owner.
+pub fn application_polls_enabled(selection: &RootSelectionV1) -> Result<bool, CatalogError> {
+    if !selected(selection, APPLICATION_POLLS)? {
+        return Ok(false);
+    }
+    let binding = release_catalog()?.checked_binding(selection, APPLICATION_POLLS)?;
+    Ok(!selection.restrictions.iter().any(|restriction| {
+        (restriction.definition == binding.implementation
+            || restriction.definition == binding.interface)
+            && !matches!(restriction.restriction, RestrictionV1::Deprecated(_))
+    }))
+}
+
 /// Whether the authenticated selection uses nomination-weighted sequential Phragmén.
 /// Unknown candidate owners must stop the draw, even when only four seats are eligible.
 pub(crate) fn nomination_weighted_election(
@@ -521,6 +540,47 @@ mod tests {
         assert!(commission_only_registration(&first).unwrap());
         assert!(nomination_weighted_election(&first).unwrap());
         assert!(!inrou_watermarks_enabled(&first).unwrap());
+    }
+
+    #[test]
+    fn application_polls_require_the_selected_unrestricted_metadata_owner() {
+        let catalog = release_catalog().unwrap();
+        let before = &catalog.baseline;
+        assert!(!application_polls_enabled(before).unwrap());
+        let (mut after, published) = catalog
+            .build_foundation(&[APPLICATION_POLLS.module])
+            .unwrap();
+        after.check_closure(&published).unwrap();
+        assert!(application_polls_enabled(&after).unwrap());
+        assert_eq!(after.installed_storage, before.installed_storage);
+        assert_eq!(after.bindings.len(), before.bindings.len());
+        assert!(
+            catalog
+                .single_rebind_for(&after, APPLICATION_POLLS)
+                .is_err()
+        );
+
+        let at = after
+            .bindings
+            .iter()
+            .position(|b| b.wire_id == APPLICATION_POLLS.rebinds[0])
+            .unwrap();
+        let selected = &after.bindings[at];
+        assert_eq!(selected.interface, before.bindings[at].interface);
+        let mut inactive = before.clone();
+        inactive.bindings[at] = selected.clone();
+        assert!(application_polls_enabled(&inactive).is_err());
+        for definition in [selected.interface, selected.implementation] {
+            let mut closed = after.clone();
+            closed.restrictions.push(RestrictionEntryV1 {
+                definition,
+                restriction: RestrictionV1::AdmissionClosed(2),
+            });
+            assert!(!application_polls_enabled(&closed).unwrap());
+        }
+        after.bindings[at] = before.bindings[at].clone();
+        assert_eq!(after.bindings, before.bindings);
+        assert!(!application_polls_enabled(&after).unwrap());
     }
 
     #[test]

@@ -2361,6 +2361,126 @@ fn manual_decode_numeric_spec_returns_missing_context_and_retries_same_payload()
         Err(Error::Message(_))
     ));
 }
+#[test]
+fn unit_division_padding_reports_the_same_steps_as_bigint() {
+    use num_traits::ToPrimitive as _;
+    let one = Numeric::one();
+    for places in 0..=MAX_DECIMAL_SCALE {
+        let power = ReferenceInt::from(10_u8).pow(places);
+        let last_single = ReferenceInt::from(u64::MAX) / &power;
+        let last_double = ReferenceInt::from(u128::MAX) / &power;
+        for value in [
+            ReferenceInt::from(0),
+            ReferenceInt::from(1),
+            ReferenceInt::from(1_495_500),
+            last_single.clone(),
+            last_single + 1_u8,
+            last_double.clone(),
+            last_double + 1_u8,
+            ReferenceInt::from(i128::MIN),
+        ] {
+            for value in [value.clone(), -value] {
+                let mut reference_steps = Vec::new();
+                let mut record = |step| {
+                    reference_steps.push(step);
+                    Ok::<_, ()>(())
+                };
+                let (numerator, denominator) = decimal_product_division_operands_observed(
+                    &value,
+                    0,
+                    &one,
+                    places,
+                    &mut record,
+                )
+                .unwrap();
+                record(NumericWorkStep::RoundedDivision {
+                    numerator_limbs: logical_limbs(&numerator),
+                    denominator_limbs: logical_limbs(&denominator),
+                    output_scale: u8::try_from(places).unwrap(),
+                })
+                .unwrap();
+                let expected = canonical_decimal_from_unbounded_observed(
+                    rounded_quotient(&numerator, &denominator, RoundingMode::Floor),
+                    places,
+                    &mut record,
+                );
+                let mut steps = Vec::new();
+                let actual = small_unit_division_observed(&value, 0, &one, places, &mut |step| {
+                    steps.push(step);
+                    Ok::<_, ()>(())
+                });
+                if value.to_i128().is_some() && numerator.bits() <= 128 {
+                    assert_eq!(actual, Some(expected));
+                    assert_eq!(steps, reference_steps);
+                } else {
+                    assert!(actual.is_none());
+                    assert!(steps.is_empty());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rounded_unit_divisor_keeps_the_charged_signed_quotient() {
+    for mode in [
+        RoundingMode::TowardZero,
+        RoundingMode::AwayFromZero,
+        RoundingMode::Floor,
+        RoundingMode::Ceil,
+        RoundingMode::NearestEven,
+        RoundingMode::NearestAway,
+        RoundingMode::NearestTowardZero,
+    ] {
+        for mantissa in [-1_500, 0, 1_500] {
+            let input = Numeric::new(mantissa, 0);
+            let mut steps = Vec::new();
+            let actual = input.try_decimal_mul_div_round_observed(
+                &Numeric::new(997, 3),
+                &Numeric::one(),
+                MAX_DECIMAL_SCALE,
+                mode,
+                &mut |step| {
+                    steps.push(step);
+                    Ok::<_, ()>(())
+                },
+            );
+            assert_eq!(actual, Ok(Numeric::new(mantissa * 997, 3)));
+            // Nonzero product scale. Reject each possible charge and ensure
+            // there is no retry on the unbounded path after a partial debit.
+            for count in 1..=steps.len() {
+                let mut seen = Vec::new();
+                let refused = input.try_decimal_mul_div_round_observed(
+                    &Numeric::new(997, 3),
+                    &Numeric::one(),
+                    MAX_DECIMAL_SCALE,
+                    mode,
+                    &mut |step| {
+                        seen.push(step);
+                        if seen.len() == count { Err(()) } else { Ok(()) }
+                    },
+                );
+                assert_eq!(refused, Err(ObservedNumericError::Observer(())));
+                assert_eq!(seen, steps[..count]);
+            }
+            assert_eq!(
+                steps
+                    .iter()
+                    .filter(|step| matches!(
+                        step,
+                        NumericWorkStep::RoundedDivision {
+                            denominator_limbs: 1,
+                            output_scale: 28,
+                            ..
+                        }
+                    ))
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
 /// The unbounded add/subtract path, independent of the `i128` fast path.
 fn unbounded_combine_observed<E>(
     lhs: &Numeric,

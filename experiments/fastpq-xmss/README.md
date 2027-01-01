@@ -24,12 +24,13 @@ security level. Deployment would require independent review, authenticated
 committee and statement sources, durable allocation of one-time leaves
 across restarts and retries, and a bounded canonical certificate encoding.
 
-## Packed chain verification
+## Packed chains and shared paths
 
 1. [Statement preparation](src/stark/public.rs) checks the roster,
    exact quorum, signer order and contiguous heights. The fixture reserves
    index `2*(height-1)+1` for Commit. Each public leaf hashes
-   `00 00 || key[40] || message[40] || index_be[4]` with Keccak-256.
+   `00 00 || key[40] || message[40] || index_be[4] || path_metadata[24]`
+   with Keccak-256.
    Missing leaves are zero digests. Parents hash
    `01 00 || left[32] || right[32]`. The transcript binds the root and
    big-endian 64-bit count. Ordinal bits determine each path to that root.
@@ -56,7 +57,7 @@ across restarts and retries, and a bounded canonical certificate encoding.
    permutation input and any nonzero unused address bits. The digest
    terms check continuity even when endpoints straddle sponge blocks.
 5. A [degree-eleven sumcheck](src/stark/wiring/votes.rs) binds the
-   equations across votes. The maximum degree comes from seven chain
+   local equations and the shared edges across votes. The maximum degree comes from seven chain
    bits, two step bits, a digest and a prefix weight. The verifier computes
    the latter in one pass over the count bits. After binding the terminal
    projections, 11 fresh field challenges mix them for a
@@ -71,6 +72,48 @@ across restarts and retries, and a bounded canonical certificate encoding.
    extracts and adapts the pinned verifier arithmetic.
    The vendored notices are in `kernel/`.
 
+### Sharing authentication paths across CommitQCs
+
+For each validator, the [planner](src/stark/public.rs) walks the selected
+odd leaves in increasing order. Each parent belongs to its leftmost
+selected descendant. If both children are present, the right subtree
+supplies its last digest to the left subtree and stops. Otherwise the
+parent reads one external sibling from the authentication path. This
+works across gaps in a validator's participation. Keys never share nodes.
+
+Every vote owns at least its first parent. Only one vote per participating
+key reaches level 32 and compares the result to the public XMSS root.
+The public leaf binds a 32-bit mask of owned levels, a 32-bit mask of
+merges, the vote ordinal and its destination ordinal. Bit zero denotes
+the first parent. Masks are little-endian. Each ordinal uses four
+little-endian 16-bit one-hot words, least significant nibble first.
+The root owner uses destination zero. The receiver derives every field
+from its own batch without reading a signature.
+
+The local equations check each owned parent's address, padding and
+primary child. An additional sum across real votes checks shared edges.
+For each merge, the retiring vote's last output and the owner's right
+input are weighted by the same receiving ordinal and parent level. These
+two contributions cancel in the binary field when the digests agree.
+Fresh transcript challenges compress the ten digest words and evaluate
+the level and ordinal equality polynomials. Each ordinal costs four
+linear projections and a product. The term has degree at most seven,
+including the real-vote selector. This sum uses no per-vote random weight,
+so the two sides can cancel. Both prefix selectors take logarithmic time
+to evaluate. The prover also checks redundant upper siblings in the
+original signatures against the retained paths.
+
+| CommitQCs | Independent parents | Shared parents | External siblings | Fewer parent hashes |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 672 | 672 | 672 | 0.0% |
+| 16 | 10,752 | 1,532 | 1,227 | 85.8% |
+| 64 | 43,008 | 3,648 | 2,335 | 91.5% |
+| 256 | 172,032 | 12,298 | 6,953 | 92.9% |
+
+These are logical XMSS counts. The witness still includes one message
+hash, 80 chain hashes and 13 sponge permutations per signature. The
+public vote tree is separate from the shared XMSS paths.
+
 ### Physical trace
 
 | Local slots | Purpose |
@@ -78,30 +121,34 @@ across restarts and retries, and a bounded canonical certificate encoding.
 | 0 | Message hash |
 | 1–80 | Active WOTS+C steps |
 | 81–93 | WOTS public-key sponge |
-| 94–125 | XMSS authentication path |
+| 94–125 | Owned XMSS parents, then unused path slots |
 | 126 | Addition carries |
 | 127–140 | Public leaf and up to 13 public Merkle parents |
 | 141–148 | Original WOTS openings, ten per state |
 | 149–159 | Unused |
 
-For `N` votes, the prover allocates `B` blocks, the next power of two
-at least `max(2, ceil(N/3))`. Vote `v` starts at
-`512 * (v % B) + 160 * floor(v / B)`. This puts three votes in each
-512-slot block with a 32-slot tail. The two high vote coordinates select a
-group. A fourth, virtual group projects to zero and consumes no Keccak
-slots. The prover pads unused physical slots
-with zero inputs, whose permutation outputs need not be zero. The
-corresponding votes have zero weight in the prefix check.
-The verifier folds three copies of the local weights into its slot point,
-without building a table over the votes. The exact reduction depends on
-power-of-two rounding. At the four measured sizes with 21 votes per QC,
-the packed layout uses one quarter of the previous padded trace.
+For `N` votes, let `B` be the next power of two at least
+`max(2, ceil(N / 3))`. The trace has 512 columns of `B` states. A vote's
+high two ordinal bits select the group and its low bits select the
+position within each column. Group zero comes first. Groups one and
+two interleave their columns, putting their authentication paths last.
+[The column mapping](src/stark.rs) is fixed even when a late signer
+needs all 32 levels. The fourth group is virtual and has zero projections.
 
-[Tests](src/stark/tests.rs) exercise non-power-of-two batches, arbitrary
-step order, omitted steps replaced by duplicates, corrupt addresses,
-openings, sponge carry, tree parents, randomizers, indices and public
-paths. They submit inconsistent traces directly to the proof generator
-so signer-side preflight cannot hide a missing verifier check.
+The prover scans for the last nonzero state. The Keccak prover can
+reuse a single padding block for all complete zero blocks after that
+point. The commitment and the two sumchecks still cover the full domain,
+including the actual value of Keccak(0). The verifier applies the same
+column mapping at one random point, with no scan over votes or paths.
+The domain sizes remain 4,096, 65,536, 262,144 and 1,048,576 states.
+The measured change includes path sharing, this layout, reuse of padding
+and reduced interpolation work on inactive rows.
+
+[Tests](src/stark/tests.rs) bypass the input checks to exercise a changed
+retiring subtree, altered destination, invalid local links, reordered
+votes, duplicated chain steps and unused path rows. Other tests cover
+all merge depths, irregular signer schedules, the prefix selectors and
+the exact bit evaluations of mixed and all-padding groups.
 
 ## Reproduce the proof benchmark
 
@@ -148,11 +195,12 @@ regenerates this fixture in memory. All seeds are public test data.
 
 ## STARK versus direct verification and leanVM
 
-The [packed FASTPQ results](stark.csv), [previous fixed-layout rerun](stark-fixed.csv)
-and [leanVM control](leanvm-release.csv) use the same 5,376 synthetic signatures.
-The fixed layout reserved 240 step slots per vote and used one physical
-block for each padded vote. The [earlier header-based results](stark-headers.csv)
-used a different public statement and are excluded from this comparison.
+[Shared paths](stark.csv), [the previous packed-chain prover](stark-packed.csv)
+and [the upstream leanVM control](leanvm-release.csv) use identical
+prefixes of one 5,376-signature corpus. Both FASTPQ layouts pack only
+active WOTS+C steps. The prior prover hashes all 32 XMSS parents for
+every signature. Earlier [fixed-layout](stark-fixed.csv) and
+[header-based](stark-headers.csv) runs are outside this comparison.
 
 The benchmark used Rust 1.99.1 on a shared Apple M2 Ultra with default CPU
 flags, 16 codegen units, no LTO and 23 native prover workers. Both FASTPQ
@@ -176,56 +224,60 @@ has a warmup and nine samples. Each prover runs once per batch size per
 process. Input loading, fixture generation and preflight are outside the
 timers. Each proof is also checked against changed inputs and corrupted bytes.
 
-Three runs rotate the order of leanVM, packed and fixed. Each reported
-column is the median of the three per-run results. For verification this
-is a median of three nine-sample medians. Independent timings do not add
-exactly. Load and scheduling can make a full sample faster than a prepared
-one. Process CPU time sums all threads. Wall times on this heavily shared
-host are observations only. Both clocks are recorded in nanoseconds in
-the CSVs.
+Each series contains three processes. The packed and leanVM controls
+ran first, followed by the shared prover. Each column reports the median
+of its three results. Verification uses the median of three nine-sample
+medians. Process CPU sums all threads. Measurements are independent,
+so a full verification can time below a prepared one under load. Wall
+times on this busy host are especially sensitive to scheduling. The CSVs
+record both clocks in nanoseconds.
 
-### Proving time
+### Proving time per batch
 
-| CommitQCs | Fixed CPU (s) | Packed CPU (s) | Fixed / packed | leanVM CPU (s) | Fixed elapsed (s) | Packed elapsed (s) | leanVM elapsed (s) |
+| CommitQCs | Packed CPU (s) | Shared CPU (s) | CPU change | leanVM CPU (s) | Packed elapsed (s) | Shared elapsed (s) | leanVM elapsed (s) |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 0.955 | 0.468 | 2.04× | 0.794 | 0.61 | 0.34 | 0.47 |
-| 16 | 10.042 | 4.171 | 2.41× | 5.658 | 4.08 | 2.11 | 3.31 |
-| 64 | 33.581 | 14.329 | 2.34× | 20.531 | 11.08 | 6.33 | 12.67 |
-| 256 | 139.825 | 50.011 | 2.80× | 74.606 | 52.07 | 14.82 | 31.15 |
+| 1 | 0.473 | 0.398 | -15.8% | 0.907 | 0.31 | 0.33 | 0.33 |
+| 16 | 3.905 | 4.018 | +2.9% | 5.811 | 1.30 | 2.14 | 1.75 |
+| 64 | 13.448 | 12.497 | -7.1% | 21.445 | 3.92 | 4.93 | 7.26 |
+| 256 | 51.340 | 43.997 | -14.3% | 78.678 | 12.92 | 14.93 | 22.91 |
 
-At 256 CommitQCs, packing reduces the trace from 4,194,304 to 1,048,576
-Keccak slots. Prover CPU fell by 64.2% against the fixed layout. Across
-the three complete processes, maximum resident memory peaked at
-11.70 GB for packed FASTPQ, 30.49 GB for fixed FASTPQ and 19.26 GB for leanVM.
+At 256 CommitQCs, shared proving took 41.96–44.92 CPU seconds across the
+three processes, versus 50.51–51.77 for the packed prover. Its median
+elapsed time increased from 12.92 to 14.93 seconds. The 16-QC case used
+more prover CPU. A single QC has no repeated signer, so the change at
+one QC reflects layout, implementation and run variability. Peak resident
+memory across the complete processes was 9.64 GB for shared FASTPQ,
+11.70 GB for packed FASTPQ and 19.34 GB for leanVM.
 
 ### Verification CPU milliseconds per batch
 
-| CommitQCs | Direct | Prepare | Packed prepared | Packed full | Fixed prepared | leanVM |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 0.505 | 0.116 | 5.249 | 5.279 | 4.441 | 13.229 |
-| 16 | 10.573 | 0.197 | 6.513 | 6.405 | 6.125 | 11.554 |
-| 64 | 34.377 | 0.481 | 5.923 | 7.460 | 6.076 | 16.437 |
-| 256 | 130.575 | 1.638 | 6.383 | 9.076 | 7.398 | 15.661 |
+| CommitQCs | Direct | Prepare | Shared prepared | Shared full | Packed prepared | Packed full | leanVM |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.599 | 0.098 | 7.351 | 5.235 | 4.557 | 5.369 | 13.402 |
+| 16 | 9.772 | 0.264 | 6.370 | 7.010 | 6.653 | 8.022 | 11.793 |
+| 64 | 36.190 | 0.524 | 6.583 | 7.089 | 4.639 | 9.802 | 11.893 |
+| 256 | 140.580 | 1.713 | 6.114 | 8.855 | 7.169 | 7.510 | 13.565 |
 
-At 256 CommitQCs, direct verification took 14.4 times the CPU of full packed
-verification. Prepared verification used 41% of leanVM verifier CPU.
-The root still takes linear work to derive. The proof verifier visits
-one local circuit and a logarithmic number of vote coordinates.
+Direct verification wins at one QC. At 256 CommitQCs, full verification
+used 6.3% of direct verification CPU. It cost more than the prior
+packed verifier. Verification with a trusted count and root used
+45% of leanVM verifier CPU. Only this prepared path has sublinear
+work. A fresh batch requires linear work to authenticate its contents
+and derive its statement. These figures exclude the cost of proving.
 
 ### Cryptographic payload bytes
 
-| CommitQCs | Signatures | Direct | Packed | Fixed | leanVM |
+| CommitQCs | Signatures | Direct | Shared | Packed | leanVM |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 21 | 47,544 | 181,464 | 188,096 | 191,912 |
-| 16 | 336 | 760,704 | 224,040 | 230,448 | 239,472 |
-| 64 | 1,344 | 3,042,816 | 251,496 | 246,416 | 257,472 |
-| 256 | 5,376 | 12,171,264 | 267,704 | 273,056 | 282,976 |
+| 1 | 21 | 47,544 | 184,968 | 181,464 | 191,912 |
+| 16 | 336 | 760,704 | 228,840 | 224,040 | 239,472 |
+| 64 | 1,344 | 3,042,816 | 255,976 | 251,496 | 257,472 |
+| 256 | 5,376 | 12,171,264 | 269,944 | 267,704 | 282,976 |
 
-These counts exclude framing and common public inputs. Both FASTPQ
-layouts send only a proof. The leanVM column assumes locally reconstructed
-claims. Shipping the claims adds 430,105 bytes at 256 QCs. Routing costs
-extra field evaluations, so reducing the trace does not guarantee a
-smaller proof at every size. The 64-QC packed proof grew by 5,080 bytes.
+Both FASTPQ layouts send only the proof. The new path checks require
+additional projections. At 256 QCs the proof grew by 2,240 bytes.
+The figures exclude framing and public inputs. Sending leanVM claims
+instead of reconstructing them locally adds 430,105 bytes at 256 QCs.
 
 ## Earlier shared-path experiment
 

@@ -411,26 +411,6 @@ pub(super) const COUNT_SLOTS: usize = 64;
 const _: () =
     assert!(COUNT_SLOTS >= MAX_JSON_VALUE_NESTING_DEPTH && COUNT_SLOTS <= u8::MAX as usize);
 
-// Scanning a shorter container again costs less than 64 bytes for each of the
-// window's counts, about as much as a separate scan of every child it holds.
-const RECORDED_SPAN_BYTES: usize = COUNT_SLOTS * 64;
-
-/// The entry count of a container that an enclosing scan has already covered.
-#[derive(Clone, Copy)]
-pub(super) struct CountedContainer {
-    pub(super) start: usize,
-    pub(super) entries: usize,
-    span: usize,
-}
-
-impl CountedContainer {
-    pub(super) const NONE: Self = Self {
-        start: 0,
-        entries: 0,
-        span: 0,
-    };
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ScanMode {
     Document,
@@ -541,12 +521,22 @@ unsafe fn skip_plain_avx2(mut rest: &[u8]) -> &[u8] {
     rest
 }
 
+/// Internal facts for consumers of a value prefix. Lexical readers accept
+/// numbers of any magnitude and never convert them during the scan.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ValueScan {
+    pub(super) profile: JsonPreflightProfile,
+    pub(super) end: usize,
+    pub(super) needs_number_check: bool,
+}
+
 struct Scanner<'a> {
     bytes: &'a [u8],
     offset: usize,
     root_depth: usize,
     limits: JsonPreflightLimits,
     profile: JsonPreflightProfile,
+    needs_number_check: bool,
     frames: [Frame; MAX_JSON_VALUE_NESTING_DEPTH],
     frame_len: usize,
 }
@@ -558,6 +548,7 @@ impl<'a> Scanner<'a> {
             root_depth,
             limits,
             profile: JsonPreflightProfile::default(),
+            needs_number_check: false,
             frames: [Frame::EMPTY; MAX_JSON_VALUE_NESTING_DEPTH],
             frame_len: 0,
         }
@@ -675,27 +666,11 @@ impl<'a> Scanner<'a> {
         self.profile.value_span_bytes = self.checked_add(self.profile.value_span_bytes, span)?;
         Ok(())
     }
-    fn close_container(
-        &mut self,
-        counts: &mut [usize],
-        largest: &mut [CountedContainer],
-    ) -> Result<(), JsonPreflightError> {
+    fn close_container(&mut self, counts: &mut [usize]) -> Result<(), JsonPreflightError> {
         let frame = self.frames[self.frame_len - 1];
         self.frame_len -= 1;
         if let Some(slot) = counts.get_mut(usize::from(frame.count_slot)) {
             *slot = frame.entries;
-        }
-        // A record from before this scan's root is behind the decoder's cursor.
-        let span = self.offset - frame.value_start;
-        if span >= RECORDED_SPAN_BYTES
-            && let Some(slot) = largest.get_mut(self.frame_len)
-            && (slot.start < self.frames[0].value_start || slot.span < span)
-        {
-            *slot = CountedContainer {
-                start: frame.value_start,
-                entries: frame.entries,
-                span,
-            };
         }
         self.profile.max_container_entries = self.profile.max_container_entries.max(frame.entries);
         if frame.kind == Container::Object {
@@ -758,7 +733,7 @@ impl<'a> Scanner<'a> {
     fn parse_number(&mut self) -> Result<(), JsonPreflightError> {
         use super::number::{self, ScanMode, Syntax};
 
-        let (end, _) =
+        let (end, decimal) =
             number::scan(self.bytes, self.offset, ScanMode::Value).map_err(|(offset, issue)| {
                 let syntax = match issue {
                     Syntax::LeadingZero => JsonPreflightSyntax::LeadingZero,
@@ -768,6 +743,10 @@ impl<'a> Scanner<'a> {
                 };
                 JsonPreflightError::syntax(offset, syntax)
             })?;
+        // At most 19 bytes means at most 19 unsigned digits or 18 digits
+        // after a minus sign. Both fit their native integer ranges. Keep
+        // decimals, exponents and longer tokens with the shared converter.
+        self.needs_number_check |= decimal || end - self.offset > 19;
         self.offset = end;
         Ok(())
     }
@@ -906,8 +885,7 @@ impl<'a> Scanner<'a> {
         mut self,
         mode: ScanMode,
         counts: &mut [usize],
-        largest: &mut [CountedContainer],
-    ) -> Result<(JsonPreflightProfile, usize), JsonPreflightError> {
+    ) -> Result<ValueScan, JsonPreflightError> {
         self.skip_whitespace();
         self.start_value()?;
         // The top frame is always between entries. Starting a nested value
@@ -936,7 +914,7 @@ impl<'a> Scanner<'a> {
             }
             if self.peek() == Some(end) {
                 self.offset += 1;
-                self.close_container(counts, largest)?;
+                self.close_container(counts)?;
                 continue;
             }
 
@@ -959,7 +937,11 @@ impl<'a> Scanner<'a> {
                 return Err(self.error(JsonPreflightSyntax::TrailingCharacters));
             }
         }
-        Ok((self.profile, self.offset))
+        Ok(ValueScan {
+            profile: self.profile,
+            end: self.offset,
+            needs_number_check: self.needs_number_check,
+        })
     }
 }
 /// Validate and profile one complete JSON document without heap allocation.
@@ -984,8 +966,9 @@ pub fn preflight_slice(
             JsonPreflightSyntax::InvalidUtf8,
         ));
     }
-    let (mut profile, _) =
-        Scanner::new(bytes, 0, 1, limits).run(ScanMode::Document, &mut [], &mut [])?;
+    let mut profile = Scanner::new(bytes, 0, 1, limits)
+        .run(ScanMode::Document, &mut [])?
+        .profile;
     profile.raw_bytes = bytes.len();
     Ok(profile)
 }
@@ -995,8 +978,7 @@ fn profile_prefix(
     root_depth: usize,
     mode: ScanMode,
     counts: &mut [usize],
-    largest: &mut [CountedContainer],
-) -> Result<(JsonPreflightProfile, usize), JsonPreflightError> {
+) -> Result<ValueScan, JsonPreflightError> {
     if root_depth == 0 || start > input.len() || !input.is_char_boundary(start) {
         return Err(JsonPreflightError::syntax(
             start.min(input.len()),
@@ -1009,55 +991,41 @@ fn profile_prefix(
         root_depth,
         JsonPreflightLimits::lexical_unbounded(),
     )
-    .run(mode, counts, largest);
+    .run(mode, counts);
     #[cfg(test)]
     PREFIX_BYTES_SCANNED.with(|total| {
-        let end = scanned.map_or_else(JsonPreflightError::offset, |(_, end)| end);
+        let end = match &scanned {
+            Ok(scan) => scan.end,
+            Err(error) => error.offset(),
+        };
         total.set(total.get() + end.saturating_sub(start));
     });
     scanned
 }
 #[cfg(test)]
 thread_local! {
-    /// Source bytes this thread's prefix scans have visited, counting repeats.
+    /// Source bytes this thread's prefix scans and structural refills have visited, counting repeats.
     pub(super) static PREFIX_BYTES_SCANNED: core::cell::Cell<usize> =
         const { core::cell::Cell::new(0) };
 }
 /// Profile the next value and find its end.
 ///
 /// `counts` receives the entry count of each container in opening order.
-/// `largest[n]` receives the longest container `n` levels below the value, if
-/// it is long enough to be worth recording. Either slice can be empty. Records
-/// kept from earlier scans must start before this value.
 pub(super) fn value_profile_at_depth(
     input: &str,
     start: usize,
     root_depth: usize,
     counts: &mut [usize],
-    largest: &mut [CountedContainer],
-) -> Result<(JsonPreflightProfile, usize), JsonPreflightError> {
-    profile_prefix(
-        input,
-        start,
-        root_depth,
-        ScanMode::ValuePrefix,
-        counts,
-        largest,
-    )
+) -> Result<ValueScan, JsonPreflightError> {
+    profile_prefix(input, start, root_depth, ScanMode::ValuePrefix, counts)
 }
 pub(super) fn container_profile_at_depth(
     input: &str,
     start: usize,
     root_depth: usize,
 ) -> Result<(JsonPreflightProfile, usize), JsonPreflightError> {
-    profile_prefix(
-        input,
-        start,
-        root_depth,
-        ScanMode::ContainerPrefix,
-        &mut [],
-        &mut [],
-    )
+    let scan = profile_prefix(input, start, root_depth, ScanMode::ContainerPrefix, &mut [])?;
+    Ok((scan.profile, scan.end))
 }
 #[cfg(test)]
 mod tests {
@@ -1237,10 +1205,7 @@ mod tests {
         ] {
             let error = JsonPreflightError::syntax(offset, expected);
             assert_eq!(preflight_slice(input.as_bytes(), generous()), Err(error));
-            assert_eq!(
-                value_profile_at_depth(input, 0, 1, &mut [], &mut []),
-                Err(error)
-            );
+            assert_eq!(value_profile_at_depth(input, 0, 1, &mut []), Err(error));
         }
     }
 
@@ -1251,43 +1216,12 @@ mod tests {
             "[8,9],".repeat(300)
         );
         let mut counts = [usize::MAX; COUNT_SLOTS];
-        let (profile, end) = value_profile_at_depth(&input, 0, 1, &mut counts, &mut []).unwrap();
+        let ValueScan { profile, end, .. } =
+            value_profile_at_depth(&input, 0, 1, &mut counts).unwrap();
         assert_eq!(&input[end..], " next");
         assert_eq!(profile.root_container_entries(), 303);
         assert_eq!(&counts[..5], &[303, 2, 3, 0, 0]);
         assert!(counts[5..].iter().all(|&count| count == 2));
-    }
-
-    #[test]
-    fn longest_container_at_each_depth_is_recorded_until_a_later_scan_passes_it() {
-        let array = |ones: usize| format!("[{}1]", "1,".repeat(ones));
-        let long = array(RECORDED_SPAN_BYTES);
-        let longer = array(2 * RECORDED_SPAN_BYTES);
-        let input = format!(" [[1,2],{long},[{longer}],[3]] {long}");
-        let recorded = |largest: &[CountedContainer]| {
-            largest
-                .iter()
-                .map(|counted| (counted.start, counted.entries))
-                .collect::<Vec<_>>()
-        };
-
-        let mut largest = [CountedContainer::NONE; 4];
-        let (_, end) = value_profile_at_depth(&input, 0, 1, &mut [], &mut largest).unwrap();
-        let wrapped = input.find("[[1,1,").unwrap();
-        let nested = [
-            (wrapped, 1),
-            (wrapped + 1, 2 * RECORDED_SPAN_BYTES + 1),
-            (0, 0),
-        ];
-        assert_eq!(recorded(&largest[..1]), [(1, 4)]);
-        assert_eq!(recorded(&largest[1..]), nested);
-
-        value_profile_at_depth(&input, end, 1, &mut [], &mut largest).unwrap();
-        assert_eq!(
-            recorded(&largest[..1]),
-            [(end + 1, RECORDED_SPAN_BYTES + 1)]
-        );
-        assert_eq!(recorded(&largest[1..]), nested);
     }
 
     #[test]
@@ -1300,7 +1234,7 @@ mod tests {
         assert_eq!(profile.array_entries(), 2);
         assert_eq!(profile.max_nesting_depth(), 5);
         assert_eq!(
-            value_profile_at_depth(input, 2, 3, &mut [], &mut []).unwrap_err(),
+            value_profile_at_depth(input, 2, 3, &mut []).unwrap_err(),
             JsonPreflightError::syntax(
                 input.rfind(']').unwrap(),
                 JsonPreflightSyntax::TrailingArrayComma
@@ -1498,8 +1432,9 @@ mod tests {
     fn prefix_scan_returns_exact_value_end() {
         let input = "  {\"a\":[1]} trailing";
         let start = input.find('{').expect("object start");
-        let (_, end) =
-            value_profile_at_depth(input, start, 1, &mut [], &mut []).expect("value boundary");
+        let end = value_profile_at_depth(input, start, 1, &mut [])
+            .expect("value boundary")
+            .end;
         assert_eq!(&input[start..end], "{\"a\":[1]}");
     }
     #[test]

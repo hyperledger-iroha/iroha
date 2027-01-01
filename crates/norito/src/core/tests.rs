@@ -169,6 +169,69 @@ fn slices_and_streams_enforce_the_same_varint_boundaries() {
     }
 }
 #[test]
+fn stream_map_scratch_reuses_capacity_and_limits_growth_to_the_frame() {
+    let bytes = [1, 7, 3, 1, 2, 3, 2, 4, 5, 4, 6, 7, 8, 9];
+    let mut reader = stream::DigestingReader::new(&bytes[..], bytes.len(), crc64(&bytes));
+    let mut scratch = Vec::new();
+    // Ten logical field bytes and three backing allocations of 1, 3 and 4 bytes.
+    // The last field has no successor, so it cannot use any spare capacity.
+    let limits = DecodeLimits::new(0, 8, 0, 18, 0);
+    let ((), usage) = with_decode_limits_measured(limits, || {
+        for (field, capacity) in [
+            (&bytes[1..2], 1),
+            (&bytes[3..6], 3),
+            (&bytes[7..9], 3),
+            (&bytes[10..], 4),
+        ] {
+            reader
+                .read_map_field(WireLayout::Dense.code(), &mut scratch)
+                .unwrap();
+            assert_eq!(scratch, field);
+            assert_eq!(scratch.capacity(), capacity);
+        }
+    });
+    assert_eq!(usage.total_allocated_bytes(), 18);
+    reader.verify().unwrap();
+}
+
+#[test]
+fn stream_map_scratch_admits_and_reuses_bounded_spare_capacity() {
+    let bytes = [3, 1, 2, 3, 4, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5];
+    let flags = WireLayout::Dense.code();
+    // A 3-byte buffer would double to 6, but the field limit is 5. The
+    // 4-byte field must pay for all 5 bytes, and the last field can reuse them.
+    for budget in [14, 20] {
+        let mut reader = stream::DigestingReader::new(&bytes[..], bytes.len(), crc64(&bytes));
+        let mut scratch = Vec::new();
+        let limits = DecodeLimits::new(0, 5, 0, budget, 0);
+        let (result, usage) = with_decode_limits_measured(limits, || {
+            reader.read_map_field(flags, &mut scratch)?;
+            assert_eq!(scratch.capacity(), 3);
+            reader.read_map_field(flags, &mut scratch)?;
+            assert_eq!(scratch.capacity(), 5);
+            assert_eq!(scratch, [1, 2, 3, 4]);
+            reader.read_map_field(flags, &mut scratch)
+        });
+        if budget == 20 {
+            result.unwrap();
+            assert_eq!(usage.total_allocated_bytes(), 20);
+            assert_eq!(scratch, [1, 2, 3, 4, 5]);
+            reader.verify().unwrap();
+        } else {
+            assert!(matches!(
+                result,
+                Err(Error::TotalAllocationExceeded {
+                    attempted: 15,
+                    limit: 14
+                })
+            ));
+            assert_eq!(reader.available(), 10);
+            assert_eq!(scratch, [1, 2, 3]);
+        }
+    }
+}
+
+#[test]
 fn encoder_erased_sink_propagates_write_errors() {
     struct FailingWriter;
     impl Write for FailingWriter {

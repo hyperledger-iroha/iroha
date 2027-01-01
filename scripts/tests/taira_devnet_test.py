@@ -7151,7 +7151,7 @@ class TairaDevnetTests(unittest.TestCase):
                 "taira_deploy_reset.py",
                 "taira_devnet.py",
                 "taira_disk_capacity.py",
-                "taira_local_rehearsal.py",
+                "taira_local_rehearsal.py",  # Disposable loopback validators only.
                 "taira_nginx_logrotate.py",
                 "taira_native_edge_completion.py",
                 "taira_native_nginx_apply.py",

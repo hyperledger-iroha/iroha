@@ -10,17 +10,31 @@ use iroha_allocation::{
 
 use super::Json;
 
+// A measured aggregate owns its text exclusively. Only a pool charge can
+// follow a shared clone beyond the lifetime of the enclosing owner.
+enum TextCustody {
+    Untracked,
+    Aggregate,
+    Pool(AllocationCharge),
+}
+
+// The shared layout is part of both finite-pool and decode admission demand.
+const _: () = {
+    assert!(size_of::<TextCustody>() == size_of::<Option<AllocationCharge>>());
+    assert!(align_of::<TextCustody>() == align_of::<Option<AllocationCharge>>());
+};
+
 // Fields retire in declaration order: text storage is freed before its charge.
 pub(super) struct JsonText {
     pub(super) value: String,
-    text_charge: Option<AllocationCharge>,
+    custody: TextCustody,
 }
 
 impl JsonText {
     pub(super) fn untracked(value: String) -> Self {
         Self {
             value,
-            text_charge: None,
+            custody: TextCustody::Untracked,
         }
     }
 }
@@ -92,7 +106,42 @@ impl AsMut<[u8]> for Scratch {
     }
 }
 
+impl Clone for Json {
+    #[inline]
+    fn clone(&self) -> Self {
+        if self.must_detach() {
+            return Self(SharedJsonText::new(
+                JsonText::untracked(self.get().clone()),
+                None,
+            ));
+        }
+        Self(self.0.clone())
+    }
+}
+
 impl Json {
+    pub(super) fn must_detach(&self) -> bool {
+        matches!(self.0.custody, TextCustody::Aggregate)
+    }
+
+    /// Bind freshly measured text to its immutable aggregate without allocating.
+    ///
+    /// Only a unique, uncharged allocation can be bound. Subsequent clones
+    /// copy the text into independent storage. The caller must account for the
+    /// original text and shared control block until the aggregate is dropped.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn try_isolate_for_aggregate(&mut self) -> bool {
+        let Some(text) = self.0.get_mut() else {
+            return false;
+        };
+        if !matches!(text.custody, TextCustody::Untracked) {
+            return false;
+        }
+        text.custody = TextCustody::Aggregate;
+        true
+    }
+
     /// Whether every original text and control allocation belongs to this pool.
     ///
     /// Ordinary authoring values have no finite-pool custody and return false.
@@ -100,10 +149,7 @@ impl Json {
     /// reservation; no API can detach either charge or mutate its text.
     #[must_use]
     pub fn belongs_to(&self, budget: &AllocationBudget) -> bool {
-        self.0
-            .text_charge
-            .as_ref()
-            .is_some_and(|charge| charge.belongs_to(budget))
+        matches!(&self.0.custody, TextCustody::Pool(charge) if charge.belongs_to(budget))
     }
 
     /// Retain validated text with its original physical allocation custody.
@@ -218,7 +264,7 @@ impl Json {
         let value = unsafe { String::from_utf8_unchecked(bytes) };
         Ok(Self(shell.initialize(JsonText {
             value,
-            text_charge: Some(text_charge),
+            custody: TextCustody::Pool(text_charge),
         })))
     }
 }
@@ -258,6 +304,70 @@ impl Ord for Json {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aggregate_isolation_requires_unique_uncharged_text() {
+        let mut original = Json::from_str_norito(r#"{"tag":"alpha"}"#).unwrap();
+        let alias = original.clone();
+        assert!(!original.try_isolate_for_aggregate());
+        assert!(original.ptr_eq(&alias));
+        drop(alias);
+
+        let pool = AllocationBudget::new(4096);
+        let mut funded = original.try_retain_in(&pool).unwrap();
+        let demand = pool.reserved_bytes();
+        assert!(!funded.try_isolate_for_aggregate());
+        assert!(funded.belongs_to(&pool));
+        let reader = funded.clone();
+        assert!(reader.ptr_eq(&funded));
+        drop(funded);
+        assert_eq!(pool.reserved_bytes(), demand);
+        drop(reader);
+        assert_eq!(pool.reserved_bytes(), 0);
+
+        let pointer = original.get().as_ptr();
+        assert!(original.try_isolate_for_aggregate());
+        assert_eq!(original.get().as_ptr(), pointer);
+        assert!(!original.belongs_to(&pool));
+        let retained = original.try_retain_in(&pool).unwrap();
+        assert!(retained.belongs_to(&pool));
+        assert!(!retained.ptr_eq(&original));
+        assert_eq!(pool.reserved_bytes(), demand);
+        drop(retained);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn aggregate_clones_detach_once_and_preserve_wire_and_admission_demand() {
+        let mut original = Json::from_str_norito(r#"{"tag":"alpha"}"#).unwrap();
+        let wire = norito::to_bytes(&original).unwrap();
+        assert_eq!(original.0.capacity(), original.0.len());
+        assert!(original.try_isolate_for_aggregate());
+        assert_eq!(norito::to_bytes(&original).unwrap(), wire);
+        let bytes = original.get().len() + SharedJsonText::layout().size();
+        let clone_with_limit = |limit| {
+            norito::core::with_decode_limits_measured(
+                norito::DecodeLimits::new(0, 0, 0, limit, 0),
+                || original.try_clone_for_admission(),
+            )
+        };
+        let (refused, usage) = clone_with_limit(bytes - 1);
+        assert!(refused.unwrap_err().is_decode_resource_limit());
+        assert_eq!(usage.total_allocated_bytes(), 0);
+        let (admitted, usage) = clone_with_limit(bytes);
+        assert_eq!(usage.total_allocated_bytes(), bytes);
+        let copies = [original.clone(), admitted.unwrap()];
+        for copy in &copies {
+            assert_eq!(copy, &original);
+            assert!(!copy.ptr_eq(&original));
+            assert_ne!(copy.get().as_ptr(), original.get().as_ptr());
+            assert!(copy.ptr_eq(&copy.clone()));
+        }
+        drop(original);
+        for copy in copies {
+            assert_eq!(norito::to_bytes(&copy).unwrap(), wire);
+        }
+    }
 
     #[test]
     fn authoring_value_cannot_claim_pool_custody() {

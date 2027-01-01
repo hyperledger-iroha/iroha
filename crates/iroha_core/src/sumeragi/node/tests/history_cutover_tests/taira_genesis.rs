@@ -48,6 +48,31 @@ fn stopped_copy(original: &Disk) -> Disk {
     }
 }
 
+// SourceGenesis requires a stopped replay. Match it to the live seat before
+// taking the offline snapshot, so a busy validator cannot refuse the capture.
+fn pin_registration(
+    node: &Validator,
+    network: NetworkId,
+    state: &Arc<State>,
+    prepared: Prepared,
+) -> SourceGenesis {
+    drop(prepared);
+    await_sole_owner(state, "the original genesis replay");
+    let published = |state: &State| {
+        let view = state.view();
+        let root = view
+            .world()
+            .state_accumulator
+            .get()
+            .baseline_root()
+            .unwrap();
+        (view.native_execution_tip(), root)
+    };
+    assert_eq!(published(state), published(&node.state));
+    SourceGenesis::pin(state, network, &SAMPLE_GENESIS_ACCOUNT_ID)
+        .expect("original registration boundary")
+}
+
 fn payment(chain: &NodeTestChain, validators: &[Validator], amount: u32) {
     let asset = defaults::nexus::fees::genesis_policy().fee_asset_id;
     let hash = submit_instruction(
@@ -107,7 +132,10 @@ fn four_validators_preserve_state_across_new_genesis() {
     let anchors = validators
         .iter()
         .map(|node| {
-            SourceGenesis::pin(&node.state, network, owner).expect("original registration boundary")
+            let disk = stored_disk();
+            let (state, prepared) = cold_replay(&old, &disk, Some(old.genesis.clone()));
+            let prepared = prepared.expect("original genesis replay");
+            pin_registration(node, network, &state, prepared)
         })
         .collect::<Vec<_>>();
     let stale = validators[0].state.view().native_execution_tip().unwrap();
@@ -375,7 +403,9 @@ fn four_npos_validators_preserve_deployment_and_funded_lock() {
         .iter()
         .map(|node| {
             obligation::check(&node.state, false);
-            SourceGenesis::pin(&node.state, network, owner).expect("original registration boundary")
+            let disk = stored_disk();
+            let (state, prepared) = npos::replay(&old, &disk, true, bootstrap());
+            pin_registration(node, network, &state, prepared)
         })
         .collect::<Vec<_>>();
     let deployed = program.deploy(&old, &validators);

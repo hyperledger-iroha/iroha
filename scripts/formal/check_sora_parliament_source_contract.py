@@ -1714,11 +1714,14 @@ ANONYMOUS_BALLOT_PUBLIC_ROUTES = (
      "handler_gov_anonymous_ballot_submit"),
 )
 # Public whole-record reads of the family: (tag, operation, path, Torii handler, projection owner).
-# Neither takes a credential, a seat, an assignment or a nullifier as a selector.
+# No read takes a credential, a seat, an assignment or a nullifier as a selector.
 ANONYMOUS_BALLOT_PUBLIC_READS = (
     ("BOARD_READ", "governance.anonymous_ballot.board.read",
      "/v1/gov/anonymous-ballots/boards/{scope}",
      "handler_gov_anonymous_ballot_board_read", "handle_gov_anonymous_ballot_board_read"),
+    ("POLL_READ", "governance.application_poll.read",
+     "/v1/gov/anonymous-ballots/polls/{session}",
+     "handler_gov_application_poll_read", "project"),
     ("ATTEMPT_READ", "governance.anonymous_ballot.attempt.read",
      "/v1/gov/anonymous-ballots/attempts/{governance_attempt_id}",
      "handler_gov_anonymous_parliament_attempt_read", "handle_gov_anonymous_parliament_attempt_read"),
@@ -1774,6 +1777,7 @@ def require_anonymous_ballot_public_route() -> None:
     gov_path = "crates/iroha_torii/src/gov.rs"
     gov = read(gov_path)
     for tag, operation, path, handler, owner in ANONYMOUS_BALLOT_PUBLIC_READS:
+        projections = "NONE" if tag == "POLL_READ" else "OPENAPI_AND_SDK"
         matches = list(re.finditer(rf"\bpub\s+const\s+GOV_ANONYMOUS_BALLOT_{tag}\s*:", mask_rust(catalog)))
         if len(matches) != 1:
             raise RuntimeError(f"{catalog_path}: anonymous-ballot {tag} descriptor is not unique")
@@ -1784,7 +1788,7 @@ def require_anonymous_ballot_public_route() -> None:
             f'"{operation}", HttpMethod::Get, "{path}", ApiSurface::Public, Listener::Torii, '
             "RouteEffect::ReadOnly, AdmissionPolicy::Public,)"
             '.with_feature_gate(FeatureGate::Feature("app_api"))'
-            ".with_projections(RouteProjections::OPENAPI_AND_SDK);"
+            f".with_projections(RouteProjections::{projections});"
         )
         if descriptor != expected:
             raise RuntimeError(f"{catalog_path}: anonymous-ballot {tag} descriptor changed")
@@ -1793,6 +1797,26 @@ def require_anonymous_ballot_public_route() -> None:
             raise RuntimeError(f"{torii_path}: anonymous-ballot {tag} mount changed")
         # The projection is the whole committed record of one public key: no secret material,
         # and no request field beyond the path parameter selects anything.
+        if tag == "POLL_READ":
+            # Core projects bounded JSON for the entire market from a single committed view.
+            body = compact_rust(mask_rust(rust_item(torii, f"async fn {handler}(", torii_path)))
+            if (body.count("AxPath(") != 1 or "AxPath(session):AxPath<String>" not in body
+                    or any(field in body for field in ("Query<", "Json<", "Extension<"))
+                    or "letview=app.state.query_view();" not in body
+                    or "view.authenticated_query_ledger_time_ms()" not in body
+                    or "Arc::clone(&app.anonymous_ballot_ingress_inflight).try_acquire_owned()" not in body
+                    or "iroha_core::governance::application_poll::project(view.world(),id,now,view.height()asu64,)" not in body):
+                raise RuntimeError(f"{torii_path}: application poll must read one committed session")
+            poll_path = "crates/iroha_core/src/governance/application_poll.rs"
+            poll = read(poll_path)
+            projection = compact_rust(mask_rust(rust_item(poll, "pub fn project(", poll_path)))
+            if ("Poll::decode(session,bytes)" not in projection
+                    or "in&poll.entries{" not in projection or "hex::encode(seat.1)" not in projection
+                    or "seat.0" in projection or "Envelope::decode_canonical_bounded(frame)" not in projection
+                    or "seats.len()>LIMIT||entries.len()>seats.len()" not in compact_rust(mask_rust(poll))
+                    or "constLIMIT:usize=100;" not in compact_rust(mask_rust(poll))):
+                raise RuntimeError(f"{poll_path}: application poll must project bounded public records")
+            continue
         projection = mask_rust(rust_item(gov, f"pub fn {owner}(", gov_path))
         signature = compact_rust(projection[:projection.index("{")])
         if not re.fullmatch(
