@@ -143,6 +143,45 @@ impl<'a> Support<'a> {
     }
 }
 
+// Scatter transposed onto public weights. Each pair is (plus, minus).
+// Keeping the map separate lets a reader rebuild it without an assignment.
+pub(in crate::recursive::whole) fn indices(
+    occupied: usize,
+) -> Result<impl Iterator<Item = (usize, Option<usize>)>> {
+    ensure!(fits(occupied), "unsupported scalar layout");
+    let spots = positions();
+    let anchors: [usize; 2] = from_fn(|k| {
+        spots
+            .iter()
+            .fold(A + k, |i, p| i + usize::from(p.index <= i))
+    });
+    let ordinary = (0..occupied)
+        .chain(CORE..WORDS)
+        .scan(0usize, move |skip, j| {
+            while *skip < PADS && spots[*skip].index <= j + *skip {
+                *skip += 1;
+            }
+            Some((j + *skip, None))
+        });
+    let labels = spots
+        .into_iter()
+        .map(move |p| (p.index, p.anchor.map(|k| anchors[k])));
+    Ok(ordinary
+        .chain(labels)
+        .chain((FREE..FREE + FRESH).map(|j| (j, None))))
+}
+
+impl Support<'_> {
+    pub(in crate::recursive::whole) fn compact(&self) -> impl Iterator<Item = F> + '_ {
+        self.classes
+            .iter()
+            .chain(self.masks)
+            .chain(&self.labels)
+            .chain(self.block)
+            .copied()
+    }
+}
+
 #[test]
 fn sparse_source_includes_anchor_labels_and_block() -> Result<()> {
     let n = 27;
@@ -155,6 +194,21 @@ fn sparse_source_includes_anchor_labels_and_block() -> Result<()> {
     let y = x.value(&r);
     let input = Support::capture(n, &raw.0, &x)?;
     ensure!(input.width() == n + EXTRA);
+    ensure!(indices(usize::MAX).is_err());
+    for size in [n, (1 << 19) - EXTRA] {
+        let source = Support::capture(size, &raw.0, &x)?;
+        let mut flat = Encoded(vec![F::ZERO; SIZE]);
+        ensure!(
+            indices(size)?.count() == source.width() && source.compact().count() == source.width()
+        );
+        for ((i, anchor), v) in indices(size)?.zip(source.compact()) {
+            flat.0[i] += v;
+            if let Some(k) = anchor {
+                flat.0[k] -= v;
+            }
+        }
+        ensure!(flat.0 == x.0);
+    }
     ensure!(fits((1 << 19) - EXTRA) && !fits((1 << 19) - EXTRA + 1) && !fits(usize::MAX));
     let mut skipped = 0;
     let mut chunk = [F::TWO; 1024];

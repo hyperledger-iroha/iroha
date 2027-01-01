@@ -18,6 +18,35 @@ use iroha_primitives::numeric::Numeric;
 use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
 
+/// Register an existing asset definition with SCCP. Any paying account may submit it.
+/// The caller cannot set an issuer, destination contract, or a withdrawal authority.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito(no_fast_from_json, deny_unknown_fields)]
+#[norito_schema(name = "iroha_data_model::isi::sccp::RegisterSccpTokenV1")]
+pub struct RegisterSccpTokenV1 {
+    /// The canonical asset definition; aliases and symbols are never registry keys.
+    pub asset_definition: crate::asset::AssetDefinitionId,
+}
+impl crate::seal::Instruction for RegisterSccpTokenV1 {}
+impl RegisterSccpTokenV1 {
+    /// Governed instruction identity for permissionless token registration.
+    pub const WIRE_ID: &'static str = "iroha.sccp.register_token.v1";
+}
+
 /// Authenticated Global signed-genesis only: install SCCP parameters, route escrows and registry.
 ///
 /// The same genesis execution's post-execution finalizer installs generation one from the
@@ -551,6 +580,9 @@ impl_aos_decode_from_slice!(SubmitSccpForgeryEvidenceV1 {
     anchor: Option<SccpAnchorWitnessV1>,
 });
 
+impl_aos_decode_from_slice!(RegisterSccpTokenV1 {
+    asset_definition: crate::asset::AssetDefinitionId,
+});
 impl_aos_decode_from_slice!(InitializeSccpV1 {
     parameters: SccpParametersV1,
     reset_nonce: [u8; 32],
@@ -663,6 +695,9 @@ mod tests {
             }),
         };
         check(&evidence);
+        check(&RegisterSccpTokenV1 {
+            asset_definition: crate::sccp::escrow::sccp_taira_kusd_asset_definition_id(),
+        });
         check(&FundSccpReconciliationV1 {
             network: ETH,
             revision: 1,

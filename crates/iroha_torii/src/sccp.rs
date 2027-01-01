@@ -20,7 +20,7 @@ pub use native::{
     handler_governance_proposal, handler_governance_proposals, handler_governance_readiness,
     handler_light_client, handler_light_client_checkpoints, handler_light_client_sets,
     handler_light_clients, handler_message, handler_message_proof, handler_messages_recent,
-    handler_outbound, handler_registry, handler_rotations,
+    handler_outbound, handler_registry, handler_rotations, handler_token,
 };
 
 use axum::{

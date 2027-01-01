@@ -653,6 +653,7 @@ sccp.messages.recent	GET	/v1/sccp/messages/recent	public	torii_default	public	re
 sccp.outbound.by_nonce	GET	/v1/sccp/outbound/{network}/{revision}	public	torii_default	public	read	http	always	false	true	false	false
 sccp.registry.read	GET	/v1/sccp/registry	public	torii_default	public	read	http	always	false	true	false	false
 sccp.solana.attestations	POST	/v1/sccp/solana/attestations	public	torii_default	public	read	http	always	false	true	false	false
+sccp.token.read	GET	/v1/sccp/tokens/{definition_id}	public	torii_default	public	read	http	always	false	true	false	false
 sns.dataspace_lease.read	GET	/v1/sns/dataspaces/{alias}/lease/{height}	public	torii_default	public	read	http	always	true	false	false	true
 soradns.directory.events	GET	/v1/soradns/directory/events	public	torii_default	public	read	http	feature(app_api)	false	true	false	false
 soradns.directory.latest	GET	/v1/soradns/directory/latest	public	torii_default	public	read	http	feature(app_api)	false	true	false	false

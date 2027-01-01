@@ -30,10 +30,13 @@ theorem modes (x y z : Bool) :
     maj x.toNat y.toNat z.toNat = ((x && y) || (x && z) || (y && z)).toNat := by
   cases x <;> cases y <;> cases z <;> decide
 
-/-- Two six-bit integers are combined before joining chunks. -/
-theorem sigma (a b c d : Nat) (ha : a ≤ 126) (hb : b ≤ 126)
-    (hc : c ≤ 126) (hd : d ≤ 126) :
-    a+64*(b+64*(c+64*d)) ≤ 2*(base-1) := by
+/-- A pair of eight-bit values gives a contribution of at most 510. -/
+theorem byte_pair (a b : Nat) (ha : a < 256) (hb : b < 256) : a+b ≤ 510 := by
+  omega
+
+/-- The top limb uses the same bound with its third contribution zero. -/
+theorem sigma (a b c : Nat) (ha : a ≤ 510) (hb : b ≤ 510) (hc : c ≤ 510) :
+    a+256*(b+256*c) ≤ 2*(base-1) := by
   unfold base
   omega
 
@@ -72,25 +75,83 @@ theorem update (d e t s : Nat) (hd : d < word) (he : e = (d+t)%word) :
   unfold word at *
   omega
 
-/-- 64 schedule additions and 160 round additions need 11 sigma
-    gates and 3 limb gates each. Eight final additions only need limbs. -/
-def gatesPerBlock := (64 + 2*80)*(11+3) + 8*3
+/-- The selected 24, 24 and 16-bit limbs require 3, 3 and 2 byte
+    gates respectively. Feed-forward sums use only the limb gates. -/
+def sigmaPerWord := 24/8 + 24/8 + 16/8
+def gatesPerBlock := (64 + 2*80)*(sigmaPerWord+3) + 8*3
 
 def blocks (bytes : Nat) := (bytes+17+127)/128
 
 theorem count :
-    blocks (15+16*8) = 2 ∧ gatesPerBlock = 3160 ∧
+    7+45*8+17 = 3*128 ∧ blocks (7+45*8) = 3 ∧
+    sigmaPerWord = 8 ∧ gatesPerBlock = 2488 ∧
+    2*blocks (7+45*8)*gatesPerBlock = 14928 ∧
     blocks (21+21+32+8+8*1048576) = 65537 ∧
     blocks (20+32+8+2*16*1048576) = 262145 ∧
     blocks (10+21*8) = 2 ∧ blocks (10+48+28*8) = 3 ∧
-    2*(65537+262145+2*(2+3))*gatesPerBlock = 2071013440 := by decide
+    2*(65537+262145)*gatesPerBlock = 1630545632 ∧
+    2*(65537+262145+2*(2+3))*gatesPerBlock = 1630595392 := by decide +kernel
+
+/-!
+Row accounting for the auxiliary proof only. ConstantArityBits is
+unrolled with one unit of fuel per initial degree bit. Both schedules
+below have positive widths and stop before the width exceeds the
+remaining degree bits. The extra width check models the builder
+assertion. A passing row count is not a security estimate.
+-/
+def constantBits (width stop rate cap : Nat) : Nat → Nat → List Nat
+  | 0, _ => []
+  | fuel+1, d =>
+    if stop < d ∧ cap ≤ d+rate-width ∧ width ≤ d then
+      width :: constantBits width stop rate cap fuel (d-width)
+    else []
+
+def folds (width : Nat) := constantBits width 3 6 0 15 15
+def arities (bits : List Nat) := bits.map fun k => (2 : Nat)^k
+def foldingPoints (bits : List Nat) := ((arities bits).map fun a => a-1).sum
+def finalCoeffs (bits : List Nat) := 32768 / ((arities bits).foldl (· * ·) 1)
+
+/-- The extension degree is two. Each query accounts for one initial
+    opening, the folded points, and the terminal polynomial. -/
+def fri (bits : List Nat) := 22 * (1 + 2*foldingPoints bits + 2*finalCoeffs bits)
+def regular (bits : List Nat) := 2 + fri bits
+def zOpenings (bits : List Nat) := 2*2 + fri bits
+def blindRows (bits : List Nat) := regular bits + 2*zOpenings bits
+
+theorem schedules :
+    32768 = 2^15 ∧
+    folds 3 = [3,3,3,3] ∧ foldingPoints (folds 3) = 28 ∧ finalCoeffs (folds 3) = 8 ∧
+    folds 4 = [4,4,4] ∧ foldingPoints (folds 4) = 45 ∧ finalCoeffs (folds 4) = 8 := by
+  decide +kernel
+
+theorem blinding :
+    fri (folds 3) = 1606 ∧ regular (folds 3) = 1608 ∧ zOpenings (folds 3) = 1610 ∧
+    blindRows (folds 3) = 4828 ∧
+    fri (folds 4) = 2354 ∧ regular (folds 4) = 2356 ∧ zOpenings (folds 4) = 2358 ∧
+    blindRows (folds 4) = 7072 ∧ blindRows (folds 4) - blindRows (folds 3) = 2244 := by
+  decide +kernel
+
+/-- The count g includes the public-input hash, input gate, lookups
+    and any remaining constant gates before the builder adds blinding. -/
+theorem fits (g : Nat) :
+    (g + blindRows (folds 3) ≤ 32768 ↔ g ≤ 27940) ∧
+    (g + blindRows (folds 4) ≤ 32768 ↔ g ≤ 25696) := by
+  have n : blindRows (folds 3) = 4828 := by decide +kernel
+  have o : blindRows (folds 4) = 7072 := by decide +kernel
+  rw [n,o]
+  omega
+
 end Route.Source
 #print axioms Route.Source.canonical
 #print axioms Route.Source.split_unique
 #print axioms Route.Source.modes
+#print axioms Route.Source.byte_pair
 #print axioms Route.Source.sigma
 #print axioms Route.Source.carry
 #print axioms Route.Source.carry_exact
 #print axioms Route.Source.repack
 #print axioms Route.Source.update
 #print axioms Route.Source.count
+#print axioms Route.Source.schedules
+#print axioms Route.Source.blinding
+#print axioms Route.Source.fits

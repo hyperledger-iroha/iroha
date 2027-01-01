@@ -1,5 +1,5 @@
 //! SHA-384 bit operations and 24-bit addition for the recursive source check.
-//! Sigma sums two six-bit results without dropping the seventh bit.
+//! Sigma sums two eight-bit results without dropping the ninth bit.
 //! Limb inputs come from constrained sigma, word and carry outputs or constants.
 
 use crate::F;
@@ -28,11 +28,11 @@ type X = ExtensionTarget<2>;
 type E = <F as Extendable<2>>::Extension;
 const RADIX: u64 = 1 << 24;
 
-/// Wires 6i..6i+6 are two triples at position i. Wire 36 is the sum.
+/// Wires 6i..6i+6 are two triples at position i. Wire 48 is the sum.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct SigmaGate;
 
-/// Wires 0..4 are sigma chunks, 4..7 are words and 7 is carry-in.
+/// Wires 0..3 are sigma chunks, 3 is zero, 4..7 are words and 7 is carry-in.
 /// Outputs are 24 low bits, packed low 24, carry, three carry bits and low 16.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct LimbGate;
@@ -116,11 +116,11 @@ fn sigma<T: Copy>(
         let majority = ops.mac(F::ONE, parity, c, both);
         [first, second, choose, majority]
     };
-    let parts: [[T; 4]; 6] = std::array::from_fn(&mut chunk);
+    let parts: [[T; 4]; 8] = std::array::from_fn(&mut chunk);
     let [first, second, choose, majority] = std::array::from_fn(|j| {
-        (0..5)
+        (0..7)
             .rev()
-            .fold(parts[5][j], |v, i| ops.shift_add(1, v, parts[i][j]))
+            .fold(parts[7][j], |v, i| ops.shift_add(1, v, parts[i][j]))
     });
     let sum = ops.add(first, second);
     let d = ops.sub(choose, second);
@@ -134,7 +134,7 @@ fn limb_sum<T: Copy>(
     w: &(impl Index<usize, Output = T> + ?Sized),
     [addend, subtract]: [T; 2],
 ) -> T {
-    let sigma = (0..3).rev().fold(w[3], |v, i| ops.shift_add(6, v, w[i]));
+    let sigma = (0..2).rev().fold(w[2], |v, i| ops.shift_add(8, v, w[i]));
     let total = (4..8).fold(sigma, |v, i| ops.add(v, w[i]));
     let total = ops.add(total, addend);
     ops.mac(-F::TWO, subtract, w[6], total)
@@ -150,20 +150,20 @@ enum Kind {
 impl Kind {
     fn inputs(self) -> usize {
         match self {
-            Self::Sigma => 36,
+            Self::Sigma => 48,
             Self::Limb => 8,
         }
     }
     fn wires(self) -> usize {
         match self {
-            Self::Sigma => 37,
+            Self::Sigma => 49,
             Self::Limb => 38,
         }
     }
     fn constraints(self) -> usize {
         match self {
-            Self::Sigma => 40,
-            Self::Limb => 32,
+            Self::Sigma => 52,
+            Self::Limb => 33,
         }
     }
     fn degree(self) -> usize {
@@ -182,16 +182,17 @@ impl Kind {
         let [a, b] = constants;
         match self {
             Self::Sigma => {
-                for j in 0..36 {
+                for j in 0..48 {
                     emit(ops.boolean(w[j]));
                 }
                 emit(ops.boolean(a));
                 emit(ops.boolean(b));
                 emit(ops.mul(a, b));
                 let value = sigma(ops, w, constants);
-                emit(ops.sub(value, w[36]));
+                emit(ops.sub(value, w[48]));
             }
             Self::Limb => {
+                emit(w[3]);
                 for j in (8..32).chain(34..37) {
                     emit(ops.boolean(w[j]));
                 }
@@ -211,10 +212,10 @@ impl Kind {
             }
         }
     }
-    fn fill(self, w: &mut [F; 38], constants: [F; 2]) -> anyhow::Result<()> {
+    fn fill(self, w: &mut [F; 49], constants: [F; 2]) -> anyhow::Result<()> {
         match self {
             Self::Sigma => {
-                w[36] = sigma(&mut Native, w, constants);
+                w[48] = sigma(&mut Native, w, constants);
             }
             Self::Limb => {
                 let value = limb_sum(&mut Native, w, constants).to_canonical_u64();
@@ -255,7 +256,7 @@ impl SimpleGenerator<F, 2> for Fill {
         pw: &PartitionWitness<F>,
         out: &mut GeneratedValues<F>,
     ) -> anyhow::Result<()> {
-        let mut w = [F::ZERO; 38];
+        let mut w = [F::ZERO; 49];
         let n = self.kind.inputs();
         for (i, x) in w.iter_mut().enumerate().take(n) {
             *x = pw.get_target(Target::wire(self.row, i));
@@ -355,7 +356,7 @@ mod tests {
     use super::*;
     use plonky2::gates::gate_testing::test_low_degree;
 
-    fn valid(kind: Kind, w: &[F; 38], c: [F; 2]) -> bool {
+    fn valid(kind: Kind, w: &[F; 49], c: [F; 2]) -> bool {
         let mut checks = Vec::new();
         kind.evaluate(&mut Native, w, c, |x| checks.push(x));
         assert_eq!(checks.len(), kind.constraints());
@@ -363,13 +364,13 @@ mod tests {
     }
 
     #[test]
-    fn sigma_all_truth_tables_and_six_positions() -> anyhow::Result<()> {
+    fn sigma_all_truth_tables_and_eight_positions() -> anyhow::Result<()> {
         for mode in 0..3 {
             let c = [F::from_bool(mode == 1), F::from_bool(mode == 2)];
             for pattern in 0..64usize {
-                let mut row = [F::ZERO; 38];
+                let mut row = [F::ZERO; 49];
                 let mut expected = 0;
-                for i in 0..6 {
+                for i in 0..8 {
                     let word = (pattern + 13 * i) & 63;
                     for j in 0..6 {
                         row[6 * i + j] = F::from_bool((word >> j) & 1 != 0);
@@ -392,9 +393,9 @@ mod tests {
                     expected += (first + second) << i;
                 }
                 Kind::Sigma.fill(&mut row, c)?;
-                assert_eq!(row[36], F::from_canonical_u32(expected));
+                assert_eq!(row[48], F::from_canonical_u32(expected));
                 assert!(valid(Kind::Sigma, &row, c));
-                row[36] += F::ONE;
+                row[48] += F::ONE;
                 assert!(!valid(Kind::Sigma, &row, c));
             }
         }
@@ -403,14 +404,14 @@ mod tests {
 
     #[test]
     fn non_boolean_inputs_and_conflicting_flags_fail() -> anyhow::Result<()> {
-        for i in 0..36 {
-            let mut row = [F::ZERO; 38];
+        for i in 0..48 {
+            let mut row = [F::ZERO; 49];
             row[i] = F::TWO;
             Kind::Sigma.fill(&mut row, [F::ZERO; 2])?;
             assert!(!valid(Kind::Sigma, &row, [F::ZERO; 2]));
         }
         for c in [[F::ONE; 2], [F::ZERO, F::TWO], [F::TWO, F::ZERO]] {
-            assert!(!valid(Kind::Sigma, &[F::ZERO; 38], c));
+            assert!(!valid(Kind::Sigma, &[F::ZERO; 49], c));
         }
         Ok(())
     }
@@ -420,11 +421,11 @@ mod tests {
         let max = RADIX - 1;
         for (chunks, words, addend, sub) in [
             ([0; 4], [0; 4], 0, false),
-            ([126; 4], [max, max, max, 7], max, false),
+            ([510, 510, 510, 0], [max, max, max, 7], max, false),
             ([0; 4], [0, 0, max, 0], max, true),
             ([0; 4], [0, 0, 0, 1], max, true),
             (
-                [3, 75, 19, 99],
+                [3, 75, 319, 0],
                 [0xa3676b, 0x1d05, 0x2affad, 2],
                 0x7affef,
                 false,
@@ -432,7 +433,7 @@ mod tests {
             ([78, 17, 51, 0], [0x4a17, 0xff11, 0x5912, 1], 0xffff, true),
         ] {
             let c = [F::from_canonical_u64(addend), F::from_bool(sub)];
-            let mut row = [F::ZERO; 38];
+            let mut row = [F::ZERO; 49];
             for j in 0..4 {
                 row[j] = F::from_canonical_u64(chunks[j]);
                 row[j + 4] = F::from_canonical_u64(words[j]);
@@ -440,7 +441,7 @@ mod tests {
             let sigma: u64 = chunks
                 .into_iter()
                 .enumerate()
-                .map(|(i, v)| v << (6 * i))
+                .map(|(i, v)| v << (8 * i))
                 .sum();
             let sum = sigma + words[0] + words[1] + words[3] + addend;
             let expected = if sub { sum - words[2] } else { sum + words[2] };
@@ -449,7 +450,7 @@ mod tests {
             assert_eq!(row[32].to_canonical_u64(), expected & max);
             assert_eq!(row[33].to_canonical_u64(), expected >> 24);
             assert_eq!(row[37].to_canonical_u64(), expected & 0xffff);
-            for i in 8..38 {
+            for i in (8..38).chain([3]) {
                 let mut wrong = row;
                 wrong[i] += F::ONE;
                 assert!(!valid(Kind::Limb, &wrong, c), "output wire {i}");
@@ -462,12 +463,12 @@ mod tests {
     fn limb_rejects_non_boolean_decompositions_with_equal_sums() {
         // (2, -1) preserves the packed zero while violating Booleanity.
         for i in [8, 24, 34] {
-            let mut w = [F::ZERO; 38];
+            let mut w = [F::ZERO; 49];
             w[i] = F::TWO;
             w[i + 1] = F::NEG_ONE;
             assert!(!valid(Kind::Limb, &w, [F::ZERO; 2]));
         }
-        assert!(!valid(Kind::Limb, &[F::ZERO; 38], [F::ZERO, F::TWO]));
+        assert!(!valid(Kind::Limb, &[F::ZERO; 49], [F::ZERO, F::TWO]));
     }
 
     #[test]

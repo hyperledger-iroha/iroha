@@ -151,8 +151,20 @@ pub(super) fn open_attested_route(
         Error::InvariantViolation(format!("SCCP: {} {reason}", network.profile_key()).into())
     };
     if !network.is_attested() {
-        return Err(refuse("gets its route from the founding block only"));
+        return Err(refuse("is not an attested network"));
     }
+    open_empty_route(state_transaction, network)
+}
+
+/// Create protocol custody and the empty revision history for a verified profile.
+/// Only the profile owner or a matching paid token registration can call this.
+pub(super) fn open_empty_route(
+    state_transaction: &mut StateTransaction<'_, '_>,
+    network: SccpNetworkV1,
+) -> Result<(), Error> {
+    let refuse = |reason: &str| {
+        Error::InvariantViolation(format!("SCCP: {} {reason}", network.profile_key()).into())
+    };
     if store::routes::contains(&*state_transaction.world, &network) {
         return Err(refuse("already has its route"));
     }
@@ -544,13 +556,16 @@ mod tests {
     }
 
     #[test]
-    fn only_an_attested_network_opens_its_route_after_genesis() {
+    fn attested_profile_activation_cannot_open_a_non_attested_route() {
         let state = blank_state();
         let mut block = state.block(header(2));
         let mut stx = block.transaction();
         for network in FOUNDATION_ROUTES {
             let error = open_attested_route(&mut stx, network).expect_err("a founding route");
-            assert!(error.to_string().contains("founding block"), "{error}");
+            assert!(
+                error.to_string().contains("is not an attested network"),
+                "{error}"
+            );
         }
         let network = SccpNetworkV1::SolanaMainnet;
         let escrow = escrow_account(stx.network_id(), network).expect("route");

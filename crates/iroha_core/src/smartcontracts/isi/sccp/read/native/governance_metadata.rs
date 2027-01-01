@@ -135,6 +135,37 @@ fn count_rows<T>(
     Ok(count)
 }
 
+/// Read a single registration under the same committed view as the route registry.
+/// # Errors
+/// Rejects malformed IDs, missing registrations and exhausted request budgets.
+pub fn token(
+    view: &(impl StateReadOnly + ?Sized),
+    id: [u8; 16],
+    budget: &AllocationBudget,
+    control: SccpNativeReadControl<'_>,
+) -> Result<SccpNativeDataV1<iroha_sccp::api::SccpTokenRegistrationV1>> {
+    use iroha_data_model::asset::AssetDefinitionId;
+    use iroha_sccp::api::SccpTokenRegistrationV1;
+    deadline_check(control)?;
+    let asset_definition = AssetDefinitionId::from_uuid_bytes(id)
+        .map_err(|_| SccpNativeReadError::Request("invalid asset definition ID"))?;
+    let row = crate::smartcontracts::isi::sccp::token_registration::registration(
+        view.world(),
+        &asset_definition,
+    )
+    .ok_or(SccpNativeReadError::NotFound("token registration"))?;
+    let charge = budget.try_reserve_bytes(size_of::<SccpTokenRegistrationV1>())?;
+    deadline_check(control)?;
+    Ok(SccpNativeDataV1 {
+        data: SccpTokenRegistrationV1 {
+            asset_definition,
+            registered_by: row.registered_by.clone(),
+            registered_at_height: row.registered_at_height,
+        },
+        _charge: charge,
+    })
+}
+
 /// Borrow the registry in stored network order, admitting its reference shell first.
 /// # Errors
 /// Preserves original allocation, physical, deadline and cancellation refusal.

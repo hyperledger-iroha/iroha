@@ -698,6 +698,7 @@ mod tests {
         "iroha.runtime.taira_time_ironwood.schedule.v1",
         crate::isi::sccp::FundSccpReconciliationV1::WIRE_ID,
         crate::isi::sccp::ProveSccpRotationV1::WIRE_ID,
+        crate::isi::sccp::RegisterSccpTokenV1::WIRE_ID,
         crate::ivm_c10::RegisterSmartContractCodeC10V1::WIRE_ID,
         "iroha.sorafs.authority.attempt.create.v1",
         "iroha.sorafs.authority.propose.v1",

@@ -50015,6 +50015,33 @@
         ],
         "type": "object"
       },
+      "SccpTokenRegistrationV1": {
+        "additionalProperties": false,
+        "description": "Paid SCCP token registration in the committed view. Route activation is tracked separately.",
+        "properties": {
+          "asset_definition": {
+            "maxLength": 28,
+            "minLength": 28,
+            "pattern": "^[1-9A-HJ-NP-Za-km-z]{28}$",
+            "type": "string"
+          },
+          "registered_at_height": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "registered_by": {
+            "$ref": "#/components/schemas/CanonicalAccountId"
+          }
+        },
+        "required": [
+          "asset_definition",
+          "registered_by",
+          "registered_at_height"
+        ],
+        "type": "object"
+      },
       "SccpTonCodeRefV1": {
         "additionalProperties": false,
         "description": "TON code cell reference: representation hash and depth.",
@@ -118504,6 +118531,131 @@
           "authentication": "torii_default",
           "schemaVersion": 1,
           "stableRouteId": "sccp.solana.attestations"
+        },
+        "x-iroha-tool-effect": "read"
+      }
+    },
+    "/v1/sccp/tokens/{definition_id}": {
+      "get": {
+        "description": "Returns the account that paid for registration and the block height at which it committed. A missing registration returns 404.",
+        "operationId": "sccpTokenRegistrationV1",
+        "parameters": [
+          {
+            "description": "Canonical unprefixed Base58 asset definition ID. Torii verifies the version, UUIDv4 and checksum.",
+            "in": "path",
+            "name": "definition_id",
+            "required": true,
+            "schema": {
+              "maxLength": 28,
+              "minLength": 28,
+              "pattern": "^[1-9A-HJ-NP-Za-km-z]{28}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SccpTokenRegistrationV1"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of the JSON schema's typed payload.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The committed registration for this asset definition.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Always no-store for the current committed view.",
+                "schema": {
+                  "const": "no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "A path or query parameter is malformed."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The asset definition has no current paid SCCP registration."
+          },
+          "406": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The requested format is unavailable. Choose application/json or application/x-norito."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The request timed out or was stopped. The server published no partial data."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Heavy-query admission or rate limit refused the request."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Original source unavailable, unsupported scope, corruption or local allocation refusal. Unavailability is not proof of absence or pruning."
+          }
+        },
+        "security": [
+          {},
+          {
+            "IrohaApiToken": []
+          }
+        ],
+        "summary": "Read a paid SCCP token registration.",
+        "tags": [
+          "SCCP"
+        ],
+        "x-iroha-route-auth": {
+          "admission": "public",
+          "authentication": "torii_default",
+          "schemaVersion": 1,
+          "stableRouteId": "sccp.token.read"
         },
         "x-iroha-tool-effect": "read"
       }

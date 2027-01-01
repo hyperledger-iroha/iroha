@@ -1,5 +1,5 @@
 //! Fixed-point masking of U(t) + t^(n+1) V(t) at u, v and tau.
-//! The map has eight base coordinates. No individual opening is released.
+//! The map has eight base coordinates. No raw evaluation is released.
 //! TODO: account for pad-dependent transcripts and prove a hiding opening.
 use super::*;
 use plonky2::field::extension::quartic::QuarticExtension;

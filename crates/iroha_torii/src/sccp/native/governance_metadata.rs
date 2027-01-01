@@ -8,6 +8,7 @@ use iroha_core::{
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Selection {
     Registry,
+    Token([u8; 16]),
     Revisions,
     Readiness,
     Proposals,
@@ -17,6 +18,7 @@ impl Selection {
     pub(super) fn route(self) -> RouteDescriptor {
         match self {
             Self::Registry => sccp::REGISTRY,
+            Self::Token(_) => sccp::TOKEN,
             Self::Revisions => sccp::GOVERNANCE,
             Self::Readiness => sccp::GOVERNANCE_READINESS,
             Self::Proposals => sccp::GOVERNANCE_PROPOSALS,
@@ -35,6 +37,14 @@ pub(super) fn produce(
     headers: &HeaderMap,
 ) -> Result<Result<PreparedResponse, Error>, SccpNativeReadError> {
     Ok(match selection {
+        Selection::Token(id) => encode(
+            source::token(view, id, budget, control)?,
+            owner,
+            format,
+            maximum,
+            false,
+            headers,
+        ),
         Selection::Registry => encode(
             source::registry(view, budget, control)?,
             owner,
@@ -76,6 +86,27 @@ pub(super) fn produce(
             headers,
         ),
     })
+}
+
+/// Look up a paid token registration by its canonical asset definition ID.
+pub async fn handler_token(
+    State(app): State<SharedAppState>,
+    Path(id): Path<String>,
+    Extension(RouteExecutionDeadline(deadline)): Extension<RouteExecutionDeadline>,
+    headers: HeaderMap,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+) -> Result<Response, Error> {
+    let Ok(asset) = iroha_data_model::asset::AssetDefinitionId::parse_address_literal(&id) else {
+        return Ok(invalid("expected a canonical asset definition ID"));
+    };
+    serve(
+        app,
+        super::Selection::Governance(Selection::Token(asset.aid_bytes())),
+        deadline,
+        headers,
+        remote,
+    )
+    .await
 }
 
 pub async fn handler_registry(

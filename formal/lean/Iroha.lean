@@ -432,6 +432,7 @@ import Iroha.Isi.Governance.SccpRefund
 import Iroha.Isi.Governance.SccpSettle
 import Iroha.Isi.Governance.SccpSettleSpec
 import Iroha.Isi.Governance.SccpState
+import Iroha.Isi.Governance.SccpToken
 import Iroha.Isi.Governance.SccpVoid
 import Iroha.Isi.Governance.SccpVoidCatalog
 import Iroha.Isi.Governance.SignedBallot
@@ -1090,6 +1091,7 @@ import Iroha.Isi.Witness.Rwa
 import Iroha.Isi.Witness.RwaTransfer
 import Iroha.Isi.Witness.SccpEvidence
 import Iroha.Isi.Witness.SccpRecovery
+import Iroha.Isi.Witness.SccpToken
 import Iroha.Isi.Witness.SccpValue
 import Iroha.Isi.Witness.Settlement
 import Iroha.Isi.Witness.SettlementPair

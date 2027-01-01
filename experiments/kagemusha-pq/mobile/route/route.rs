@@ -16,6 +16,23 @@ mod layout;
 mod sha_gates;
 #[path = "source.rs"]
 mod source;
+// Test-only prover. Keep all 53 wire polynomials, 22 queries, rate,
+// blinding policy and grinding. Route 49 wires for the byte-wide sigma
+// gate. Four octary folds leave eight final coefficients at 2^15 rows.
+fn route_builder() -> B {
+    let mut cfg = crate::suite::config();
+    cfg.num_routed_wires = 49;
+    cfg.fri_config.reduction_strategy = plonky2::fri::FriReductionStrategy::ConstantArityBits(3, 3);
+    let mut b = B::new(cfg);
+    b.set_domain_separator(
+        b"KP/ROUTE/INVERSE/1/ZK-22-6-1-CAP0-R49-W53-FRI3333"
+            .iter()
+            .copied()
+            .map(F::from_canonical_u8)
+            .collect(),
+    );
+    b
+}
 type Routed = Capture<gap::narrow::Private>;
 
 const SIZES: [usize; 6] = [128, 128, 128, 256, 64, 64];
@@ -23,7 +40,7 @@ const SOURCE: usize = 983_704;
 const PRIVATE: usize = SOURCE - 2 * MASKS;
 const SIZE: usize = 1 << 20;
 const BASE: usize = SIZE - 512;
-const TAG: &[u8] = b"KP/PUBLIC-QUARTIC/1";
+const TAG: &[u8] = b"KP/PUBLIC-TILED/1";
 const MSG: usize = 1_524;
 const _: () = assert!(W < 63 && P + 29 < 192 && 192 + K + 2 <= 256);
 type Carry = [E; 7];

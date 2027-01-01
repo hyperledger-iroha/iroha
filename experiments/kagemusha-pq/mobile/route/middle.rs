@@ -19,16 +19,16 @@ fn scaled(x: Cubic, a: E) -> Cubic {
 
 // Columns are the coefficients of f, Tf, T²f, T³f in E[T]/M.
 // Only public query data enters the multiplication tables.
-struct Map([Cubic; 4]);
+pub(super) struct Map([Cubic; 4]);
 impl Map {
-    fn new(mut f: Cubic, m: Cubic) -> Self {
+    pub(super) fn new(mut f: Cubic, m: Cubic) -> Self {
         Self(from_fn(|_| {
             let [a, b, c, d] = f;
             f = [-d * m[0], a - d * m[1], b - d * m[2], c - d * m[3]];
             [a, b, c, d]
         }))
     }
-    fn apply(&self, x: Cubic) -> Cubic {
+    pub(super) fn apply(&self, x: Cubic) -> Cubic {
         self.0
             .iter()
             .zip(x)

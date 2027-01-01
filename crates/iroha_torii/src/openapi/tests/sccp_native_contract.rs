@@ -112,6 +112,7 @@ fn sccp_native_routes_match_catalog_and_exact_selectors() {
         (sccp::FINALITY, "SccpCertificateV1"),
         (sccp::CURRENT_COMMITTEE, "SccpGenerationV1"),
         (sccp::COMMITTEE, "SccpGenerationV1"),
+        (sccp::TOKEN, "SccpTokenRegistrationV1"),
         (sccp::FORGERY_HOLD, "SccpForgeryHoldViewV1"),
         (sccp::FAST_PAUSE, "SccpFastPauseViewV1"),
         (sccp::EVIDENCE_ANCHOR, "SccpAnchorWitnessBundleV1"),
@@ -172,6 +173,7 @@ fn sccp_native_routes_match_catalog_and_exact_selectors() {
         sccp::CURRENT_COMMITTEE,
         sccp::COMMITTEE,
         sccp::COMMITTEE_ROTATIONS,
+        sccp::TOKEN,
         sccp::FORGERY_HOLD,
         sccp::FAST_PAUSE,
         sccp::EVIDENCE_ANCHOR,
@@ -186,6 +188,49 @@ fn sccp_native_routes_match_catalog_and_exact_selectors() {
         assert!(responses["200"]["headers"].get("ETag").is_none());
         assert!(responses.get("304").is_none());
     }
+}
+
+#[test]
+fn sccp_token_registration_matches_the_canonical_selector_and_record() {
+    use iroha_data_model::asset::AssetDefinitionId;
+    use iroha_model_base::domain::DomainId;
+    use iroha_sccp::api::SccpTokenRegistrationV1;
+    use iroha_torii_shared::route_catalog::sccp;
+
+    let document = canonical_document();
+    let operation = &document["paths"][sccp::TOKEN.path()]["get"];
+    let parameters = operation["parameters"].as_array().unwrap();
+    assert_eq!(parameters.len(), 1);
+    let selector = &parameters[0];
+    assert_eq!(selector["name"].as_str(), Some("definition_id"));
+    assert_eq!(selector["in"].as_str(), Some("path"));
+    assert_eq!(selector["required"].as_bool(), Some(true));
+    assert!(operation["responses"].get("400").is_some());
+    assert!(operation["responses"].get("404").is_some());
+
+    let record = SccpTokenRegistrationV1 {
+        asset_definition: AssetDefinitionId::derive_from_components(
+            DomainId::try_new("bank", "universal").unwrap(),
+            "cash".parse().unwrap(),
+        ),
+        registered_by: iroha_test_samples::ALICE_ID.clone(),
+        registered_at_height: 2,
+    };
+    let schemas = component_schemas(&document);
+    let data = norito::json::to_value(&record).unwrap();
+    assert_closed_fields(schemas, "SccpTokenRegistrationV1", &data);
+    let fields = &schemas["SccpTokenRegistrationV1"]["properties"];
+    assert_eq!(fields["asset_definition"], selector["schema"]);
+    assert_eq!(
+        selector["schema"]["pattern"].as_str(),
+        Some("^[1-9A-HJ-NP-Za-km-z]{28}$")
+    );
+    assert_eq!(data["asset_definition"].as_str().unwrap().len(), 28);
+    assert_eq!(fields["registered_by"], schema_ref("CanonicalAccountId"));
+    assert_eq!(
+        fields["registered_at_height"]["format"].as_str(),
+        Some("uint64")
+    );
 }
 
 #[test]

@@ -1,5 +1,6 @@
 //! SCCP v1 read-model views (`specs/sccp.md` §6).
 //!
+//! - [`SccpTokenRegistrationV1`] (`GET /v1/sccp/tokens/{definition_id}`): who registered a token and when.
 //! - [`SccpMessageStatusV1`] (`GET /v1/sccp/messages/{message_id}`): the status union of an
 //!   outbound record (recorded, voided, refunded, stranded), an inbound record (pending,
 //!   released, bounced) or an id Taira does not know.
@@ -16,6 +17,7 @@
 
 use iroha_data_model::{
     account::AccountId,
+    asset::AssetDefinitionId,
     bridge::SccpNetworkV1,
     governance::{anonymous_ballot::AnonymousGovernanceAttemptV1, types::ProposalContentId},
     sccp::{
@@ -36,6 +38,32 @@ pub const MAX_RECENT_MESSAGES: usize = 50;
 pub const MAX_OUTBOUND_PAGE: usize = 256;
 /// Largest `GET /v1/sccp/controls/{network}/{revision}` page (§6).
 pub const MAX_CONTROLS_PAGE: usize = 64;
+
+/// Paid token registration on Taira. Route activation is tracked separately.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Hash,
+    Decode,
+    Encode,
+    norito::derive::JsonSerialize,
+    norito::derive::JsonDeserialize,
+)]
+#[norito(no_fast_from_json)]
+#[norito(decode_from_slice)]
+#[norito(deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_sccp::api::SccpTokenRegistrationV1")]
+pub struct SccpTokenRegistrationV1 {
+    /// Existing asset definition entered into the registry.
+    pub asset_definition: AssetDefinitionId,
+    /// Account that submitted the registration.
+    pub registered_by: AccountId,
+    /// Height of the block that committed the registration.
+    pub registered_at_height: u64,
+}
 
 // ---------------------------------------------------------------------------------------------
 // Message status union

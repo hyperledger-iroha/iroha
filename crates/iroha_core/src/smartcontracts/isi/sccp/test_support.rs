@@ -175,6 +175,13 @@ impl SampleInstructions {
         }
     }
 
+    /// Registration of the canonical KUSD definition.
+    pub(crate) fn register_token() -> iroha_data_model::isi::sccp::RegisterSccpTokenV1 {
+        iroha_data_model::isi::sccp::RegisterSccpTokenV1 {
+            asset_definition: iroha_data_model::sccp::escrow::sccp_taira_kusd_asset_definition_id(),
+        }
+    }
+
     /// Return an explicit voluntary contribution to a specific reconciliation window.
     pub(crate) fn fund() -> iroha_data_model::isi::sccp::FundSccpReconciliationV1 {
         iroha_data_model::isi::sccp::FundSccpReconciliationV1 {
@@ -287,6 +294,7 @@ impl SampleInstructions {
             .into(),
             Self::fund().into(),
             Self::rotation().into(),
+            Self::register_token().into(),
         ]
     }
 }
