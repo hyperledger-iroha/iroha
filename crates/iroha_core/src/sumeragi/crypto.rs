@@ -20,7 +20,9 @@ use parking_lot::{Mutex, RwLock};
 #[cfg(test)]
 mod allocation_tests;
 pub(crate) mod funded;
+mod hybrid_signing;
 mod hybrid_verification;
+pub use hybrid_signing::MlDsaSigner;
 
 /// Request-local committee construction preserves resource refusal separately from bad keys.
 #[derive(Debug)]
