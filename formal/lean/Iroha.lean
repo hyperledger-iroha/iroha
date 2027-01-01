@@ -664,6 +664,7 @@ import Iroha.Isi.Registry.MetadataFeePolicy
 import Iroha.Isi.Registry.MetadataNft
 import Iroha.Isi.Registry.MetadataNftRemoval
 import Iroha.Isi.Registry.MetadataObjects
+import Iroha.Isi.Registry.MetadataPoll
 import Iroha.Isi.Registry.MetadataReceiptTree
 import Iroha.Isi.Registry.MetadataTrigger
 import Iroha.Isi.Registry.MultisigApproval

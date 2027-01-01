@@ -1,7 +1,8 @@
 import Iroha.Isi.Registry.MetadataEnrollment
 
-/-! Boxed account metadata, including native retail enrollment. The combined step relation uses
-one shared account table for ordinary writes and removals. -/
+/-! Account metadata with native retail enrollment. The combined step relation uses one shared
+account table for ordinary writes and removals. `MetadataPoll` adds the application poll branch and
+registers the complete handler. -/
 namespace Iroha.Isi.Registry.Metadata.Retail
 
 theorem preserves_record (a d k v) {w w' : World State}
@@ -162,57 +163,5 @@ theorem reachable_records {w w' : World State} (h : Reach Step w w') (key : Nat)
     cases hs with
     | set a d k v ex => exact preserves_record a d k v ex key r ih
     | remove a d k ex => simpa [((erase_eq _ _ _ _ _).1 ex).2] using ih
-
-isi "iroha.set_key_value" / "Account" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/account.rs::impl Execute for SetKeyValue<Account>",
-    "crates/iroha_core/src/executor_initial_permission_authority.rs::fn validate_initial_native_instruction_authority(",
-    "crates/iroha_core/src/executor_initial_permission_authority.rs::fn can_modify_account_metadata(",
-    "crates/iroha_core/src/executor.rs::fn execute_initial_instruction(",
-    "crates/iroha_core/src/executor.rs::fn extract_account_metadata_target(",
-    "crates/iroha_core/src/executor.rs::fn authority_has_permission(",
-    "crates/iroha_core/src/executor.rs::fn authority_has_direct_permission(",
-    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub(crate) fn is_reserved_multisig_metadata_key(",
-    "crates/iroha_core/src/smartcontracts/limits.rs::pub fn enforce_json_size(",
-    "crates/iroha_core/src/retail_fee.rs::pub(crate) fn enroll(",
-    "crates/iroha_core/src/retail_fee.rs::fn world_read_error(",
-    "crates/iroha_core/src/retail_fee.rs::fn invalid(",
-    "crates/iroha_core/src/retail_fee.rs::pub(crate) fn ensure_not_rekeyed(",
-    "crates/iroha_core/src/retail_fee.rs::pub fn is_account_issuer_for_primary_alias(",
-    "crates/iroha_data_model/src/account/rekey.rs::pub fn domain_id(",
-    "crates/iroha_core/src/retail_fee.rs::pub fn account_state(",
-    "crates/iroha_data_model/src/parameter/custom/collection.rs::pub fn get_by_name(",
-    "crates/iroha_core/src/retail_fee.rs::fn registry(",
-    "crates/iroha_core/src/retail_fee.rs::pub fn policy_at(",
-    "crates/iroha_data_model/src/validation_fee.rs::impl ValidationFeePolicyRegistryV1 {",
-    "crates/iroha_data_model/src/validation_fee.rs::impl ValidationFeePolicyV1 {",
-    "crates/iroha_data_model/src/validation_fee.rs::fn validate_registry_entry_authorization(",
-    "crates/iroha_data_model/src/validation_fee.rs::impl ValidationFeeParliamentAuthorizationV1 {",
-    "crates/iroha_data_model/src/validation_fee.rs::impl ValidationFeeTreasuryPayoutBindingV1 {",
-    "crates/iroha_data_model/src/validation_fee/payout.rs::impl ValidationFeePayoutPolicyRegistryV1 {",
-    "crates/iroha_data_model/src/validation_fee/payout.rs::impl ValidationFeePayoutPolicyEntryV1 {",
-    "crates/iroha_data_model/src/validation_fee/payout.rs::impl ValidationFeeRewardCustodyV1 {",
-    "crates/iroha_data_model/src/validation_fee/retail.rs::impl RetailFeeScheduleV1 {",
-    "crates/iroha_data_model/src/validation_fee/retail.rs::pub fn validate_retail_activation(",
-    "crates/iroha_data_model/src/validation_fee/retail.rs::pub fn honiara_month_bounds(",
-    "crates/iroha_data_model/src/validation_fee/retail.rs::pub fn enroll(account_id: AccountId,",
-    "crates/iroha_core/src/retail_fee.rs::fn stored_balance(",
-    "crates/iroha_core/src/retail_fee.rs::pub fn write_account(",
-    "crates/iroha_core/src/retail_fee/reward_history.rs::pub(super) fn update(",
-    "crates/iroha_core/src/retail_fee/reward_history.rs::pub fn ensure_reward_history_open(",
-    "crates/iroha_core/src/retail_fee.rs::pub fn receipt_wallet_id(",
-    "crates/iroha_core/src/retail_fee.rs::pub fn receipt_head(",
-    "crates/iroha_core/src/retail_fee.rs::fn initialize_receipt_head(",
-    "crates/iroha_core/src/retail_fee.rs::fn write_receipt_head(",
-    "crates/iroha_core/src/validation_fee_rewards/head_tree.rs::pub fn update_receipt_head_tree(",
-    "crates/iroha_core/src/validation_fee_rewards/head_tree.rs::fn update(",
-    "crates/iroha_core/src/validation_fee_rewards/head_tree.rs::fn store_branch(",
-    "crates/iroha_core/src/validation_fee_rewards/head_tree.rs::fn read_branch(",
-    "crates/iroha_core/src/validation_fee_rewards/head_tree.rs::fn expand("]
-  model := exec
-  characterization := [ok_iff]
-  effects := [within]
-  authority := [authority]
-  invariant := [preserves_record, already_enrolled]
-  property := [first_enrollment, wrong_issuer_refused, issuer_token_enrolls]
 
 end Iroha.Isi.Registry.Metadata.Retail
