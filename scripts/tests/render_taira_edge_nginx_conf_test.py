@@ -1383,6 +1383,54 @@ TEST_SITE_BODY = b"<!doctype html><title>SoraFS</title>"
 TEST_SITE_SHA = MODULE.hashlib.sha256(TEST_SITE_BODY).hexdigest()
 
 
+def test_uranai_stages_exact_origins_and_single_send_before_publication(tmp_path, monkeypatch):
+    roster = tmp_path / "roster.toml"
+    _write_roster(roster)
+    output = tmp_path / "edge.conf"
+    args = ["--roster", str(roster), "--output", str(output)]
+    monkeypatch.setattr(MODULE, "probe_sorafs_site", lambda *_a, **_k: sys.exit("unexpected probe"))
+    assert MODULE.main(args) == 0
+    default = output.read_text()
+    other = TEST_SITE_CID[:-1] + "a"
+    assert MODULE.main([*args, "--uranai-site-cid", TEST_SITE_CID, "--uranai-site-cid", other]) == 0
+    rendered = output.read_text()
+    for cid in (TEST_SITE_CID, other):
+        row = f'  "https://{cid}.sorafs.taira.sora.org" $http_origin;'
+        assert rendered.count(row) == 1 and cid not in default
+    marker = "location = /v1/gov/anonymous-ballots/polls {"
+    assert rendered.count(marker) == 1 and marker not in default
+    block = _location_block(rendered, marker)
+    assert "proxy_pass http://taira_public_edge_upstream;" in block
+    assert "proxy_next_upstream off;" in block
+    assert "access_log off;" in block
+    assert "proxy_pass_request_headers off;" in block
+    assert re.findall(r"proxy_set_header (.*);", block) == ["Host $host", "Content-Type $content_type"]
+    assert "$remote_addr" not in block and "non_idempotent" not in block
+    assert MODULE.main(args) == 0
+    assert output.read_text() == default
+
+
+def test_uranai_rejects_wrong_origins_and_scopes_before_output(tmp_path):
+    import pytest
+
+    output = tmp_path / "edge.conf"
+    output.write_text("unchanged")
+    args = ["--roster", str(EXAMPLE_ROSTER_PATH), "--output", str(output), "--uranai-site-cid"]
+    for cid in ("", "*", TEST_SITE_CID.upper(), "https://" + TEST_SITE_CID, TEST_SITE_CID + ".evil",
+                TEST_SITE_CID + "/", TEST_SITE_CID[:-1] + "5", "ba" + "a" * 57):
+        with pytest.raises(SystemExit):
+            MODULE.main([*args, cid])
+    for flags in (["--public-host", "other.example"], ["--cid-host-suffix", "other.example"],
+                  ["--validator-listeners-only"], ["--validator-verification-listeners-only"],
+                  ["--private-backend-listeners-only"], ["--uranai-site-cid", TEST_SITE_CID]):
+        with pytest.raises(SystemExit):
+            MODULE.main([*args, TEST_SITE_CID, *flags])
+    with pytest.raises(SystemExit):
+        MODULE.main(["--verify-sorafs-site", f"{TEST_SITE_CID}:{TEST_SITE_SHA}",
+                     "--uranai-site-cid", TEST_SITE_CID])
+    assert output.read_text() == "unchanged"
+
+
 def test_cid_routes_select_only_serving_approved_replicas(tmp_path, monkeypatch):
     roster = tmp_path / "roster.toml"
     _write_roster(roster)
@@ -1403,6 +1451,7 @@ def test_cid_routes_select_only_serving_approved_replicas(tmp_path, monkeypatch)
     assert ":18081 " in selected and ":18082 " in selected
     assert ":18080 " not in selected and ":18083 " not in selected
     assert f"~^/(?:v1/)?sorafs/cid/{TEST_SITE_CID}(?:/|$) taira_cid_read_0;" in rendered
+    assert f'"https://{TEST_SITE_CID}.sorafs.taira.sora.org" $http_origin;' not in rendered
     assert f"~^{TEST_SITE_CID}\\.sorafs\\.taira\\.sora\\.org$ taira_cid_read_0;" in rendered
     pinned = _location_block(rendered, "location ^~ /v1/sorafs/storage/")
     assert "proxy_pass http://taira_public_edge_upstream;" in pinned
