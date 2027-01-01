@@ -48,7 +48,7 @@ theorem step_hist {c : Crypto} {w w' : World State} (sh : Shape w.fam.boundaries
     hist w.fam.nowMs w.fam.boundaries ≤ hist w'.fam.nowMs w'.fam.boundaries := by
   cases st with
   | ratify h =>
-    obtain ⟨_, e, _, _, _, _, rfl⟩ := (ratify_ok ..).1 h
+    obtain ⟨_, e, _, _, _, _, _, rfl⟩ := (ratify_ok ..).1 h
     rw [e]; exact Nat.zero_le _
   | @raise w' a f ss h =>
     obtain ⟨⟨p, ok⟩, rfl⟩ := (raise_ok ..).1 h

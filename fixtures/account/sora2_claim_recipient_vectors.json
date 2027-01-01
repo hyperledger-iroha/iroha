@@ -17,6 +17,7 @@
       "claims": [],
       "derived": "attested",
       "note": "a burn at the reservation start block",
+      "other_asset_mints": [],
       "rows": [
         {
           "amount": "1",
@@ -33,7 +34,8 @@
           "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000001"
         }
       ],
-      "store": []
+      "store": [],
+      "unexpected_authorities": []
     },
     {
       "burns": [
@@ -52,6 +54,7 @@
       "claims": [],
       "derived": "attested",
       "note": "a burn one block before it",
+      "other_asset_mints": [],
       "rows": [
         {
           "amount": "1",
@@ -65,7 +68,8 @@
           "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000002"
         }
       ],
-      "store": []
+      "store": [],
+      "unexpected_authorities": []
     },
     {
       "burns": [
@@ -94,6 +98,7 @@
       "claims": [],
       "derived": "attested",
       "note": "two burns in one transaction, burn 0 naming R2 and burn 1 naming R1: rows follow the burn index, not the recipient",
+      "other_asset_mints": [],
       "rows": [
         {
           "amount": "1",
@@ -118,7 +123,8 @@
           "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000003"
         }
       ],
-      "store": []
+      "store": [],
+      "unexpected_authorities": []
     },
     {
       "burns": [
@@ -147,6 +153,7 @@
       "claims": [],
       "derived": "attested",
       "note": "two burns in one transaction before the start: several burns first",
+      "other_asset_mints": [],
       "rows": [
         {
           "amount": "1",
@@ -171,7 +178,8 @@
           "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000004"
         }
       ],
-      "store": []
+      "store": [],
+      "unexpected_authorities": []
     },
     {
       "burns": [
@@ -190,6 +198,7 @@
       "claims": [],
       "derived": "attested",
       "note": "an unresolvable recipient before the start: the start first",
+      "other_asset_mints": [],
       "rows": [
         {
           "amount": "1",
@@ -203,7 +212,8 @@
           "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000005"
         }
       ],
-      "store": []
+      "store": [],
+      "unexpected_authorities": []
     },
     {
       "burns": [
@@ -222,6 +232,7 @@
       "claims": [],
       "derived": "attested",
       "note": "a derived recipient at the start",
+      "other_asset_mints": [],
       "rows": [
         {
           "amount": "1",
@@ -235,7 +246,8 @@
           "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000006"
         }
       ],
-      "store": []
+      "store": [],
+      "unexpected_authorities": []
     },
     {
       "burns": [
@@ -254,6 +266,7 @@
       "claims": [],
       "derived": "attested",
       "note": "an amount with nine fractional digits: network XOR represents it",
+      "other_asset_mints": [],
       "rows": [
         {
           "amount": "0.000000001",
@@ -270,7 +283,8 @@
           "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000007"
         }
       ],
-      "store": []
+      "store": [],
+      "unexpected_authorities": []
     },
     {
       "burns": [
@@ -289,6 +303,7 @@
       "claims": [],
       "derived": "attested",
       "note": "an amount with ten fractional digits: network XOR does not represent it",
+      "other_asset_mints": [],
       "rows": [
         {
           "amount": "0.0000000001",
@@ -302,7 +317,8 @@
           "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000008"
         }
       ],
-      "store": []
+      "store": [],
+      "unexpected_authorities": []
     },
     {
       "burns": [
@@ -321,6 +337,7 @@
       "claims": [],
       "derived": "attested",
       "note": "an amount with eighteen fractional digits before the start: the start first",
+      "other_asset_mints": [],
       "rows": [
         {
           "amount": "1.000000000000000001",
@@ -334,7 +351,8 @@
           "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000009"
         }
       ],
-      "store": []
+      "store": [],
+      "unexpected_authorities": []
     },
     {
       "burns": [
@@ -353,6 +371,7 @@
       "claims": [],
       "derived": "attested",
       "note": "an amount of thirty integer digits and nine fractional digits, written exactly",
+      "other_asset_mints": [],
       "rows": [
         {
           "amount": "123456789012345678901234567890.123456789",
@@ -369,7 +388,8 @@
           "sora2_tx_hash": "000000000000000000000000000000000000000000000000000000000000000a"
         }
       ],
-      "store": []
+      "store": [],
+      "unexpected_authorities": []
     },
     {
       "burns": [
@@ -406,6 +426,7 @@
       "claims": [],
       "derived": "unattested",
       "note": "without evidence for D a version 1 recipient that would be paid is reviewed; a version 2 recipient is paid",
+      "other_asset_mints": [],
       "rows": [
         {
           "amount": "1",
@@ -444,7 +465,8 @@
           "sora2_tx_hash": "000000000000000000000000000000000000000000000000000000000000000d"
         }
       ],
-      "store": []
+      "store": [],
+      "unexpected_authorities": []
     },
     {
       "burns": [
@@ -474,6 +496,8 @@
         {
           "amount": "1",
           "applied": true,
+          "asset_definition_hex": "00000000000040008000000000000001",
+          "authority_hex": "020001205f7cbf9a659cf123009e5b0c2cc0285dfa5ed76bedae07cd281af72706be9536",
           "destination_hex": "020001200b513ad9b4924015ca0902ed079044d3ac5dbec2306f06948c10da8eb6e39f2d",
           "height": 1000,
           "recipient": {
@@ -484,6 +508,8 @@
         {
           "amount": "1",
           "applied": false,
+          "asset_definition_hex": "00000000000040008000000000000001",
+          "authority_hex": "020001205f7cbf9a659cf123009e5b0c2cc0285dfa5ed76bedae07cd281af72706be9536",
           "destination_hex": "020001208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
           "height": 999,
           "recipient": {
@@ -494,6 +520,7 @@
       ],
       "derived": "attested",
       "note": "a burn claimed at the checkpoint is consumed; a rejected claim consumes nothing",
+      "other_asset_mints": [],
       "rows": [
         {
           "amount": "1",
@@ -524,7 +551,8 @@
           "sora2_tx_hash": "000000000000000000000000000000000000000000000000000000000000000f"
         }
       ],
-      "store": []
+      "store": [],
+      "unexpected_authorities": []
     },
     {
       "burns": [
@@ -544,6 +572,8 @@
         {
           "amount": "1",
           "applied": true,
+          "asset_definition_hex": "00000000000040008000000000000001",
+          "authority_hex": "040103d2674a3db48ec166e983756ff5fa1897048039a547c357bef49b83987d622207b6586b9168d19cde5f44f4a61e3ea8",
           "destination_hex": "040187c28e4ab4762ca45119ec307375081610e97b073d5d00d3dd092fa30d30e0c71511f0b59951d29ee4416e0e8cd293a5",
           "height": 1001,
           "recipient": "soraQﾌSﾚtｺ4ﾈﾎｹｦﾗｸﾋﾓQLWNa8ﾜﾜcUcXﾙﾈyzEｱｺﾘdﾁNﾈYcﾑﾄAﾆLｾｽfﾒｹ3joヰ2sNy5C52HK",
@@ -552,6 +582,7 @@
       ],
       "derived": "attested",
       "note": "a burn claimed after the checkpoint, to the adopted ID, is held, not consumed",
+      "other_asset_mints": [],
       "rows": [
         {
           "amount": "1",
@@ -570,7 +601,8 @@
           "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000010"
         }
       ],
-      "store": []
+      "store": [],
+      "unexpected_authorities": []
     },
     {
       "burns": [
@@ -589,6 +621,7 @@
       "claims": [],
       "derived": "attested",
       "note": "a burn the store marks claimed without an applied claim at the checkpoint is held",
+      "other_asset_mints": [],
       "rows": [
         {
           "amount": "1",
@@ -612,7 +645,8 @@
           "claimed": true,
           "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000011"
         }
-      ]
+      ],
+      "unexpected_authorities": []
     },
     {
       "burns": [
@@ -641,6 +675,7 @@
       "claims": [],
       "derived": "attested",
       "note": "a claimed store record whose hash the executor does not accept holds every burn",
+      "other_asset_mints": [],
       "rows": [
         {
           "amount": "1",
@@ -684,7 +719,8 @@
           "claimed": false,
           "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000013"
         }
-      ]
+      ],
+      "unexpected_authorities": []
     },
     {
       "burns": [
@@ -712,6 +748,8 @@
         {
           "amount": "1",
           "applied": true,
+          "asset_definition_hex": "00000000000040008000000000000001",
+          "authority_hex": "020001205f7cbf9a659cf123009e5b0c2cc0285dfa5ed76bedae07cd281af72706be9536",
           "destination_hex": "020001200b513ad9b4924015ca0902ed079044d3ac5dbec2306f06948c10da8eb6e39f2d",
           "height": 1000,
           "recipient": {
@@ -722,6 +760,7 @@
       ],
       "derived": "attested",
       "note": "an unreadable applied hash at H holds even an unrelated burn",
+      "other_asset_mints": [],
       "rows": [
         {
           "amount": "1",
@@ -756,7 +795,8 @@
           "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000015"
         }
       ],
-      "store": []
+      "store": [],
+      "unexpected_authorities": []
     },
     {
       "burns": [
@@ -776,6 +816,8 @@
         {
           "amount": "1",
           "applied": true,
+          "asset_definition_hex": "00000000000040008000000000000001",
+          "authority_hex": "040103d2674a3db48ec166e983756ff5fa1897048039a547c357bef49b83987d622207b6586b9168d19cde5f44f4a61e3ea8",
           "destination_hex": "040190de0db2e2b814f22908f6795057612dd8a0e94eeca78ea6e33ce6152363f2ba47cb4777f22d069fac8a2846d04b4b46",
           "height": 1001,
           "recipient": "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
@@ -784,6 +826,7 @@
       ],
       "derived": "attested",
       "note": "an unreadable applied hash after H holds payment without consuming a burn",
+      "other_asset_mints": [],
       "rows": [
         {
           "amount": "1",
@@ -802,7 +845,8 @@
           "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000016"
         }
       ],
-      "store": []
+      "store": [],
+      "unexpected_authorities": []
     },
     {
       "burns": [
@@ -819,6 +863,7 @@
       "claims": [],
       "derived": "attested",
       "note": "an unknown version has no parser even with a valid commitment recipient",
+      "other_asset_mints": [],
       "rows": [
         {
           "amount": "1",
@@ -832,7 +877,8 @@
           "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000017"
         }
       ],
-      "store": []
+      "store": [],
+      "unexpected_authorities": []
     },
     {
       "burns": [
@@ -859,6 +905,7 @@
       "claims": [],
       "derived": "attested",
       "note": "a zero burn reserves no XOR for either recipient version",
+      "other_asset_mints": [],
       "rows": [
         {
           "amount": "0",
@@ -883,13 +930,588 @@
           "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000019"
         }
       ],
-      "store": []
+      "store": [],
+      "unexpected_authorities": []
+    },
+    {
+      "burns": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "recipient": {
+            "rekey": "R1"
+          },
+          "sora2_block": 25867650,
+          "sora2_tx_hash": "000000000000000000000000000000000000000000000000000000000000001a",
+          "version": 1
+        },
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "recipient": {
+            "rekey": "R2"
+          },
+          "sora2_block": 25867651,
+          "sora2_tx_hash": "000000000000000000000000000000000000000000000000000000000000001b",
+          "version": 1
+        }
+      ],
+      "case_id": "B20",
+      "claims": [
+        {
+          "amount": "1",
+          "applied": true,
+          "asset_definition_hex": "00000000000040008000000000000002",
+          "authority_hex": "02000421023bc4de092ab5c71e14c75d75c5dec2e0ac0c2db8ec0280bec3b062f106457a25",
+          "destination_hex": "020001200b513ad9b4924015ca0902ed079044d3ac5dbec2306f06948c10da8eb6e39f2d",
+          "height": 1000,
+          "recipient": {
+            "rekey": "R1"
+          },
+          "sora2_tx_hash": "0x000000000000000000000000000000000000000000000000000000000000001a"
+        },
+        {
+          "amount": "7",
+          "applied": true,
+          "asset_definition_hex": "00000000000040008000000000000002",
+          "authority_hex": "02000421023bc4de092ab5c71e14c75d75c5dec2e0ac0c2db8ec0280bec3b062f106457a25",
+          "destination_hex": "020001208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+          "height": 1000,
+          "recipient": {
+            "rekey": "R2"
+          },
+          "sora2_tx_hash": "0x000000000000000000000000000000000000000000000000000000000000001b"
+        }
+      ],
+      "derived": "attested",
+      "note": "a stranger's mints of its own asset at the checkpoint, for the exact amount and another one, consume nothing",
+      "other_asset_mints": [
+        0,
+        1
+      ],
+      "rows": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [],
+          "payable": true,
+          "resolution": {
+            "recipient": {
+              "class": "single",
+              "new_id_hex": "040187c28e4ab4762ca45119ec307375081610e97b073d5d00d3dd092fa30d30e0c71511f0b59951d29ee4416e0e8cd293a5"
+            }
+          },
+          "sora2_tx_hash": "000000000000000000000000000000000000000000000000000000000000001a"
+        },
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [],
+          "payable": true,
+          "resolution": {
+            "recipient": {
+              "class": "single",
+              "new_id_hex": "040190de0db2e2b814f22908f6795057612dd8a0e94eeca78ea6e33ce6152363f2ba47cb4777f22d069fac8a2846d04b4b46"
+            }
+          },
+          "sora2_tx_hash": "000000000000000000000000000000000000000000000000000000000000001b"
+        }
+      ],
+      "store": [],
+      "unexpected_authorities": []
+    },
+    {
+      "burns": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "recipient": {
+            "rekey": "R1"
+          },
+          "sora2_block": 25867650,
+          "sora2_tx_hash": "000000000000000000000000000000000000000000000000000000000000001c",
+          "version": 1
+        },
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "recipient": {
+            "rekey": "R2"
+          },
+          "sora2_block": 25867651,
+          "sora2_tx_hash": "000000000000000000000000000000000000000000000000000000000000001d",
+          "version": 1
+        }
+      ],
+      "case_id": "B21",
+      "claims": [
+        {
+          "amount": "1",
+          "applied": true,
+          "asset_definition_hex": "00000000000040008000000000000002",
+          "authority_hex": "0404118b7259d4c99a591bbb04e8a40ffa3dc5e4e6d4b4f58f3894cd48723df90371d4ae862444c14fb0d83b05d6c08def62",
+          "destination_hex": "040187c28e4ab4762ca45119ec307375081610e97b073d5d00d3dd092fa30d30e0c71511f0b59951d29ee4416e0e8cd293a5",
+          "height": 1001,
+          "recipient": "soraQﾌSﾚtｺ4ﾈﾎｹｦﾗｸﾋﾓQLWNa8ﾜﾜcUcXﾙﾈyzEｱｺﾘdﾁNﾈYcﾑﾄAﾆLｾｽfﾒｹ3joヰ2sNy5C52HK",
+          "sora2_tx_hash": "0x000000000000000000000000000000000000000000000000000000000000001c"
+        },
+        {
+          "amount": "7",
+          "applied": true,
+          "asset_definition_hex": "00000000000040008000000000000002",
+          "authority_hex": "0404118b7259d4c99a591bbb04e8a40ffa3dc5e4e6d4b4f58f3894cd48723df90371d4ae862444c14fb0d83b05d6c08def62",
+          "destination_hex": "040190de0db2e2b814f22908f6795057612dd8a0e94eeca78ea6e33ce6152363f2ba47cb4777f22d069fac8a2846d04b4b46",
+          "height": 1001,
+          "recipient": "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
+          "sora2_tx_hash": "0x000000000000000000000000000000000000000000000000000000000000001d"
+        }
+      ],
+      "derived": "attested",
+      "note": "the same mints after the checkpoint hold nothing",
+      "other_asset_mints": [
+        0,
+        1
+      ],
+      "rows": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [],
+          "payable": true,
+          "resolution": {
+            "recipient": {
+              "class": "single",
+              "new_id_hex": "040187c28e4ab4762ca45119ec307375081610e97b073d5d00d3dd092fa30d30e0c71511f0b59951d29ee4416e0e8cd293a5"
+            }
+          },
+          "sora2_tx_hash": "000000000000000000000000000000000000000000000000000000000000001c"
+        },
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [],
+          "payable": true,
+          "resolution": {
+            "recipient": {
+              "class": "single",
+              "new_id_hex": "040190de0db2e2b814f22908f6795057612dd8a0e94eeca78ea6e33ce6152363f2ba47cb4777f22d069fac8a2846d04b4b46"
+            }
+          },
+          "sora2_tx_hash": "000000000000000000000000000000000000000000000000000000000000001d"
+        }
+      ],
+      "store": [],
+      "unexpected_authorities": []
+    },
+    {
+      "burns": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "recipient": {
+            "rekey": "R1"
+          },
+          "sora2_block": 25867650,
+          "sora2_tx_hash": "000000000000000000000000000000000000000000000000000000000000001e",
+          "version": 1
+        }
+      ],
+      "case_id": "B22",
+      "claims": [
+        {
+          "amount": "1",
+          "applied": true,
+          "asset_definition_hex": "00000000000040008000000000000002",
+          "authority_hex": "02000421023bc4de092ab5c71e14c75d75c5dec2e0ac0c2db8ec0280bec3b062f106457a25",
+          "destination_hex": "020001200b513ad9b4924015ca0902ed079044d3ac5dbec2306f06948c10da8eb6e39f2d",
+          "height": 1000,
+          "recipient": {
+            "rekey": "R1"
+          },
+          "sora2_tx_hash": "0X000000000000000000000000000000000000000000000000000000000000001e"
+        },
+        {
+          "amount": "1",
+          "applied": true,
+          "asset_definition_hex": "00000000000040008000000000000002",
+          "authority_hex": "0404118b7259d4c99a591bbb04e8a40ffa3dc5e4e6d4b4f58f3894cd48723df90371d4ae862444c14fb0d83b05d6c08def62",
+          "destination_hex": "040187c28e4ab4762ca45119ec307375081610e97b073d5d00d3dd092fa30d30e0c71511f0b59951d29ee4416e0e8cd293a5",
+          "height": 1001,
+          "recipient": "soraQﾌSﾚtｺ4ﾈﾎｹｦﾗｸﾋﾓQLWNa8ﾜﾜcUcXﾙﾈyzEｱｺﾘdﾁNﾈYcﾑﾄAﾆLｾｽfﾒｹ3joヰ2sNy5C52HK",
+          "sora2_tx_hash": "unknown"
+        }
+      ],
+      "derived": "attested",
+      "note": "an unreadable hash on a mint of another asset holds nothing on either side of the checkpoint",
+      "other_asset_mints": [
+        0,
+        1
+      ],
+      "rows": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [],
+          "payable": true,
+          "resolution": {
+            "recipient": {
+              "class": "single",
+              "new_id_hex": "040187c28e4ab4762ca45119ec307375081610e97b073d5d00d3dd092fa30d30e0c71511f0b59951d29ee4416e0e8cd293a5"
+            }
+          },
+          "sora2_tx_hash": "000000000000000000000000000000000000000000000000000000000000001e"
+        }
+      ],
+      "store": [],
+      "unexpected_authorities": []
+    },
+    {
+      "burns": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "recipient": {
+            "rekey": "R1"
+          },
+          "sora2_block": 25867650,
+          "sora2_tx_hash": "000000000000000000000000000000000000000000000000000000000000001f",
+          "version": 1
+        },
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "recipient": {
+            "rekey": "R2"
+          },
+          "sora2_block": 25867651,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000020",
+          "version": 1
+        }
+      ],
+      "case_id": "B23",
+      "claims": [
+        {
+          "amount": "1",
+          "applied": true,
+          "asset_definition_hex": "00000000000040008000000000000001",
+          "authority_hex": "02000421023bc4de092ab5c71e14c75d75c5dec2e0ac0c2db8ec0280bec3b062f106457a25",
+          "destination_hex": "020001200b513ad9b4924015ca0902ed079044d3ac5dbec2306f06948c10da8eb6e39f2d",
+          "height": 1000,
+          "recipient": {
+            "rekey": "R1"
+          },
+          "sora2_tx_hash": "0x000000000000000000000000000000000000000000000000000000000000001f"
+        },
+        {
+          "amount": "1",
+          "applied": true,
+          "asset_definition_hex": "00000000000040008000000000000001",
+          "authority_hex": "0404118b7259d4c99a591bbb04e8a40ffa3dc5e4e6d4b4f58f3894cd48723df90371d4ae862444c14fb0d83b05d6c08def62",
+          "destination_hex": "040190de0db2e2b814f22908f6795057612dd8a0e94eeca78ea6e33ce6152363f2ba47cb4777f22d069fac8a2846d04b4b46",
+          "height": 1001,
+          "recipient": "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
+          "sora2_tx_hash": "0x0000000000000000000000000000000000000000000000000000000000000020"
+        }
+      ],
+      "derived": "attested",
+      "note": "an XOR mint by an account that is not an approved claim signer still counts as a payment",
+      "other_asset_mints": [],
+      "rows": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": true,
+          "holds": [],
+          "payable": false,
+          "resolution": {
+            "recipient": {
+              "class": "single",
+              "new_id_hex": "040187c28e4ab4762ca45119ec307375081610e97b073d5d00d3dd092fa30d30e0c71511f0b59951d29ee4416e0e8cd293a5"
+            }
+          },
+          "sora2_tx_hash": "000000000000000000000000000000000000000000000000000000000000001f"
+        },
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [
+            "claimed_after_height"
+          ],
+          "payable": false,
+          "resolution": {
+            "recipient": {
+              "class": "single",
+              "new_id_hex": "040190de0db2e2b814f22908f6795057612dd8a0e94eeca78ea6e33ce6152363f2ba47cb4777f22d069fac8a2846d04b4b46"
+            }
+          },
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000020"
+        }
+      ],
+      "store": [],
+      "unexpected_authorities": [
+        0,
+        1
+      ]
+    },
+    {
+      "burns": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "remark_hex": "6e6f74206a736f6e",
+          "sora2_block": 25867650,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000021"
+        },
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "recipient": {
+            "rekey": "R1"
+          },
+          "sora2_block": 25867651,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000022",
+          "version": 1
+        },
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "remark_hex": "ff00",
+          "sora2_block": 25867652,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000023"
+        },
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "remark_hex": "",
+          "sora2_block": 25867653,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000024"
+        }
+      ],
+      "case_id": "B24",
+      "claims": [],
+      "derived": "attested",
+      "note": "a remark that is not JSON, not UTF-8 or absent is reviewed beside a payable burn",
+      "other_asset_mints": [],
+      "rows": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [],
+          "payable": false,
+          "resolution": {
+            "review": "remark"
+          },
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000021"
+        },
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [],
+          "payable": true,
+          "resolution": {
+            "recipient": {
+              "class": "single",
+              "new_id_hex": "040187c28e4ab4762ca45119ec307375081610e97b073d5d00d3dd092fa30d30e0c71511f0b59951d29ee4416e0e8cd293a5"
+            }
+          },
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000022"
+        },
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [],
+          "payable": false,
+          "resolution": {
+            "review": "remark"
+          },
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000023"
+        },
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [],
+          "payable": false,
+          "resolution": {
+            "review": "remark"
+          },
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000024"
+        }
+      ],
+      "store": [],
+      "unexpected_authorities": []
+    },
+    {
+      "burns": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "remark_hex": "ff00",
+          "sora2_block": 25867649,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000026"
+        },
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "recipient": {
+            "rekey": "R1"
+          },
+          "sora2_block": 25867650,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000025",
+          "version": 1
+        },
+        {
+          "amount": "1",
+          "burn_index": 1,
+          "remark_hex": "ff00",
+          "sora2_block": 25867650,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000025"
+        },
+        {
+          "amount": "0",
+          "burn_index": 0,
+          "remark_hex": "ff00",
+          "sora2_block": 25867651,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000027"
+        }
+      ],
+      "case_id": "B25",
+      "claims": [],
+      "derived": "attested",
+      "note": "an unreadable remark is reviewed last: several burns, the start and a zero amount come first",
+      "other_asset_mints": [],
+      "rows": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [],
+          "payable": false,
+          "resolution": {
+            "review": "before_reservation_start"
+          },
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000026"
+        },
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [],
+          "payable": false,
+          "resolution": {
+            "review": "several_burns"
+          },
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000025"
+        },
+        {
+          "amount": "1",
+          "burn_index": 1,
+          "consumed": false,
+          "holds": [],
+          "payable": false,
+          "resolution": {
+            "review": "several_burns"
+          },
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000025"
+        },
+        {
+          "amount": "0",
+          "burn_index": 0,
+          "consumed": false,
+          "holds": [],
+          "payable": false,
+          "resolution": {
+            "review": "zero_amount"
+          },
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000027"
+        }
+      ],
+      "store": [],
+      "unexpected_authorities": []
+    },
+    {
+      "burns": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "recipient": {
+            "rekey": "R1"
+          },
+          "sora2_block": 25867650,
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000028",
+          "version": 1
+        }
+      ],
+      "case_id": "B26",
+      "claims": [
+        {
+          "amount": "1",
+          "applied": true,
+          "asset_definition_hex": "00000000000040008000000000000001",
+          "authority_hex": "020001205f7cbf9a659cf123009e5b0c2cc0285dfa5ed76bedae07cd281af72706be9536",
+          "destination_hex": "020001200b513ad9b4924015ca0902ed079044d3ac5dbec2306f06948c10da8eb6e39f2d",
+          "height": 1000,
+          "recipient": {
+            "rekey": "R1"
+          },
+          "sora2_tx_hash": "0x0000000000000000000000000000000000000000000000000000000000000028"
+        },
+        {
+          "amount": "1",
+          "applied": true,
+          "asset_definition_hex": "00000000000040008000000000000002",
+          "authority_hex": "02000421023bc4de092ab5c71e14c75d75c5dec2e0ac0c2db8ec0280bec3b062f106457a25",
+          "destination_hex": "020001200b513ad9b4924015ca0902ed079044d3ac5dbec2306f06948c10da8eb6e39f2d",
+          "height": 1000,
+          "recipient": {
+            "rekey": "R1"
+          },
+          "sora2_tx_hash": "0x0000000000000000000000000000000000000000000000000000000000000028"
+        }
+      ],
+      "derived": "attested",
+      "note": "a mint of another asset beside the payment is not a second payment",
+      "other_asset_mints": [
+        1
+      ],
+      "rows": [
+        {
+          "amount": "1",
+          "burn_index": 0,
+          "consumed": true,
+          "holds": [],
+          "payable": false,
+          "resolution": {
+            "recipient": {
+              "class": "single",
+              "new_id_hex": "040187c28e4ab4762ca45119ec307375081610e97b073d5d00d3dd092fa30d30e0c71511f0b59951d29ee4416e0e8cd293a5"
+            }
+          },
+          "sora2_tx_hash": "0000000000000000000000000000000000000000000000000000000000000028"
+        }
+      ],
+      "store": [],
+      "unexpected_authorities": []
     }
   ],
   "checkpoint": 1000,
+  "claim_authorities": [
+    "020001205f7cbf9a659cf123009e5b0c2cc0285dfa5ed76bedae07cd281af72706be9536",
+    "040103d2674a3db48ec166e983756ff5fa1897048039a547c357bef49b83987d622207b6586b9168d19cde5f44f4a61e3ea8"
+  ],
   "conventions": {
-    "burns": "a burn case's derived is attested (D with its evidence at the checkpoint) or unattested (D's records without it); its claims are committed at their height, the destination being the retired ID at or below the checkpoint and the adopted ID above it; its store is the claim application's store export",
+    "burns": "a burn case's derived is attested (D with its evidence at the checkpoint) or unattested (D's records without it); its claims are committed at their height, the destination and authority being retired IDs at or below the checkpoint and adopted IDs above it; its store is the claim application's store export; a burn has version and recipient, or the remark_hex of a remark that cannot be read (empty: no remark)",
     "chain_discriminant": 753,
+    "claims": "only an applied mint of network_xor_definition_hex is a payment; other_asset_mints and unexpected_authorities are positions in the case's claims: applied mints of another asset, and applied XOR mints by an account outside claim_authorities",
     "derived": "D is the derived vectors of fixtures/account/rekey_vectors.json; derived_inventory is its count and digest (DerivedInventory::of, derived_inventory_sha256)",
     "hex": "lowercase, no prefix",
     "outcome": "pay: the new ID and its class; review: the review code",
@@ -902,6 +1524,7 @@
     "sha256": "70c816b3b0c882cb267ba63869671f0c4bd9f0de4aad4522ebc6fccf907dec41"
   },
   "generator": "scripts/sora2_claim_recipient_vectors.py",
+  "network_xor_definition_hex": "00000000000040008000000000000001",
   "recipients": [
     {
       "case_id": "rekey-R1",

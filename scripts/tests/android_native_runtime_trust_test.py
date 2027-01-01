@@ -30,11 +30,11 @@ class RuntimeTrustTests(unittest.TestCase):
                     with self.assertRaises(RuntimeError):runner.validate_profile_environment(profile,env)
     def test_only_exact_explicit_authorities_are_accepted(self):
         for profile in runner.AUTHENTICATED_CARGO_PROFILES:
-            for authority in ["boi-taira-v1", "cbsi-release-v1", "application-release-v1"]:
+            for authority in ["boi-taira-v1", "application-release-v1"]:
                 env=self.environment(profile);env[runner.WALLET_RUNTIME_AUTHORITY_INPUT]=authority
                 runner.validate_profile_environment(profile,env)
                 self.assertEqual(runner.wallet_runtime_authority(authority),authority)
-            for authority in ["", "bpng", "cbsi", "bpng-taira-v6", "bpng-taira-v7", "boi", "BOI-TAIRA-V1", "boi-taira-v1\n", " boi-taira-v1", "BPNG-TAIRA-V7", "bpng-taira-v7\n", "application", "ApplicationReleaseV1", "APPLICATION-RELEASE-V1", "application-release-v1\n", " application-release-v1", " cbsi-release-v1"]:
+            for authority in ["", "bpng", "cbsi", "bpng-taira-v6", "bpng-taira-v7", "boi", "BOI-TAIRA-V1", "boi-taira-v1\n", " boi-taira-v1", "BPNG-TAIRA-V7", "bpng-taira-v7\n", "application", "ApplicationReleaseV1", "APPLICATION-RELEASE-V1", "application-release-v1\n", " application-release-v1", "cbsi-release-v1"]:
                 env=self.environment(profile);env[runner.WALLET_RUNTIME_AUTHORITY_INPUT]=authority
                 with self.assertRaises(RuntimeError):runner.validate_profile_environment(profile,env)
     def test_boi_v2_is_an_exact_android_selection(self):
@@ -74,7 +74,7 @@ class RuntimeTrustTests(unittest.TestCase):
                 self.assertEqual(result.stdout, "")
                 self.assertEqual(
                     result.stderr,
-                    "[-] MOBILE_SDK_WALLET_RUNTIME_AUTHORITY must be boi-taira-v1, cbsi-release-v1, or application-release-v1\n",
+                    "[-] MOBILE_SDK_WALLET_RUNTIME_AUTHORITY must be boi-taira-v1 or application-release-v1\n",
                 )
     def test_apple_builder_accepts_exact_authorities_before_rejecting_bad_public_root(self):
         builder = Path(__file__).parents[1] / "build_norito_xcframework.sh"

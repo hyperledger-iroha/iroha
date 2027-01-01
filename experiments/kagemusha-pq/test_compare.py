@@ -216,6 +216,29 @@ class CompareTests(unittest.TestCase):
             self.path.write_text(uncached.replace(verified + "\n", ""))
             self.assertEqual(compare.pq(args)[1].cached_peak, 0)
 
+    def test_handoff_charges_companions_and_preserves_leg_totals(self):
+        # Byte counts only. Each envelope independently reaches 10,033
+        # including its own framing but the maxima occur in different legs.
+        frames = [(5837, 7884, 9948), (5836, 7885, 9949)]
+        with redirect_stdout(StringIO()) as log:
+            self.assertEqual(compare.handoff_budget(frames), (0, 0, 0))
+        self.assertIn("exchange_bytes=23670 scope=signed_records", log.getvalue())
+        self.assertIn("role=payment signed_bytes=7885 overhead_bytes=2148 "
+                      "message_bytes=10033 signed_limit=7885 margin_bytes=0", log.getvalue())
+        with redirect_stdout(StringIO()):
+            self.assertEqual(compare.handoff_budget([(5838, 7886, 9950)]), (-1, -1, -1))
+            self.assertEqual(compare.handoff_budget([(9932, 9123, 9949)], account=1, payer=810),
+                             (0, 0, 0))
+
+    def test_handoff_rejects_missing_or_out_of_range_sizes(self):
+        for frames in ([], [(1, 2)], [(1, 2, 3, 4)], [(1, 0, 3)], [(1, True, 3)],
+                       [(1, 2, compare.pixel.MAX_PUBLIC + 1)]):
+            with self.assertRaises(ValueError):
+                compare.handoff_budget(frames)
+        for options in (dict(account=0), dict(account=4097), dict(payer=0), dict(payer=2049)):
+            with self.assertRaises(ValueError):
+                compare.handoff_budget([(1, 2, 3)], **options)
+
     def test_distinct_thresholds_use_medians_and_maxima(self):
         # Arithmetic boundaries only. The CLI requires complete retained evidence.
         control = compare.Measurements([10, 11, 12], 123, [(1, 2, 3)] * 3)
@@ -232,6 +255,7 @@ class CompareTests(unittest.TestCase):
             self.assertIn("PQ leg_1 payment_bytes=9000,9100,8990 min=8990 median=9000 max=9100", log.getvalue())
             self.assertIn("PQ leg_2 payment_bytes=9500,10035,10034 min=9500 median=10034 max=10035", log.getvalue())
             self.assertIn("PQ leg_2 total_bytes=17101,17586,17835", log.getvalue())
+            self.assertIn("projected_ipm1 role=payment signed_bytes=10035", log.getvalue())
             self.assertIn("target_max=10033 overage_bytes=2 payment=FAIL", log.getvalue())
             self.args.require_envelope = True
             self.assertEqual(compare.compare(self.args), 1)

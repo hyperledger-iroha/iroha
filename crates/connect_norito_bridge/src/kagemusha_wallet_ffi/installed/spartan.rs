@@ -331,7 +331,7 @@ impl<P: advance::KagemushaWalletPlatformV1 + 'static> open::Admission for Progra
                 account_public_key,
                 selected: Some(SelectedEnrollment {
                     asset: self.binding.asset_original(),
-                    issuer: self.binding.selected.enrollment_certificate(),
+                    issuer: self.binding.selected.shared_issuer()?,
                 }),
             },
             other => other,

@@ -3,9 +3,7 @@ import XCTest
 
 final class ContractAddressV1Tests: XCTestCase {
     /// The subject is the protocol account `iroha:contract-subject:v1` over the literal's UTF-8
-    /// bytes (`specs/account_id_commitment.md` section 6.10). TODO(account-id cutover): compare
-    /// with Rust's `ContractAddress::subject_id` vector once the validation-fee fixture is
-    /// regenerated; the value below is the Swift owner's.
+    /// bytes (`specs/account_id_commitment.md` section 6.10).
     func testSubjectIsTheContractSubjectProtocolAccount() throws {
         let literal = "irohac1qyqqqqqqqqqqqqz6putm9wv6wkf4r22v02ktg4af7n3n7egd607g2"
         let subject = AccountIdBytes.protocolAccount(
@@ -20,6 +18,16 @@ final class ContractAddressV1Tests: XCTestCase {
         XCTAssertEqual(
             try ContractAddressV1.subjectAccountId(literal),
             "sora2F8ﾁzFﾌﾜwｹ4dGﾇYﾒUyヰTﾙｿヱJyﾚｷXw7yfKrrﾓdﾒﾑﾂZｴﾚｦn7mﾚjﾃ3ﾛｴ9W9ﾛtyRKWJTXC"
+        )
+    }
+
+    /// `ContractAddress::subject_id` for `KNOWN_ADDRESS` in
+    /// `crates/iroha_data_model/tests/contract_subject_derivation.rs`, rendered on chain 753.
+    func testSubjectMatchesRustContractAddressVector() throws {
+        let literal = "irohac1qyqqqqqqqqqqqqpze5aq5vfxha4qlvu4q80e0ff4yesw50c37z96q"
+        XCTAssertEqual(
+            try ContractAddressV1.subjectAccountId(literal),
+            "sora2FAﾗﾚﾛsﾌﾔ2fScjｻｼxﾗUuXu1yGｶfﾉﾁｱﾇM5YﾓﾇpzSf8ﾖcDfNｵﾇｾﾂﾃ8ｵﾕ4ﾄRﾗﾄｴ6LXSSV"
         )
     }
 

@@ -10,10 +10,10 @@ final class AccountAddressTests: XCTestCase {
         let vector = try AccountIdVectors.load().positive("V1")
         let address = try AccountAddress.fromAdmittedKey(try XCTUnwrap(vector.publicKey), algorithm: "ed25519")
 
-        XCTAssertEqual(try address.canonicalHex(), vector.canonicalHex)
-        XCTAssertEqual(try address.canonicalBytes(), vector.id)
-        XCTAssertEqual(try address.toI105(networkPrefix: 753), vector.i105Sora)
-        XCTAssertEqual(try address.toI105(networkPrefix: 0x0171), vector.i105Test)
+        XCTAssertEqual(address.canonicalHex(), vector.canonicalHex)
+        XCTAssertEqual(address.canonicalBytes(), vector.id)
+        XCTAssertEqual(address.toI105(networkPrefix: 753), vector.i105Sora)
+        XCTAssertEqual(address.toI105(networkPrefix: 0x0171), vector.i105Test)
         XCTAssertEqual(address.accountClass, .singleKey)
         XCTAssertEqual(address.singleKeyAlgorithm, .ed25519)
         XCTAssertEqual(try AccountAddress.parseEncoded(vector.i105Sora, expectedPrefix: 753), address)
@@ -54,7 +54,7 @@ final class AccountAddressTests: XCTestCase {
         for vector in try AccountIdVectors.load().positives where vector.accountClass == "single" {
             let algorithm = try XCTUnwrap(vector.algorithm)
             let address = try AccountAddress.fromAdmittedKey(try XCTUnwrap(vector.publicKey), algorithm: algorithm)
-            XCTAssertEqual(try address.canonicalBytes(), vector.id, vector.caseId)
+            XCTAssertEqual(address.canonicalBytes(), vector.id, vector.caseId)
             XCTAssertEqual(address.singleKeyAlgorithm?.wireName, algorithm, vector.caseId)
         }
     }
@@ -88,7 +88,7 @@ final class AccountAddressTests: XCTestCase {
             }
             var admitted: [String] = []
             let built = try builder.buildValidated { _, algorithm in admitted.append(algorithm) }
-            XCTAssertEqual(try built.address.canonicalBytes(), vector.id, vector.caseId)
+            XCTAssertEqual(built.address.canonicalBytes(), vector.id, vector.caseId)
             XCTAssertEqual(admitted.count, vector.members.count, vector.caseId)
             XCTAssertEqual(built.policy.members.map(\.publicKey), vector.members.map(\.publicKey), vector.caseId)
             XCTAssertEqual(built.address.accountClass, .multisig, vector.caseId)
@@ -203,7 +203,7 @@ final class AccountAddressTests: XCTestCase {
 
     func testI105PrefixMismatch() throws {
         let address = try AccountAddress.fromCanonicalBytes(try AccountIdVectors.load().positive("V1").id)
-        let i105 = try address.toI105(networkPrefix: 5)
+        let i105 = address.toI105(networkPrefix: 5)
         XCTAssertThrowsError(try AccountAddress.parseEncoded(i105, expectedPrefix: 9)) { error in
             guard case let AccountAddressError.unexpectedNetworkPrefix(expected, found) = error else {
                 return XCTFail("unexpected error: \(error)")
@@ -215,13 +215,13 @@ final class AccountAddressTests: XCTestCase {
 
     func testInspectI105NetworkPrefixReportsProfileWithoutRewriting() throws {
         let address = try AccountAddress.fromCanonicalBytes(try AccountIdVectors.load().positive("V2").id)
-        let minamoto = try address.toI105(networkPrefix: 0x02F1)
+        let minamoto = address.toI105(networkPrefix: 0x02F1)
         let prefix = try AccountAddress.inspectI105NetworkPrefix(minamoto, expectedPrefix: 0x02F1)
         XCTAssertEqual(prefix.sentinel, "sora")
         XCTAssertEqual(prefix.chainDiscriminant, 0x02F1)
         XCTAssertEqual(prefix.profileName, "minamoto")
 
-        let custom = try address.toI105(networkPrefix: 42)
+        let custom = address.toI105(networkPrefix: 42)
         let customPrefix = try AccountAddress.inspectI105NetworkPrefix(custom)
         XCTAssertEqual(customPrefix.sentinel, "n42")
         XCTAssertEqual(customPrefix.chainDiscriminant, 42)
@@ -386,9 +386,9 @@ final class AccountAddressTests: XCTestCase {
             let vector = vectors.positive(caseId)
             XCTAssertEqual(vector.publicKey?.count, size, caseId)
             let address = try AccountAddress.fromCanonicalBytes(vector.id)
-            XCTAssertEqual(try address.canonicalBytes().prefix(2), Data([0x04, curve]), caseId)
+            XCTAssertEqual(address.canonicalBytes().prefix(2), Data([0x04, curve]), caseId)
             XCTAssertEqual(address.singleKeyAlgorithm?.wireName, algorithm, caseId)
-            XCTAssertEqual(try address.canonicalBytes().count, AccountIdCommitment.idLength, caseId)
+            XCTAssertEqual(address.canonicalBytes().count, AccountIdCommitment.idLength, caseId)
         }
         // The default algorithm of `fromAccount` is ML-DSA-65.
         try requireNativeTestCapability(
@@ -404,7 +404,7 @@ final class AccountAddressTests: XCTestCase {
     func testDisplayFormats() throws {
         let vector = try AccountIdVectors.load().positive("V1")
         let address = try AccountAddress.fromCanonicalBytes(vector.id)
-        let formats = try address.displayFormats()
+        let formats = address.displayFormats()
 
         XCTAssertEqual(formats.networkPrefix, 753)
         XCTAssertEqual(formats.i105, vector.i105Sora)

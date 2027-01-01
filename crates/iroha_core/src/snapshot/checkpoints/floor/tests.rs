@@ -128,8 +128,24 @@ fn keep(state: &State, root: &Path, key: &KeyPair, chunk: NonZeroUsize) {
 }
 
 fn fixture(suffix: usize) -> Fixture {
+    fixture_with_adoption(suffix, false)
+}
+
+fn fixture_with_adoption(suffix: usize, adopted: bool) -> Fixture {
     let mut chain = chain();
     chain.commit(Vec::new());
+    let history = adopted.then(|| {
+        let certificate = crate::state::native_execution_tip::adoption_fixture::certificate(&chain);
+        let record = certificate.record;
+        let approval = certificate
+            .verify(record.network, &record.id().unwrap())
+            .unwrap();
+        crate::kura::PredecessorHistory::Approved(Box::new(approval))
+    });
+    if adopted && suffix > 0 {
+        // The exact retained floor is an ordinary current block following the imported cut.
+        chain.commit(Vec::new());
+    }
     let height = chain.height();
     let snapshots = tempfile::tempdir().unwrap();
     let key = KeyPair::random();
@@ -172,11 +188,12 @@ fn fixture(suffix: usize) -> Fixture {
         &nexus.configured_lane_catalog,
     )
     .unwrap();
-    let copy = replay_check::copy_store(
+    let copy = replay_check::copy_store_with_history(
         &source,
         &configuration,
         &nexus.lane_config,
         &nexus.configured_lane_catalog,
+        history,
         &mut |_| {},
     )
     .unwrap();
@@ -235,6 +252,58 @@ fn replay(f: &Fixture) -> ReplayedFloorCheckpoint {
 }
 
 #[test]
+fn adopted_checkpoint_floor_requires_a_current_successor_even_with_a_verified_import() {
+    run(|| {
+        let f = fixture_with_adoption(0, true);
+        assert!(matches!(
+            restore(&f),
+            Err(FloorRehearsalError::Invalid(
+                "requested checkpoint requires its actual certified successor"
+            ))
+        ));
+    });
+}
+
+#[test]
+fn adopted_checkpoint_floor_rechecks_original_predecessor_frames_and_authority() {
+    run(|| {
+        let f = fixture_with_adoption(1, true);
+        let approval = f.copy.verified_adoption().unwrap();
+        let source = StoppedSource::capture(
+            Arc::clone(&f.source),
+            &f.copy,
+            f.template.ivm_execution_budget(),
+        )
+        .unwrap();
+        assert!(matches!(&source.genesis, SourceGenesis::Approved(_)));
+        source.revalidate(&f.copy).unwrap();
+        let h = NonZeroUsize::new(usize::try_from(approval.record().height).unwrap()).unwrap();
+        // Even though every hash-journal slot and the terminal body still match, a
+        // changed predecessor frame in the replay copy invalidates the retained owner.
+        f.copy.corrupt_native_frame_for_test(h);
+        assert!(source.revalidate(&f.copy).is_err());
+    });
+}
+
+#[test]
+fn adopted_checkpoint_floor_preserves_the_pin_across_replay() {
+    run(|| {
+        let f = fixture_with_adoption(1, true);
+        let approval = f.copy.verified_adoption().unwrap();
+        let mut configured = iroha_config::parameters::user::UpgradeCheckpoint {
+            height: approval.record().height,
+            block_hash: approval.record().block_hash,
+            adoption_record: Some(*approval.record_id()),
+        };
+        let completed = replay(&f);
+        completed.require_adoption(Some(&configured)).unwrap();
+        assert!(completed.require_adoption(None).is_err());
+        configured.adoption_record = Some([0x77; 32]);
+        assert!(completed.require_adoption(Some(&configured)).is_err());
+    });
+}
+
+#[test]
 fn exact_retained_checkpoint_replays_only_its_suffix_and_signs_the_model_statement() {
     run(|| {
         let f = fixture(2);
@@ -251,6 +320,17 @@ fn exact_retained_checkpoint_replays_only_its_suffix_and_signs_the_model_stateme
             .replay(&mut |height, _| heights.push(height))
             .unwrap();
         assert_eq!(heights, [f.height + 1, f.height + 2]);
+        completed.require_adoption(None).unwrap();
+        let mut checkpoint = iroha_config::parameters::user::UpgradeCheckpoint {
+            height: f.height,
+            block_hash: [1; 32],
+            adoption_record: Some([2; 32]),
+        };
+        let refusal = completed.require_adoption(Some(&checkpoint)).unwrap_err();
+        assert!(refusal.contains("above its checkpoint"), "{refusal}");
+        checkpoint.height -= 1;
+        let refusal = completed.require_adoption(Some(&checkpoint)).unwrap_err();
+        assert!(refusal.contains("verified certificate"), "{refusal}");
         assert_eq!(
             completed
                 .checked_replayed_state()

@@ -46,12 +46,15 @@ fn record(keys: &[KeyPair]) -> AdoptionRecordV1 {
         imported_state_root: [3; 32],
         committee: committee_digest(&committee(keys)).unwrap(),
         selection: SelectionId([5; 32]),
-        authorization: [0; 32],
+        authorization: [6; 32],
     }
 }
 
 fn anchor(keys: &[KeyPair]) -> RuntimeAdoptionAnchorV1 {
-    let record = record(keys);
+    signed_anchor(keys, record(keys))
+}
+
+fn signed_anchor(keys: &[KeyPair], record: AdoptionRecordV1) -> RuntimeAdoptionAnchorV1 {
     RuntimeAdoptionAnchorV1 {
         attestations: keys
             .iter()
@@ -129,6 +132,31 @@ fn the_boundaries_round_trip_and_name_their_block() {
     assert!(anchor.in_force(0));
     assert!(!floor.in_force(98) && floor.in_force(99));
     assert_ne!(floor_at(6000).id().unwrap(), floor_at(6001).id().unwrap());
+}
+
+#[test]
+fn ratification_requires_an_authorization_outside_taira() {
+    let keys = keys(4);
+    let committee = committee(&keys);
+    let taira = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed(
+        crate::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1,
+    )));
+    for network in [network(7), taira] {
+        for authorization in [[0; 32], [6; 32]] {
+            let record = AdoptionRecordV1 {
+                network,
+                authorization,
+                ..record(&keys)
+            };
+            let anchor = signed_anchor(&keys, record);
+            let result = anchor.check_ratification(None, &network, &committee, 9000, chain);
+            if (network == taira) == (authorization == [0; 32]) {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(CheckpointError::Authorization)));
+            }
+        }
+    }
 }
 
 #[test]

@@ -65,7 +65,7 @@ test("lane corpus keeps every lane state and exact unsigned range", () => {
   assert.equal(running.record.committee.length, 4);
   assert.ok(running.record.committee.every(({ peer, pop }) => peer.startsWith("ea0130") && Buffer.from(pop, "base64").length === 96));
   assert.equal(running.record.closing, null);
-  assert.deepEqual([...running.record.params.key_allowed_algorithms], ["bls_normal"]);
+  assert.deepEqual([...running.record.params.key_allowed_algorithms], ["bls_normal", "ml-dsa"]);
   assert.equal(running.record.params.due_work_max_lag_ms, 60_000);
   assert.deepEqual(running.record.da_layout, {
     encoding: { encoding: "reed_solomon16", details: null }, chunk_size_bytes: 262144,

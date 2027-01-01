@@ -30935,21 +30935,30 @@ impl State {
         let stateless_cache_cap = pipeline.stateless_cache_cap;
         let pipeline_cache_size = pipeline.cache_size;
         let durable_height = exact_durable_height;
-        let latest_block_header = NonZeroUsize::new(durable_height)
-            .map(|height| kura.get_block(height, &execution_budget))
-            .transpose()
-            .map_err(|error| match error {
-                crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
-                    MergeLedgerCommitError::ExecutionDeferred(reason)
-                }
-                crate::execution_attempt::ExecutionAttemptError::Rejected(error) => {
-                    MergeLedgerCommitError::ExecutionStatePublication(format!(
-                        "cannot read original latest block: {error}"
-                    ))
-                }
-            })?
-            .flatten()
-            .map(|block| block.header());
+        // A stopped-store rehearsal creates a blank template at the durable tip before
+        // loading the approved State. At H only the authenticated ledger header is readable.
+        let latest_block_header = if let Some(approval) = kura
+            .verified_adoption()
+            .filter(|approval| usize::try_from(approval.record().height) == Ok(durable_height))
+        {
+            Some(*approval.checkpoint_header())
+        } else {
+            NonZeroUsize::new(durable_height)
+                .map(|height| kura.get_block(height, &execution_budget))
+                .transpose()
+                .map_err(|error| match error {
+                    crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
+                        MergeLedgerCommitError::ExecutionDeferred(reason)
+                    }
+                    crate::execution_attempt::ExecutionAttemptError::Rejected(error) => {
+                        MergeLedgerCommitError::ExecutionStatePublication(format!(
+                            "cannot read original latest block: {error}"
+                        ))
+                    }
+                })?
+                .flatten()
+                .map(|block| block.header())
+        };
         let tiered_backend = Arc::new(PublicationMutex::new(TieredStateBackend::default()));
         let tiered_snapshot_worker = TieredSnapshotWorker::new(
             Arc::clone(&tiered_backend),
@@ -39615,6 +39624,8 @@ pub trait StateReadOnly: WorldStateSnapshot {
     }
     /// Creation time of the latest committed block. Returns none if genesis is not committed.
     ///
+    /// An approved import retains H in the predecessor layout. Its certificate
+    /// and this view's native execution tip must agree before lending H's clock.
     /// A portable checkpoint store omits the body of its checkpoint H permanently.
     /// Complete-State restoration authenticated H's header and clock through the portable
     /// successor and published them as the original native execution tip, so while H is the
@@ -39632,6 +39643,33 @@ pub trait StateReadOnly: WorldStateSnapshot {
         crate::execution_attempt::ExecutionAttemptError<CanonicalHistoryError>,
     > {
         let height = self.height();
+        if height > 0
+            && let Some(approval) = self.kura().verified_adoption()
+            && let Some(header) = approval.ledger_header(height as u64)
+        {
+            let hash = header.hash();
+            let time = header.creation_time();
+            if height as u64 != approval.record().height
+                || self.chain_id() != &approval.facts().chain_id
+                || self.network_id() != &approval.record().network
+                || self.latest_block_hash() != Some(hash)
+                || self.native_execution_tip().is_none_or(|tip| {
+                    tip.height() != approval.record().height
+                        || tip.iroha_hash() != hash
+                        || tip.core_hash() != approval.core_hash()
+                        || tip.result() != approval.result()
+                        || tip.root_scope() != approval.facts().root_scope
+                        || Duration::from_millis(tip.creation_time_ms()) != time
+                })
+            {
+                return Err(CanonicalHistoryError::BodyUnavailable {
+                    height: height as u64,
+                    expected_hash: hash,
+                }
+                .into());
+            }
+            return Ok(Some(time));
+        }
         if height > 0
             && self.kura().checkpoint_prefix_height() == u64::try_from(height).ok()
             && let Some(native) = self.native_execution_tip().filter(|native| {

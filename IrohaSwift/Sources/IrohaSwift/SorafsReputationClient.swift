@@ -261,7 +261,7 @@ public final class SorafsReputationClient: @unchecked Sendable {
                 accountId,
                 expectedPrefix: prefix.chainDiscriminant
             )
-            guard try parsed.toI105(networkPrefix: prefix.chainDiscriminant) == accountId else {
+            guard parsed.toI105(networkPrefix: prefix.chainDiscriminant) == accountId else {
                 throw AccountAddressError.unsupportedAddressFormat
             }
             let signingKey = try SigningKey.ed25519(privateKey: privateKey)

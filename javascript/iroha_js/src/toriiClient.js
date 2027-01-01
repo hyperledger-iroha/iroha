@@ -9719,8 +9719,6 @@ export class ToriiClient {
         query: url.search.startsWith("?") ? url.search.slice(1) : url.search,
         body: bodyForSigning,
         privateKey: canonicalAuth.privateKey,
-        // Single-key Torii authentication requires the signer's public key.
-        includePublicKeyHeader: true,
       });
       for (const [key, value] of objectEntries(canonicalHeaders)) {
         setHeader(initHeaders, key, value);

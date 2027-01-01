@@ -300,6 +300,9 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
     /// The same kernel backs the owned public reader. Its consuming destination runs only
     /// after every original source admission, selected certificate and presence check has
     /// succeeded; it introduces no graph clone, allocation, scope or authority verdict.
+    ///
+    /// The walk is its own phase and fills these two slots. Its receipts and working copies
+    /// leave the stack before `finish` decodes the certificates again for a portable proof.
     #[inline(never)]
     pub(crate) fn certified_with_ancestor_from_execution_into<Output>(
         &self,
@@ -308,6 +311,27 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
         select: impl FnOnce(&CertifiedBlock) -> Result<Option<NonZeroUsize>, QueryExecutionFail>,
         finish: impl FnOnce(CertifiedBlock, Option<CertifiedBlock>) -> Output,
     ) -> Result<Output, ExecutionAttemptError<QueryExecutionFail>> {
+        let mut latest = None;
+        let mut ancestor = None;
+        self.walk_certified_with_ancestor(height, before_read, select, &mut latest, &mut ancestor)?;
+        match latest {
+            Some(latest) => Ok(finish(latest, ancestor)),
+            None => {
+                Err(QueryExecutionFail::Conversion("authenticated target is absent".into()).into())
+            }
+        }
+    }
+
+    // Fills `ancestor` only after `latest`. An absent target is the caller's refusal.
+    #[inline(never)]
+    fn walk_certified_with_ancestor(
+        &self,
+        height: NonZeroUsize,
+        before_read: impl FnMut(u64, u64) -> Result<(), ExecutionAttemptError<QueryExecutionFail>>,
+        select: impl FnOnce(&CertifiedBlock) -> Result<Option<NonZeroUsize>, QueryExecutionFail>,
+        latest: &mut Option<CertifiedBlock>,
+        ancestor: &mut Option<CertifiedBlock>,
+    ) -> Result<(), ExecutionAttemptError<QueryExecutionFail>> {
         let invalid = |message: &str| {
             ExecutionAttemptError::Rejected(QueryExecutionFail::Conversion(message.into()))
         };
@@ -331,8 +355,6 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
         let mut select = Some(select);
         let mut target_height = height.get() as u64;
         let mut target = None;
-        let mut latest = None;
-        let mut ancestor = None;
         view.canonical_history().visit_executed_backwards_until(
             floor,
             height,
@@ -344,7 +366,7 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
                         .map_err(verification_attempt_failure)?;
                     if let Some(select) = select.take() {
                         let selected = select(&certified)?;
-                        latest = Some(certified);
+                        *latest = Some(certified);
                         let Some(selected) = selected else {
                             return Ok(core::ops::ControlFlow::Break(()));
                         };
@@ -358,7 +380,7 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
                             .map_err(|error| query_chain_failure(error.into()))?;
                         target_height = selected.get() as u64;
                     } else {
-                        ancestor = Some(certified);
+                        *ancestor = Some(certified);
                         return Ok(core::ops::ControlFlow::Break(()));
                     }
                 }
@@ -383,16 +405,19 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
                         .into(),
                     ));
                 }
-                latest = Some(certified);
+                *latest = Some(certified);
             } else {
-                ancestor = Some(certified);
+                *ancestor = Some(certified);
             }
         }
-        let latest = latest.ok_or_else(|| invalid("authenticated target is absent"))?;
-        if select.is_none() && target_height != height.get() as u64 && ancestor.is_none() {
+        if latest.is_some()
+            && select.is_none()
+            && target_height != height.get() as u64
+            && ancestor.is_none()
+        {
             return Err(invalid("authenticated selected ancestor is absent"));
         }
-        Ok(finish(latest, ancestor))
+        Ok(())
     }
 
     // The State-only relation uses the source owner's existing physical pool.
@@ -1493,8 +1518,16 @@ fn parent_verification_source(error: VerificationReadError) -> ParentServiceErro
 }
 
 impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
-    /// Signed genesis source and its resource refusal remain in the same attempt.
+    /// Signed genesis or a pinned import and its resource refusal remain in the same attempt.
     pub(crate) fn new_for_parent_service(view: &'v V) -> Result<Self, ParentServiceError> {
+        if view.kura().verified_adoption().is_some() {
+            return Self::new(view).map_err(|error| match error {
+                ExecutionAttemptError::Deferred(original) => ParentServiceError::Deferred(original),
+                ExecutionAttemptError::Rejected(original) => {
+                    ParentServiceError::NativeSource(original)
+                }
+            });
+        }
         let genesis = view
             .canonical_history()
             .block_with_admission(NonZeroUsize::new(1).expect("genesis is nonzero"), |_, _| {
@@ -1568,6 +1601,14 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
         parent: &SignedBlock,
         workers: Option<std::sync::Arc<rayon::ThreadPool>>,
     ) -> Result<iroha_data_model::consensus::NposParentServiceCommitQc, ParentServiceError> {
+        if let ChainSource::State(view) = &self.source
+            && view.kura().verified_adoption().is_some()
+        {
+            let mut prepared = ParentServicePreparation::default();
+            prepared.prepare(*view, parent.header().height().get())?;
+            prepared.prepare_producer_copy(*view, parent, workers)?;
+            return prepared.proposal_original(*view, parent);
+        }
         let height = usize::try_from(parent.header().height().get())
             .ok()
             .and_then(NonZeroUsize::new)
@@ -1790,6 +1831,12 @@ impl ParentServicePreparation {
         view: &(impl StateReadOnly + ?Sized),
         parent: &SignedBlock,
     ) -> Result<iroha_data_model::consensus::NposParentServiceCommitQc, ParentServiceError> {
+        if self.approved_parent().is_some() {
+            let approval = self.require_approved_producer(view, parent)?;
+            return self
+                .producer_copy
+                .get_adoption(&approval, &view.execution_budget());
+        }
         #[cfg(feature = "taira-cut")]
         if self.is_at_cut() {
             return self.proposal_original_at_cut(view, parent);
@@ -1851,8 +1898,11 @@ impl ParentServicePreparation {
                 ParentServiceError::Invalid("parent height is not addressable".into())
             })?;
         self.require_complete(view, height)?;
-        let (_, current, _, _, _) = self.service_inputs();
-        if proposal.header().prev_block_hash() != Some(current.block_hash()) {
+        let current_hash = self.approved_parent().map_or_else(
+            || self.service_inputs().1.block_hash(),
+            |approval| approval.checkpoint_header().hash(),
+        );
+        if proposal.header().prev_block_hash() != Some(current_hash) {
             return Err(ParentServiceError::Invalid(
                 "proposal does not extend the authenticated parent".into(),
             ));
@@ -1931,6 +1981,21 @@ impl ParentServicePreparation {
             ));
         }
         self.require_complete(view, parent_height)?;
+        if let Some(approval) = self.approved_parent() {
+            if proposal.header().prev_block_hash() != Some(approval.checkpoint_header().hash()) {
+                return Err(ParentServiceError::Invalid(
+                    "proposal does not extend the approved parent".into(),
+                ));
+            }
+            let qc = self.offered_qc.get(proposal, &view.execution_budget())?;
+            self.verify_approved_qc(approval, qc)?;
+            return Ok(Some(verified_parent_service(
+                proposal,
+                approval.as_ref(),
+                self.signers
+                    .get(view, proposal, approval.as_ref(), approval.as_ref(), qc)?,
+            )?));
+        }
         let (parent, current, authority, _, context) = self.service_inputs();
         if proposal.header().prev_block_hash() != Some(current.block_hash()) {
             return Err(ParentServiceError::Invalid(

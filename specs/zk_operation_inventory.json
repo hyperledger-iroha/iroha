@@ -11798,7 +11798,7 @@
     {
      "path": "crates/iroha_core/src/state.rs",
      "symbol": "crate::smartcontracts::isi::producer_finance::validate_restore(",
-     "note": "Rebuild the custody, loans, claims and indexes of every economic mandate from its retained records and refuse a State that differs. Runs while State is constructed and again when the snapshot indexes are finalized. It verifies no proof."
+     "note": "Rebuild the custody, loans, claims and indexes of every economic mandate from its retained records at the committed height and block time, and refuse a State that differs. `validate_economic_custody` runs it while State is constructed and again when the snapshot indexes are finalized. It verifies no proof."
     },
     {
      "path": "crates/iroha_core/src/state.rs",
@@ -12489,7 +12489,7 @@
      "count": 2,
      "route": "restore"
     },
-    {"token": "restore_rebuild", "name": "validate_restore", "path": "crates/iroha_core/src/state.rs", "count": 2, "route": "restore"},
+    {"token": "restore_rebuild", "name": "validate_restore", "path": "crates/iroha_core/src/state.rs", "count": 1, "route": "restore"},
     {
      "token": "restore_rebuild",
      "name": "validate_restored_game_history",
@@ -13369,7 +13369,7 @@
    {
     "product": "voting",
     "owner_paths": ["crates/iroha_core/src/governance"],
-    "census": {"blake2b": 9, "iroha_hash": 9},
+    "census": {"blake2b": 9, "iroha_hash": 10},
     "native": [
      {
       "role": "governance hash scheme",

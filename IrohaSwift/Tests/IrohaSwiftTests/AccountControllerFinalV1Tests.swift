@@ -80,7 +80,7 @@ final class AccountControllerFinalV1Tests: XCTestCase {
       let literal = try XCTUnwrap(item["i105"] as? String)
       let address = try AccountAddress.parseEncoded(literal, expectedPrefix: 753)
       let canonical = try XCTUnwrap(Data(hexString: XCTUnwrap(item["canonical_address_hex"] as? String)))
-      XCTAssertEqual(try address.canonicalBytes(), canonical, name)
+      XCTAssertEqual(address.canonicalBytes(), canonical, name)
       let expected = try XCTUnwrap(Data(hexString: XCTUnwrap(item["account_id_payload_hex"] as? String)))
       XCTAssertEqual(try CanonicalNorito.encodeCompactAccountId(literal), expected, name)
       XCTAssertEqual(AccountIdCodec.encode(address), expected, name)
@@ -116,10 +116,10 @@ final class AccountControllerFinalV1Tests: XCTestCase {
 
   func testAccountEncodingAlwaysRequiresCanonicalAccountId() throws {
     let address = try AccountAddress.fromCanonicalBytes(try AccountIdVectors.load().positive("V1").id)
-    let literal = try address.toI105(networkPrefix: AccountId.defaultNetworkPrefix)
+    let literal = address.toI105(networkPrefix: AccountId.defaultNetworkPrefix)
     XCTAssertEqual(try CanonicalNorito.encodeAccountId(literal), address.noritoAccountIdPayload(layout: .fixed))
     XCTAssertEqual(try CanonicalNorito.encodeCompactAccountId(literal), address.noritoAccountIdPayload())
-    for invalid in ["alice", "alice@wonderland.sora", "0x1234", try address.canonicalHex(), literal + " ", " " + literal] {
+    for invalid in ["alice", "alice@wonderland.sora", "0x1234", address.canonicalHex(), literal + " ", " " + literal] {
       XCTAssertThrowsError(try CanonicalNorito.encodeAccountId(invalid), invalid)
       XCTAssertThrowsError(try CanonicalNorito.encodeCompactAccountId(invalid), invalid)
     }
@@ -190,9 +190,9 @@ final class AccountControllerFinalV1Tests: XCTestCase {
       let builder = MultisigPolicyBuilder().setThreshold(UInt16(count))
       for key in publicKeys.prefix(count) { builder.addMember(algorithm: .ed25519, weight: 1, publicKey: key) }
       let address = try builder.buildValidated { _, _ in }.address
-      XCTAssertEqual(try AccountAddress.fromCanonicalBytes(try address.canonicalBytes()), address, "member count \(count)")
+      XCTAssertEqual(try AccountAddress.fromCanonicalBytes(address.canonicalBytes()), address, "member count \(count)")
       XCTAssertEqual(try AccountIdCodec.decode(AccountIdCodec.encode(address)), address, "member count \(count)")
-      XCTAssertEqual(try address.canonicalBytes().count, AccountIdCommitment.idLength, "member count \(count)")
+      XCTAssertEqual(address.canonicalBytes().count, AccountIdCommitment.idLength, "member count \(count)")
       XCTAssertTrue(seen.insert(address).inserted, "member count \(count)")
     }
   }

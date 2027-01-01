@@ -105,6 +105,30 @@ fn attested_at(rekey: &AdoptionRekey, height: u64) -> ClaimRekey<'_> {
         .expect("the evidence is the table's own")
 }
 
+/// The network XOR definition the tests pin.
+fn xor() -> AssetDefinitionId {
+    asset(1)
+}
+
+/// An asset definition any account could have registered, or XOR for 1.
+fn asset(last: u8) -> AssetDefinitionId {
+    let mut uuid = [0; 16];
+    uuid[6] = 0x40;
+    uuid[8] = 0x80;
+    uuid[15] = last;
+    AssetDefinitionId::from_uuid_bytes(uuid).expect("a version 4 UUID")
+}
+
+/// The approved claim signer. An authority is evidence and is never decoded.
+fn claim_signer() -> Vec<u8> {
+    [&[0x02_u8, 0x00, 0x01, 0x20][..], &[0x33; 32]].concat()
+}
+
+/// The consumed set of `claims` at `checkpoint` with [`xor`] pinned.
+fn consumed_at(claims: &[CommittedClaim], checkpoint: u64) -> ConsumedBurns {
+    ConsumedBurns::at_checkpoint(claims, checkpoint, &xor())
+}
+
 /// [`VerifiedBurns::new`] on records that form a history.
 fn verified(burns: &[BurnRemark]) -> VerifiedBurns {
     VerifiedBurns::new(burns).expect("a history")
@@ -130,6 +154,8 @@ fn committed(height: u64, applied: bool, hash: &str, entry: &Value) -> Committed
         applied,
         sora2_tx_hash: hash.to_owned(),
         recipient_literal: nested(entry, "retired_i105", "sora").to_owned(),
+        authority: claim_signer(),
+        definition: xor(),
         destination: bytes(entry, "retired_id_hex"),
         amount: Numeric::from(5_u32),
     }
@@ -175,7 +201,7 @@ fn version_1_recipients_map_to_the_ids_the_import_gives_their_accounts() {
             SORA,
         )
         .expect("the import maps every positive account");
-    let none = ConsumedBurns::at_checkpoint(&[], CHECKPOINT);
+    let none = consumed_at(&[], CHECKPOINT);
     let mut shapes = BTreeMap::new();
     for entry in positives {
         let case = text(entry, "case_id");
@@ -267,7 +293,7 @@ fn consumed_burns_stay_refused_across_re_keying() {
         committed(12, true, &format!("0X{THIRD_HEX}"), first),
         adopted_claim(50, true, THIRD_HEX, first),
     ];
-    let consumed = ConsumedBurns::at_checkpoint(&claims, 40);
+    let consumed = consumed_at(&claims, 40);
     assert_eq!(consumed.len(), 1);
     assert!(!consumed.is_empty());
     let hash = Sora2TxHash::normalize(HASH_HEX).expect("a hash");
@@ -377,12 +403,13 @@ fn carrying_lists_destinations_that_r_refuses_and_alias_claims() {
         .iter()
         .find(|entry| text(entry, "refusal") == "invalid_key")
         .expect("an invalid-key vector");
-    let mut consumed = ConsumedBurns::at_checkpoint(&[], CHECKPOINT);
+    let mut consumed = consumed_at(&[], CHECKPOINT);
     consumed.record(
         Sora2TxHash::normalize(HASH_HEX).expect("a hash"),
         ConsumedClaim {
             height: 1,
             recipient_literal: "merchant@sora".to_owned(),
+            authority: claim_signer(),
             destination: bytes(invalid, "input_hex"),
             carried_destination: None,
             amount: Numeric::from(1_u32),
@@ -405,7 +432,7 @@ fn claim_hashes_are_read_as_the_executor_reads_them() {
         Sora2TxHash::normalize(&format!(" 0x{} ", HASH_HEX.to_ascii_uppercase())).expect("a hash");
     assert_eq!(hash.to_hex(), HASH_HEX);
     assert_eq!(hash.as_bytes()[..2], [0x01, 0x23]);
-    let none = ConsumedBurns::at_checkpoint(&[], CHECKPOINT);
+    let none = consumed_at(&[], CHECKPOINT);
     for refused in [
         String::new(),
         format!("0X{HASH_HEX}"),
@@ -429,7 +456,7 @@ fn claim_hashes_are_read_as_the_executor_reads_them() {
 fn refused_recipients_go_to_review_with_their_errors() {
     let root = vectors();
     let rekey = rekey_with_derived(&root);
-    let none = ConsumedBurns::at_checkpoint(&[], CHECKPOINT);
+    let none = consumed_at(&[], CHECKPOINT);
     for entry in list(&root, "negative") {
         let case = text(entry, "case_id");
         let literal = text(entry, "i105");
@@ -600,7 +627,7 @@ fn version_2_requires_the_canonical_spelling() {
 fn multisig_and_protocol_recipients_follow_the_spec_rule() {
     let root = vectors();
     let rekey = rekey_with_derived(&root);
-    let none = ConsumedBurns::at_checkpoint(&[], CHECKPOINT);
+    let none = consumed_at(&[], CHECKPOINT);
     for entry in list(&root, "positive")
         .iter()
         .filter(|entry| text(entry, "class") == "multisig")
@@ -708,9 +735,25 @@ fn burn(hash: &str, block: u64, version: u64, recipient: &str) -> BurnRemark {
         burn_index: 0,
         sora2_block: block,
         amount: Numeric::from(block),
-        version,
-        recipient: recipient.into(),
+        remark: Arc::new(Remark::Claim {
+            version,
+            recipient: recipient.to_owned(),
+        }),
     }
+}
+
+/// `burn` with a remark of these original bytes instead of a claim object.
+fn unreadable(mut burn: BurnRemark, remark: &[u8]) -> BurnRemark {
+    burn.remark = Arc::new(Remark::Unreadable(remark.to_vec()));
+    burn
+}
+
+/// The literal of a readable remark.
+fn literal_of(remark: &Remark) -> &str {
+    let Remark::Claim { recipient, .. } = remark else {
+        panic!("a readable remark")
+    };
+    recipient
 }
 
 /// `burn` as burn `index` of its transaction.
@@ -749,11 +792,7 @@ fn the_recipient_table_maps_unpaid_version_1_recipients_to_their_commitments() {
             )
         })
         .collect();
-    let table = table_of(
-        &burns,
-        &ConsumedBurns::at_checkpoint(&[], CHECKPOINT),
-        &rekey,
-    );
+    let table = table_of(&burns, &consumed_at(&[], CHECKPOINT), &rekey);
     assert_eq!(table.len(), positives.len());
     for (entry, row) in positives.iter().zip(&table) {
         let case = text(entry, "case_id");
@@ -776,11 +815,7 @@ fn the_recipient_table_maps_unpaid_version_1_recipients_to_their_commitments() {
     // The order is the table's own, not the input's.
     let mut reversed = burns.clone();
     reversed.reverse();
-    let again = table_of(
-        &reversed,
-        &ConsumedBurns::at_checkpoint(&[], CHECKPOINT),
-        &rekey,
-    );
+    let again = table_of(&reversed, &consumed_at(&[], CHECKPOINT), &rekey);
     let ids = |rows: &[RecipientTableEntry]| -> Vec<(u64, Option<AccountIdBytes>)> {
         rows.iter()
             .map(|row| {
@@ -804,7 +839,7 @@ fn the_recipient_table_never_pays_a_consumed_burn() {
     let positives = list(&root, "positive");
     let first = &positives[0];
     let other = &positives[3];
-    let consumed = ConsumedBurns::at_checkpoint(
+    let consumed = consumed_at(
         &[committed(
             7,
             true,
@@ -888,11 +923,7 @@ fn the_recipient_table_lists_what_it_cannot_pay() {
         burn(&nth_hash(7), RESERVATION_START_BLOCK - 1, 1, positive),
         burn(&nth_hash(8), RESERVATION_START_BLOCK - 2, 3, "garbage"),
     ];
-    let table = table_of(
-        &burns,
-        &ConsumedBurns::at_checkpoint(&[], CHECKPOINT),
-        &rekey,
-    );
+    let table = table_of(&burns, &consumed_at(&[], CHECKPOINT), &rekey);
     assert_eq!(table.len(), burns.len());
     let reason = |block: u64| -> Vec<String> {
         table
@@ -996,7 +1027,7 @@ fn a_consumed_burn_is_refused_after_re_keying_whatever_the_recipient_form() {
             committed(height, true, &nth_hash(index), entry)
         })
         .collect();
-    let consumed = ConsumedBurns::at_checkpoint(&claims, u64::MAX);
+    let consumed = consumed_at(&claims, u64::MAX);
     assert_eq!(consumed.len(), accounts.len());
     let carried = consumed.carry(&rekey).expect("every destination maps");
     let other = nested(accounts[0], "retired_i105", "sora");
@@ -1132,7 +1163,7 @@ fn re_keying_carries_every_consumed_marker() {
         accounts[6],
     ));
 
-    let consumed = ConsumedBurns::at_checkpoint(&claims, checkpoint);
+    let consumed = consumed_at(&claims, checkpoint);
     let carried = consumed.carry(&rekey).expect("every destination maps");
 
     let applied: Vec<&CommittedClaim> = claims
@@ -1164,6 +1195,7 @@ fn re_keying_carries_every_consumed_marker() {
                 carried.height == claim.height
                     && carried.destination == claim.destination
                     && carried.recipient_literal == claim.recipient_literal
+                    && carried.authority == claim.authority
                     && carried.amount == claim.amount
             }),
             "{claim:?}"
@@ -1217,6 +1249,7 @@ fn re_keying_carries_every_consumed_marker() {
             ConsumedClaim {
                 height: 7,
                 recipient_literal: String::new(),
+                authority: claim_signer(),
                 destination: destination.clone(),
                 carried_destination: None,
                 amount: Numeric::from(1_u32),
@@ -1263,10 +1296,10 @@ fn the_consumed_set_and_the_table_do_not_depend_on_input_order() {
     let mut lower = committed(10, true, &nth_hash(1), accounts[2]);
     lower.amount = Numeric::from(1_u32);
     claims.push(lower);
-    let expected = ConsumedBurns::at_checkpoint(&claims, 10);
+    let expected = consumed_at(&claims, 10);
     let expected_carry = expected.carry(&rekey).expect("maps");
     for order in orders(&claims) {
-        let consumed = ConsumedBurns::at_checkpoint(&order, 10);
+        let consumed = consumed_at(&order, 10);
         assert_eq!(consumed, expected);
         assert_eq!(consumed.carry(&rekey).expect("maps"), expected_carry);
     }
@@ -1344,7 +1377,7 @@ fn surrounding_whitespace_is_read_with_both_trim_sets() {
     let mut union = rust.clone();
     union.extend(javascript.iter().filter(|c| !rust.contains(c)));
     assert_eq!(union.len(), rust.len() + 1);
-    let none = ConsumedBurns::at_checkpoint(&[], CHECKPOINT);
+    let none = consumed_at(&[], CHECKPOINT);
     for c in union {
         for (version, text) in [
             (ClaimRemarkVersion::V1, literal),
@@ -1522,7 +1555,7 @@ fn recipients_and_hashes_are_never_normalized_or_folded() {
         }
     }
 
-    let none = ConsumedBurns::at_checkpoint(&[], CHECKPOINT);
+    let none = consumed_at(&[], CHECKPOINT);
     let arabic_indic: String = HASH_HEX
         .chars()
         .map(|c| match c.to_digit(10) {
@@ -1671,7 +1704,7 @@ fn a_transaction_without_a_burn_is_refused() {
         burn(OTHER_HEX, after(1), 1, literal),
         burn(THIRD_HEX, after(2), 2, new_literal),
     ]);
-    let none = only(&ConsumedBurns::at_checkpoint(&[], CHECKPOINT));
+    let none = only(&consumed_at(&[], CHECKPOINT));
     let rekey = attested(&rekey);
     let decide = |hash, stated| {
         let request = ClaimRequest {
@@ -1785,7 +1818,7 @@ fn a_version_1_policy_over_the_stored_policy_bound_is_reviewed() {
         &decide_claims(
             &[request],
             &burns,
-            &only(&ConsumedBurns::at_checkpoint(&[], CHECKPOINT)),
+            &only(&consumed_at(&[], CHECKPOINT)),
             &attested(&rekey)
         )[..],
         [ClaimDecision::ReviewBurn(TableReview::Recipient(
@@ -1808,7 +1841,7 @@ fn a_claim_pays_the_burns_recipient_and_amount_never_the_requests() {
     let mut the_burn = burn(HASH_HEX, after(7), 1, alice_literal);
     the_burn.amount = Numeric::from(42_u32);
     let burns = verified(&[the_burn]);
-    let none = ConsumedBurns::at_checkpoint(&[], CHECKPOINT);
+    let none = consumed_at(&[], CHECKPOINT);
     let decide = |stated| {
         let request = ClaimRequest {
             sora2_tx_hash: HASH_HEX,
@@ -1850,7 +1883,13 @@ fn a_claim_pays_the_burns_recipient_and_amount_never_the_requests() {
                 remark,
             } => {
                 assert_eq!(named, stated);
-                assert_eq!(remark.as_ref(), alice_literal);
+                assert_eq!(
+                    remark.as_ref(),
+                    &Remark::Claim {
+                        version: 1,
+                        recipient: alice_literal.to_owned()
+                    }
+                );
             }
             other => panic!("{stated:?}: {other:?}"),
         }
@@ -1865,7 +1904,7 @@ fn the_burn_count_comes_from_the_verified_burns() {
     let root = vectors();
     let rekey = rekey_with_derived(&root);
     let literal = nested(&list(&root, "positive")[0], "retired_i105", "sora");
-    let none = only(&ConsumedBurns::at_checkpoint(&[], CHECKPOINT));
+    let none = only(&consumed_at(&[], CHECKPOINT));
     let rekey = attested(&rekey);
     let burns = verified(&[
         burn(HASH_HEX, after(1), 1, literal),
@@ -1931,7 +1970,7 @@ fn two_requests_for_one_burn_in_one_call_are_never_both_paid() {
         burn(HASH_HEX, after(1), 1, alice),
         burn(OTHER_HEX, after(2), 1, bob),
     ]);
-    let none = only(&ConsumedBurns::at_checkpoint(&[], CHECKPOINT));
+    let none = only(&consumed_at(&[], CHECKPOINT));
     let rekey = attested(&rekey);
     let upper = format!(" 0x{}", HASH_HEX.to_ascii_uppercase());
     let requests = [
@@ -1977,7 +2016,7 @@ fn two_requests_for_one_burn_in_one_call_are_never_both_paid() {
         assert_eq!(paid.len(), 2, "{decisions:?}");
     }
     // A consumed burn is refused as claimed, not as requested twice.
-    let consumed = only(&ConsumedBurns::at_checkpoint(
+    let consumed = only(&consumed_at(
         &[committed(3, true, HASH_HEX, &positives[0])],
         3,
     ));
@@ -2016,7 +2055,7 @@ fn a_burn_before_the_reservation_start_goes_to_review() {
     let root = vectors();
     let rekey = rekey_with_derived(&root);
     let literal = nested(&list(&root, "positive")[0], "retired_i105", "sora");
-    let none = ConsumedBurns::at_checkpoint(&[], CHECKPOINT);
+    let none = consumed_at(&[], CHECKPOINT);
     let request = ClaimRequest {
         sora2_tx_hash: HASH_HEX,
         stated_recipient: None,
@@ -2177,6 +2216,12 @@ fn recorded_resolution(row: &Value) -> String {
     }
 }
 
+/// An asset definition ID of the shared vectors: its UUID bytes in hex.
+fn shared_definition(value: &Value, key: &str) -> AssetDefinitionId {
+    let uuid = bytes(value, key).try_into().expect("16 bytes");
+    AssetDefinitionId::from_uuid_bytes(uuid).expect("a version 4 UUID")
+}
+
 fn flag(value: &Value, key: &str) -> bool {
     value
         .get(key)
@@ -2311,8 +2356,14 @@ fn the_shared_claim_vectors_hold() {
         ClaimRekey::attested(&rekey, &evidence, checkpoint).expect("the evidence matches");
     let without_evidence = ClaimRekey::unattested(&rekey);
 
+    let definition = shared_definition(&shared, "network_xor_definition_hex");
+    let authorities: BTreeSet<Vec<u8>> = list(&shared, "claim_authorities")
+        .iter()
+        .map(|id| hex::decode(id.as_str().expect("an ID")).expect("hex"))
+        .collect();
+
     let cases = list(&shared, "burns");
-    assert!(cases.len() >= 15);
+    assert!(cases.len() >= 26);
     for case in cases {
         let id = text(case, "case_id");
         let records: Vec<BurnRemark> = list(case, "burns")
@@ -2322,8 +2373,14 @@ fn the_shared_claim_vectors_hold() {
                 burn_index: u32::try_from(number(entry, "burn_index")).expect(id),
                 sora2_block: number(entry, "sora2_block"),
                 amount: text(entry, "amount").parse().expect(id),
-                version: number(entry, "version"),
-                recipient: shared_recipient(entry.get("recipient").expect(id), &by_id).into(),
+                remark: Arc::new(if entry.get("remark_hex").is_some() {
+                    Remark::Unreadable(bytes(entry, "remark_hex"))
+                } else {
+                    Remark::Claim {
+                        version: number(entry, "version"),
+                        recipient: shared_recipient(entry.get("recipient").expect(id), &by_id),
+                    }
+                }),
             })
             .collect();
         let burns = VerifiedBurns::new(&records).expect(id);
@@ -2334,6 +2391,8 @@ fn the_shared_claim_vectors_hold() {
                 applied: flag(claim, "applied"),
                 sora2_tx_hash: text(claim, "sora2_tx_hash").to_owned(),
                 recipient_literal: shared_recipient(claim.get("recipient").expect(id), &by_id),
+                authority: bytes(claim, "authority_hex"),
+                definition: shared_definition(claim, "asset_definition_hex"),
                 destination: bytes(claim, "destination_hex"),
                 amount: text(claim, "amount").parse().expect(id),
             })
@@ -2351,9 +2410,29 @@ fn the_shared_claim_vectors_hold() {
             })
             .collect();
         let exclusions = PaymentExclusions::new(
-            ConsumedBurns::at_checkpoint(&claims, checkpoint),
+            ConsumedBurns::at_checkpoint(&claims, checkpoint, &definition),
             &later,
             &store,
+        );
+        // Every claim record is a payment, a rejection or listed evidence.
+        let listed = |key: &str| {
+            let mut found: Vec<CommittedClaim> = list(case, key)
+                .iter()
+                .map(|at| {
+                    let at = usize::try_from(at.as_u64().expect("a position")).expect(id);
+                    claims[at].clone()
+                })
+                .collect();
+            found.sort();
+            found
+        };
+        let mut other_assets = exclusions.consumed().other_asset_mints().to_vec();
+        other_assets.extend_from_slice(exclusions.other_asset_later_mints());
+        assert_eq!(other_assets, listed("other_asset_mints"), "{id}");
+        assert_eq!(
+            unexpected_authorities(&claims, &definition, &authorities),
+            listed("unexpected_authorities"),
+            "{id}"
         );
         let claim_rekey = match text(case, "derived") {
             "attested" => &with_evidence,
@@ -2412,7 +2491,7 @@ fn burn_records_have_one_hash_spelling() {
     let root = vectors();
     let rekey = rekey_with_derived(&root);
     let literal = nested(&list(&root, "positive")[0], "retired_i105", "sora");
-    let none = only(&ConsumedBurns::at_checkpoint(&[], CHECKPOINT));
+    let none = only(&consumed_at(&[], CHECKPOINT));
     let rekey = attested(&rekey);
     let first = burn(HASH_HEX, after(1), 1, literal);
     let second = numbered(first.clone(), 1);
@@ -2475,7 +2554,7 @@ fn later_claims_and_store_records_hold_payment() {
     );
     let rejected = adopted_claim(CHECKPOINT + 2, false, &fourth, first);
     let committed_claims = [at_checkpoint, adopted.clone(), rejected.clone()];
-    let consumed = ConsumedBurns::at_checkpoint(&committed_claims, CHECKPOINT);
+    let consumed = consumed_at(&committed_claims, CHECKPOINT);
     assert_eq!(consumed.len(), 1);
     let store = [
         ClaimStoreRecord {
@@ -2544,7 +2623,7 @@ fn later_claims_and_store_records_hold_payment() {
     // any burn: every claim waits for reconciliation.
     let unreadable_value = format!("0X{HASH_HEX}");
     let unreadable = PaymentExclusions::new(
-        ConsumedBurns::at_checkpoint(&[], CHECKPOINT),
+        consumed_at(&[], CHECKPOINT),
         &[],
         &[ClaimStoreRecord {
             sora2_tx_hash: unreadable_value.clone(),
@@ -2563,7 +2642,7 @@ fn later_claims_and_store_records_hold_payment() {
         ));
     }
     let unclaimed = PaymentExclusions::new(
-        ConsumedBurns::at_checkpoint(&[], CHECKPOINT),
+        consumed_at(&[], CHECKPOINT),
         &[],
         &[ClaimStoreRecord {
             sora2_tx_hash: "garbage".to_owned(),
@@ -2577,7 +2656,7 @@ fn later_claims_and_store_records_hold_payment() {
 
     // Every hold, in the table's order; a refusal names the first.
     let every = PaymentExclusions::new(
-        ConsumedBurns::at_checkpoint(&[], CHECKPOINT),
+        consumed_at(&[], CHECKPOINT),
         &[adopted_claim(CHECKPOINT + 1, true, HASH_HEX, first)],
         &[
             ClaimStoreRecord {
@@ -2636,7 +2715,7 @@ fn decisions_do_not_depend_on_other_requests() {
         burn(HASH_HEX, after(1), 1, alice),
         burn(OTHER_HEX, after(2), 1, bob),
     ]);
-    let none = only(&ConsumedBurns::at_checkpoint(&[], CHECKPOINT));
+    let none = only(&consumed_at(&[], CHECKPOINT));
     let rekey = attested(&rekey);
     assert!(matches!(
         &decide_claims(
@@ -2734,7 +2813,7 @@ fn only_network_xor_quantities_are_paid() {
     let root = vectors();
     let rekey = rekey_with_derived(&root);
     let literal = nested(&list(&root, "positive")[0], "retired_i105", "sora");
-    let none = only(&ConsumedBurns::at_checkpoint(&[], CHECKPOINT));
+    let none = only(&consumed_at(&[], CHECKPOINT));
     let rekey = attested(&rekey);
     let hash = Sora2TxHash::from_hex(HASH_HEX).expect("a hash");
     for (text, scale, pays) in [
@@ -2826,18 +2905,14 @@ fn same_hash_rows_follow_the_burn_index() {
         burn(OTHER_HEX, after(0), 1, low),
     ];
     for order in orders(&records) {
-        let table = table_of(
-            &order,
-            &ConsumedBurns::at_checkpoint(&[], CHECKPOINT),
-            &rekey,
-        );
+        let table = table_of(&order, &consumed_at(&[], CHECKPOINT), &rekey);
         let rows: Vec<(String, u32, &str)> = table
             .iter()
             .map(|row| {
                 (
                     row.burn.sora2_tx_hash.to_hex(),
                     row.burn.burn_index,
-                    row.burn.recipient.as_ref(),
+                    literal_of(&row.burn.remark),
                 )
             })
             .collect();
@@ -2917,7 +2992,7 @@ fn version_1_recipients_need_derived_inventory_evidence() {
     let empty = AdoptionRekey::new();
     let derived = &list(&root, "derived")[0];
     let positive = &list(&root, "positive")[0];
-    let none = only(&ConsumedBurns::at_checkpoint(&[], CHECKPOINT));
+    let none = only(&consumed_at(&[], CHECKPOINT));
     let burns = verified(&[
         burn(
             HASH_HEX,
@@ -3014,7 +3089,7 @@ fn claim_checkpoint_must_match_derived_evidence() {
         burn(HASH_HEX, after(1), 1, nested(first, "retired_i105", "sora")),
         burn(OTHER_HEX, after(2), 2, nested(first, "new_i105", "sora")),
     ]);
-    let exclusions = only(&ConsumedBurns::at_checkpoint(&[], CHECKPOINT + 1));
+    let exclusions = only(&consumed_at(&[], CHECKPOINT + 1));
     let stale = attested(&rekey);
     let rows = recipient_table(&burns, &exclusions, &stale);
     assert!(matches!(
@@ -3052,7 +3127,7 @@ fn claim_unreadable_applied_hash_holds_every_burn() {
             } else {
                 committed(height, applied, &hash, first)
             }];
-            let at = ConsumedBurns::at_checkpoint(&claims, CHECKPOINT)
+            let at = consumed_at(&claims, CHECKPOINT)
                 .carry(&rekey)
                 .expect("carry");
             let later = if height > CHECKPOINT {
@@ -3097,7 +3172,7 @@ fn claim_duplicate_choice_is_independent_of_request_order() {
     let literal = nested(first, "retired_i105", "sora");
     let rekey = rekey_with_derived(&root);
     let burns = verified(&[burn(HASH_HEX, after(1), 1, literal)]);
-    let exclusions = only(&ConsumedBurns::at_checkpoint(&[], CHECKPOINT));
+    let exclusions = only(&consumed_at(&[], CHECKPOINT));
     let other = format!(" 0x{}", HASH_HEX.to_ascii_uppercase());
     let requests = [
         ask(HASH_HEX, None),
@@ -3138,20 +3213,20 @@ fn reviews_borrow_the_shared_stated_recipient() {
     let rekey = rekey_with_derived(&root);
     let literal = nested(&list(&root, "positive")[0], "retired_i105", "sora");
     let burns = verified(&[burn(HASH_HEX, after(1), 1, literal)]);
-    let exclusions = only(&ConsumedBurns::at_checkpoint(&[], CHECKPOINT));
+    let exclusions = only(&consumed_at(&[], CHECKPOINT));
     let wrong = "x".repeat(4 * remark_v1::MAX_PAYLOAD_SYMBOLS);
     let requests = [ask(HASH_HEX, Some(&wrong)); 64];
     let decisions = decide_claims(&requests, &burns, &exclusions, &attested(&rekey));
     assert_eq!(decisions.len(), requests.len());
-    let original = &burns.burns(&Sora2TxHash::from_hex(HASH_HEX).expect("a hash"))[0].recipient;
+    let original = &burns.burns(&Sora2TxHash::from_hex(HASH_HEX).expect("a hash"))[0].remark;
     for decision in decisions {
         let ClaimDecision::ReviewStatedRecipient { stated, remark } = decision else {
             panic!("a wrong recipient must go to review");
         };
         assert_eq!(stated.len(), wrong.len());
         assert_eq!(stated.as_ptr(), wrong.as_ptr());
-        assert_eq!(remark.as_bytes(), literal.as_bytes());
-        assert_eq!(remark.as_ptr(), original.as_ptr());
+        assert_eq!(literal_of(&remark), literal);
+        assert!(Arc::ptr_eq(&remark, original));
     }
 }
 
@@ -3165,7 +3240,7 @@ fn oversized_burn_evidence_is_shared_through_the_table() {
     let history = [burn(HASH_HEX, after(1), 1, &literal)];
     let burns = verified(&history);
     let indexed = &burns.burns(&history[0].sora2_tx_hash)[0];
-    let exclusions = only(&ConsumedBurns::at_checkpoint(&[], CHECKPOINT));
+    let exclusions = only(&consumed_at(&[], CHECKPOINT));
     let rows = recipient_table(&burns, &exclusions, &attested(&rekey));
     let row = &rows[0];
     assert_eq!(
@@ -3173,7 +3248,262 @@ fn oversized_burn_evidence_is_shared_through_the_table() {
         "retired:resource_limit"
     );
     assert!(row.payable().is_none());
-    assert_eq!(row.burn.recipient.as_bytes(), literal.as_bytes());
-    assert_eq!(indexed.recipient.as_ptr(), history[0].recipient.as_ptr());
-    assert_eq!(row.burn.recipient.as_ptr(), indexed.recipient.as_ptr());
+    assert_eq!(literal_of(&row.burn.remark), literal);
+    assert!(Arc::ptr_eq(&indexed.remark, &history[0].remark));
+    assert!(Arc::ptr_eq(&row.burn.remark, &indexed.remark));
+}
+
+/// The burns, the exact entitlement and the stranger's mint of D1: any account
+/// can mint its own asset and attach Alice's burn hash.
+struct Stranger {
+    rekey: AdoptionRekey,
+    burns: VerifiedBurns,
+    mint: fn(u64, &str, &Value) -> CommittedClaim,
+    alice: Value,
+}
+
+fn stranger() -> Stranger {
+    fn mint(height: u64, hash: &str, alice: &Value) -> CommittedClaim {
+        let base = if height > CHECKPOINT {
+            adopted_claim(height, true, hash, alice)
+        } else {
+            committed(height, true, hash, alice)
+        };
+        CommittedClaim {
+            authority: vec![0x66; 36],
+            definition: asset(2),
+            ..base
+        }
+    }
+    let root = vectors();
+    let alice = list(&root, "positive")[0].clone();
+    let literal = nested(&alice, "retired_i105", "sora");
+    Stranger {
+        rekey: rekey_with_derived(&root),
+        burns: verified(&[
+            burn(HASH_HEX, after(1), 1, literal),
+            burn(OTHER_HEX, after(2), 2, nested(&alice, "new_i105", "sora")),
+        ]),
+        mint,
+        alice,
+    }
+}
+
+/// The exclusions of `claims`, split at [`CHECKPOINT`] as their readers do.
+fn split(claims: &[CommittedClaim], rekey: &AdoptionRekey) -> PaymentExclusions {
+    let later: Vec<CommittedClaim> = claims
+        .iter()
+        .filter(|claim| claim.height > CHECKPOINT)
+        .cloned()
+        .collect();
+    let consumed = consumed_at(claims, CHECKPOINT)
+        .carry(rekey)
+        .expect("every payment's destination maps");
+    PaymentExclusions::new(consumed, &later, &[])
+}
+
+/// D1: only a mint of the pinned network XOR pays a burn. A stranger's mint of
+/// another asset to Alice, with her burn hash and her exact amount or another
+/// one, on either side of the checkpoint, neither consumes nor holds her burn.
+/// It stays in the evidence, even when `R` refuses its destination.
+#[test]
+fn another_assets_mint_neither_consumes_nor_holds_a_burn() {
+    let Stranger {
+        rekey,
+        burns,
+        mint,
+        alice,
+    } = stranger();
+    let hash = Sora2TxHash::from_hex(HASH_HEX).expect("a hash");
+    let exact = burns.burns(&hash)[0].amount.clone();
+    let invalid = vec![0xFF; 5];
+    assert!(rekey.rekey(&invalid).is_err());
+    for height in [CHECKPOINT, CHECKPOINT + 1] {
+        for amount in [exact.clone(), Numeric::from(1_u32)] {
+            for destination in [bytes(&alice, "retired_id_hex"), invalid.clone()] {
+                let claims = [CommittedClaim {
+                    amount: amount.clone(),
+                    destination,
+                    ..mint(height, HASH_HEX, &alice)
+                }];
+                let exclusions = split(&claims, &rekey);
+                assert!(exclusions.consumed().is_empty());
+                assert_eq!(claim_refusal(HASH_HEX, &exclusions), None);
+                let (at, later) = (
+                    exclusions.consumed().other_asset_mints(),
+                    exclusions.other_asset_later_mints(),
+                );
+                let (kept, empty) = if height > CHECKPOINT {
+                    (later, at)
+                } else {
+                    (at, later)
+                };
+                assert_eq!(kept, &claims);
+                assert!(empty.is_empty());
+                let rows = recipient_table(&burns, &exclusions, &attested(&rekey));
+                assert!(
+                    rows.iter().all(|row| !row.consumed
+                        && row.holds.is_empty()
+                        && row.payable().is_some())
+                );
+                assert!(verify_consumed(&rows, &exclusions));
+                let decision = decide_claims(
+                    &[ask(HASH_HEX, None)],
+                    &burns,
+                    &exclusions,
+                    &attested(&rekey),
+                )
+                .remove(0);
+                let ClaimDecision::Pay(payment) = decision else {
+                    panic!("{height}: Alice's burn must stay payable: {decision:?}");
+                };
+                assert_eq!(payment.amount.to_string(), exact.to_string());
+            }
+        }
+    }
+    // Beside the real payment it does not count as a second one.
+    let paid = CommittedClaim {
+        amount: exact.clone(),
+        ..committed(CHECKPOINT, true, HASH_HEX, &alice)
+    };
+    let foreign = CommittedClaim {
+        amount: exact,
+        ..mint(CHECKPOINT, HASH_HEX, &alice)
+    };
+    let exclusions = split(&[foreign, paid], &rekey);
+    assert_eq!(exclusions.consumed().claims(&hash).len(), 1);
+    assert_eq!(
+        exclusions.consumed().claims(&hash)[0].authority,
+        claim_signer()
+    );
+    assert!(exclusions.consumed().claimed_more_than_once().is_empty());
+    let rows = recipient_table(&burns, &exclusions, &attested(&rekey));
+    assert!(verify_consumed(&rows, &exclusions));
+}
+
+/// D1: an unreadable hash can conceal a payment only when the mint is XOR.
+#[test]
+fn another_assets_mint_with_an_unreadable_hash_holds_nothing() {
+    let Stranger {
+        rekey,
+        burns,
+        mint,
+        alice,
+    } = stranger();
+    for value in [format!("0X{HASH_HEX}"), "unknown".to_owned(), String::new()] {
+        let claims = [
+            mint(CHECKPOINT, &value, &alice),
+            mint(CHECKPOINT + 1, &value, &alice),
+        ];
+        let exclusions = split(&claims, &rekey);
+        assert!(exclusions.consumed().unreadable_claims().is_empty());
+        assert!(exclusions.unreadable_later_claims().is_empty());
+        assert_eq!(exclusions.consumed().other_asset_mints(), &claims[..1]);
+        assert_eq!(exclusions.other_asset_later_mints(), &claims[1..]);
+        for hash in [HASH_HEX, OTHER_HEX] {
+            assert_eq!(claim_refusal(hash, &exclusions), None, "{value:?}");
+        }
+        let rows = recipient_table(&burns, &exclusions, &attested(&rekey));
+        assert!(rows.iter().all(|row| row.payable().is_some()));
+    }
+}
+
+/// An XOR mint signed by an account outside the approved claim signers is
+/// still a payment, and is reported.
+#[test]
+fn an_xor_mint_by_an_unexpected_authority_still_counts_and_is_reported() {
+    let Stranger {
+        rekey, mint, alice, ..
+    } = stranger();
+    let by_stranger = |height, hash| CommittedClaim {
+        definition: xor(),
+        ..mint(height, hash, &alice)
+    };
+    let claims = [
+        by_stranger(CHECKPOINT + 1, OTHER_HEX),
+        by_stranger(CHECKPOINT, HASH_HEX),
+        committed(CHECKPOINT, true, THIRD_HEX, &alice),
+        mint(CHECKPOINT, THIRD_HEX, &alice),
+        CommittedClaim {
+            applied: false,
+            ..by_stranger(CHECKPOINT, THIRD_HEX)
+        },
+    ];
+    let exclusions = split(&claims, &rekey);
+    assert_eq!(
+        claim_refusal(HASH_HEX, &exclusions),
+        Some(ClaimRefusal::AlreadyClaimed)
+    );
+    assert_eq!(
+        claim_refusal(OTHER_HEX, &exclusions),
+        Some(ClaimRefusal::Held(PaymentHold::ClaimedAfterCheckpoint))
+    );
+    let approved = BTreeSet::from([claim_signer()]);
+    assert_eq!(
+        unexpected_authorities(&claims, &xor(), &approved),
+        [claims[1].clone(), claims[0].clone()]
+    );
+    // Without an approved list every XOR payment is reported. None is refused.
+    assert_eq!(
+        unexpected_authorities(&claims, &xor(), &BTreeSet::new()).len(),
+        3
+    );
+}
+
+/// D8: a verified burn whose remark cannot be read is a review row beside the
+/// other burns of its batch, never a transaction without a burn.
+#[test]
+fn an_unreadable_remark_is_reviewed_not_missing() {
+    let root = vectors();
+    let rekey = rekey_with_derived(&root);
+    let literal = nested(&list(&root, "positive")[0], "retired_i105", "sora");
+    let good = burn(HASH_HEX, after(1), 1, literal);
+    let none = only(&consumed_at(&[], CHECKPOINT));
+    let decide = |burns: &[BurnRemark], hash| {
+        decide_claims(
+            &[ask(hash, None)],
+            &verified(burns),
+            &none,
+            &attested(&rekey),
+        )
+        .remove(0)
+    };
+    for remark in [&b"not json"[..], b"\xff\x00", b""] {
+        let bad = unreadable(burn(OTHER_HEX, after(2), 1, literal), remark);
+        let burns = [good.clone(), bad.clone()];
+        let rows = recipient_table(&verified(&burns), &none, &attested(&rekey));
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].payable().is_some());
+        assert_eq!(rows[1].burn, bad);
+        assert!(rows[1].payable().is_none());
+        assert_eq!(
+            review_code(rows[1].resolution.as_ref().expect_err("a review")),
+            "remark"
+        );
+        assert!(matches!(decide(&burns, HASH_HEX), ClaimDecision::Pay(_)));
+        assert!(matches!(
+            decide(&burns, OTHER_HEX),
+            ClaimDecision::ReviewBurn(TableReview::UnreadableRemark)
+        ));
+        // It counts in its transaction, and earlier reviews come first.
+        let shared = [good.clone(), unreadable(numbered(good.clone(), 1), remark)];
+        assert!(matches!(
+            decide(&shared, HASH_HEX),
+            ClaimDecision::ReviewBurn(TableReview::SeveralBurns(2))
+        ));
+        let early = [unreadable(
+            burn(HASH_HEX, RESERVATION_START_BLOCK - 1, 1, literal),
+            remark,
+        )];
+        assert!(matches!(
+            decide(&early, HASH_HEX),
+            ClaimDecision::ReviewBurn(TableReview::BeforeReservationStart(_))
+        ));
+        let mut zero = [bad];
+        zero[0].amount = Numeric::from(0_u32);
+        assert!(matches!(
+            decide(&zero, OTHER_HEX),
+            ClaimDecision::ReviewBurn(TableReview::ZeroAmount)
+        ));
+    }
 }

@@ -1893,6 +1893,7 @@ import {
   createConnectSessionPreview,
   registerConnectSession,
   resolveConnectLaunchUri,
+  resolveConnectQrUri,
   openConnectWebSocket,
 } from "@iroha/iroha-js/connect-browser";
 import { NetworkId } from "@iroha/iroha-js/browser";
@@ -1910,6 +1911,9 @@ const session = await registerConnectSession("https://taira.sora.org", preview, 
 const walletUri = resolveConnectLaunchUri("wallet", preview, session);
 // Launch IrohaConnect with the canonical one-time wallet URI from Torii.
 window.location.href = walletUri;
+// For a wallet on another device, draw this shorter link as a QR code instead. It leaves out `app_pk`,
+// which the wallet takes from the Open frame and checks against `sid`.
+const qrUri = resolveConnectQrUri(session);
 
 const socket = openConnectWebSocket(
   "https://taira.sora.org",
@@ -3232,12 +3236,11 @@ const request = await buildCanonicalJsonRequest({
 const response = await fetch(`${toriiBaseUrl}/v1/aliases/resolve`, request);
 ```
 
-`buildCanonicalJsonRequest` sends the signing key as padded standard base64 in
-`X-Iroha-Public-Key`. With `privateKey` it derives the Ed25519 key locally.
-The header leaves the signed message unchanged. Browser deployments must
-allow `X-Iroha-Public-Key` in CORS preflights. When calling the lower-level
-`buildCanonicalRequestHeaders` directly, set `includePublicKeyHeader: true`
-for Torii single-key requests.
+`buildCanonicalJsonRequest` and the lower-level `buildCanonicalRequestHeaders`
+send the signing key as padded standard base64 in `X-Iroha-Public-Key`. With
+`privateKey` they derive the Ed25519 key locally. The header leaves the signed
+message unchanged. Browser deployments must allow `X-Iroha-Public-Key` in CORS
+preflights.
 
 Canonical methods are non-empty ASCII HTTP tokens and signed paths use the
 exact root-relative ASCII wire spelling. The public header builders and the

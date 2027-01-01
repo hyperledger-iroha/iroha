@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ToriiBrowserClient, ToriiHttpError } from "@iroha/iroha-js/torii-browser";
+import { canonicalRequestSignatureMessage } from "../dist/canonicalRequest.js";
 import { NetworkId } from "../dist/networkId.js";
+import { generateKeyPair, sign, verify } from "../dist/public/crypto.browser.js";
 
 import { accountQrResponse as qr } from "./fixtures/explorerAccountQr.js";
 
@@ -39,6 +41,35 @@ test("browser QR binds the returned projection to the exact account and signs th
   });
   assert.equal(signed.path, `/proxy${route}`);
 });
+
+for (const algorithm of ["ml-dsa", "ml-dsa-87"]) {
+  test(`browser QR sends the full ${algorithm} key and signature separately from the I105 payload`, async () => {
+    const networkId = NetworkId.fromBytes(Buffer.alloc(32, 0xa5));
+    const { publicKey, privateKey } = generateKeyPair({ algorithm, seed: Buffer.alloc(32, 0x51) });
+    const client = new ToriiBrowserClient("https://torii.example/proxy", {
+      networkId, networkPrefix: qr.network_prefix,
+      canonicalRequestAuth: {
+        accountId: "reader@public", publicKey,
+        sign: ({ message }) => sign(message, privateKey, { algorithm }),
+      },
+      fetchImpl: async (url, { headers, method }) => {
+        const path = new URL(url).pathname;
+        assert.equal(path, `/proxy/v1/explorer/accounts/${encodeURIComponent(account)}/qr`);
+        assert.equal(headers["X-Iroha-Public-Key"], publicKey.toString("base64"));
+        const message = canonicalRequestSignatureMessage({
+          networkId, path, method, timestampMs: Number(headers["X-Iroha-Timestamp-Ms"]),
+          nonce: headers["X-Iroha-Nonce"],
+        });
+        const signature = Buffer.from(headers["X-Iroha-Signature"], "base64");
+        assert.ok(verify(message, signature, publicKey, { algorithm }));
+        return Response.json(qr);
+      },
+    });
+    const snapshot = await client.getExplorerAccountQr(account);
+    assert.equal(snapshot.literal, account);
+    assert.equal(snapshot.svg, qr.svg);
+  });
+}
 
 test("browser QR propagates cancellation during a pending fetch", { timeout: 5000 }, async () => {
   const controller = new AbortController();

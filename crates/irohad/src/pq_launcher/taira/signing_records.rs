@@ -40,12 +40,10 @@ use std::{
     path::PathBuf,
 };
 
-mod layout;
-
 #[derive(Parser)]
 #[command(
     name = "signing-records",
-    about = "Check, hand over or convert the signing records of one stopped seat."
+    about = "Check or hand over the signing records of one stopped original Taira seat."
 )]
 struct Request {
     #[command(subcommand)]
@@ -94,9 +92,6 @@ enum Action {
         /// The seat's sumeragi-records directory.
         records: PathBuf,
     },
-    /// Convert the records of a seat of any network between this release and the one before
-    /// exclusion witnesses.
-    Layout(layout::Request),
 }
 
 /// Where the last block of each instance is read.
@@ -447,7 +442,6 @@ fn run(request: Request) -> io::Result<()> {
             print!("{}", give_back(&records, &blocks, replace)?);
             println!("{}", if replace { "returned" } else { "allowed" });
         }
-        Action::Layout(request) => layout::run(request)?,
     }
     Ok(())
 }

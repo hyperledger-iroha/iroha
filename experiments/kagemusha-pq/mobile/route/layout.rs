@@ -250,6 +250,7 @@ impl Slot {
 
 pub(super) struct Circuit {
     pub(super) plan: Plan,
+    occupied: usize,
     pub(super) table: Routing,
     pub(super) data: Data,
     slots: [Slot; 2],
@@ -394,9 +395,9 @@ impl Shape {
 
 // Start with no parent gate families and use each pass only to
 // discover the next set. No partial layout can prove a step.
-fn stable() -> Result<(Shape, Plan)> {
+fn stable() -> Result<(Shape, Plan, usize)> {
     let mut kinds = Vec::new();
-    let mut previous: Option<Plan> = None;
+    let mut previous: Option<(Plan, usize)> = None;
     for pass in 1..=6 {
         let mut shape = Shape::new(&kinds)?;
         let zero = shape.b.zero();
@@ -413,12 +414,13 @@ fn stable() -> Result<(Shape, Plan)> {
         ensure!(aligned.len() < N);
         plan.rows = aligned;
         ensure!(
-            private <= PRIVATE && plan.aliases.is_empty(),
+            private <= PRIVATE && point::support::fits(private) && plan.aliases.is_empty(),
             "route capacity or public alias"
         );
         plan.private.resize(PRIVATE, zero);
-        let stable = previous.as_ref().is_some_and(|p| {
-            p.kinds == plan.kinds
+        let stable = previous.as_ref().is_some_and(|(p, count)| {
+            *count == private
+                && p.kinds == plan.kinds
                 && p.rows == plan.rows
                 && p.fixed == plan.fixed
                 && p.aliases == plan.aliases
@@ -432,18 +434,19 @@ fn stable() -> Result<(Shape, Plan)> {
         );
         if stable {
             ensure!(plan.kinds == kinds);
-            return Ok((shape, plan));
+            return Ok((shape, plan, private));
         }
         kinds = plan.kinds.clone();
-        previous = Some(plan);
+        previous = Some((plan, private));
     }
     anyhow::bail!("no stable public routing relation")
 }
 
 #[test]
 fn reconstruct_public_graph() -> Result<()> {
-    let (_, a) = stable()?;
-    let (_, b) = stable()?;
+    let (_, a, na) = stable()?;
+    let (_, b, nb) = stable()?;
+    ensure!(na == nb && point::support::fits(na));
     ensure!(
         a.kinds == b.kinds
             && a.rows == b.rows
@@ -473,6 +476,7 @@ impl Circuit {
                 output,
             },
             plan,
+            occupied,
         ) = stable()?;
         let table = Routing::compile(&plan)?;
         ensure!(table.read([E::ZERO; 6]) == E::ZERO);
@@ -490,6 +494,7 @@ impl Circuit {
         );
         Ok(Self {
             plan,
+            occupied,
             table,
             data,
             slots,
@@ -617,7 +622,7 @@ impl Circuit {
         let q = self.plan.query(&p, &tape)?;
         q.check_private(&tape, &secret)?;
         let (messages, claim) = point::audit(child, &tape, &q, &secret)?;
-        let gap = gap::narrow::Private::audit(&p, &tape, &secret, &claim)?;
+        let gap = gap::narrow::Private::audit(&p, &tape, &secret, &claim, self.occupied)?;
         gap::public_reader::replay_route(&self.plan, &p, &tape, &messages, &gap.query, |x| {
             self.table.read(x)
         })?;
@@ -661,7 +666,7 @@ fn public_query_reader() -> Result<()> {
     };
     let mut input = std::io::stdin().lock();
     let trace = gap::public_reader::public_trace(&id, &mut input, |expected, bytes| {
-        let (_, plan) = stable()?;
+        let (_, plan, _) = stable()?;
         let routing = Routing::compile(&plan)?;
         gap::public_reader::replay_public(&plan, expected, bytes, |x| routing.read(x))
     })?;

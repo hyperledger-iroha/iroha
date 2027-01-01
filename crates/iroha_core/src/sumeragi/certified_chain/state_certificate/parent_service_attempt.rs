@@ -9,9 +9,11 @@ use super::parent_service_context::ParentServiceCurrent;
 use super::*;
 use iroha_allocation::AllocationBudget;
 use iroha_data_model::block::SharedSignedBlock;
+use iroha_data_model::runtime::adoption::certificate::VerifiedAdoption;
 use iroha_data_model::sumeragi_finality::{MeasuredBlockWire, taira_history::TairaSourceAnchorV1};
 use iroha_sumeragi::types::HeightConfig;
 
+mod approved;
 #[cfg(feature = "taira-cut")]
 #[path = "../taira_cut/parent_service.rs"]
 mod cut;
@@ -47,6 +49,7 @@ struct Original {
     genesis: HashOf<IrohaHeader>,
     // Retain the audited original only when the service parent is A+1.
     archived_predecessor: Option<Arc<TairaSourceAnchorV1>>,
+    approval: Option<Arc<VerifiedAdoption>>,
 }
 struct Carrier {
     // A completed receipt retains its measurements on the same immutable body. The
@@ -324,6 +327,7 @@ impl ParentServicePreparation {
                     parent_height,
                 )?
                 .cloned(),
+                approval: view.kura().adoption_handle(),
             });
         }
         if let Some(context) = self.require_view(view, parent_height)? {
@@ -359,6 +363,18 @@ impl ParentServicePreparation {
             .authenticated
             .expect("original genesis authenticated")
             .1;
+        if let Some(approval) = self.approved_parent() {
+            if self.authority.is_none() {
+                let current = schedule::approved_parent_schedule(view, approval)
+                    .map_err(parent_source_failure)?;
+                self.authority = Some(
+                    FundedExecutionAuthority::admit(current, parent_height, &budget)
+                        .map_err(parent_verification_source)?
+                        .into_graph(),
+                );
+            }
+            return Ok(());
+        }
         if view.kura().checkpoint_prefix_height().is_some_and(|floor| {
             parent_height == floor || floor.checked_add(1) == Some(parent_height)
         }) {
@@ -440,8 +456,20 @@ impl ParentServicePreparation {
         if let Some(archived) = self
             .original
             .as_ref()
-            .and_then(|cut| cut.archived_predecessor.as_deref())
+            .and_then(Original::sealed_predecessor)
         {
+            if let Some(approval) = view.kura().verified_adoption()
+                && parent
+                    .commitment()
+                    .execution
+                    .parent_world_state_root
+                    .payload()
+                    != &approval.record().imported_state_root
+            {
+                return Err(parent_source_failure(
+                    "first successor did not execute the approved imported State",
+                ));
+            }
             // A is a verified decision, never a current body. Check both parent
             // hashes, the result and the exact scheduled authority as usual.
             if self.authority.is_none() {
@@ -517,7 +545,37 @@ impl ParentServicePreparation {
         // Revalidate the archived physical slots on every retry and lend. The
         // retained anchor alone cannot authenticate the source on a later cut.
         let taira = super::super::taira_context(view).map_err(source)?;
-        if let Some(context) = taira {
+        if let Some(approval) = original.approval.as_ref() {
+            let context = taira.ok_or_else(|| {
+                parent_source_failure("approved parent-service source disappeared")
+            })?;
+            if !view
+                .kura()
+                .verified_adoption()
+                .is_some_and(|fresh| std::ptr::eq(approval.as_ref(), fresh))
+                || original.archived_predecessor.is_some()
+                || self.genesis.is_some()
+                || self.portable.is_some()
+                || parent_height < approval.record().height
+                || context.root_scope != original.tip.root_scope()
+                || self
+                    .authenticated
+                    .is_some_and(|identity| identity != (context.instance, context.root_scope))
+            {
+                return Err(parent_source_failure(
+                    "approved parent-service source changed",
+                ));
+            }
+            if parent_height == approval.record().height {
+                if self.parent.is_some() || self.predecessor.is_some() {
+                    return Err(parent_source_failure(
+                        "approved parent cannot have current-format receipts",
+                    ));
+                }
+                schedule::approved_parent_schedule(view, approval)
+                    .map_err(parent_source_failure)?;
+            }
+        } else if let Some(context) = taira {
             let anchor = view
                 .kura()
                 .taira_archived_parent()
@@ -573,9 +631,12 @@ impl ParentServicePreparation {
         let original = self.original.as_ref().expect("original cut checked");
         for (required, carrier) in [
             (taira.is_none(), self.genesis.as_ref()),
-            (true, self.parent.as_ref().map(|read| &read.carrier)),
             (
-                original.archived_predecessor.is_none(),
+                self.approved_parent().is_none(),
+                self.parent.as_ref().map(|read| &read.carrier),
+            ),
+            (
+                self.approved_parent().is_none() && original.sealed_predecessor().is_none(),
                 self.predecessor.as_ref().map(|read| &read.carrier),
             ),
         ] {
@@ -656,7 +717,7 @@ impl ParentServicePreparation {
             self.portable.as_ref(),
             self.original
                 .as_ref()
-                .and_then(|cut| cut.archived_predecessor.as_deref()),
+                .and_then(Original::sealed_predecessor),
             self.predecessor.as_ref(),
             self.parent.as_ref(),
         )
@@ -664,7 +725,7 @@ impl ParentServicePreparation {
 
     fn blocks_from<'a>(
         portable: Option<&'a iroha_data_model::sumeragi_finality::VerifiedPortableCheckpointV1>,
-        archived: Option<&'a TairaSourceAnchorV1>,
+        archived: Option<&'a dyn ParentServiceBlock>,
         predecessor: Option<&'a ReceiptRead>,
         parent: Option<&'a ReceiptRead>,
     ) -> (&'a dyn ParentServiceBlock, &'a dyn ParentServiceCurrent) {
@@ -741,6 +802,12 @@ impl ParentServicePreparation {
         if self.cut.is_some() {
             return self.prepare_producer_copy_at_cut(view, parent);
         }
+        if self.approved_parent().is_some() {
+            let approval = self.require_approved_producer(view, parent)?;
+            return self
+                .producer_copy
+                .prepare_adoption(&approval, &view.execution_budget());
+        }
         self.require_producer_relation(view, parent)?;
         let original = self
             .parent
@@ -762,11 +829,20 @@ impl ParentServicePreparation {
         if self.cut.is_some() {
             return self.prepare_signers_at_cut(view, proposal);
         }
+        if let Some(approval) = self.approved_parent().cloned() {
+            let qc = self.offered_qc.get(proposal, &view.execution_budget())?;
+            self.verify_approved_qc(&approval, qc)?;
+            // The ratified decision itself is the source of both the election and
+            // the service target. H-1 has no current-format receipt.
+            return self
+                .signers
+                .prepare(view, proposal, approval.as_ref(), approval.as_ref(), qc);
+        }
         let (predecessor, current) = Self::blocks_from(
             self.portable.as_ref(),
             self.original
                 .as_ref()
-                .and_then(|cut| cut.archived_predecessor.as_deref()),
+                .and_then(Original::sealed_predecessor),
             self.predecessor.as_ref(),
             self.parent.as_ref(),
         );

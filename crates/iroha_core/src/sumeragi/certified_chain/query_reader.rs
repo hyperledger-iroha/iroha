@@ -343,7 +343,7 @@ pub(super) struct QueryPrefix {
     pub(super) portable_successor: Option<(u64, Hash32, Hash32)>,
     // The commissioned first current block of a cursor that starts at the Taira archive.
     // The cursor passes that height at most once, so the pin needs no reset.
-    pub(super) taira_successor: Option<(u64, HashOf<IrohaHeader>, Hash32)>,
+    pub(super) taira_successor: Option<(u64, super::taira_prefix::ArchiveBoundary)>,
 }
 impl QueryPrefix {
     fn check_portable_successor(&self, original: &CommittedBlock) -> Result<(), ChainReadError> {
@@ -355,11 +355,10 @@ impl QueryPrefix {
                 height: original.height(),
             });
         }
-        if let Some((height, block_hash, result)) = self.taira_successor
-            && original.height() == height
-            && (original.block_hash() != block_hash || original.result() != result)
+        if let Some((height, boundary)) = &self.taira_successor
+            && original.height() == *height
         {
-            return Err(ChainReadError::HeaderMismatch { height });
+            boundary.check(*height, original)?;
         }
         Ok(())
     }

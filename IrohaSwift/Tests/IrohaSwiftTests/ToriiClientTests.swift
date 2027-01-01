@@ -714,14 +714,14 @@ final class ToriiClientTests: XCTestCase {
     ) throws -> String {
         let keypair = try Keypair(privateKeyBytes: Data(repeating: 1, count: 32))
         let address = try AccountAddress.fromAccount(publicKey: keypair.publicKey, algorithm: "ed25519")
-        let i105 = try address.toI105(networkPrefix: chainDiscriminant)
+        let i105 = address.toI105(networkPrefix: chainDiscriminant)
         return i105
     }
 
     private func noncanonicalOwnerLiteral(domain: String = "wonderland") throws -> String {
         let keypair = try Keypair(privateKeyBytes: Data(repeating: 2, count: 32))
         let address = try AccountAddress.fromAccount(publicKey: keypair.publicKey, algorithm: "ed25519")
-        let canonicalHex = try address.canonicalHex()
+        let canonicalHex = address.canonicalHex()
         return canonicalHex
     }
 
@@ -8195,7 +8195,7 @@ final class ToriiClientTests: XCTestCase {
     func testCanonicalMintDestinationStaysCanonical() throws {
         let publicKey = try validEd25519PublicKey(seed: 0x44)
         let address = try AccountAddress.fromAccount(publicKey: publicKey, algorithm: "ed25519")
-        let accountId = try address.toI105(networkPrefix: 0x02F1)
+        let accountId = address.toI105(networkPrefix: 0x02F1)
         let literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#\(accountId)"
         XCTAssertEqual(try CanonicalNorito.canonicalAssetIdLiteral(literal), literal)
         XCTAssertEqual(CanonicalNorito.assetDefinitionIdFromLiteral(literal), "62Fk4FPcMuLvW5QjDGNF2a4jAmjM")
@@ -8215,7 +8215,7 @@ final class ToriiClientTests: XCTestCase {
     func testDecodeAccountIdReadsNoritoStringField() throws {
         let publicKey = try validEd25519PublicKey(seed: 0x33)
         let address = try AccountAddress.fromAccount(publicKey: publicKey, algorithm: "ed25519")
-        let accountId = try address.toI105(networkPrefix: 0x02F1)
+        let accountId = address.toI105(networkPrefix: 0x02F1)
         let encodedLength = withUnsafeBytes(of: UInt64(accountId.utf8.count).littleEndian) { Data($0) }
         let encoded = encodedLength + Data(accountId.utf8)
         XCTAssertEqual(try CanonicalNorito.decodeAccountId(encoded), accountId)

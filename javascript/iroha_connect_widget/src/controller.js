@@ -116,6 +116,7 @@ function requireSdk(sdk) {
     "deleteConnectSession",
     "resolveConnectLaunchUri",
     "resolveConnectLaunchUriForProtocol",
+    "resolveConnectQrUri",
     "createAccountInspector",
   ];
   if (!sdk || typeof sdk !== "object") {
@@ -339,6 +340,7 @@ export class IrohaConnectController extends EventTarget {
         registration,
         config.launchProtocol,
       );
+      const qrUri = sdk.resolveConnectQrUri(registration);
       const appSession = sdk.createConnectAppSession({
         baseUrl: config.toriiUrl,
         preview,
@@ -354,6 +356,7 @@ export class IrohaConnectController extends EventTarget {
         status: "awaiting",
         walletUri,
         launchUri,
+        qrUri,
         sid: registration.sid,
         toriiUrl: config.toriiUrl,
       });

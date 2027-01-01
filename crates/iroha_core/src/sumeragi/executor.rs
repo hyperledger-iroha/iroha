@@ -2121,9 +2121,13 @@ impl<'s> Worker<'s> {
             .map(|archived| archived.header().creation_time());
         let parent_creation_time = if original_view.kura().checkpoint_prefix_height()
             == Some(original_view.height() as u64)
+            || original_view
+                .kura()
+                .verified_adoption()
+                .is_some_and(|a| a.record().height == original_view.height() as u64)
         {
             // Complete-State restoration authenticated this exact header and clock through
-            // the portable successor. Its opaque publication tip lends the clock only;
+            // the approved import or portable successor. Its tip lends the clock only;
             // omitted parent bodies never become native receipts.
             let native = original_view
                 .native_execution_tip()
@@ -2746,6 +2750,18 @@ impl<'s> Worker<'s> {
             }
         };
         let original = self.finishing.as_mut().unwrap();
+        // An import can change the State root independently of the predecessor result.
+        // Never release a result for a vote (or accept a replay) over a different parent.
+        if let Some(approval) = self.state.kura().verified_adoption()
+            && original.height.checked_sub(1) == Some(approval.record().height)
+            && transition.parent_world_state_root.payload()
+                != &approval.record().imported_state_root
+        {
+            let reason =
+                "first successor does not execute on the approved imported State".to_owned();
+            self.recovery = Some(reason.clone());
+            return Err(PublicationError::RecoveryRequired(reason));
+        }
         let verified = original
             .overlay
             .verified_valid_execution_output(&original.valid)
@@ -4136,6 +4152,13 @@ impl<'s> Worker<'s> {
             .transpose()
             .map_err(parent_service_preparation_error)?
             .flatten();
+        let retained_parent = match retained_parent {
+            None => super::certified_chain::ParentServicePreparation::approved_parent_carrier(
+                &current_view,
+            )
+            .map_err(parent_service_preparation_error)?,
+            retained => retained,
+        };
         // The run at the cut: A is archived, so its audited header and certificate stand for it.
         #[cfg(feature = "taira-cut")]
         let retained_parent = match retained_parent {

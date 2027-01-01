@@ -8,11 +8,17 @@ import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import org.hyperledger.iroha.android.crypto.Blake2b;
 import org.hyperledger.iroha.android.model.NetworkId;
 
-/** Parsed wallet-role request from an {@code iroha://connect?...} deep link. */
+/**
+ * Parsed wallet-role request from an {@code iroha://connect?...} deep link or QR code.
+ *
+ * <p>Version 1 carries the application key. Version 2, for QR codes, leaves it out: the key then comes from the
+ * application's {@code Open} frame, and {@link #acceptOpen} takes it only if {@code sid} is the hash of the network,
+ * that key and the nonce.
+ */
 public final class ConnectWalletRequest {
 
   private static final String SCHEME = "iroha";
@@ -24,11 +30,11 @@ public final class ConnectWalletRequest {
   private final String token;
   private final String relayToken;
   private final NetworkId networkId;
-  private final byte[] appPublicKey;
+  private final byte[] launchAppPublicKey;
   private final byte[] nonce;
   private final URI baseUri;
   private final URI webSocketUri;
-  private final AtomicBoolean openAccepted = new AtomicBoolean(false);
+  private final AtomicReference<byte[]> openedAppPublicKey = new AtomicReference<>();
 
   private ConnectWalletRequest(
       final String sidBase64Url,
@@ -36,7 +42,7 @@ public final class ConnectWalletRequest {
       final String token,
       final String relayToken,
       final NetworkId networkId,
-      final byte[] appPublicKey,
+      final byte[] launchAppPublicKey,
       final byte[] nonce,
       final URI baseUri,
       final URI webSocketUri) {
@@ -45,7 +51,7 @@ public final class ConnectWalletRequest {
     this.token = token;
     this.relayToken = relayToken;
     this.networkId = Objects.requireNonNull(networkId, "networkId");
-    this.appPublicKey = appPublicKey.clone();
+    this.launchAppPublicKey = launchAppPublicKey == null ? null : launchAppPublicKey.clone();
     this.nonce = nonce.clone();
     this.baseUri = baseUri;
     this.webSocketUri = webSocketUri;
@@ -87,8 +93,9 @@ public final class ConnectWalletRequest {
     if (relayToken == null || relayToken.isBlank() || !relayToken.trim().equals(relayToken)) {
       throw new ConnectProtocolException("Missing required query parameter: relay");
     }
-    if (!"1".equals(query.get("v"))) {
-      throw new ConnectProtocolException("Connect v must be exactly 1");
+    final boolean keyInLink = "1".equals(query.get("v"));
+    if (!keyInLink && !"2".equals(query.get("v"))) {
+      throw new ConnectProtocolException("Connect v must be exactly 1 or 2");
     }
     if (!"wallet".equals(query.get("role"))) {
       throw new ConnectProtocolException("Connect role must be exactly wallet");
@@ -105,16 +112,20 @@ public final class ConnectWalletRequest {
     }
     final String appPkLiteral = query.get("app_pk");
     final String nonceLiteral = query.get("nonce");
-    if (appPkLiteral == null || nonceLiteral == null) {
-      throw new ConnectProtocolException("Connect deep link requires app_pk and nonce");
+    if (nonceLiteral == null) {
+      throw new ConnectProtocolException("Missing required query parameter: nonce");
     }
-    final byte[] appPublicKey = decodeBase64Url(appPkLiteral, "app_pk");
+    if (keyInLink != (appPkLiteral != null)) {
+      throw new ConnectProtocolException("Connect app_pk belongs to version 1 links, and only to them");
+    }
+    final byte[] appPublicKey = keyInLink ? decodeBase64Url(appPkLiteral, "app_pk") : null;
     final byte[] nonce = decodeBase64Url(nonceLiteral, "nonce");
-    if (appPublicKey.length != 1184 || nonce.length != 16) {
+    if (nonce.length != 16 || (keyInLink && appPublicKey.length != 1184)) {
       throw new ConnectProtocolException("Connect app_pk and nonce must decode to 1184 and 16 bytes");
     }
-    if (!java.util.Arrays.equals(
-        sessionId, ConnectCrypto.deriveSessionId(networkId, appPublicKey, nonce))) {
+    if (keyInLink
+        && !java.util.Arrays.equals(
+            sessionId, ConnectCrypto.deriveSessionId(networkId, appPublicKey, nonce))) {
       throw new ConnectProtocolException("Connect sid does not match network_id, app_pk, and nonce");
     }
     final URI baseUri = resolveBaseUri(query.get("node"), defaultBaseUri);
@@ -154,8 +165,11 @@ public final class ConnectWalletRequest {
     return networkId;
   }
 
+  /** The application key, or null while a version 2 link still waits for its {@code Open} frame. */
   public byte[] appPublicKey() {
-    return appPublicKey.clone();
+    final byte[] opened = openedAppPublicKey.get();
+    final byte[] known = opened != null ? opened : launchAppPublicKey;
+    return known == null ? null : known.clone();
   }
 
   public byte[] nonce() {
@@ -184,13 +198,16 @@ public final class ConnectWalletRequest {
     if (open == null) {
       throw new ConnectProtocolException("Expected a Connect Open control frame");
     }
-    if (!java.util.Arrays.equals(open.appPublicKey(), appPublicKey)) {
-      throw new ConnectProtocolException("Connect Open app_pk does not match the launch request");
-    }
     if (!networkId.equals(open.networkId())) {
       throw new ConnectProtocolException("Connect Open network_id does not match the launch request");
     }
-    if (!openAccepted.compareAndSet(false, true)) {
+    // The sid is the hash of the network, the key and the nonce, so no other key passes, whether or not the link had one.
+    final byte[] appPublicKey = open.appPublicKey();
+    if (!java.util.Arrays.equals(
+        sessionId, ConnectCrypto.deriveSessionId(networkId, appPublicKey, nonce))) {
+      throw new ConnectProtocolException("Connect Open app_pk does not match the launch request");
+    }
+    if (!openedAppPublicKey.compareAndSet(null, appPublicKey)) {
       throw new ConnectProtocolException("Connect Open was already accepted");
     }
     return open;
@@ -204,7 +221,8 @@ public final class ConnectWalletRequest {
       final byte[] permissionsHash,
       final byte[] proofHash)
       throws ConnectProtocolException {
-    if (!openAccepted.get()) {
+    final byte[] appPublicKey = openedAppPublicKey.get();
+    if (appPublicKey == null) {
       throw new ConnectProtocolException("Connect Open must be accepted before approval");
     }
     return ConnectCrypto.buildApprovePreimage(

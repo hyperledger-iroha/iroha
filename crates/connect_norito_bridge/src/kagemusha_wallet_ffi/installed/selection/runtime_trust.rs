@@ -12,9 +12,8 @@ include!(concat!(
 )]
 #[repr(u8)]
 pub(super) enum RuntimeAuthority {
-    // Tag 1 is retired and must never select another authority.
+    // Tags 1 and 3 are retired and must never select another authority.
     BoiTairaV1 = 2,
-    CbsiReleaseV1 = 3,
     ApplicationReleaseV1 = 4,
     BoiTairaV2 = 5,
 }
@@ -50,7 +49,6 @@ static ENCODED_RUNTIME_TRUST: EncodedRuntimeTrust = match INSTALLED_RUNTIME_TRUS
 fn authority_from_tag(tag: u8) -> Option<RuntimeAuthority> {
     match tag {
         2 => Some(RuntimeAuthority::BoiTairaV1),
-        3 => Some(RuntimeAuthority::CbsiReleaseV1),
         4 => Some(RuntimeAuthority::ApplicationReleaseV1),
         5 => Some(RuntimeAuthority::BoiTairaV2),
         _ => None,
@@ -73,7 +71,6 @@ mod tests {
         for tag in 0..=u8::MAX {
             let expected = match tag {
                 2 => Some(RuntimeAuthority::BoiTairaV1),
-                3 => Some(RuntimeAuthority::CbsiReleaseV1),
                 4 => Some(RuntimeAuthority::ApplicationReleaseV1),
                 5 => Some(RuntimeAuthority::BoiTairaV2),
                 _ => None,

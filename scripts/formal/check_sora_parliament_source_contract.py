@@ -1654,10 +1654,10 @@ def require_block_start_construction(state: str) -> None:
         (policy_path, "cb1254ebf9560191d283805b3bd89f3f7369cd4216b56f9596648b69e6ffc00a"),
         (acquisition_path, "6a64d3d0231415fc30520a2a1d4466964e5ffd0f7470aff7f375fabc1649223c"),
         # Proposal readiness uses try_read(). Without a portable checkpoint,
-        # only the audited Taira prefix can omit body reads. Kura has ruled
-        # out both DA hashes and hydration still checks every archived hash
-        # against State. Later bodies retain both certified bundle checks.
-        (hydration_path, "ab715507efde81c16d6fb67c67be6b31967ec14656346361ac5022f70f3b1313"),
+        # an audited Taira prefix or verified adoption prefix can omit body
+        # reads. Both exclude DA hashes and bind every archived hash to State
+        # and Kura. Adoption ignores local cursors and replays later bundles.
+        (hydration_path, "315f20a6ac557e43fe94e0cd598da6c3a457c53e34441b0581acb547ab03a53a"),
     ):
         if rust_token_digest(sources[location]) != expected:
             raise RuntimeError(f"{location}: start construction changed its defining module tokens")

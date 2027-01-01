@@ -211,6 +211,7 @@ impl ParentServicePreparation {
             chain_len: chain_bytes.len(),
             genesis,
             archived_predecessor: None,
+            approval: None,
         });
         self.cut = Some(CutParent {
             predecessor: Arc::clone(predecessor),
@@ -266,6 +267,7 @@ impl ParentServicePreparation {
             || self.portable.is_some()
             || view.kura().checkpoint_prefix_height().is_some()
             || original.archived_predecessor.is_some()
+            || original.approval.is_some()
             || context.root_scope != original.tip.root_scope()
             || self
                 .authenticated

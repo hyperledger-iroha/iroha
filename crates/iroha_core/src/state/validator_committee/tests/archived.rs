@@ -31,13 +31,13 @@ fn an_archived_block_that_a_test_signed_again_passes_only_with_its_own_entry() {
         let mut cut = CommittedProgress::start(&view, real.network_id(), last)
             .unwrap()
             .after_taira(Some(last));
-        cut.observe_commitment(&origin.header(), origin.commitment())
+        cut.observe_commitment(&origin.header(), origin.commitment(), None)
             .unwrap();
         for block in &earlier {
-            cut.observe_commitment(&block.header(), block.commitment())
+            cut.observe_commitment(&block.header(), block.commitment(), None)
                 .unwrap();
         }
-        cut.observe_commitment(&archived.header(), archived.commitment())
+        cut.observe_commitment(&archived.header(), archived.commitment(), None)
             .map_err(expect_completed_rejection)?;
         Ok::<_, String>(cut.graph.unwrap())
     };

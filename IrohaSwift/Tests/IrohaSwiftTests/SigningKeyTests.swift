@@ -85,11 +85,11 @@ final class SigningKeyTests: XCTestCase {
         XCTAssertEqual(try governancePublicKeyOrderV1(publicLiteral, codingPath: []).algorithm, 12)
 
         let account = try AccountAddress.fromAccount(publicKey: publicKey, algorithm: algorithm.wireName)
-        XCTAssertEqual(Data(try account.canonicalBytes().prefix(2)), Data([0x04, 0x11]))
-        XCTAssertEqual(try account.canonicalBytes(), try AccountIdBytes.singleKey(algorithm: algorithm.wireName, publicKey: publicKey).bytes)
-        let literal = try account.toI105(networkPrefix: 753)
+        XCTAssertEqual(Data(account.canonicalBytes().prefix(2)), Data([0x04, 0x11]))
+        XCTAssertEqual(account.canonicalBytes(), try AccountIdBytes.singleKey(algorithm: algorithm.wireName, publicKey: publicKey).bytes)
+        let literal = account.toI105(networkPrefix: 753)
         XCTAssertEqual(try AccountAddress.fromI105(literal, expectedPrefix: 753).canonicalBytes(),
-                       try account.canonicalBytes())
+                       account.canonicalBytes())
         XCTAssertTrue(AccountIdCodec.isCanonical(AccountIdCodec.encode(account)))
         XCTAssertTrue(NoritoNativeBridge.shared.supportsTransactions(using: algorithm))
     }
@@ -361,7 +361,7 @@ final class SigningKeyTests: XCTestCase {
             let account = try AccountAddress.fromCanonicalBytes(canonical)
             XCTAssertEqual(account.idBytes, try AccountIdBytes.singleKey(algorithm: "ed25519", publicKey: publicKey), vector.name)
             XCTAssertEqual(try AccountAddress.fromI105(vector.singleI105), account, vector.name)
-            XCTAssertEqual(try account.toI105(chainDiscriminant: 753), vector.singleI105, vector.name)
+            XCTAssertEqual(account.toI105(chainDiscriminant: 753), vector.singleI105, vector.name)
             if let malformed = vector.malformedI105 {
                 XCTAssertThrowsError(try AccountAddress.fromI105(malformed), vector.name) { error in
                     XCTAssertEqual(error as? AccountAddressError, .checksumMismatch, vector.name)
@@ -370,7 +370,7 @@ final class SigningKeyTests: XCTestCase {
             if vector.valid {
                 let constructed = try AccountAddress.fromAccount(publicKey: publicKey, algorithm: "ed25519")
                 XCTAssertEqual(constructed, account, vector.name)
-                XCTAssertEqual(try constructed.canonicalBytes(), canonical, vector.name)
+                XCTAssertEqual(constructed.canonicalBytes(), canonical, vector.name)
             } else {
                 // An ID holds only a commitment, so construction is the one place a key is refused.
                 XCTAssertThrowsError(
@@ -393,7 +393,7 @@ final class SigningKeyTests: XCTestCase {
         XCTAssertTrue(Ed25519PublicKeyAdmission.isValidPublicKey(keySlice))
 
         let address = try AccountAddress.fromAccount(publicKey: keySlice, algorithm: "ed25519")
-        let canonical = try address.canonicalBytes()
+        let canonical = address.canonicalBytes()
         var framedAddress = Data([0xAA, 0xBB])
         framedAddress.append(canonical)
         framedAddress.append(0xCC)

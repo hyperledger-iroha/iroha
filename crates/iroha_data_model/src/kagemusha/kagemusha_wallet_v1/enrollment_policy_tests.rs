@@ -452,6 +452,51 @@ fn new_enrollment_policy_rejects_cross_scope_app_platform_and_policy_substitutio
 }
 
 #[test]
+fn client_app_names_exactly_one_signed_app_identity() {
+    let apple = |app_id: &str| KagemushaWalletAppIdentityV1::Apple {
+        app_id: app_id.into(),
+    };
+    let selected = apple("AB12CD34EF.org.example.wallet");
+    for name in ["AB12CD34EF.org.example.wallet", "org.example.wallet"] {
+        assert!(selected.is_named_by_client_app(name), "{name}");
+    }
+    for name in [
+        "",
+        "AB12CD34EF",
+        "AB12CD34EF.",
+        ".org.example.wallet",
+        "example.wallet",
+        "ZZ12CD34EF.org.example.wallet",
+        "org.example.wallet ",
+        "org.example.Wallet",
+        "org.example.wallet.extension",
+    ] {
+        assert!(!selected.is_named_by_client_app(name), "{name}");
+    }
+    // Nothing is stripped unless it has the exact form of an Apple team prefix.
+    for (app_id, stripped) in [
+        ("TEAM.org.example.wallet", "org.example.wallet"),
+        ("ab12cd34ef.org.example.wallet", "org.example.wallet"),
+        ("AB12CD34EFG.org.example.wallet", "org.example.wallet"),
+        ("AB12-D34EF.org.example.wallet", "org.example.wallet"),
+        ("AB12CD34EF.", ""),
+        ("AB12CD34EF", ""),
+    ] {
+        assert!(apple(app_id).is_named_by_client_app(app_id), "{app_id}");
+        assert!(!apple(app_id).is_named_by_client_app(stripped), "{app_id}");
+    }
+    let (android, _) = policy_fixture(false);
+    assert!(
+        android
+            .identity
+            .is_named_by_client_app("org.example.wallet")
+    );
+    for name in ["", "example.wallet", "AB12CD34EF.org.example.wallet"] {
+        assert!(!android.identity.is_named_by_client_app(name), "{name}");
+    }
+}
+
+#[test]
 fn new_app_policy_signer_set_is_one_to_four_nonzero_strictly_ascending_digests() {
     let (app, _) = policy_fixture(false);
     let with = |signers: Vec<[u8; 32]>| {

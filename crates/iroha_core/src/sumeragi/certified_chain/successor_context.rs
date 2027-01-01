@@ -216,6 +216,13 @@ impl SuccessorContextPreparation {
         let original = self.original.as_ref().expect("original State cut captured");
         original.require_view(state)?;
         let height = original.tip.height();
+        if original
+            .kura
+            .verified_adoption()
+            .is_some_and(|approval| approval.record().height == height)
+        {
+            return self.prepare_at_cut(state);
+        }
         #[cfg(feature = "taira-cut")]
         if taira_cut_tip(state)
             .map_err(|error| source(error.into()))?
@@ -410,12 +417,23 @@ impl SuccessorContextPreparation {
             .as_ref()
             .ok_or_else(|| unavailable(header.height().get() - 1))?;
         original.require_view(state)?;
+        if original
+            .kura
+            .verified_adoption()
+            .is_some_and(|approval| approval.record().height == original.tip.height())
+        {
+            let identity = self.recheck_cut_identity(state)?;
+            return schedule::compare_approved_successor_context(
+                state, header, expected, identity.0,
+            );
+        }
         #[cfg(feature = "taira-cut")]
         if taira_cut_tip(state)
             .map_err(|error| source(error.into()))?
             .is_some()
         {
-            return self.recheck_at_cut(state, header, expected);
+            let identity = self.recheck_cut_identity(state)?;
+            return schedule::compare_cut_successor_context(state, header, expected, identity.0);
         }
         if let Some(retained) = &self.portable_parent {
             // The original sealed result survives every refusal. Reverify the immutable
@@ -465,9 +483,8 @@ impl SuccessorContextPreparation {
     }
 }
 
-// The parent of A+1 is archived. The audited decision of A replaces the read of its body, and
+// The first successor's parent is archived. Its audited decision replaces the body, and
 // the authenticated origin of the same store replaces the read of genesis.
-#[cfg(feature = "taira-cut")]
 impl SuccessorContextPreparation {
     fn prepare_at_cut(&mut self, state: &(impl StateReadOnly + ?Sized)) -> Attempt<()> {
         self.adopted_parent = None;
@@ -490,12 +507,10 @@ impl SuccessorContextPreparation {
 
     // The caller compared the captured cut with this State. `taira_context` reads the physical
     // slots of genesis, F and A again on every lend.
-    fn recheck_at_cut(
+    fn recheck_cut_identity(
         &self,
         state: &(impl StateReadOnly + ?Sized),
-        header: &IrohaHeader,
-        expected: &GlobalThresholdBeaconPulseContextV1,
-    ) -> Attempt<()> {
+    ) -> Attempt<(Hash32, SumeragiRootScope)> {
         let identity = taira_context(state)
             .map_err(source)?
             .map(|context| (context.instance, context.root_scope))
@@ -506,7 +521,7 @@ impl SuccessorContextPreparation {
         {
             return Err(source(ChainReadError::ForeignGenesis.into()));
         }
-        schedule::compare_cut_successor_context(state, header, expected, identity.0)
+        Ok(identity)
     }
 }
 

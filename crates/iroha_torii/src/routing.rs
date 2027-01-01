@@ -16142,20 +16142,6 @@ pub(crate) fn prepare_contract_call_request(
         contract_address,
         contract_alias,
     } = prepared;
-    let mint_request_alias: iroha_data_model::smart_contract::ContractAlias =
-        "apps_mint_request::cbsi"
-            .parse()
-            .expect("static CBSI mint-request contract alias");
-    let targets_mint_request = contract_alias.as_ref() == Some(&mint_request_alias) || {
-        let world = state.world_view();
-        world.contract_aliases().get(&mint_request_alias) == Some(&contract_address)
-    };
-    if targets_mint_request {
-        return Err(Error::AppConflict {
-            code: "mint_request_multisig_required",
-            message: "the CBSI mint-request contract is available only through the exact multisig contract-call routes".to_owned(),
-        });
-    }
     let resolved_entrypoint = explicit_contract_entrypoint(&entrypoint)?;
     let entrypoint_descriptor =
         ensure_contract_call_entrypoint(&manifest, resolved_entrypoint, None)?;
@@ -18558,32 +18544,6 @@ fn parse_multisig_account_alias(
     }
     Ok(alias)
 }
-fn resolve_exact_active_account_alias(
-    state: &CoreState,
-    alias_literal: &str,
-) -> Result<iroha_data_model::account::AccountId> {
-    let nexus = state.nexus_snapshot();
-    let alias = parse_multisig_account_alias(alias_literal, &nexus.dataspace_catalog)?;
-    let view = state.view();
-    let now_ms = view.query_ledger_time_ms();
-    resolve_active_account_alias(
-        view.world(),
-        &nexus.dataspace_catalog,
-        &alias,
-        now_ms,
-    )
-    .map_err(|error| {
-        Error::Query(iroha_data_model::ValidationFail::InternalError(
-            error.to_string(),
-        ))
-    })?
-    .ok_or_else(|| {
-        multisig_selector_not_found_error(
-            "multisig_authority_alias_not_found",
-            format!("multisig authority alias not found: `{alias_literal}`"),
-        )
-    })
-}
 fn resolve_multisig_account_selector(
     state: &CoreState,
     selector: &MultisigAccountSelectorDto,
@@ -19573,23 +19533,9 @@ fn strict_multisig_contract_call_intent(
         ("apps_mint_request::sbp", "create_mint_request") => {
             ("MINT_REQUEST", &["proposal_id", "amount"][..])
         }
-        ("apps_mint_request::cbsi", "create_mint_request") => (
-            "MINT_REQUEST",
-            &[
-                "proposal_id",
-                "creation_multisig_alias_fqn",
-                "asset_definition",
-                "amount",
-                "ttl_ms",
-            ][..],
-        ),
         ("apps_mint_request::sbp", "finalize_mint_request" | "cancel_mint_request") => {
             ("MINT_REQUEST", &["proposal_id"][..])
         }
-        (
-            "apps_mint_request::cbsi",
-            "finalize_mint_request" | "cancel_mint_request",
-        ) => ("MINT_REQUEST", &["proposal_id"][..]),
         ("pkdeploy_issuance_swap_sbp::sbp", "swap") => (
             "ISSUANCE_SWAP",
             &["swap_id", "pkr_amount", "treasury_amount"][..],
@@ -19672,29 +19618,6 @@ fn strict_multisig_contract_call_intent(
                     "amount".into(),
                     Value::from(canonical_quantity_string(amount, false)?),
                 );
-            }
-            if contract_alias_literal == "apps_mint_request::cbsi"
-                && contract_entrypoint == "create_mint_request"
-            {
-                intent.insert(
-                    "creation_multisig_alias_fqn".into(),
-                    Value::from(required_nonempty_json_string(
-                        object,
-                        "creation_multisig_alias_fqn",
-                    )?),
-                );
-                intent.insert(
-                    "asset_definition".into(),
-                    Value::from(required_canonical_asset_definition_id_string(
-                        object,
-                        "asset_definition",
-                    )?),
-                );
-                let ttl_ms = object.get("ttl_ms")?.as_u64()?;
-                if ttl_ms == 0 || ttl_ms > 86_400_000 {
-                    return None;
-                }
-                intent.insert("ttl_ms".into(), Value::from(ttl_ms));
             }
         }
         "ISSUANCE_SWAP" => {
@@ -20933,8 +20856,6 @@ NonZeroU64::new(1).expect("positive fixture attempt"),
         assert_eq!(mint_intent.as_object().expect("flat mint intent").len(), 4);
         let external_alias: iroha_data_model::smart_contract::ContractAlias =
             "apps_mint_request::external".parse().expect("external alias");
-        let cbsi_alias: iroha_data_model::smart_contract::ContractAlias =
-            "apps_mint_request::cbsi".parse().expect("CBSI alias");
         let proposal_only = IrohaJson::new(norito::json!({ "proposal_id": "mint_1" }));
         for (entrypoint, timestamped) in [
             (
@@ -20947,27 +20868,25 @@ NonZeroU64::new(1).expect("positive fixture attempt"),
             ),
         ] {
             let timestamped = IrohaJson::new(timestamped);
-            for alias in [&mint_alias, &cbsi_alias] {
-                let typed = strict_multisig_contract_call_intent(
+            let typed = strict_multisig_contract_call_intent(
+                &multisig,
+                &proposal(build(&mint_alias, entrypoint, &proposal_only)),
+            )
+            .expect("recognized mint request");
+            assert_eq!(typed.operation_type, "MINT_REQUEST");
+            let intent = typed.intent.try_into_any_norito::<Value>().expect("mint intent");
+            assert_eq!(intent["contract_alias"].as_str(), Some(mint_alias.to_string().as_str()));
+            assert_eq!(intent["contract_entrypoint"].as_str(), Some(entrypoint));
+            assert_eq!(intent["proposal_id"].as_str(), Some("mint_1"));
+            assert_eq!(intent.as_object().expect("flat mint intent").len(), 3);
+            assert!(
+                strict_multisig_contract_call_intent(
                     &multisig,
-                    &proposal(build(alias, entrypoint, &proposal_only)),
+                    &proposal(build(&mint_alias, entrypoint, &timestamped)),
                 )
-                .expect("recognized mint request");
-                assert_eq!(typed.operation_type, "MINT_REQUEST");
-                let intent = typed.intent.try_into_any_norito::<Value>().expect("mint intent");
-                assert_eq!(intent["contract_alias"].as_str(), Some(alias.to_string().as_str()));
-                assert_eq!(intent["contract_entrypoint"].as_str(), Some(entrypoint));
-                assert_eq!(intent["proposal_id"].as_str(), Some("mint_1"));
-                assert_eq!(intent.as_object().expect("flat mint intent").len(), 3);
-                assert!(
-                    strict_multisig_contract_call_intent(
-                        &multisig,
-                        &proposal(build(alias, entrypoint, &timestamped)),
-                    )
-                    .is_none(),
-                    "extra fields must not be omitted from a typed intent",
-                );
-            }
+                .is_none(),
+                "extra fields must not be omitted from a typed intent",
+            );
             for payload in [&proposal_only, &timestamped] {
                 assert!(
                     strict_multisig_contract_call_intent(
@@ -25053,7 +24972,7 @@ None,
                 fee_payment: dm::FeePaymentIntent::authority(Vec::new(), None),
                 proposal_id: active_hash.clone(),
                 instructions_hash: HashOf::new(&vec![InstructionBox::from(iroha_data_model::isi::Log::new(iroha_data_model::Level::INFO, "active".to_owned()))]).to_string(),
-                contract_alias: "apps_mint_request::cbsi".parse().expect("contract alias"),
+                contract_alias: "apps_mint_request::sbp".parse().expect("contract alias"),
                 entrypoint: "finalize_mint_request".to_owned(),
                 payload: IrohaJson::new(norito::json!({ "proposal_id": "mr00000001" })),
             }),
@@ -26468,83 +26387,6 @@ pub async fn handle_post_contract_call_multisig_propose(
     } = prepared;
     let entrypoint_descriptor = ensure_callable_contract_entrypoint(&manifest, &entrypoint)?;
     let normalized_payload = normalize_multisig_contract_payload(entrypoint_descriptor, &payload)?;
-    let mint_request_alias: iroha_data_model::smart_contract::ContractAlias =
-        "apps_mint_request::cbsi"
-            .parse()
-            .expect("static CBSI mint-request contract alias");
-    let targets_mint_request = contract_alias.as_ref() == Some(&mint_request_alias) || {
-        let world = state.world_view();
-        world.contract_aliases().get(&mint_request_alias) == Some(&contract_address)
-    };
-    if targets_mint_request {
-        if contract_alias.as_ref() != Some(&mint_request_alias) {
-            return Err(multisig_selector_conflict_error(
-                "mint_request_alias_required",
-                "CBSI mint requests must target the canonical contract alias",
-            ));
-        }
-        let payload_value = normalized_payload
-            .try_into_any_norito::<Value>()
-            .map_err(|_| {
-                multisig_selector_conflict_error(
-                    "mint_request_payload_invalid",
-                    "CBSI mint requests require an exact object payload",
-                )
-            })?;
-        let payload_object = payload_value.as_object().ok_or_else(|| {
-            multisig_selector_conflict_error(
-                "mint_request_payload_invalid",
-                "CBSI mint requests require an exact object payload",
-            )
-        })?;
-        match entrypoint.as_str() {
-            "create_mint_request" => {
-                let creation_alias = payload_object
-                    .get("creation_multisig_alias_fqn")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        multisig_selector_conflict_error(
-                            "mint_request_creation_alias_invalid",
-                            "mint request creation requires a canonical creation multisig alias",
-                        )
-                    })?;
-                let creation_account =
-                    resolve_exact_active_account_alias(state.as_ref(), creation_alias)?;
-                if creation_account != multisig_account_id {
-                    return Err(multisig_selector_conflict_error(
-                        "mint_request_creation_authority_mismatch",
-                        "the creation alias must resolve to the exact proposal multisig authority",
-                    ));
-                }
-                let approval_account =
-                    resolve_exact_active_account_alias(state.as_ref(), "banking@cbsi")?;
-                if approval_account == multisig_account_id {
-                    return Err(multisig_selector_conflict_error(
-                        "mint_request_principals_not_distinct",
-                        "the creation and CBSI approval multisig authorities must be distinct",
-                    ));
-                }
-                load_multisig_spec(state.as_ref(), &approval_account)?;
-            }
-            "finalize_mint_request" => {
-                let approval_account =
-                    resolve_exact_active_account_alias(state.as_ref(), "banking@cbsi")?;
-                if approval_account != multisig_account_id {
-                    return Err(multisig_selector_conflict_error(
-                        "mint_request_approval_authority_mismatch",
-                        "mint request finalization requires the live banking@cbsi multisig authority",
-                    ));
-                }
-            }
-            "cancel_mint_request" => {}
-            _ => {
-                return Err(multisig_selector_conflict_error(
-                    "mint_request_entrypoint_invalid",
-                    "unsupported CBSI mint-request entrypoint",
-                ));
-            }
-        }
-    }
     // The encoded record checks the payload against the pinned schema and shapes the
     // direct-call routing estimate. The proposal itself carries only the payload:
     // the trigger callback encodes it from the firing event when the proposal executes.

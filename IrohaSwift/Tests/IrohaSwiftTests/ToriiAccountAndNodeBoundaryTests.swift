@@ -35,7 +35,7 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
     ) throws -> String {
         let keypair = try Keypair(privateKeyBytes: Data(repeating: 1, count: 32))
         let address = try AccountAddress.fromAccount(publicKey: keypair.publicKey, algorithm: "ed25519")
-        return try address.toI105(networkPrefix: chainDiscriminant)
+        return address.toI105(networkPrefix: chainDiscriminant)
     }
 
     override func tearDown() {

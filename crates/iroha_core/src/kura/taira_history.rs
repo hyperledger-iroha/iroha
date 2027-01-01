@@ -691,7 +691,13 @@ impl Kura {
                 store.path().to_path_buf(),
             ));
         }
-        Self::adopt_temporary_with_history(config, lane_config, catalog, store, Some(archive))
+        Self::adopt_temporary_with_history(
+            config,
+            lane_config,
+            catalog,
+            store,
+            Some(super::PredecessorHistory::Taira(Box::new(archive))),
+        )
     }
 
     /// The audited decision of A, only on an audited private copy that was opened at the cut.
@@ -800,7 +806,7 @@ impl Kura {
             config,
             lane_config,
             catalog,
-            Some(Arc::new(archive)),
+            Some(super::PredecessorHistory::Taira(Box::new(archive))),
         )
     }
 

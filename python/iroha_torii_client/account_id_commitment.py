@@ -6,11 +6,9 @@ multisig and protocol preimages and IDs, parses IDs with the section 2.3 checks
 and reads and writes their canonical hex and I105 forms. It uses the standard
 library only.
 
-TODO(account-id cutover): nothing uses this module yet and the package does not
-export it. ``_account_id`` still admits the embedded-controller layout through
-the native owner, with no resource bound; the
-coordinated cutover (native bridge ABI 34) moves account IDs to
-``AccountIdBytes`` and its section 2.4 text rules in the single codec.
+``_account_id`` uses ``AccountIdBytes`` for structural checks and Norito
+encoding. It delegates native byte validation and canonical I105 parsing
+and rendering to ``iroha-native`` (bridge ABI 34).
 """
 from __future__ import annotations
 

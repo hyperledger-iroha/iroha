@@ -2280,9 +2280,16 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Record,
+        reason: "Binds the certified history proof source to the independently approved adoption record ID. The source identifies one archived prefix and does not hash State tables",
+        literals: &[r"iroha:runtime:adoption-source:v1"],
+    },
+    OtherDomains {
+        usage: Use::Record,
         reason: "Identities and signature domains of live-upgrade lifecycle records (specs/live_runtime_upgrades.md §6, §7, §13): change sets and the release signers' provenance endorsements of them, validator support attestations with the release digests and committees they bind, adoption trust anchors, startup floors with the validators' statements of them, emergency containment with its panel endorsements, and the identities of kernel-registered obligations and of the exact instructions they commit to (§7.2). Each hashes or signs one canonical record, account or instruction, or a release's build status and implemented definitions; none commits to State content",
         literals: &[
             r"iroha:runtime:adoption-attestation:v1\0",
+            r"iroha:runtime:adoption-authorization:v1\0",
+            r"iroha:runtime:adoption-boundary:v1\0",
             r"iroha:runtime:adoption:v1\0",
             r"iroha:runtime:change-set-endorsement:v1\0",
             r"iroha:runtime:change-set:v1\0",

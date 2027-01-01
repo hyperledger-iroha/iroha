@@ -3705,10 +3705,8 @@
    "attribution": "path_rule",
    "note": "KAGEMUSHA is the offline monetary authority. AGENTS.md keeps its hardware-backed release and custody policy separate; it is not a product of the ZK delivery plan, which only requires mixed blocks with KAGEMUSHA top-ups to be exercised (A.1, A.3). Its release, qualification and lifecycle names are recorded so that a change to them is seen, not because F.4 or a later plan task removes them.",
    "sites": [
-    ["crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection.rs", "digest_identity", "catalog", 13],
+    ["crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection.rs", "digest_identity", "catalog", 5],
     ["crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection/boi.rs", "digest_identity", "catalog", 1],
-    ["crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection/cbsi.rs", "digest_identity", "catalog", 2],
-    ["crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection/session.rs", "digest_identity", "release", 2],
     ["crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection/universal.rs", "digest_identity", "catalog", 1],
     ["crates/iroha_config/src/parameters/actual/kagemusha_enrollment.rs", "digest_identity", "release", 1],
     ["crates/iroha_config/src/parameters/user/kagemusha_enrollment.rs", "digest_identity", "release", 3],
@@ -3980,10 +3978,9 @@
    "gates": "Kaigi: code that names an activation or a lifecycle state.",
    "decided_by": "Committed State already decides it.",
    "attribution": "path_rule",
-   "note": "`relay_lifecycle_guard_v1::ensure_no_active_manifest_reference` refuses to retire a relay that a committed call still references: a referential-integrity check on committed State. runtime/catalog/kaigi_sessions.rs names the lifecycle module among the earlier modules that the typed-calls addition may follow; a governed selection in committed State activates it.",
+   "note": "`relay_lifecycle_guard_v1::ensure_no_active_manifest_reference` refuses to retire a relay that a committed call still references: a referential-integrity check on committed State.",
    "sites": [
-    ["crates/iroha_core/src/smartcontracts/isi/kaigi.rs", "activation", "lifecycle", 3],
-    ["crates/iroha_core/src/runtime/catalog/kaigi_sessions.rs", "activation", "lifecycle", 1]
+    ["crates/iroha_core/src/smartcontracts/isi/kaigi.rs", "activation", "lifecycle", 3]
    ]
   },
   {
@@ -4607,7 +4604,6 @@
     ["crates/iroha_cli/src/sccp/reconcile/prepare.rs", "activation", "activation", 3],
     ["crates/iroha_core/src/runtime/catalog.rs", "activation", "activation", 1],
     ["crates/iroha_core/src/runtime/catalog/sccp.rs", "activation", "activation", 6],
-    ["crates/iroha_core/src/runtime/catalog/sccp.rs", "activation", "lifecycle", 1],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/light_clients/recovery.rs", "activation", "activation", 2],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs", "activation", "activation", 4],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs", "activation", "activation", 8],
@@ -5419,7 +5415,7 @@
    "owner": "P.8",
    "path": "crates/iroha_data_model/src/governance/anonymous_ballot/qualification.rs",
    "symbol": "PARLIAMENT_BALLOT_QUALIFICATION_V1",
-   "gates": "The Qualified Parliament ballot requires the release digest, independent owner key, signed record and reviewed files. Core checks the qualified parameter envelope at policy installation and the authority on attempt admission. This release supplies no qualification. A recognized activated bootstrap authorizes only its deployment’s runtime upgrades. A candidate-testing purpose selected by signed genesis carries testing authority only.",
+   "gates": "The Qualified Parliament ballot requires the release digest, independent owner key, signed record and reviewed files. Core checks the qualified parameter envelope at policy installation and the authority on attempt admission. This release supplies no qualification. A recognized activated bootstrap authorizes only its deployment’s runtime upgrades. A candidate-testing purpose selected by signed genesis carries testing authority only. The same compiled qualification gates economic State: without it Core enacts no economic mandate, records no office acceptance and refuses a restored State that holds economic records.",
    "decided_by": "Committed State and proof validity under the committed relation, key and parameters, with qualification records kept as release evidence outside consensus (F.4 acceptance), unless the owner decides that the ballot stays outside the plan under its own release control.",
    "attribution": "read",
    "open_reason": "P.8 still owns the compiled qualification requirement for the general production ballot under design section 12.3. The Taira bootstrap covers runtime upgrades for its authorized plan. Neither the bootstrap nor candidate-testing certificates establish general release qualification or authorize SCCP.",
@@ -5440,6 +5436,16 @@
      "path": "crates/iroha_core/src/governance/parliament_anonymous/qualification.rs",
      "function": "verified",
      "contains": "verify(PARLIAMENT_BALLOT_QUALIFICATION_V1, OWNER, RELEASE)"
+    },
+    {
+     "path": "crates/iroha_core/src/governance/economic_authority.rs",
+     "function": "ballots_bind",
+     "contains": "parliament_ballot_qualified_v1()"
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/restore.rs",
+     "function": "reconcile_cut",
+     "contains": "!ballots_bind()"
     }
    ],
    "tests": [
@@ -5453,6 +5459,7 @@
     }
    ],
    "sites": [
+    ["crates/iroha_core/src/governance/economic_authority.rs", "qualification", "qualification", 2],
     ["crates/iroha_core/src/governance/parliament_anonymous/ballot_capacity.rs", "qualification", "qualification", 2],
     ["crates/iroha_core/src/governance/parliament_anonymous/qualification.rs", "qualification", "qualification", 3],
     ["crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs", "qualification", "qualification", 1],
@@ -6562,12 +6569,13 @@
    "owner": null,
    "path": "crates/iroha_core/src/state/view_acquisition.rs",
    "symbol": "pub struct StateViewWaiter",
-   "gates": "An admitted query worker waits for the original busy State owner within its caller deadline and stop flag.",
+   "gates": "An admitted query worker waits for the original busy State owner within its caller deadline and stop flag. A snapshot capture that met a busy owner is repeated until its caller deadline.",
    "decided_by": "The original ReleaseWait permits a fresh State acquisition; the clock only bounds the local wait and supplies no State or finality authority.",
    "attribution": "read",
-   "note": "StateViewWaiter::wait checks stop and the unchanged absolute deadline before polling the original release. Spurious or foreign wakes cannot extend it. Expiry returns false and cancels the waiter registration; finality interval reads retain the original Busy refusal or cancellation. Every retry reacquires State owners. This is query-service resource control, not transaction validity or a protocol timeout.",
+   "note": "StateViewWaiter::wait checks stop and the unchanged absolute deadline before polling the original release. Spurious or foreign wakes cannot extend it. Expiry returns false and cancels the waiter registration; finality interval reads retain the original Busy refusal or cancellation. Every retry reacquires State owners. State::snapshot_after_busy waits for the release named by the busy refusal, captures again and returns that refusal once the deadline has passed; the first capture runs whatever the clock says. Its callers are Torii read routes and the publication service of irohad. This is query-service resource control, not transaction validity or a protocol timeout.",
    "sites": [
-    ["crates/iroha_core/src/state/view_acquisition.rs", "core_wall_clock", "instant", 1]
+    ["crates/iroha_core/src/state/view_acquisition.rs", "core_wall_clock", "instant", 1],
+    ["crates/iroha_core/src/state/world_state_snapshot.rs", "core_wall_clock", "instant", 2]
    ],
    "anchors": [
     {
@@ -6580,7 +6588,27 @@
      "function": "wait_for_release",
      "contains": "StateViewError::Busy(release)",
      "count": 2
+    },
+    {
+     "path": "crates/iroha_core/src/state/world_state_snapshot.rs",
+     "function": "snapshot_after_busy",
+     "contains": "deadline.checked_duration_since(std::time::Instant::now())"
     }
+   ]
+  },
+  {
+   "id": "economics.civic_reviewers",
+   "kind": "readiness_qualification",
+   "status": "not_a_gate",
+   "owner": null,
+   "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs",
+   "symbol": "policy.reviewers",
+   "gates": "The accounts that may not be deleted or replaced while an economic mandate still has duties.",
+   "decided_by": "Committed State already decides it.",
+   "attribution": "read",
+   "note": "References::book collects the accounts named by a committed mandate and its civic policy: the registrar, auditor, agenda officer, investigation treasury and the reviewers of civic cases. The reviewers are committed officers of that policy. No reviewer record or signoff about this software is read, and no proof is admitted or refused here.",
+   "sites": [
+    ["crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs", "core_review_gate", "reviewer", 1]
    ]
   },
   {
@@ -7908,9 +7936,9 @@
   }
  },
  "summary": {
-  "entries": 254,
-  "sites": 1701,
-  "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 132, "open": 40, "out_of_plan": 21, "unsupported": 18},
-  "by_owner": {"-": 153, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 31, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
+  "entries": 255,
+  "sites": 1702,
+  "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 133, "open": 40, "out_of_plan": 21, "unsupported": 18},
+  "by_owner": {"-": 154, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 31, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
  }
 }

@@ -9,24 +9,10 @@ use zeroize::Zeroizing;
 mod boi;
 pub(super) use boi::{Authority as BoiAuthority, authorities as boi_authorities};
 
-const FIS: [&str; 6] = ["anz", "bred", "bsp", "ezipei", "m-selen", "pob"];
-const FIELDS: &[&str] = &[
-    "schema",
-    "algorithm",
-    "verificationKeyEd25519Base64",
-    "issuer",
-    "audience",
-    "fiOriginalBase64",
-    "dataspaceId",
-    "androidClientApp",
-    "appleClientApp",
-    "requestOrigin",
-    "externalPathPrefix",
-    "enrollmentChallengePath",
-    "releaseOriginalBase64",
-];
 pub(super) struct FiAuthority {
     key: PublicKey,
+    /// The only issuer this authority's sessions may enroll with.
+    issuer_certificate: KagemushaWalletSignerCertificateV1,
     issuer: String,
     dataspace: String,
     origin: String,
@@ -50,92 +36,21 @@ fn exact_text<'a>(map: &'a Map, name: &str, maximum: usize) -> Result<&'a str> {
 fn hash(bytes: &[u8]) -> [u8; 32] {
     BlobV1::of(bytes).sha256
 }
-pub(super) fn authorities(
-    value: &Value,
-    release_digest: &[u8; 32],
-    apple: &KagemushaWalletEnrollmentPolicyV1,
-) -> Result<Vec<FiAuthority>> {
-    let selection = exact(value, &["schema", "sessions", "enrollmentCollection"])?;
-    // Android KeyMint chains carry their own root, matched by SPKI against the policy root
-    // set, and no vendor online verdict is collected: only the Apple root DER is selected.
-    let collection = exact(
-        field(selection, "enrollmentCollection")?,
-        &["appleAttestationRootDERBase64"],
-    )?;
-    if hash(&raw(collection, "appleAttestationRootDERBase64", 16_384)?) != apple_root_pin(apple)? {
-        return Err(invalid());
-    }
-    if text(selection, "schema")? != "cbsi.fi-session-enrollment-selection.v1" {
-        return Err(invalid());
-    }
-    let rows = field(selection, "sessions")?.as_array().ok_or(invalid())?;
-    if rows.len() != FIS.len() {
-        return Err(invalid());
-    }
-    let mut keys = std::collections::BTreeSet::new();
-    rows.iter()
-        .zip(FIS)
-        .map(|(row, fi)| {
-            let row = exact(row, FIELDS)?;
-            let dataspace = format!("{fi}.cbsi");
-            let issuer = format!("cbsi-fi-core-{fi}");
-            let origin = format!("https://bokolo-{fi}.soramitsu.io");
-            if text(row, "schema")? != "iroha.fi-session-authentication-original.v1"
-                || text(row, "algorithm")? != "EdDSA"
-                || text(row, "issuer")? != issuer
-                || text(row, "audience")? != dataspace
-                || text(row, "dataspaceId")? != dataspace
-                || raw(row, "fiOriginalBase64", 128)? != dataspace.as_bytes()
-                || text(row, "androidClientApp")? != "com.soramitsu.bokolocash"
-                || text(row, "appleClientApp")? != "jp.co.soramitsu.bokolo"
-                || text(row, "requestOrigin")? != origin
-                || text(row, "externalPathPrefix")? != "/api"
-                || text(row, "enrollmentChallengePath")?
-                    != "/v1/retail/kagemusha/enrollment/challenge"
-            {
-                return Err(invalid());
-            }
-            let key: [u8; 32] = raw(row, "verificationKeyEd25519Base64", 32)?
-                .try_into()
-                .map_err(|_| invalid())?;
-            if key == [0; 32] || !keys.insert(key) {
-                return Err(invalid());
-            }
-            let release = raw(row, "releaseOriginalBase64", 16_384)?;
-            if kagemusha_enrollment_permit_scope_digest_v1(
-                KagemushaEnrollmentPermitScopeRoleV1::Release,
-                &release,
-            )
-            .map_err(|_| invalid())?
-                != *release_digest
-            {
-                return Err(invalid());
-            }
-            Ok(FiAuthority {
-                key: PublicKey::from_bytes(Algorithm::Ed25519, &key).map_err(|_| invalid())?,
-                issuer,
-                dataspace,
-                origin,
-                release,
-                apps: [
-                    "com.soramitsu.bokolocash".into(),
-                    "jp.co.soramitsu.bokolo".into(),
-                ],
-                challenge_path: "/api/v1/retail/kagemusha/enrollment/challenge".into(),
-                roles: [
-                    "FI_SIGNER",
-                    "FI_BRANCH_MANAGER",
-                    "FI_COMPLIANCE",
-                    "FI_ADMIN",
-                    "RETAIL_USER",
-                ]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-                required_role: "RETAIL_USER".into(),
-            })
-        })
-        .collect()
+/// A rooted Enrollment-role certificate from its signed original.
+pub(super) fn enrollment_issuer(
+    map: &Map,
+    name: &str,
+    scheme: &KagemushaWalletSchemeV1,
+) -> Result<KagemushaWalletSignerCertificateV1> {
+    let certificate = KagemushaWalletSignerCertificateV1::decode_canonical(
+        &raw(map, name, KAGEMUSHA_WALLET_CERTIFICATE_MAX_BYTES_V1)?,
+        scheme,
+    )
+    .map_err(|_| invalid())?;
+    certificate
+        .verify_role(scheme, KagemushaWalletSignerRoleV1::Enrollment)
+        .map_err(|_| invalid())?;
+    Ok(certificate)
 }
 
 fn valid_origin(origin: &str) -> Result<()> {
@@ -185,39 +100,57 @@ fn valid_origin(origin: &str) -> Result<()> {
 
 /// Session authentication values selected by a whole independently signed application release.
 /// They have no asset list and confer no eligibility or hardware admission verdict.
+///
+/// With a `shared` issuer, no row names one. Without it, every row names its own, and no two
+/// rows may share an issuer key.
 pub(super) fn universal_authorities(
     value: &Value,
+    scheme: &KagemushaWalletSchemeV1,
+    shared: Option<&KagemushaWalletSignerCertificateV1>,
     android: &KagemushaWalletAppPolicyV1,
     apple: &KagemushaWalletAppPolicyV1,
 ) -> Result<Vec<FiAuthority>> {
-    let KagemushaWalletAppIdentityV1::Android { package_name, .. } = &android.identity else {
+    if !matches!(
+        android.identity,
+        KagemushaWalletAppIdentityV1::Android { .. }
+    ) || !matches!(apple.identity, KagemushaWalletAppIdentityV1::Apple { .. })
+    {
         return Err(invalid());
-    };
-    let KagemushaWalletAppIdentityV1::Apple { app_id } = &apple.identity else {
-        return Err(invalid());
-    };
+    }
     let rows = value.as_array().ok_or_else(invalid)?;
     if rows.is_empty() || rows.len() > 64 {
         return Err(invalid());
     }
+    let mut fields = vec![
+        "issuer",
+        "audience",
+        "requestOrigin",
+        "verificationKeyEd25519Base64",
+        "releaseOriginalBase64",
+        "androidClientApp",
+        "appleClientApp",
+        "enrollmentChallengePath",
+        "roles",
+        "requiredRole",
+    ];
+    if shared.is_none() {
+        fields.push("enrollmentCertificateOriginalBase64");
+    }
     let mut identities = std::collections::BTreeSet::new();
+    let mut issuer_keys = std::collections::BTreeSet::new();
     rows.iter()
         .map(|value| {
-            let row = exact(
-                value,
-                &[
-                    "issuer",
-                    "audience",
-                    "requestOrigin",
-                    "verificationKeyEd25519Base64",
-                    "releaseOriginalBase64",
-                    "androidClientApp",
-                    "appleClientApp",
-                    "enrollmentChallengePath",
-                    "roles",
-                    "requiredRole",
-                ],
-            )?;
+            let row = exact(value, &fields)?;
+            let issuer_certificate = if let Some(shared) = shared {
+                *shared
+            } else {
+                let own = enrollment_issuer(row, "enrollmentCertificateOriginalBase64", scheme)?;
+                // A certificate reissued with another serial still has the same key.
+                if !issuer_keys.insert(*own.body.key.as_sec1_bytes()) {
+                    return Err(invalid());
+                }
+                own
+            };
             let issuer = exact_text(row, "issuer", 512)?.to_owned();
             let dataspace = exact_text(row, "audience", 512)?.to_owned();
             if !identities.insert((issuer.clone(), dataspace.clone())) {
@@ -244,7 +177,9 @@ pub(super) fn universal_authorities(
                 exact_text(row, "androidClientApp", 512)?.to_owned(),
                 exact_text(row, "appleClientApp", 512)?.to_owned(),
             ];
-            if apps != [package_name.clone(), app_id.clone()] {
+            if !android.identity.is_named_by_client_app(&apps[0])
+                || !apple.identity.is_named_by_client_app(&apps[1])
+            {
                 return Err(invalid());
             }
             let values = field(row, "roles")?.as_array().ok_or_else(invalid)?;
@@ -269,6 +204,7 @@ pub(super) fn universal_authorities(
             }
             Ok(FiAuthority {
                 key,
+                issuer_certificate,
                 issuer,
                 dataspace,
                 origin,
@@ -352,13 +288,18 @@ pub(crate) struct Session {
     token: Zeroizing<Vec<u8>>,
     proof: Zeroizing<Vec<u8>>,
     root: Vec<u8>,
-    // CBSI renewal cannot switch the signed registered device or its bound DPoP key.
+    // Renewal cannot switch the signed registered device or its bound DPoP key.
     device_binding: Option<(String, String)>,
     pub(crate) config: iroha_core_zk::kagemusha_wallet_enrollment_v1::EnrollmentConfigV1,
 }
 impl Session {
+    /// A renewed session must keep the device, root, bank and issuer of the session it renews.
     pub(crate) fn require_renewal_identity(&self, renewed: &Self) -> Result<()> {
-        if self.device_binding != renewed.device_binding || self.root != renewed.root {
+        if self.device_binding != renewed.device_binding
+            || self.root != renewed.root
+            || self.config.fi != renewed.config.fi
+            || self.config.enrollment_certificate != renewed.config.enrollment_certificate
+        {
             return Err(invalid());
         }
         Ok(())
@@ -516,7 +457,7 @@ impl Selection {
                 policy: policy.clone(),
                 attestation_root_der,
                 installation: self.installation,
-                enrollment_certificate: self.enrollment_certificate,
+                enrollment_certificate: selected.issuer_certificate,
                 service_origin: selected.origin.as_bytes().to_vec(),
                 fi: selected.dataspace.as_bytes().to_vec(),
                 actor,
