@@ -1536,6 +1536,7 @@ fn mock_control_plane_status_payload(service_names: &[&str]) -> norito::json::Va
             "service_count": (service_count),
             "audit_event_count": 0,
             "active_inrou_hosts": (mock_active_inrou_hosts()),
+            "sensitive_fields_hidden": false,
             "services": (services),
             "service_errors": [],
             "recent_audit_events": []
@@ -2013,6 +2014,7 @@ fn status_output_can_represent_torii_control_plane_snapshot() {
             "service_count": 0,
             "audit_event_count": 0,
             "active_inrou_hosts": [],
+            "sensitive_fields_hidden": false,
             "service_errors": [],
             "services": [],
             "recent_audit_events": []
@@ -2160,6 +2162,7 @@ fn status_output_projects_embedded_control_plane_services() {
             "service_count": 1,
             "audit_event_count": 1,
             "active_inrou_hosts": [],
+            "sensitive_fields_hidden": false,
             "service_errors": [],
             "services": [(service_value)],
             "recent_audit_events": [(audit_value)]
@@ -2194,9 +2197,8 @@ fn status_output_projects_embedded_control_plane_services() {
         Some("rollout-1")
     );
 }
-#[test]
-fn status_output_audit_event_requires_current_v1_shape() {
-    let event = NetworkControlPlaneAuditEventV1 {
+fn config_mutation_audit_event_fixture() -> NetworkControlPlaneAuditEventV1 {
+    NetworkControlPlaneAuditEventV1 {
         sequence: 9,
         action: SoracloudAction::ConfigMutation,
         service_name: "echo_console".to_owned(),
@@ -2227,9 +2229,72 @@ fn status_output_audit_event_requires_current_v1_shape() {
         service_lease_commitment: None,
         lease_reporting_epoch_rollover: None,
         signed_by: soracloud_fixture_key_pair(0x62).public_key().to_string(),
+    }
+}
+#[test]
+fn status_output_accepts_absent_sensitive_fields_only_when_the_status_hides_them() {
+    let status = |hidden: bool, event: &NetworkControlPlaneAuditEventV1| {
+        norito::json!({
+            "schema_version": 1,
+            "control_plane": {
+                "schema_version": 1,
+                "service_count": 0,
+                "audit_event_count": 1,
+                "active_inrou_hosts": [],
+                "service_errors": [],
+                "services": [],
+                "sensitive_fields_hidden": hidden,
+                "recent_audit_events": [(json::to_value(event).expect("encode audit event"))]
+            }
+        })
     };
+    let complete_config = config_mutation_audit_event_fixture();
+    let mut hidden_config = complete_config.clone();
+    hidden_config.config_mutations.clear();
+    let mut complete_secret = hidden_config.clone();
+    complete_secret.action = SoracloudAction::SecretMutation;
+    let mut hidden_secret = complete_secret.clone();
+    complete_secret.secret_mutations = vec![SoraServiceSecretMutationV1::Delete(
+        "db/password".to_owned(),
+    )];
+    hidden_secret.secret_mutations.clear();
+    let mut hidden_decryption = hidden_config.clone();
+    hidden_decryption.action = SoracloudAction::DecryptionRequest;
+    hidden_decryption.governance_tx_hash = Some(Hash::new(b"hidden-fields-governance"));
+    hidden_decryption.binding_name = Some("patient_records".to_owned());
+    hidden_decryption.policy_name = Some("health_policy".to_owned());
+    hidden_decryption.policy_snapshot_hash = Some(Hash::new(b"hidden-fields-policy"));
+    hidden_decryption.jurisdiction_tag = Some("us_hipaa".to_owned());
+    hidden_decryption.break_glass = Some(true);
+    let mut complete_decryption = hidden_decryption.clone();
+    complete_decryption.state_key = Some("/state/health/patient-1".to_owned());
+    complete_decryption.break_glass_reason = Some("ward lost its key".to_owned());
+
+    for (complete, hidden) in [
+        (complete_config, hidden_config),
+        (complete_secret, hidden_secret),
+        (complete_decryption, hidden_decryption),
+    ] {
+        for (hides, event, accepted) in [
+            (false, &complete, true),
+            (false, &hidden, false),
+            (true, &hidden, true),
+            (true, &complete, false),
+        ] {
+            assert_eq!(
+                decode_network_control_plane_snapshot(&status(hides, event)).is_ok(),
+                accepted,
+                "{:?}, status hides fields: {hides}",
+                event.action
+            );
+        }
+    }
+}
+#[test]
+fn status_output_audit_event_requires_current_v1_shape() {
+    let event = config_mutation_audit_event_fixture();
     event
-        .validate()
+        .validate(false)
         .expect("current V1 audit event must satisfy authoritative semantics");
     let canonical = json::to_value(&event).expect("encode current V1 audit event fixture");
     let object = canonical.as_object().expect("audit event JSON object");
@@ -2276,6 +2341,7 @@ fn status_output_audit_event_requires_current_v1_shape() {
                 "service_count": 0,
                 "audit_event_count": 1,
                 "active_inrou_hosts": [],
+                "sensitive_fields_hidden": false,
                 "service_errors": [],
                 "services": [],
                 "recent_audit_events": [event]
@@ -2335,6 +2401,7 @@ fn status_output_rejects_malformed_embedded_service_snapshot() {
             "service_count": 1,
             "audit_event_count": 0,
             "active_inrou_hosts": [],
+            "sensitive_fields_hidden": false,
             "service_errors": [],
             "services": [
                 {
@@ -2395,6 +2462,7 @@ fn status_output_requires_the_canonical_control_plane_shape() {
             "service_count": 0,
             "audit_event_count": 0,
             "active_inrou_hosts": [],
+            "sensitive_fields_hidden": false,
             "service_errors": [],
             "services": [],
             "recent_audit_events": []
@@ -2408,6 +2476,7 @@ fn status_output_requires_the_canonical_control_plane_shape() {
         "service_errors",
         "services",
         "recent_audit_events",
+        "sensitive_fields_hidden",
     ] {
         let mut omitted = canonical.clone();
         omitted

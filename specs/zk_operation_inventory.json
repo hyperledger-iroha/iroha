@@ -9861,11 +9861,18 @@
     "effect": "read",
     "sdk": "false",
     "product": "voting",
-    "does": "Read the complete application poll and its public records at one committed height.",
+    "does": "Read one anonymous application poll at a committed height: its window, credential commitments, counts and accepted records. It offers no lookup by voter or nullifier and carries no finality certificate.",
     "operations": [],
     "handler": {"path": "crates/iroha_torii/src/lib.rs", "symbol": "fn handler_gov_application_poll_read("},
     "sdk_literal": "/v1/gov/anonymous-ballots/polls/",
-    "sdk_files": {"rust": [], "kotlin_java_android": [], "swift": [], "javascript": [], "python": [], "csharp": []}
+    "sdk_files": {
+     "rust": [],
+     "kotlin_java_android": [],
+     "swift": [],
+     "javascript": [],
+     "python": [],
+     "csharp": []
+    }
    },
    {
     "id": "governance.anonymous_ballot.attempt.read",
@@ -13386,12 +13393,6 @@
     "census": {"blake2b": 9, "iroha_hash": 9, "sha2_256": 2},
     "native": [
      {
-      "role": "application poll session, sealed roster, enrolling account and public record identifiers",
-      "algorithm": "SHA-256 over the concatenated input parts",
-      "path": "crates/iroha_core/src/governance/application_poll.rs",
-      "symbol": "fn digest(parts: &[&[u8]]) -> Id {"
-     },
-     {
       "role": "governance hash scheme",
       "algorithm": "Blake2b-256",
       "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
@@ -13402,6 +13403,12 @@
       "algorithm": "First 32 bytes of Blake2b-512 over the domain, draw seed and bare Norito account encoding",
       "path": "crates/iroha_core/src/governance/draw/checked.rs",
       "symbol": "let mut writer = Writer(prefix.clone()); encode_score_input(account, &mut writer)?;"
+     },
+     {
+      "role": "application poll session, poll ID, enrolled account and accepted record",
+      "algorithm": "SHA-256 over the concatenated parts",
+      "path": "crates/iroha_core/src/governance/application_poll.rs",
+      "symbol": "fn digest(parts: &[&[u8]]) -> Id {"
      }
     ],
     "in_circuit": {"none": "No ballot or tally circuit is qualified; the standalone relations are refused."}

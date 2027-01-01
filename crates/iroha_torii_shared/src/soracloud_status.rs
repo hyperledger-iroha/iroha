@@ -11,7 +11,9 @@ use iroha_data_model::{
     account::AccountId,
     soracloud::{
         SoraAgentRuntimeStatusV1, SoraContainerRuntimeV1, SoraInrouGuestIsaV1,
-        SoraInrouReplicaHostAvailabilityV1, SoraServiceExecutionPlaneV1, SoraServiceHealthStatusV1,
+        SoraInrouReplicaHostAvailabilityV1, SoraServiceAuditEventV1, SoraServiceConfigMutationV1,
+        SoraServiceExecutionPlaneV1, SoraServiceHealthStatusV1, SoraServiceLifecycleActionV1,
+        SoraServiceSecretMutationV1,
     },
 };
 use norito::derive::{JsonDeserialize, JsonSerialize};
@@ -226,9 +228,136 @@ pub struct ControlPlaneServiceError {
     pub error: String,
 }
 
+/// Stand in for what Torii left out of an audit event, so that a client can check the rest.
+///
+/// A control-plane status with `sensitive_fields_hidden` has no state keys, config changes,
+/// secret changes or emergency-access reasons. The ledger requires them for some actions, and
+/// [`SoraServiceAuditEventV1::validate`] refuses an event without them.
+///
+/// # Errors
+/// Returns the name of a field that is present although the status says that it is hidden.
+pub fn stand_in_for_hidden_audit_fields(
+    event: &mut SoraServiceAuditEventV1,
+) -> Result<(), &'static str> {
+    use SoraServiceLifecycleActionV1 as Action;
+
+    for (field, hidden) in [
+        ("state_key", event.state_key.is_none()),
+        ("config_mutations", event.config_mutations.is_empty()),
+        ("secret_mutations", event.secret_mutations.is_empty()),
+        ("break_glass_reason", event.break_glass_reason.is_none()),
+    ] {
+        if !hidden {
+            return Err(field);
+        }
+    }
+    match event.action {
+        Action::StateMutation | Action::FheJobRun | Action::DecryptionRequest => {
+            event.state_key = Some("/hidden".to_owned());
+        }
+        Action::ConfigMutation => event
+            .config_mutations
+            .push(SoraServiceConfigMutationV1::Delete("hidden".to_owned())),
+        Action::SecretMutation => event
+            .secret_mutations
+            .push(SoraServiceSecretMutationV1::Delete("hidden".to_owned())),
+        _ => {}
+    }
+    if event.break_glass == Some(true) {
+        event.break_glass_reason = Some("hidden".to_owned());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use iroha_crypto::Hash;
+
     use super::*;
+
+    fn audit_event(action: SoraServiceLifecycleActionV1) -> SoraServiceAuditEventV1 {
+        SoraServiceAuditEventV1 {
+            schema_version: iroha_data_model::soracloud::SORA_SERVICE_AUDIT_EVENT_VERSION_V1,
+            sequence: 7,
+            block_height: 7,
+            block_timestamp_ms: 7,
+            action,
+            service_name: "web_portal".parse().expect("service name"),
+            from_version: None,
+            to_version: "1.0.0".to_owned(),
+            service_manifest_hash: Hash::new(b"service"),
+            container_manifest_hash: Hash::new(b"container"),
+            process_generation: 1,
+            config_generation: 0,
+            secret_generation: 0,
+            config_snapshot_hash: Hash::new(b"config"),
+            secret_snapshot_hash: Hash::new(b"secret"),
+            governance_tx_hash: None,
+            binding_name: None,
+            state_key: None,
+            config_mutations: Vec::new(),
+            secret_mutations: Vec::new(),
+            rollout_state: None,
+            policy_name: None,
+            policy_snapshot_hash: None,
+            jurisdiction_tag: None,
+            consent_evidence_hash: None,
+            break_glass: None,
+            break_glass_reason: None,
+            lease_usage: None,
+            service_lease_commitment: None,
+            lease_reporting_epoch_rollover: None,
+            signer: "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03"
+                .parse()
+                .expect("public key"),
+        }
+    }
+
+    #[test]
+    fn hidden_audit_fields_get_stand_ins_that_the_ledger_rules_accept() {
+        use SoraServiceLifecycleActionV1 as Action;
+
+        let mut state = audit_event(Action::StateMutation);
+        state.governance_tx_hash = Some(Hash::new(b"governance"));
+        state.binding_name = Some("records".parse().expect("binding name"));
+        let mut fhe = state.clone();
+        fhe.action = Action::FheJobRun;
+        fhe.policy_name = Some("policy".parse().expect("policy name"));
+        fhe.policy_snapshot_hash = Some(Hash::new(b"policy"));
+        let mut decryption = fhe.clone();
+        decryption.action = Action::DecryptionRequest;
+        decryption.jurisdiction_tag = Some("us_hipaa".to_owned());
+        decryption.break_glass = Some(false);
+        let mut emergency = decryption.clone();
+        emergency.break_glass = Some(true);
+
+        for hidden in [
+            state,
+            fhe,
+            decryption,
+            emergency,
+            audit_event(Action::ConfigMutation),
+            audit_event(Action::SecretMutation),
+        ] {
+            assert!(hidden.validate().is_err(), "{:?}", hidden.action);
+            let mut checked = hidden;
+            stand_in_for_hidden_audit_fields(&mut checked).expect("nothing sensitive is present");
+            checked
+                .validate()
+                .unwrap_or_else(|error| panic!("{:?}: {error}", checked.action));
+            // The stand-ins are now present, and a status that hides them may not carry them.
+            assert!(stand_in_for_hidden_audit_fields(&mut checked).is_err());
+        }
+
+        // Nothing is missing here, and other defects are still found.
+        let mut deploy = audit_event(Action::Deploy);
+        stand_in_for_hidden_audit_fields(&mut deploy).expect("nothing sensitive is present");
+        assert_eq!(deploy, audit_event(Action::Deploy));
+        let mut broken = audit_event(Action::SecretMutation);
+        broken.process_generation = 0;
+        stand_in_for_hidden_audit_fields(&mut broken).expect("nothing sensitive is present");
+        assert!(broken.validate().is_err());
+    }
 
     #[test]
     fn slot_readiness_round_trips_and_refuses_unknown_fields() {

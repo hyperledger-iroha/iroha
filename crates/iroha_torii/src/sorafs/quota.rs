@@ -519,15 +519,13 @@ mod tests {
                 )
             };
             let delay = Duration::from_secs(10);
+            let before = QUOTA_WINDOW.checked_sub(Duration::from_nanos(1)).unwrap();
             acquire(TOKEN_A, delay).unwrap();
             if refresh {
                 acquire(TOKEN_B, delay).unwrap();
             }
             // An earlier sample reaches the lock after both later samples.
             acquire(TOKEN_B, Duration::ZERO).unwrap();
-            let before = QUOTA_WINDOW
-                .checked_sub(Duration::from_nanos(1))
-                .expect("quota window is nonzero");
             assert_eq!(
                 acquire(TOKEN_C, before),
                 Err(StreamTokenQuotaError::CapacityExceeded { capacity: 2 })

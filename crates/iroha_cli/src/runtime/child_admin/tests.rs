@@ -1,6 +1,7 @@
 //! Offline plan/signature assembly and exact sole-instruction relay regressions.
 
 use super::*;
+use crate::operator_key::write_private_test_file;
 use iroha::{
     crypto::{Algorithm, Hash, HashOf, KeyPair},
     data_model::{
@@ -232,7 +233,7 @@ fn offline_sign_assemble_and_relay_preserve_the_exact_certificate_without_key_ou
             .try_to_multihash_string()
             .unwrap();
         let key_file = dir.path().join(format!("key-{index}"));
-        crate::tests::write_private_signing_fixture(&key_file, key_text.as_bytes());
+        write_private_test_file(&key_file, key_text.as_bytes());
         let mut context = Captured::default();
         SignArgs {
             state: StateArgs {
@@ -338,10 +339,13 @@ fn signing_refuses_each_foreign_or_stale_binding_and_nonmember_keys() {
     }
     let outsider = KeyPair::from_seed(vec![99; 32], Algorithm::Ed25519);
     let key_file = dir.path().join("outsider");
-    let key_text = iroha::crypto::ExposedPrivateKey(outsider.private_key().clone())
-        .try_to_multihash_string()
-        .unwrap();
-    crate::tests::write_private_signing_fixture(&key_file, key_text.as_bytes());
+    write_private_test_file(
+        &key_file,
+        iroha::crypto::ExposedPrivateKey(outsider.private_key().clone())
+            .try_to_multihash_string()
+            .unwrap()
+            .as_bytes(),
+    );
     let mut context = Captured::default();
     assert!(
         SignArgs {

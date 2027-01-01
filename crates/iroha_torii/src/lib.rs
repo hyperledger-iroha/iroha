@@ -24756,6 +24756,7 @@ async fn handler_soracloud_status(
     State(app): State<SharedAppState>,
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    axum::Extension(caller): axum::Extension<crate::app_auth::VerifiedCanonicalRequest>,
     accept: Option<utils::extractors::ExtractAccept>,
 ) -> Result<Response, Error> {
     let remote_ip = remote.ip();
@@ -24833,12 +24834,13 @@ async fn handler_soracloud_status(
         json_entry("high_load", &(high_load)),
         json_entry("runtime", &(runtime_pressure)),
     ]);
-    let control_plane = soracloud::control_plane_snapshot(&app, None, 10).map_err(|source| {
-        Error::SerializationFailure {
-            context: "Soracloud control-plane economic projection",
-            source: Box::new(source),
-        }
-    })?;
+    let control_plane =
+        soracloud::control_plane_snapshot_for_caller(&app, &caller, 10).map_err(|source| {
+            Error::SerializationFailure {
+                context: "Soracloud control-plane economic projection",
+                source: Box::new(source),
+            }
+        })?;
     let hosted_http_topology = soracloud_hosted_http_topology_section(&control_plane);
     let payload = json_object(vec![
         json_entry("schema_version", &(1_u16)),
