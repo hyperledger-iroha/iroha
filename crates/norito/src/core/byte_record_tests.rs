@@ -1,4 +1,4 @@
-//! Blocks of `[u8; N]` records carry the bytes, errors and charges of single records.
+//! Batched records and scalars carry the bytes, errors and charges of individual fields.
 
 use super::*;
 
@@ -106,6 +106,58 @@ fn blocks_have_the_bytes_of_single_records_at_every_destination() {
 }
 
 #[test]
+fn scalar_blocks_preserve_wire_values_and_child_length_replay() {
+    // After the count, a block holds 127 fixed, 305 compact or 306 dense u32 fields.
+    for n in [0, 1, 2, 3, 4, 126, 127, 128, 304, 305, 306, 307, 615] {
+        assert_same_encoding(&(0..n).map(|i| u32::MAX - i).collect::<Vec<_>>());
+    }
+    assert_same_encoding(&[true, false, false, true]);
+    assert_same_encoding(&[-1_i8, 0, 1, i8::MIN]);
+    assert_same_encoding(&[u16::MAX, 1, 2, 3]);
+    assert_same_encoding(&[0_usize, 1, usize::MAX, 7]);
+    assert_same_encoding(&[isize::MIN, isize::MAX, -1, 0]);
+    assert_same_encoding(&[0_u128, u128::MAX, 1, 2].repeat(40));
+    assert_same_encoding(&['a', '\0', '🦀', char::MAX]);
+    assert_same_encoding(&[NonZeroU64::MAX; 4]);
+    assert_same_encoding(&[0.0, -0.0, f32::from_bits(0xffc0_1234), f32::INFINITY]);
+}
+
+#[test]
+fn scalar_arrays_omit_the_count_and_borrowed_slices_include_it() {
+    let values = [0x092a_u16, 0x00ff, 0x0100, 0xffff];
+    for flags in LAYOUTS {
+        let _flags = DecodeFlagsGuard::enter(flags);
+        let mut body = Vec::new();
+        for item in values {
+            if flags == 0 {
+                body.extend_from_slice(&2_u64.to_le_bytes());
+            } else {
+                body.push(2);
+            }
+            body.extend_from_slice(&item.to_le_bytes());
+        }
+        assert_eq!(buffered(&values), body);
+        assert_eq!(
+            <[u16; 4]>::decode_from_slice(&body).unwrap(),
+            (values, body.len())
+        );
+        let mut wire = Vec::new();
+        write_element_slice(&mut Encoder::for_buffer(&mut wire), &values).unwrap();
+        let mut expected = if flags == DENSE_LAYOUT_CODE {
+            vec![4]
+        } else {
+            4_u64.to_le_bytes().to_vec()
+        };
+        expected.extend(body);
+        assert_eq!(wire, expected);
+        assert_eq!(
+            Vec::<u16>::decode_from_slice(&wire).unwrap(),
+            (values.to_vec(), wire.len())
+        );
+    }
+}
+
+#[test]
 fn a_record_is_two_length_bytes_and_its_field() {
     let mut expected = 2_u64.to_le_bytes().to_vec();
     for byte in [1, 2] {
@@ -127,6 +179,24 @@ impl Write for CountingWrites {
     }
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+#[test]
+fn scalar_blocks_propagate_a_partial_writer_failure() {
+    let values = vec![0xabcd_1234_u32; 615];
+    for flags in LAYOUTS {
+        let _flags = DecodeFlagsGuard::enter(flags);
+        let expected = buffered(&Single(&values));
+        let mut writes = CountingWrites(0);
+        serialize_to_writer(&values, &mut writes).unwrap();
+        assert!(writes.0 < 10, "expected block writes, got {}", writes.0);
+        for limit in [0, 1, 32, 1536, expected.len() - 1] {
+            let mut output = vec![0; limit];
+            let error = serialize_to_writer(&values, &mut output.as_mut_slice()).unwrap_err();
+            assert!(matches!(error, Error::Io(err) if err.kind() == std::io::ErrorKind::WriteZero));
+            assert_eq!(output, expected[..limit]);
+        }
     }
 }
 
@@ -215,7 +285,14 @@ fn the_nesting_ceiling_refuses_records_as_before() {
 
 #[test]
 fn bounded_scopes_charge_every_record() {
-    let list = records::<32>(121);
+    assert_charges(records::<32>(121));
+    for flags in LAYOUTS {
+        let _flags = DecodeFlagsGuard::enter(flags);
+        assert_charges(vec![42_u32; 333]);
+    }
+}
+
+fn assert_charges<T: SerializePayload>(list: Vec<T>) {
     let single = Single(&list);
     let limits = EncodeWorkLimits {
         max_frame_bytes: usize::MAX,

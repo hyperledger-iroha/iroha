@@ -513,6 +513,38 @@ impl<'a> Encoder<'a> {
         matches!(self.sink, EncoderSink::Counting(_))
     }
 
+    /// Keep individual field boundaries for exact writes, child-length replay,
+    /// comparison diagnostics and every metered measurement.
+    #[inline]
+    pub(super) fn can_batch_scalars(&self) -> bool {
+        self.limit.is_none()
+            && !self.rejected_write
+            && self.lengths.is_none()
+            && !matches!(self.sink, EncoderSink::Compare(_) | EncoderSink::Scratch(_))
+            && !super::encode_work::thread_accounting_active()
+            && !crate::debug_trace_enabled()
+    }
+
+    /// Reserve the complete, checked wire extent before emitting the count.
+    /// A buffer with preceding fields keeps its amortized growth policy.
+    #[inline]
+    pub(super) fn reserve_scalar_slice(&mut self, bytes: usize) -> Result<(), Error> {
+        if let EncoderSink::Buffer(buffer) = &mut self.sink {
+            if bytes <= buffer.capacity() - buffer.len() {
+                return Ok(());
+            }
+            let result = if buffer.is_empty() {
+                buffer.try_reserve_exact(bytes)
+            } else {
+                buffer.try_reserve(bytes)
+            };
+            result.map_err(|_| Error::AllocationFailed {
+                bytes: super::limit_to_u64(bytes),
+            })?;
+        }
+        Ok(())
+    }
+
     /// Run `body` against an encoder that compares with `expected`.
     ///
     /// Returns the body's result and the comparison, whose verdict is that of

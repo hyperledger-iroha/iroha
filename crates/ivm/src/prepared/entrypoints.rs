@@ -151,14 +151,19 @@ impl Reachability {
         entry_pc: u64,
     ) -> Result<bool, VMError> {
         let slots = self.0.values_mut();
-        slots.fill(Visit::default());
         let entry = instructions
             .index_of(entry_pc)
             .ok_or(VMError::Trap(VmTrap::DecodeError))?;
-        slots
+        let start = slots
             .get_mut(entry)
-            .ok_or(VMError::Trap(VmTrap::DecodeError))?
-            .discovered = true;
+            .ok_or(VMError::Trap(VmTrap::DecodeError))?;
+        // The scratch belongs to this one immutable graph. Only a completed
+        // negative search leaves marks: every marked node and every successor
+        // has then been checked and cannot reach a private input.
+        if start.discovered {
+            return Ok(false);
+        }
+        start.discovered = true;
         slots[0].queued_index = entry;
         let (mut head, mut tail) = (0, 1);
         while head < tail {
@@ -169,6 +174,9 @@ impl Reachability {
                 .ok_or(VMError::Trap(VmTrap::DecodeError))?;
             let syscall = crate::instruction::wide::decoded_syscall_number(op.inst);
             if syscall == Some(crate::syscalls::SYSCALL_GET_PRIVATE_INPUT) {
+                // A positive search may have queued unchecked branches. Clear
+                // all marks before the next root, including older negative ones.
+                slots.fill(Visit::default());
                 return Ok(true);
             }
             for pc in graph

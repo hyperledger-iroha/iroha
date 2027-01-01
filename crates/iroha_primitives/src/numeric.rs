@@ -952,6 +952,11 @@ impl Numeric {
         })
         .map_err(ObservedNumericError::Observer)?;
         let product = self.mantissa.inner() * multiplier.mantissa.inner();
+        if let Some(result) =
+            small_unit_division_observed(&product, product_scale, divisor, output_scale, observer)
+        {
+            return result;
+        }
         let (numerator, denominator) = decimal_product_division_operands_observed(
             &product,
             product_scale,
@@ -1126,6 +1131,15 @@ impl Numeric {
             return Err(ObservedNumericError::Numeric(
                 NumericOperationError::DivisionByZero,
             ));
+        }
+        if let Some(result) = small_unit_division_observed(
+            self.mantissa.inner(),
+            self.scale,
+            divisor,
+            output_scale,
+            observer,
+        ) {
+            return result;
         }
         let (numerator, denominator) =
             decimal_division_operands_observed(self, divisor, output_scale, observer)?;
@@ -2664,6 +2678,63 @@ where
         })
         .map_err(ObservedNumericError::Observer)?;
         small_canonical_decimal_observed(combined, target_scale, observer)
+    };
+    Some(report())
+}
+/// Dividing by one at equal or higher precision appends zeros that normalization
+/// immediately removes. Report the exact widths of those conceptual values
+/// without allocating or dividing them. Leave wider intermediates to bigint.
+fn small_unit_division_observed<E, F>(
+    value: &UnboundedBigInt,
+    scale: u32,
+    divisor: &Numeric,
+    output_scale: u32,
+    observer: &mut F,
+) -> Option<Result<Numeric, ObservedNumericError<E>>>
+where
+    F: FnMut(NumericWorkStep) -> Result<(), E>,
+{
+    // Largest magnitudes that fit one and two logical limbs after padding.
+    // Check before the first callback so fallback never repeats a charge.
+    const LIMITS: [(u128, u128); SMALL_DECIMAL_POWERS.len()] = {
+        let mut limits = [(0, 0); SMALL_DECIMAL_POWERS.len()];
+        let mut i = 0;
+        while i < limits.len() {
+            let power = SMALL_DECIMAL_POWERS[i].unsigned_abs();
+            limits[i] = (u64::MAX as u128 / power, u128::MAX / power);
+            i += 1;
+        }
+        limits
+    };
+    let padding = output_scale.checked_sub(scale)?;
+    if divisor.scale != 0 || !divisor.mantissa.inner().is_one() {
+        return None;
+    }
+    let value = value.to_i128()?;
+    let magnitude = value.unsigned_abs();
+    if magnitude > LIMITS[padding as usize].1 {
+        return None;
+    }
+    let limbs = |places: u32| 1 + u16::from(magnitude > LIMITS[places as usize].0);
+    let mut report = || {
+        small_alignment_step_observed(value, padding, observer)?;
+        small_alignment_step_observed(1, 0, observer)?;
+        observer(NumericWorkStep::RoundedDivision {
+            numerator_limbs: limbs(padding),
+            denominator_limbs: 1,
+            output_scale: u8::try_from(output_scale).expect("validated scale fits u8"),
+        })
+        .map_err(ObservedNumericError::Observer)?;
+        if value != 0 {
+            for places in (1..=padding).rev() {
+                observer(NumericWorkStep::Normalize {
+                    mantissa_limbs: limbs(places),
+                    remaining_scale: u8::try_from(scale + places).expect("validated scale fits u8"),
+                })
+                .map_err(ObservedNumericError::Observer)?;
+            }
+        }
+        small_canonical_decimal_observed(value, scale, observer)
     };
     Some(report())
 }

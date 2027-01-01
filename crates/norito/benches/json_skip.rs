@@ -1,4 +1,4 @@
-//! Measure skip-throughput using TapeWalker vs the native DOM walker.
+//! Measure JSON validation, tape skipping and native value construction.
 #![cfg(feature = "json")]
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 fn make_blob(n_objs: usize, payload_size: usize) -> String {
@@ -24,6 +24,29 @@ fn make_blob(n_objs: usize, payload_size: usize) -> String {
 }
 fn bench_skip(c: &mut Criterion) {
     let mut group = c.benchmark_group("json_skip");
+    // Exercise the keyless shortcut, small-object key tracking and repeated
+    // refills of the native parser's container counts.
+    for (name, item) in [
+        ("integers", "12345"),
+        (
+            "objects",
+            r#"{"id":1,"name":"hello","count":2,"valid":true}"#,
+        ),
+        ("nested", r#"{"a":{"k":"雪"},"b":[1,2,3],"c":null}"#),
+    ] {
+        let input = format!("[{}]", vec![item; 4096].join(","));
+        group.throughput(Throughput::Bytes(input.len() as u64));
+        group.bench_function(BenchmarkId::new("validate", name), |b| {
+            b.iter(|| norito::json::validate_json(std::hint::black_box(&input)).unwrap())
+        });
+        group.bench_function(BenchmarkId::new("parse", name), |b| {
+            b.iter_batched(
+                || input.as_str(),
+                |text| norito::json::parse_value(std::hint::black_box(text)).unwrap(),
+                BatchSize::LargeInput,
+            )
+        });
+    }
     for &(n, sz) in &[(128usize, 256usize), (256, 512), (512, 1024)] {
         let blob = make_blob(n, sz);
         group.throughput(Throughput::Bytes(blob.len() as u64));
@@ -33,29 +56,22 @@ fn bench_skip(c: &mut Criterion) {
                 || blob.as_str(),
                 |input| {
                     let mut w = norito::json::TapeWalker::new(input);
-                    // Expect array
-                    let _ = w.next_struct(); // [
+                    let mut sum = 0u64;
+                    w.expect_array_start().unwrap();
                     for _ in 0..n {
-                        let _ = w.next_struct(); // {
-                        // key "payload"
-                        let _ = w.read_key_hash().unwrap();
-                        let _ = w.expect_colon();
-                        // skip payload value
+                        w.expect_object_start().unwrap();
+                        w.read_key_hash().unwrap();
+                        w.expect_colon().unwrap();
                         w.skip_value().unwrap();
-                        // ,"other":<num>
-                        let _ = w.consume_comma_if_present();
-                        let _ = w.read_key_hash().unwrap();
-                        let _ = w.expect_colon();
-                        // parse number via small parser
-                        let s = w.input();
-                        let mut p = norito::json::Parser::new_at(s, w.raw_pos());
-                        let _ = p.parse_u64().unwrap();
-                        w.sync_to_raw(p.position());
-                        // close object and maybe comma
-                        let _ = w.next_struct(); // }
-                        let _ = w.consume_comma_if_present();
+                        w.finish_object_field().unwrap();
+                        w.read_key_hash().unwrap();
+                        w.expect_colon().unwrap();
+                        sum += w.parse_u64_inline().unwrap();
+                        w.expect_object_end().unwrap();
+                        w.finish_array_item().unwrap();
                     }
-                    let _ = w.next_struct(); // ]
+                    w.expect_array_end().unwrap();
+                    sum
                 },
                 BatchSize::SmallInput,
             )

@@ -114,13 +114,9 @@ fn prepare_generic_image<'a>(
         code_region,
         metadata: meta,
         profile: parsed.profile,
-        contract_interface: parsed.contract_interface.map(|interface| {
-            let exclusively_owned = interface
-                .entrypoints
-                .iter()
-                .all(|entry| entry.triggers.is_empty());
-            crate::prepared::shared_metadata(interface, exclusively_owned)
-        }),
+        contract_interface: parsed
+            .contract_interface
+            .map(crate::prepared::shared_metadata),
         contract_debug: parsed.contract_debug,
         literal_table,
         predecoded,

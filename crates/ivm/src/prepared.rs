@@ -7,7 +7,10 @@ use crate::{
     metadata::{EmbeddedContractInterfaceV1, EmbeddedEntrypointDescriptor},
 };
 use iroha_crypto::Hash;
-use iroha_data_model::smart_contract::manifest::ContractManifest;
+use iroha_data_model::{
+    events::EventFilterBox,
+    smart_contract::manifest::{ContractManifest, TriggerDescriptor},
+};
 use std::fmt;
 mod control_flow;
 pub(crate) use control_flow::PreparedControlFlow;
@@ -60,6 +63,7 @@ pub struct PreparedContract {
 /// shared independently. These disjoint backings fit in the address space.
 pub(crate) trait DirectMetadataBytes {
     fn direct_bytes(&self) -> usize;
+    fn triggers_mut(&mut self) -> impl Iterator<Item = &mut TriggerDescriptor>;
 }
 
 fn vector_bytes<T>(values: &Vec<T>) -> usize {
@@ -67,6 +71,12 @@ fn vector_bytes<T>(values: &Vec<T>) -> usize {
 }
 
 impl DirectMetadataBytes for EmbeddedContractInterfaceV1 {
+    fn triggers_mut(&mut self) -> impl Iterator<Item = &mut TriggerDescriptor> {
+        self.entrypoints
+            .iter_mut()
+            .flat_map(|entry| &mut entry.triggers)
+    }
+
     fn direct_bytes(&self) -> usize {
         self.seiyaku_name.capacity()
             + self.compiler_fingerprint.capacity()
@@ -83,6 +93,13 @@ impl DirectMetadataBytes for EmbeddedContractInterfaceV1 {
 }
 
 impl DirectMetadataBytes for ContractManifest {
+    fn triggers_mut(&mut self) -> impl Iterator<Item = &mut TriggerDescriptor> {
+        self.entrypoints
+            .iter_mut()
+            .flatten()
+            .flat_map(|entry| &mut entry.triggers)
+    }
+
     fn direct_bytes(&self) -> usize {
         self.seiyaku_name.as_ref().map_or(0, String::capacity)
             + self
@@ -100,26 +117,28 @@ impl DirectMetadataBytes for ContractManifest {
     }
 }
 
+fn cold_metadata<T: DirectMetadataBytes>(value: T) -> SharedValue<T> {
+    let direct_bytes = value.direct_bytes();
+    SharedValue::new_partial(value, direct_bytes)
+}
+
 /// Normalize native metadata into a measured, immutable allocation owner.
 ///
 /// Norito reports cumulative allocator requests, including temporary decode
 /// storage. Keeping that conservative charge until the last owner drops avoids
 /// estimating native metadata from encoded byte lengths. A local normalization
 /// failure makes the original admitted value uncacheable; it cannot invalidate it.
-pub(crate) fn shared_metadata<T>(value: T, exclusively_owned: bool) -> SharedValue<T>
+pub(crate) fn shared_metadata<T>(mut value: T) -> SharedValue<T>
 where
     T: norito::NoritoSerialize + PartialEq + DirectMetadataBytes,
     for<'de> T: norito::NoritoDeserialize<'de>,
 {
-    let cold = |value: T| {
-        let direct_bytes = value.direct_bytes();
-        SharedValue::new_partial(value, direct_bytes)
-    };
-    // TODO: Measure nested fields and give independently shared trigger Json
-    // its own lifetime reservation. Cloning a child must not escape a charge
-    // attached only to this aggregate owner; until then these values stay cold.
-    if !exclusively_owned {
-        return cold(value);
+    // Time filters are Copy. Other filters and explicit authorities may
+    // independently share allocations outside this aggregate reservation.
+    if !value.triggers_mut().all(|trigger| {
+        trigger.authority.is_none() && matches!(trigger.filter, EventFilterBox::Time(_))
+    }) {
+        return cold_metadata(value);
     }
     let limits =
         norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, usize::MAX);
@@ -131,14 +150,19 @@ where
             .ok()
             .map(|decoded| (decoded, usage.total_allocated_bytes()))
     });
-    match measured {
-        Some((decoded, heap_bytes)) if decoded == value => {
-            SharedValue::new(decoded, Some(heap_bytes))
-        }
-        // The reservation marks unknown active owners explicitly; they can
-        // never consume an unmeasured share of the retention budget.
-        _ => cold(value),
+    // Only the fresh, measured decode can be isolated. Its tree nodes,
+    // names, text and shared control blocks are covered by the decode charge.
+    // On any failure discard the entire candidate, including any isolated
+    // prefix, and keep the original admitted value untouched and cold.
+    if let Some((mut decoded, heap_bytes)) = measured
+        && decoded == value
+        && decoded
+            .triggers_mut()
+            .all(|trigger| trigger.metadata.try_isolate_for_aggregate())
+    {
+        return SharedValue::new(decoded, Some(heap_bytes));
     }
+    cold_metadata(value)
 }
 impl PreparedContract {
     pub(crate) fn from_parts(
@@ -168,13 +192,7 @@ impl PreparedContract {
                 artifact: parts.artifact,
                 metadata: parts.metadata,
                 profile: parts.profile,
-                manifest: {
-                    let exclusively_owned =
-                        parts.manifest.entrypoints.as_ref().is_none_or(|entries| {
-                            entries.iter().all(|entry| entry.triggers.is_empty())
-                        });
-                    shared_metadata(parts.manifest, exclusively_owned)
-                },
+                manifest: shared_metadata(parts.manifest),
                 header_len: parts.header_len,
                 code_offset: parts.code_offset,
                 instruction_entry_pc,
@@ -384,9 +402,13 @@ impl fmt::Debug for PreparedContract {
 
 #[cfg(test)]
 mod allocation_tests {
-    use super::shared_metadata;
+    use super::{cold_metadata, shared_metadata};
 
     impl super::DirectMetadataBytes for Vec<String> {
+        fn triggers_mut(&mut self) -> impl Iterator<Item = &mut super::TriggerDescriptor> {
+            std::iter::empty()
+        }
+
         fn direct_bytes(&self) -> usize {
             super::vector_bytes(self)
         }
@@ -405,7 +427,14 @@ mod allocation_tests {
                 "seiyaku Simple { view fn answer() authorize(anyone) -> bool { true } }",
                 true,
             ),
-            (include_str!("../fixtures/koto_v1/kotodama/049.ko"), false),
+            (include_str!("../fixtures/koto_v1/kotodama/049.ko"), true),
+            (
+                "seiyaku Mixed { permission Run; kotoage fn run() authorize(Run) {}
+                    trigger tick -> run { on time pre_commit; }
+                    trigger other -> run { on data any; }
+                }",
+                false,
+            ),
         ] {
             let bytes = compiler.compile_source(source).unwrap();
             let contract = crate::prepare_contract(std::sync::Arc::from(bytes)).unwrap();
@@ -426,8 +455,8 @@ mod allocation_tests {
         let prepared = crate::prepare_contract(std::sync::Arc::from(artifact)).unwrap();
         let _scope = GuardBudgetScope::enter();
         let compact = (
-            shared_metadata(prepared.contract_interface().clone(), false),
-            shared_metadata(prepared.manifest().clone(), false),
+            cold_metadata(prepared.contract_interface().clone()),
+            cold_metadata(prepared.manifest().clone()),
         );
         let compact_bytes = memory_stats().active_bytes;
         let mut interface = prepared.contract_interface().clone();
@@ -448,11 +477,10 @@ mod allocation_tests {
 
         // Exercise both cold paths: a nonexclusive interface and a manifest
         // whose optional normalization cannot allocate in the outer scope.
-        let interface = shared_metadata(interface, false);
+        let interface = cold_metadata(interface);
         let limits =
             norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
-        let manifest =
-            norito::core::with_decode_limits_scope(limits, || shared_metadata(manifest, true));
+        let manifest = norito::core::with_decode_limits_scope(limits, || shared_metadata(manifest));
         assert_eq!(interface.as_ref(), prepared.contract_interface());
         assert_eq!(manifest.as_ref(), prepared.manifest());
         assert_eq!(interface.allocation_bytes(), None);
@@ -472,20 +500,93 @@ mod allocation_tests {
     }
 
     #[test]
-    fn independently_shared_metadata_cannot_enter_aggregate_retention() {
-        let source = vec!["shared child".to_owned()];
-        let owner = shared_metadata(source.clone(), false);
-        assert_eq!(&*owner, &source);
-        assert_eq!(owner.allocation_bytes(), None);
-        assert!(!owner.try_retain());
+    fn time_trigger_clones_detach_from_both_measured_owners() {
+        let bytes = kotodama_lang::compiler::Compiler::new()
+            .compile_source(
+                r#"seiyaku Timers {
+                    permission Run;
+                    kotoage fn run() authorize(Run) {}
+                    trigger tick -> run {
+                        on time pre_commit;
+                        metadata { tag: "alpha"; count: 2; }
+                    }
+                    trigger daily -> run {
+                        on time schedule(start_ms: 1000, period_ms: 60000);
+                        metadata { enabled: true; }
+                    }
+                }"#,
+            )
+            .unwrap();
+        let prepared = crate::prepare_contract(std::sync::Arc::from(bytes)).unwrap();
+        assert!(prepared.has_measured_metadata());
+        let interface = &prepared.contract_interface().entrypoints[0].triggers;
+        let manifest = &prepared.manifest().entrypoints.as_ref().unwrap()[0].triggers;
+        assert_eq!(interface, manifest);
+        assert_eq!(interface.len(), 2);
+        for (left, right) in interface.iter().zip(manifest) {
+            assert!(!left.metadata.is_empty());
+            for (key, json) in left.metadata.iter() {
+                assert!(!json.ptr_eq(right.metadata.get(key).unwrap()));
+            }
+        }
+        let mut escaped = Vec::new();
+        for trigger in interface.iter().chain(manifest) {
+            let plain = trigger.clone();
+            let admitted = trigger.metadata.try_clone_for_admission().unwrap();
+            for (key, json) in trigger.metadata.iter() {
+                for copy in [&plain.metadata, &admitted] {
+                    let child = copy.get(key).unwrap();
+                    assert_eq!(child, json);
+                    assert!(!child.ptr_eq(json));
+                    assert!(child.ptr_eq(&child.clone()));
+                }
+            }
+            escaped.push((plain.metadata, admitted));
+        }
+        drop(prepared);
+        for (plain, admitted) in escaped {
+            assert_eq!(plain, admitted);
+        }
     }
+
+    #[test]
+    fn explicit_authority_and_failed_normalization_keep_original_triggers_cold() {
+        let bytes = kotodama_lang::compiler::Compiler::new()
+            .compile_source(include_str!("../fixtures/koto_v1/kotodama/049.ko"))
+            .unwrap();
+        let admitted = crate::contract_artifact::verify_contract_artifact(&bytes).unwrap();
+        let mut interface = admitted.contract_interface;
+        let mut manifest = admitted.manifest;
+        let original = interface.entrypoints[0].triggers[0].metadata.clone();
+        let limits =
+            norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let cold =
+            norito::core::with_decode_limits_scope(limits, || shared_metadata(interface.clone()));
+        assert!(!cold.try_retain());
+        assert_eq!(cold.allocation_bytes(), None);
+        let metadata = &cold.entrypoints[0].triggers[0].metadata;
+        for (key, json) in original.iter() {
+            assert!(json.ptr_eq(metadata.get(key).unwrap()));
+        }
+
+        let authority = iroha_data_model::account::AccountId::new(
+            "ed012059C8A4DA1EBB5380F74ABA51F502714652FDCCE9611FAFB9904E4A3C4D382774"
+                .parse()
+                .unwrap(),
+        );
+        interface.entrypoints[0].triggers[0].authority = Some(authority.clone());
+        manifest.entrypoints.as_mut().unwrap()[0].triggers[0].authority = Some(authority);
+        assert_eq!(shared_metadata(interface).allocation_bytes(), None);
+        assert_eq!(shared_metadata(manifest).allocation_bytes(), None);
+    }
+
     #[test]
     fn metadata_normalization_measures_native_storage_and_preserves_values() {
         let mut nested = String::with_capacity(16_384);
         nested.push_str("retained interface");
         let mut source = Vec::with_capacity(1024);
         source.push(nested);
-        let normalized = shared_metadata(source, true);
+        let normalized = shared_metadata(source);
         assert_eq!(normalized.as_ref(), &["retained interface".to_owned()]);
         let native_bytes = normalized.capacity() * std::mem::size_of::<String>()
             + normalized.iter().map(String::capacity).sum::<usize>();

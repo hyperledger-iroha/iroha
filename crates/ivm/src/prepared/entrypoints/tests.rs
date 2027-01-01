@@ -175,3 +175,45 @@ fn malformed_indexes_refund_both_allocations_and_empty_index_needs_no_credit() {
     assert_eq!(index.len(), 0);
     assert_eq!(zero.peak_reserved_bytes(), 0);
 }
+
+#[test]
+fn overlapping_roots_reuse_only_exhausted_negative_searches() {
+    let bytes = encoded(&[
+        enc::encode_branch(wide::control::BEQ, 2, 3, 2),
+        enc::encode_offset24(wide::control::JMP, 1),
+        enc::encode_offset24(wide::control::JMP, -1),
+        enc::encode_branch(wide::control::BEQ, 2, 3, 2),
+        enc::encode_offset24(wide::control::JMP, 1),
+        enc::encode_scall(crate::syscalls::SYSCALL_GET_PRIVATE_INPUT),
+        enc::encode_halt(),
+    ]);
+    let (instructions, graph) = instruction_graph(&bytes);
+    let descriptors = [
+        descriptor("cycle", 0),
+        descriptor("inside_cycle", 4),
+        // The branch reaches the syscall first, leaving PC 16 queued.
+        descriptor("branch", 12),
+        descriptor("queued", 16),
+        descriptor("unrelated", 24),
+        descriptor("again", 12),
+    ];
+    let budget = AllocationBudget::new(4096);
+    for pool in [None, Some(&budget)] {
+        let index = Entrypoints::prepare(&descriptors, instructions, &graph, 0, pool).unwrap();
+        for (descriptor, expected) in descriptors
+            .iter()
+            .zip([false, false, true, true, false, true])
+        {
+            assert_eq!(
+                index
+                    .get(&descriptors, &descriptor.name)
+                    .unwrap()
+                    .requires_private_inputs,
+                expected,
+                "{}",
+                descriptor.name
+            );
+        }
+    }
+    assert_eq!(budget.reserved_bytes(), 0);
+}

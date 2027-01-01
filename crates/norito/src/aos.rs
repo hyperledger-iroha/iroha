@@ -1,8 +1,8 @@
 //! Array-of-Structs (AoS) bodies for Norito's adaptive row encoding.
 //!
-//! Owned decoders and borrowed views share the same bounds-checked cursor.
-//! An owned decoder consumes an exact body. A view reads the declared rows
-//! from a prefix and validates each string when accessed.
+//! Owned decoders consume an exact body, using fixed chunks for integer
+//! rows and a bounds-checked cursor for variable-width rows. Views read the
+//! declared rows from a prefix and validate each string when accessed.
 //!
 //! Format
 //! - Standard bodies start with `[len][ver]`. Enum bodies omit the version byte.
@@ -353,7 +353,33 @@ pub fn encode_rows_u64_u32_bool(rows: &[(u64, u32, bool)]) -> Vec<u8> {
 }
 /// Decode AoS rows `(u64, u32, bool)` from an ad-hoc body.
 pub fn decode_rows_u64_u32_bool(body: &[u8]) -> Result<Vec<(u64, u32, bool)>, Error> {
-    decode_rows(body, read_len_and_ver(body)?, Cursor::read_u32)
+    const WIDTH: usize = 8 + 4 + 1;
+    let (count, offset) = read_len_and_ver(body)?;
+    // Keep the budget check ahead of row errors, but allocate only for an exact body.
+    core::reserve_decode_sequence_storage::<(u64, u32, bool)>(count)?;
+    let (rows, tail) = body[offset..].as_chunks::<WIDTH>();
+    if rows.len() != count || !tail.is_empty() {
+        // Skip complete rows and report the first missing field or trailing byte.
+        let end = offset + rows.len().min(count) * WIDTH;
+        let mut cursor = Cursor::new(body, end, ReadMode::Owned);
+        if rows.len() >= count {
+            return Err(cursor.mismatch("unexpected trailing AoS bytes", 0));
+        }
+        cursor.take(8)?;
+        cursor.take(4)?;
+        return Err(cursor.mismatch("reading AoS byte", 1));
+    }
+    let mut out = core::try_exact_vec(count)?;
+    out.extend(rows.iter().map(|row| {
+        let (id, rest) = row.split_first_chunk::<8>().expect("complete AoS row ID");
+        let value = rest.first_chunk::<4>().expect("complete AoS row value");
+        (
+            u64::from_le_bytes(*id),
+            u32::from_le_bytes(*value),
+            row[WIDTH - 1] != 0,
+        )
+    }));
+    Ok(out)
 }
 // === (u64, bytes/str, bool) ===
 /// Encode AoS rows shaped as `(u64, &[u8], bool)` into an ad-hoc body.
@@ -664,10 +690,78 @@ mod tests {
     }
     #[test]
     fn aos_u32_bool_roundtrip() {
-        let rows: Vec<(u64, u32, bool)> = vec![(1, 5, true), (2, 17, false), (9, 0, true)];
-        let enc = encode_rows_u64_u32_bool(&rows);
-        let dec = decode_rows_u64_u32_bool(&enc).expect("decode");
-        assert_eq!(rows, dec);
+        let rows = [(1, 5, true), (2, 17, false), (9, 0, true)];
+        let many = [(u64::MAX, u32::MAX, true); 129];
+        for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+            let _layout = WireLayoutGuard::enter(layout);
+            for expected in [&[][..], &rows[..], &many[..]] {
+                let body = encode_rows_u64_u32_bool(expected);
+                let decoded = decode_rows_u64_u32_bool(&body).unwrap();
+                assert_eq!(decoded, expected);
+                assert_eq!(decoded.capacity(), expected.len());
+            }
+            let mut body = encode_rows_u64_u32_bool(&rows);
+            *body.last_mut().unwrap() = 2;
+            assert_eq!(decode_rows_u64_u32_bool(&body).unwrap(), rows);
+        }
+    }
+
+    #[test]
+    fn fixed_rows_report_the_first_incomplete_field_or_trailing_byte() {
+        for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+            let _layout = WireLayoutGuard::enter(layout);
+            // Four complete rows already meet the common minimum for five rows.
+            let mut body = encode_rows_u64_u32_bool(&[(1, 2, true); 5]);
+            let end = body.len();
+            let last = end - 13;
+            for len in 0..13 {
+                let error = decode_rows_u64_u32_bool(&body[..last + len]).unwrap_err();
+                let expected = match len {
+                    0..=7 => Error::length_mismatch_detail("reading AoS slice", last, 8, len),
+                    8..=11 => {
+                        Error::length_mismatch_detail("reading AoS slice", last + 8, 4, len - 8)
+                    }
+                    _ => Error::length_mismatch_detail("reading AoS byte", last + 12, 1, 0),
+                };
+                assert_eq!(error.to_string(), expected.to_string());
+            }
+            for extra in [1, 13, 14] {
+                body.resize(end + extra, 0);
+                let error = decode_rows_u64_u32_bool(&body).unwrap_err();
+                let expected =
+                    Error::length_mismatch_detail("unexpected trailing AoS bytes", end, 0, extra);
+                assert_eq!(error.to_string(), expected.to_string());
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_rows_charge_exact_storage_before_reporting_row_errors() {
+        let rows = [(1, 2, true), (3, 4, false)];
+        let body = encode_rows_u64_u32_bool(&rows);
+        let total = rows.len() + std::mem::size_of_val(&rows);
+        let run = |bytes: &[u8], budget| {
+            core::with_decode_limits_measured(core::DecodeLimits::new(2, 1, 2, budget, 8), || {
+                decode_rows_u64_u32_bool(bytes)
+            })
+        };
+        let (result, usage) = run(&body, total);
+        assert_eq!(result.unwrap(), rows);
+        assert_eq!(usage.total_elements(), rows.len());
+        assert_eq!(usage.total_allocated_bytes(), total);
+        let short = &body[..body.len() - 1];
+        let (result, usage) = run(short, total);
+        assert!(result.is_err());
+        assert_eq!(usage.total_allocated_bytes(), total);
+        for bytes in [&body[..], short] {
+            let (result, usage) = run(bytes, total - 1);
+            assert!(matches!(
+                result,
+                Err(Error::TotalAllocationExceeded { attempted, limit })
+                    if attempted == total as u64 && limit == (total - 1) as u64
+            ));
+            assert_eq!(usage.total_allocated_bytes(), rows.len());
+        }
     }
     #[test]
     fn aos_str_u32_bool_roundtrip() {
