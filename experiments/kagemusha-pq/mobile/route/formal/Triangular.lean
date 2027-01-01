@@ -3,15 +3,15 @@ import Injection
 
 /-!
 The pad is A + T_s B with entries s[i+j]. If B differs, choose the
-largest index where it differs. Outside a consecutive window of eight
+largest index where it differs. Outside a consecutive window of m
 seed symbols the remaining twelve determine all collisions uniquely.
 -/
 namespace Hider
 open Lean.Grind
 abbrev Words (F : Type) (n : Nat) := Fin n → F
-abbrev Source (F : Type) := Words F 8 × Words F 13
-abbrev Seed (F : Type) := Words F 20
-abbrev Out (F : Type) := Words F 8
+abbrev Source (F : Type) (m : Nat := 8) := Words F m × Words F 13
+abbrev Seed (F : Type) (m : Nat := 8) := Words F (m+12)
+abbrev Out (F : Type) (m : Nat := 8) := Words F m
 variable {F : Type} [Field F]
 
 def entry {n : Nat} (b : Words F n) (i : Nat) :=
@@ -21,13 +21,15 @@ def sigma (f : Nat → F) : Nat → F
   | 0 => 0
   | n+1 => sigma f n + f n
 
-def stream (s : Seed F) (b : Words F 13) (i : Nat) :=
+section
+variable {m : Nat}
+def stream (s : Seed F m) (b : Words F 13) (i : Nat) :=
   sigma (fun j => entry s (i+j) * entry b j) 13
 
-def mask (s : Seed F) (r : Source F) : Out F :=
+def mask (s : Seed F m) (r : Source F m) : Out F m :=
   fun i => r.1 i + stream s r.2 i.val
 
-private theorem diff_sum (s t : Seed F) (b c : Words F 13) (i n : Nat) :
+private theorem diff_sum (s t : Seed F m) (b c : Words F 13) (i n : Nat) :
     sigma (fun j => (entry s (i+j) - entry t (i+j)) * (entry b j - entry c j)) n =
     (sigma (fun j => entry s (i+j) * entry b j) n -
      sigma (fun j => entry s (i+j) * entry c j) n) -
@@ -40,9 +42,9 @@ private theorem diff_sum (s t : Seed F) (b c : Words F 13) (i n : Nat) :
 private theorem subcancel (a b x y w z : F)
     (h : a+x = b+y) (k : a+w = b+z) : x-y-(w-z) = 0 := by grind
 
-private theorem diff_zero (s t : Seed F) (a b : Source F)
+private theorem diff_zero (s t : Seed F m) (a b : Source F m)
     (hs : mask s a = mask s b) (ht : mask t a = mask t b)
-    (i : Nat) (hi : i < 8) :
+    (i : Nat) (hi : i < m) :
     sigma (fun j => (entry s (i+j) - entry t (i+j)) * (entry a.2 j - entry b.2 j)) 13 = 0 := by
   rw [diff_sum]
   exact subcancel (a.1 ⟨i,hi⟩) (b.1 ⟨i,hi⟩) _ _ _ _
@@ -85,29 +87,29 @@ private theorem cancel_diff (x y z : F) (nz : z ≠ 0) (h : (x-y)*z = 0) : x=y :
   have k : ((x-y)*z)*z⁻¹ = 0 := by rw [h]; grind
   grind
 
-def kept (j : Nat) (s : Seed F) : Words F 12 :=
-  fun i => entry s (if i.val < j then i.val else i.val + 8)
+def kept (j : Nat) (s : Seed F m) : Words F 12 :=
+  fun i => entry s (if i.val < j then i.val else i.val + m)
 
-theorem determined (a b : Source F) (j : Nat) (hj : j < 13)
+theorem determined (a b : Source F m) (j : Nat) (hj : j < 13)
     (d : entry a.2 j - entry b.2 j ≠ 0)
     (top : ∀ k, j < k → k < 13 → entry a.2 k - entry b.2 k = 0)
-    (s t : Seed F) (hs : mask s a = mask s b) (ht : mask t a = mask t b)
+    (s t : Seed F m) (hs : mask s a = mask s b) (ht : mask t a = mask t b)
     (same : kept j s = kept j t) : s = t := by
-  have equal (n : Nat) (hn : n < 20) : entry s n = entry t n := by
+  have equal (n : Nat) (hn : n < m+12) : entry s n = entry t n := by
     induction n using Nat.strongRecOn with
     | ind n ih =>
       by_cases lo : n < j
       · have eq := congrFun same ⟨n,by omega⟩
         simp only [kept,if_pos lo] at eq
         exact eq
-      by_cases hi : n ≥ j+8
-      · have eq := congrFun same ⟨n-8,by omega⟩
-        have notlo : ¬ n-8 < j := by omega
-        simp only [kept,if_neg notlo,show n-8+8=n by omega] at eq
+      by_cases hi : n ≥ j+m
+      · have eq := congrFun same ⟨n-m,by omega⟩
+        have notlo : ¬ n-m < j := by omega
+        simp only [kept,if_neg notlo,show n-m+m=n by omega] at eq
         exact eq
       let i := n-j
       have ind : i+j = n := by dsimp [i]; omega
-      have ri : i < 8 := by dsimp [i]; omega
+      have ri : i < m := by dsimp [i]; omega
       have hh := diff_zero s t a b hs ht i ri
       let f := fun k => (entry s (i+k) - entry t (i+k)) * (entry a.2 k - entry b.2 k)
       have supp (k : Nat) (hk : k < 13) (ne : k ≠ j) : f k = 0 := by
@@ -126,7 +128,7 @@ theorem determined (a b : Source F) (j : Nat) (hj : j < 13)
   simpa [entry,i.isLt] using equal i.val i.isLt
 
 
-private theorem side {a b : Source F} (ne : a ≠ b) (s : Seed F) (h : mask s a = mask s b) :
+private theorem side {a b : Source F m} (ne : a ≠ b) (s : Seed F m) (h : mask s a = mask s b) :
     ∃ j, j < 13 ∧ entry a.2 j - entry b.2 j ≠ 0 := by
   apply Classical.byContradiction
   intro none
@@ -144,8 +146,8 @@ private theorem side {a b : Source F} (ne : a ≠ b) (s : Seed F) (h : mask s a 
   grind
 
 open Classical in
-theorem compress (a b : Source F) (ne : a ≠ b) :
-    ∃ g : Seed F → Words F 12, ∀ s t, mask s a = mask s b → mask t a = mask t b →
+theorem compress (a b : Source F m) (ne : a ≠ b) :
+    ∃ g : Seed F m → Words F 12, ∀ s t, mask s a = mask s b → mask t a = mask t b →
       g s = g t → s = t := by
   by_cases p : ∃ u, mask u a = mask u b
   · obtain ⟨u,hu⟩ := p
@@ -153,25 +155,36 @@ theorem compress (a b : Source F) (ne : a ≠ b) :
     exact ⟨kept j,determined a b j hj d top⟩
   · exact ⟨kept 0, fun s _ h _ _ => (p ⟨s,h⟩).elim⟩
 
-variable [DecidableEq (Seed F)] [DecidableEq (Words F 12)] [DecidableEq (Out F)]
-variable (ss : List (Seed F)) (cs : List (Words F 12)) (zs : List (Out F))
+variable [DecidableEq (Seed F m)] [DecidableEq (Words F 12)] [DecidableEq (Out F m)]
+variable (ss : List (Seed F m)) (cs : List (Words F 12)) (zs : List (Out F m))
 
-theorem triangular (hs : full ss) (hc : full cs)
-    (ns : size ss = prime^20) (nc : size cs = prime^12) (nz : size zs = prime^8) :
+theorem triangular_width (hs : full ss) (hc : full cs)
+    (card : size zs * size cs ≤ size ss) :
     universal ss zs mask := by
   intro a b ne
   obtain ⟨g,inj⟩ := compress a b ne
   let f := fun s => hit (mask s a) (mask s b)
-  have bit (s : Seed F) : f s = 0 ∨ f s = 1 := by
+  have bit (s : Seed F m) : f s = 0 ∨ f s = 1 := by
     unfold f hit
     split <;> simp
-  have ok (s : Seed F) (he : f s = 1) : mask s a = mask s b := by
+  have ok (s : Seed F m) (he : f s = 1) : mask s a = mask s b := by
     unfold f hit at he
     split at he
     · assumption
     · contradiction
   have ct := inject_count ss cs hs hc f bit g (fun s t h k => inj s t (ok s h) (ok t k))
   apply Int.le_trans (Int.mul_le_mul_of_nonneg_left ct (sz zs))
+  exact card
+
+end
+
+variable [DecidableEq (Seed F)] [DecidableEq (Words F 12)] [DecidableEq (Out F)]
+variable (ss : List (Seed F)) (cs : List (Words F 12)) (zs : List (Out F))
+
+theorem triangular (hs : full ss) (hc : full cs)
+    (ns : size ss = prime^20) (nc : size cs = prime^12) (nz : size zs = prime^8) :
+    universal ss zs mask := by
+  apply triangular_width ss cs zs hs hc
   rw [nz,nc,ns]
   decide +kernel
 

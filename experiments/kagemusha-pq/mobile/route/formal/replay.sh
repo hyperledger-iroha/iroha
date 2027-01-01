@@ -11,7 +11,7 @@ scratch=$(mktemp -d "${TMPDIR:-/tmp}/route.XXXXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 cd "$scratch"
 export TMPDIR="$PWD" LEAN_PATH="$PWD" LEAN_NUM_THREADS=1
-for module in Gap Roots Weights Cubic Direct MiddleFold MiddleUnique Quartic Blocks QuarticMask Common CubicMap PackedClaim Support JointMask BlockMask BlockContribution IndependentMask DetachedMask BlockFold FixedCubics Count Average Goldilocks Injection Triangular Publish JointSeals RankBudget BlockBudget DirectMask PairCount Sampling Source Diagonal JointRound Routing Reconstruct Adaptive Groups Mix Composition Sequential Selector RouteAudit; do
+for module in Gap Roots Weights Cubic Direct LowRank MiddleFold MiddleUnique Quartic Blocks QuarticMask Common Recover CubicMap Image PackedImage OffsetQuery PackedClaim Support JointMask BlockMask BlockContribution IndependentMask DetachedMask BlockFold FixedCubics Count Average Goldilocks Injection Triangular Publish MaskedView PrefixSeed JointSeals MaskedParents PacketHybrid RankBudget BlockBudget DirectMask PairCount Sampling Source Diagonal JointRound Routing Reconstruct Adaptive Groups Mix Composition Sequential Selector RouteAudit; do
     case "$module" in
         Gap|Roots|Weights|Cubic) cp "$gap/$module.lean" . ;;
         *) cp "$here/$module.lean" . ;;
@@ -20,4 +20,4 @@ for module in Gap Roots Weights Cubic Direct MiddleFold MiddleUnique Quartic Blo
     if grep -q 'sorryAx' "$module.log"; then exit 1; fi
     "$bin/leanchecker" -v "$module"
 done
-echo 'Replayed the direct masked split, quartic test, common remainders, individual mask and seal bounds, source arithmetic, six-axis routing and sequential two-batch counts'
+echo 'Replayed the direct masked split, quartic test, common remainders, masked images, individual mask and seal bounds, source arithmetic, six-axis routing and sequential two-batch counts'

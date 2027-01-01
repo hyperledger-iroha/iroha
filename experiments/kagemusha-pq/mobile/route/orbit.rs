@@ -8,10 +8,18 @@ use plonky2::{
 };
 #[path = "block_mask.rs"]
 pub(super) mod block_mask;
+#[path = "image.rs"]
+pub(super) mod image;
+#[path = "inverse.rs"]
+mod inverse;
 #[path = "linear_form.rs"]
 pub(super) mod linear_form;
 #[path = "middle.rs"]
 pub(super) mod middle;
+#[path = "scalar.rs"]
+pub(super) mod scalar;
+#[path = "tiled.rs"]
+pub(super) mod tiled;
 type Q = QuarticExtension<F>;
 type X = ExtensionTarget<2>;
 const DOMAIN: &[u8] = b"KP/ROUTE/QUARTIC/1";
@@ -222,12 +230,12 @@ pub(super) fn constrain(
     point: &[X; BITS],
     y: X,
     pads: &[Target; 8],
-    rows: Rows,
     weights: [[X; 8]; 2],
     lanes: [[X; 3]; 2],
     active: BoolTarget,
+    packet: image::Targets,
     out: &mut Vec<Target>,
-) -> X {
+) -> (X, Rows) {
     for &c in DOMAIN {
         fs.observe_element(b.constant(F::from_canonical_u8(c)));
     }
@@ -256,7 +264,20 @@ pub(super) fn constrain(
     for k in [step, scale, rhs] {
         k.push(out);
     }
+    let rows = inverse::recover(b, &packet, pads, z, lanes, t, [scale, step]);
     linear_form::constrain(b, active, rows, pads, z, lanes, t, [scale, step, rhs]);
+    packet.link(b, pads, rows);
+    let blank = [b.zero(); 8];
+    linear_form::constrain(
+        b,
+        active,
+        packet.image,
+        &blank,
+        z,
+        lanes,
+        t,
+        [scale, step, rhs],
+    );
     // Rows are native base coordinates in the order u, v, tau.
     let square = t.mul(b, t);
     let cube = square.mul(b, t);
@@ -280,7 +301,7 @@ pub(super) fn constrain(
     let norm = g.norm(b);
     let norm = b.scalar_mul_ext(rank, norm);
     // t's high coordinate is nonzero iff lambda's is, as the endpoints differ.
-    b.mul_extension(t.1, norm)
+    (b.mul_extension(t.1, norm), rows)
 }
 
 #[cfg(test)]
@@ -327,11 +348,14 @@ mod tests {
         let public = b.add_virtual_target_arr::<{ P + 28 }>();
         let source = b.add_virtual_target_arr::<8>();
         let pads = b.add_virtual_target_arr::<8>();
-        let rows: Rows = from_fn(|_| from_fn(|_| b.add_virtual_extension_target()));
         let r = block_mask::test_point();
         let point = r.map(|x| b.constant_extension(x));
         let y = b.zero_extension();
-        let out = narrow::layout(&mut b, &public, &source, &point, y, &pads, active, rows);
+        let mask = b.add_virtual_target_arr::<29>();
+        let seed_vars = b.add_virtual_target_arr::<28>();
+        let (out, rows) = narrow::layout(
+            &mut b, &public, &source, &point, y, &pads, &mask, seed_vars, active,
+        );
         let data = b.build::<Config>();
         let pad: [F; 8] = from_fn(|i| F::from_canonical_usize(3 * i + 11));
         let expected = [
@@ -339,13 +363,34 @@ mod tests {
             from_fn(|i| E::from(pad[i])),
             from_fn(|i| E::from(pad[i + 4])),
         ];
-        let assign = |values: [[E; 4]; 3]| -> Result<PartialWitness<F>> {
+        let s = Statement {
+            public: [F::ZERO; P],
+            source: [F::ONE; 8],
+            point: r,
+            y: E::ZERO,
+        };
+        let coins = from_fn(|i| F::from_canonical_usize(i + 3));
+        let seed = from_fn(|i| F::from_canonical_usize(2 * i + 1));
+        let query = narrow::Query::derive(&[F::ZERO; P + 28], &s, [F::TWO; 8], seed)?;
+        let image = query.make_image(&s, &Residues(expected), &pad, &coins)?;
+        let native = narrow::Private {
+            query,
+            inner: [F::ZERO; 8],
+            pads: pad,
+            coins,
+            image,
+        };
+        let wire = native.registers();
+        let assign = |values: [[E; 4]; 3], payload: &[F]| -> Result<PartialWitness<F>> {
             let mut pw = PartialWitness::new();
             pw.set_bool_target(active, true)?;
             pw.set_target_arr(&public, &[F::ZERO; P + 28])?;
             pw.set_target_arr(&source, &[F::ONE; 8])?;
             pw.set_target_arr(&out[..8], &[F::TWO; 8])?;
             pw.set_target_arr(&pads, &pad)?;
+            pw.set_target_arr(&mask, &coins)?;
+            pw.set_target_arr(&seed_vars, &seed)?;
+            pw.set_target_arr(&out[narrow::START..], payload)?;
             for (&t, &a) in rows.iter().flatten().zip(values.iter().flatten()) {
                 pw.set_extension_target(t, a)?;
             }
@@ -353,28 +398,27 @@ mod tests {
         };
         let witness = |values| -> Result<_> {
             Ok(generate_partial_witness::<F, Config, 2>(
-                assign(values)?,
+                assign(values, &wire[narrow::START..])?,
                 &data.prover_only,
                 &data.common,
             )?)
         };
         let w = witness(expected)?;
-        let s = Statement {
-            public: [F::ZERO; P],
-            source: [F::ONE; 8],
-            point: r,
-            y: E::ZERO,
-        };
-        let public = [F::ZERO; P + 28];
-        let query = narrow::Query::derive(&public, &s, [F::TWO; 8])?;
-        let native = narrow::Private {
-            query,
-            inner: [F::ZERO; 8],
-            pads: pad,
-            residues: Residues(expected),
-        };
         ensure!(w.get_targets(&out) == native.registers());
-        let proof = data.prove(assign(expected)?)?;
+        for i in narrow::START..wire.len() {
+            let mut bad = wire.clone();
+            bad[i] += F::ONE;
+            ensure!(
+                generate_partial_witness::<F, Config, 2>(
+                    assign(expected, &bad[narrow::START..])?,
+                    &data.prover_only,
+                    &data.common
+                )
+                .is_err(),
+                "changed image word"
+            );
+        }
+        let proof = data.prove(assign(expected, &wire[narrow::START..])?)?;
         data.verify(proof)?;
         for j in 0..3 {
             for k in 0..4 {

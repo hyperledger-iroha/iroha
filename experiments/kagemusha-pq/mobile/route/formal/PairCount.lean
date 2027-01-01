@@ -21,10 +21,10 @@ theorem count (success total : Nat)
 
 /-- At most 358 independent 64-bit draws per call. If the call fails,
     at least thirteen positions fell outside the field. Even the count
-    of ordered position tuples suffices for a union bound over seven calls. -/
+    of ordered position tuples suffices for a union bound over nine calls. -/
 theorem sampler_budget :
     2 * 173 + 12 = 358 ∧
-    7 * 358^13 * (2^64-p)^13 * 2^300 < (2^64 : Nat)^13 := by decide
+    9 * 358^13 * (2^64-p)^13 * 2^300 < (2^64 : Nat)^13 := by decide
 end Gap.PairCount
 #print axioms Gap.PairCount.count
 #print axioms Gap.PairCount.sampler_budget

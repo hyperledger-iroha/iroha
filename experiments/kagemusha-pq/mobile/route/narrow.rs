@@ -6,8 +6,9 @@ use plonky2::iop::{
     challenger::RecursiveChallenger, ext_target::ExtensionTarget, target::BoolTarget,
 };
 type X = ExtensionTarget<2>;
-pub(in crate::recursive::whole) const REGISTERS: usize = 136 + orbit::WIDTH;
-const TAG: &[u8] = b"KP/ROUTE/MASKED-PAIR/1";
+pub(in crate::recursive::whole) const START: usize = 136 + orbit::WIDTH;
+pub(in crate::recursive::whole) const REGISTERS: usize = START + orbit::image::WIDTH;
+const TAG: &[u8] = b"KP/ROUTE/TILED-IMAGE/1";
 const _: () = assert!(MIDDLE == LEN + 3 && LEN == 1 << BITS && BITS == 20);
 
 // A row specifies the powers of t, two nonconstant stream multipliers,
@@ -19,6 +20,20 @@ struct Row {
     v: E,
     pads: [E; 8],
     rhs: E,
+}
+
+// Index by the transmitted coefficients only. The eighth word of
+// each of these two rounds is constrained to zero. Neither omitted
+// position is a seed word.
+pub(in crate::recursive::whole) fn seed_position(i: usize) -> (usize, usize, usize) {
+    (i / 14, (i / 2) % 7, i % 2)
+}
+
+pub(super) fn prefix(rounds: &[[E; D]; R]) -> [F; 28] {
+    from_fn(|i| {
+        let (j, k, l) = seed_position(i);
+        rounds[j][k].0[l]
+    })
 }
 
 impl Row {
@@ -63,16 +78,31 @@ impl Row {
 #[derive(PartialEq, Eq)]
 pub(in crate::recursive::whole) struct Query {
     pub(super) seal: [F; 8],
+    pub(super) seed: [F; 28],
     rows: [Row; 2],
-    extra: orbit::Query,
+    pub(super) extra: orbit::Query,
 }
 impl Query {
     // Equality fingerprint for the two processes. The public right sides
     // are included. No mask, individual evaluation or adjusted target is.
-    pub(super) fn trace(&self, public: &[F], source: &[F; 8]) -> String {
+    pub(super) fn trace(
+        &self,
+        public: &[F],
+        s: &Statement,
+        image: &orbit::image::Cubics,
+        occupied: usize,
+    ) -> Result<String> {
         let mut h = Sha384::new();
-        h.update(b"KP/ROUTE/PUBLIC-QUERIES/1");
-        for x in public.iter().chain(source).chain(&self.seal) {
+        h.update(b"KP/ROUTE/PUBLIC-SCALAR/1");
+        orbit::scalar::observe(&mut h, occupied, self, s, image)?;
+        orbit::tiled::Tables::new(self.endpoints(), &self.extra, &s.point)?.observe(&mut h);
+        for x in public
+            .iter()
+            .chain(&s.source)
+            .chain(&self.seal)
+            .chain(&self.seed)
+            .chain(image.iter().flatten().flat_map(|x| &x.0))
+        {
             h.update(x.to_canonical_u64().to_le_bytes());
         }
         for row in &self.rows {
@@ -91,14 +121,14 @@ impl Query {
         for x in self.extra.words() {
             h.update(x.to_canonical_u64().to_le_bytes());
         }
-        h.finalize().iter().map(|x| format!("{x:02x}")).collect()
+        Ok(h.finalize().iter().map(|x| format!("{x:02x}")).collect())
     }
 
     pub(super) fn endpoints(&self) -> Pair {
         from_fn(|i| self.rows[i].powers[0])
     }
 
-    pub(super) fn derive(public: &[F], s: &Statement, seal: [F; 8]) -> Result<Self> {
+    pub(super) fn derive(public: &[F], s: &Statement, seal: [F; 8], seed: [F; 28]) -> Result<Self> {
         ensure!(public.len() == P + 28 && public[..P] == s.public);
         ensure!(seal.iter().all(|x| x.to_canonical_u64() < 1 << 48));
         let mut fs = Fs::new();
@@ -110,6 +140,7 @@ impl Query {
         fs.observe_extension_elements::<2>(&s.point);
         fs.observe_extension_elements::<2>(&[s.y]);
         fs.observe_elements(&seal);
+        fs.observe_elements(&seed);
         let [u, v]: Pair = from_fn(|_| fs.get_extension_challenge::<2>());
         ensure!(
             u.0[1] != F::ZERO
@@ -120,10 +151,32 @@ impl Query {
         );
         Ok(Self {
             seal,
+            seed,
             rows: [Row::new(&s.point, s.y, u)?, Row::new(&s.point, s.y, v)?],
             extra: orbit::Query::derive(&mut fs, [u, v], &s.point, s.y)?,
         })
     }
+    pub(super) fn make_image(
+        &self,
+        s: &Statement,
+        raw: &orbit::Residues,
+        pads: &[F; 8],
+        coins: &[F; 29],
+    ) -> Result<orbit::image::Cubics> {
+        orbit::image::form(
+            &s.point,
+            self.endpoints(),
+            &self.extra,
+            raw,
+            pads,
+            coins,
+            &self.seed,
+        )
+    }
+    pub(super) fn verify_image(&self, s: &Statement, view: &orbit::image::Cubics) -> Result<()> {
+        orbit::image::verify(s, self.endpoints(), &self.extra, view)
+    }
+
     // Re-evaluate the two *linear* functionals without disclosing any evaluations.
     fn check(&self, x: &[F], u: &[E], v: &[E], pads: &[F; 8]) -> Result<()> {
         ensure!(x.len() == LEN && u.len() == LEN && v.len() == LEN);
@@ -173,14 +226,20 @@ fn commit(u: &[E], v: &[E], salt: &[u8; 32]) -> Result<[F; 8]> {
 }
 
 pub(in crate::recursive::whole) struct Private {
+    pub(in crate::recursive::whole) coins: [F; 29],
+    pub(super) image: orbit::image::Cubics,
     pub(in crate::recursive::whole) query: Query,
-    pub(in crate::recursive::whole) residues: orbit::Residues,
     pub(in crate::recursive::whole) inner: [F; 8],
     pub(in crate::recursive::whole) pads: [F; 8],
 }
 impl Drop for Private {
     fn drop(&mut self) {
-        for x in self.inner.iter_mut().chain(&mut self.pads) {
+        for x in self
+            .inner
+            .iter_mut()
+            .chain(&mut self.pads)
+            .chain(&mut self.coins)
+        {
             x.0.zeroize();
         }
     }
@@ -201,6 +260,7 @@ impl Private {
             }
         }
         out.extend(self.query.extra.words());
+        out.extend(self.image.iter().flatten().flat_map(|x| x.0));
         assert_eq!(out.len(), REGISTERS);
         out
     }
@@ -220,7 +280,7 @@ impl Private {
             .source_blind
             .check(hiding::Role::Source, x.digest(&secret.salt), inner)?;
         ensure!(
-            tape.digest == source(inner, &secret.pads),
+            tape.digest == source(inner, &secret.pads, &secret.coins),
             "early commitment"
         );
         let s = Statement {
@@ -237,7 +297,10 @@ impl Private {
         getrandom::fill(&mut *salt).map_err(|_| anyhow::anyhow!("late salt entropy"))?;
         let blind = hiding::Blind::sample()?;
         let seal = blind.seal(hiding::Role::Product, commit(u, v, &salt)?);
-        let query = Query::derive(public, &s, seal)?;
+        // The first two public rows are already fixed. This seed is
+        // for the offset only. No challenge entropy is attributed to it.
+        let seed = prefix(&tape.rounds);
+        let query = Query::derive(public, &s, seal, seed)?;
         let z = query.endpoints();
         let formed = start.elapsed().as_micros();
         let check_start = Instant::now();
@@ -251,7 +314,19 @@ impl Private {
         let begin_fold = Instant::now();
         let residues = orbit::middle::derive(&raw, &s.point, s.y, &secret.pads, z, &query.extra)?;
         let fold_us = begin_fold.elapsed().as_micros();
-        drop(raw);
+        let tiled_start = Instant::now();
+        let table = orbit::tiled::Tables::new(z, &query.extra, &s.point)?;
+        let answers = table.evaluate(&raw, &secret.pads)?;
+        ensure!(
+            answers.y == s.y && answers.rows.0 == residues.0,
+            "tiled source and product disagreement"
+        );
+        let tiled_us = tiled_start.elapsed().as_micros();
+        eprintln!(
+            "tiled_input words={} terms=12 rank_bound=4 late_reads=0 tiled_us={tiled_us} source_opening=false",
+            raw.width()
+        );
+
         let before = Instant::now();
         let reduced = query.extra.check(z, secret, &s, u, v)?;
         ensure!(
@@ -286,9 +361,36 @@ impl Private {
             2 * LEN,
             original_us
         );
+        let image = query.make_image(&s, &residues, &secret.pads, &secret.coins)?;
+        query.verify_image(&s, &image)?;
+        answers.check(&image, &secret.coins, &query.seed, &secret.pads)?;
+        orbit::scalar::check(&raw, occupied, &query, &s, &image, &secret.coins)?;
+        drop(raw);
+        for i in 0..24 {
+            let mut bad = image;
+            bad[i / 8][(i / 2) % 4].0[i % 2] += F::ONE;
+            ensure!(
+                answers
+                    .check(&bad, &secret.coins, &query.seed, &secret.pads)
+                    .is_err()
+            );
+        }
+        for i in 0..29 {
+            let mut bad = secret.coins;
+            bad[i] += F::ONE;
+            let rejected = answers
+                .check(&image, &bad, &query.seed, &secret.pads)
+                .is_err();
+            for x in &mut bad {
+                x.0.zeroize();
+            }
+            ensure!(rejected);
+        }
+        eprintln!("tiled_check changed_words=24 changed_offsets=29 public_opening=false");
         Ok(Self {
             query,
-            residues,
+            coins: secret.coins,
+            image,
             inner,
             pads: secret.pads,
         })
@@ -304,9 +406,10 @@ pub(in crate::recursive::whole) fn layout(
     point: &[X; BITS],
     y: X,
     pads: &[Target; 8],
+    coins: &[Target; 29],
+    seed: [Target; 28],
     active: BoolTarget,
-    rows: orbit::Rows,
-) -> Vec<Target> {
+) -> (Vec<Target>, orbit::Rows) {
     assert_eq!(public.len(), P + 28);
     let mut fs = RecursiveChallenger::<F, H, 2>::new(b);
     for &x in TAG {
@@ -321,6 +424,13 @@ pub(in crate::recursive::whole) fn layout(
         b.range_check(t, 48);
     }
     fs.observe_elements(&out);
+    fs.observe_elements(&seed);
+    let image: orbit::Rows = from_fn(|_| from_fn(|_| b.add_virtual_extension_target()));
+    let packet = orbit::image::Targets {
+        coins: *coins,
+        seed,
+        image,
+    };
     let z = from_fn(|_| fs.get_extension_challenge(b));
     let mut guard = circuit::denominators(b, z);
     let one = b.one_extension();
@@ -361,18 +471,25 @@ pub(in crate::recursive::whole) fn layout(
             out.extend(a.0);
         }
     }
-    let extra = orbit::constrain(
-        b, &mut fs, z, point, y, pads, rows, weights, lanes, active, &mut out,
+    let (extra, rows) = orbit::constrain(
+        b, &mut fs, z, point, y, pads, weights, lanes, active, packet, &mut out,
     );
     guard = b.mul_extension(guard, extra);
     let inv = b.inverse_extension(guard);
     let chk = b.mul_extension(inv, guard);
     b.connect_extension(chk, one);
-    assert_eq!(out.len(), REGISTERS);
+    assert_eq!(out.len(), START);
     for x in &mut out[8..] {
         *x = b.mul(active.target, *x);
     }
-    out
+    out.extend(image.iter().flatten().flat_map(|x| x.0));
+    let disabled = b.not(active);
+    for &x in &out[START..] {
+        let unused = b.mul(disabled.target, x);
+        b.assert_zero(unused);
+    }
+    assert_eq!(out.len(), REGISTERS);
+    (out, rows)
 }
 
 #[test]
@@ -397,17 +514,19 @@ fn late_vectors_and_two_reads() -> Result<()> {
         point: orbit::block_mask::test_point(),
         y: E::ONE,
     };
-    let q = Query::derive(&p, &s, c)?;
+    let seed = from_fn(|j| F::from_canonical_usize(j + 7));
+    let q = Query::derive(&p, &s, c, seed)?;
+    ensure!(Query::derive(&p, &s, c, [F::ZERO; 28])? != q);
     let mut changed = p;
     changed[P + 27] = F::ONE;
-    ensure!(Query::derive(&changed, &s, c)? != q && Query::derive(&p, &s, b)? != q);
+    ensure!(Query::derive(&changed, &s, c, seed)? != q && Query::derive(&p, &s, b, seed)? != q);
     let mut h = s.clone();
     h.source = b;
-    ensure!(Query::derive(&p, &h, c)? != q);
-    ensure!(Query::derive(&p[..P], &h, c).is_err());
+    ensure!(Query::derive(&p, &h, c, seed)? != q);
+    ensure!(Query::derive(&p[..P], &h, c, seed).is_err());
     let mut bad = c;
     bad[1] = F::from_canonical_u64(1 << 48);
-    ensure!(Query::derive(&p, &s, bad).is_err());
+    ensure!(Query::derive(&p, &s, bad, seed).is_err());
     let pads = [F::ZERO; 8];
     let x = vec![F::ZERO; LEN];
     ensure!(q.check(&x, &u.0, &v.0, &pads).is_err());
