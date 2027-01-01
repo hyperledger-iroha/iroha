@@ -169,7 +169,12 @@ fn the_blocks_the_chain_and_the_network_must_be_those_of_the_archive() {
     assert_eq!(tip(false, TAIRA_CHAIN_ID_V1, network, &hashes), Ok(0));
 
     let foreign = HashOf::from_untyped_unchecked(iroha_crypto::Hash::new([9]));
-    assert!(tip(false, "another chain", network, &hashes).is_err());
+    // A canonical but foreign ID must reach the archive comparison.
+    let refusal = tip(false, "another-chain", network, &hashes).unwrap_err();
+    assert!(
+        refusal.contains("the converted State does not end at the audited Taira block"),
+        "{refusal}"
+    );
     let other = NetworkId::from_genesis_hash(foreign);
     assert!(tip(false, TAIRA_CHAIN_ID_V1, other, &hashes).is_err());
     let short = &hashes[..hashes.len() - 1];
