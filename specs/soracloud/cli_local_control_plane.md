@@ -53,7 +53,7 @@ tell whether the resource exists:
 |---|---|
 | `service/config/status` | `CanManageSoracloud`, or a `config` or `release` grant for the service |
 | `service/secret/status` | `CanManageSoracloud`, or a `secret` or `release` grant for the service |
-| `agent/status`, `agent/mailbox/status`, `health/compliance/report` | `CanManageSoracloud` |
+| `agent/status`, `agent/mailbox/status`, `agent/autonomy/status`, `health/compliance/report` | `CanManageSoracloud` |
 
 `GET /v1/soracloud/status` stays open to every signed account. For an account
 without `CanManageSoracloud` it leaves out the parts that would bypass these

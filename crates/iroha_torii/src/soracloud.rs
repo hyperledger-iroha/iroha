@@ -8445,6 +8445,7 @@ pub async fn handle_agent_autonomy_status(
     State(app): State<SharedAppState>,
     headers: HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    axum::Extension(caller): axum::Extension<crate::app_auth::VerifiedCanonicalRequest>,
     NoritoQuery(query): NoritoQuery<AgentAutonomyStatusQuery>,
 ) -> Response {
     let remote_ip = remote.ip();
@@ -8456,6 +8457,9 @@ pub async fn handle_agent_autonomy_status(
     )
     .await
     {
+        return err.into_response();
+    }
+    if let Err(err) = require_soracloud_manager(&app, &caller, "agent autonomy runs") {
         return err.into_response();
     }
     match authoritative_agent_autonomy_status_response(&app, &query.apartment_name) {

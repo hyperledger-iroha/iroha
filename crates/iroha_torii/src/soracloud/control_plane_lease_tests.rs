@@ -338,16 +338,17 @@ fn service_secrets_need_a_manager_or_a_grant_for_that_service() {
 }
 
 #[tokio::test]
-async fn only_a_soracloud_manager_reads_mailboxes_apartments_health_and_secrets() {
+async fn only_a_soracloud_manager_reads_agents_health_and_secrets() {
     let remote = axum::extract::ConnectInfo(std::net::SocketAddr::from(([198, 51, 100, 20], 0)));
     // Nothing is deployed. A manager learns that a named resource is absent, and any other
     // signed account gets the same refusal as for one that exists.
     for (manages, expected) in [
-        (false, [StatusCode::FORBIDDEN; 4]),
+        (false, [StatusCode::FORBIDDEN; 5]),
         (
             true,
             [
                 StatusCode::OK,
+                StatusCode::NOT_FOUND,
                 StatusCode::NOT_FOUND,
                 StatusCode::OK,
                 StatusCode::NOT_FOUND,
@@ -373,6 +374,16 @@ async fn only_a_soracloud_manager_reads_mailboxes_apartments_health_and_secrets(
             }),
         )
         .await;
+        let autonomy = handle_agent_autonomy_status(
+            State(app.clone()),
+            HeaderMap::new(),
+            remote,
+            caller.clone(),
+            NoritoQuery(AgentAutonomyStatusQuery {
+                apartment_name: "ops_agent".to_owned(),
+            }),
+        )
+        .await;
         let health = handle_health_compliance_report(
             State(app.clone()),
             HeaderMap::new(),
@@ -393,7 +404,7 @@ async fn only_a_soracloud_manager_reads_mailboxes_apartments_health_and_secrets(
         )
         .await;
         assert_eq!(
-            [&apartments, &mailbox, &health, &secrets].map(|response| response.status()),
+            [&apartments, &mailbox, &autonomy, &health, &secrets].map(|response| response.status()),
             expected,
             "manages Soracloud: {manages}"
         );
