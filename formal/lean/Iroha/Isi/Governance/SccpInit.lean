@@ -39,7 +39,7 @@ def foundedBy (selection : Nat) : List (Option Nat) → Option Bool
   | none :: _ => none
   | some s :: rest => if selection = s then some true else foundedBy selection rest
 
-/-- `is_sccp_foundation` compares the installed selection with the four compiled recipes. -/
+/-- `is_sccp_foundation` compares the installed selection with the five compiled recipes. -/
 def founded (c : EscrowContext) : Option Bool := foundedBy c.selection c.foundations
 
 theorem foundedBy_compiled (selection : Nat) (ids : List Nat) :

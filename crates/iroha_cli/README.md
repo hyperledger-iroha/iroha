@@ -381,6 +381,13 @@ operation and one prepare, retained-envelope submit, or read-only recovery
 action; it is not a one-shot operator command. Keep onboarding tokens and all
 signing inputs in owner-only runtime files outside the repository.
 
+`iroha taira verify-public --network-id <signed-genesis-id> --public-root <origin>`
+checks an installed release. It writes paid transactions from new test accounts and
+prints a JSON receipt only after all ordinary signing algorithms, token issuance
+and transfer, SCCP registration and contract execution pass. It accepts no
+client credentials. Repeating the exercise creates new on-chain resources and
+spends another faucet allocation. The temporary account keys are discarded.
+
 On a freshly generated Taira network, `iroha taira seat-parliament` adds the
 [Taira voting and runtime notice parameters](../../configs/soranexus/taira/README.md#thirty-minute-parliament-voting-on-public-taira)
 to the unsigned genesis manifest before re-signing. Each jury and each

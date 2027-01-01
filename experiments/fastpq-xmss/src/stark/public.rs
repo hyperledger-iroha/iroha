@@ -1,11 +1,11 @@
 //! Bind the ordered Commit votes and their shared XMSS authentication paths
 //! to one public Merkle root, using only the independently supplied schedule.
 
-use iroha_sumeragi::types::quorum;
+use crate::quorum;
 use lean_xmss::{LOG_LIFETIME, LeanXmssPublicKey as Key, MESSAGE_LEN, Message, PUB_KEY_SIZE};
 use primitives::hash::{Hash, OUT_LEN, hash_many};
 
-use crate::fixture::Batch;
+use crate::schedule::Batch;
 
 const LEAF_BYTES: usize =
     2 + PUB_KEY_SIZE + MESSAGE_LEN + 3 * size_of::<u32>() + 2 * size_of::<[u16; 4]>();

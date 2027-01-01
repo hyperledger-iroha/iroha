@@ -12,8 +12,8 @@
 //!   account whose key it discards (core moves citizenship bonds itself), generates the citizen
 //!   keys as owner-only runtime secrets, and appends the escrow and each citizen's account, bond
 //!   plus fee float, and `RegisterCitizen` to the unsigned genesis manifest in batches that
-//!   fit the bootstrap quantity limit. On request it also founds the network with referenda that
-//!   citizens create (`--citizen-referenda`) and with a court for marketplace escrow disputes
+//!   fit the bootstrap quantity limit. Every new network selects public referenda and paid
+//!   SCCP token registration. On request it seats a court for marketplace escrow disputes
 //!   (`--escrow-court-public-key`), and names the governor of one FHE check policy
 //!   (`--fhe-governor-public-key`). Re-signing the manifest stays with `kagami genesis sign`;
 //! - the genesis citizen census that `iroha taira public-reset prepare-public-inputs` uses to
@@ -77,9 +77,9 @@ pub const FHE_CHECK_SERVICE: &str = "taira_fhe_check";
 pub const FHE_CHECK_POLICY: &str = "taira_bfv_exact_lift";
 /// Upper bound on genesis citizens rendered by one seating run.
 const MAX_GENESIS_CITIZENS: u32 = 256;
-// A citizen's mint and bond transfer share one execution entry. Keep the
-// complete registration together under the policy in effect at height one.
-const CITIZENS_PER_TRANSACTION: usize =
+/// A citizen's mint and bond transfer share one execution entry. Keep the
+/// complete registration together under the policy in effect at height one.
+pub(crate) const CITIZENS_PER_TRANSACTION: usize =
     iroha_data_model::parameter::FastpqSourcePolicyV1::bootstrap()
         .intrinsic
         .max_deltas as usize
@@ -880,33 +880,40 @@ pub fn require_seated_genesis<'a>(
     Ok(census)
 }
 
-/// Whether a genesis with these parameters founds citizen referenda, alone or with SCCP. This
-/// asks for every recipe that contains them, also one that a seating no longer selects.
-fn founds_citizen_referenda(parameters: &Parameters) -> Result<bool> {
-    use iroha_core::runtime::catalog;
-    Ok([
-        catalog::citizen_referenda_genesis_parameter_v1()?,
-        catalog::sccp_citizen_referenda_genesis_parameter_v1()?,
-        catalog::sccp_solana_citizen_referenda_genesis_parameter_v1()?,
-    ]
-    .iter()
-    .any(|recipe| parameters.custom().contains_key(recipe.id())))
-}
-
-/// Refuse a genesis that founds citizen referenda under a profile their voters cannot use.
-///
-/// The three accounts and the voting asset have to be right in genesis. Citizens cannot repair
-/// them, and a creation would fail or a stake would be lost while reads still offer the action.
-/// Other networks keep their profile as it is.
-///
-/// # Errors
-/// Lists every failed requirement.
-fn require_referendum_founding(
+/// Check the effective signing inputs of a fresh Taira network. Keep this out
+/// of replay and retained ledger updates, where the original selection governs.
+fn require_public_founding(
     profile: &SeatingProfile,
     manifest: &iroha_genesis::RawGenesisTransaction,
 ) -> Result<()> {
-    if !founds_citizen_referenda(&manifest.effective_parameters()?)? {
-        return Ok(());
+    let parameters = manifest.effective_parameters()?;
+    let expected = iroha_core::runtime::catalog::taira_genesis_parameter_v1()?;
+    if parameters.custom().get(expected.id()) != Some(&expected)
+        || other_founding_recipe(&parameters, &expected).is_some()
+    {
+        return Err(eyre!(
+            "fresh Taira requires exactly the signed {} selection",
+            expected.id()
+        ));
+    }
+    if manifest.crypto_admission_policy()
+        != &iroha_deploy::sora_network::public_nexus_crypto_policy()
+    {
+        return Err(eyre!(
+            "fresh Taira requires the public Nexus crypto admission policy"
+        ));
+    }
+    let mut initializers = manifest
+        .instructions()
+        .filter_map(|instruction| instruction.as_any().downcast_ref::<InitializeSccpV1>());
+    if !initializers
+        .next()
+        .is_some_and(|init| init.parameters.enabled)
+        || initializers.next().is_some()
+    {
+        return Err(eyre!(
+            "fresh Taira requires exactly one enabled SCCP initializer"
+        ));
     }
     let mut failed = profile
         .referendum_requirements()
@@ -954,7 +961,7 @@ fn require_referendum_founding(
         Ok(())
     } else {
         Err(eyre!(
-            "refusing a Taira network whose citizens cannot use the referenda that its genesis selects (`iroha taira seat-parliament --citizen-referenda` prepares them): {}",
+            "refusing a Taira network whose citizens cannot use the referenda that its genesis selects (`iroha taira seat-parliament` prepares them): {}",
             failed.join("; ")
         ))
     }
@@ -1026,7 +1033,7 @@ pub fn require_seated_localnet(
 ) -> Result<GenesisCitizenCensus> {
     let profile = localnet_seating_profile(localnet_dir)?;
     let census = require_seated_genesis(&profile, manifest.instructions())?;
-    require_referendum_founding(&profile, manifest)?;
+    require_public_founding(&profile, manifest)?;
     Ok(census)
 }
 
@@ -1281,36 +1288,16 @@ pub fn sccp_genesis_instruction(reset_nonce: [u8; 32]) -> Result<InstructionBox>
     .into())
 }
 
-/// The founding runtime selection of a network with or without an SCCP operator and citizen
-/// referenda. A genesis can sign only one recipe, so the combination has its own.
-fn founding_selection(operator: bool, referenda: bool) -> Result<Option<CustomParameter>> {
-    use iroha_core::runtime::catalog;
-    Ok(match (operator, referenda) {
-        (false, false) => None,
-        (true, false) => Some(catalog::sccp_solana_genesis_parameter_v1()?),
-        (false, true) => Some(catalog::citizen_referenda_genesis_parameter_v1()?),
-        (true, true) => Some(catalog::sccp_solana_citizen_referenda_genesis_parameter_v1()?),
-    })
-}
-
-/// Another founding recipe than `selected` that the generated genesis already signs.
-fn other_founding_recipe(
-    parameters: &Parameters,
+/// Check all reserved recipe names, including child and unknown markers. Keep
+/// catalog ownership in Core so each new recipe is covered automatically.
+fn other_founding_recipe<'a>(
+    parameters: &'a Parameters,
     selected: &CustomParameter,
-) -> Result<Option<CustomParameter>> {
-    use iroha_core::runtime::catalog;
-    Ok([
-        catalog::private_swap_genesis_parameter_v1()?,
-        catalog::sorafs_reliability_genesis_parameter_v1()?,
-        catalog::sccp_genesis_parameter_v1()?,
-        catalog::citizen_referenda_genesis_parameter_v1()?,
-        catalog::sccp_citizen_referenda_genesis_parameter_v1()?,
-        catalog::sccp_solana_genesis_parameter_v1()?,
-        catalog::sccp_solana_citizen_referenda_genesis_parameter_v1()?,
-        catalog::npos_election_genesis_parameter_v1()?,
-    ]
-    .into_iter()
-    .find(|recipe| recipe.id() != selected.id() && parameters.custom().contains_key(recipe.id())))
+) -> Option<&'a CustomParameter> {
+    parameters.custom().values().find(|parameter| {
+        parameter.id() != selected.id()
+            && iroha_core::runtime::catalog::has_foundation_form(parameter.id())
+    })
 }
 
 /// Kagami generates a generic Nexus network. Apply the Taira voting and ordinary runtime
@@ -1357,17 +1344,12 @@ fn parliament_parameters(cadence_ms: u64) -> Result<[CustomParameter; 3]> {
     ])
 }
 
-/// Install Parliament timing even when neither an operator nor citizen referenda are
-/// requested. The manifest normalizer emits their signed `SetParameter` instructions
-/// alongside any requested founding runtime selection.
-///
-/// The operator cannot select a runtime itself. Without the founding selection, a network
-/// whose citizens cannot yet vote could never activate a route it registered.
+/// Sign the same public Taira selection and Parliament timing whether or not
+/// an operator is appointed. Only a separate parameter grants route authority.
 fn seat_genesis_parameters(
     manifest: &iroha_genesis::RawGenesisTransaction,
     document: &mut Value,
     requested: Option<AccountId>,
-    referenda: bool,
 ) -> Result<Option<AccountId>> {
     let mut parameters = manifest.effective_parameters()?;
     let current = parameters
@@ -1381,10 +1363,8 @@ fn seat_genesis_parameters(
         return Err(eyre!("genesis already selects a different SCCP operator"));
     }
     let operator = current.or(requested);
-    let selection = founding_selection(operator.is_some(), referenda)?;
-    if let Some(selected) = &selection
-        && let Some(other) = other_founding_recipe(&parameters, selected)?
-    {
+    let selected = iroha_core::runtime::catalog::taira_genesis_parameter_v1()?;
+    if let Some(other) = other_founding_recipe(&parameters, &selected) {
         return Err(eyre!(
             "genesis already selects {}, but this seating needs {} and a genesis can sign only one founding recipe; generate the network again without it",
             other.id(),
@@ -1397,7 +1377,7 @@ fn seat_genesis_parameters(
         .map(sccp_operator::custom_parameter)
         .transpose()?
         .into_iter()
-        .chain(selection)
+        .chain([selected])
         .chain(parliament_parameters(
             parameters.sumeragi().block_cadence_ms().get(),
         )?)
@@ -1545,7 +1525,10 @@ pub struct CitizenManifestV1 {
     pub(crate) citizens: Vec<CitizenEntryV1>,
 }
 
-/// Seat the SORA Parliament in a freshly generated Kagami Taira network.
+/// Seat the SORA Parliament and select public Taira in a freshly generated network.
+/// The signed selection includes citizen referenda and permissionless SCCP token
+/// registration. The command gives all validators the same voting rules and
+/// registers fresh ballot escrow and slash receiver accounts with discarded keys.
 #[derive(clap::Args, Debug)]
 pub struct SeatParliament {
     /// Freshly generated, not yet deployed Kagami Taira network (owner-only directory).
@@ -1568,13 +1551,6 @@ pub struct SeatParliament {
     /// omitted. New networks have no operator by default.
     #[arg(long, value_name = "PUBLIC_KEY", value_parser = parse_public_key)]
     pub sccp_operator_public_key: Option<iroha_crypto::PublicKey>,
-    /// Found the network with public referenda that its citizens create and vote in. Selects the
-    /// founding recipe with citizen referenda (with SCCP too when the network has an SCCP
-    /// operator), copies the canonical voting rules into every validator config, and points
-    /// `gov.bond_escrow_account` and `gov.slash_receiver_account` at fresh accounts whose keys
-    /// are discarded. Off unless given.
-    #[arg(long)]
-    pub citizen_referenda: bool,
     /// Grant `CanResolveEscrowDispute` to the account of this public key, which then rules on
     /// disputed marketplace escrows. Only a holder can grant the permission to others, so a
     /// network founded without one has no court. Genesis registers the account, unfunded, if it
@@ -1733,15 +1709,10 @@ impl SeatParliament {
         // drain them. Kagami's default escrow is the published sample governance key.
         let escrow = keyless_account("citizenship escrow")?;
         // Ballot stakes need the same protection once citizens can vote.
-        let ballot_custody = self
-            .citizen_referenda
-            .then(|| -> Result<BallotCustody> {
-                Ok([
-                    (BALLOT_ESCROW_KEY, keyless_account("ballot escrow")?),
-                    (SLASH_RECEIVER_KEY, keyless_account("slash receiver")?),
-                ])
-            })
-            .transpose()?;
+        let ballot_custody = [
+            (BALLOT_ESCROW_KEY, keyless_account("ballot escrow")?),
+            (SLASH_RECEIVER_KEY, keyless_account("slash receiver")?),
+        ];
         let mut rendered = Vec::new();
         let mut profile: Option<SeatingProfile> = None;
         for path in peer_configs(&self.localnet_dir)? {
@@ -1751,9 +1722,7 @@ impl SeatParliament {
                 .wrap_err_with(|| format!("validator config `{}`", path.display()))?;
             apply_seating_keys(&mut config, &canonical)?;
             set_citizenship_escrow(&mut config, &escrow)?;
-            if let Some(custody) = &ballot_custody {
-                apply_referendum_profile(&mut config, &canonical, custody)?;
-            }
+            apply_referendum_profile(&mut config, &canonical, &ballot_custody)?;
             let seated = SeatingProfile::from_config(&config)?;
             if profile.as_ref().is_some_and(|shared| *shared != seated) {
                 return Err(eyre!(
@@ -1824,7 +1793,6 @@ impl SeatParliament {
             self.sccp_operator_public_key
                 .as_ref()
                 .map(|key| AccountId::new(key.clone())),
-            self.citizen_referenda,
         )?;
         let new_operator = sccp_operator
             .as_ref()
@@ -1875,7 +1843,7 @@ impl SeatParliament {
             }
             if index == 0 {
                 instructions.extend(civic_genesis_instructions(
-                    ballot_custody.as_ref(),
+                    Some(&ballot_custody),
                     escrow_court.as_ref(),
                     fhe_governor.as_ref(),
                     |account| {
@@ -1900,7 +1868,7 @@ impl SeatParliament {
         let reparsed: iroha_genesis::RawGenesisTransaction = json::from_str(&genesis_json)
             .wrap_err("seated genesis manifest does not round-trip")?;
         require_seated_genesis(&profile, reparsed.instructions())?;
-        require_referendum_founding(&profile, &reparsed)?;
+        require_public_founding(&profile, &reparsed)?;
         // Count the actual signing inputs, including generated metadata and SCCP,
         // before publishing any citizen keys or replacing the original files.
         reparsed
@@ -2006,23 +1974,21 @@ impl SeatParliament {
             "sccp_proposer".into(),
             sccp_proposer.map_or(Value::Null, |proposer| Value::from(proposer.to_string())),
         );
-        let has_operator = sccp_operator.is_some();
         report.insert(
             "sccp_operator".into(),
             sccp_operator.map_or(Value::Null, |operator| Value::from(operator.to_string())),
         );
-        // Facts of the optional features. The citizen manifest keeps its fixed fields.
-        if let Some(custody) = &ballot_custody {
-            for (key, account) in custody {
-                report.insert((*key).into(), Value::from(account.to_string()));
-            }
-            if let Some(selection) = founding_selection(has_operator, true)? {
-                report.insert(
-                    "founding_recipe".into(),
-                    Value::from(selection.id().to_string()),
-                );
-            }
+        for (key, account) in &ballot_custody {
+            report.insert((*key).into(), Value::from(account.to_string()));
         }
+        report.insert(
+            "founding_recipe".into(),
+            Value::from(
+                iroha_core::runtime::catalog::taira_genesis_parameter_v1()?
+                    .id()
+                    .to_string(),
+            ),
+        );
         if let Some(court) = &escrow_court {
             report.insert("escrow_court".into(), Value::from(court.to_string()));
         }

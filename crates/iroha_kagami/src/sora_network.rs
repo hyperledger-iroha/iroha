@@ -188,8 +188,8 @@ pub struct Args {
     /// Leave unset to use the one-second default cadence.
     #[arg(long, value_name = "MILLISECONDS", value_parser = clap::value_parser!(u64).range(1..))]
     block_cadence_ms: Option<u64>,
-    /// Found the network on one compiled runtime addition instead of the plain baseline.
-    /// Inrou guests run on the plain baseline.
+    /// Select a compiled runtime foundation for a custom network. Taira selects its
+    /// public foundation automatically. Inrou guests run on the plain baseline.
     #[arg(long, value_enum, value_name = "FOUNDATION")]
     runtime_foundation: Option<NetworkFoundation>,
 }

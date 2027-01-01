@@ -3,18 +3,21 @@
 //! coordinates bind the column. Both parties derive the same fold order.
 
 use fastpq_xmss_kernel::{Transcript, VerifierError, WiringClaims};
+#[cfg(feature = "prover")]
 use fiat_shamir_prover::ProverState;
+#[cfg(feature = "prover")]
 use keccak_gkr::{OutputClaim, Shape};
+#[cfg(feature = "prover")]
 use primitives::{
     bits::bit_transpose_64bytes,
     multilinear::{eq_table_serial, interp},
 };
+#[cfg(feature = "prover")]
 use rayon::prelude::*;
 
-use super::{
-    Circuit, DEPTH, F, LOCAL, Layout, STRIDE, State, byte_dot, circuit::BITS, decode, domains,
-    encode, offset,
-};
+use super::{Circuit, F, LOCAL, Layout, STRIDE, decode, domains, encode, offset};
+#[cfg(feature = "prover")]
+use super::{DEPTH, State, byte_dot, circuit::BITS};
 
 /// Balance the dimensions on small traces. At most 512 columns keep the
 /// expanded bit matrices bounded. Every domain spans whole columns.
@@ -22,6 +25,7 @@ fn column_log(log_n: usize) -> usize {
     (log_n / 2).min(STRIDE.ilog2() as usize)
 }
 
+#[cfg(feature = "prover")]
 fn subset(weights: &[F]) -> [F; 256] {
     let mut table = [F::ZERO; 256];
     for mask in 1..1usize << weights.len() {
@@ -33,6 +37,7 @@ fn subset(weights: &[F]) -> [F; 256] {
 /// Evaluate every slot bit at the vote point. Eight votes at a time are
 /// transposed, then a subset lookup accumulates their field weights. This
 /// uses the pinned SIMD kernels where available and a portable fallback.
+#[cfg(feature = "prover")]
 fn at_blocks(states: &[State], eq: &[F], padding: State, columns: usize) -> Vec<F> {
     let count = eq.len();
     // Only committed columns have a Keccak image. The omitted suffix
@@ -94,6 +99,7 @@ fn dot(a: &[F], b: &[F]) -> F {
 /// Each round pairs consecutive groups of `stride` elements. Within
 /// columns the groups are two halves. Across columns they are adjacent
 /// 1,600-bit rows, so a domain collapses before it mixes with its neighbor.
+#[cfg(feature = "prover")]
 fn coefficients(weights: &[F], bits: &[F], stride: usize) -> [F; 2] {
     let mut g = [F::ZERO; 2];
     for (w, values) in weights
@@ -110,6 +116,7 @@ fn coefficients(weights: &[F], bits: &[F], stride: usize) -> [F; 2] {
     g
 }
 
+#[cfg(feature = "prover")]
 fn bind(v: &mut Vec<F>, r: F, stride: usize) {
     for row in 0..v.len() / (2 * stride) {
         let src = row * 2 * stride;
@@ -124,6 +131,7 @@ fn bind(v: &mut Vec<F>, r: F, stride: usize) {
 /// The two polynomials are the rank weight (zero outside the overlap)
 /// and the row's bit coefficients dotted with X and Y at h*B + t.
 /// The latter must cover the entire column, including both neighbors.
+#[cfg(feature = "prover")]
 struct Fragment {
     row: usize,
     column: usize,
@@ -131,6 +139,7 @@ struct Fragment {
     values: Vec<F>,
 }
 
+#[cfg(feature = "prover")]
 fn fragments(
     layout: &Layout,
     votes: &[F],
@@ -174,6 +183,7 @@ fn fragments(
         .collect()
 }
 
+#[cfg(feature = "prover")]
 pub(super) fn prove(
     ps: &mut ProverState,
     circuit: &Circuit,

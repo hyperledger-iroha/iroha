@@ -1,9 +1,11 @@
 //! Compile the per-vote wiring into linear projections of actual Keccak
 //! bits followed by a degree-ten polynomial. Every vote uses this map.
 
+#[cfg(feature = "prover")]
+use super::State;
 use super::{
     super::{ADDERS, CARRIES},
-    LOCAL, State,
+    LOCAL,
 };
 use fastpq_prover::{XmssGate, XmssRelation};
 use primitives::{
@@ -214,6 +216,7 @@ impl Circuit {
     }
 
     /// Missing logical rows project to zero on both sides of the opening.
+    #[cfg(feature = "prover")]
     pub(super) fn project(&self, states: [&[State]; 2]) -> Vec<F> {
         let mut p = vec![F::ZERO; self.width];
         for (i, v) in p[..LINEAR].iter_mut().enumerate() {

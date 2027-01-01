@@ -32,6 +32,7 @@ fn generated_staking_policy_is_authored_once_with_selected_custody_and_liability
             }
         );
         let raw = generate_raw_genesis(
+            None,
             &public_key,
             SumeragiConsensusMode::Npos,
             "explicit-localnet-staking",
@@ -61,6 +62,7 @@ fn parameter_overrides_preserve_original_staking_and_fee_authority() {
         SumeragiConsensusMode::Npos,
     ] {
         let original = generate_raw_genesis(
+            None,
             &public_key,
             mode,
             "parameter-delta-authority",
@@ -128,6 +130,7 @@ fn parent_admission_is_enabled_for_taira_and_disposable_global_roots() {
         let _guard =
             known_chain_discriminant_for_chain_id(chain_id).map(ChainDiscriminantGuard::enter);
         let original = generate_raw_genesis(
+            Some(SoraProfile::Nexus),
             &genesis_public_key,
             SumeragiConsensusMode::Npos,
             chain_id,
@@ -170,6 +173,7 @@ fn private_root_cannot_admit_descendants() {
     let policy_id = PrivateDataspaceAdmissionPolicy::parameter_id();
     let chain_id = "disposable-parent-localnet";
     let original = generate_raw_genesis(
+        None,
         &genesis_public_key,
         SumeragiConsensusMode::Permissioned,
         chain_id,
@@ -224,6 +228,7 @@ fn localnet_signed_topology_establishes_exact_bls_generation_zero() {
     let (public, private) = generate_genesis_key_pair(Some(seed), GENESIS_SEED).unwrap();
     let key_pair = KeyPair::from_private_key(private.0).unwrap();
     let raw = generate_raw_genesis(
+        None,
         &public,
         SumeragiConsensusMode::Permissioned,
         "generation-fixture",
@@ -638,6 +643,18 @@ fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
         .expect("temporary Taira directory");
     let opts = canonical_taira_options(temp.path(), "taira-runtime-signer-fixture");
     let mut output = BufWriter::new(Vec::new());
+    let reduced = iroha_core::runtime::catalog::sccp_genesis_parameter_v1().unwrap();
+    let error = generate_network_with_faucet(
+        &opts,
+        &mut output,
+        Some(PUBLIC_TAIRA_CHAIN_ID),
+        None,
+        FaucetSigner::NetworkDefault,
+        Some(reduced),
+        None,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("Omit --runtime-foundation"));
     generate_network_with_chain(&opts, &mut output, Some(PUBLIC_TAIRA_CHAIN_ID), None)
         .expect("generate canonical Taira localnet");
     for index in 0..4 {
@@ -702,6 +719,19 @@ fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
     assert_ne!(client_key.public_key(), http_key.public_key());
     let manifest = RawGenesisTransaction::from_path(temp.path().join("genesis.json"))
         .expect("parse generated Taira genesis");
+    let public = iroha_core::runtime::catalog::taira_genesis_parameter_v1().unwrap();
+    assert_eq!(
+        manifest
+            .effective_parameters()
+            .unwrap()
+            .custom()
+            .get(public.id()),
+        Some(&public)
+    );
+    assert_eq!(
+        manifest.crypto_admission_policy(),
+        &public_nexus_crypto_policy()
+    );
     // The fresh catalog defines exactly the assets that SCCP routes lock, XOR and KUSD, each with
     // its public alias. No participant asset exists, and every genesis domain stays in `universal`.
     let definitions = manifest
@@ -1367,6 +1397,7 @@ fn localnet_genesis_for_opts_and_client(
         .expect("test localnet genesis key generation should succeed");
     let genesis_account_id = AccountId::new(genesis_public_key.clone());
     let mut genesis = generate_raw_genesis(
+        Some(opts.sora_profile),
         &genesis_public_key,
         SumeragiConsensusMode::Npos,
         DEFAULT_CHAIN_ID,
@@ -2752,5 +2783,38 @@ fn localnet_npos_election_ceiling_matches_generated_committee() {
         assert!(iroha_model_base::topology::is_valid_committee_size(
             usize::try_from(npos.max_validators()).expect("bounded committee")
         ));
+    }
+}
+
+#[test]
+fn public_nexus_genesis_matches_every_registered_signer_and_public_template() {
+    let key = REAL_GENESIS_ACCOUNT_KEYPAIR.public_key();
+    let profile = Some(SoraProfile::Nexus);
+    let raw = generate_raw_genesis(
+        profile,
+        key,
+        SumeragiConsensusMode::Npos,
+        PUBLIC_TAIRA_CHAIN_ID,
+        localnet_staking_policy(key, profile, true).unwrap(),
+    )
+    .unwrap();
+    let policy = raw.crypto_admission_policy();
+    assert_eq!(policy, &public_nexus_crypto_policy());
+    assert_eq!(policy.allowed_algorithms(), Algorithm::ALL);
+    let expected = norito::json::to_value(policy).unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for path in [
+        "defaults/nexus/genesis.template.json",
+        "defaults/kagami/iroha3-nexus/genesis.template.json",
+        "configs/soranexus/nexus/genesis.template.json",
+        "configs/soranexus/taira/genesis.template.json",
+    ] {
+        let template: norito::json::Value =
+            norito::json::from_slice(&std::fs::read(root.join(path)).unwrap()).unwrap();
+        assert_eq!(
+            template.get("crypto_admission_policy"),
+            Some(&expected),
+            "{path}"
+        );
     }
 }

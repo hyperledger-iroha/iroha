@@ -528,7 +528,7 @@ fn signed_local_time_ironwood_rejects_a_nonlocal_chain_before_publication() {
 }
 
 /// The unrestricted universal foundations, by the marker each release tool signs.
-fn markers() -> [CustomParameter; 10] {
+fn markers() -> [CustomParameter; 11] {
     [
         crate::runtime::catalog::private_swap_genesis_parameter_v1().unwrap(),
         crate::runtime::catalog::sccp_genesis_parameter_v1().unwrap(),
@@ -537,6 +537,7 @@ fn markers() -> [CustomParameter; 10] {
         crate::runtime::catalog::sccp_citizen_referenda_genesis_parameter_v1().unwrap(),
         crate::runtime::catalog::sccp_solana_genesis_parameter_v1().unwrap(),
         crate::runtime::catalog::sccp_solana_citizen_referenda_genesis_parameter_v1().unwrap(),
+        crate::runtime::catalog::taira_genesis_parameter_v1().unwrap(),
         crate::runtime::catalog::npos_election_genesis_parameter_v1().unwrap(),
         crate::runtime::commission_only_genesis_parameter().unwrap(),
         crate::runtime::catalog::axt_source_receipts_genesis_parameter_v1().unwrap(),

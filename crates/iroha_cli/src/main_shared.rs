@@ -1695,6 +1695,11 @@ fn run(raw_args: &[std::ffi::OsString]) -> ReportResult<std::process::ExitCode, 
         return map_command_result(sign.run(&mut io::stdout()))
             .map(|()| std::process::ExitCode::SUCCESS);
     }
+    if let Command::Taira(taira::Command::VerifyPublic(check)) = &args.command {
+        reject_irrelevant_local_tool_globals(&args, "taira verify-public")?;
+        return map_command_result(check.run(io::stdout()))
+            .map(|()| std::process::ExitCode::SUCCESS);
+    }
     if let Command::Taira(taira::Command::Doctor(doctor)) = &args.command {
         reject_irrelevant_taira_doctor_globals(&args)?;
         return map_command_result(

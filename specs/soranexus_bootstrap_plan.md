@@ -22,6 +22,7 @@ summary: Operational plan for bringing the core Nexus validator cluster online b
 - Maintain separate genesis files, governance keys, and infrastructure footprints for each environment. Taira acts as the proving ground for all SoraFS/SoraNet rollouts before promotion to Nexus.
 - Operator-owned release pipelines should deploy to Taira first, execute automated smoke tests, and require manual promotion to Nexus once checks pass. This repository ships the durable `iroha taira public-reset` coordinator for authorized reset mutations; ordinary public-node joining remains a separate signed-bootstrap workflow.
 - Reference configuration bundles live under `configs/soranexus/nexus/` (mainnet) and `configs/soranexus/taira/` (testnet). Both contain `config.toml` and a non-signable `genesis.template.json`; Taira also retains `configs/soranexus/taira/sorafs_admission/`. Complete genesis manifests and Minamoto admission material remain operator-owned.
+- For fresh public networks, the Nexus and Taira templates use the [public Nexus account policy](../crates/iroha_deploy/src/sora_network.rs) with every signature algorithm in `Algorithm::ALL`. Consensus keys retain their separate BLS policy. Existing networks use the policy committed on chain.
 
 ## Step 1 – Configuration Review
 1. Audit existing documentation:

@@ -106,6 +106,24 @@ const SCCP_SOLANA_CITIZEN_REFERENDA: Recipe = Recipe {
     ],
 };
 
+/// The public Taira selection. Bridge governance roles are separate genesis parameters.
+const TAIRA_PUBLIC: Recipe = Recipe {
+    name: "runtime_taira_public_foundation_v1",
+    modules: &[
+        additions::SCCP_RISK.module,
+        SECOND_TON_TESTNET_VERIFIER,
+        SOLANA_VERIFIER,
+        additions::CITIZEN_REFERENDA.module,
+        additions::SCCP_TOKEN_REGISTRATION.module,
+    ],
+    owners: &[
+        additions::SCCP_RISK.instructions[0],
+        SOLANA_VERIFIER,
+        additions::CITIZEN_REFERENDA.instructions[0],
+        additions::SCCP_TOKEN_REGISTRATION.instructions[0],
+    ],
+};
+
 /// Use nomination-weighted elections from the first draw on a newly founded root.
 const NPOS_ELECTION: Recipe = Recipe {
     name: "runtime_npos_election_foundation_v1",
@@ -147,7 +165,7 @@ const LOCAL_TIME_IRONWOOD: Recipe = Recipe {
 };
 
 /// Every foundation of this release.
-const RECIPES: [Recipe; 11] = [
+const RECIPES: [Recipe; 12] = [
     PRIVATE_SWAP,
     SCCP,
     SCCP_SOLANA,
@@ -155,6 +173,7 @@ const RECIPES: [Recipe; 11] = [
     CITIZEN_REFERENDA,
     SCCP_CITIZEN_REFERENDA,
     SCCP_SOLANA_CITIZEN_REFERENDA,
+    TAIRA_PUBLIC,
     NPOS_ELECTION,
     STAKING_COMMISSION,
     AXT_SOURCE_RECEIPTS,
@@ -165,7 +184,7 @@ const RECIPES: [Recipe; 11] = [
 /// release publishes no such foundation. A genesis that signs one must be understood in full:
 /// as an ordinary parameter, a recipe from another release or with a spelling mistake would
 /// start the network on the default baseline without a word.
-pub(crate) fn has_foundation_form(id: &CustomParameterId) -> bool {
+pub fn has_foundation_form(id: &CustomParameterId) -> bool {
     id.name()
         .as_ref()
         .strip_prefix("runtime_")
@@ -396,6 +415,7 @@ impl ReleaseCatalog {
             &SCCP_CITIZEN_REFERENDA,
             &SCCP_SOLANA,
             &SCCP_SOLANA_CITIZEN_REFERENDA,
+            &TAIRA_PUBLIC,
         ] {
             if selection == &self.compiled_recipe(recipe)?.selection {
                 return Ok(true);
@@ -514,6 +534,16 @@ pub fn sccp_solana_citizen_referenda_genesis_parameter_v1() -> Result<CustomPara
     genesis_parameter(&SCCP_SOLANA_CITIZEN_REFERENDA)
 }
 
+/// Sign the public Taira selection into an original global genesis. It includes SCCP
+/// accounting, the TON and Solana verifiers, citizen referenda and paid permissionless
+/// SCCP token registration. A running root adopts additions through governance.
+///
+/// # Errors
+/// The release cannot compile the complete Taira selection.
+pub fn taira_genesis_parameter_v1() -> Result<CustomParameter, CatalogError> {
+    genesis_parameter(&TAIRA_PUBLIC)
+}
+
 /// Sign this parameter into an original global genesis to select nomination-weighted
 /// Phragmén elections. A running network requires a governed runtime change set.
 ///
@@ -595,7 +625,9 @@ mod tests {
                 "9d1e75a1e63b2a76cfa365d40ea1ff54734b1d7103974bad92db683c8d45e727",
             ),
         ];
-        assert_eq!(recipes.len() + 1, RECIPES.len());
+        // The local Ironwood and public Taira markers are checked against their
+        // respective independently reconstructed selections.
+        assert_eq!(recipes.len() + 2, RECIPES.len());
         let (marker, selection) = local_time_ironwood_genesis_v1().unwrap();
         let catalog = release_catalog().unwrap();
         let combined = catalog
@@ -620,6 +652,65 @@ mod tests {
         let pinned =
             recipes.map(|(_, name, selection)| (name.to_owned(), format!("\"{selection}\"")));
         assert_eq!(signed, pinned);
+    }
+
+    #[test]
+    fn public_taira_is_the_frozen_combined_selection_plus_paid_token_registration() {
+        let catalog = release_catalog().unwrap();
+        let prior = catalog
+            .compiled_recipe(&SCCP_SOLANA_CITIZEN_REFERENDA)
+            .unwrap();
+        let marker = taira_genesis_parameter_v1().unwrap();
+        assert_eq!(
+            marker.id().name().as_ref(),
+            "runtime_taira_public_foundation_v1"
+        );
+        let public = catalog.global_foundation(marker.id()).unwrap();
+        let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
+            iroha_crypto::Hash::prehashed([0; 32]),
+        ));
+        let tokens = additions::SCCP_TOKEN_REGISTRATION;
+        let adopted = catalog
+            .activation(
+                tokens.module,
+                &prior.selection,
+                &prior.definitions,
+                network,
+                2,
+                [0x51; 32],
+            )
+            .unwrap()
+            .apply(&prior.selection, &prior.definitions)
+            .unwrap();
+        assert_eq!(adopted.selection, public.selection);
+        let mut published = prior.definitions.clone();
+        published.extend(adopted.published);
+        assert_eq!(published, public.definitions);
+        assert_eq!(
+            marker.payload().get(),
+            &format!("\"{}\"", hex::encode(adopted.selection.id().unwrap().0))
+        );
+        let registration = public
+            .selection
+            .bindings
+            .iter()
+            .find(|binding| binding.wire_id == tokens.instructions[0])
+            .unwrap();
+        assert_eq!(
+            catalog.native_module(&registration.implementation),
+            Some(tokens.module)
+        );
+        assert_eq!(
+            public.implementations,
+            &prior.implementations | &BTreeSet::from([registration.implementation])
+        );
+        assert_eq!(
+            public.selection.installed_storage.len(),
+            prior.selection.installed_storage.len() + 1
+        );
+        assert!(catalog.is_sccp_foundation(&public.selection).unwrap());
+        assert!(crate::runtime::citizen_referenda_enabled(&public.selection).unwrap());
+        assert_eq!(catalog.unsupported(&public.selection), None);
     }
 
     #[test]

@@ -50,6 +50,8 @@ required-features = ["node"]
 workspace = true
 
 [features]
+# Auxiliary post-finality proof production. Never changes consensus validation.
+xmss-finality = ["dep:fastpq_xmss_receiver"]
 # The node surface is selected explicitly by shipping leaves. `runtime` keeps
 # the mandatory first-release native proof policy intact. Native STARK/FRI
 # verification is compiled into every build and has no feature.
@@ -206,6 +208,7 @@ iroha_executor_data_model = { workspace = true }
 ivm = { workspace = true }
 ivm_abi = { workspace = true }
 fastpq_prover = { path = "../fastpq_prover" }
+fastpq_xmss_receiver = { path = "../../experiments/fastpq-xmss/receiver", features = ["prover"], optional = true }
 fastpq_isi = { path = "../fastpq_isi" }
 mv = { workspace = true }
 concread = { workspace = true, features = ["ebr", "maps"] }

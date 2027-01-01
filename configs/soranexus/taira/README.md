@@ -57,6 +57,11 @@ observation and transfer records. It verifies all nine executables and checks
 replay on private ledger copies before stopping validators. Repeating an
 installed release verifies it. Compatible releases retain the existing chain.
 
+Every run includes [paid public Nexus verification](../../../docs/source/taira_release.md#public-nexus-verification).
+Fresh faucet-funded accounts exercise every signing algorithm, create, mint and
+transfer a token, register it with SCCP, deploy a contract and check its state.
+Use `iroha taira doctor` for read-only diagnostics.
+
 The controller generates a signed `full_inrou` genesis only for four verified
 vacant seats. A new genesis for an occupied network requires separate
 authorization and proof of full State preservation. The command installs
@@ -973,6 +978,15 @@ address as a JSON string. Core enacts that account's `iroha sccp governance
 propose` immediately (§4.14.8 of `specs/sccp.md`). The operator is fixed for
 the life of the network and visible in the `custom` map at `/v1/parameters`.
 Production genesis omits this parameter.
+
+The seating command selects `runtime_taira_public_foundation_v1` with or without
+an operator. The [signed recipe](../../../specs/live_runtime_upgrades.md#34-optional-signed-global-foundations)
+includes SCCP accounting, the TON and Solana verifiers, citizen referenda and
+[permissionless SCCP token registration](../../../specs/sccp.md#231-permissionless-token-registration).
+It creates fresh ballot escrow and slash receiver accounts, discards both keys
+and sets voting policy on each validator. Fresh public input preparation checks
+the signed recipe, public Nexus signature policy, enabled SCCP initializer and
+voting custody. Existing roots need governed changes for missing additions.
 
 A test network that must run encrypted FHE jobs can add
 `--fhe-governor-public-key`: genesis then grants that account

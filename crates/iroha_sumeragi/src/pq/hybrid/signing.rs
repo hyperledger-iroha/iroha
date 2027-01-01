@@ -1,4 +1,4 @@
-//! First-signing operations for the isolated paired candidate.
+//! Seat-bound operations for a paired validator.
 //! Callers retain the original reservation through either backend's refusal.
 
 use iroha_allocation::AllocationBudget;
@@ -78,6 +78,43 @@ impl<'a> HybridSigner<'a> {
             return Err(SigningError::Refused);
         }
         Ok((bls, pq))
+    }
+
+    /// Attach ML-DSA to the reducer's own Commit. The local safety owner supplies its
+    /// current durable record, never a record supplied by the requesting peer. Require
+    /// both halves of the exact Prepare lock before entering the signing backend.
+    /// No additional classical signing operation is issued here.
+    ///
+    /// # Errors
+    /// Reject a different seat, context, view, decision, expired lock, invalid
+    /// Prepare certificate, invalid local vote or a refusal from the signing backend.
+    pub fn pair_commit(
+        &self,
+        saved: &crate::safety::SafetyRecord,
+        prepare_signatures: &crate::pq::PqSignatures,
+        vote: &crate::message::Vote,
+    ) -> Result<PqSignature, SigningError> {
+        let invalid = SigningError::InvalidInput;
+        let lock = saved.lock.as_ref().ok_or(SigningError::InvalidInput)?;
+        if !self.matches(saved.instance, saved.epoch, saved.height)
+            || saved.key != *self.bls.public_key()
+            || saved.check_consistency().is_err()
+            || saved.timeout_view().is_some_and(|v| v >= lock.view)
+            || saved.resume_view() != lock.view
+            || lock.kind != VoteKind::Prepare
+            || vote.kind != VoteKind::Commit
+            || vote.signer != self.seat
+            || !self.matches(vote.instance, vote.epoch, vote.height)
+            || vote.view != lock.view
+            || vote.value() != lock.value()
+        {
+            return Err(invalid);
+        }
+        self.verifier
+            .verify_qc(lock, prepare_signatures)
+            .map_err(|_| SigningError::InvalidInput)?;
+        let (_, signature) = self.finish(&vote.preimage(), vote.sig.clone())?;
+        Ok(signature)
     }
 
     /// Sign a first Prepare using the original execution admission.

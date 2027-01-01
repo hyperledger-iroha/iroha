@@ -190,10 +190,33 @@ fn with_contract_rebind_instructions(
     key_pair: &KeyPair,
     consume: impl FnOnce(Vec<InstructionBox>) -> Result<()>,
 ) -> Result<()> {
-    use iroha_data_model::{
-        isi::smart_contract_code::{
-            ActivateContractInstance, RegisterSmartContractBytes, RegisterSmartContractCode,
+    with_signed_artifact(
+        contract_address,
+        code,
+        key_pair,
+        |mut instructions, code_hash| {
+            instructions.push(
+                iroha_data_model::isi::smart_contract_code::ActivateContractInstance {
+                    contract_address: contract_address.clone(),
+                    expected_revision,
+                    code_hash,
+                }
+                .into(),
+            );
+            consume(instructions)
         },
+    )
+}
+
+/// Keep the manifest's signing budget alive through submission or emission.
+pub(crate) fn with_signed_artifact<T>(
+    contract_address: &iroha_data_model::smart_contract::ContractAddress,
+    code: Vec<u8>,
+    key_pair: &KeyPair,
+    consume: impl FnOnce(Vec<InstructionBox>, iroha_crypto::Hash) -> Result<T>,
+) -> Result<T> {
+    use iroha_data_model::{
+        isi::smart_contract_code::{RegisterSmartContractBytes, RegisterSmartContractCode},
         smart_contract::ContractArtifactId,
     };
     let verified = verify_contract_from_bytes(&code)?;
@@ -208,20 +231,17 @@ fn with_contract_rebind_instructions(
         .try_signed(owner.context(), frame.remaining_bytes(), key_pair)
         .wrap_err("sign contract manifest failed")?;
     drop(frame);
-    let result = consume(vec![
-        RegisterSmartContractBytes { artifact_id, code }.into(),
-        RegisterSmartContractCode {
-            artifact_id,
-            manifest,
-        }
-        .into(),
-        ActivateContractInstance {
-            contract_address: contract_address.clone(),
-            expected_revision,
-            code_hash,
-        }
-        .into(),
-    ]);
+    let result = consume(
+        vec![
+            RegisterSmartContractBytes { artifact_id, code }.into(),
+            RegisterSmartContractCode {
+                artifact_id,
+                manifest,
+            }
+            .into(),
+        ],
+        code_hash,
+    );
     drop(signer_backing);
     drop(owner);
     result
@@ -3442,6 +3462,47 @@ seiyaku DebugResult { permission Admin;
                 &failed_decode
             )
             .contains("state value")
+        );
+    }
+
+    #[test]
+    fn public_nexus_contract_changes_the_value_seen_by_its_view() {
+        use clap::Parser as _;
+        let mut ctx = TestContext::new(fixture_account(0x36));
+        let program = crate::taira::verify_public::contract_program(123456).unwrap();
+        let code = base64::engine::general_purpose::STANDARD.encode(program);
+        let mut run = |mode: &str, entry: &str, state: Option<&str>| {
+            let mut args = vec![
+                "iroha",
+                "contract",
+                mode,
+                "--code-b64",
+                &code,
+                "--entrypoint",
+                entry,
+            ];
+            if let Some(state) = state {
+                args.extend(["--durable-state-json", state]);
+            }
+            let crate::Command::Contract(command) =
+                crate::Args::try_parse_from(args).unwrap().command
+            else {
+                panic!("expected a contract command")
+            };
+            command.run(&mut ctx).unwrap();
+            ctx.take_output().unwrap()
+        };
+        let initial = run("debug-view", "read", None);
+        assert_eq!(
+            initial.get("result").and_then(norito::json::Value::as_str),
+            Some("0")
+        );
+        let write = run("debug-call", "write", None);
+        let state = norito::json::to_json(write.get("durable_state_overlay").unwrap()).unwrap();
+        let view = run("debug-view", "read", Some(&state));
+        assert_eq!(
+            view.get("result").and_then(norito::json::Value::as_str),
+            Some("123456")
         );
     }
 

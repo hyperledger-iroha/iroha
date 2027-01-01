@@ -205,6 +205,7 @@ The release compiles each closed recipe from the baseline and these additions al
 | `runtime_citizen_referenda_foundation_v1` | `iroha.governance.referenda.v1` | one binding, two rebindings and two empty tables | `citizen_referenda_genesis_parameter_v1` |
 | `runtime_sccp_citizen_referenda_foundation_v1` | `iroha.sccp.risk.v1`, `iroha.sccp.light_client.ton-testnet.v2`, `iroha.governance.referenda.v1` | three bindings, seven rebindings, four empty tables and one verifier hook | `sccp_citizen_referenda_genesis_parameter_v1` |
 | `runtime_sccp_solana_citizen_referenda_foundation_v1` | `iroha.sccp.risk.v1`, `iroha.sccp.light_client.ton-testnet.v2`, `iroha.sccp.light_client.solana-mainnet.v1`, `iroha.governance.referenda.v1` | those of `runtime_sccp_citizen_referenda_foundation_v1` and a second verifier hook | `sccp_solana_citizen_referenda_genesis_parameter_v1` |
+| `runtime_taira_public_foundation_v1` | `runtime_sccp_solana_citizen_referenda_foundation_v1` plus `iroha.sccp.tokens.v1` | one additional binding and the empty `world.sccp_tokens` table | `taira_genesis_parameter_v1` |
 | `runtime_npos_election_foundation_v1` | `iroha.npos.election.v1` | one candidate registration binding selects [weighted elections](npos_election.md) | `npos_election_genesis_parameter_v1` |
 | `runtime_commission_only_foundation_v1` | `iroha.staking.commission.v1` | one validator registration binding permits commission-only terms | `commission_only_genesis_parameter` |
 | `runtime_axt_source_receipts_foundation_v1` | `iroha.runtime.lifecycle.v1`, `iroha.runtime.native_amx_capture.v1`, `iroha.runtime.axt.source_receipts.v1` | keyed State with lifecycle and native AMX capture projected onto the receipt service | `axt_source_receipts_genesis_parameter_v1` |
@@ -237,12 +238,17 @@ genesis. A genesis that signs one this release does not publish is invalid. It n
 starts on the baseline selection instead, so a misspelled recipe or one from another
 release cannot go unnoticed.
 
-A network founded with one of the four `runtime_sccp_…` recipes can activate SCCP route
-revisions without a governed runtime change (`sccp.md` §4.14.8). Only the two with
-`solana` in their name include Solana's verifier. None of them selects a profile
-version or authorizes a route. This release compiles no SoraFS authority services
-(`iroha.sorafs.authority_governance.v1`) for a root that has selected the SCCP accounting, whether
-at genesis or by change set. Such a root needs a release that composes them first.
+The four `runtime_sccp_…` recipes and `runtime_taira_public_foundation_v1` include
+the accounting needed for SCCP route revisions (`sccp.md` §4.14.8). The public Taira
+recipe and the two with `solana` in their name include Solana's verifier. The
+selection grants no route authority and activates no profile version. Fresh
+Taira also selects citizen referenda and paid token registration, regardless
+of whether genesis appoints a bridge operator.
+
+The separate governed addition `iroha.sorafs.authority_governance.v1` can be
+drafted against the public Taira selection. The new services profile must
+already have the matching SCCP owners and the exact same verifier hooks.
+Verifier hooks retain empty storage access lists.
 
 To enable [permissionless token registration](sccp.md#231-permissionless-token-registration)
 on an existing network, select the independent `iroha.sccp.tokens.v1` addition.
@@ -251,8 +257,8 @@ It installs the empty `world.sccp_tokens` table and binds
 Once the addition is active and SCCP is enabled, any signer can pay to register
 an existing global asset without a governance proposal.
 
-`iroha.governance.referenda.v1` has no such limit. A baseline root, or one founded with
-`runtime_citizen_referenda_foundation_v1`, selects it and `iroha.sorafs.authority_governance.v1` in
+A baseline root selects `iroha.governance.referenda.v1` and
+`iroha.sorafs.authority_governance.v1` in
 either order and reaches the same World schema.
 
 The original authenticated source, global scope, exact selection and transaction

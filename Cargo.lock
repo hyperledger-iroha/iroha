@@ -2775,6 +2775,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "fastpq_xmss_kernel"
+version = "0.1.0"
+
+[[package]]
+name = "fastpq_xmss_receiver"
+version = "0.1.0"
+dependencies = [
+ "fastpq_xmss_kernel",
+ "fiat_shamir_prover",
+ "keccak_gkr",
+ "lean_xmss",
+ "parallel",
+ "pcs",
+ "primitives",
+ "rayon",
+ "verifier",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2861,6 +2880,17 @@ name = "fiat-crypto"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
+
+[[package]]
+name = "fiat_shamir_prover"
+version = "0.1.0"
+source = "git+https://github.com/leanEthereum/leanVM.git?rev=9f8297c52c2e6c533b3d509dd311bb0dda394898#9f8297c52c2e6c533b3d509dd311bb0dda394898"
+dependencies = [
+ "keccak256",
+ "parallel",
+ "primitives",
+ "verifier",
+]
 
 [[package]]
 name = "filedescriptor"
@@ -4507,6 +4537,7 @@ dependencies = [
  "eyre",
  "fastpq_isi",
  "fastpq_prover",
+ "fastpq_xmss_receiver",
  "ff 0.14.0",
  "futures",
  "hex",
@@ -6518,6 +6549,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "keccak256"
+version = "0.1.0"
+source = "git+https://github.com/leanEthereum/leanVM.git?rev=9f8297c52c2e6c533b3d509dd311bb0dda394898#9f8297c52c2e6c533b3d509dd311bb0dda394898"
+
+[[package]]
+name = "keccak_gkr"
+version = "0.1.0"
+source = "git+https://github.com/leanEthereum/leanVM.git?rev=9f8297c52c2e6c533b3d509dd311bb0dda394898#9f8297c52c2e6c533b3d509dd311bb0dda394898"
+dependencies = [
+ "fiat_shamir_prover",
+ "parallel",
+ "pcs",
+ "primitives",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
 name = "kem"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6622,6 +6671,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 dependencies = [
  "spin 0.9.9",
+]
+
+[[package]]
+name = "lean_xmss"
+version = "0.1.0"
+source = "git+https://github.com/leanEthereum/leanVM.git?rev=9f8297c52c2e6c533b3d509dd311bb0dda394898#9f8297c52c2e6c533b3d509dd311bb0dda394898"
+dependencies = [
+ "keccak256",
 ]
 
 [[package]]
@@ -8112,6 +8169,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "parallel"
+version = "0.1.0"
+source = "git+https://github.com/leanEthereum/leanVM.git?rev=9f8297c52c2e6c533b3d509dd311bb0dda394898#9f8297c52c2e6c533b3d509dd311bb0dda394898"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8237,6 +8302,18 @@ checksum = "112d82ceb8c5bf524d9af484d4e4970c9fd5a0cc15ba14ad93dccd28873b0629"
 dependencies = [
  "digest 0.11.3",
  "hmac",
+]
+
+[[package]]
+name = "pcs"
+version = "0.1.0"
+source = "git+https://github.com/leanEthereum/leanVM.git?rev=9f8297c52c2e6c533b3d509dd311bb0dda394898#9f8297c52c2e6c533b3d509dd311bb0dda394898"
+dependencies = [
+ "fiat_shamir_prover",
+ "parallel",
+ "primitives",
+ "tracing",
+ "verifier",
 ]
 
 [[package]]
@@ -8717,6 +8794,16 @@ dependencies = [
  "primefield",
  "serdect",
  "wnaf",
+]
+
+[[package]]
+name = "primitives"
+version = "0.1.0"
+source = "git+https://github.com/leanEthereum/leanVM.git?rev=9f8297c52c2e6c533b3d509dd311bb0dda394898#9f8297c52c2e6c533b3d509dd311bb0dda394898"
+dependencies = [
+ "keccak256",
+ "parallel",
+ "verifier",
 ]
 
 [[package]]
@@ -11657,6 +11744,11 @@ dependencies = [
  "hashbrown 0.17.1",
  "vello_common",
 ]
+
+[[package]]
+name = "verifier"
+version = "0.1.0"
+source = "git+https://github.com/leanEthereum/leanVM.git?rev=9f8297c52c2e6c533b3d509dd311bb0dda394898#9f8297c52c2e6c533b3d509dd311bb0dda394898"
 
 [[package]]
 name = "version_check"

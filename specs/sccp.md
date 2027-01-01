@@ -284,7 +284,7 @@ Each `asset_id` text names one fixed Taira asset definition:
 
 Both definitions have the Global policy and keep at least 9 decimals, and every
 amount in this spec is in Taira units (§0) of its route's asset. XOR comes from
-genesis. A genesis that signs either SCCP foundation recipe creates the
+genesis. A genesis that signs any SCCP foundation, including public Taira, creates the
 `ton-testnet-kusd` route whether or not the network defines KUSD, and any other
 genesis leaves that route out. KUSD MUST be defined, in genesis or by an ordinary
 registration, before the first revision of the route is registered. Core refuses
@@ -4207,12 +4207,11 @@ omit this parameter. The ordinary genesis normalizer emits the existing
 snapshot. The Taira seating CLI authors it with
 `iroha taira seat-parliament --sccp-operator-public-key`. It registers the
 operator's account, without funds, if the generated genesis does not have it.
-The CLI also signs `runtime_sccp_solana_foundation_v1` or, when the network includes
-citizen referenda, `runtime_sccp_solana_citizen_referenda_foundation_v1`
-(`live_runtime_upgrades.md` §3.4). Route activation needs the risk accounting that
-both select, and Solana's first profile needs the verifier that they include. The
-operator cannot select a runtime, so an operator network founded
-without it can register routes but never activate them.
+With or without this appointment, the CLI selects
+`runtime_taira_public_foundation_v1` (`live_runtime_upgrades.md` §3.4).
+It includes risk accounting, the second TON testnet verifier, Solana's first
+verifier, citizen referenda and paid token registration (§2.3.1). The operator
+cannot select a runtime. Each route still requires its own authorized revision.
 
 Core accepts this assignment once during authenticated Global genesis.
 Later assignments, including a repeat of the same account, are refused.
@@ -4252,7 +4251,7 @@ are operator-governed.
   route_id, asset_id)`, derived without the revision and non-signable. It holds
   only the route's asset (§2.3), and no route reads another route's balance.
   `InitializeSccpV1` creates the four XOR escrows in baseline genesis.
-  Either [signed SCCP recipe](live_runtime_upgrades.md#34-optional-signed-global-foundations)
+  Each [signed SCCP recipe](live_runtime_upgrades.md#34-optional-signed-global-foundations)
   also creates the TON testnet KUSD escrow. On an earlier foundation a paid
   KUSD registration (§2.3.1) can create the missing escrow and empty route.
   Installing software that recognizes

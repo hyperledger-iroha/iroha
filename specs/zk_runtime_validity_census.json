@@ -4656,7 +4656,7 @@
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native.rs", "wall_clock", "instant", 1],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/evidence.rs", "time_budget", "deadline", 5],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/fast_pause.rs", "time_budget", "deadline", 6],
-    ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/governance_metadata.rs", "time_budget", "deadline", 14],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/governance_metadata.rs", "time_budget", "deadline", 16],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/governance_metadata/diagnostics.rs", "time_budget", "deadline", 8],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/light_client_metadata.rs", "time_budget", "deadline", 18],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/message_metadata.rs", "time_budget", "deadline", 13],

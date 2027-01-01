@@ -246,6 +246,42 @@ impl NativeFinalityFixture {
         fixture
     }
 
+    /// Build a signed Global NPoS fixture with a full founding XMSS roster.
+    /// Keep all short browser-replay fixtures within the first epoch.
+    ///
+    /// # Panics
+    /// Panics on an invalid test roster or native genesis construction failure.
+    #[must_use]
+    pub fn start_pq_xmss_at(chain_id: &str, genesis_time_ms: u64, keys: &[[u8; 40]]) -> Self {
+        let parameters = model::parameter::system::SumeragiNposParameters {
+            epoch_length_blocks: NonZeroU64::new(16).unwrap(),
+            max_validators: u32::try_from(keys.len()).unwrap(),
+            finality_margin_blocks: 1,
+            evidence_horizon_blocks: 16,
+            activation_lag_blocks: 1,
+            slashing_delay_blocks: 16,
+            ..Default::default()
+        };
+        parameters.validate().unwrap();
+        let xmss = model::sumeragi_finality::xmss_parameter_v1(keys).unwrap();
+        Self::start_with_genesis_inputs(
+            chain_id,
+            SumeragiConsensusMode::Npos,
+            model::block::consensus::SumeragiRootScope::Global,
+            Some(parameters.epoch_length_blocks),
+            parameters,
+            keys.len(),
+            None,
+            vec![
+                SetParameter::new(Parameter::Custom(pq_beacon_parameter_v1())).into(),
+                SetParameter::new(Parameter::Custom(xmss)).into(),
+            ],
+            genesis_time_ms,
+            Algorithm::MlDsa,
+            Algorithm::MlDsa,
+        )
+    }
+
     /// Build a beacon round for this fixture's exact native instance and incumbent.
     ///
     /// # Panics
