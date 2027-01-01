@@ -37,9 +37,15 @@ use super::super::{
 };
 use super::retained_state;
 
-#[tokio::test]
-async fn verified_tick_reaches_delayed_observer() -> Result<()> {
-    let context = stringify!(verified_tick_reaches_delayed_observer);
+#[test]
+fn verified_tick_reaches_delayed_observer() -> Result<()> {
+    crate::threshold_escrow::run_escrow_test(
+        stringify!(verified_tick_reaches_delayed_observer),
+        run_delayed_observer,
+    )
+}
+
+async fn run_delayed_observer(context: &str) -> Result<()> {
     let builder = paid_builder(Action::Release)?
         .with_base_seed(context)
         .with_observer_p2p_bootstrap(ObserverP2pBootstrap::new(1)?)?

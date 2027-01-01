@@ -374,9 +374,9 @@ fn committed_certificate_allocator_refusal_retains_original_slot_and_retries() {
         fixture.root_scope(),
     );
     let owners = read.retained_certificate_owners_for_test().unwrap();
-    // Target the exact decoded signer bitmap for the authenticated committee.
-    let bitmap_bytes = scheduled.epoch.committee.len().div_ceil(8);
-    let layout = std::alloc::Layout::array::<u8>(bitmap_bytes).unwrap();
+    // The decoder reserves the exact signer bitmap of this committee.
+    let bitmap = iroha_sumeragi::types::Bitmap::new(scheduled.epoch.committee.len());
+    let layout = std::alloc::Layout::for_value(bitmap.as_bytes());
     let (result, refused) = refuse_one_layout_during(layout, || read.poll());
     assert!(
         refused,

@@ -626,13 +626,31 @@ fn threshold_escrow_network() -> NetworkBuilder {
             ALICE_ID.clone(),
         ))
 }
-#[tokio::test]
-async fn threshold_escrow_releases_when_fully_funded() -> Result<()> {
-    let Some(network) = sandbox::start_network_async_or_skip(
-        threshold_escrow_network(),
-        stringify!(threshold_escrow_releases_when_fully_funded),
+// Native genesis validation runs on the thread polling the root future.
+fn run_escrow_test<F>(
+    context: &'static str,
+    test: impl FnOnce(&'static str) -> F + Send + 'static,
+) -> Result<()>
+where
+    F: std::future::Future<Output = Result<()>>,
+{
+    iroha_test_network::run_on_network_test_stack(
+        context,
+        &mut tokio::runtime::Builder::new_current_thread(),
+        move || test(context),
     )
-    .await?
+}
+
+#[test]
+fn threshold_escrow_releases_when_fully_funded() -> Result<()> {
+    run_escrow_test(
+        stringify!(threshold_escrow_releases_when_fully_funded),
+        run_funded_release,
+    )
+}
+async fn run_funded_release(context: &str) -> Result<()> {
+    let Some(network) =
+        sandbox::start_network_async_or_skip(threshold_escrow_network(), context).await?
     else {
         return Ok(());
     };
@@ -911,13 +929,16 @@ async fn check_releases_when_fully_funded(network: &sandbox::SerializedNetwork) 
     .await?;
     Ok(())
 }
-#[tokio::test]
-async fn threshold_escrow_refunds_when_unresolved() -> Result<()> {
-    let Some(network) = sandbox::start_network_async_or_skip(
-        threshold_escrow_network(),
+#[test]
+fn threshold_escrow_refunds_when_unresolved() -> Result<()> {
+    run_escrow_test(
         stringify!(threshold_escrow_refunds_when_unresolved),
+        run_unresolved_refund,
     )
-    .await?
+}
+async fn run_unresolved_refund(context: &str) -> Result<()> {
+    let Some(network) =
+        sandbox::start_network_async_or_skip(threshold_escrow_network(), context).await?
     else {
         return Ok(());
     };

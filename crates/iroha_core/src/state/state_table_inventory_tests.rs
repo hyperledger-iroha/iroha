@@ -10964,8 +10964,8 @@ fn enrollment_expiry_domains_bind_records_without_state_authority() {
 /// their fixtures may name the model without creating that owner. A new canonical ballot
 /// table or cell requires review of its corpus, roster and result commitments.
 ///
-/// The node links `iroha_parliament_ballot` for the anonymous family alone (design §12.3,
-/// slices 2 and 3): its reducer drives the board's registration ledger and seal, its
+/// The node links `iroha_parliament_ballot` for the anonymous family (design §12.3,
+/// slices 2 and 3) and for the application polls: the family's reducer drives the board's registration ledger and seal, its
 /// lifecycle adapters and its positioned pass drive the board's schedule, opening, casting
 /// clock and closure, and the `iroha.governance.parliament.anonymous.v1` addition keeps its
 /// attempts, credentials and boards in exactly three tables. The node separately binds
@@ -10977,8 +10977,16 @@ fn enrollment_expiry_domains_bind_records_without_state_authority() {
 /// attempt State digest is the existing `PARL/ATTEMPT-STATE/v1` record digest; it adds no tag
 /// and computes no commitment of its own, so the certified World state root binds it as a
 /// row. The registration custody in `parliament_registration.rs` writes no State and has one
-/// consumer, the credential handler. Ballot State outside those three tables, another node
-/// use of a ballot crate, a State write in the custody or another consumer requires this
+/// consumer, the credential handler.
+///
+/// Application polls (`specs/application_polls.md`) keep their boards and ballots outside
+/// those tables, as rows of `world.smart_contract_state`. They may, because they are no
+/// Parliament State: that canonical table is bound row by row into the certified World state
+/// root, the poll module writes only under its own prefix, which no contract can own
+/// (`no_contract_reaches_an_application_poll_row`), it reads and writes no other table, and
+/// every ballot asks Parliament's board table first. [`assert_application_poll_custody`]
+/// checks these reasons. Ballot State outside the three tables and the poll prefix, another
+/// node use of a ballot crate, a State write in the custody or another consumer requires this
 /// review again.
 #[test]
 fn anonymous_ballot_tags_hash_records_the_anonymous_tables_keep() {
@@ -11227,6 +11235,7 @@ fn anonymous_ballot_tags_hash_records_the_anonymous_tables_keep() {
         ],
         "the node uses a ballot crate differently: {REVIEW}"
     );
+    assert_application_poll_custody(&node_sources);
     let custody = &node_sources
         .iter()
         .find(|(path, _)| path == CUSTODY)
@@ -11255,6 +11264,161 @@ fn anonymous_ballot_tags_hash_records_the_anonymous_tables_keep() {
         [(HANDLER, 1), (CUSTODY, 1)],
         "the registration original gained another consumer: {REVIEW}"
     );
+}
+
+/// The reasons why application-poll ballots may stay outside the anonymous family's tables,
+/// checked against the node's sources (`node_sources` holds code without comments and without
+/// literal contents).
+fn assert_application_poll_custody(node_sources: &[(String, String)]) {
+    const POLL: &str = "crates/iroha_core/src/governance/application_poll.rs";
+    const INPUT: &str = "crates/iroha_core/src/governance/parliament_anonymous/ballot_input.rs";
+    const QUEUE: &str = "crates/iroha_core/src/queue/anonymous_ballots.rs";
+    const PREFIX: &str = "sc/application_poll_v1/";
+    const REVIEW: &str = "review why poll ballots may stay outside the anonymous tables";
+    let compact = |path: &str| -> String {
+        let (_, code) = node_sources
+            .iter()
+            .find(|(source, _)| source == path)
+            .unwrap_or_else(|| panic!("{path} is a node source"));
+        code.split_whitespace().collect()
+    };
+    // The names that follow `owner` in `code`, for example the tables reached through `world.`.
+    let members = |code: &str, owner: &str| -> BTreeSet<String> {
+        code.split(owner)
+            .skip(1)
+            .map(|rest| {
+                rest.chars()
+                    .take_while(|character| character.is_ascii_alphanumeric() || *character == '_')
+                    .collect()
+            })
+            .collect()
+    };
+    let names = |expected: &[&str]| -> BTreeSet<String> {
+        expected.iter().map(|name| (*name).to_owned()).collect()
+    };
+
+    // The poll's rows are rows of a canonical table, which the World state root binds.
+    let mut fields = Vec::new();
+    flatten(STATE_FIELDS, &mut fields);
+    let table = fields
+        .iter()
+        .find(|field| field.id == "world.smart_contract_state")
+        .expect("the contract State table is registered");
+    assert!(
+        matches!(table.role, Role::Canonical(Canonical::Table { .. })),
+        "{REVIEW}"
+    );
+
+    // The module reaches no other table and writes three rows, each under a key of its own.
+    let module = compact(POLL);
+    let (module, _) = module
+        .split_once("#[cfg(test)]")
+        .expect("the poll module keeps its tests last");
+    assert_eq!(
+        members(module, "tx."),
+        names(&["block_unix_timestamp_ms", "network_id", "world"]),
+        "{REVIEW}"
+    );
+    assert_eq!(
+        members(module, "world."),
+        names(&["runtime_selection", "smart_contract_state"]),
+        "{REVIEW}"
+    );
+    let table_uses = module.replace("smart_contract_state()", "smart_contract_state");
+    assert_eq!(
+        members(&table_uses, "smart_contract_state."),
+        names(&["get", "insert"]),
+        "{REVIEW}"
+    );
+    let written: Vec<&str> = module
+        .split("smart_contract_state.insert(")
+        .skip(1)
+        .filter_map(|call| call.split_once(',').map(|(key, _)| key))
+        .collect();
+    assert_eq!(
+        written,
+        ["path", "proof_key(&poll.session", "key(&poll.session)"],
+        "{REVIEW}"
+    );
+    assert_eq!(module.matches("letpath=key(&session);").count(), 1);
+    // Both key functions, and nothing else in the module, build a key, and from the prefix.
+    let text = source(POLL);
+    let text = text
+        .split_once("#[cfg(test)]")
+        .expect("the poll module keeps its tests last")
+        .0;
+    let (literals, _) = split_source(text);
+    assert_eq!(
+        literals
+            .iter()
+            .filter(|literal| literal.contains("PREFIX") || literal.contains("sc/"))
+            .copied()
+            .collect::<Vec<_>>(),
+        [PREFIX, "{PREFIX}{}", "{PREFIX}{}/{}"],
+        "{REVIEW}"
+    );
+    assert_eq!(module.matches(".parse()").count(), 2, "{REVIEW}");
+    let scope = iroha_data_model::governance::anonymous_ballot::BallotScopeV1::new([7; 64]);
+    assert_eq!(
+        crate::governance::application_poll::scope_key(&scope).as_ref(),
+        format!("{PREFIX}{}", "07".repeat(32))
+    );
+
+    // Its two digests name one descriptor and one sealed roster: records, no commitment.
+    let owners = domain_owners();
+    let scan = scan_sources([(POLL, text)]);
+    for tag in ["iroha.app.poll.v1", "uranai.taira.sealed.v1"] {
+        assert_eq!(owners.get(tag), Some(&DomainOwner::Other(Use::Record)));
+        assert_eq!(
+            scan.literal_uses.get(tag),
+            Some(&BTreeMap::from([(POLL.to_owned(), 1)])),
+            "{tag}"
+        );
+    }
+
+    // A ballot reaches a poll only when Parliament's board table does not hold its scope.
+    let consumers: Vec<&str> = node_sources
+        .iter()
+        .filter(|(_, code)| code.contains("application_poll::"))
+        .map(|(path, _)| path.as_str())
+        .collect();
+    assert_eq!(
+        consumers,
+        [
+            "crates/iroha_core/src/block.rs",
+            INPUT,
+            "crates/iroha_core/src/pipeline/access.rs",
+            QUEUE,
+            "crates/iroha_core/src/smartcontracts/isi/account.rs",
+        ],
+        "the application polls gained another consumer: {REVIEW}"
+    );
+    let input = compact(INPUT);
+    assert_eq!(input.matches("application_poll::execute(").count(), 1);
+    assert!(
+        input.contains(
+            "iftx.world.parliament_anonymous_boards.get(&decoded.ballot.scope).is_none()\
+             {returncrate::governance::application_poll::execute(tx,&decoded);}"
+        ),
+        "{REVIEW}"
+    );
+    let queue = compact(QUEUE);
+    let lookups: Vec<&str> = queue.split("application_poll::lookup(").collect();
+    assert_eq!(
+        lookups.len(),
+        4,
+        "the queue asks for a poll three times: {REVIEW}"
+    );
+    for before in &lookups[..3] {
+        assert!(
+            before.contains("parliament_anonymous_boards()")
+                && before.contains(".get(&scope)")
+                && ["}else{", "}else{match", "}elseifletOk(Some(poll))="]
+                    .iter()
+                    .any(|branch| before.ends_with(branch)),
+            "{REVIEW}"
+        );
+    }
 }
 
 /// The expiry journal schema and filename digest retain exact local storage roles.

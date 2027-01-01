@@ -9865,14 +9865,7 @@
     "operations": [],
     "handler": {"path": "crates/iroha_torii/src/lib.rs", "symbol": "fn handler_gov_application_poll_read("},
     "sdk_literal": "/v1/gov/anonymous-ballots/polls/",
-    "sdk_files": {
-     "rust": [],
-     "kotlin_java_android": [],
-     "swift": [],
-     "javascript": [],
-     "python": [],
-     "csharp": []
-    }
+    "sdk_files": {"rust": [], "kotlin_java_android": [], "swift": [], "javascript": [], "python": [], "csharp": []}
    },
    {
     "id": "governance.anonymous_ballot.attempt.read",
