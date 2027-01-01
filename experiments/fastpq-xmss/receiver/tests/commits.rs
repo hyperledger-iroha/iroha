@@ -165,4 +165,22 @@ fn replay_export() {
     let proof = b.prove(&sigs).unwrap();
     assert!(b.verify(&proof));
     std::fs::write(dir.join("poll-proof.bin"), proof).unwrap();
+
+    // The registration roster is certified at the opening block, two heights
+    // before close. Reuse the original signatures for this exact prefix.
+    let mut opening = Batch::new(&keys).unwrap();
+    for row in &rows[..2] {
+        opening
+            .push(
+                row[5..].try_into().unwrap(),
+                u32::from_be_bytes(row[1..5].try_into().unwrap()),
+            )
+            .unwrap();
+    }
+    let prefix = opening
+        .prove(&sigs[..opening.attestations().count()])
+        .unwrap();
+    assert!(opening.verify(&prefix));
+    assert!(!b.verify(&prefix));
+    std::fs::write(dir.join("poll-opening.bin"), prefix).unwrap();
 }
