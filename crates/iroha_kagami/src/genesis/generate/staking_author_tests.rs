@@ -212,10 +212,10 @@ fn public_profile_generation_enters_author_context_and_restores_on_success_and_e
             allowed_signing: vec![Algorithm::Ed25519],
         },
     };
-    for validator in [Algorithm::BlsNormal, Algorithm::MlDsa] {
+    for allowed_signing in [Vec::new(), Algorithm::ALL.to_vec()] {
         let mut valid = args.clone();
-        valid.crypto.allowed_signing.push(validator);
-        let expected = valid.crypto.clone().into_crypto_admission_policy().unwrap();
+        valid.crypto.allowed_signing = allowed_signing;
+        let expected = iroha_deploy::sora_network::public_nexus_crypto_policy();
         let mut output = BufWriter::new(Vec::new());
         valid.run(&mut output).unwrap();
         output.flush().unwrap();
@@ -244,7 +244,7 @@ fn public_profile_generation_enters_author_context_and_restores_on_success_and_e
     let error = args.run(&mut output).unwrap_err();
     assert_eq!(
         error.to_string(),
-        "NPoS requires explicitly allowing the validator signature suite (bls_normal or ml-dsa)"
+        "public Nexus requires every signing algorithm in canonical order. Omit --allowed-signing"
     );
     assert!(output.into_inner().unwrap().is_empty());
     assert_eq!(

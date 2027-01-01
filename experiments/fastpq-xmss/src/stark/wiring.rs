@@ -2,21 +2,30 @@
 //! Keccak commitments. The verifier builds one local circuit, works over
 //! logarithmically many coordinates and checks at most two domains.
 
+#[cfg(feature = "prover")]
 mod byte_dot;
 mod circuit;
 mod offset;
 mod slots;
 mod votes;
 
-use super::{DEPTH, LOCAL, Layout, STRIDE, domains};
+#[cfg(feature = "prover")]
+use super::DEPTH;
+use super::{LOCAL, Layout, STRIDE, domains};
 use circuit::{CHALLENGES, Circuit, MIX_LOG};
 use fastpq_prover::XmssRelation;
 use fastpq_xmss_kernel::{E, Transcript, VerifierError, WiringClaims};
+#[cfg(feature = "prover")]
 use fiat_shamir_prover::ProverState;
+#[cfg(feature = "prover")]
 use keccak_gkr::OutputClaim;
-use primitives::{field::F192 as F, hash::keccak_f, multilinear::eq_table_serial};
+#[cfg(feature = "prover")]
+use primitives::hash::keccak_f;
+use primitives::{field::F192 as F, multilinear::eq_table_serial};
+#[cfg(feature = "prover")]
 use rayon::prelude::*;
 
+#[cfg(feature = "prover")]
 type State = [u64; 25];
 
 pub(super) fn encode(x: F) -> E {
@@ -27,6 +36,7 @@ pub(super) fn decode(x: E) -> F {
     F::new(x.c0, x.c1, x.c2)
 }
 
+#[cfg(feature = "prover")]
 pub(super) fn prove(
     ps: &mut ProverState,
     air: &XmssRelation,

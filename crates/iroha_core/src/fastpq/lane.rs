@@ -9,17 +9,22 @@ use crate::{
 };
 use fastpq_prover::{
     DigestExecutionV1, MetalOverrides, apply_metal_overrides,
-    gadgets::public_transfer_statement::execution_effect::SourceExecutionEffectStatement,
+    gadgets::public_transfer_statement::{
+        TransferSmtBuildLimits, execution_effect::SourceExecutionEffectStatement,
+    },
     offline_compact::{
         self, ExecutionEffectVerificationLimits, ExpectedExecutionEffects, ProvingError,
         ProvingLimits,
     },
     set_metal_queue_policy,
 };
-use iroha_allocation::{AllocationBudget, AllocationReservation};
+use iroha_allocation::{AllocationBudget, AllocationRefusal, AllocationReservation};
 use iroha_config::parameters::actual::{Fastpq, FastpqExecutionMode, FastpqPoseidonMode};
 use iroha_crypto::HashOf;
-use iroha_data_model::{block::BlockHeader, fastpq::FastpqArtifactIdentityDescriptionV1};
+use iroha_data_model::{
+    block::BlockHeader, fastpq::FastpqArtifactIdentityDescriptionV1,
+    parameter::FastpqSourcePolicyV1,
+};
 use iroha_futures::supervisor::ShutdownSignal;
 use iroha_logger::{debug, info, warn};
 use std::{
@@ -603,6 +608,39 @@ fn clear_generation(generation: u64) {
         registered.handle.ready.store(false, Ordering::Release);
     }
 }
+/// Each ordinary source entry is indivisible. Budget one child and two touched-tree
+/// updates per delta, including for mints and burns. Only cumulative bounds grow.
+/// Consensus AXT verification and the limits on each child remain independent.
+fn producer_limits(
+    max_bytes: usize,
+) -> fastpq_prover::Result<(ProvingLimits, ExecutionEffectVerificationLimits)> {
+    let count = usize::try_from(FastpqSourcePolicyV1::bootstrap().intrinsic.max_deltas)
+        .map_err(|_| AllocationRefusal::DemandOverflow)?;
+    let plan = offline_compact::quantity_artifact_resources(count, 0)?;
+    let private_smt = count
+        .checked_mul(2)
+        .and_then(TransferSmtBuildLimits::for_update_limit)
+        .ok_or(AllocationRefusal::DemandOverflow)?;
+    let proving = ProvingLimits {
+        private_smt,
+        max_total_trace_cells: plan.total_trace_cells,
+        ..ProvingLimits::default()
+    };
+    let mut verification = ExecutionEffectVerificationLimits::default();
+    let bundle = &mut verification.bundle;
+    bundle.max_segments = count;
+    bundle.max_total_queries = plan.total_queries;
+    bundle.max_total_segment_bytes = plan.maximum_total_segment_frame_bytes.min(max_bytes);
+    // Each child binds the entire batch context, including the intermediate roots.
+    bundle.max_total_statement_bytes = count
+        .checked_mul(bundle.segment.max_batch_bytes)
+        .ok_or(AllocationRefusal::DemandOverflow)?;
+    bundle.max_wire_bytes = plan.maximum_bundle_frame_bytes.min(max_bytes);
+    verification.transport.max_bundle_frame_bytes = bundle.max_wire_bytes;
+    verification.transport.max_wire_bytes = max_bytes;
+    Ok((proving, verification))
+}
+
 fn build_engine(cfg: &Fastpq) -> Option<Arc<dyn FastpqProofEngine>> {
     #[cfg(test)]
     if let Some(engine) = TEST_ENGINE.get().cloned() {
@@ -623,11 +661,14 @@ fn build_engine(cfg: &Fastpq) -> Option<Arc<dyn FastpqProofEngine>> {
             return None;
         }
     };
-    let mut verification = ExecutionEffectVerificationLimits::default();
-    verification.transport.max_wire_bytes = verification
-        .transport
-        .max_wire_bytes
-        .min(usize::try_from(cfg.proof_sidecar_max_bytes.get()).unwrap_or(usize::MAX));
+    let max_bytes = usize::try_from(cfg.proof_sidecar_max_bytes.get()).unwrap_or(usize::MAX);
+    let (proving, verification) = match producer_limits(max_bytes) {
+        Ok(limits) => limits,
+        Err(err) => {
+            warn!(%err, "fastpq lane: cannot size complete source entry");
+            return None;
+        }
+    };
     let workers = match background::BackgroundWorkers::new(cfg.producer.worker_threads) {
         Ok(workers) => workers,
         Err(err) => {
@@ -638,7 +679,7 @@ fn build_engine(cfg: &Fastpq) -> Option<Arc<dyn FastpqProofEngine>> {
     Some(Arc::new(RealProofEngine {
         proving: ProvingLimits {
             digest_execution,
-            ..ProvingLimits::default()
+            ..proving
         },
         verification,
         workers,

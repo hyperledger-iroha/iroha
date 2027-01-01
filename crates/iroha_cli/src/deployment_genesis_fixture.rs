@@ -13,7 +13,8 @@ use iroha_primitives::numeric::NumericSpec;
 use std::{num::NonZeroU64, path::PathBuf};
 
 use crate::taira::parliament_seating::{
-    BallotCustody, CANONICAL_TAIRA_PROFILE, civic_genesis_instructions, fixture_ballot_custody,
+    BallotCustody, CANONICAL_TAIRA_PROFILE, CITIZENS_PER_TRANSACTION, civic_genesis_instructions,
+    fixture_ballot_custody,
 };
 
 // These fixed test-network pins are shared by every consumer of this executed fixture.
@@ -52,54 +53,40 @@ impl Fixture {
         Self::build_with_epoch(20)
     }
 
-    /// The fixture genesis plus sixteen seated Parliament citizens (`specs/sccp.md` §4.14.5),
-    /// executed with the fixture's fresh citizenship escrow that `peer0.toml` names.
+    /// The signed public Taira selection, ballot custody, citizens and SCCP committee.
     pub(crate) fn seated() -> Self {
         static FIXTURE: std::sync::OnceLock<Fixture> = std::sync::OnceLock::new();
-        FIXTURE
-            .get_or_init(|| {
-                let governance = seated_governance(None);
-                Self::build_with_governance(
-                    20,
-                    Vec::new(),
-                    seated_citizen_instructions(&governance, NumericSpec::default()),
-                    Some(&governance),
-                )
-            })
-            .clone()
+        FIXTURE.get_or_init(|| Self::build_seated(false)).clone()
     }
 
-    /// The seated fixture as `--citizen-referenda`, `--escrow-court-public-key` and
-    /// `--fhe-governor-public-key` found it: the recipe that combines SCCP with citizen referenda,
-    /// a voting asset with a fixed scale, the fixture ballot custody that
-    /// `referendum_seating_config_toml` names, one court member and one FHE governor.
-    pub(crate) fn seated_with_referenda() -> Self {
+    /// The same public selection with a court member and an FHE governor.
+    pub(crate) fn seated_with_offices() -> Self {
         static FIXTURE: std::sync::OnceLock<Fixture> = std::sync::OnceLock::new();
-        FIXTURE
-            .get_or_init(|| {
-                let recipe =
-                    iroha_core::runtime::catalog::sccp_solana_citizen_referenda_genesis_parameter_v1()
-                        .expect("compiled recipe");
-                let custody = fixture_ballot_custody();
-                let court = AccountId::new(key(103, Algorithm::Ed25519).public_key().clone());
-                let governor = AccountId::new(key(104, Algorithm::Ed25519).public_key().clone());
-                let governance = seated_governance(Some(&custody));
-                let mut instructions =
-                    seated_citizen_instructions(&governance, NumericSpec::fractional(9));
-                instructions.extend(civic_genesis_instructions(
-                    Some(&custody),
-                    Some(&court),
-                    Some(&governor),
-                    |_| false,
-                ));
-                Self::build_with_governance(
-                    20,
-                    vec![Parameter::Custom(recipe)],
-                    instructions,
-                    Some(&governance),
-                )
-            })
-            .clone()
+        FIXTURE.get_or_init(|| Self::build_seated(true)).clone()
+    }
+
+    fn build_seated(appoint: bool) -> Self {
+        let recipe =
+            iroha_core::runtime::catalog::taira_genesis_parameter_v1().expect("compiled recipe");
+        let custody = fixture_ballot_custody();
+        let court =
+            appoint.then(|| AccountId::new(key(103, Algorithm::Ed25519).public_key().clone()));
+        let governor =
+            appoint.then(|| AccountId::new(key(104, Algorithm::Ed25519).public_key().clone()));
+        let governance = seated_governance(Some(&custody));
+        let mut instructions = seated_citizen_instructions(&governance, NumericSpec::fractional(9));
+        instructions.extend(civic_genesis_instructions(
+            Some(&custody),
+            court.as_ref(),
+            governor.as_ref(),
+            |_| false,
+        ));
+        Self::build_with_governance(
+            20,
+            vec![Parameter::Custom(recipe)],
+            instructions,
+            Some(&governance),
+        )
     }
 
     pub(crate) fn build_with_epoch(epoch: u64) -> Self {
@@ -133,7 +120,24 @@ impl Fixture {
                 )
             })
             .collect();
-        let staking = fixture_staking_policy();
+        let public_taira = !parameters.is_empty()
+            && parameters.contains(&Parameter::Custom(
+                iroha_core::runtime::catalog::taira_genesis_parameter_v1()
+                    .expect("compiled recipe"),
+            ));
+        let mut staking = fixture_staking_policy();
+        let crypto = if public_taira {
+            staking.unbonding_delay_ms = iroha_deploy::genesis::sccp::UNBONDING_DELAY_MS;
+            staking.max_slash_bps = iroha_deploy::genesis::sccp::MAX_SLASH_BPS;
+            iroha_deploy::sora_network::public_nexus_crypto_policy()
+        } else {
+            iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+                iroha_crypto::Algorithm::Ed25519,
+                iroha_crypto::Algorithm::Secp256k1,
+                iroha_crypto::Algorithm::BlsNormal,
+            ])
+            .expect("explicit fixture policy")
+        };
         let npos = iroha_data_model::parameter::system::SumeragiNposParameters {
             xor_asset_definition_id: staking.stake_asset_id.clone(),
             max_validators: 4,
@@ -143,26 +147,18 @@ impl Fixture {
             ..iroha_data_model::parameter::system::SumeragiNposParameters::default()
         };
         npos.validate().unwrap();
-        let mut builder = iroha_genesis::GenesisBuilder::new_without_executor(
-            CHAIN_ID.into(),
-            ".",
-            iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
-                iroha_crypto::Algorithm::Ed25519,
-                iroha_crypto::Algorithm::Secp256k1,
-                iroha_crypto::Algorithm::BlsNormal,
-            ])
-            .expect("explicit canonical genesis producer policy"),
-        )
-        .with_staking_policy(staking)
-        .expect("explicit fixture staking policy")
-        .with_sumeragi_context_parameters(SumeragiGenesisContextParameters::recommended())
-        .set_topology(topology)
-        .append_parameter(Parameter::Sumeragi(
-            iroha_data_model::parameter::system::SumeragiParameter::EpochLengthBlocks(
-                NonZeroU64::new(epoch).unwrap(),
-            ),
-        ))
-        .append_parameter(Parameter::Custom(npos.into_custom_parameter()));
+        let mut builder =
+            iroha_genesis::GenesisBuilder::new_without_executor(CHAIN_ID.into(), ".", crypto)
+                .with_staking_policy(staking)
+                .expect("explicit fixture staking policy")
+                .with_sumeragi_context_parameters(SumeragiGenesisContextParameters::recommended())
+                .set_topology(topology)
+                .append_parameter(Parameter::Sumeragi(
+                    iroha_data_model::parameter::system::SumeragiParameter::EpochLengthBlocks(
+                        NonZeroU64::new(epoch).unwrap(),
+                    ),
+                ))
+                .append_parameter(Parameter::Custom(npos.into_custom_parameter()));
         for parameter in parameters {
             builder = builder.append_parameter(parameter);
         }
@@ -172,14 +168,38 @@ impl Fixture {
             // after those peers and their consensus keys exist.
             builder = builder.next_transaction();
         }
+        // Match the production limit on mint and bond deltas per transaction.
+        let mut citizens = 0;
         for instruction in instructions {
+            if citizens == CITIZENS_PER_TRANSACTION {
+                builder = builder.next_transaction();
+                citizens = 0;
+            }
+            if instruction
+                .as_any()
+                .is::<iroha_data_model::isi::governance::RegisterCitizen>()
+            {
+                citizens += 1;
+            }
             builder = builder.append_instruction(instruction);
+        }
+        if public_taira {
+            builder = builder.next_transaction();
+            for instruction in validator_registrations() {
+                builder = builder.append_instruction(instruction);
+            }
         }
         let manifest = builder
             .build_raw()
             .unwrap()
             .with_chain_discriminant(CHAIN_DISCRIMINANT)
-            .with_consensus_mode(SumeragiConsensusMode::Npos)
+            .with_consensus_mode(SumeragiConsensusMode::Npos);
+        let manifest = if public_taira {
+            iroha_deploy::genesis::sccp::append_profile(manifest, [0x53; 32]).unwrap()
+        } else {
+            manifest
+        };
+        let manifest = manifest
             .with_consensus_meta()
             .expect("valid fixture consensus parameters");
         // Match Kagami's signing boundary: the unpublished draft may have unbound
@@ -499,32 +519,71 @@ pub fn deployment_validated_genesis_fixture() -> iroha_genesis::ValidatedGenesis
     .unwrap()
 }
 
+/// Register the four stake authorities after the fixture has created XOR.
+fn validator_registrations() -> Vec<iroha_data_model::isi::InstructionBox> {
+    use iroha_data_model::{
+        account::Account,
+        asset::AssetId,
+        isi::{ActivatePublicLaneValidator, Mint, Register, RegisterPublicLaneValidator},
+    };
+    use iroha_model_base::{metadata::Metadata, topology::LaneId};
+    let staking = fixture_staking_policy();
+    // Lane zero must satisfy both the staking policy and the global election floor.
+    let bond = staking
+        .min_validator_stake
+        .max(iroha_data_model::parameter::system::SumeragiNposParameters::default().min_self_bond);
+    let escrow = staking.stake_escrow_account_id;
+    let stake_asset = staking.stake_asset_id;
+    let mut instructions: Vec<iroha_data_model::isi::InstructionBox> =
+        vec![Register::account(Account::new(escrow.clone())).into()];
+    for seed in 110..114 {
+        let validator = AccountId::new(key(seed + 20, Algorithm::Ed25519).public_key().clone());
+        let peer = PeerId::new(key(seed, Algorithm::BlsNormal).public_key().clone());
+        instructions.extend([
+            Register::account(Account::new(validator.clone())).into(),
+            Mint::asset_quantity(
+                bond.clone(),
+                AssetId::new(stake_asset.clone(), validator.clone()),
+            )
+            .into(),
+            RegisterPublicLaneValidator::new(
+                LaneId::SINGLE,
+                validator.clone(),
+                peer,
+                validator.clone(),
+                bond.clone(),
+                Metadata::default(),
+                iroha_data_model::nexus::PublicLaneMonetaryPlanV1::genesis_registration(
+                    AssetId::new(stake_asset.clone(), validator.clone()),
+                    AssetId::new(stake_asset.clone(), escrow.clone()),
+                    bond.clone(),
+                ),
+            )
+            .into(),
+            ActivatePublicLaneValidator::new(LaneId::SINGLE, validator).into(),
+        ]);
+    }
+    instructions
+}
+
 /// Execute and sign explicit active lane bindings with authority keys distinct from peer keys.
 pub fn deployment_lane_genesis_fixture() -> (SignedBlock, KeyPair) {
     static FIXTURE: std::sync::OnceLock<Fixture> = std::sync::OnceLock::new();
     let fixture = FIXTURE.get_or_init(|| {
         use iroha_data_model::{
-            account::Account,
-            asset::{AssetBalancePolicy, AssetDefinition, AssetId},
+            asset::{AssetBalancePolicy, AssetDefinition},
             domain::Domain,
-            isi::{ActivatePublicLaneValidator, Mint, Register, RegisterPublicLaneValidator},
+            isi::Register,
         };
-        use iroha_model_base::{domain::DomainId, metadata::Metadata, topology::LaneId};
+        use iroha_model_base::domain::DomainId;
 
         let _profile = ChainDiscriminantGuard::enter(CHAIN_DISCRIMINANT);
-        let staking = fixture_staking_policy();
-        // Lane zero must satisfy both the staking policy and the global election floor.
-        let bond = staking.min_validator_stake.max(
-            iroha_data_model::parameter::system::SumeragiNposParameters::default().min_self_bond,
-        );
-        let escrow = staking.stake_escrow_account_id;
-        let stake_asset = staking.stake_asset_id;
+        let stake_asset = fixture_staking_policy().stake_asset_id;
         let mut instructions: Vec<iroha_data_model::isi::InstructionBox> = vec![
             Register::domain(Domain::new(
                 DomainId::parse_fully_qualified("nexus.universal").unwrap(),
             ))
             .into(),
-            Register::account(Account::new(escrow.clone())).into(),
             Register::asset_definition(AssetDefinition::new(
                 stake_asset.clone(),
                 "Fixture stake",
@@ -534,33 +593,7 @@ pub fn deployment_lane_genesis_fixture() -> (SignedBlock, KeyPair) {
             ))
             .into(),
         ];
-        for seed in 110..114 {
-            let validator = AccountId::new(key(seed + 20, Algorithm::Ed25519).public_key().clone());
-            let peer = PeerId::new(key(seed, Algorithm::BlsNormal).public_key().clone());
-            instructions.extend([
-                Register::account(Account::new(validator.clone())).into(),
-                Mint::asset_quantity(
-                    bond.clone(),
-                    AssetId::new(stake_asset.clone(), validator.clone()),
-                )
-                .into(),
-                RegisterPublicLaneValidator::new(
-                    LaneId::SINGLE,
-                    validator.clone(),
-                    peer,
-                    validator.clone(),
-                    bond.clone(),
-                    Metadata::default(),
-                    iroha_data_model::nexus::PublicLaneMonetaryPlanV1::genesis_registration(
-                        AssetId::new(stake_asset.clone(), validator.clone()),
-                        AssetId::new(stake_asset.clone(), escrow.clone()),
-                        bond.clone(),
-                    ),
-                )
-                .into(),
-                ActivatePublicLaneValidator::new(LaneId::SINGLE, validator).into(),
-            ]);
-        }
+        instructions.extend(validator_registrations());
         Fixture::build_with_epoch_and_instructions(20, instructions)
     });
     (fixture.block.clone(), fixture.genesis.clone())

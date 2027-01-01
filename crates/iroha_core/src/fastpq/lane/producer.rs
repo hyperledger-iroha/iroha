@@ -730,7 +730,10 @@ impl Producer {
                 .get_or_insert_with(|| NativeFinalityCursorV1::new(selected));
             let target = NonZeroU64::new(self.height.max(2))
                 .ok_or(ProducerError::Identity("zero target"))?;
-            let Some(output) = cursor.advance_to_height(
+            // Kura appends before State publication. Authenticate the applied
+            // prefix against that journal without reading its unapplied suffix
+            // or requiring a proof of the current tip for historical work.
+            let Some(output) = cursor.advance_pq_replay(
                 &view,
                 target,
                 &self.state.ivm_execution_budget(),
@@ -801,6 +804,45 @@ mod tests {
             self.0.fetch_add(1, Ordering::SeqCst);
             Err(ProvingError::Busy)
         }
+    }
+
+    #[test]
+    fn genesis_source_survives_a_durable_but_unpublished_next_block() {
+        use crate::sumeragi::test_chain::Signers;
+
+        let (mut chain, original) = crate::fastpq::finalized_source::test_fixture::original_source(
+            iroha_primitives::numeric::Quantity::from(100_u32),
+            &[3],
+        );
+        drop(original);
+        let state = Arc::clone(chain.state());
+        state
+            .ivm_execution_budget()
+            .set_limit_bytes(2 * 1024 * 1024 * 1024);
+        let proposal = chain.proposal(Some(30_000), Vec::new());
+        let mut pending = chain.begin_proposal(proposal, Default::default()).unwrap();
+        pending.prepare(Signers::Quorum).unwrap();
+        pending.append_prepared().unwrap();
+        assert_eq!(state.committed_height(), 2);
+        assert_eq!(state.kura().exact_durable_blocks_count().unwrap(), 3);
+
+        let mut worker = WorkerProducer::new(state, FastpqProducer::default(), None);
+        worker.initialize().unwrap();
+        let producer = &mut worker.retained.as_mut().unwrap().as_mut_slice()[0];
+        let engine: Arc<dyn FastpqProofEngine> = Arc::new(BusyEngine(Arc::default()));
+        let shutdown = ShutdownSignal::new();
+        for _ in 0..8 {
+            producer.attempt(&engine, 0, &shutdown, None);
+            assert!(!producer.stopped, "{:?}", producer.cause);
+            if producer.source.is_some() {
+                break;
+            }
+        }
+        assert_eq!(producer.height, 1);
+        assert!(producer.source.is_some());
+        assert!(producer.h2.is_some());
+        assert!(!ProducerError::Finality(NativeFinalityCursorErrorV1::Source).retryable());
+        pending.publish(Signers::Quorum).unwrap();
     }
 
     #[test]

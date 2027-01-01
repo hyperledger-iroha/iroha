@@ -16,6 +16,7 @@ pub struct SoraProfileSelection {
     discovery: bool,
     nts_enforcement: bool,
     fastpq_artifacts: bool,
+    fastpq_sidecar: bool,
 }
 
 impl SoraProfileSelection {
@@ -56,6 +57,7 @@ impl SoraProfileSelection {
             storage: contains(&["sorafs", "storage", "enabled"]),
             discovery: contains(&["sorafs", "discovery", "discovery_enabled"]),
             nts_enforcement: contains(&["nts", "enforcement_mode"]),
+            fastpq_sidecar: contains(&["zk", "fastpq", "proof_sidecar_max_bytes"]),
             fastpq_artifacts: ["max_artifact_bytes", "max_artifacts", "max_total_bytes"]
                 .into_iter()
                 .any(|field| contains(&["kura", "fastpq_artifacts", field])),
@@ -69,7 +71,8 @@ impl SoraProfileSelection {
     /// admissions when network time is unhealthy. Explicit storage, discovery
     /// and time enforcement settings retain their parsed values. Any explicit
     /// FASTPQ storage limit selects the whole parsed storage policy, including
-    /// generic defaults for omitted fields.
+    /// generic defaults for omitted fields. The producer's sidecar limit is
+    /// selected independently and remains subject to the Kura object limit.
     pub fn apply(self, config: &mut actual::Root) {
         let storage_enabled = config.torii.sorafs_storage.enabled;
         let discovery_enabled = config.torii.sorafs_discovery.discovery_enabled;
@@ -89,6 +92,10 @@ impl SoraProfileSelection {
         {
             if !self.nts_enforcement {
                 config.nts.enforcement_mode = actual::NtsEnforcementMode::Reject;
+            }
+            if !self.fastpq_sidecar {
+                config.zk.fastpq.proof_sidecar_max_bytes =
+                    crate::parameters::defaults::taira::FASTPQ_PROOF_SIDECAR_MAX_BYTES;
             }
             if !self.fastpq_artifacts {
                 use crate::parameters::defaults::taira;
@@ -207,6 +214,10 @@ mod tests {
             loaded.apply(&mut config);
             assert_eq!(config.sumeragi.role, expected);
             assert_eq!(config.kura.fastpq_artifacts, taira::FASTPQ_ARTIFACT_POLICY);
+            assert_eq!(
+                config.zk.fastpq.proof_sidecar_max_bytes,
+                taira::FASTPQ_PROOF_SIDECAR_MAX_BYTES
+            );
         }
     }
 
@@ -337,10 +348,13 @@ mod tests {
         ] {
             let mut table: toml::Table =
                 include_str!("../tests/fixtures/base.toml").parse().unwrap();
-            let policy: toml::Table = format!("[kura.fastpq_artifacts]\n{assignment}")
-                .parse()
-                .unwrap();
+            let policy: toml::Table = format!(
+                "[kura.fastpq_artifacts]\n{assignment}\n[zk.fastpq]\nproof_sidecar_max_bytes = 65536"
+            )
+            .parse()
+            .unwrap();
             table.insert("kura".into(), policy["kura"].clone());
+            table.insert("zk".into(), policy["zk"].clone());
             let mut config =
                 actual::Root::from_toml_source(TomlSource::inline(table.clone())).unwrap();
             config.common.chain = TAIRA_CHAIN_ID.into();
@@ -355,6 +369,7 @@ mod tests {
             assert_eq!(inherited, SoraProfileSelection::from_table(&table));
             inherited.apply(&mut config);
             assert_eq!(config.kura.fastpq_artifacts, before, "{assignment}");
+            assert_eq!(config.zk.fastpq.proof_sidecar_max_bytes.get(), 65536);
             assert_eq!(
                 config.nts.enforcement_mode,
                 actual::NtsEnforcementMode::Reject

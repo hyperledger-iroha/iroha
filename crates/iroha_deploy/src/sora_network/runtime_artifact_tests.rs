@@ -79,6 +79,7 @@ fn genesis_key_files_are_canonical_consistent_and_non_overwriting() {
 fn raw_npos_genesis_receives_the_chain_bound_localnet_epoch_seed() {
     let chain_id = ChainId::from("pk3");
     let genesis = generate_raw_genesis(
+        None,
         REAL_GENESIS_ACCOUNT_KEYPAIR.public_key(),
         SumeragiConsensusMode::Npos,
         chain_id.as_str(),

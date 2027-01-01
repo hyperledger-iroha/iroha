@@ -129,10 +129,16 @@ def iroha():
 
 def daemon():
     path = Path(option("--config"))
-    config, root = tomllib.loads(path.read_text()), path.parent
-    journal = Path(config["kura"]["store_dir"]) / "blocks/canonical/blocks.hashes"
+    config = tomllib.loads(path.read_text())
+    if "extends" in config:
+        path = Path(config["extends"])
+        config = {**tomllib.loads(path.read_text()), **config}
+    root = path.parent
+    kura = Path(config["kura"]["store_dir"])
+    journal = kura / "blocks/canonical/blocks.hashes"
     records = Path(config["sumeragi"]["records_dir"])
-    record, snapshot = records / "aa/bb.record", Path(os.environ["SNAPSHOT_STORE_DIR"]) / "current"
+    record = records / "aa/bb.record"
+    snapshot = Path(config.get("snapshot", {}).get("store_dir", kura / "snapshot")) / "current"
 
     def readable():
         """The new layout's reader accepts both layouts, and the former one only its own."""
@@ -143,13 +149,15 @@ def daemon():
     def height():
         return len(journal.read_bytes()) // 32
 
-    if "--check-config" in ARGS:
+    if "--check-config" in ARGS and "--check-safety-record" not in ARGS:
         name = (root / "genesis.expected_hash").read_text().strip()
         return print(json.dumps({"status": "ready", "node_identity": {"network_id": name}}))
     if "--check-safety-record" in ARGS:
+        if "--check-config" not in ARGS:
+            sys.exit("missing --check-config")
         if not readable():
-            sys.exit("a start of this build would refuse the signing records")
-        return print(json.dumps({"global_height": height(), "records": 2}))
+            sys.exit("invalid Sumeragi safety record")
+        return print(json.dumps({"root_height": height(), "records": 2}))
     if "--check-replay" in ARGS:
         if (journal.parent / "old-format").exists():
             sys.exit("Error: cannot read signed genesis: unknown account layout")
@@ -158,6 +166,8 @@ def daemon():
         return print(json.dumps({"outcome": "matched", "tip_height": height(), "replayed_to": height(), "start": start,
                                  "divergence": None, "missing_height": None}))
     fresh = "--sumeragi-assert-fresh-key" in ARGS
+    if fresh and snapshot.parent.exists():
+        sys.exit("pre-created snapshot directory in a fresh Kura store")
     if os.read(198, 100) != b"k" * 71 or fresh == records.exists():
         sys.exit("wrong signer descriptor or first-boot flag")
     os.ftruncate(198, 0)
@@ -177,7 +187,14 @@ def daemon():
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            body = json.dumps({"blocks": sync(), "view_changes": 1, "build": {"git_commit_sha": f"fake{LAYOUT}"}}).encode()
+            if self.path == "/v1/time/now":
+                body = json.dumps({
+                    "enforcement_mode": "reject", "fallback": False, "sample_count": 3, "peer_count": 3,
+                    "health": {"healthy": True, "min_samples_ok": True, "offset_ok": True, "confidence_ok": True},
+                }).encode()
+            else:
+                body = json.dumps({"blocks": sync(), "view_changes": 1,
+                                   "build": {"git_commit_sha": f"fake{LAYOUT}"}}).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()

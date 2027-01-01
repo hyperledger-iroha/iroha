@@ -7,8 +7,11 @@
 //!   restores the node's snapshot and reproduces its blocks is `--check-replay`'s check
 //!   ([`crate::replay_check`]).
 //!
-//! Neither probe opens runtime-only secrets (runtime signer and beacon
-//! credential), binds a socket or mutates node storage. Both parse the configuration, which reads
+//! - `iroha3d --check-config --check-safety-record` checks the validator's stored records
+//!   against its configured key and the root instance bound by signed genesis.
+//!
+//! None of the probes open runtime-only secrets (runtime signer and beacon
+//! credential), bind a socket or mutate node storage. They parse the configuration, which reads
 //! the key files it names after their custody checks (`node_secrets::verify_config_key_custody`).
 
 use crate::authenticated_genesis::AuthenticatedGenesis;
@@ -402,6 +405,47 @@ pub fn run_check_storage(config: &Config) -> ReportResult<(), MainError> {
         .map_err(|error| Report::new(MainError::CheckStorage).attach(error))?;
     let json = norito::json::to_json(&report)
         .map_err(|error| Report::new(MainError::CheckStorage).attach(error.to_string()))?;
+    println!("{json}");
+    Ok(())
+}
+
+/// Inspect an existing validator's safety records while holding the stopped store lock.
+/// The caller authenticates the local genesis before passing it here.
+pub(super) fn run_check_safety_record(
+    config: &Config,
+    genesis: &iroha_data_model::block::SignedBlock,
+) -> ReportResult<(), MainError> {
+    use iroha_core::sumeragi::{
+        crypto::core_key, node::root_instance, records::inspect_safety_records,
+    };
+
+    let failure = |reason: String| Report::new(MainError::CheckStorage).attach(reason);
+    if !config.kura.store_dir.resolve_relative_path().is_dir() {
+        return Err(failure("missing Kura store for safety record check".into()));
+    }
+    let kura = open_kura_read_only(config).map_err(failure)?;
+    if kura.get_durable_block_hash(NonZeroUsize::MIN) != Some(genesis.hash()) {
+        return Err(failure(
+            "safety record check requires the original signed genesis in Kura".into(),
+        ));
+    }
+    let instance = root_instance(genesis, config.common.chain.as_ref())
+        .map_err(|error| Report::new(MainError::CheckStorage).attach(error))?;
+    let key = core_key(config.common.key_pair.public_key())
+        .map_err(|error| failure(error.to_string()))?;
+    let (root_height, records) =
+        inspect_safety_records(&config.sumeragi.records_dir, &instance, &key)
+            .map_err(|error| failure(error.to_string()))?;
+    #[derive(JsonSerialize)]
+    struct SafetyRecordReport {
+        root_height: u64,
+        records: usize,
+    }
+    let report = SafetyRecordReport {
+        root_height,
+        records,
+    };
+    let json = norito::json::to_json(&report).map_err(|error| failure(error.to_string()))?;
     println!("{json}");
     Ok(())
 }

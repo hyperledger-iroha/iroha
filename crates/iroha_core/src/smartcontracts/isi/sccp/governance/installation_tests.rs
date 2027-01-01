@@ -613,6 +613,7 @@ fn an_operator_needs_the_signed_foundation_to_use_the_second_ton_testnet_profile
             Some(catalog::sccp_solana_citizen_referenda_genesis_parameter_v1().unwrap()),
             true,
         ),
+        (Some(catalog::taira_genesis_parameter_v1().unwrap()), true),
     ] {
         let chain = signed_sccp_chain(NonZeroU64::new(1_000).unwrap(), |config| {
             config.genesis_parameters.push(Parameter::Custom(

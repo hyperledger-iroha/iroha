@@ -36,6 +36,8 @@ pub enum HybridError {
     Suite,
     /// Outside the authorized epoch or different from the requested height.
     Height,
+    /// An export requires a CommitQC. A valid PrepareQC cannot authorize it.
+    NotCommit,
     /// Invalid equal-vote committee size.
     Committee,
     /// Missing BLS proof of possession or a malformed production key.
@@ -64,6 +66,37 @@ pub enum HybridError {
     DigestLayout,
     /// A set of verified votes cannot form a certificate.
     Formation(FormError),
+}
+
+/// One CommitQC after both its native ML-DSA list and BLS aggregate passed.
+/// This value authenticates the votes under the supplied height configuration.
+/// Applying the block, admitting its epoch and deciding finality remain the caller's job.
+pub struct VerifiedHybridCommit<'a> {
+    qc: &'a Qc,
+    digest: Hash32,
+}
+
+impl<'a> VerifiedHybridCommit<'a> {
+    /// Full hybrid digest for the native chain, including the ML-DSA list.
+    #[must_use]
+    pub fn native_digest(&self) -> Hash32 {
+        self.digest
+    }
+
+    /// Original BLS certificate for external SCCP. Preserve the exact seat bitmap,
+    /// epoch, view, block and result. The destination still verifies its own evidence.
+    #[must_use]
+    pub fn sccp_qc(&self) -> &'a Qc {
+        self.qc
+    }
+
+    /// Exact signed message and its original seat mask for an XMSS attestation.
+    /// Never sort the auxiliary keys or re-encode a certificate digest as a vote.
+    #[must_use]
+    pub fn attestation_input(&self) -> (Vec<u8>, u32) {
+        let mask = self.qc.signers.ones().fold(0, |mask, i| mask | (1u32 << i));
+        (self.qc.preimage(), mask)
+    }
 }
 
 /// Both signature checks for one scheduled height. The caller must authenticate
@@ -157,6 +190,26 @@ impl<'a> HybridVerifier<'a> {
             .verify_qc(qc)
             .map_err(HybridError::Bls)?;
         self.qc_digest_after_bls(qc, list)
+    }
+
+    /// Project a verified CommitQC for the native, external SCCP and XMSS readers.
+    ///
+    /// # Errors
+    /// Rejects a non-commit, an unsupported seat count, or failure of either
+    /// mandatory half, including a signer ordering or authenticated height mismatch.
+    pub fn verify_commit<'q>(
+        &self,
+        qc: &'q Qc,
+        list: &PqSignatures,
+    ) -> Result<VerifiedHybridCommit<'q>, HybridError> {
+        if qc.kind != crate::message::VoteKind::Commit {
+            return Err(HybridError::NotCommit);
+        }
+        if self.roster.n() > 31 {
+            return Err(HybridError::Committee);
+        }
+        let digest = self.verify_qc(qc, list)?;
+        Ok(VerifiedHybridCommit { qc, digest })
     }
 
     // Only reachable after the full BLS verifier has checked this QC, either

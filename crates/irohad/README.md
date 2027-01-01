@@ -686,6 +686,11 @@ Run these with a new binary before it replaces an old one:
   used only when its hash equals the signed commitment. A mismatch outside the
   Nexus/AMX context comes from `chain`, `gov`, `oracle` or the
   other `nexus` service sections.
+- `iroha3d --config <file> --check-config --check-safety-record` takes the
+  stopped Kura store lock and checks the original signed genesis and the
+  validator's stored Sumeragi records. It prints `root_height` and `records`
+  as JSON. A reserved signing height can exceed the committed height. This
+  read-only check does not install keys or establish readiness to sign.
 - **Commissioned Taira** uses the original predecessor archive and foundation
   checkpoint. The storage probe authenticates that history on a temporary copy
   and compares the durable tips. Replay requires Strict snapshot restore,

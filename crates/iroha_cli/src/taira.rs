@@ -55,6 +55,8 @@ pub mod join;
 mod onboarding;
 #[path = "taira_parliament_seating.rs"]
 pub mod parliament_seating;
+#[path = "taira_verify_public.rs"]
+pub(crate) mod verify_public;
 use iroha_wallet::faucet_pow::{solve_account_faucet_claim, validate_puzzle_identity};
 const DEFAULT_PUBLIC_ROOT: &str = "https://taira.sora.org";
 const DEFAULT_CHAIN_ID: &str = iroha_torii_shared::TAIRA_CHAIN_ID;
@@ -216,6 +218,8 @@ pub enum Command {
     Account(onboarding::AccountCommand),
     /// Check Taira read-side health and MCP route posture.
     Doctor(Doctor),
+    /// Submit paid ordinary-user transactions and verify their effects on the named testnet.
+    VerifyPublic(verify_public::VerifyPublic),
     /// Run a public RAM-LFE affine test on Taira and check its result locally.
     RamLfeAffine(RamLfeAffine),
     /// Seat the SORA Parliament in a freshly generated Kagami Taira network: genesis citizens
@@ -261,6 +265,9 @@ impl Run for Command {
             }
             Self::Account(cmd) => cmd.run(context),
             Self::Doctor(cmd) => cmd.run(context),
+            Self::VerifyPublic(_) => {
+                eyre::bail!("public verification must run without client credentials")
+            }
             Self::RamLfeAffine(cmd) => cmd.run(context),
             Self::SeatParliament(cmd) => cmd.run(context),
             #[cfg(unix)]

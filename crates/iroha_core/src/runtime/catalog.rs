@@ -37,16 +37,15 @@ mod contract_lifecycle;
 mod deferred_consent;
 pub(crate) mod generic_carriers;
 mod global_foundation;
-pub(crate) use global_foundation::{
-    GlobalFoundation, has_foundation_form, names_global_foundation,
-};
+pub(crate) use global_foundation::{GlobalFoundation, names_global_foundation};
 pub use global_foundation::{
     LOCAL_TIME_IRONWOOD_PARAMETER, axt_source_receipts_genesis_parameter_v1,
-    citizen_referenda_genesis_parameter_v1, commission_only_genesis_parameter,
+    citizen_referenda_genesis_parameter_v1, commission_only_genesis_parameter, has_foundation_form,
     local_time_ironwood_genesis_v1, npos_election_genesis_parameter_v1,
     private_swap_genesis_parameter_v1, sccp_citizen_referenda_genesis_parameter_v1,
     sccp_genesis_parameter_v1, sccp_solana_citizen_referenda_genesis_parameter_v1,
     sccp_solana_genesis_parameter_v1, sorafs_reliability_genesis_parameter_v1,
+    taira_genesis_parameter_v1,
 };
 mod ironwood_signing_keys;
 pub(crate) mod ivm_c10;

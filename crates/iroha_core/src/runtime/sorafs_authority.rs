@@ -15,7 +15,9 @@ use iroha_data_model::{
 };
 
 use super::catalog::{
-    AdditionDefinitions, CatalogError, ReleaseCatalog, additions::SORAFS_AUTHORITY,
+    AdditionDefinitions, CatalogError, ReleaseCatalog,
+    additions::{SCCP_RISK, SCCP_TOKEN_REGISTRATION, SORAFS_AUTHORITY},
+    sccp,
 };
 
 pub(crate) const SERVICE: &str = "sorafs_authority_governance";
@@ -329,7 +331,28 @@ pub(super) fn draft(
         else {
             continue;
         };
-        let next = replacement(implementation.clone(), profile, &storage)?.id()?;
+        // Verifier hooks take no storage handles. SCCP instruction owners
+        // are projected onto the new native bundle with their own code
+        // closure (catalog::sccp::compile_sccp_addition). Require the exact
+        // compiled descriptor in each case, including its original events.
+        let next = match catalog.native_module(id) {
+            Some(module) if module.starts_with(sccp::PREFIX)
+                && matches!(&implementation.entrypoint, EntrypointV1::Hook(hook) if hook == module) => {
+                let mut verifier = implementation.clone();
+                verifier.services_profile = profile;
+                DefinitionDescriptorV1::Implementation(verifier)
+            }
+            Some(module) if module == SCCP_RISK.module || module == SCCP_TOKEN_REGISTRATION.module => {
+                let DefinitionDescriptorV1::Implementation(mut projected) =
+                    replacement(implementation.clone(), profile, &storage)?
+                else {
+                    return Err(failure("missing native SCCP owner"));
+                };
+                projected.code.clone_from(&implementation.code);
+                DefinitionDescriptorV1::Implementation(projected)
+            }
+            _ => replacement(implementation.clone(), profile, &storage)?,
+        }.id()?;
         if !catalog.definitions.contains_key(&next) {
             return Err(CatalogError::UnsupportedServices(next));
         }

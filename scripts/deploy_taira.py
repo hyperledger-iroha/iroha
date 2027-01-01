@@ -6,6 +6,8 @@ in a private directory outside Git. Later invocations need no options. Taira
 can initialize vacant seats. Incompatible occupied seats require a separately
 certified full-State transition and retain their original signed history. One
 named network can be replaced under the owner's recorded exception.
+Every successful invocation, including a repeat, runs paid test transactions
+from new faucet-funded accounts. --plan-only never builds, contacts hosts or writes.
 """
 from __future__ import annotations
 
@@ -189,7 +191,7 @@ print(json.dumps(result))
         os.fchmod(out.fileno(), 0o600)
         os.fchmod(err.fileno(), 0o600)
         child = subprocess.run(argv, input=code.encode(), stdout=out, stderr=err,
-                               timeout={"inspect_host": 180, "verify_running": 900}.get(function))
+                               timeout={"inspect_host": 180, "verify_running": 1800}.get(function))
     need(child.returncode == 0, f"{name} failed. Check {log} and the retained host attempt")
     response = read(result)
     need(response != {"action": "reset-pending"},
@@ -404,11 +406,18 @@ def initialize(candidate, profile, transport, attempt, replacement=None):
 
 
 def verify_installed(transport, attempt, network, inputs, candidate):
-    """Prove all four running validators, their programs and AppArmor labels against this release."""
+    """Only a completed public-user exercise on the selected release can finish a rollout."""
+    progress("Checking all four validators, then testing public signers, tokens, SCCP and contracts")
     verified = remote(transport, attempt, "verify", "verify_running", network, *inputs,
                       candidate.commit, candidate.digests)
-    need(verified == {"commit": candidate.commit, "network_id": network, "verified": True},
-         "the running Taira release does not match this deployment")
+    need(verified.get("commit") == candidate.commit and verified.get("network_id") == network
+         and verified.get("verified") is True, "the running Taira release does not match this deployment")
+    receipt = verified.get("public_nexus")
+    need(isinstance(receipt, dict) and receipt.get("network_id") == network,
+         "missing public Nexus verification for the installed network")
+    host.validate_public_receipt(receipt, network, verified.get("algorithms"))
+    progress(f"Verified {len(verified['algorithms'])} signing algorithms, token issuance and transfers, "
+             f"SCCP registration and contract state. Receipts in {attempt / 'verify.json'}")
 
 
 def deploy(args):
@@ -456,10 +465,8 @@ def deploy(args):
         pin_replacement(state, replacement["network_id"], network)
         # Only after the anchor names the new network: a validator outside its AppArmor
         # profile then fails this command and every repeat, but hides nothing.
-        verify_installed(transport, attempt, network, inputs, candidate)
         fresh = True
     elif not fresh and record["current"]["commit"] == commit:
-        verify_installed(transport, attempt, network, inputs, candidate)
         progress("This exact Taira release is already installed")
     elif not fresh:
         decision = update_existing(record, candidate, attempt, signer=profile["signer"])
@@ -469,6 +476,7 @@ def deploy(args):
     else:
         network = initialize(candidate, profile, transport, attempt)
         retry.write_public(anchor, {"network_id": network})
+    verify_installed(transport, attempt, network, inputs, candidate)
     retry.write_public(attempt / "completed.json", {"commit": commit, "network_id": network, "fresh_genesis": fresh})
     progress(f"Complete. Taira {commit[:12]} on {network}")
 
@@ -503,6 +511,9 @@ def main():
                  else "full_inrou on fresh genesis" if replacement is not None
                  else "compatible update or full_inrou on vacant seats")
         print(f"Taira OVH Linux x86_64  •  4 validators  •  {scope}")
+        print("Verify all public Nexus signing algorithms, token creation, mint and transfer, "
+              "SCCP registration, contract deployment, call and state readback.")
+        print("Every deployment uses new ordinary accounts and spends faucet XOR, including repeats.")
         print("Build and install", ", ".join(name for name, _ in release.BINARIES))
         print("Enable package defaults plus", ", ".join(release.TAIRA_RELEASE_FEATURES))
         if args.preserve_ledger:
