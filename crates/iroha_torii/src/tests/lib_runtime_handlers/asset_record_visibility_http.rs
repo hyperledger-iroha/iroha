@@ -5,7 +5,7 @@ mod asset_record_visibility_http {
     use std::collections::BTreeSet;
 
     use axum::http::{Method, StatusCode};
-    use iroha_core::state::World;
+    use iroha_core::{smartcontracts::Execute as _, state::World};
     use iroha_crypto::{Hash, KeyPair};
     use iroha_data_model::{
         Registrable,
@@ -196,11 +196,15 @@ mod asset_record_visibility_http {
                     100,
                     None,
                 )
-                .into()
             });
+            // Only the reads are under test. The offers are made without a transaction, because
+            // the initial executor admits no NFT market instruction.
             let site = Site::start("asset-record-visibility", world, |chain| {
-                let offered = chain.sign(&issuer, offers, 2_000);
-                assert_eq!(chain.commit_at(2_000, vec![offered]), [true]);
+                chain.setup_world_at(2_000, |transaction| {
+                    for offer in offers {
+                        offer.execute(&owner, transaction).expect("NFT offer");
+                    }
+                });
             });
             Self {
                 site,

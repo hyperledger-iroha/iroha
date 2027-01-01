@@ -249,7 +249,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_page_scan_needs_a_free_query_worker() {
-        let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests();
+        let mut app = crate::tests_runtime_handlers::mk_native_app_state_for_tests();
         let state = std::sync::Arc::get_mut(&mut app).expect("unique app state");
         state.query_queue_timeout = std::time::Duration::ZERO;
         state.query_inflight = std::sync::Arc::new(tokio::sync::Semaphore::new(1));

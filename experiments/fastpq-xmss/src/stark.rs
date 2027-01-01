@@ -1,13 +1,14 @@
 //! Dedicated XMSS STARK. A prepared statement binds an ordered Commit batch.
 //! The proof has no per-signature fields. Two sumchecks link private XMSS
-//! verification to the batched Keccak GKR and a single joint WHIR opening.
+//! verification to one or two Keccak domains with one batched WHIR opening.
 
+mod domains;
 mod public;
 mod wiring;
 mod witness;
 
 use fastpq_prover::XmssRelation;
-use fastpq_xmss_kernel::verify_xmss_kernel;
+use fastpq_xmss_kernel::{StackLayout, verify_xmss_kernel};
 use fiat_shamir_prover::ProverState;
 use keccak_gkr::{Shape, Witness};
 use lean_xmss::LeanXmssSignature as Signature;
@@ -30,7 +31,7 @@ const ADDERS: [(usize, usize); 7] = [(80, 2), (40, 3), (20, 4), (10, 5), (5, 6),
 const CARRIES: usize = 232;
 
 const MAX_PROOF_BYTES: usize = 1 << 20;
-const DOMAIN: &[u8] = b"iroha:fastpq:xmss-160:dense80-gkr12-whir4:v1";
+const DOMAIN: &[u8] = b"iroha:fastpq:xmss-160:batch80-gkr12-whir4:v1";
 
 /// Bind the entire independently prepared routing description before the
 /// commitment. Widths are fixed-size public data, never prover advice.
@@ -54,6 +55,7 @@ fn binding(statement: &Statement) -> [u8; 32] {
 struct Layout {
     offsets: [usize; LOCAL + 1],
     depth: usize,
+    domains: Vec<usize>,
 }
 
 impl Layout {
@@ -78,7 +80,12 @@ impl Layout {
             };
             offsets[row + 1] = offsets[row] + len;
         }
-        Some(Self { offsets, depth })
+        let domains = domains::plan(offsets[LOCAL]);
+        Some(Self {
+            offsets,
+            depth,
+            domains,
+        })
     }
 
     fn interval(&self, row: usize) -> std::ops::Range<usize> {
@@ -89,13 +96,18 @@ impl Layout {
         self.offsets[LOCAL]
     }
 
-    fn shape(&self) -> Shape {
-        // The checked WHIR configuration requires at least two blocks.
-        Shape::new(self.written().max(2 * STRIDE), DEPTH)
+    /// Wiring spans a virtual cube. Each Keccak domain covers a
+    /// disjoint aligned subcube. The unused suffix has zero projections.
+    fn log_n(&self) -> usize {
+        self.written().max(2 * STRIDE).next_power_of_two().ilog2() as usize
+    }
+
+    fn domain_logs(&self) -> Vec<usize> {
+        self.domains.iter().map(|n| n.ilog2() as usize).collect()
     }
 
     fn pack(&self, inputs: &[[u64; 25]]) -> Vec<[u64; 25]> {
-        let mut packed = vec![[0; 25]; self.shape().n()];
+        let mut packed = vec![[0; 25]; self.domains.iter().sum()];
         for row in 0..LOCAL {
             for (rank, target) in packed[self.interval(row)].iter_mut().enumerate() {
                 *target = inputs[rank * LOCAL + row];
@@ -106,13 +118,13 @@ impl Layout {
 }
 
 impl Statement {
-    /// Logical states, physical blocks with data and full committed domain.
-    pub(crate) fn trace_counts(&self) -> (usize, usize, usize) {
+    /// Logical states, physical blocks with data and ordered domain sizes.
+    pub(crate) fn trace_counts(&self) -> (usize, usize, Vec<usize>) {
         let layout = Layout::new(self).expect("prepared statement");
         (
             layout.written(),
             layout.written().div_ceil(STRIDE),
-            layout.shape().n(),
+            layout.domains,
         )
     }
 }
@@ -146,13 +158,12 @@ impl Proof {
         let Some(layout) = Layout::new(statement) else {
             return false;
         };
-        let log_n = layout.shape().n_log();
         verify_xmss_kernel(
             primitives::hash::hash(DOMAIN),
             binding(statement),
-            log_n,
+            &layout.domain_logs(),
             &self.bytes,
-            |transcript| wiring::verify(transcript, &air, &layout, log_n),
+            |transcript| wiring::verify(transcript, &air, &layout),
         )
         .is_ok()
     }
@@ -173,33 +184,63 @@ fn prove_states(statement: &Statement, inputs: &[[u64; 25]]) -> Option<Vec<u8>> 
         return None;
     }
     let layout = Layout::new(statement)?;
-    let shape = layout.shape();
     let inputs = layout.pack(inputs);
-    let mu = shape.stack_log();
-    let config = verifier::derive_config(mu, RATE_LOG).ok()?;
-    let mut storage = primitives::uninit_vec::<F64>(1 << mu);
-    // Only elide actual zero states. The full domain, including their
-    // permutation outputs, stays in both the commitment and the wiring.
-    let written = layout.written();
-    let witness = Witness::generate(shape, &inputs[..written], &mut storage);
-    // SAFETY: the pinned generator initializes the full stack, including
-    // zero-padding unused slots and padding the final block of instances.
-    // The slice has exactly 2^stack_log words and no spare tail.
-    let mut committed = unsafe { primitives::assume_init_vec(storage) };
-    let held = shape.committed_len();
     let mut ps = ProverState::new(
         Digest(primitives::hash::hash(DOMAIN)).words(),
         Digest(binding(statement)).words(),
     );
-    let (commitment, data) = pcs::whir::commit(&committed[..held], mu, RATE_LOG);
+    let stack = StackLayout::new(&layout.domain_logs())?;
+    let config = verifier::derive_config(stack.log, RATE_LOG).ok()?;
+    let mut blocks = Vec::with_capacity(layout.domains.len());
+    let mut start = 0;
+    for &size in &layout.domains {
+        let shape = Shape::new(size, DEPTH);
+        let mut storage = primitives::uninit_vec::<F64>(1 << shape.stack_log());
+        let end = (start + size).min(layout.written());
+        let witness = Witness::generate(shape, &inputs[start..end], &mut storage);
+        // SAFETY: the pinned generator initializes the entire block,
+        // including spare slots and zero padding of the last domain.
+        let block = unsafe { primitives::assume_init_vec(storage) };
+        blocks.push((shape, witness, block));
+        start += size;
+    }
+    // The head is already in stack order. Preserve the tail's local view
+    // for its GKR, including any head words that fall in its spare slots.
+    let mut committed = std::mem::take(&mut blocks[0].2);
+    if let Some((_, _, tail)) = blocks.get_mut(1) {
+        committed.resize(1 << stack.log, F64(0));
+        stack.place_tail(&mut committed, tail);
+    }
+    let held = &committed[..stack.words()];
+    let (commitment, data) = pcs::whir::commit(held, stack.log, RATE_LOG);
     ps.add_root(&commitment.root);
-    let ood = pcs::ood::ood_sample(&mut ps, &committed[..held], mu);
-    let claim = wiring::prove(&mut ps, &air, shape, &layout, &inputs);
+    let ood = pcs::ood::ood_sample(&mut ps, held, stack.log);
+    let claims = wiring::prove(&mut ps, &air, &layout, &inputs);
     drop(inputs);
-    let opening = witness.prove(&mut ps, &committed, &claim);
-    drop(witness);
-    let ring = opening.into_pcs_claims(0);
-    committed.truncate(held);
+    if claims.len() != blocks.len() {
+        return None;
+    }
+    // Bind every set of 64 slices before sampling the shared ring map.
+    // All lifted points refer to the whole stack at offset zero.
+    let mut ring = pcs::stack_open::RingSwitchOpen {
+        offset: 0,
+        claims: Vec::with_capacity(blocks.len()),
+    };
+    for (i, ((shape, witness, block), claim)) in blocks.into_iter().zip(claims).enumerate() {
+        let local = if i == 0 {
+            &committed[..1 << shape.stack_log()]
+        } else {
+            &block
+        };
+        let opening = witness.prove(&mut ps, local, &claim);
+        for mut claim in opening.into_pcs_claims(0).claims {
+            let mut point = claim.suffix_point.into_iter().map(wiring::encode).collect();
+            stack.lift(i, &mut point);
+            claim.suffix_point = point.into_iter().map(wiring::decode).collect();
+            ring.claims.push(claim);
+        }
+    }
+    committed.truncate(stack.words());
     pcs::stack_open::open_batch_mixed_whir_stacked(
         &mut ps,
         committed,

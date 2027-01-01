@@ -3,8 +3,8 @@
  "subject": {
   "kind": "isi_catalog",
   "name": "Iroha Special Instructions",
-  "registered": 475,
-  "covered": 475
+  "registered": 476,
+  "covered": 476
  },
  "checkers": [
   {
@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 4196,
+  "proved": 4204,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -29561,6 +29561,121 @@
      "kind": "witness",
      "status": "proved",
      "title": "(Iroha.Isi.Governance.Sccp.Rotation.exec Iroha.Isi.Witness.SccpValue.alice\n        Iroha.Isi.Witness.SccpRecovery.handoff).succeeds\n    { ledger := (Iroha.Isi.Witness.SccpValue.w Iroha.Isi.Witness.SccpValue.s0).ledger,\n      authz := (Iroha.Isi.Witness.SccpValue.w Iroha.Isi.Witness.SccpValue.s0).authz,\n      fam := Iroha.Isi.Witness.SccpRecovery.rotationState } =\n  true",
+     "location": null,
+     "axioms": [],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
+   "name": "iroha.sccp.register_token.v1",
+   "kind": "Governance",
+   "model": "Iroha.Isi.Governance.Sccp.Token.exec",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::RegisterSccpTokenV1 => token_registration::execute,",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/token_registration.rs::pub const REGISTRATION_FEE_XOR:",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/token_registration.rs::pub(super) fn execute(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub(super) fn ensure_route_asset(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub(super) fn open_empty_route(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn execute_user_numeric_asset_transfer("
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Governance.Sccp.Token.ok_iff",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (c : Iroha.Isi.Governance.Sccp.Token.Context) (a : Iroha.AccountId) (d : Iroha.AssetDefId)\n  (w w' : Iroha.World Iroha.Isi.Governance.Sccp.Token.State),\n  (Iroha.Isi.Governance.Sccp.Token.exec c a d).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Sccp.Token.eligible c a d w = true ∧\n      a ≠ c.sink ∧\n        ∃ l,\n          w.ledger.move (Iroha.Isi.Governance.Sccp.Token.key c a) (Iroha.Isi.Governance.Sccp.Token.key c c.sink)\n                Iroha.Isi.Governance.Sccp.Token.fee =\n              Except.ok l ∧\n            w' =\n              {\n                ledger :=\n                  Iroha.Isi.Governance.Sccp.Token.withEscrow c (Iroha.Isi.Governance.Sccp.Token.opens c d w.fam) l,\n                authz := w.authz, fam := Iroha.Isi.Governance.Sccp.Token.record c a d w.fam }",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Sccp.Token.within",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (c : Iroha.Isi.Governance.Sccp.Token.Context) (a : Iroha.AccountId) (d : Iroha.AssetDefId),\n  Iroha.Prog.Within { fam := true, moves := true, registers := true } (Iroha.Isi.Governance.Sccp.Token.exec c a d)",
+     "location": null,
+     "axioms": [],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Sccp.Token.signer",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Governance.Sccp.Token.Context} {a : Iroha.AccountId} {d : Iroha.AssetDefId}\n  {w w' : Iroha.World Iroha.Isi.Governance.Sccp.Token.State},\n  (Iroha.Isi.Governance.Sccp.Token.exec c a d).run w = Except.ok ((), w') →\n    w'.fam.receipts d = some (a, c.height) ∧ w'.authz = w.authz",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Sccp.Token.paid",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Governance.Sccp.Token.Context} {a : Iroha.AccountId} {d : Iroha.AssetDefId}\n  {w w' : Iroha.World Iroha.Isi.Governance.Sccp.Token.State},\n  (Iroha.Isi.Governance.Sccp.Token.exec c a d).run w = Except.ok ((), w') →\n    w'.ledger.amount (Iroha.Isi.Governance.Sccp.Token.key c a) + Iroha.Isi.Governance.Sccp.Token.fee =\n        w.ledger.amount (Iroha.Isi.Governance.Sccp.Token.key c a) ∧\n      w'.ledger.amount (Iroha.Isi.Governance.Sccp.Token.key c c.sink) =\n        w.ledger.amount (Iroha.Isi.Governance.Sccp.Token.key c c.sink) + Iroha.Isi.Governance.Sccp.Token.fee",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Sccp.Token.conserved",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Governance.Sccp.Token.Context} {a : Iroha.AccountId} {d : Iroha.AssetDefId}\n  {w w' : Iroha.World Iroha.Isi.Governance.Sccp.Token.State},\n  (Iroha.Isi.Governance.Sccp.Token.exec c a d).run w = Except.ok ((), w') → w'.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Sccp.Token.once",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Governance.Sccp.Token.Context} {a : Iroha.AccountId} {d : Iroha.AssetDefId}\n  {w w' : Iroha.World Iroha.Isi.Governance.Sccp.Token.State},\n  (Iroha.Isi.Governance.Sccp.Token.exec c a d).run w = Except.ok ((), w') →\n    ∀ (later : Iroha.Isi.Governance.Sccp.Token.Context) (b : Iroha.AccountId)\n      (z : Iroha.World Iroha.Isi.Governance.Sccp.Token.State),\n      (Iroha.Isi.Governance.Sccp.Token.exec later b d).run w' ≠ Except.ok ((), z)",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Sccp.Token.custody",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Governance.Sccp.Token.Context} {a : Iroha.AccountId} {d : Iroha.AssetDefId}\n  {w w' : Iroha.World Iroha.Isi.Governance.Sccp.Token.State},\n  (Iroha.Isi.Governance.Sccp.Token.exec c a d).run w = Except.ok ((), w') →\n    w'.fam.kusdRoute =\n      if d = c.kusd ∧ w.fam.kusdRoute = none then some { account := c.escrow, revisions := [], liability := 0 }\n      else w.fam.kusdRoute",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.SccpToken.registered",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Governance.Sccp.Token.exec Iroha.Isi.Witness.SccpToken.ctx Iroha.Isi.Witness.SccpToken.signerId\n        Iroha.Isi.Witness.SccpToken.ctx.kusd).succeeds\n    (Iroha.Isi.Witness.SccpToken.sample Iroha.Isi.Governance.Sccp.Token.fee) =\n  true",
      "location": null,
      "axioms": [],
      "counterexample": null,

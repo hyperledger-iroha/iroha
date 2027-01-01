@@ -183,7 +183,8 @@ pub fn activate_additions_for_testing(
             continue;
         }
         if current.active.contains(&addition.implementation)
-            || (addition.module == catalog::additions::ACCOUNT_SIGNING_KEYS.module
+            || ((addition.module == catalog::additions::ACCOUNT_SIGNING_KEYS.module
+                || addition.module == catalog::additions::SCCP_TOKEN_REGISTRATION.module)
                 && current.bindings.iter().any(|binding| {
                     catalog.native_module(&binding.implementation) == Some(addition.module)
                 }))

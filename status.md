@@ -490,7 +490,9 @@ lifecycle-witness and release qualification remain open.
 
 Following the 2026-12-22 Taira upgrade, the public endpoint serves network
 `hash:2536F59628AD89451C8B54A43AD37D59C7A002381D38041A682624624FFAEE5B#21F5`
-and reports build `7e3dae85f0`. The first 154 public headers link to this
+and reported build `1f10f96c17` on 2027-01-01. Neither this repository nor its
+remote holds that revision, so no [local update rehearsal](scripts/taira_local_rehearsal.py)
+has run from the installed release. The first 154 public headers link to this
 genesis. Its four advertised genesis validator keys differ from all four
 original keys. The basic doctor accepted the faucet policy. Runtime and
 selection reads still require authentication.

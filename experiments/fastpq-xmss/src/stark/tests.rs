@@ -187,13 +187,15 @@ fn dense_intervals_have_no_internal_padding_at_requested_sizes() {
         };
         let layout = Layout::new(&statement).unwrap();
         let parents: usize = widths.into_iter().map(usize::from).sum();
-        let (states, blocks, domain) = statement.trace_counts();
+        let (states, blocks, sizes) = statement.trace_counts();
         assert_eq!(
             states,
             count * (104 + count.next_power_of_two().ilog2() as usize) + parents
         );
         assert_eq!(blocks, states.div_ceil(512));
-        assert_eq!(domain, states.next_power_of_two());
+        assert_eq!(sizes, domains::plan(states));
+        assert_eq!(1 << layout.log_n(), states.next_power_of_two());
+        assert!(sizes.iter().sum::<usize>() >= states);
         assert_eq!(layout.offsets[126] - layout.offsets[94], parents);
         assert_eq!(layout.interval(148).end, states);
         assert!(layout.interval(149).is_empty());
@@ -229,4 +231,65 @@ fn dense_trace_binds_unaligned_runs_and_only_pads_the_suffix() {
     assert!(trace[pos..].iter().all(|state| *state == [0; 25]));
     let bytes = prove_states(&statement, &states).unwrap();
     assert!(Proof { bytes }.verify(&statement));
+}
+
+#[test]
+fn joint_opening_binds_both_sides_of_the_crossing_parent_row() {
+    // A single full-committee QC places the split inside the fourth
+    // XMSS parent row. Both domains must agree with one global vote proof.
+    let (batch, sigs) = generate(31, 1);
+    let (statement, mut states) = witness::inputs(&batch, &sigs).unwrap();
+    let layout = Layout::new(&statement).unwrap();
+    assert_eq!(layout.domains, [2048, 1024]);
+    let boundary = layout.domains[0];
+    let parents = layout.interval(97);
+    assert!(parents.contains(&(boundary - 1)) && parents.contains(&boundary));
+    let proof = Proof {
+        bytes: prove_states(&statement, &states).unwrap(),
+    };
+    assert!(proof.verify(&statement));
+
+    // One root and one OOD evaluation precede the common wiring and
+    // both reductions. No second root, extra opening or suffix is allowed.
+    for range in [0..32, 32..56, 56..80] {
+        let mut missing = proof.clone();
+        missing.bytes.drain(range);
+        assert!(!missing.verify(&statement));
+    }
+    let mut extra = proof.clone();
+    extra.bytes.extend_from_within(0..32);
+    assert!(!extra.verify(&statement));
+    for pos in [0, 32, 56, proof.proof_bytes() / 2, proof.proof_bytes() - 1] {
+        let mut changed = proof.clone();
+        changed.bytes[pos] ^= 1;
+        assert!(!changed.verify(&statement));
+    }
+    // Bypass preflight. All permutations are recomputed correctly, but
+    // a parent on either side has the wrong public parameter.
+    for pos in [boundary - 1, boundary] {
+        let rank = pos - parents.start;
+        states[rank * LOCAL + 97][0] ^= 1;
+        let bytes = prove_states(&statement, &states).unwrap();
+        assert!(!Proof { bytes }.verify(&statement));
+        states[rank * LOCAL + 97][0] ^= 1;
+    }
+}
+
+#[test]
+fn joint_opening_verifies_reversed_and_aligned_windows_inside_the_head() {
+    // Four validators make it inexpensive to exercise both ways of fitting
+    // a second reduction inside one block, including non-power-of-two votes.
+    for (qcs, head) in [(13, 4096), (25, 8192)] {
+        let (batch, signatures) = generate(4, qcs);
+        let statement = prepare(&batch).unwrap();
+        let layout = Layout::new(&statement).unwrap();
+        assert_eq!(layout.domains, [head, 1024]);
+        let stack = StackLayout::new(&layout.domain_logs()).unwrap();
+        assert_eq!(1 << stack.log, 64 * head);
+        let proof = prove(&batch, &signatures).unwrap();
+        assert!(proof.verify(&statement));
+        let mut truncated = proof.clone();
+        truncated.bytes.truncate(proof.proof_bytes() - 32);
+        assert!(!truncated.verify(&statement));
+    }
 }
