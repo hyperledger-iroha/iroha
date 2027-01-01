@@ -58,7 +58,7 @@ fn policy_projection_checks_actual_original_source_at_entry_and_successful_exit(
         *authority.genesis.genesis.hash().as_ref()
     );
     assert_eq!(intent.provider_plans().unwrap().len(), 3);
-    // Fault injection is confined to this test. Production view projections perform no I/O.
+    // Fault injection is confined to this test. The provider plan projection reads no keys.
     generation
         .write_atomic("peer3.toml", &changed, PublishMode::Replace)
         .unwrap();
@@ -163,4 +163,140 @@ fn publication_intent_projection_preserves_network_scope_and_decode_admission() 
             .unwrap(),
         expected.configuration_table().unwrap()
     );
+}
+
+#[test]
+fn policy_role_keys_keep_native_reads_and_physical_admission() {
+    use StreamTokenAuthorityRole as Role;
+    use iroha_fs::CustodyWorkV1;
+    use norito::core::DecodeBudgetContext;
+
+    let _resources = crate::managed::native_test_guard();
+    let (_temporary, authority) = fixture();
+    let intent = authority.original_intent().unwrap();
+    for selected in &authority.manifest.providers {
+        let provider = selected.provider_id;
+        for role in [
+            Role::TokenSigner,
+            Role::CustodyAttester,
+            Role::GatewayOperator,
+            Role::GatewayObserver,
+        ] {
+            let before = CustodyWorkV1::current_thread();
+            let expected = authority.provider_role_key(provider, role).unwrap();
+            let ordinary = CustodyWorkV1::current_thread().since(before);
+            let before = CustodyWorkV1::current_thread();
+            let actual = intent.provider_role_key(provider, role).unwrap();
+            let shared = CustodyWorkV1::current_thread().since(before);
+            assert_eq!(actual, expected);
+            // Complete ancestry before and after the private read, and after decoding.
+            assert_eq!(shared.ancestry_walks, 3);
+            assert!(shared.ancestry_opens < ordinary.ancestry_opens);
+
+            let caller =
+                DecodeBudgetContext::new(creating_original_tests::limits(64 * 1024 * 1024));
+            let before = CustodyWorkV1::current_thread();
+            let active = caller
+                .with(|| intent.provider_role_key(provider, role))
+                .unwrap();
+            assert_eq!(CustodyWorkV1::current_thread().since(before), ordinary);
+            assert_eq!(active, expected);
+        }
+    }
+    let provider = authority.manifest.providers[0].provider_id;
+    let mut wrong = authority.prepared.clone();
+    wrong.peers.clear();
+    assert!(
+        authority
+            .profile
+            .fresh_provider_role_key(&wrong, &authority.manifest, provider, Role::TokenSigner)
+            .is_err()
+    );
+    let mut foreign = authority.manifest.clone();
+    foreign.providers[1].authorities.clear();
+    assert!(
+        authority
+            .profile
+            .fresh_provider_role_key(&authority.prepared, &foreign, provider, Role::TokenSigner)
+            .is_err()
+    );
+    intent.finish().unwrap();
+
+    let caller = DecodeBudgetContext::new(creating_original_tests::limits(64 * 1024 * 1024));
+    let owned = caller
+        .with(|| {
+            ServiceAuthority::open_network(&authority.prepared, NetworkPurpose::ServiceObservation)
+        })
+        .unwrap();
+    assert!(matches!(&owned.profile, AuthorityProfile::Owned(_)));
+    let intent = owned.original_intent().unwrap();
+    let before = CustodyWorkV1::current_thread();
+    let expected = owned
+        .provider_role_key(provider, Role::TokenSigner)
+        .unwrap();
+    let ordinary = CustodyWorkV1::current_thread().since(before);
+    let before = CustodyWorkV1::current_thread();
+    let actual = intent
+        .provider_role_key(provider, Role::TokenSigner)
+        .unwrap();
+    assert_eq!(CustodyWorkV1::current_thread().since(before), ordinary);
+    assert_eq!(actual, expected);
+    intent.finish().unwrap();
+}
+
+#[test]
+fn policy_role_keys_refuse_replacement_during_projection() {
+    use StreamTokenAuthorityRole as Role;
+
+    let _resources = crate::managed::native_test_guard();
+    let (_temporary, authority) = fixture();
+    let provider = authority.manifest.providers[0].provider_id;
+    let root = authority.prepared.context.client_config.parent().unwrap();
+    let providers = PrivateDirectory::open_exact(
+        root.join("runtime")
+            .join("stream-token-authorities")
+            .join("providers"),
+    )
+    .unwrap();
+    let files = providers.open_child("0").unwrap();
+    let role = Role::GatewayOperator;
+    let name = role.credential_filename();
+    let original = files.read(name, 256).unwrap();
+    let other = files
+        .read(Role::GatewayObserver.credential_filename(), 256)
+        .unwrap();
+    let intent = authority.original_intent().unwrap();
+    let expected = intent.provider_role_key(provider, role).unwrap();
+    // The first and last whole-image observations see identical bytes. A valid
+    // credential for the wrong role must still be rejected between them.
+    files
+        .write_atomic(name, &other, PublishMode::Replace)
+        .unwrap();
+    assert!(intent.provider_role_key(provider, role).is_err());
+    files
+        .write_atomic(name, &original, PublishMode::Replace)
+        .unwrap();
+    assert_eq!(intent.provider_role_key(provider, role).unwrap(), expected);
+    intent.finish().unwrap();
+
+    #[cfg(unix)]
+    {
+        // Even the correct credential under a replacement directory is not the
+        // retained provider's admission. Only this disposable fixture is changed.
+        let intent = authority.original_intent().unwrap();
+        let moved = providers.path().join("held-provider");
+        std::fs::rename(files.path(), &moved).unwrap();
+        let replacement = providers.create_child("0").unwrap();
+        replacement
+            .write_atomic(name, &original, PublishMode::CreateNew)
+            .unwrap();
+        assert!(intent.provider_role_key(provider, role).is_err());
+        assert!(intent.finish().is_err());
+        replacement.remove_private(name).unwrap();
+        std::fs::remove_dir(replacement.path()).unwrap();
+        std::fs::rename(moved, files.path()).unwrap();
+        let retry = authority.original_intent().unwrap();
+        assert_eq!(retry.provider_role_key(provider, role).unwrap(), expected);
+        retry.finish().unwrap();
+    }
 }

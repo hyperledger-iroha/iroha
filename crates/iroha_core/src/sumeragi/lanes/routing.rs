@@ -1226,6 +1226,20 @@ mod tests {
                 .expect("completed routing read"),
             None
         );
+        // Queue admission refuses this input, so none waits for a route it can never get.
+        let raw = Executable::Ivm(iroha_data_model::transaction::IvmBytecode::from_compiled(
+            vec![1],
+        ));
+        assert!(
+            crate::executor::root_scope::requires_address_bound_execution(scope, &raw),
+            "admission and routing refuse the same raw code"
+        );
+        assert_eq!(
+            inputs
+                .execution_route(&make(raw), 2)
+                .expect("completed routing read"),
+            None
+        );
         let no_catalog = DataSpaceCatalog::default();
         assert_eq!(
             RoutingInputs {

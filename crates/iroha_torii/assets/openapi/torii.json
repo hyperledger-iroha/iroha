@@ -111128,6 +111128,7 @@
                     "PRTRY:SCCP_EVIDENCE_REJECTED",
                     "PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION",
                     "PRTRY:PROVED_EXECUTION_UNAVAILABLE",
+                    "PRTRY:ADDRESS_BOUND_EXECUTION_REQUIRED",
                     "PRTRY:RUNTIME_REJECTED"
                   ],
                   "example": "invalid_transaction_payload",

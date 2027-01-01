@@ -3171,6 +3171,7 @@ fn signed_transaction_reject_code_inventory_matches_runtime_metadata() {
             reason: "size".to_owned(),
         },
         QueueError::ProvedExecutionUnavailable,
+        QueueError::AddressBoundExecutionRequired,
         QueueError::RuntimeRejected(
             iroha_data_model::runtime::lifecycle::RuntimeRejectionV1::DefinitionInactive {
                 wire_id: "test.unreleased.instruction.v1".to_owned(),

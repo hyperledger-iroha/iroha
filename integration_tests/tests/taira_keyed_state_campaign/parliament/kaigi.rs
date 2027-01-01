@@ -1213,6 +1213,9 @@ fn four_validators_enact_typed_calls_and_certify_membership_media_and_payment() 
         super::campaign_with::<CITIZENS>(8, CampaignCut::CandidateKeyed, |builder, genesis| {
             found(builder, genesis, &cast)
         })?;
+    let shutdown = super::CampaignShutdown(Some(|| {
+        f.runtime.block_on(f.network.shutdown());
+    }));
     let parliament = bootstrap::activate(&f)?;
     let earlier = SelectedStateSchemaV1::from_selection(
         &selection(&f.network.peers()[0])?,
@@ -1260,7 +1263,7 @@ fn four_validators_enact_typed_calls_and_certify_membership_media_and_payment() 
     close(&gate, &cast, room)?;
     settlement::replay_upgrades(&f)?;
     let ended = decision::certified_cut(&f, tip(&f.network.client())?)?;
-    f.runtime.block_on(f.network.shutdown());
+    drop(shutdown);
     media::validators(&f.network, ended.height())?;
     eprintln!(
         "KAIGI_SESSIONS_FOUR_VALIDATOR_V1 passed height={} block={} world={}",

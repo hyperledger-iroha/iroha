@@ -10408,6 +10408,7 @@ async fn handler_contracts_rollups_swaps_fills_get(
         app.telemetry.clone(),
     )
     .await
+    .inspect_err(|error| routing::resume_event_index(&app, error))
     .map(IntoResponse::into_response)
 }
 #[cfg(feature = "app_api")]
@@ -10454,6 +10455,7 @@ async fn handler_contracts_rollups_swaps_candles_get(
         app.telemetry.clone(),
     )
     .await
+    .inspect_err(|error| routing::resume_event_index(&app, error))
     .map(IntoResponse::into_response)
 }
 #[cfg(feature = "app_api")]
@@ -10500,6 +10502,7 @@ async fn handler_contracts_rollups_uranai_markets_history_get(
         app.telemetry.clone(),
     )
     .await
+    .inspect_err(|error| routing::resume_event_index(&app, error))
     .map(IntoResponse::into_response)
 }
 #[cfg(feature = "app_api")]
@@ -10546,6 +10549,7 @@ async fn handler_contracts_rollups_trader_activity_get(
         app.telemetry.clone(),
     )
     .await
+    .inspect_err(|error| routing::resume_event_index(&app, error))
     .map(IntoResponse::into_response)
 }
 #[cfg(feature = "app_api")]
@@ -10591,6 +10595,7 @@ async fn handler_contracts_rollups_trader_account_get(
         app.telemetry.clone(),
     )
     .await
+    .inspect_err(|error| routing::resume_event_index(&app, error))
     .map(IntoResponse::into_response)
 }
 #[cfg(feature = "app_api")]
