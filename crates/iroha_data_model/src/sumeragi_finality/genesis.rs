@@ -24,6 +24,11 @@ use crate::{
 use iroha_crypto::{Hash, HashOf, PublicKey};
 use iroha_model_base::peer::PeerId;
 
+mod xmss;
+pub use xmss::{
+    GenesisXmssRosterV1, XMSS_PARAMETER_ID_V1, decode_xmss_parameter_v1, xmss_parameter_v1,
+};
+
 const PQ_BEACON_PARAMETER_ID: &str = "sumeragi_pq_beacon";
 
 /// Exact opt-in for the Global NPoS hash-commitment beacon. Include it once
@@ -137,6 +142,7 @@ impl From<&str> for GenesisReadError {
 /// Consumers still bind their independently selected network, chain label and original source.
 #[derive(Debug)]
 pub struct AuthenticatedGenesis {
+    xmss: Option<GenesisXmssRosterV1>,
     /// Complete native epoch reconstructed from the original signed instructions.
     epoch: ValidatorEpochContextV1,
     /// Exact already decoded metadata scalars, also needed by independently pinned owners.
@@ -144,6 +150,12 @@ pub struct AuthenticatedGenesis {
 }
 
 impl AuthenticatedGenesis {
+    /// Return the auxiliary signing roster only after signed genesis validation.
+    #[must_use]
+    pub fn xmss_roster(&self) -> Option<&GenesisXmssRosterV1> {
+        self.xmss.as_ref()
+    }
+
     /// Exact genesis-header network identity authenticated from the original signed source.
     #[must_use]
     pub const fn network_id(&self) -> NetworkId {
@@ -237,6 +249,7 @@ fn authenticate_with_policy<P: PolicySource>(
         .map_err(|error| P::Error::from(GenesisReadError::from_crypto(error)))?;
     let mut npos_seen = false;
     let mut pq_beacon = false;
+    let mut xmss = None;
     for (transaction_index, transaction) in genesis.external_transactions().enumerate() {
         if transaction.authority().bind_signer_key(signer).is_err()
             || transaction.domain() != &TransactionDomain::Genesis
@@ -256,6 +269,13 @@ fn authenticate_with_policy<P: PolicySource>(
             let Parameter::Custom(custom) = set.inner() else {
                 continue;
             };
+            if custom.id().name().as_ref() == XMSS_PARAMETER_ID_V1 {
+                if xmss.is_some() {
+                    return Err("duplicate signed XMSS registration".into());
+                }
+                xmss = Some(decode_xmss_parameter_v1(custom).map_err(P::Error::from)?);
+                continue;
+            }
             if custom.id().name().as_ref() == PQ_BEACON_PARAMETER_ID {
                 // Compare the exact canonical JSON text without reparsing
                 // a potentially unbounded or ambiguous policy object.
@@ -337,7 +357,15 @@ fn authenticate_with_policy<P: PolicySource>(
         Some(validation) => validation.validate_known_or_fresh(&epoch)?,
         None => epoch.validate()?,
     }
-    Ok(AuthenticatedGenesis { epoch, metadata })
+    let xmss = xmss
+        .map(|keys| GenesisXmssRosterV1::bind(&epoch, keys))
+        .transpose()
+        .map_err(P::Error::from)?;
+    Ok(AuthenticatedGenesis {
+        epoch,
+        metadata,
+        xmss,
+    })
 }
 
 mod original_policy;
@@ -694,26 +722,27 @@ pub fn authenticate_signed_genesis_v1(
     }
     // Native epoch validation verifies canonical BLS keys, all proofs of possession,
     // signed current metadata and the complete signed genesis authority generation.
-    let AuthenticatedGenesis { epoch, metadata } =
-        authenticated_genesis(&block).map_err(|error| match error {
-            GenesisReadError::Json(error) => {
-                #[cfg(all(test, sumeragi_model_mutation = "DM12"))]
-                {
-                    // Deliberately erase only the original signed JSON refusal.
-                    let _ = error;
-                    super::FinalityReadError::Invalid(super::malformed(
-                        "signed genesis native epoch is invalid",
-                    ))
-                }
-                #[cfg(not(all(test, sumeragi_model_mutation = "DM12")))]
-                super::FinalityReadError::Genesis(GenesisReadError::Json(error))
+    let AuthenticatedGenesis {
+        epoch, metadata, ..
+    } = authenticated_genesis(&block).map_err(|error| match error {
+        GenesisReadError::Json(error) => {
+            #[cfg(all(test, sumeragi_model_mutation = "DM12"))]
+            {
+                // Deliberately erase only the original signed JSON refusal.
+                let _ = error;
+                super::FinalityReadError::Invalid(super::malformed(
+                    "signed genesis native epoch is invalid",
+                ))
             }
-            GenesisReadError::Invalid(_) => super::FinalityReadError::Invalid(super::malformed(
-                "signed genesis native epoch is invalid",
-            )),
-            local @ (GenesisReadError::CryptoImplementationUnavailable(_)
-            | GenesisReadError::MessageUnencoded(_)) => super::FinalityReadError::Genesis(local),
-        })?;
+            #[cfg(not(all(test, sumeragi_model_mutation = "DM12")))]
+            super::FinalityReadError::Genesis(GenesisReadError::Json(error))
+        }
+        GenesisReadError::Invalid(_) => super::FinalityReadError::Invalid(super::malformed(
+            "signed genesis native epoch is invalid",
+        )),
+        local @ (GenesisReadError::CryptoImplementationUnavailable(_)
+        | GenesisReadError::MessageUnencoded(_)) => super::FinalityReadError::Genesis(local),
+    })?;
     if (&epoch.mode, &epoch.network_id, epoch.committee.len())
         != (&pins.mode, &pins.network_id, pins.roster.len())
         || !epoch
@@ -812,6 +841,37 @@ mod pq_policy_tests {
             .is_some_and(
                 |set| matches!(set.inner(), Parameter::Custom(custom) if custom.id() == id),
             )
+    }
+
+    #[test]
+    fn xmss_binds_only_once_to_the_original_pq_committee() {
+        let fixture = NativeFinalityFixture::start_pq_beacon("signed-xmss-policy");
+        let n = authenticated_genesis(fixture.genesis())
+            .unwrap()
+            .into_parts()
+            .0
+            .committee
+            .len();
+        let keys: Vec<_> = (1..=n).rev().map(|seat| [seat as u8; 40]).collect();
+        let parameter = xmss_parameter_v1(&keys).unwrap();
+        let add = |body: &mut Vec<InstructionBox>| body.push(set_parameter(parameter.clone()));
+        let signed = resign(&fixture, Algorithm::MlDsa, add);
+        let authenticated = authenticated_genesis(&signed).unwrap();
+        let roster = authenticated.xmss_roster().unwrap().clone();
+        let (mut epoch, _) = authenticated.into_parts();
+        assert_eq!(roster.for_epoch(&epoch), Some(keys.as_slice()));
+        epoch.committee.swap(0, 1);
+        assert!(roster.for_epoch(&epoch).is_none());
+        let duplicate = resign(&fixture, Algorithm::MlDsa, |body| {
+            add(body);
+            add(body);
+        });
+        assert!(authenticated_genesis(&duplicate).is_err());
+        let no_beacon = resign(&fixture, Algorithm::MlDsa, |body| {
+            body.retain(|i| !is_parameter(i, pq_beacon_parameter_v1().id()));
+            add(body);
+        });
+        assert!(authenticated_genesis(&no_beacon).is_err());
     }
 
     #[test]

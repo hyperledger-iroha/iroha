@@ -299,6 +299,14 @@ impl StateTransaction<'_, '_> {
             use iroha_data_model::sumeragi::epoch::ValidatorVotingUpgradeV1;
             // The authenticated genesis reader selects the only allowed value.
             // Never publish an instruction that appears to switch this policy.
+            if custom.id().name().as_ref() == iroha_data_model::sumeragi_finality::XMSS_PARAMETER_ID_V1
+                && (!self._curr_block.is_genesis()
+                    || iroha_data_model::sumeragi_finality::decode_xmss_parameter_v1(custom).is_err())
+            {
+                return Err(ParameterChangeError::Invalid(
+                    "XMSS validator keys require the original signed genesis",
+                ));
+            }
             if custom.id().name().as_ref() == "sumeragi_pq_beacon"
                 && (!self._curr_block.is_genesis() || custom.payload().get() != r#""v1""#)
             {
