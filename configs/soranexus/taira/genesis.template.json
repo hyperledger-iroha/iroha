@@ -529,7 +529,7 @@
               },
               "sccp": {
                 "max_proofs_per_transaction": 1,
-                "max_proofs_per_block": 4,
+                "max_proofs_per_block": 16,
                 "max_proof_bytes_per_proof": 8388608,
                 "max_proof_bytes_per_transaction": 8388608,
                 "max_proof_bytes_per_block": 33554432,
@@ -611,8 +611,8 @@
               "unbonding_delay_ms": 1814400000,
               "max_slash_bps": 10000,
               "stake_asset_id": null,
-              "stake_escrow_account_id": "testQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
-              "slash_sink_account_id": "testQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
+              "stake_escrow_account_id": "test2FANｻｶ3Dﾓﾚﾘﾂﾅ4cBzﾏ4ｾヱQﾍﾏﾀﾀcgﾀrwGﾊ6ｱﾊsEｱpｺPｲUsﾔｷﾆｷdﾐuTｼﾚMﾎKﾏﾏY1VV2X",
+              "slash_sink_account_id": "test2FANｻｶ3Dﾓﾚﾘﾂﾅ4cBzﾏ4ｾヱQﾍﾏﾀﾀcgﾀrwGﾊ6ｱﾊsEｱpｺPｲUsﾔｷﾆｷdﾐuTｼﾚMﾎKﾏﾏY1VV2X"
             }
           }
         },

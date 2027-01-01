@@ -8,7 +8,20 @@ use std::num::NonZeroUsize;
 
 type Key = [u8; 32];
 type Value = NonZeroUsize;
-type HistoryReader<'a> = BTreeMap<Key, Value>;
+type HistoryReader<'a> = History;
+
+/// The logical content of the sorted runs. Lookups return the height by value.
+#[derive(Default)]
+struct History(BTreeMap<Key, Value>);
+impl History {
+    fn get<Q>(&self, key: &Q) -> Option<Value>
+    where
+        Key: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        self.0.get(key).copied()
+    }
+}
 
 struct Payload(Vec<u8>);
 struct Identities {
@@ -72,6 +85,12 @@ impl TransactionEntrypoint {
         }
     }
 }
+trait Identified {
+    type Hash;
+}
+impl Identified for TransactionEntrypoint {
+    type Hash = Key;
+}
 struct HashOf;
 impl HashOf {
     fn try_new(tx: &TransactionEntrypoint) -> Result<Key, ()> {
@@ -121,11 +140,14 @@ struct BlockInfo {
 #[derive(Default)]
 struct Index {
     tip: Option<BlockInfo>,
-    history: BTreeMap<Key, Value>,
+    history: History,
 }
 impl Index {
     fn get(&self, key: &Key) -> Option<Value> {
         membership_at_cut(self.tip.as_ref(), &self.history, false, key)
+    }
+    fn get_each(&self, keys: &[Key], _pool: Option<&()>) -> Vec<Option<Value>> {
+        keys.iter().map(|key| self.get(key)).collect()
     }
     fn update(&mut self, op: MembershipPublication) {
         match op {
@@ -134,7 +156,7 @@ impl Index {
             MembershipPublication::Advance { _previous, current } => {
                 if let Some(tip) = _previous {
                     for key in tip.transactions {
-                        self.history.insert(key, tip.height);
+                        self.history.0.insert(key, tip.height);
                     }
                 }
                 self.tip = Some(current);
@@ -178,7 +200,10 @@ fn vectors(
     prepared_txs: &[Prepared<'_>],
     transactions: &Index,
     inputs_checked: &InputsChecked,
+    pool: Option<&()>,
 ) -> (Vec<Option<Value>>, Vec<Option<Value>>) {
+    // The body names the type of its keys. Here every identity is a plain Key.
+    type HashOf<T> = <T as Identified>::Hash;
     // @vectors
 }
 fn clear(
@@ -216,7 +241,7 @@ fn trace(s: &mut Index, n: usize, revert: bool, block: Block, probes: &[Key]) {
         .filter_map(TransactionEntrypoint::payload)
         .map(|p| Prepared { signed: Some(p) })
         .collect();
-    let (signed, carriers) = vectors(&block, &prepared, s, &InputsChecked);
+    let (signed, carriers) = vectors(&block, &prepared, s, &InputsChecked, None);
     let ok = clear(&signed, &carriers, n);
     let hex = keys
         .iter()

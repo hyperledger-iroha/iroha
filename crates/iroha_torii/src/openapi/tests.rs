@@ -329,14 +329,17 @@ const TRANSACTION_ACCEPTANCE_BAD_REQUEST_REJECT_CODES: &[&str] = &[
     "PRTRY:SCCP_EVIDENCE_REJECTED",
     "PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION",
     "PRTRY:PROVED_EXECUTION_UNAVAILABLE",
+    "PRTRY:ADDRESS_BOUND_EXECUTION_REQUIRED",
     "PRTRY:RUNTIME_REJECTED",
 ];
 #[cfg(feature = "app_api")]
 /// Queue 400 codes that SoraFS signed-ingress routes never return: each route accepts only its
-/// own `Executable::Instructions` commands, so SCCP evidence and `IvmProved` never reach the queue.
+/// own `Executable::Instructions` commands, so SCCP evidence, `IvmProved` and raw IVM never reach
+/// the queue.
 const SORAFS_SIGNED_INGRESS_UNREACHABLE_REJECT_CODES: &[&str] = &[
     "PRTRY:SCCP_EVIDENCE_REJECTED",
     "PRTRY:PROVED_EXECUTION_UNAVAILABLE",
+    "PRTRY:ADDRESS_BOUND_EXECUTION_REQUIRED",
 ];
 const TRANSACTION_SUBMISSION_FORBIDDEN_REJECT_CODES: &[&str] = &[
     "PRTRY:UNREGISTERED_AUTHORITY",
@@ -739,6 +742,7 @@ fn expected_read_operation(method: &str, path: &str) -> bool {
                     | "/v1/nfts/query"
                     | "/v1/proofs/query"
                     | "/v1/rwas/query"
+                    | "/v1/sccp/solana/attestations"
                     | "/v1/soracloud/ciphertext/query"
                     | "/v1/pipeline/transactions/status"
                     | "/v1/pipeline/transactions/details"

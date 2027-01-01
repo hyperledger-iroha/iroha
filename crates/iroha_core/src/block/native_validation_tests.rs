@@ -387,6 +387,176 @@ fn native_validation_populates_stateless_cache() {
     );
 }
 
+/// Compare the final cache and every subsequent eviction against the original
+/// all-row walk. Short workspace must decline before touching the cache.
+#[test]
+fn block_cache_suffix_matches_full_walk_and_time_boundaries() {
+    use crate::block::valid::{VerifiedSignature, stateless_cache};
+    use crate::state::StatelessValidationContext;
+    use crate::tx::BlockInputsChecked;
+
+    let fixture = NativeValidationFixture::new();
+    let state = fixture.chain.state();
+    let parameters = state.transaction_admission_parameters();
+    let context = StatelessValidationContext::new(
+        *state.network_id_ref(),
+        3,
+        parameters.transaction(),
+        parameters.require_crypto_policy().unwrap(),
+    );
+    let txs: Vec<_> = (0..10)
+        .map(|i| fixture.transaction(2_010 + i, (i % 2 == 0).then_some(100)))
+        .collect();
+    let receipts: Vec<_> = txs.iter().map(VerifiedSignature::verify_for_test).collect();
+    for (order, cap, distinct) in [
+        (vec![0_usize, 1, 2, 3, 4, 5], 3, true),
+        (vec![4, 3, 2, 3, 4, 5], 3, true),
+        (vec![0, 1, 2, 3, 4, 3], 3, false),
+        (vec![1, 1, 1, 2], 1, true),
+        (vec![4, 5], 2, false),
+        (vec![4, 5], 3, false),
+    ] {
+        let checked = BlockInputsChecked::for_test(order.iter().map(|&i| &txs[i]).collect());
+        let mut prepared: Vec<_> = checked
+            .owners()
+            .into_iter()
+            .map(|signed| crate::block::PreparedBlockTransaction {
+                signed,
+                equation: None,
+            })
+            .collect();
+        let run = |workspace: Option<usize>| {
+            {
+                let mut cache = state.stateless_validation_cache().lock();
+                cache.set_cap(0);
+                cache.set_cap(4);
+                cache.ensure_context(context.clone());
+                // A retained hit and an unverified entry must both be replaced.
+                cache.insert_verified(receipts[3], None, 0);
+                cache.insert_ok(receipts[4].envelope(), None, 0);
+                cache.insert_verified(receipts[9], None, 0);
+            }
+            if let Some(size) = workspace {
+                let mut scratch = vec![std::num::NonZeroUsize::new(99); size];
+                assert_eq!(
+                    stateless_cache::covering_suffix(&prepared, &checked, cap, &mut scratch)
+                        .is_some(),
+                    distinct && size >= cap
+                );
+                stateless_cache::refresh(
+                    state,
+                    cap,
+                    context.clone(),
+                    3,
+                    &prepared,
+                    &checked,
+                    &mut scratch,
+                );
+            } else {
+                let mut cache = state.stateless_validation_cache().lock();
+                cache.set_cap(cap);
+                cache.ensure_context(context.clone());
+                for &i in &order {
+                    let tx = &txs[i];
+                    let created = tx.creation_time().as_millis();
+                    let expires = tx.time_to_live().map(|ttl| created + ttl.as_millis());
+                    cache.insert_verified(receipts[i], expires, created.saturating_sub(3));
+                }
+            }
+            let mut observations = Vec::new();
+            let mut cache = state.stateless_validation_cache().lock();
+            for step in 0..=cap {
+                for receipt in &receipts {
+                    let key = receipt.envelope();
+                    let at = [0, 2_009, 2_010, 2_011, 2_012, 2_113, 2_114, u128::MAX];
+                    observations.push((
+                        cache.contains_key(&key),
+                        at.map(|now| {
+                            cache
+                                .verified_signature(&key, now)
+                                .map(VerifiedSignature::envelope)
+                        }),
+                    ));
+                }
+                cache.insert_verified(receipts[6 + step], None, 0);
+            }
+            observations
+        };
+        let expected = run(None);
+        for size in 0..=cap {
+            assert_eq!(run(Some(size)), expected, "order={order:?} scratch={size}");
+        }
+        if distinct {
+            let mut scratch = vec![None; cap];
+            let empty = BlockInputsChecked::for_test(Vec::new());
+            assert!(
+                stateless_cache::covering_suffix(&prepared, &empty, cap, &mut scratch).is_none()
+            );
+            prepared.last_mut().unwrap().signed = None;
+            assert!(
+                stateless_cache::covering_suffix(&prepared, &checked, cap, &mut scratch).is_none()
+            );
+        }
+    }
+}
+
+/// Dropping the overlay retains verified stateless receipts but publishes no
+/// membership. An old reader stays on its own generation across the later commit.
+#[test]
+fn block_cache_suffix_is_independent_of_rollback_and_pinned_readers() {
+    use crate::state::TransactionsReadOnly;
+    use crate::tx::StatelessValidationCacheKey;
+
+    let mut fixture = NativeValidationFixture::with_configuration(|config| {
+        config.pipeline.stateless_cache_cap = 2;
+    });
+    let state = Arc::clone(fixture.chain.state());
+    let inputs: Vec<_> = (2_001..=2_005)
+        .map(|ms| fixture.transaction(ms, None))
+        .collect();
+    let proposal = fixture.proposal(inputs.clone(), fixture.cadence());
+    let keys: Vec<_> = proposal
+        .external_transactions()
+        .map(StatelessValidationCacheKey::new)
+        .collect();
+    let member = inputs[0].hash_as_entrypoint();
+    let generation = state.state_view_generation();
+    let (valid, overlay) = fixture.validate(proposal).unpack(|_| {}).unwrap();
+    drop(overlay);
+    drop(valid);
+    assert_eq!(generation, state.state_view_generation());
+    assert_eq!(state.transactions.view().get(&member), None);
+    {
+        let cache = state.stateless_validation_cache().lock();
+        for (i, key) in keys.iter().enumerate() {
+            assert_eq!(cache.contains_key(key), i >= keys.len() - 2);
+        }
+    }
+    std::thread::scope(|scope| {
+        let (pinned, ready) = std::sync::mpsc::channel();
+        let (published, done) = std::sync::mpsc::channel();
+        let reader = Arc::clone(&state);
+        scope.spawn(move || {
+            let old = reader.transactions.view();
+            assert_eq!(old.get(&member), None);
+            pinned.send(()).unwrap();
+            done.recv().unwrap();
+            let new = reader.transactions.view();
+            assert_eq!(old.get(&member), None);
+            assert_eq!(new.get(&member), std::num::NonZeroUsize::new(3));
+            drop(new);
+            assert_eq!(old.get(&member), None);
+        });
+        ready.recv().unwrap();
+        assert_eq!(fixture.chain.commit(inputs), vec![true; 5]);
+        published.send(()).unwrap();
+    });
+    assert_eq!(
+        state.transactions.view().get(&member),
+        std::num::NonZeroUsize::new(3)
+    );
+}
+
 #[test]
 fn native_validation_rechecks_signature_despite_forged_positive_cache_entry() {
     let mut fixture = NativeValidationFixture::new();

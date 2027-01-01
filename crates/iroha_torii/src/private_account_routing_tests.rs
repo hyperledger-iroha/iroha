@@ -99,6 +99,35 @@ async fn private_unlabeled_account_routes_to_exact_signed_root_without_universal
 }
 
 #[tokio::test]
+async fn global_account_routes_include_only_scoped_or_public_data_spaces_until_scope_is_unknown() {
+    let owner = AccountId::new(iroha_crypto::KeyPair::random().public_key().clone());
+    let missing = AccountId::new(iroha_crypto::KeyPair::random().public_key().clone());
+    let app = crate::tests_runtime_handlers::mk_app_state_for_tests_with_world_and_nexus(
+        World::with([], [Account::new(owner.clone()).build(&owner)], []),
+        crate::tests_runtime_handlers::private_ingress_nexus_for_test(),
+    );
+    let public = [
+        RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL),
+        RoutingDecision::new(LaneId::new(1), DataSpaceId::new(1)),
+    ];
+    let restricted = RoutingDecision::new(LaneId::new(2), DataSpaceId::new(10));
+    assert_eq!(
+        resolve_torii_target_account_routes(&app, &owner).unwrap(),
+        public
+    );
+    assert_eq!(
+        resolve_torii_target_account_routes(&app, &missing).unwrap(),
+        [public[0], public[1], restricted]
+    );
+    let view = app.state.view();
+    assert!(matches!(
+        resolve_torii_route_for_dataspace_id_in(&view, restricted.dataspace_id, |_| false),
+        Err(queue::RoutingResolveError::NoLaneForDataspace { dataspace_id })
+            if dataspace_id == restricted.dataspace_id
+    ));
+}
+
+#[tokio::test]
 async fn private_physical_account_route_does_not_grant_a_stranger_or_anonymous_read() {
     let (app, owner, stranger, _) = private_app();
     for caller in [None, Some(&stranger)] {

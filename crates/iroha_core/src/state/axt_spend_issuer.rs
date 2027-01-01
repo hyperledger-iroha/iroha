@@ -33,7 +33,7 @@ use crate::{
 };
 
 /// Failure to confirm the issuer claims against the current transaction view.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum AxtCurrentIssuerErrorV1 {
     /// A positive consensus ledger slot is required for spend application.
     #[error("AXT issuer verification requires a positive consensus ledger slot")]
@@ -225,7 +225,12 @@ impl StateTransaction<'_, '_> {
                 binding,
                 projected,
             )
-            .map_err(|error| ValidationFail::NotPermitted(error.to_string()))?;
+            .map_err(|error| match error {
+                AxtCurrentIssuerErrorV1::Authentication(
+                    AxtAnchoredSpendValidationErrorV1::LocalProofDecode(original),
+                ) => ExecutionAttemptError::Deferred(original.into()),
+                error => ValidationFail::NotPermitted(error.to_string()).into(),
+            })?;
         projected.ordered.push(AuthorizedUse {
             leaf: authorization,
             signed,

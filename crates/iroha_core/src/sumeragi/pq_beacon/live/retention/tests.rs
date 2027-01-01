@@ -301,3 +301,32 @@ fn a_full_or_damaged_ledger_never_replaces_custody() {
     assert!(matches!(fixture.open(1), Err(StorageError::Invalid)));
     assert!(fixture.private(1).is_empty());
 }
+
+#[test]
+fn a_restart_does_not_stage_a_finished_round_again() {
+    let fixture = Fixture::new("pq-retention-replayed", 3);
+    for current in 0..fixture.rounds.len() {
+        fixture.retire(current).unwrap();
+        drop(fixture.open(current).unwrap());
+        fixture.publish(current, true);
+    }
+    assert_eq!(fixture.staged(0), 0, "the first round is retired");
+
+    // Replay checks every decided frame again and keeps what it needs. The archive
+    // already holds these originals, and the ledger no longer lists their round.
+    let boundary = fixture.rounds[0].boundary();
+    let control = ControlWitness::try_from_slice(&[1; 48]).unwrap();
+    for height in [boundary - 2, boundary - 1] {
+        fixture.inbox.retain(height, &control, b"frame").unwrap();
+        let read = fixture.inbox.read(height, Some(&control), 64).unwrap();
+        assert_eq!(read.as_slice(), b"frame");
+    }
+    assert_eq!(fixture.staged(0), 0, "nothing would remove a second copy");
+
+    // A frame that the archive does not hold is still staged.
+    fixture
+        .inbox
+        .retain(boundary - 2, &control, b"proposal")
+        .unwrap();
+    assert_eq!(fixture.staged(0), 1);
+}

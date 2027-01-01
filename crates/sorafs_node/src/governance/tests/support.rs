@@ -72,12 +72,12 @@ fn request_ingress_test_public_key() -> [u8; 32] {
         .expect("Ed25519 public key width")
 }
 fn request_ingress_test_binding() -> GovernanceDagRequestIngressBindingV1 {
-    let scope = GovernanceDagAuthenticationScope::Ipfs;
+    let scope = GovernanceDagAuthenticationScope::SignedHead;
     GovernanceDagRequestIngressBindingV1::try_new(
         scope,
         governance_dag_request_ingress_endpoint_binding_v1(
             scope,
-            "https://governance.example/ipfs/",
+            "https://governance.example/head",
         )
         .expect("canonical ingress endpoint"),
         request_ingress_test_public_key(),
@@ -243,38 +243,31 @@ async fn request_receiver_http1_handler(
     }
 }
 #[test]
-fn request_ingress_endpoint_binding_is_normalized_scoped_and_fail_closed() {
-    let ipfs_without_slash = governance_dag_request_ingress_endpoint_binding_v1(
-        GovernanceDagAuthenticationScope::Ipfs,
-        "https://governance.example/ipfs",
-    )
-    .expect("canonical IPFS base");
-    let ipfs_with_slash = governance_dag_request_ingress_endpoint_binding_v1(
-        GovernanceDagAuthenticationScope::Ipfs,
-        "https://governance.example/ipfs/",
-    )
-    .expect("canonical IPFS base with slash");
-    assert_eq!(ipfs_without_slash, ipfs_with_slash);
-    assert_ne!(
-        ipfs_with_slash,
+fn request_ingress_endpoint_binding_is_exact_and_fail_closed() {
+    let bind = |endpoint| {
         governance_dag_request_ingress_endpoint_binding_v1(
             GovernanceDagAuthenticationScope::SignedHead,
-            "https://governance.example/ipfs/",
+            endpoint,
         )
-        .expect("canonical signed-head endpoint")
+    };
+    let endpoint = bind("https://governance.example/head").expect("canonical signed-head endpoint");
+    assert_eq!(
+        endpoint,
+        bind("https://governance.example:443/head").expect("default port is normalized")
+    );
+    assert_ne!(
+        endpoint,
+        bind("https://governance.example/head/").expect("a trailing slash names another endpoint")
     );
     for invalid in [
-        "ftp://governance.example/ipfs/",
-        "https://user@governance.example/ipfs/",
-        "https://governance.example/ipfs/?token=public",
-        "https://governance.example/ipfs/#fragment",
-        "https://governance.example/ipfs/%2Fadmin",
+        "ftp://governance.example/head",
+        "https://user@governance.example/head",
+        "https://governance.example/head?token=public",
+        "https://governance.example/head#fragment",
+        "https://governance.example/%2Fadmin",
     ] {
         assert_eq!(
-            governance_dag_request_ingress_endpoint_binding_v1(
-                GovernanceDagAuthenticationScope::Ipfs,
-                invalid,
-            ),
+            bind(invalid),
             Err(GovernanceDagRequestIngressQualificationErrorV1::InvalidEndpointBinding)
         );
     }
@@ -285,15 +278,6 @@ fn request_ingress_binding_digest_commits_every_policy_field() {
     let digest = binding.binding_digest();
     assert_ne!(digest, [0; 32]);
     let variants = [
-        GovernanceDagRequestIngressBindingV1::try_new(
-            GovernanceDagAuthenticationScope::SignedHead,
-            binding.endpoint_binding(),
-            binding.public_key(),
-            binding.max_body_bytes(),
-            binding.max_envelope_lifetime_secs(),
-            binding.max_future_skew_secs(),
-        )
-        .expect("changed scope"),
         GovernanceDagRequestIngressBindingV1::try_new(
             binding.scope(),
             [0x11; 32],
@@ -678,9 +662,9 @@ fn runtime_dag_decode_allocation_floor_admits_stack_state_but_rejects_owned_comp
 fn canonical_request_rejects_body_bound_before_consuming_headers() {
     let result = catch_unwind(AssertUnwindSafe(|| {
         GovernanceDagCanonicalRequestV1::try_from_http_parts(
-            GovernanceDagAuthenticationScope::Ipfs,
-            "POST",
-            "https://example.invalid/api/v0/add?pin=false",
+            GovernanceDagAuthenticationScope::SignedHead,
+            "PUT",
+            "https://example.invalid/head",
             std::iter::once_with(|| -> (&'static str, &'static [u8]) {
                 panic!("oversized body must fail before headers are consumed")
             }),
@@ -773,14 +757,14 @@ fn test_runtime_dag_signer_qualification() -> GovernanceDagRuntimeProviderQualif
 }
 #[derive(Debug)]
 struct TestRuntimeDagCheckpointStoreState {
-    records: [Option<GovernanceDagSealedStateRecord>; 6],
-    generation_floors: [u64; 6],
+    records: [Option<GovernanceDagSealedStateRecord>; 5],
+    generation_floors: [u64; 5],
 }
 impl Default for TestRuntimeDagCheckpointStoreState {
     fn default() -> Self {
         Self {
             records: std::array::from_fn(|_| None),
-            generation_floors: [0; 6],
+            generation_floors: [0; 5],
         }
     }
 }
@@ -804,8 +788,7 @@ impl TestRuntimeDagCheckpointStore {
             GovernanceDagSealedStateSlot::PublishIntent => 1,
             GovernanceDagSealedStateSlot::ProducerCheckpoint => 2,
             GovernanceDagSealedStateSlot::ProducerPublishIntent => 3,
-            GovernanceDagSealedStateSlot::IpfsRequestReplay => 4,
-            GovernanceDagSealedStateSlot::SignedHeadRequestReplay => 5,
+            GovernanceDagSealedStateSlot::SignedHeadRequestReplay => 4,
         }
     }
     fn return_producer_checkpoint_on_second_load(&self, record: GovernanceDagSealedStateRecord) {

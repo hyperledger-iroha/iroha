@@ -38,7 +38,7 @@ const TEST_SIGNER_KEY: [u8; 32] = [
     0x7C, 0x39, 0x17, 0xB6, 0xCA, 0x61, 0xA8, 0xC2, 0x83, 0x3A, 0x19, 0xE0, 0x00, 0xAA, 0xC2, 0xE4,
 ];
 const SERVER_TEST_SIGNER_HANDLE: &str = "software://sorafs/governance-dag/primary";
-const SERVER_TEST_IPFS_AUTH_HANDLE: &str = "auth://sorafs/governance-dag/ipfs-primary";
+const SERVER_TEST_HEAD_AUTH_HANDLE: &str = "auth://sorafs/governance-dag/head-primary";
 const SERVER_TEST_CHECKPOINT_HANDLE: &str = "sealed://governance/runtime-broker-checkpoint-primary";
 const SERVER_TEST_MODERATION_HANDLE: &str =
     "software://sorafs/moderation/quarantine-wrapper-primary";
@@ -1622,10 +1622,10 @@ fn test_auth_public_key() -> [u8; 32] {
     bytes
 }
 fn ingress_fixture(public_key: [u8; 32]) -> node::GovernanceDagRequestIngressBindingV1 {
-    let scope = node::GovernanceDagAuthenticationScope::Ipfs;
+    let scope = node::GovernanceDagAuthenticationScope::SignedHead;
     let endpoint_binding = node::governance_dag_request_ingress_endpoint_binding_v1(
         scope,
-        "https://governance-ingress.invalid/ipfs/",
+        "https://governance-ingress.invalid/head",
     )
     .expect("request-auth test endpoint must be canonical");
     node::GovernanceDagRequestIngressBindingV1::try_new(
@@ -1675,7 +1675,7 @@ impl ServerTestGovernanceRequestAuthenticator {
 }
 impl node::GovernanceDagRequestAuthenticator for ServerTestGovernanceRequestAuthenticator {
     fn handle(&self) -> &str {
-        SERVER_TEST_IPFS_AUTH_HANDLE
+        SERVER_TEST_HEAD_AUTH_HANDLE
     }
     fn ingress_qualification(
         &self,
@@ -1688,9 +1688,6 @@ impl node::GovernanceDagRequestAuthenticator for ServerTestGovernanceRequestAuth
         &self,
         request: &node::GovernanceDagCanonicalRequestV1,
     ) -> Result<node::GovernanceDagRequestAuthenticationEnvelopeV1, String> {
-        if request.scope() != node::GovernanceDagAuthenticationScope::Ipfs {
-            return Err("redacted request-auth scope rejection".to_owned());
-        }
         let issued_at_unix_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| "redacted request-auth clock failure".to_owned())?

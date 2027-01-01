@@ -366,6 +366,58 @@ impl_as_dyn_key! {
     trait: AsBondEntitlementBondCompare
 }
 
+/// Borrowed order of one public-lane stake share: lane, then validator, then staker.
+#[derive(PartialEq, Eq, PartialOrd, Ord, Copy, Clone)]
+pub struct LaneStakeShareCompare<'a> {
+    lane: LaneId,
+    validator: MinMaxExt<&'a AccountId>,
+    staker: MinMaxExt<&'a AccountId>,
+}
+/// Bounds for range queries over the stake shares of one public lane.
+pub struct LaneStakeSharesBounds<'a> {
+    start: LaneStakeShareCompare<'a>,
+    end: LaneStakeShareCompare<'a>,
+}
+impl<'a> LaneStakeSharesBounds<'a> {
+    /// Select the shares of `lane`, or only those of `validator` in it.
+    pub fn new(lane: LaneId, validator: Option<&'a AccountId>) -> Self {
+        Self {
+            start: LaneStakeShareCompare {
+                lane,
+                validator: validator.map_or(MinMaxExt::Min, MinMaxExt::Value),
+                staker: MinMaxExt::Min,
+            },
+            end: LaneStakeShareCompare {
+                lane,
+                validator: validator.map_or(MinMaxExt::Max, MinMaxExt::Value),
+                staker: MinMaxExt::Max,
+            },
+        }
+    }
+}
+impl<'a> RangeBounds<dyn AsLaneStakeShareCompare + 'a> for LaneStakeSharesBounds<'a> {
+    fn start_bound(&self) -> Bound<&(dyn AsLaneStakeShareCompare + 'a)> {
+        Bound::Excluded(&self.start)
+    }
+    fn end_bound(&self) -> Bound<&(dyn AsLaneStakeShareCompare + 'a)> {
+        Bound::Excluded(&self.end)
+    }
+}
+impl AsLaneStakeShareCompare for (LaneId, AccountId, AccountId) {
+    fn as_key(&self) -> LaneStakeShareCompare<'_> {
+        LaneStakeShareCompare {
+            lane: self.0,
+            validator: (&self.1).into(),
+            staker: (&self.2).into(),
+        }
+    }
+}
+impl_as_dyn_key! {
+    target: (LaneId, AccountId, AccountId),
+    key: LaneStakeShareCompare<'_>,
+    trait: AsLaneStakeShareCompare
+}
+
 /// Borrowed ordering key for an individual member in a derived pair index.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub struct PairIndexKey<'a, K, M> {
@@ -569,6 +621,53 @@ pub fn index_members_before<'a, K: MvKey, M: MvKey, S: StorageReadOnly<(K, M), (
         .map(|((_, member), ())| member)
 }
 
+#[cfg(test)]
+mod lane_stake_share_tests {
+    use super::*;
+    use iroha_crypto::KeyPair;
+    use mv::storage::{Storage, StorageReadOnly};
+
+    #[test]
+    fn a_lane_range_holds_only_that_lanes_shares() {
+        let mut accounts: Vec<_> = (0..3)
+            .map(|_| AccountId::new(KeyPair::random().public_key().clone()))
+            .collect();
+        accounts.sort();
+        let accounts = accounts.as_slice();
+        let lanes = [LaneId::new(1), LaneId::new(2), LaneId::new(u32::MAX)];
+        let shares: Storage<(LaneId, AccountId, AccountId), ()> = lanes
+            .iter()
+            .flat_map(|lane| {
+                accounts.iter().flat_map(move |validator| {
+                    accounts
+                        .iter()
+                        .map(move |staker| ((*lane, validator.clone(), staker.clone()), ()))
+                })
+            })
+            .collect();
+        let view = shares.view();
+        let select = |lane, validator: Option<&AccountId>| {
+            view.range::<dyn AsLaneStakeShareCompare>(LaneStakeSharesBounds::new(lane, validator))
+                .map(|(key, ())| key.clone())
+                .collect::<Vec<_>>()
+        };
+        let scan = |lane, validator: Option<&AccountId>| {
+            view.iter()
+                .map(|(key, ())| key.clone())
+                .filter(|key| key.0 == lane && validator.is_none_or(|only| key.1 == *only))
+                .collect::<Vec<_>>()
+        };
+        for lane in lanes {
+            assert_eq!(select(lane, None).len(), 9);
+            assert_eq!(select(lane, None), scan(lane, None));
+            for validator in accounts {
+                assert_eq!(select(lane, Some(validator)).len(), 3);
+                assert_eq!(select(lane, Some(validator)), scan(lane, Some(validator)));
+            }
+        }
+        assert!(select(LaneId::new(3), None).is_empty());
+    }
+}
 #[cfg(test)]
 mod pair_index_tests {
     //! Prefix and cursor behavior for row-oriented derived indexes.

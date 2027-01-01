@@ -557,23 +557,28 @@ fn installation(
     world: &WorldBlock<'_>,
     direction: Direction,
 ) -> Result<Vec<Installation>, String> {
-    if direction != Direction::Capture
-        && world.runtime_selection.get_before_block() != world.runtime_selection.get()
-    {
+    let current = world.runtime_selection.get();
+    let changed =
+        direction != Direction::Capture && world.runtime_selection.get_before_block() != current;
+    if changed {
         crate::runtime::ironwood::validate_cutover(
             world.runtime_selection.get_before_block(),
-            world.runtime_selection.get(),
+            current,
             &crate::runtime::change_set::PublishedDefinitions(&world.runtime_definitions),
         )?;
     }
-    let successor = installed_slots(index, world.runtime_selection.get())?;
-    let parent = match direction {
-        Direction::Capture => successor.clone(),
-        _ => installed_slots(index, world.runtime_selection.get_before_block())?,
-    };
+    let successor = installed_slots(index, current)?;
+    // Identical selections resolve to the same slots in the immutable catalog. Preserve
+    // the second selection encoding wherever it can consume a budget or fail on depth.
+    let parent =
+        if direction == Direction::Capture || (!changed && norito::core::unmetered_encode_root()) {
+            &successor
+        } else {
+            &installed_slots(index, world.runtime_selection.get_before_block())?
+        };
     Ok(successor
         .iter()
-        .zip(&parent)
+        .zip(parent)
         .map(|(successor, parent)| match (*parent, *successor) {
             (false, false) => Installation::Absent,
             (false, true) => Installation::Fresh,
@@ -774,33 +779,53 @@ impl crate::state::StateBlock<'_> {
                 .project_keyed_state_transition()
                 .map_err(|error| error.to_string());
         }
-        self.lthash_transition().map(|(transition, _)| transition)
+        self.lthash_transition(|| ())
+            .map(|(transition, _, ())| transition)
     }
 
     /// Keep the post-execution lanes until the original journal has bound its
     /// own root and count. Callers without a journal discard them immediately.
-    fn lthash_transition(
+    ///
+    /// Workers may hash the events meanwhile. `beside` is this thread's further
+    /// work once the World roots exist. The World error still precedes the event
+    /// error, and either one discards what `beside` returned.
+    fn lthash_transition<T>(
         &self,
+        beside: impl FnOnce() -> T,
     ) -> Result<
         (
             crate::sumeragi::commitment::WorldStateTransition,
             WorldStateAccumulator,
+            T,
         ),
         String,
     > {
-        let (parent, post) = self.world.state_transition(self._curr_block.is_genesis())?;
-        let transition = crate::sumeragi::commitment::WorldStateTransition {
-            parent_world_state_root: parent
-                .root(self.world.runtime_selection.get_before_block())?
-                .into(),
-            world_state_root: post.root(self.world.runtime_selection.get())?.into(),
-            event_commitment: crate::sumeragi::commitment::event_commitment_on_pool(
-                &self.world.external_event_buf,
-                self.state_ref.pipeline_parallelism().pool().as_deref(),
-            )
-            .map_err(|error| error.to_string())?,
+        use crate::sumeragi::commitment::{WorldStateTransition, event_commitment_during};
+
+        let genesis = self._curr_block.is_genesis();
+        let walk = || {
+            let (parent, post) = self.world.state_transition(genesis)?;
+            let transition = WorldStateTransition {
+                parent_world_state_root: parent
+                    .root(self.world.runtime_selection.get_before_block())?
+                    .into(),
+                world_state_root: post.root(self.world.runtime_selection.get())?.into(),
+                // Installed below, after the event root is joined.
+                event_commitment: None,
+            };
+            Ok::<_, String>((transition, post, beside()))
         };
-        Ok((transition, post))
+        let events = &self.world.external_event_buf;
+        let workers = self.state_ref.pipeline_parallelism().pool();
+        let ((mut transition, post, output), events) = if genesis {
+            // The complete capture of genesis stays in front of its event hash.
+            let walked = walk()?;
+            event_commitment_during(events, workers.as_deref(), || Ok::<_, String>(walked))
+        } else {
+            event_commitment_during(events, workers.as_deref(), walk)
+        }?;
+        transition.event_commitment = events.map_err(|error| error.to_string())?;
+        Ok((transition, post, output))
     }
 }
 

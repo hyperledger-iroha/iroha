@@ -7,6 +7,7 @@ use super::*;
 use crate::da::{persistence, source};
 use iroha_data_model::taikai::TaikaiStreamBindingV1;
 use iroha_fs::PrivateDirectory;
+use std::time::Instant;
 
 const PENDING: &str = "pending-pins";
 const STAGING: &str = "pending-pin-staging";
@@ -17,10 +18,44 @@ fn invalid(message: impl std::fmt::Display) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message.to_string())
 }
 
-fn stream_guard(root: &Path, alias: &TaikaiAliasBinding) -> io::Result<TrmLineageGuard> {
-    TrmLineageGuard::new(root, alias)
-        .map_err(|(_, message)| invalid(message))?
-        .ok_or_else(|| invalid("missing durable Taikai spool"))
+/// Longest wait for another step on the same stream. A request occupies a worker meanwhile, so
+/// it gives up early and its publisher sends it again.
+const GUARD_WAIT: Duration = Duration::from_secs(2);
+
+/// Take the lock of one stream. The publication of a fragment and the removal of expired ones
+/// each hold it for a short time, so they wait for each other. Call this on a blocking worker
+/// and before taking the replay lifecycle lock: every other request needs that one too.
+///
+/// # Errors
+/// `WouldBlock` if the stream stays busy.
+pub(in crate::da) fn stream_guard(
+    root: &Path,
+    alias: &TaikaiAliasBinding,
+) -> io::Result<TrmLineageGuard> {
+    stream_guard_within(root, alias, GUARD_WAIT)
+}
+
+fn stream_guard_within(
+    root: &Path,
+    alias: &TaikaiAliasBinding,
+    wait: Duration,
+) -> io::Result<TrmLineageGuard> {
+    let started = Instant::now();
+    loop {
+        match TrmLineageGuard::new(root, alias) {
+            Err((StatusCode::SERVICE_UNAVAILABLE, message)) => {
+                if started.elapsed() >= wait {
+                    return Err(io::Error::new(ErrorKind::WouldBlock, message));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            result => {
+                return result
+                    .map_err(|(_, message)| invalid(message))?
+                    .ok_or_else(|| invalid("missing durable Taikai spool"));
+            }
+        }
+    }
 }
 
 fn pending_directory(root: &Path) -> io::Result<Option<PrivateDirectory>> {
@@ -99,7 +134,11 @@ pub(super) fn recover_all(root: &Path, log: &DaReceiptLog) -> io::Result<()> {
         if binding.alias_binding().name != name {
             return Err(invalid("noncanonical pending Taikai stream name"));
         }
-        recover_pin(root, binding, log)?;
+        // Every request on this stream repeats the recovery first. One damaged stream must
+        // not keep the node and all other streams offline.
+        if let Err(error) = recover_pin(root, binding, log) {
+            iroha_logger::error!(stream = %name, %error, "cannot finish a Taikai publication; this stream accepts no media");
+        }
     }
     Ok(())
 }
@@ -230,22 +269,22 @@ enum Mode<'a> {
 }
 
 /// Commit the pin only after rechecking the stream floor and every occupied
-/// slot under the lock. Early receipt preparation cannot reserve a media slot.
+/// slot under the stream's lock. Early receipt preparation cannot reserve a media slot.
 pub(in crate::da) fn publish_segment(
-    root: &Path,
-    stream: TaikaiStreamBindingV1,
+    guard: &mut TrmLineageGuard,
     intent: &persistence::VerifiedPinIntent,
     metadata: &ExtraMetadata,
     metrics: (&MaybeTelemetry, &str),
 ) -> io::Result<()> {
-    let alias = stream.alias_binding();
-    let mut guard = stream_guard(root, &alias)?;
+    let root = guard.manifest_store_dir.clone();
     let pin = Pin {
         verified: intent,
         metadata,
         mode: Mode::Authorize { metrics },
     };
-    pin.finish(root, &mut guard)
+    // Every step stays ordered after the one before it, so an interruption leaves the same
+    // journal as separate flushes would. The publisher hears of the result after the flush.
+    iroha_fs::durable_commit(|| pin.finish(&root, guard), |error| error)
 }
 
 impl Pin<'_> {
@@ -408,6 +447,13 @@ impl Pin<'_> {
             window::validate_segment(spool_dir, &authenticated.alias_binding, &envelope)?;
             None
         };
+        if let Mode::Authorize { .. } = self.mode {
+            require_retained_position(
+                spool_dir,
+                LaneEpoch::new(lane_id, epoch),
+                envelope.segment_sequence,
+            )?;
+        }
 
         let journal = if let Mode::Authorize { .. } = self.mode {
             let directory = PrivateDirectory::open_or_create(dir.join(PENDING))?;
@@ -459,6 +505,23 @@ impl Pin<'_> {
                 record_taikai_alias_rotation_event(telemetry, cluster_label, &routing, &digest);
             }
         }
+        // Remote viewers and finalized-time reclamation both find the fragment here.
+        {
+            let manifest =
+                persistence::load_manifest_artifact_from_spool(spool_dir, storage_ticket)?;
+            let mut transaction = [0; 32];
+            hex::decode_to_slice(&guard.alias_name, &mut transaction).map_err(io::Error::other)?;
+            published::store(
+                spool_dir,
+                &transaction,
+                &iroha_torii_shared::da::taikai::TaikaiFragmentV1 {
+                    sequence,
+                    manifest: manifest.bytes,
+                    envelope: envelope_bytes,
+                    signing_manifest: ssm,
+                },
+            )?;
+        }
         if !retired {
             publication.commit()?;
         }
@@ -475,5 +538,38 @@ impl Pin<'_> {
             directory.remove_private(&guard.alias_name)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_publication_waits_for_the_removal_of_expired_media() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap();
+        let hash = iroha_crypto::Hash::new(b"opening");
+        let alias = TaikaiStreamBindingV1::new(iroha_crypto::HashOf::from_untyped_unchecked(hash))
+            .alias_binding();
+        let held = stream_guard(&path, &alias).unwrap();
+        // The publisher hears that it can try again, not that its fragment is wrong.
+        let busy = stream_guard_within(&path, &alias, Duration::from_millis(20))
+            .err()
+            .unwrap();
+        assert_eq!(busy.kind(), ErrorKind::WouldBlock);
+        std::thread::scope(|scope| {
+            let (started, waiting) = std::sync::mpsc::channel();
+            let (path, alias) = (&path, &alias);
+            let next = scope.spawn(move || {
+                started.send(()).unwrap();
+                stream_guard_within(path, alias, Duration::from_secs(60)).map(drop)
+            });
+            waiting.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!next.is_finished());
+            drop(held);
+            next.join().unwrap().unwrap();
+        });
     }
 }

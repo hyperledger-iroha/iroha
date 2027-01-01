@@ -5,7 +5,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use iroha_data_model::{bridge::SccpNetworkV1, isi::installed_sccp};
+use iroha_data_model::{
+    bridge::SccpNetworkV1,
+    isi::installed_sccp,
+    sccp::deployment::{SccpDeploymentV1, SccpSolanaDeploymentV1},
+};
 use iroha_schema::{IntoSchema, Metadata};
 use sha2::{Digest, Sha256};
 
@@ -28,8 +32,30 @@ fn pinned_positions() -> BTreeMap<&'static str, &'static str> {
         .collect()
 }
 
+fn enum_schema<T: IntoSchema>() -> iroha_schema::EnumMeta {
+    match T::schema().get::<T>() {
+        Some(Metadata::Enum(variants)) => variants.clone(),
+        other => panic!("not an enum: {other:?}"),
+    }
+}
+
+/// Undo the one deployment that the first release adds, and nothing else.
+fn remove_solana_deployment(graph: &mut iroha_schema::MetaMap) {
+    let original = enum_schema::<installed_sccp::SccpDeploymentV1>();
+    let expanded = enum_schema::<SccpDeploymentV1>();
+    let (solana, retained) = expanded.variants.split_last().unwrap();
+    assert_eq!(retained, original.variants.as_slice());
+    assert_eq!((solana.discriminant, solana.tag.as_str()), (3, "solana"));
+    assert_eq!(
+        solana.ty,
+        Some(std::any::TypeId::of::<SccpSolanaDeploymentV1>())
+    );
+    assert!(!graph.insert::<SccpDeploymentV1>(Metadata::Enum(original)));
+    assert!(graph.remove::<SccpSolanaDeploymentV1>());
+}
+
 /// Rebuild the proposal graph from the installed table and the two exact additions.
-/// Replacing the SCCP enum alone must reproduce the original SCCP-only candidate.
+/// Replacing the two SCCP enums alone must reproduce the original SCCP-only candidate.
 fn check_proposal_extensions(
     compiled: iroha_schema::MetaMap,
     frozen: &str,
@@ -49,9 +75,12 @@ fn check_proposal_extensions(
     );
     assert_eq!(structure::digest(source.clone()), frozen);
     assert!(!source.insert::<installed_sccp::SccpNetworkV1>(Metadata::Enum(expanded.clone())));
+    SccpSolanaDeploymentV1::update_schema_map(&mut source);
+    let deployment = Metadata::Enum(enum_schema::<SccpDeploymentV1>());
+    assert!(!source.insert::<installed_sccp::SccpDeploymentV1>(deployment));
     assert_eq!(
         structure::digest(source.clone()),
-        "a882f84067ad5f1b69d997f827be402fbc9dca4125a4d2cd8beecbdbd0aa9d10"
+        "36d7fba73155bf56f686e255c0722ba5574198ef61af865bdc2b344f67e84776"
     );
     let Some(Metadata::Enum(mut kinds)) = source.get::<installed_sccp::ProposalKind>().cloned()
     else {
@@ -81,11 +110,18 @@ fn installed_sccp_rows_cover_every_network_position_and_only_extend_the_enum() {
     let Some(Metadata::Enum(successor)) = expanded.get::<SccpNetworkV1>() else {
         panic!("expanded network must be an enum")
     };
-    let (kusd, retained) = successor.variants.split_last().unwrap();
+    let [retained @ .., kusd, solana] = successor.variants.as_slice() else {
+        panic!("the expanded network adds two variants")
+    };
     assert_eq!(retained, original.variants.as_slice());
-    assert_eq!(kusd.discriminant, 0x46);
-    assert_eq!(kusd.tag, "ton_testnet_kusd");
-    assert!(kusd.ty.is_none());
+    for (added, discriminant, tag) in [
+        (kusd, 0x46, "ton_testnet_kusd"),
+        (solana, 0x47, "solana_mainnet"),
+    ] {
+        assert_eq!(added.discriminant, discriminant);
+        assert_eq!(added.tag, tag);
+        assert!(added.ty.is_none());
+    }
 
     let rows = baseline_storage_rows();
     let networks: BTreeSet<_> = rows
@@ -113,9 +149,13 @@ fn installed_sccp_rows_cover_every_network_position_and_only_extend_the_enum() {
             assert_eq!(&target, compiled, "{label} destination");
             if target.contains_key::<SccpNetworkV1>() {
                 projected.insert((name, side));
-                // Hold the rest of the compiled graph fixed. The new tag
+                // Hold the rest of the compiled graph fixed. The new tags
                 // must be its only difference from the original capture.
                 assert!(!target.insert::<SccpNetworkV1>(Metadata::Enum(original.clone())));
+            }
+            if target.contains_key::<SccpDeploymentV1>() {
+                assert_eq!((name, side), ("world.sccp_routes", "value"));
+                remove_solana_deployment(&mut target);
             }
             assert_eq!(
                 structure::digest(target),

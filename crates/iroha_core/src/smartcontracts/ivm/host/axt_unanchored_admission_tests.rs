@@ -21,6 +21,16 @@ mod axt_unanchored_admission_tests {
         assert!(
             matches!((&(deferred), &(VMError::Deferred(VmDeferral::ExecutionDeferred(ivm::error::ExecutionDeferral::AllocationUnavailable)))), (VMError::Deferred(VmDeferral::ExecutionDeferred(__actual_0)), VMError::Deferred(VmDeferral::ExecutionDeferred(__expected_0))) if __actual_0 == __expected_0)
         );
+        let deferred = host.map_axt_fastpq_error(
+            &crate::execution_attempt::tests::refused_fastpq_decode(),
+            "FASTPQ verification failed",
+            dsid,
+            lane,
+        );
+        assert!(matches!(
+            deferred,
+            VMError::Deferred(VmDeferral::DecodeDeferred(_))
+        ));
         assert!(host.take_axt_reject_for_tests().is_none());
         assert!(matches!(
             (

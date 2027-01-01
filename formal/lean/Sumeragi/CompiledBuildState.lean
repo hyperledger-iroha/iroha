@@ -116,6 +116,19 @@ theorem inv_frame {s s' : St} (inv : Inv s) (frame : Frame s s') (busy : Busy s'
 
 /-! ## Each compiled writer -/
 
+theorem frame_aimProposal (i : AimIn) (s : St) : Frame s (aimProposal i s) := by
+  unfold aimProposal
+  repeat' split
+  all_goals exact ⟨rfl, rfl⟩
+
+/-- Only the successor of the committed tip can take the pacemaker's new due time.
+An overflowing tip has no successor. -/
+theorem aim_scheduled (i : AimIn) {s : St} {due : UInt64} (scheduled : s.build = .scheduled due) :
+    aimProposal i s =
+      if i.halted || checkedAdd i.tipHeight 1 != some i.height || i.awaiting then s
+      else { s with build := .scheduled i.due } := by
+  simp only [aimProposal, scheduled]
+
 theorem frame_requestBuild (r : RequestIn) (s : St) : Frame s (requestBuild r s) := by
   unfold requestBuild
   split <;> exact ⟨rfl, rfl⟩
@@ -190,6 +203,12 @@ theorem frame_proposeEffect (i : ProposeIn) (due : UInt64) (r : RequestIn) (b : 
   · exact frame_blockEffect b s
   · exact Frame.refl s
   · exact Frame.refl s
+
+/-- A timing hint can move an existing scheduled build but cannot start a build. -/
+theorem grows_aimProposal (i : AimIn) (s : St) (b : Busy (aimProposal i s)) : Busy s := by
+  cases h : s.build with
+  | scheduled _ => exact busy_of_ne (by rw [h]; simp)
+  | _ => simp only [aimProposal, h] at b; exact b
 
 /-- `build_tick` changes the build only from `Scheduled`, `Requested` or `IdleWait`. -/
 theorem grows_buildTick (i : TickIn) (s : St) (b : Busy (buildTick i s)) : Busy s := by
@@ -325,6 +344,8 @@ inductive Step : St → St → Prop where
   and `Core.high_tc` itself. -/
   | propose (s : St) (i : ProposeIn) (view : i.view = s.view) (high : i.highTc = s.highTc)
       (due : UInt64) (r : RequestIn) (b : Option Me) : Step s (proposeEffect i due r b s)
+  /-- The driver supplies a timing hint after parent application. -/
+  | aim (s : St) (i : AimIn) : Step s (aimProposal i s)
   /-- A pending high fetch may trigger a fresh request on its retry deadline. -/
   | retry (s : St) (i : RetryIn) : Step s (retryExcludedHigh i s)
   /-- `try_repropose()` → `propose_block`. -/
@@ -367,6 +388,7 @@ theorem step_inv {s s' : St} (inv : Inv s) (step : Step s s') : Inv s' := by
     | block body j => exact inv_frame inv (frame_blockEffect b s) (grows_blockEffect b s)
     | fetch q => exact inv
     | idle => exact inv
+  | aim i => exact inv_frame inv (frame_aimProposal i s) (grows_aimProposal i s)
   | retry i =>
     unfold retryExcludedHigh
     split
@@ -447,6 +469,7 @@ theorem step_waiting {s s' : St} {req wake : UInt64} (step : Step s s')
     · exact block b
     · exact .inl waiting
     · exact .inl waiting
+  | aim i => exact .inl (by simp [aimProposal, waiting])
   | retry i =>
     exact .inl (by simp [retryExcludedHigh, retryAllowed, waiting])
   | repropose i b =>
@@ -557,6 +580,7 @@ theorem busy_created {s s' : St} (step : Step s s') (idle : ¬ Busy s) (busy : B
     | idle =>
       simp only [proposeEffect, hp] at busy
       exact absurd busy idle
+  | aim i => exact absurd (grows_aimProposal i s busy) idle
   | repropose i b => exact absurd (grows_reproposeEffect i b s busy) idle
   | authored i b => exact absurd (grows_authoredEffect i b s busy) idle
   | tick i => exact absurd (grows_buildTick i s busy) idle

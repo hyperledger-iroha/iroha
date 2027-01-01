@@ -52,7 +52,7 @@ pub struct RegistrationPackageArgs {
     output_name: String,
 }
 
-fn digest(text: &str) -> Result<[u8; 32], String> {
+pub(super) fn digest(text: &str) -> Result<[u8; 32], String> {
     if text.len() != 64
         || !text
             .bytes()

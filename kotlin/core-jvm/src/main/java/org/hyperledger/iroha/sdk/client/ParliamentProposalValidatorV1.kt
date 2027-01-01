@@ -18,6 +18,7 @@ internal object ParliamentProposalValidatorV1 {
     private val FIRST_RELEASE_MAX_EXACT_JSON_U64 = BigInteger("9007199254740991")
     private const val SCCP_GOVERNANCE_MAX_ENTRIES = 16
     private val tonNetworks = setOf("ton_mainnet", "ton_testnet", "ton_testnet_kusd")
+    private const val SOLANA = "solana_mainnet"
 
     // The light client of `ton_testnet` verifies this route, which has none of its own.
     private val networksWithoutLightClient = setOf("ton_testnet_kusd")
@@ -28,6 +29,7 @@ internal object ParliamentProposalValidatorV1 {
             "ton_mainnet",
             "ton_testnet",
             "ton_testnet_kusd",
+            "solana_mainnet",
         )
 
     // Rust enum declaration order fixes the canonical subject-revision list.
@@ -245,7 +247,12 @@ internal object ParliamentProposalValidatorV1 {
             "register_route" -> {
                 val word = sccpDeployment(value["deployment"], requireNotNull(network), "$label.deployment")
                 sccpCommitteePin(value["initial_committee"], "$label.initial_committee")
-                val bits = if (network in tonNetworks) 96 else 128
+                val bits =
+                    when (network) {
+                        in tonNetworks -> 96
+                        SOLANA -> 64
+                        else -> 128
+                    }
                 sccpAmount(
                     value["max_wrapped_supply"],
                     "$label.max_wrapped_supply",
@@ -288,11 +295,14 @@ internal object ParliamentProposalValidatorV1 {
             "set_taira_paused", "set_destination_paused" ->
                 require(value["paused"] is Boolean) { "$label.paused must be a boolean" }
             "activate_light_client_profile" -> {
-                sccpUint(value["version"], "$label.version", 2, 0xffff_ffffL)
+                // Solana has no light-client profile from genesis, so its first one is version 1.
+                sccpUint(value["version"], "$label.version", if (network == SOLANA) 1 else 2, 0xffff_ffffL)
                 bytes(value["profile_hash"], 32, "$label.profile_hash", true)
             }
             "install_trusted_checkpoint" -> {
-                require(network !in tonNetworks) { "$label.network cannot be TON; its light client reads no checkpoints" }
+                require(network !in tonNetworks && network != SOLANA) {
+                    "$label.network must be an EVM network; other light clients read no checkpoints"
+                }
                 sccpCheckpoint(value["checkpoint"], "$label.checkpoint")
             }
             "attest_deployment_progress" -> sccpProgress(value["at"], "$label.at")
@@ -333,7 +343,15 @@ internal object ParliamentProposalValidatorV1 {
         val record = objectValue(value, label)
         exact(record, setOf("family", "deployment"), label)
         val body = objectValue(record["deployment"], "$label.deployment")
-        if (record["family"] == "evm" && network !in tonNetworks) {
+        if (record["family"] == "solana" && network == SOLANA) {
+            exact(body, setOf("program", "route", "program_hash"), "$label.deployment")
+            val program = bytes(body["program"], 32, "$label.deployment.program", true)
+            val route = bytes(body["route"], 32, "$label.deployment.route", true)
+            require(!program.contentEquals(route)) { "$label.deployment.route must differ from the program" }
+            bytes(body["program_hash"], 32, "$label.deployment.program_hash", false)
+            return route
+        }
+        if (record["family"] == "evm" && network !in tonNetworks && network != SOLANA) {
             exact(body, setOf("address", "runtime_code_hash"), "$label.deployment")
             val address = bytes(body["address"], 20, "$label.deployment.address", true)
             bytes(body["runtime_code_hash"], 32, "$label.deployment.runtime_code_hash", false)
@@ -384,7 +402,12 @@ internal object ParliamentProposalValidatorV1 {
             "$label.network must match the action network"
         }
         for (field in jsonFields) {
-            val derived = network in tonNetworks && field in setOf("ws_bound_ms", "checkpoint_stride")
+            val derived =
+                when (field) {
+                    "ws_bound_ms" -> network in tonNetworks
+                    "checkpoint_stride" -> network in tonNetworks || network == SOLANA
+                    else -> false
+                }
             sccpUint(params[field], "$label.$field", if (derived) 0 else 1, if (derived) 0 else JSON_SAFE_MAX)
         }
         require(

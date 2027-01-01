@@ -10,7 +10,7 @@ TODO: instantiate the typed writers, charge accounting and allocation
 results from the native Norito encoders and scoped worker. -/
 
 -- Rust: crates/norito/src/lib.rs::pub fn verify_exact_canonical_frame<T>(
--- Rust: crates/iroha_data_model/src/block/prepared_signatures/payload_comparison.rs::impl Entries<'_> {
+-- Rust: crates/iroha_data_model/src/block/prepared_signatures/payload_comparison.rs::impl<'a> Entries<'a> {
 -- Rust: crates/iroha_data_model/src/block/mod.rs::fn compared_proposal_payload<'a>(
 namespace Fastpq.Security.DeployFrame
 open NoritoProof (Bytes lengthReader length_roundtrip)

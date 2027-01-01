@@ -322,6 +322,21 @@ fn sora_nexus_v1_literals_are_the_defaults_for_discriminant_369() {
 /// The custody account is a keyless derivation scoped to the base profile. The code-default
 /// custody and governance literals belong to the published sample key and must not be reused.
 #[test]
+fn every_compiled_profile_keeps_stake_and_slashes_in_its_keyless_custody() {
+    for (id, base) in [
+        (ProfileId::SoraNexusV1, ProfileId::SoraNexusV1),
+        (ProfileId::SoraNexusV1Qual, ProfileId::SoraNexusV1),
+        (ProfileId::IrohaDevV1, ProfileId::IrohaDevV1),
+    ] {
+        let profile = Profile::compiled(id).unwrap();
+        let staking = &profile.genesis_recipe().public_lane_staking;
+        let custody = protocol_custody_account(base);
+        assert_eq!(staking.stake_escrow_account_id, custody, "{id}");
+        assert_eq!(staking.slash_sink_account_id, custody, "{id}");
+    }
+}
+
+#[test]
 fn protocol_custody_account_is_keyless_and_profile_scoped() {
     let sora = protocol_custody_account(ProfileId::SoraNexusV1);
     assert_eq!(sora, protocol_custody_account(ProfileId::SoraNexusV1));
@@ -465,6 +480,30 @@ fn sora_nexus_v1_policy_matches_defaults_taira() {
         value_at(policy, "sorafs.storage.enabled").as_bool(),
         Some(false)
     );
+}
+
+/// Decoded blocks may fill a quarter of the service memory each profile states. The code default
+/// would fill all of the developer service and half of the Nexus one.
+#[test]
+fn resident_blocks_take_a_quarter_of_each_service_memory() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    for id in ProfileId::ALL {
+        let profile = Profile::compiled(id).unwrap();
+        let memory: u64 = profile
+            .host()
+            .systemd_memory_max
+            .strip_suffix('G')
+            .expect("compiled profiles state whole gibibytes")
+            .parse()
+            .unwrap();
+        let resident =
+            u64::try_from(integer_at(profile.policy(), "kura.resident_block_bytes")).unwrap();
+        assert_eq!(resident, memory * GIB / 4, "{id}");
+        assert!(
+            resident < defaults::kura::RESIDENT_BLOCK_BYTES.get(),
+            "{id}"
+        );
+    }
 }
 
 #[test]
@@ -619,9 +658,10 @@ fn digests_are_pinned() {
     // Native proof-backend selection above does not change this separate policy input.
     // The Soracloud host egress policy is absent too: a service manifest and its prepaid
     // lease decide what a guest may send.
+    // `kura.resident_block_bytes` is set because the default does not suit a 4 GiB service.
     assert_eq!(
         profile.policy_digest().unwrap().to_string(),
-        "323cdfc87e86f7c5deddbb24321f3bfd82d354139edcf176a9b54a2433feb4f7"
+        "5bc873f24f2fb84b41aa0fd87db2771c1e515002bfba103c46394124a2022609"
     );
 }
 

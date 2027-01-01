@@ -531,9 +531,38 @@ fn visit_rows(pool: Option<&rayon::ThreadPool>, count: usize, visit: &(dyn Fn(us
     }
 }
 
+// The calling thread stays outside the pool, so `beside` keeps its own place while
+// every worker visits rows. The scope joins the workers also when `beside` unwinds.
+fn visit_rows_beside(
+    pool: Option<&rayon::ThreadPool>,
+    count: usize,
+    visit: &(dyn Fn(usize) + Sync),
+    beside: &mut dyn FnMut(),
+) {
+    use rayon::prelude::*;
+    if let Some(pool) = pool.filter(|pool| can_fan_out(Some(pool))) {
+        pool.in_place_scope(|scope| {
+            scope.spawn(move |_| (0..count).into_par_iter().for_each(visit));
+            beside();
+        });
+    } else {
+        (0..count).for_each(visit);
+        beside();
+    }
+}
+
 impl AvailabilityWorkers for BlsCrypto {
     fn for_each_row(&self, count: usize, visit: &(dyn Fn(usize) + Sync)) {
         visit_rows(self.availability_pool.as_deref(), count, visit);
+    }
+
+    fn for_each_row_beside(
+        &self,
+        count: usize,
+        visit: &(dyn Fn(usize) + Sync),
+        beside: &mut dyn FnMut(),
+    ) {
+        visit_rows_beside(self.availability_pool.as_deref(), count, visit, beside);
     }
 }
 
@@ -544,6 +573,10 @@ impl Crypto for BlsCrypto {
         } else {
             None
         }
+    }
+
+    fn hash_payload(&self, payload: &iroha_sumeragi::availability::PayloadBytes) -> Hash32 {
+        payload.native_payload_hash()
     }
 
     fn hash_chunks(&self, chunks: &[&[u8]]) -> Hash32 {

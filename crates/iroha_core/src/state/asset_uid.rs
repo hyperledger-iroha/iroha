@@ -772,6 +772,20 @@ pub fn precheck_movements(
     check_movements(transaction.world(), movements, now_ms, None).map(drop)
 }
 
+/// Whether one side of a movement has no identity policy, directly or through
+/// retained escrow. If neither side has one, holdings and daily activity have
+/// no owner to charge, so no later movement of the same assets can meet or
+/// change them while the World keeps the same memberships.
+pub(crate) fn is_unrestricted(
+    world: &WorldTransaction<'_, '_>,
+    id: &AssetId,
+) -> Result<bool, Error> {
+    let policy = beneficial_policy(world, id, |account| {
+        member_policy_with_owner(world, id.definition(), account, world)
+    })?;
+    Ok(policy.is_none())
+}
+
 /// Preflight one transfer immediately after its checked debit and credit on
 /// this same World view. The transcript is only used for the holding override.
 /// Consumption always reads live balances again through `prepare_movements`.

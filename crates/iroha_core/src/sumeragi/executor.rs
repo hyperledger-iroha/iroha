@@ -445,6 +445,7 @@ enum Request {
         >,
     },
     Reject(u64, u64, Hash32),
+    TimeToNextBlock(mpsc::SyncSender<Option<Duration>>),
     AttachQueue(Arc<Queue>, mpsc::SyncSender<Result<(), &'static str>>),
     AttachFinalizedArchives(FinalizedArchives, mpsc::SyncSender<Result<(), String>>),
 }
@@ -863,6 +864,10 @@ impl Executor for StateExecutor {
         if let Some(requests) = &self.requests {
             let _ = requests.send(Request::Reject(height, view, *block_hash));
         }
+    }
+
+    fn time_to_next_block(&mut self) -> Option<Duration> {
+        self.call(Request::TimeToNextBlock).flatten()
     }
 }
 
@@ -1375,6 +1380,7 @@ impl Drop for Worker<'_> {
     fn drop(&mut self) {
         self.cancel_proposal_reads();
         self.cancel_incoming_lane_reads();
+        self.retire_append_result();
     }
 }
 
@@ -1576,6 +1582,9 @@ impl<'s> Worker<'s> {
                 let _ = reply.send(self.attach_beacon(instance, local_validator, signer));
             }
             Request::Reject(height, view, block_hash) => self.reject(height, view, block_hash),
+            Request::TimeToNextBlock(reply) => {
+                let _ = reply.send(self.time_to_next_block());
+            }
             Request::AttachQueue(queue, reply) => {
                 // Signing, validation and result encoding may all be suspended before
                 // Live captures the fee journal. Never rebind their source on retry.
@@ -1691,6 +1700,8 @@ impl<'s> Worker<'s> {
         block_hash: Hash32,
         certified: bool,
     ) -> Result<Option<ExecOutcome>, PublicationError> {
+        #[cfg(test)]
+        let _probe = crate::block::valid::payment_overlap_probe::bind_worker(self.state);
         if self.pending_commit.is_some() {
             return Ok(None);
         }
@@ -2318,14 +2329,18 @@ impl<'s> Worker<'s> {
                 pool.as_deref(),
             );
             // The original proposal as received: one that carries merged entrypoints is refused
-            // before the parent-service projection could hash its retained prefix.
-            match attempt.parent_service.prepare_original_proposal_qc(
+            // before the parent-service projection could hash its retained prefix. Once the gate
+            // covers every input, the pool also starts on the equations whose verdicts
+            // validation reads only after all of its earlier checks.
+            let evidence = ValidBlock::equations_ahead(proposal, self.state, &original_view);
+            let equations = match attempt.parent_service.prepare_original_proposal_qc(
                 &original_view,
                 proposal,
                 inputs.as_ref(),
                 pool.as_deref(),
+                evidence.as_ref(),
             ) {
-                Ok(()) => {}
+                Ok(equations) => equations,
                 Err(super::certified_chain::ParentServiceError::Invalid(reason)) => {
                     return {
                         invalid_attempt(height, &reason);
@@ -2333,9 +2348,9 @@ impl<'s> Worker<'s> {
                     };
                 }
                 Err(error) => return Err(parent_service_preparation_error(error)),
-            }
+            };
             if let Some(inputs) = inputs {
-                held_inputs = inputs.into_refusals();
+                held_inputs = inputs.into_refusals().with_equations(equations);
             }
             // Successor authentication reads the same parent frame; it adopts the body decoded
             // here rather than reading and decoding that frame a second time.
@@ -2707,15 +2722,19 @@ impl<'s> Worker<'s> {
         };
         // Bind the complete World transition, emitted events (§4.1, Appendix E,
         // E51) and pre-tail journal to the same original overlay. A local refusal
-        // leaves that completed overlay and the one-shot inputs live.
-        let transition = match self
+        // leaves that completed overlay and the one-shot inputs live. The output
+        // seal is checked on the same borrow, while workers hash the events. Its
+        // verdict is read below, after every error of the original seal.
+        let original = self
             .finishing
             .as_mut()
-            .expect("original completed execution")
+            .expect("original completed execution");
+        let valid = &original.valid;
+        let (transition, verified) = match original
             .overlay
-            .seal_original_execution()
+            .seal_original_execution(|overlay| overlay.verified_valid_execution_output(valid))
         {
-            Ok(transition) => transition,
+            Ok(sealed) => sealed,
             Err(
                 OriginalSealError::Commitment(CutError::Deferred(reason))
                 | OriginalSealError::Journal(CutError::Deferred(reason)),
@@ -2735,15 +2754,11 @@ impl<'s> Worker<'s> {
                 return Err(PublicationError::RecoveryRequired(reason));
             }
         };
-        let original = self.finishing.as_mut().unwrap();
-        let verified = original
-            .overlay
-            .verified_valid_execution_output(&original.valid)
-            .map_err(|error| {
-                let reason = format!("original sealed finality header requires recovery: {error}");
-                self.recovery = Some(reason.clone());
-                PublicationError::RecoveryRequired(reason)
-            })?;
+        let verified = verified.map_err(|error| {
+            let reason = format!("original sealed finality header requires recovery: {error}");
+            self.recovery = Some(reason.clone());
+            PublicationError::RecoveryRequired(reason)
+        })?;
         let FinishingPhase::ContextProof { inputs, .. } =
             std::mem::replace(&mut original.phase, FinishingPhase::Consuming)
         else {
@@ -3260,9 +3275,15 @@ impl<'s> Worker<'s> {
             return Err(PublicationError::RecoveryRequired(reason.clone()));
         }
 
-        if let Ok(result) = catch_unwind(AssertUnwindSafe(|| {
+        let attempt = catch_unwind(AssertUnwindSafe(|| {
             self.prepare_inner(block, qc, origin, &mut encode, execute)
-        })) {
+        }));
+        // Keep the optional sealed result only for the append of exactly this
+        // prepared height. Every refusal and unwind gives its scratch back.
+        if !matches!(&attempt, Ok(Ok(Some(hash))) if *hash == qc.result) {
+            self.retire_append_result();
+        }
+        if let Ok(result) = attempt {
             result.map_err(|error| match error {
                 // Cold execution already latched recovery for this owner. The latch is
                 // diagnostic state and must not replace the sole original refusal.
@@ -3579,6 +3600,13 @@ impl<'s> Worker<'s> {
             qc,
             state_events: None,
         };
+        // The next height reads this block as its parent, once to assemble and
+        // once to execute. Let a worker run both strict decoders on its
+        // canonical frame in the meantime. This changes no publication state,
+        // and a refusal leaves those readers on their original decoders.
+        if origin == CommitTelemetryOrigin::Forward {
+            self.state.kura().parent_frames.publish(&staged.executed);
+        }
         self.context.staging.stage_prepared(staged, &prepared_wire);
         Ok(Some(live.result))
     }
@@ -3950,6 +3978,20 @@ impl<'s> Worker<'s> {
             let _ = self.context.events.send(event);
         }
         Ok(next)
+    }
+
+    /// Wall time left before the block after the applied one may be created, from the same
+    /// parent time and cadence as the builder's floor (§4.5). It only aims the next build.
+    fn time_to_next_block(&self) -> Option<Duration> {
+        let view = self.state.try_view_once().ok()?;
+        let tip = view
+            .native_execution_tip()
+            .filter(|tip| tip.height() == self.applied.0)?;
+        let scheduled = ScheduledAuthority::from_view(&view, tip.height().checked_add(1)?)?;
+        let floor = tip
+            .creation_time_ms()
+            .checked_add(scheduled.params.block_time_ms)?;
+        Some(Duration::from_millis(floor).saturating_sub(self.context.time_source.now()))
     }
 
     /// Build a payload for `(height, view)` over the applied tip (§6.10).
@@ -4363,8 +4405,10 @@ impl<'s> Worker<'s> {
                     )));
                 }
             };
-            match block.resultless_proposal_wire_len() {
-                Ok(length) if length <= max_bytes => {
+            use super::driver::payload_build::ProposalCount;
+            match ProposalCount::measure(&block, self.state.pipeline_parallelism().pool()) {
+                Ok(count) if count.length <= max_bytes => {
+                    let length = count.length;
                     // This records a local build attempt. Only subsequent custody and
                     // certificate events identify an actual signed or applied proposal.
                     iroha_logger::debug!(
@@ -4400,7 +4444,7 @@ impl<'s> Worker<'s> {
                     // selection above. Preparation funds the empty signature
                     // collection without changing its wire representation.
                     timing.enter(ProposalStage::Encoding);
-                    return self.finish_payload_build(Some(length));
+                    return self.finish_payload_build(Some(count));
                 }
                 Ok(_) if block.da_commitments().is_some() => {
                     // Retry the entire ordinary selection before reducing its paid work.
@@ -4424,14 +4468,19 @@ impl<'s> Worker<'s> {
         Ok(None)
     }
 
+    /// Encode and hash the assembled proposal, then lend it once the clock reaches its time.
+    /// Before that the refusal keeps the finished output under its exact scope, so the lend at
+    /// its time repeats only the scope, parent and Queue checks and this clock check.
     #[expect(
         clippy::result_large_err,
         reason = "Resource refusals retain their original typed cause and custody without allocating an error box."
     )]
     fn finish_payload_build(
         &mut self,
-        fresh_wire_len: Option<usize>,
+        fresh_count: Option<super::driver::payload_build::ProposalCount>,
     ) -> Result<Option<PayloadBytes>, PublicationError> {
+        // The original assembled header carries parent cadence and lane floors. Nothing is
+        // lent, admitted or signed before this time; only local work precedes it.
         let creation_time = self
             .payload_build
             .as_ref()
@@ -4441,9 +4490,6 @@ impl<'s> Worker<'s> {
             .block
             .header()
             .creation_time();
-        // This checks the original assembled header, including parent cadence and lane
-        // floors. Keep its source and Queue custody while the driver's timed retry waits.
-        payload_owner::check_proposer_clock(creation_time, self.context.time_source.now())?;
         let GlobalPayloadBuild {
             scope,
             mut job,
@@ -4493,7 +4539,7 @@ impl<'s> Worker<'s> {
         // Only a new actual preparation probe may retire its previous refusal owner.
         drop(preparation_refusal);
         if job.source().block.lane_merge().is_some() {
-            let result = job.finish_retained_proposal(fresh_wire_len, |source| &source.block);
+            let result = job.finish_retained_proposal(fresh_count, |source| &source.block);
             #[cfg(not(all(test, sumeragi_core_mutation = "HC199")))]
             {
                 // The actual source, mixed Queue lease, signature custody and
@@ -4543,7 +4589,7 @@ impl<'s> Worker<'s> {
                 }
             };
         }
-        match job.finish_proposal(fresh_wire_len, |source| &source.block) {
+        match job.finish_proposal(fresh_count, |source| &source.block) {
             Ok((source, payload)) => {
                 iroha_logger::debug!(
                     height = scope.height,
@@ -4551,12 +4597,16 @@ impl<'s> Worker<'s> {
                     bytes = payload.as_slice().len(),
                     "sumeragi: original funded payload build completed"
                 );
+                // Every lend of this backing carries the digest, so Core does not hash it
+                // again on the consensus loop.
+                let _ = payload.native_payload_hash();
                 self.retain_completed_payload(
                     scope,
                     source.pending_inputs,
                     &payload,
                     creation_time,
                 );
+                // Too early: the driver's timed retry lends the output retained above.
                 payload_owner::check_proposer_clock(creation_time, self.context.time_source.now())?;
                 Ok(Some(payload))
             }
@@ -4948,6 +4998,10 @@ mod local_signature_preparation_tests;
 #[cfg(test)]
 #[path = "executor_uid_binding_retry_tests.rs"]
 mod uid_binding_retry_tests;
+
+#[cfg(test)]
+#[path = "executor_payment_run_tests.rs"]
+mod payment_run_tests;
 
 #[cfg(test)]
 #[path = "executor_amx_retry_tests.rs"]

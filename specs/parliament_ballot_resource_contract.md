@@ -436,12 +436,15 @@ uses six public fixtures shared by both modes. Each 3-, 500- and
 1,000-seat valid vote has 17 controls. Each seat count also has one
 separately stamped late-invalid vote. Both largest contexts exercise the
 maximum policy. This gives **57 cases per mode**. The separate
-[boundary checks](../scripts/parliament_ballot_worker_refusals.py) add 15
-calls per accepted fixture, or 45 per mode. Three calls reserve one byte
-less than the rounded envelope copy, both live input copies and the
-observed live heap peak, respectively. Each must exhaust the arena with
-the debit intact. At the peak the accepted result and complete journal
-must repeat. Five calls reframe a changed network, unknown profile
+[boundary checks](../scripts/parliament_ballot_worker_refusals.py) derive
+heap limits from each of the six original journals per mode. Every time
+the sum of live rounded blocks reaches a new high, a separate call
+reserves one byte less than that sum. This includes each input copy.
+Each call must exhaust the arena with the debit intact. At the exact
+peak, the original outcome and complete journal must repeat for both
+accepted and late-invalid votes. The number of calls depends on the trace.
+Each accepted fixture adds eleven more controls. Five calls reframe
+a changed network, unknown profile
 and individual body, list and policy digest mismatches with valid
 checksums. Two more calls encode a proof one
 byte short or long with consistent enclosing lengths and checksums.

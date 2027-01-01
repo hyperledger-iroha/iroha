@@ -658,7 +658,9 @@ fn verify_axt_proof_envelope_inner(
     finalized: Option<FinalizedTransfer<'_>>,
     claimed_occurrence: Option<&AxtSourceTransferOccurrenceV1>,
 ) -> Result<AxtVerifiedProof> {
-    compact::verify_envelope(envelope, finalized, claimed_occurrence)
+    Error::keeping_local_decodes(|| {
+        compact::verify_envelope(envelope, finalized, claimed_occurrence)
+    })
 }
 fn require_finalized_public_inputs_v1(
     inputs: &FastpqPublicInputs,

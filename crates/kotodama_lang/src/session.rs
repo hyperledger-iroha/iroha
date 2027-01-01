@@ -1099,8 +1099,10 @@ impl CompilerSession {
         ) {
             let mut options = self.options.clone();
             options.host_policy = crate::SyscallPolicy::AbiV1;
-            return Compiler::new_with_options(options)
-                .compile_named_contract_test_harness(program, source_name);
+            return self.build_verified(program, Some(source_name), |program| {
+                Compiler::new_with_options(options)
+                    .compile_named_contract_test_harness(program, source_name)
+            });
         }
         self.build_typed_program(program, Some(source_name))
     }
@@ -1115,6 +1117,19 @@ impl CompilerSession {
         program: TypedProgram,
         source_name: Option<&str>,
     ) -> Result<CompileOutput, DiagnosticBundle> {
+        self.build_verified(program, source_name, |program| {
+            self.build_typed_program_inner(program, source_name)
+        })
+    }
+
+    /// Check the full typed source before either emitter can discard private helpers.
+    /// A test-only seiyaku has no separate runtime image to verify later.
+    fn build_verified(
+        &self,
+        program: TypedProgram,
+        source_name: Option<&str>,
+        emit: impl FnOnce(TypedProgram) -> Result<CompileOutput, DiagnosticBundle> + Send,
+    ) -> Result<CompileOutput, DiagnosticBundle> {
         run_with_compiler_stack(move || {
             let proof = &self.verification;
             if !crate::verify::is_specified(&program)
@@ -1122,17 +1137,17 @@ impl CompilerSession {
                 && !proof.bytecode
                 && !proof.require_coverage
             {
-                return self.build_typed_program_inner(program, source_name);
+                return emit(program);
             }
             let mut report = crate::verify::verify_source_obligations(&program, proof);
             if let Some(diagnostics) = crate::verify::diagnostics(&program, &report) {
                 return Err(diagnostics);
             }
             if !proof.bytecode {
-                return self.build_typed_program_inner(program, source_name);
+                return emit(program);
             }
             // Compare the very bytes that will be returned to the publisher.
-            let output = self.build_typed_program_inner(program.clone(), source_name)?;
+            let output = emit(program.clone())?;
             crate::verify::validate_bytecode(&program, &output.artifact, proof, &mut report);
             if let Some(diagnostics) = crate::verify::diagnostics(&program, &report) {
                 return Err(diagnostics);
@@ -3321,12 +3336,60 @@ mod named_host_session_tests {
     use super::*;
 
     #[test]
+    fn private_test_helpers_require_proof_in_each_host_profile() {
+        for host_policy in [
+            crate::SyscallPolicy::AbiV1,
+            crate::SyscallPolicy::AbiV1RuntimeLifecycle,
+            crate::SyscallPolicy::AbiV1AxtPair,
+        ] {
+            let session = CompilerSession::new(CompilerOptions {
+                mode: CompilerMode::Test,
+                host_policy,
+                ..CompilerOptions::default()
+            });
+            let target = TestSourceUnit {
+                source_name: "helpers.ko".to_owned(),
+                source: "seiyaku Helpers {
+                    fn active() -> bool ensures(result) { true }
+                    #[test] fn smoke() { test::assert(active()); }
+                }"
+                .to_owned(),
+            };
+            // There is no public entrypoint to trigger a second verification pass.
+            let valid = session.build_test_sources(&target, &[]).unwrap();
+            assert!(valid.runtime.is_none());
+            let refuted = TestSourceUnit {
+                source: target.source.replace("{ true }", "{ false }"),
+                ..target.clone()
+            };
+            let error = session.build_test_sources(&refuted, &[]).unwrap_err();
+            let reason = error.render_human();
+            assert!(
+                reason.contains("E_VERIFY_REFUTED"),
+                "{host_policy:?}: {reason}"
+            );
+
+            let coverage = session.with_verification(VerificationOptions {
+                require_coverage: true,
+                ..VerificationOptions::default()
+            });
+            let error = coverage.build_test_sources(&target, &[]).unwrap_err();
+            let reason = error.render_human();
+            assert!(
+                reason.contains("full coverage"),
+                "{host_policy:?}: {reason}"
+            );
+        }
+    }
+
+    #[test]
     fn test_frontends_check_the_production_projection_in_each_host_profile() {
         use crate::linker::{ModuleBuildGraph, SourceLinkRequest, SourceModuleUnit};
 
         for policy in [
             crate::SyscallPolicy::AbiV1,
             crate::SyscallPolicy::AbiV1RuntimeLifecycle,
+            crate::SyscallPolicy::AbiV1AxtPair,
         ] {
             let options = CompilerOptions {
                 mode: CompilerMode::Test,
@@ -3400,6 +3463,7 @@ mod named_host_session_tests {
     fn test_runtime_uses_requested_coverage_and_compares_the_deployable_image() {
         for policy in [
             crate::SyscallPolicy::AbiV1RuntimeLifecycle,
+            crate::SyscallPolicy::AbiV1AxtPair,
             crate::SyscallPolicy::AbiV1,
         ] {
             let session = CompilerSession::new(CompilerOptions {

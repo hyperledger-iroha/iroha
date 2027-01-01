@@ -45,7 +45,8 @@ pub use global_foundation::{
     citizen_referenda_genesis_parameter_v1, commission_only_genesis_parameter,
     local_time_ironwood_genesis_v1, npos_election_genesis_parameter_v1,
     private_swap_genesis_parameter_v1, sccp_citizen_referenda_genesis_parameter_v1,
-    sccp_genesis_parameter_v1, sorafs_reliability_genesis_parameter_v1,
+    sccp_genesis_parameter_v1, sccp_solana_citizen_referenda_genesis_parameter_v1,
+    sccp_solana_genesis_parameter_v1, sorafs_reliability_genesis_parameter_v1,
 };
 mod ironwood_signing_keys;
 pub(crate) mod ivm_c10;

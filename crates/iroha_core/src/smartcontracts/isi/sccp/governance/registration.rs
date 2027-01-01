@@ -17,9 +17,12 @@ use iroha_data_model::{
     block::consensus::SumeragiRootScope,
     sccp::{deployment::SccpCommitteePinV1, deployment::SccpDeploymentV1},
 };
-use iroha_sccp::v1::{
-    evm_abi::ConstructorArgsV1,
-    ton_cell::{TonMinterInitV1, locked_code_refs, minter_account_id},
+use iroha_sccp::{
+    solana::address,
+    v1::{
+        evm_abi::ConstructorArgsV1,
+        ton_cell::{TonMinterInitV1, locked_code_refs, minter_account_id},
+    },
 };
 
 // Fixed §3.1 constant, not a node-local setting or caller-supplied grace period.
@@ -216,6 +219,23 @@ fn deployment(
             if expected != ton.master_account {
                 return Err(refuse(
                     "TON master_account differs from the exact native StateInit",
+                ));
+            }
+            Ok(())
+        }
+        SccpDeploymentV1::Solana(solana) => {
+            let cap = u64::try_from(register.max_wrapped_supply)
+                .map_err(|_| refuse("the supply cap exceeds a Solana token amount"))?;
+            let params = address::route_params(
+                &identity.network,
+                &identity.instance,
+                register.revision,
+                cap,
+                &register.initial_committee,
+            );
+            if address::route(&solana.program, &params) != Some(solana.route) {
+                return Err(refuse(
+                    "Solana route differs from the program's address for these parameters",
                 ));
             }
             Ok(())

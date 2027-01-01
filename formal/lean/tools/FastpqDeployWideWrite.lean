@@ -54,7 +54,7 @@ variable {a : Caller} {s cache : Nat} {b d : Stack} {m : Process}
 
 theorem storedPair (room : Space a s cache) (acc : Access a m)
     (h : Resident a s cache b m d) (p : Nat) (x y : UInt64)
-    (lo : sp a-80 ≤ p) (hi : p+16 ≤ sp a+641) :
+    (lo : sp a-1696 ≤ p) (hi : p+16 ≤ sp a+641) :
     ∃ out, pair m p x y = some out ∧ Resident a s cache b out (ChallengeStack.pair d p x y) ∧
       Access a out ∧ bytes out = ChallengeStack.pair (bytes m) p x y := by
   have wr := acc true p 16 lo hi

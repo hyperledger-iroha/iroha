@@ -2170,7 +2170,7 @@ const page = await client.listSccpRecentMessagesV1({
 
 The methods send no configured credentials and return validated native snake_case JSON. Networks
 in records retain `{ network: "ethereum_mainnet", profile: null }`; query filters use the current
-`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`, or `ton-testnet-kusd` profile keys. Integer JSON values exceeding the
+`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`, `ton-testnet-kusd`, or `solana-mainnet` profile keys. Integer JSON values exceeding the
 safe JavaScript range remain `bigint`; native decimal strings remain strings. Capabilities, registry,
 and recent-message responses are capped at 256 KiB, 4 MiB, and 1 MiB respectively. Recent pages
 contain at most 50 messages and can be empty with a continuation cursor when the native scan budget
@@ -4360,7 +4360,9 @@ nullable.
 If you already have a message identifier, call
 `waitForIsoMessageStatus(messageId, waitOptions)` directly or use
 `getIsoMessageStatus(id, { signal })` for a single fetch. Both reject a response
-for another message. The SDK rejects duplicate JSON fields and contradictory
+for another message. Message identifiers are unique per sender: when several
+participants sent you the same one, name the sender with
+`getIsoMessageStatus(id, { sender })` or `waitForIsoMessageStatus(id, { sender })`. The SDK rejects duplicate JSON fields and contradictory
 status and pacs.002 code pairs before notifying observers. Once a submission
 or poll reports a `payload_hash`, every subsequent status must carry that
 same hash. The SDK copies a delegated status as soon as the reader returns

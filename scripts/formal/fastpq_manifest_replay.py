@@ -73,8 +73,8 @@ def oracle(directory: Path, target: Path | None) -> bytes:
 def compare(rust: bytes, lean: bytes) -> None:
     """Validate order, nonempty coverage and the two possible route lengths."""
     rows = rust.splitlines()
-    if len(rows) != 72:
-        raise ValueError(f"expected 72 Rust rows, got {len(rows)}")
+    if len(rows) != 264:
+        raise ValueError(f"expected 264 Rust rows, got {len(rows)}")
     for i, line in enumerate(rows):
         n, pos = divmod(i, 4)
         extra = 40 * (n % 2)
@@ -107,7 +107,7 @@ def main() -> None:
     compare(rust, lean)
     if args.output:
         args.output.write_bytes(rust)
-    print("Matched 72 canonical frames across 18 sparse inventories")
+    print("Matched 264 canonical frames across 66 sparse inventories")
 
 
 if __name__ == "__main__":

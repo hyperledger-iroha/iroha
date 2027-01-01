@@ -20,24 +20,21 @@ This directory hosts helper scripts referenced by `specs/ministry/transparency_p
   When `--governance-dir` is provided, the script now also writes a publisher
   head-update request under
   `<governance-dir>/publisher/head_requests/ministry_transparency/`. The file
-  (`MinistryTransparencyHeadUpdateV1`) records the quarter, SoraFS CID, IPNS key
-  alias (defaults to `ministry-transparency.latest`), manifest paths, and the
-  generated governance action so the publisher service can update the IPNS head
+  (`MinistryTransparencyHeadUpdateV1`) records the quarter, SoraFS CID, head name
+  (defaults to `ministry-transparency.latest`), manifest paths, and the
+  generated governance action so the local publisher state can be updated
   without manual intervention. Pass `--auto-head-update` alongside
   `--governance-dir` to immediately process the emitted request through
-  `publisher_head_updater.py`; use `--head-update-ipns-template` to forward a
-  command such as `"/usr/local/bin/ipfs name publish --key {ipns_key} /ipfs/{cid}"`
-  and `--head-update-dry-run` when the queue/log/state should be left untouched.
+  `publisher_head_updater.py`, and `--head-update-dry-run` when the
+  queue/log/state should be left untouched.
   Pass `--skip-anchor` for dry runs where building the `cargo xtask` binary is
   undesirable; the governance artefacts will be left untouched but the
   head-request JSON (and optional auto-processing) will still run.
 - `publisher_head_updater.py` — consumes the pending head-request files,
-  optionally runs an IPNS publishing command template (example:
-  `/bin/echo publish {ipns_key} {cid}`), records the resolved head state under
-  `<governance-dir>/publisher/ipns_heads/`, appends `head_updates.log`, and moves
-  processed requests into `<queue>/processed`. Pass `--dry-run` to verify queue
-  entries without mutating state, and use `--ipns-template` to integrate with
-  `ipfs name publish` or any other publisher tooling.
+  records the resolved head state under `<governance-dir>/publisher/heads/`,
+  appends `head_updates.log`, and moves processed requests into
+  `<queue>/processed`. Pass `--dry-run` to verify queue entries without mutating
+  state.
 - `check_transparency_release.py` — validates a release directory by recomputing
   the SHA-256 digests listed in `checksums.sha256`, ensuring the manifest matches
   those digests, and confirming the governance payload references the correct

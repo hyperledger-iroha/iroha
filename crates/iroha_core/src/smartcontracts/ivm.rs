@@ -78,7 +78,7 @@ pub(crate) fn validate_generic_execution_context(
         iroha_data_model::block::consensus::SumeragiRootScope::Global
     ) {
         return Err(ValidationFail::NotPermitted(
-            "private roots require address-bound contract execution".into(),
+            crate::executor::root_scope::ADDRESS_BOUND_EXECUTION_REQUIRED.into(),
         ));
     }
     if world.contract_manifests().get(&artifact_id).is_some()

@@ -30,6 +30,8 @@ pub fn media_type_for_extension(extension: &str) -> Option<&'static str> {
         "woff" => "font/woff",
         "ttf" => "font/ttf",
         "eot" => "application/vnd.ms-fontobject",
+        "m3u8" => "application/vnd.apple.mpegurl",
+        "mp4" | "m4s" => "video/mp4",
         _ => return None,
     })
 }
@@ -93,6 +95,13 @@ mod tests {
         assert_eq!(media_type_for_path("module.wasm"), Some("application/wasm"));
         assert_eq!(media_type_for_path("app.js.map"), Some("application/json"));
         assert_eq!(media_type_for_extension("WOFF2"), Some("font/woff2"));
+        // A stored HLS presentation has to play from a site gateway.
+        assert_eq!(
+            media_type_for_path("stream/master.m3u8"),
+            Some("application/vnd.apple.mpegurl")
+        );
+        assert_eq!(media_type_for_path("main/init.mp4"), Some("video/mp4"));
+        assert_eq!(media_type_for_path("main/000001.m4s"), Some("video/mp4"));
     }
 
     #[test]

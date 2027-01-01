@@ -2990,6 +2990,34 @@ pub struct Queue {
     pub expired_cull_batch: NonZeroUsize,
     /// Node-local bounds of the partition of signerless anonymous ballots.
     pub anonymous_ballots: QueueAnonymousBallots,
+    /// Node-local pacing of fee-exempt SCCP proof checks.
+    pub sccp_proofs: QueueSccpProofs,
+}
+/// Node-local pacing of the proof checks that fee-exempt SCCP transactions cause at admission
+/// (`[queue.sccp_proofs]`, `specs/sccp.md` §4.19).
+///
+/// Every submission source has its own allowance: a client address, a gossiping or forwarding
+/// peer. It delays a submission and never decides whether a proof or a block is valid. A
+/// transaction that pays the ordinary fee, and this node's own keeper, are not paced.
+///
+/// Work is counted in Ethereum light-client updates, the dearest single check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueueSccpProofs {
+    /// Most sources tracked at once; the least recently seen one is forgotten first.
+    pub tracked_sources: NonZeroUsize,
+    /// Work one source may cause per second.
+    pub verification_rate_per_sec: NonZeroU32,
+    /// Work an idle source may cause at once.
+    pub verification_burst: NonZeroU32,
+}
+impl Default for QueueSccpProofs {
+    fn default() -> Self {
+        Self {
+            tracked_sources: super::defaults::queue::SCCP_PROOF_TRACKED_SOURCES,
+            verification_rate_per_sec: super::defaults::queue::SCCP_PROOF_VERIFICATION_RATE_PER_SEC,
+            verification_burst: super::defaults::queue::SCCP_PROOF_VERIFICATION_BURST,
+        }
+    }
 }
 /// Node-local bounds of the queue's partition of signerless anonymous ballots
 /// (`[queue.anonymous_ballots]`).
@@ -6305,13 +6333,17 @@ pub struct Kura {
     pub native_context_archive_max_bytes: NonZeroUsize,
     /// Number of recent blocks kept in memory.
     pub blocks_in_memory: NonZeroUsize,
+    /// Total bytes charged for the decoded blocks kept in memory, beside the count.
+    /// This limit never evicts genesis or the two newest blocks.
+    pub resident_block_bytes: Bytes,
     /// Total fixed native history-checkpoint slots; Core admits their checked complete layout.
     pub history_checkpoint_cache_capacity: NonZeroUsize,
     /// Finite requested-allocation limit for State's shared block-hash generations.
     /// Includes unpublished successors and generations retained by readers.
     pub block_hash_history_bytes: Bytes,
-    /// Finite requested-allocation limit for State's transaction-membership generations.
-    /// Includes unpublished successors and generations retained by readers.
+    /// Finite requested-allocation limit for State's transaction-membership history, which
+    /// keeps 32 to 36 bytes for each committed hash. Includes unpublished successors,
+    /// generations retained by readers and the output of one background merge.
     pub transaction_history_bytes: Bytes,
     /// Finite physical and requested-allocation limits for the retained membership segment.
     pub membership_storage: KuraMembershipStoragePolicy,
@@ -6392,6 +6424,7 @@ impl_default!(Queue => {
             expired_cull_interval: defaults::queue::EXPIRED_CULL_INTERVAL,
             expired_cull_batch: defaults::queue::EXPIRED_CULL_BATCH,
             anonymous_ballots: QueueAnonymousBallots::default(),
+            sccp_proofs: QueueSccpProofs::default(),
         }
 });
 /// Node role in consensus participation.
@@ -8033,8 +8066,14 @@ pub struct DaIngest {
     pub manifest_store_dir: PathBuf,
     /// Hard per-spool DA source reservation limit, including retained shards and write headroom.
     pub source_storage_budget_bytes: NonZeroU64,
+    /// The part of that limit that one paid stream may reserve.
+    pub stream_storage_budget_bytes: NonZeroU64,
+    /// Finalized seconds without retained media before a paid stream is closed.
+    pub stream_idle_secs: NonZeroU64,
     /// Maximum number of concurrent CPU-intensive DA ingest jobs.
     pub max_concurrent_compute_jobs: NonZeroUsize,
+    /// DA requests that may wait for compute capacity before new ones are refused.
+    pub max_queued_compute_jobs: NonZeroUsize,
     /// Maximum number of DA spool batches queued for async disk persistence.
     pub spool_queue_capacity: NonZeroUsize,
     /// Maximum number of DA spool batches flushed by one worker write pass.
@@ -8073,9 +8112,15 @@ impl fmt::Debug for DaIngest {
                 &self.source_storage_budget_bytes,
             )
             .field(
+                "stream_storage_budget_bytes",
+                &self.stream_storage_budget_bytes,
+            )
+            .field("stream_idle_secs", &self.stream_idle_secs)
+            .field(
                 "max_concurrent_compute_jobs",
                 &self.max_concurrent_compute_jobs,
             )
+            .field("max_queued_compute_jobs", &self.max_queued_compute_jobs)
             .field("spool_queue_capacity", &self.spool_queue_capacity)
             .field("spool_batch_max", &self.spool_batch_max)
             .field(
@@ -8131,7 +8176,10 @@ impl_default!(DaIngest => {
             replay_cache_store_dir: super::defaults::torii::da_replay_cache_store_dir(),
             manifest_store_dir: super::defaults::torii::da_manifest_store_dir(),
             source_storage_budget_bytes: super::defaults::torii::DA_SOURCE_STORAGE_BUDGET_BYTES,
+            stream_storage_budget_bytes: super::defaults::torii::DA_STREAM_STORAGE_BUDGET_BYTES,
+            stream_idle_secs: super::defaults::torii::DA_STREAM_IDLE_SECS,
             max_concurrent_compute_jobs: super::defaults::torii::DA_MAX_CONCURRENT_COMPUTE_JOBS,
+            max_queued_compute_jobs: super::defaults::torii::DA_MAX_QUEUED_COMPUTE_JOBS,
             spool_queue_capacity: super::defaults::torii::DA_SPOOL_QUEUE_CAPACITY,
             spool_batch_max: super::defaults::torii::DA_SPOOL_BATCH_MAX,
             governance_metadata_key: defaults::torii::da_governance_metadata_key(),
@@ -9097,24 +9145,8 @@ pub struct SorafsGovernanceDagService {
     pub enabled: bool,
     /// Optional service state directory; defaults below the governance publisher root.
     pub state_dir: Option<PathBuf>,
-    /// IPFS-compatible HTTP API base URL used to add, pin, verify, and retrieve objects.
-    pub ipfs_api_url: Option<String>,
-    /// Public-head mode (`signed_http` or `ipns`).
-    pub head_mode: String,
     /// Signed-head HTTP endpoint providing strong-ETag compare-and-swap.
     pub signed_head_url: Option<String>,
-    /// IPNS name resolved by `ipns` mode.
-    pub ipns_name: Option<String>,
-    /// IPFS keystore alias passed to `name/publish` by `ipns` mode.
-    pub ipns_key_name: Option<String>,
-    /// Opaque runtime authenticator handle for the IPFS/Kubo API.
-    pub ipfs_authenticator_handle: Option<String>,
-    /// Exact non-zero IPFS authenticator provider revision.
-    pub ipfs_authenticator_revision: Option<u64>,
-    /// Exact non-zero digest of the IPFS authenticator public policy.
-    pub ipfs_authenticator_policy_digest: Option<[u8; 32]>,
-    /// Exact strong Ed25519 key verifying IPFS request-auth envelopes.
-    pub ipfs_request_auth_public_key: Option<[u8; 32]>,
     /// Opaque runtime authenticator handle for the signed-head endpoint.
     pub head_authenticator_handle: Option<String>,
     /// Exact non-zero signed-head authenticator provider revision.
@@ -9145,14 +9177,12 @@ pub struct SorafsGovernanceDagService {
     pub dns_timeout: Duration,
     /// Maximum remote response bytes accepted.
     pub max_response_bytes: Bytes,
-    /// Maximum request payload bytes accepted from local feeds.
+    /// Maximum signed-head request body.
     pub max_request_bytes: Bytes,
     /// Maximum future clock skew accepted for source blocks and heads.
     pub max_future_skew_secs: u64,
     /// Permit plain HTTP endpoints (intended only for isolated test deployments).
     pub allow_insecure_http: bool,
-    /// Permit a loopback, private, or otherwise non-public IPFS API endpoint.
-    pub allow_private_ipfs_endpoint: bool,
     /// Permit a loopback, private, or otherwise non-public signed-head endpoint.
     pub allow_private_head_endpoint: bool,
     /// Permit publishing when the configured public head does not yet exist.
@@ -9227,11 +9257,7 @@ impl SorafsGovernanceDagServiceView {
                 .get("governance_dag_service")
                 .and_then(|value| value.as_table())
             {
-                for field in [
-                    "ipfs_bearer_token_path",
-                    "head_bearer_token_path",
-                    "checkpoint_key_path",
-                ] {
+                for field in ["head_bearer_token_path", "checkpoint_key_path"] {
                     if service.contains_key(field) {
                         return Err(Report::new(FromTomlSourceError).attach(format!(
                             "sorafs.storage.governance_dag_service.{field} is forbidden in V1"
@@ -9896,15 +9922,7 @@ impl_default!(SorafsGovernanceDagService => {
         Self {
             enabled: service::ENABLED,
             state_dir: service::state_dir(),
-            ipfs_api_url: None,
-            head_mode: service::HEAD_MODE.to_owned(),
             signed_head_url: None,
-            ipns_name: None,
-            ipns_key_name: None,
-            ipfs_authenticator_handle: None,
-            ipfs_authenticator_revision: None,
-            ipfs_authenticator_policy_digest: None,
-            ipfs_request_auth_public_key: None,
             head_authenticator_handle: None,
             head_authenticator_revision: None,
             head_authenticator_policy_digest: None,
@@ -9924,7 +9942,6 @@ impl_default!(SorafsGovernanceDagService => {
             max_request_bytes: service::MAX_REQUEST_BYTES,
             max_future_skew_secs: service::MAX_FUTURE_SKEW_SECS,
             allow_insecure_http: service::ALLOW_INSECURE_HTTP,
-            allow_private_ipfs_endpoint: service::ALLOW_PRIVATE_IPFS_ENDPOINT,
             allow_private_head_endpoint: service::ALLOW_PRIVATE_HEAD_ENDPOINT,
             allow_head_bootstrap: service::ALLOW_HEAD_BOOTSTRAP,
             listen_addr: service::LISTEN_ADDR.to_owned(),

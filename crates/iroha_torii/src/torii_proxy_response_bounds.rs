@@ -250,6 +250,7 @@ fn torii_proxy_response_body_limit(app: &AppState, request: &ToriiProxyRequestKi
             QueryFanoutMemoryEnvelope::for_body_admission(app.query_fanout_working_set_bytes)
                 .map_or(1, |envelope| envelope.final_body_bytes.max(1))
         }
+        ToriiProxyRequestKindV1::SolanaShare(_) => sccp::solana::MAX_SHARE_BYTES,
         _ => app.torii_proxy_max_response_bytes.max(1),
     }
 }

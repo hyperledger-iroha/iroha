@@ -443,6 +443,72 @@ fn dual_journal_drop_restores_both_pools_while_producer_e_survives() {
     }
 }
 
+/// A run opens and fills each entry inside its own child. The ordinary path
+/// opens the entry on the block first. Both must retain the same facts, in
+/// whatever order the run lists its entries.
+#[test]
+fn measured_run_matches_individual_entries_and_rolls_back_whole() {
+    let hashes = [b"run one".as_slice(), b"run two", b"run three"].map(Hash::new);
+    let mut single = prepared(1);
+    for hash in hashes {
+        single.retain_ordinary_entry(hash).unwrap();
+        let mut attempt = single.transaction().unwrap();
+        attempt
+            .replace_entry(hash, false, &[transcript(hash)])
+            .unwrap();
+        attempt.commit();
+    }
+    let mut run = prepared(1);
+    let meter = run.ordinary_meter();
+    let measured = hashes.map(|hash| {
+        meter
+            .measure(hash, core::iter::once(&transcript(hash)))
+            .unwrap()
+    });
+    let empty = run.ordinary_facts();
+    {
+        let mut attempt = run.transaction().unwrap();
+        attempt.retain_measured_entries(&measured).unwrap();
+        assert!(attempt.allows_apply());
+    }
+    assert_eq!(run.ordinary_facts(), empty);
+    let mut attempt = run.transaction().unwrap();
+    attempt.retain_measured_entries(&measured).unwrap();
+    attempt.commit();
+    assert_eq!(run.ordinary_facts(), single.ordinary_facts());
+    let mut reordered = prepared(1);
+    let mut attempt = reordered.transaction().unwrap();
+    attempt
+        .retain_measured_entries(measured.iter().rev())
+        .unwrap();
+    // Every entry is retained, the most recent binding included.
+    for hash in hashes {
+        attempt
+            .require_existing_quantity_capture_entry(hash, false)
+            .unwrap();
+    }
+    attempt.commit();
+    assert_eq!(reordered.ordinary_facts(), single.ordinary_facts());
+    // A call that repeats inside one run is refused with the whole run.
+    let mut repeated = prepared(1);
+    let mut attempt = repeated.transaction().unwrap();
+    assert!(
+        attempt
+            .retain_measured_entries([&measured[0], &measured[1], &measured[0]])
+            .is_err()
+    );
+    drop(attempt);
+    assert_eq!(repeated.ordinary_facts(), empty);
+    // A known identity is never charged again, and its refusal is final.
+    let before = run.ordinary_facts();
+    let mut attempt = run.transaction().unwrap();
+    assert!(attempt.retain_measured_entries(&measured[1..2]).is_err());
+    assert!(!attempt.allows_apply());
+    assert!(attempt.retain_measured_entries(&[]).is_err());
+    drop(attempt);
+    assert_eq!(run.ordinary_facts(), before);
+}
+
 #[test]
 fn exact_intrinsic_boundary_is_a_rejection_only_for_ordinary_work() {
     let mut quota = prepared(1);
@@ -504,6 +570,196 @@ fn final_archive_reconciles_empty_calls_and_complete_original_paths() {
     assert!(quota.reconcile(&entries, &transcripts).is_err());
     assert!(quota.verify_ordinary_entries([hash]).is_err());
     quota.verify_ordinary_entries([hash, empty]).unwrap();
+}
+
+/// Compare sorted reconciliation with a reverse-order archive, including
+/// original private paths, foreign identities and stale quota receipts.
+#[test]
+fn dense_call_seals_match_ordered_reconciliation_and_ledger_lineage() {
+    use iroha_data_model::fastpq::{
+        FastpqSourceExecutionEntryV1, FastpqSourceExecutionKindV1, FastpqSourceRouteV1,
+    };
+
+    let mut quota = prepared(2);
+    let mut calls = [Hash::new(b"applied A"), Hash::new(b"applied B")];
+    calls.sort_unstable_by(|a, b| b.cmp(a));
+    let keys = BTreeSet::from(calls);
+    let entries = calls.map(|entry_hash| FastpqSourceExecutionEntryV1 {
+        entry_hash,
+        execution_kind: FastpqSourceExecutionKindV1::ExecutionCall,
+        route: FastpqSourceRouteV1::Unrouted,
+        dataspace_id: iroha_model_base::topology::DataSpaceId::UNIVERSAL,
+    });
+    let transcripts = BTreeMap::from([
+        (calls[0], vec![transcript(calls[0]); 2]),
+        (calls[1], vec![transcript(calls[1])]),
+    ]);
+    for call in calls {
+        quota.retain_ordinary_entry(call).unwrap();
+        let mut attempt = quota.transaction().unwrap();
+        attempt
+            .replace_entry(call, false, &transcripts[&call])
+            .unwrap();
+        attempt.commit();
+    }
+    let ordered = quota.reconcile_and_retain(&entries, &transcripts).unwrap();
+    let dense = quota
+        .try_retain_dense_calls(&keys, &transcripts, None)
+        .unwrap();
+    // Parts measured elsewhere add up to the same total in any order.
+    let meter = quota.final_meter().unwrap();
+    let total = meter.total(&transcripts).unwrap();
+    let parts = transcripts
+        .iter()
+        .map(|entry| meter.total([entry]).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(parts[0].checked_add_entries(parts[1]).unwrap(), total);
+    assert_eq!(parts[1].checked_add_entries(parts[0]).unwrap(), total);
+    let supplied = quota
+        .try_retain_dense_calls(&keys, &transcripts, Some(total))
+        .unwrap();
+    // A supplied total counts only against the usage of the original journal.
+    for wrong in [
+        parts[0],
+        total.checked_add_entries(parts[0]).unwrap(),
+        FastpqSourceLimitsV1 {
+            max_statement_bytes: total.max_statement_bytes + 1,
+            ..total
+        },
+    ] {
+        assert!(
+            quota
+                .try_retain_dense_calls(&keys, &transcripts, Some(wrong))
+                .is_none()
+        );
+    }
+    {
+        let _depth = norito::core::EncodeValueDepthGuard::enter().unwrap();
+        assert!(meter.total(&transcripts).is_none());
+        for measured in [None, Some(total)] {
+            assert!(
+                quota
+                    .try_retain_dense_calls(&keys, &transcripts, measured)
+                    .is_none()
+            );
+        }
+    }
+    let limits = norito::core::EncodeWorkLimits {
+        max_frame_bytes: 1 << 20,
+        max_byte_visits: usize::MAX,
+        max_operations: 0,
+        max_depth: 256,
+    };
+    let refused = norito::core::with_bounded_encode_work(limits, || {
+        assert!(
+            quota
+                .try_retain_dense_calls(&keys, &transcripts, None)
+                .is_none()
+        );
+        assert!(meter.total(&transcripts).is_none());
+        assert!(norito::core::encode_work_refusal().is_none());
+        assert!(quota.reconcile(&entries, &transcripts).is_err());
+        Ok(())
+    });
+    assert!(matches!(
+        refused,
+        Err(norito::core::BoundedEncodeWorkError::Refused(
+            norito::core::EncodeWorkRefusal::Operations
+        ))
+    ));
+    let foreign = Hash::new(b"foreign ordinary invocation");
+    let mut changed = transcripts.clone();
+    changed.get_mut(&calls[0]).unwrap()[1].deltas[0]
+        .from_smt_witness
+        .siblings
+        .push([0; 32]);
+    assert!(
+        quota
+            .try_retain_dense_calls(&keys, &changed, None)
+            .is_none()
+    );
+    assert!(quota.reconcile(&entries, &changed).is_err());
+    changed.insert(calls[0], Vec::new());
+    assert!(
+        quota
+            .try_retain_dense_calls(&keys, &changed, None)
+            .is_none()
+    );
+    assert!(quota.reconcile(&entries, &changed).is_err());
+    changed.remove(&calls[0]);
+    changed.insert(foreign, vec![transcript(foreign); 2]);
+    let foreign_keys = changed.keys().copied().collect();
+    assert!(
+        quota
+            .try_retain_dense_calls(&keys, &changed, None)
+            .is_none()
+    );
+    assert!(
+        quota
+            .try_retain_dense_calls(&foreign_keys, &changed, None)
+            .is_none()
+    );
+    // The foreign call has the usage of the call it replaced, so only the
+    // walk over the original journal can refuse a supplied total.
+    assert_eq!(meter.total(&changed), Some(total));
+    for keys in [&keys, &foreign_keys] {
+        assert!(
+            quota
+                .try_retain_dense_calls(keys, &changed, Some(total))
+                .is_none()
+        );
+    }
+    assert!(quota.reconcile(&entries, &changed).is_err());
+    for seal in [&ordered, &dense, &supplied] {
+        assert!(quota.matches_retained(seal, quota.profile, quota.output));
+    }
+    quota.retain_ordinary_entry(foreign).unwrap();
+    assert!(
+        quota
+            .try_retain_dense_calls(&keys, &transcripts, None)
+            .is_none()
+    );
+    assert!(quota.reconcile(&entries, &transcripts).is_err());
+    for seal in [&ordered, &dense, &supplied] {
+        assert!(!quota.matches_retained(seal, quota.profile, quota.output));
+    }
+}
+
+/// An otherwise exact ordinary archive cannot hide either protocol pool.
+#[test]
+fn dense_call_seals_refuse_outstanding_protocol_purposes() {
+    let call = Hash::new(b"ordinary");
+    let purpose = Hash::new(b"protocol purpose");
+    let keys = BTreeSet::from([call]);
+    let transcripts = BTreeMap::from([(call, vec![transcript(call)])]);
+    for native in [true, false] {
+        let mut quota = prepared(1);
+        quota.retain_ordinary_entry(call).unwrap();
+        let mut attempt = quota.transaction().unwrap();
+        attempt
+            .replace_entry(call, false, &transcripts[&call])
+            .unwrap();
+        attempt.commit();
+        let seal = quota
+            .try_retain_dense_calls(&keys, &transcripts, None)
+            .unwrap();
+        let mut attempt = quota.transaction().unwrap();
+        if native {
+            attempt.authorize_native_purpose(purpose).unwrap();
+        } else {
+            attempt.authorize_governance_purposes();
+        }
+        attempt
+            .replace_entry(purpose, true, &[transcript(purpose)])
+            .unwrap();
+        attempt.commit();
+        assert!(
+            quota
+                .try_retain_dense_calls(&keys, &transcripts, None)
+                .is_none()
+        );
+        assert!(!quota.matches_retained(&seal, quota.profile, quota.output));
+    }
 }
 
 #[test]

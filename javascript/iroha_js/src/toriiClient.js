@@ -9301,8 +9301,10 @@ export class ToriiClient {
   /**
    * Fetch ISO 20022 message status (`GET /v1/iso20022/messages/{msg_id}`).
    * This node observation does not independently verify monetary settlement.
+   * Message ids are unique per sender. Without `sender`, Torii reads the caller's own
+   * message first, then the only one with this id that the caller may read.
    * @param {string} messageId
-   * @param {{signal?: AbortSignal}} [options]
+   * @param {{signal?: AbortSignal, retryProfile?: string, sender?: string}} [options]
    * @returns {Promise<Record<string, unknown> | null>}
    */
   async getIsoMessageStatus(messageId, options = {}) {
@@ -9315,19 +9317,33 @@ export class ToriiClient {
     if (payload == null) {
       return null;
     }
-    return requireIsoStatusForMessage(normalizeIsoStatusResponse(payload, "ISO status response"), normalizedId);
+    const status = requireIsoStatusForMessage(
+      normalizeIsoStatusResponse(payload, "ISO status response"), normalizedId,
+    );
+    const { sender } = transportOptions;
+    if (sender !== undefined && status.admitting_participant_id !== sender) {
+      rejectError("ISO status response admitting_participant_id does not match the requested sender");
+    }
+    return status;
   }
 
   /**
    * Poll until the node reports a terminal ISO status.
    * The result is an observation, not an independently verified monetary receipt.
+   * `sender` names the participant whose message is meant, as in {@link getIsoMessageStatus}.
    * @param {string} messageId
-   * @param {IsoMessageWaitOptions} [options]
+   * @param {IsoMessageWaitOptions & {sender?: string}} [options]
    * @returns {Promise<Record<string, unknown>>}
    */
   async waitForIsoMessageStatus(messageId, options = {}) {
     const normalizedId = requireNonEmptyString(messageId, "messageId");
-    return this._pollIsoMessageStatus(normalizedId, ToriiClient._normalizeIsoWaitOptions(options));
+    const path = "waitForIsoMessageStatus.options";
+    const { sender, ...wait } = requireIsoPlainObject(options ?? {}, path);
+    const polling = ToriiClient._normalizeIsoWaitOptions(wait, {}, path);
+    const { sender: named } = normalizeIsoStatusOptions(
+      sender === undefined ? {} : { sender }, "waitForIsoMessageStatus",
+    );
+    return this._pollIsoMessageStatus(normalizedId, { ...polling, sender: named });
   }
 
   static _normalizeIsoWaitOptions(options, inherited = {}, optionPath = "waitForIsoMessageStatus.options") {
@@ -9436,7 +9452,8 @@ export class ToriiClient {
   }
 
   async _pollIsoMessageStatus(normalizedId, options, expectedHash = null, hashReported = false) {
-    const { maxAttempts, pollIntervalMs, resolveOnAccepted, signal, retryProfile, onPoll } = options;
+    const { maxAttempts, pollIntervalMs, resolveOnAccepted, signal, retryProfile, onPoll, sender } = options;
+    const request = sender === undefined ? { signal, retryProfile } : { signal, retryProfile, sender };
     const runStep = async (step) => {
       try {
         return await waitForPromiseWithSignal(step(), signal);
@@ -9449,7 +9466,7 @@ export class ToriiClient {
     const readStatus = async () => {
       const read = this.getIsoMessageStatus;
       throwIfAborted(signal);
-      const pending = Reflect.apply(read, this, [normalizedId, { signal, retryProfile }]);
+      const pending = Reflect.apply(read, this, [normalizedId, { ...request }]);
       // Copy a synchronous record immediately or a promised record in the first
       // reaction, before the reader can recycle it while runStep unwinds.
       const record = typeof pending?.then === JS_TYPE_FUNCTION ? await pending : pending;
@@ -12419,7 +12436,7 @@ function normalizeIsoStatusOptions(options, context) {
     );
   }
   const extras = objectKeys(options).filter(
-    (key) => key !== "signal" && key !== "retryProfile",
+    (key) => key !== "signal" && key !== "retryProfile" && key !== "sender",
   );
   if (extras.length > 0) {
     throw createValidationError(
@@ -12433,7 +12450,11 @@ function normalizeIsoStatusOptions(options, context) {
   if (options.retryProfile !== undefined && options.retryProfile !== null) {
     retryProfile = requireNonEmptyString(options.retryProfile, `${optionPath}.retryProfile`);
   }
-  return { signal, retryProfile };
+  let sender;
+  if (options.sender !== undefined && options.sender !== null) {
+    sender = requireNonEmptyString(options.sender, `${optionPath}.sender`);
+  }
+  return { signal, retryProfile, sender };
 }
 
 function requireIsoPlainObject(value, context) {

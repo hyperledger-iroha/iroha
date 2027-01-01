@@ -22,7 +22,6 @@ fn validate_operation_payload(
     let fenced_privacy_head_reader_slot =
         IrohaRuntimeProviderSlotV1::FencedPrivacyHeadReader.wire_id();
     let signer_slot = IrohaRuntimeProviderSlotV1::GovernanceDagSigner.wire_id();
-    let ipfs_auth_slot = IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator.wire_id();
     let head_auth_slot = IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator.wire_id();
     let checkpoint_slot = IrohaRuntimeProviderSlotV1::GovernanceDagCheckpointStore.wire_id();
     let stream_token_slot = IrohaRuntimeProviderSlotV1::StreamTokenSigner.wire_id();
@@ -94,7 +93,6 @@ fn validate_operation_payload(
                 || slot == fenced_privacy_publisher_slot
                 || slot == fenced_privacy_head_reader_slot
                 || slot == signer_slot
-                || slot == ipfs_auth_slot
                 || slot == head_auth_slot
                 || slot == checkpoint_slot
                 || slot == stream_token_slot
@@ -906,9 +904,7 @@ fn validate_operation_payload(
             )?;
             validate_governance_purpose_signing_request(&signing, &request.binding)?;
         }
-        (slot, OPERATION_GOVERNANCE_REQUEST_AUTHENTICATE_V1)
-            if slot == ipfs_auth_slot || slot == head_auth_slot =>
-        {
+        (slot, OPERATION_GOVERNANCE_REQUEST_AUTHENTICATE_V1) if slot == head_auth_slot => {
             let wire = decode_canonical::<GovernanceRequestAuthRequestWireV1>(
                 &request.payload,
                 MAX_GOVERNANCE_REQUEST_AUTH_FRAME_BYTES_V1,
@@ -916,12 +912,7 @@ fn validate_operation_payload(
             let ingress =
                 governance_request_ingress_binding_from_provider_binding(&request.binding)?;
             let descriptor = governance_request_auth_from_wire(&wire, ingress.max_body_bytes())?;
-            let expected_scope = if slot == ipfs_auth_slot {
-                sorafs_node::GovernanceDagAuthenticationScope::Ipfs
-            } else {
-                sorafs_node::GovernanceDagAuthenticationScope::SignedHead
-            };
-            if descriptor.scope() != expected_scope || descriptor.scope() != ingress.scope() {
+            if descriptor.scope() != ingress.scope() {
                 return Err(BrokerError::BindingMismatch);
             }
         }

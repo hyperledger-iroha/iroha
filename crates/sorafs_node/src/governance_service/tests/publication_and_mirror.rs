@@ -1,178 +1,3 @@
-use axum::extract::RawQuery;
-use std::collections::HashMap;
-#[derive(Clone)]
-struct IpnsMockState {
-    resolutions: Arc<Mutex<VecDeque<String>>>,
-    bodies: Arc<HashMap<String, Vec<u8>>>,
-    publish_count: Arc<AtomicU64>,
-}
-fn raw_query_arg(raw: Option<&str>) -> Option<&str> {
-    raw?.split('&').find_map(|pair| {
-        let (key, value) = pair.split_once('=')?;
-        (key == "arg").then_some(value)
-    })
-}
-async fn mock_ipns_resolve(
-    State(state): State<IpnsMockState>,
-    RawQuery(_raw): RawQuery,
-) -> Response {
-    let cid = state.resolutions.lock().await.pop_front();
-    match cid {
-        Some(cid) => test_response(StatusCode::OK, format!(r#"{{"Path":"/ipfs/{cid}"}}"#)),
-        None => test_response(StatusCode::NOT_FOUND, "{}"),
-    }
-}
-async fn mock_ipns_publish(State(state): State<IpnsMockState>) -> Response {
-    state.publish_count.fetch_add(1, AtomicOrdering::SeqCst);
-    test_response(StatusCode::OK, "{}")
-}
-async fn mock_ipns_cat(State(state): State<IpnsMockState>, RawQuery(raw): RawQuery) -> Response {
-    let Some(cid) = raw_query_arg(raw.as_deref()) else {
-        return test_response(StatusCode::BAD_REQUEST, Body::empty());
-    };
-    match state.bodies.get(cid) {
-        Some(bytes) => test_response(StatusCode::OK, bytes.clone()),
-        None => test_response(StatusCode::NOT_FOUND, Body::empty()),
-    }
-}
-fn mock_ipns_router(state: IpnsMockState) -> Router {
-    Router::new()
-        .route("/api/v0/name/resolve", post(mock_ipns_resolve))
-        .route("/api/v0/name/publish", post(mock_ipns_publish))
-        .route("/api/v0/cat", post(mock_ipns_cat))
-        .with_state(state)
-}
-#[derive(Clone)]
-struct IpnsResolveFailureState {
-    status: StatusCode,
-    publish_count: Arc<AtomicU64>,
-}
-async fn mock_ipns_resolve_failure(State(state): State<IpnsResolveFailureState>) -> Response {
-    test_response(state.status, "{}")
-}
-async fn mock_ipns_publish_after_failure(State(state): State<IpnsResolveFailureState>) -> Response {
-    state.publish_count.fetch_add(1, AtomicOrdering::SeqCst);
-    test_response(StatusCode::OK, "{}")
-}
-fn mock_ipns_resolve_failure_router(state: IpnsResolveFailureState) -> Router {
-    Router::new()
-        .route("/api/v0/name/resolve", post(mock_ipns_resolve_failure))
-        .route(
-            "/api/v0/name/publish",
-            post(mock_ipns_publish_after_failure),
-        )
-        .with_state(state)
-}
-#[tokio::test]
-async fn ipns_publication_rejects_pre_post_movement_and_readback_drift() {
-    let initial = PublicHead::Present {
-        bytes: b"old".to_vec(),
-        token: TEST_CID_OLD.to_owned(),
-    };
-    let cases = [
-        (
-            VecDeque::from([TEST_CID_ATTACKER.to_owned()]),
-            HashMap::from([(TEST_CID_ATTACKER.to_owned(), b"attacker".to_vec())]),
-        ),
-        (
-            VecDeque::from([TEST_CID_OLD.to_owned(), TEST_CID_ATTACKER.to_owned()]),
-            HashMap::from([
-                (TEST_CID_OLD.to_owned(), b"old".to_vec()),
-                (TEST_CID_ATTACKER.to_owned(), b"attacker".to_vec()),
-            ]),
-        ),
-        (
-            VecDeque::from([TEST_CID_OLD.to_owned(), TEST_CID_NEW.to_owned()]),
-            HashMap::from([
-                (TEST_CID_OLD.to_owned(), b"old".to_vec()),
-                (TEST_CID_NEW.to_owned(), b"wrong".to_vec()),
-            ]),
-        ),
-    ];
-    for (resolutions, bodies) in cases {
-        let state = IpnsMockState {
-            resolutions: Arc::new(Mutex::new(resolutions)),
-            bodies: Arc::new(bodies),
-            publish_count: Arc::new(AtomicU64::new(0)),
-        };
-        let (endpoint, task) = spawn_router(mock_ipns_router(state), "/").await;
-        assert!(
-            publish_ipns_head(
-                &endpoint,
-                IpnsHeadPublishRequest {
-                    name: "test-name",
-                    key_name: "test-key",
-                    head_cid: TEST_CID_NEW,
-                    bytes: b"new",
-                    initial: &initial,
-                    allow_bootstrap: false,
-                    max_response_bytes: 1024,
-                },
-            )
-            .await
-            .is_err()
-        );
-        task.abort();
-    }
-}
-#[test]
-fn ipns_absence_profile_is_narrow_and_exact() {
-    assert!(is_authenticated_ipns_absence(StatusCode::NOT_FOUND, b"{}"));
-    assert!(is_authenticated_ipns_absence(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        br#"{"Message":"could not resolve name","Code":0,"Type":"error"}"#
-    ));
-    assert!(!is_authenticated_ipns_absence(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        br#"{"Message":"routing unavailable","Code":0,"Type":"error"}"#
-    ));
-    assert!(!is_authenticated_ipns_absence(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        br#"{"Message":"could not resolve name","Code":0,"Type":"error","Retry":true}"#
-    ));
-    assert!(!is_authenticated_ipns_absence(
-        StatusCode::TOO_MANY_REQUESTS,
-        br#"{"Message":"could not resolve name","Code":0,"Type":"error"}"#
-    ));
-}
-#[tokio::test]
-async fn ipns_resolution_errors_never_authorize_bootstrap_publication() {
-    for status in [
-        StatusCode::UNAUTHORIZED,
-        StatusCode::FORBIDDEN,
-        StatusCode::TOO_MANY_REQUESTS,
-        StatusCode::INTERNAL_SERVER_ERROR,
-        StatusCode::SERVICE_UNAVAILABLE,
-    ] {
-        let publish_count = Arc::new(AtomicU64::new(0));
-        let state = IpnsResolveFailureState {
-            status,
-            publish_count: publish_count.clone(),
-        };
-        let (endpoint, task) = spawn_router(mock_ipns_resolve_failure_router(state), "/").await;
-        let error = publish_ipns_head(
-            &endpoint,
-            IpnsHeadPublishRequest {
-                name: "test-name",
-                key_name: "test-key",
-                head_cid: TEST_CID_NEW,
-                bytes: b"new",
-                initial: &PublicHead::Missing,
-                allow_bootstrap: true,
-                max_response_bytes: 1024,
-            },
-        )
-        .await
-        .expect_err("authenticated resolver failure must fail closed");
-        assert!(error.to_string().contains(status.as_str()));
-        assert_eq!(
-            publish_count.load(AtomicOrdering::SeqCst),
-            0,
-            "resolver failure must not be reclassified as authenticated absence"
-        );
-        task.abort();
-    }
-}
 #[tokio::test]
 async fn service_rejects_in_process_sealed_checkpoint_rollback() {
     let root = secure_temp_dir();
@@ -263,340 +88,89 @@ async fn dropping_service_withdraws_every_retained_mirror_reader() {
 }
 #[tokio::test]
 async fn pinned_endpoint_rejects_requests_outside_qualified_url_boundary() {
-    let ipfs_provider = Arc::new(TestAuthenticator::new(
-        TEST_IPFS_AUTH_HANDLE,
-        "qualified-url-ipfs",
+    let provider = Arc::new(TestAuthenticator::new(
+        TEST_HEAD_AUTH_HANDLE,
+        "qualified-url-head",
     ));
-    let ipfs_router = Router::new().route("/api/health", get(|| async { "ok" }));
-    let (ipfs, ipfs_task) = spawn_router_with_authenticator(
-        ipfs_router,
-        "/api/",
-        GovernanceDagAuthenticationScope::Ipfs,
-        ipfs_provider,
+    let router = Router::new().route("/head", get(|| async { "head" }));
+    let (head, task) = spawn_router_with_authenticator(
+        router,
+        "/head",
+        GovernanceDagAuthenticationScope::SignedHead,
+        provider,
     )
     .await;
-    let allowed = ipfs.url.join("v0/add").expect("same-prefix Kubo URL");
-    assert!(ipfs.request(Method::POST, allowed).is_ok());
-    let sibling = ipfs
+    assert!(head.request(Method::GET, head.url.clone()).is_ok());
+    let mut altered_query = head.url.clone();
+    altered_query.set_query(Some("generation=1"));
+    let sibling = head
         .url
-        .join("/api-shadow/v0/add")
+        .join("/head-shadow")
         .expect("same-origin sibling URL");
-    assert!(ipfs.request(Method::POST, sibling.clone()).is_err());
-    let bypass = ipfs.client.request(Method::POST, sibling);
-    let error = ipfs
+    let child = head.url.join("/head/next").expect("same-prefix child URL");
+    let encoded_separator = head
+        .url
+        .join("/head/%2F..%2Fadmin")
+        .expect("encoded-separator test URL");
+    let cross_origin = Url::parse("http://example.com/head").expect("canonical cross-origin URL");
+    for refused in [
+        altered_query,
+        sibling.clone(),
+        child,
+        encoded_separator,
+        cross_origin,
+    ] {
+        assert!(
+            head.request(Method::PUT, refused.clone()).is_err(),
+            "{refused} is outside the qualified signed-head URL"
+        );
+    }
+    let bypass = head.client.request(Method::PUT, sibling);
+    let error = head
         .execute(bypass, "unqualified URL test request failed")
         .await
         .err()
         .expect("execute must recheck a builder created outside PinnedEndpoint::request");
     assert!(error.to_string().contains("qualified ingress endpoint"));
-    let cross_origin =
-        Url::parse("http://example.com/api/v0/add").expect("canonical cross-origin test URL");
-    assert!(ipfs.request(Method::POST, cross_origin).is_err());
-    let encoded_separator = ipfs
-        .url
-        .join("v0/%2F..%2Fadmin")
-        .expect("encoded-separator test URL");
-    assert!(ipfs.request(Method::POST, encoded_separator).is_err());
-    ipfs_task.abort();
-    let head_provider = Arc::new(TestAuthenticator::new(
-        TEST_HEAD_AUTH_HANDLE,
-        "qualified-url-head",
-    ));
-    let head_router = Router::new().route("/head", get(|| async { "head" }));
-    let (head, head_task) = spawn_router_with_authenticator(
-        head_router,
-        "/head",
-        GovernanceDagAuthenticationScope::SignedHead,
-        head_provider,
-    )
-    .await;
-    assert!(head.request(Method::GET, head.url.clone()).is_ok());
-    let mut altered_head = head.url.clone();
-    altered_head.set_query(Some("generation=1"));
-    assert!(head.request(Method::GET, altered_head).is_err());
-    head_task.abort();
+    task.abort();
 }
 #[tokio::test]
 async fn hardened_http_refuses_redirect_header_body_and_encoding_attacks() {
-    let redirect_router = Router::new()
+    let router = Router::new()
         .route(
             "/redirect",
             get(|| async { Redirect::temporary("/target") }),
         )
         .route("/target", get(|| async { "followed" }));
-    let (redirect, redirect_task) = spawn_router(redirect_router, "/").await;
-    let mut redirect_url = redirect.url.clone();
-    redirect_url.set_path("/redirect");
+    let (redirect, task) = spawn_router(router, "/redirect").await;
     let request = redirect
-        .request(Method::GET, redirect_url)
+        .request(Method::GET, redirect.url.clone())
         .expect("build redirect request");
     let response = redirect
         .execute(request, "redirect test request failed")
         .await
         .expect("receive redirect response");
     assert!(response.status().is_redirection());
-    redirect_task.abort();
-    let router = Router::new()
-        .route("/headers", get(response_header_bomb))
-        .route("/body", get(response_body_bomb))
-        .route("/gzip", get(response_gzip));
-    let (endpoint, task) = spawn_router(router, "/").await;
-    let mut headers_url = endpoint.url.clone();
-    headers_url.set_path("/headers");
-    let request = endpoint
-        .request(Method::GET, headers_url)
-        .expect("build header request");
-    let response = endpoint
-        .execute(request, "header-bound test request failed")
-        .await
-        .expect("receive header response");
-    assert!(read_bounded_response(response, 1024).await.is_err());
-    let mut body_url = endpoint.url.clone();
-    body_url.set_path("/body");
-    let request = endpoint
-        .request(Method::GET, body_url)
-        .expect("build body request");
-    let response = endpoint
-        .execute(request, "body-bound test request failed")
-        .await
-        .expect("receive body response");
-    assert!(read_bounded_response(response, 16).await.is_err());
-    let mut gzip_url = endpoint.url.clone();
-    gzip_url.set_path("/gzip");
-    let request = endpoint
-        .request(Method::GET, gzip_url)
-        .expect("build gzip request");
-    let response = endpoint
-        .execute(request, "encoding test request failed")
-        .await
-        .expect("receive gzip response");
-    assert!(read_bounded_response(response, 16).await.is_err());
     task.abort();
-}
-#[tokio::test]
-async fn ipfs_publication_rejects_malformed_cid_missing_pin_and_wrong_readback() {
-    let cases = [
-        MockIpfsState {
-            add_body: Arc::new(b"not-json".to_vec()),
-            cat_body: Arc::new(b"payload".to_vec()),
-            pin_present: true,
-        },
-        MockIpfsState {
-            add_body: Arc::new(br#"{"Hash":"bad/cid"}"#.to_vec()),
-            cat_body: Arc::new(b"payload".to_vec()),
-            pin_present: true,
-        },
-        MockIpfsState {
-            add_body: Arc::new(format!(r#"{{"Hash":"{TEST_CID_PAYLOAD}"}}"#).into_bytes()),
-            cat_body: Arc::new(b"payload".to_vec()),
-            pin_present: false,
-        },
-        MockIpfsState {
-            add_body: Arc::new(format!(r#"{{"Hash":"{TEST_CID_BLOCK}"}}"#).into_bytes()),
-            cat_body: Arc::new(b"payload".to_vec()),
-            pin_present: true,
-        },
-        MockIpfsState {
-            add_body: Arc::new(format!(r#"{{"Hash":"{TEST_CID_PAYLOAD}"}}"#).into_bytes()),
-            cat_body: Arc::new(b"different".to_vec()),
-            pin_present: true,
-        },
-    ];
-    for state in cases {
-        let (endpoint, task) = spawn_router(mock_ipfs_router(state), "/").await;
-        let result = ipfs_add_verified(&endpoint, "block.to", b"payload", 1024, 1024).await;
-        assert!(result.is_err());
+    for (path, handler, max_bytes) in [
+        ("/headers", get(response_header_bomb), 1024),
+        ("/body", get(response_body_bomb), 16),
+        ("/gzip", get(response_gzip), 16),
+    ] {
+        let (endpoint, task) = spawn_router(Router::new().route(path, handler), path).await;
+        let request = endpoint
+            .request(Method::GET, endpoint.url.clone())
+            .expect("build hostile-response request");
+        let response = endpoint
+            .execute(request, "hostile-response test request failed")
+            .await
+            .expect("receive hostile response");
+        assert!(
+            read_bounded_response(response, max_bytes).await.is_err(),
+            "{path} must be refused"
+        );
         task.abort();
     }
-    let valid = MockIpfsState {
-        add_body: Arc::new(format!(r#"{{"Hash":"{TEST_CID_PAYLOAD}"}}"#).into_bytes()),
-        cat_body: Arc::new(b"payload".to_vec()),
-        pin_present: true,
-    };
-    let (endpoint, task) = spawn_router(mock_ipfs_router(valid), "/").await;
-    assert_eq!(
-        ipfs_add_verified(&endpoint, "block.to", b"payload", 1024, 1024)
-            .await
-            .expect("valid mock IPFS publication"),
-        TEST_CID_PAYLOAD
-    );
-    task.abort();
-    let large = Arc::new(vec![0xA5; 5 * IPFS_UNIXFS_CHUNK_BYTES + 7]);
-    let large_cid =
-        canonical_ipfs_file_cid(&large).expect("large test object fits the fixed UnixFS profile");
-    let valid_large = MockIpfsState {
-        add_body: Arc::new(format!(r#"{{"Hash":"{large_cid}"}}"#).into_bytes()),
-        cat_body: large.clone(),
-        pin_present: true,
-    };
-    let (endpoint, task) = spawn_router(mock_ipfs_router(valid_large), "/").await;
-    assert_eq!(
-        ipfs_add_verified(
-            &endpoint,
-            "large-block.to",
-            &large,
-            large.len() as u64,
-            1024,
-        )
-        .await
-        .expect("multi-chunk publication ignores the control-response cap for CAT"),
-        large_cid
-    );
-    task.abort();
-}
-fn ipip_499_chacha20_bytes(seed: &[u8], length: usize) -> Vec<u8> {
-    let key = iroha_crypto::sha256(seed);
-    let mut initial = [0_u32; 16];
-    initial[..4].copy_from_slice(&[0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574]);
-    for (word, bytes) in initial[4..12].iter_mut().zip(key.as_chunks::<4>().0) {
-        *word = u32::from_le_bytes(*bytes);
-    }
-    let mut output = vec![0_u8; length];
-    for (counter, output_block) in output.chunks_mut(64).enumerate() {
-        initial[12] = u32::try_from(counter).expect("test stream counter fits u32");
-        let mut state = initial;
-        for _ in 0..10 {
-            chacha20_quarter_round(&mut state, 0, 4, 8, 12);
-            chacha20_quarter_round(&mut state, 1, 5, 9, 13);
-            chacha20_quarter_round(&mut state, 2, 6, 10, 14);
-            chacha20_quarter_round(&mut state, 3, 7, 11, 15);
-            chacha20_quarter_round(&mut state, 0, 5, 10, 15);
-            chacha20_quarter_round(&mut state, 1, 6, 11, 12);
-            chacha20_quarter_round(&mut state, 2, 7, 8, 13);
-            chacha20_quarter_round(&mut state, 3, 4, 9, 14);
-        }
-        for (word, original) in state.iter_mut().zip(initial) {
-            *word = word.wrapping_add(original);
-        }
-        let mut encoded = [0_u8; 64];
-        for (slot, word) in encoded.as_chunks_mut::<4>().0.iter_mut().zip(state) {
-            slot.copy_from_slice(&word.to_le_bytes());
-        }
-        output_block.copy_from_slice(&encoded[..output_block.len()]);
-    }
-    output
-}
-fn chacha20_quarter_round(
-    state: &mut [u32; 16],
-    a_index: usize,
-    b_index: usize,
-    c_index: usize,
-    d_index: usize,
-) {
-    let mut a = state[a_index];
-    let mut b = state[b_index];
-    let mut c = state[c_index];
-    let mut d = state[d_index];
-    a = a.wrapping_add(b);
-    d = (d ^ a).rotate_left(16);
-    c = c.wrapping_add(d);
-    b = (b ^ c).rotate_left(12);
-    a = a.wrapping_add(b);
-    d = (d ^ a).rotate_left(8);
-    c = c.wrapping_add(d);
-    b = (b ^ c).rotate_left(7);
-    state[a_index] = a;
-    state[b_index] = b;
-    state[c_index] = c;
-    state[d_index] = d;
-}
-#[test]
-fn fixed_unixfs_profile_matches_ipip_499_chunk_boundary_vectors() {
-    const SMALL_CID: &str = "bafkreifzjut3te2nhyekklss27nh3k72ysco7y32koao5eei66wof36n5e";
-    const AT_CHUNK_CID: &str = "bafkreiacndfy443ter6qr2tmbbdhadvxxheowwf75s6zehscklu6ezxmta";
-    const OVER_CHUNK_CID: &str = "bafybeigmix7t42i6jacydtquhet7srwvgpizfg7gjbq7627d35mjomtu64";
-    assert_eq!(
-        canonical_ipfs_file_cid(b"hello world").as_deref(),
-        Some(SMALL_CID)
-    );
-    let bytes = ipip_499_chacha20_bytes(b"chunk-v1-seed", IPFS_UNIXFS_CHUNK_BYTES + 1);
-    assert_eq!(
-        canonical_ipfs_file_cid(&bytes[..IPFS_UNIXFS_CHUNK_BYTES]).as_deref(),
-        Some(AT_CHUNK_CID)
-    );
-    assert_eq!(
-        canonical_ipfs_file_cid(&bytes).as_deref(),
-        Some(OVER_CHUNK_CID)
-    );
-    let mut tampered = bytes;
-    *tampered.last_mut().expect("non-empty fixture") ^= 1;
-    assert!(validate_ipfs_cid_for_bytes(OVER_CHUNK_CID, &tampered).is_err());
-}
-#[test]
-fn canonical_ipfs_cid_is_derived_from_exact_payload_bytes() {
-    assert_eq!(canonical_raw_sha256_cid(b"payload"), TEST_CID_PAYLOAD);
-    assert_eq!(
-        validate_ipfs_cid_for_bytes(TEST_CID_PAYLOAD, b"payload")
-            .expect("canonical CID commits to the exact bytes"),
-        TEST_CID_PAYLOAD
-    );
-    assert!(
-        validate_ipfs_cid_for_bytes(TEST_CID_PAYLOAD, b"payload-tampered").is_err(),
-        "a canonical but substituted CID must not authenticate different bytes"
-    );
-}
-#[test]
-fn ipfs_multipart_body_is_deterministic_bounded_and_cloneable() {
-    let payload = b"\0payload\r\n";
-    let name = "governance-head.to";
-    let (boundary, body) =
-        canonical_ipfs_multipart_body(name, payload).expect("construct canonical multipart body");
-    let (replayed_boundary, replayed_body) =
-        canonical_ipfs_multipart_body(name, payload).expect("replay canonical multipart body");
-    assert_eq!(boundary, replayed_boundary);
-    assert_eq!(body, replayed_body);
-    assert_eq!(
-        body.len(),
-        payload.len()
-            + ipfs_multipart_wire_overhead(boundary.len(), name.len())
-                .expect("exact multipart framing overhead")
-    );
-    assert!(boundary.len() <= 70);
-    assert!(body.starts_with(format!("--{boundary}\r\n").as_bytes()));
-    assert!(body.ends_with(format!("\r\n--{boundary}--\r\n").as_bytes()));
-    assert!(
-        body.windows(b"\0payload\r\n".len())
-            .any(|window| window == b"\0payload\r\n")
-    );
-    assert!(canonical_ipfs_multipart_body("../escape", b"payload").is_err());
-    let object_max = payload.len() as u64;
-    let authenticated_wire_max = authenticated_ipfs_wire_body_max_bytes(object_max)
-        .expect("derive authenticated multipart wire bound");
-    let max_boundary_len = IPFS_MULTIPART_BOUNDARY_PREFIX.len() + 1 + 32 + 3;
-    let max_overhead =
-        ipfs_multipart_wire_overhead(max_boundary_len, IPFS_MULTIPART_FILENAME_MAX_BYTES)
-            .expect("derive maximum multipart framing overhead") as u64;
-    assert_eq!(authenticated_wire_max - object_max, max_overhead);
-    assert!(body.len() as u64 > object_max);
-    assert!(body.len() as u64 <= authenticated_wire_max);
-    assert!(authenticated_ipfs_wire_body_max_bytes(u64::MAX).is_err());
-    let request = Client::new()
-        .post("https://example.invalid/api/v0/add")
-        .header(
-            header::CONTENT_TYPE,
-            format!("multipart/form-data; boundary={boundary}"),
-        )
-        .body(body.clone());
-    assert!(
-        request.try_clone().is_some(),
-        "the final multipart request must remain inspectable by the authenticator"
-    );
-    let request = request.build().expect("finalize multipart request");
-    assert!(
-        canonical_outbound_request_descriptor(
-            &request,
-            GovernanceDagAuthenticationScope::Ipfs,
-            object_max,
-        )
-        .is_err(),
-        "the object ceiling must not be reused as the multipart wire ceiling"
-    );
-    canonical_outbound_request_descriptor(
-        &request,
-        GovernanceDagAuthenticationScope::Ipfs,
-        authenticated_wire_max,
-    )
-    .expect("the checked multipart wire ceiling admits the exact final body");
 }
 #[tokio::test]
 async fn signed_head_authenticator_receives_final_body_and_cas_headers() {
@@ -716,7 +290,6 @@ fn mirror_index_exposes_only_signed_submission_provenance() {
         &checkpoint.mirror_blocks,
         &checkpoint.archive_head,
         checkpoint.generation,
-        &checkpoint.head_ipfs_cid,
         checkpoint.published_at_unix,
     )
     .expect("build attributed mirror index");
@@ -748,7 +321,6 @@ fn mirror_index_exposes_only_signed_submission_provenance() {
         &internal_checkpoint.mirror_blocks,
         &internal_checkpoint.archive_head,
         internal_checkpoint.generation,
-        &internal_checkpoint.head_ipfs_cid,
         internal_checkpoint.published_at_unix,
     )
     .expect("build internal-producer mirror index");
@@ -825,7 +397,6 @@ fn mirror_two_slot_payload_rejects_truncation_and_metadata_drift() {
         &checkpoint.mirror_blocks,
         &checkpoint.archive_head,
         checkpoint.generation,
-        &checkpoint.head_ipfs_cid,
         checkpoint.published_at_unix,
     )
     .expect("build test mirror");
@@ -934,7 +505,6 @@ fn mirror_read_handle_returns_only_checkpoint_coherent_typed_bytes() {
         &checkpoint.mirror_blocks,
         &checkpoint.archive_head,
         checkpoint.generation,
-        &checkpoint.head_ipfs_cid,
         checkpoint.published_at_unix,
     )
     .expect("build mirror value");
@@ -1247,7 +817,6 @@ fn node_handle_installs_real_mirror_reader_once_across_preexisting_clones() {
         &checkpoint.mirror_blocks,
         &checkpoint.archive_head,
         checkpoint.generation,
-        &checkpoint.head_ipfs_cid,
         checkpoint.published_at_unix,
     )
     .expect("build checkpoint-coherent mirror");

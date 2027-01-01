@@ -103,7 +103,8 @@ const MATRIX_EXPIRY: u64 = T0 + 10 * DAY;
 /// A fast-pause expiry that ends in 001 ms: no destination clock value equals it.
 const SUB_SECOND_EXPIRY: u64 = T0 + 2 * HOUR + 1;
 
-/// The profiles a control leaf can target, in tag order.
+/// The EVM and TON profiles, in tag order. The control leaves of Solana are in
+/// `fixtures/sccp/solana_v1.json`.
 const TARGETS: [SccpNetworkV1; 5] = [
     SccpNetworkV1::EthereumMainnet,
     SccpNetworkV1::BscMainnet,

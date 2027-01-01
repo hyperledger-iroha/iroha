@@ -26,7 +26,7 @@ def test_build_artifacts():
 
 def test_complete_order_and_frames():
     lines = []
-    for i in range(18):
+    for i in range(66):
         entry = "00" * (93 if i % 2 == 0 else 133)
         lines.extend([f"complete\t{i}\t{'00'*164}", f"entry\t{2*i}\t{entry}",
                       f"leaf\t{i}\t{entry}{'00'*166}", f"entry\t{2*i+1}\t{entry}"])
@@ -34,7 +34,7 @@ def test_complete_order_and_frames():
     replay.compare(raw, raw)
     with pytest.raises(ValueError, match="TSV byte"):
         replay.compare(raw, raw[:-2] + b"1\n")
-    with pytest.raises(ValueError, match="72 Rust rows"):
+    with pytest.raises(ValueError, match="264 Rust rows"):
         replay.compare(b"", b"")
     for a, b in ((b"entry\t0", b"entry\t1"), (b"leaf\t0\t00", b"leaf\t0\t")):
         same = raw.replace(a, b, 1)

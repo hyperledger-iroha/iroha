@@ -310,6 +310,7 @@ fn measure_snapshot(
                 &prepared,
                 &transactions,
                 &snapshot.inputs_checked,
+                pool,
             )
         });
         if mode == Mode::Baseline {

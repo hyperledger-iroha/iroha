@@ -9,6 +9,8 @@
 //! The complete executed-wire limit is checked separately by the block setter.
 
 use super::execution_output::{ExecutionOutputV1, governance_start_row_count_v1};
+#[cfg(any(test, feature = "transparent_api"))]
+pub use super::output_staging::{SealedProposal, SealedResult, StagedResult, WriterImage};
 use crate::governance::anonymous_ballot::{
     CASTING_CLOCK_ROW_MAX_BYTES_V1, GOVERNANCE_START_OUTPUT_BYTES_V1,
     GOVERNANCE_START_OUTPUT_ROWS_V1, GOVERNANCE_START_PRELUDE_ROWS_V1,
@@ -19,6 +21,16 @@ use crate::governance::anonymous_ballot::{
 #[path = "output_terminal_ceilings.rs"]
 mod terminal_ceilings;
 pub use terminal_ceilings::ExecutionOutputTerminalCeilings;
+
+#[path = "output_network_run.rs"]
+mod network_run;
+pub use network_run::{MeasuredNetworkRow, NetworkRunAdmission};
+
+#[cfg(all(test, feature = "transparent_api"))]
+std::thread_local! {
+    /// Last step of ordered installation validation, shared by both setters.
+    pub(super) static OUTPUT_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Explicit applying-policy bounds; there is no unlimited or default policy.
 ///
@@ -89,6 +101,8 @@ impl ExecutionOutputLimits {
     /// # Errors
     /// Rejects invalid policy, too many rows, encoding errors or exceeded bounds.
     pub fn validate_outputs(&self, outputs: &[ExecutionOutputV1]) -> Result<(), String> {
+        #[cfg(all(test, feature = "transparent_api"))]
+        OUTPUT_VALIDATIONS.set(OUTPUT_VALIDATIONS.get() + 1);
         self.validate()?;
         let governance_rows = governance_start_row_count_v1(outputs);
         if governance_rows > GOVERNANCE_START_OUTPUT_ROWS_V1 as usize {

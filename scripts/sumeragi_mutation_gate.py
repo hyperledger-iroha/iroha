@@ -195,6 +195,7 @@ SCENARIOS = {
     "f36": "sim::tests::f36_late_leaders",
     "f38": "sim::tests::f38_lane_next_to_global",
     "f39": "sim::tests::f39_clock_guard",
+    "f41": "sim::tests::f41_early_builds_keep_the_exact_cadence",
     "exact-quorum": "sim::tests::exact_quorum_under_genuine_superset_attack",
     # F9 variant for ML5a: a vote blackout ending at GST (sim/mutation_group_2.rs).
     "f09r": "sim::mutation_group_2::f09r_vote_blackout_until_gst",
@@ -205,6 +206,7 @@ SCENARIOS = {
 }
 SWEEPS = {
     **{f"F{i}": SCENARIOS[f"f{i:02}"] for i in range(1, 40) if i != 37},
+    "F41": SCENARIOS["f41"],
     "exact-quorum": SCENARIOS["exact-quorum"],
     "F9r": SCENARIOS["f09r"],
     "F21+O3": SCENARIOS["f21h"],
@@ -282,6 +284,18 @@ MUTATIONS = [
       ["machine::tests::signing::superseded_authoring_rebuilds_before_reserving_the_view"],
       causes=(ExpectedFailure("deferred nonempty authoring must retry by the shorter build or payload interval",
           "crates/iroha_sumeragi/src/machine/tests/signing.rs"),)),
+    m("ML45", "Pacemaker::pace: charge only the time after proposal acceptance",
+      ["sim::tests::det_l45_rotating_leaders_charge_build_time_once"],
+      causes=(ExpectedFailure("rotating leaders must charge their build time once",
+          "crates/iroha_sumeragi/src/sim/tests.rs"),)),
+    m("ML46", "Pacemaker::lead: start the build without a guard ahead of its clock floor",
+      ["pacemaker::tests::det_l46_the_build_starts_ahead_of_the_floor"], ["f41"],
+      causes=(ExpectedFailure("a build must start a guard ahead of the longest recent one",
+          "crates/iroha_sumeragi/src/pacemaker.rs"),)),
+    m("ML47", "Pacemaker::exclude_wait: count the wait for the clock floor as build time",
+      ["pacemaker::tests::det_l47_waiting_for_the_floor_is_not_build_time"],
+      causes=(ExpectedFailure("a wait for the clock floor must not count as build time",
+          "crates/iroha_sumeragi/src/pacemaker.rs"),)),
     m("MS79", "replace a live original-body proposal admission request on cadence ticks",
       ["machine::tests::signing::det_ct3_unsigned_proposal_restart_recovers_original_admission_before_signing"],
       causes=(ExpectedFailure("a live original-body admission request must survive cadence ticks without replacement",
@@ -597,6 +611,10 @@ MUTATIONS = [
       ["det_l11_pending_apply_after_peers_moved_on"], ["f16"]),
     m("ML12", "fake driver scheduler: FIFO ingress without O5 lanes",
       ["det_l12_tick_ahead_of_flood"], ["f29"]),
+    m("ML48", "fake driver scheduler: begin a manifest verification across the tick deadline",
+      ["sim::tests::det_l12_tick_ahead_of_flood"],
+      causes=(ExpectedFailure("a queued signed manifest must preserve the 90 ms tick deadline",
+          "crates/iroha_sumeragi/src/sim/tests.rs"),)),
     m("ML13", "fresh payload building suppressed after view 0",
       ["det_l13_late_views_build_nonempty_work"], ["f19"]),
     m("ML14", "fake builder ignores PayloadRejected", ["det_l14_poison_quarantined_strong"],
@@ -827,6 +845,14 @@ CORE_MUTATIONS = [
       ["kura::tests::durable_store_reader_never_runs_ahead_of_the_resident_chain"],
       causes=(ExpectedFailure("the durable store must stay closed until the appender owns the resident chain",
           "crates/iroha_core/src/kura/tests/20_append_reader_locks.rs"),)),
+    m("HC1125", "Kura finishes the early body of another execution",
+      ["kura::tests::early_body_of_another_execution_is_never_finished"],
+      causes=(ExpectedFailure("a certificate must finish only the body of its own execution",
+          "crates/iroha_core/src/kura/tests/24_early_body.rs"),)),
+    m("HC1126", "Kura forgets a failed sync of an early body",
+      ["kura::tests::a_failed_early_body_sync_refuses_every_later_append"],
+      causes=(ExpectedFailure("an unconfirmed early body must refuse every later append",
+          "crates/iroha_core/src/kura/tests/24_early_body.rs"),)),
     m("HC817", "Merge builder reserves a fresh lane frame's inputs but not its executed bytes",
       ["sumeragi::lanes::merge::tests::executed_wire_budget::bulky_lane_frames_merge_across_global_blocks_within_the_executed_wire_limit"],
       causes=(ExpectedFailure("every global block merging lane work executes within the executed-wire limit",
@@ -896,6 +922,10 @@ CORE_MUTATIONS = [
     m("HC464", "Producer parent-QC refusal discards original paid byte and control construction",
       ["sumeragi::certified_chain::state_certificate::parent_service_copy::tests::producer_copy_physical_byte_and_root_refusals_keep_original_charges_and_retry"],
       causes=(ExpectedFailure("producer copy refusal must retain original byte and control charges", "crates/iroha_core/src/sumeragi/certified_chain/state_certificate/parent_service_copy/tests.rs"),)),
+    m("HC1121", "Producer parent verdict answers for another frame, authority, instance or scope",
+      ["sumeragi::certified_chain::state_certificate::parent_service_attempt::relation_tests::a_parent_verdict_answers_for_no_other_frame_authority_instance_or_scope"],
+      causes=(ExpectedFailure("a parent verdict must not answer for another frame of the same block",
+          "crates/iroha_core/src/sumeragi/certified_chain/state_certificate/parent_service_attempt/relation_tests.rs"),)),
 
     m("HC465", "Parent-service signer refusal discards original charges and completed key prefix",
       ["sumeragi::certified_chain::state_certificate::parent_service_signers::tests::original_signer_late_capacity_retains_prefix_waiter_and_same_pool_retry"],
@@ -1380,6 +1410,26 @@ CORE_MUTATIONS = [
       ["sumeragi::driver::serve::delivery_tests::completed_custody_retires_only_already_queued_acquires_for_its_full_source"],
       causes=(ExpectedFailure("verified custody must retire the already queued acquire for its exact source",
           "crates/iroha_core/src/sumeragi/driver/delivery_tests.rs"),)),
+    m("HC1119", "Bulk ingress: every payload row takes a whole slot of its peer",
+      ["sumeragi::driver::tests::kernel::rows_of_a_full_payload_wait_for_a_busy_loop"],
+      causes=(ExpectedFailure("a busy loop must not lose rows",
+          "crates/iroha_core/src/sumeragi/driver/tests/kernel.rs"),)),
+    m("HC1115", "Bulk ingress: any number of payload rows shares one slot",
+      ["sumeragi::driver::ingress::tests::a_row_flood_stays_within_the_slots_of_its_peer"],
+      causes=(ExpectedFailure("a row flood must stay within the slots of its peer",
+          "crates/iroha_core/src/sumeragi/driver/ingress.rs"),)),
+    m("HC1116", "payload driver: the author answers a first request beside its own stream",
+      ["sumeragi::driver::payload_worker_tests::the_author_sends_each_row_once_to_a_validator_that_asks_early_or_late"],
+      causes=(ExpectedFailure("each row must reach each validator once",
+          "crates/iroha_core/src/sumeragi/driver/payload_worker_tests.rs"),)),
+    m("HC1117", "payload driver: the author never answers a recipient of its own stream",
+      ["sumeragi::driver::payload_worker_tests::a_second_request_repairs_lost_rows_during_and_after_the_stream"],
+      causes=(ExpectedFailure("a second request must bring every row again",
+          "crates/iroha_core/src/sumeragi/driver/payload_worker_tests.rs"),)),
+    m("HC1118", "payload driver: a second stream of the same block renews the first request",
+      ["sumeragi::driver::payload_worker_tests::a_repeated_proposal_does_not_renew_the_first_request"],
+      causes=(ExpectedFailure("a second stream must not leave another request unanswered",
+          "crates/iroha_core/src/sumeragi/driver/payload_worker_tests.rs"),)),
     m("HC988", "payload driver: reacquire while exact accepted custody awaits Core delivery",
       ["sumeragi::driver::tests::kernel::pending_custody_coalesces_acquire_only_for_a_wanted_body_in_the_original_pool"],
       causes=(ExpectedFailure("only pending custody accepted by Core can suppress a fresh acquisition",
@@ -1485,6 +1535,10 @@ CORE_MUTATIONS = [
       ["sumeragi::driver::payload_worker_tests::foreign_author_instance_is_rejected_before_any_signature"],
       causes=(ExpectedFailure("a foreign author request reached the original signer",
           "crates/iroha_core/src/sumeragi/driver/payload_worker_tests.rs"),)),
+    m("HC1127", "Audit an unsigned proposal reservation as signed",
+      ["sumeragi::driver::audit::tests::durable_proposal_distinguishes_reservation_from_signature"],
+      causes=(ExpectedFailure("an unsigned durable proposal must remain a reservation in the audit",
+          "crates/iroha_core/src/sumeragi/driver/audit.rs"),)),
     m("HC1045", "Reserve while the original Queue mutation fence is busy",
       ["sumeragi::lanes::executor::queue_lease_tests::busy_queue_defers_lane_reservation_and_reuses_the_paid_selection"],
       causes=(ExpectedFailure("a busy queue must defer the unreserved lane proposal",
@@ -1492,7 +1546,10 @@ CORE_MUTATIONS = [
     m("HC1040", "Global proposer: reuse demand after an empty offer",
       ["sumeragi::executor::payload_owner::tests::empty_offer_resamples_direct_demand_in_the_same_view"],
       causes=(ExpectedFailure("an empty response must release its sampled demand",
-          "crates/iroha_core/src/sumeragi/executor/payload_owner.rs"),)),
+          "crates/iroha_core/src/sumeragi/executor/payload_owner.rs",
+          worker_thread="sumeragi-original-lane-merge-test",
+          join_source="crates/iroha_core/src/sumeragi/lanes/merge_tests.rs",
+          join_message="original lane fixture: Any { .. }"),)),
     m("HC1021", "Native lane scheduling: reserve for ballots already culled by this scan",
       ["sumeragi::lanes::merge::tests::executed_wire_budget::reservation_defers_a_lane_singleton_without_early_global_rescue"],
       causes=(ExpectedFailure("the culling scan must release its own expired ballot reservation",
@@ -3000,11 +3057,11 @@ CORE_MUTATIONS = [
       causes=(ExpectedFailure("a continuous control backlog must allow the waiting proposal its turn",
           "crates/iroha_core/src/sumeragi/driver/ingress.rs"),)),
 
-    m("HC1116", "global availability: resume from a kept identity without reaching its tip from the present one",
+    m("HC1124", "global availability: resume from a kept identity without reaching its tip from the present one",
       ["sumeragi::runtime_availability::parent_ladder::tests::a_later_tip_uses_a_ladder_only_if_its_ancestry_reaches_the_owner"],
       causes=(ExpectedFailure("a walk must not resume from an identity outside the ancestry of its own tip",
           "crates/iroha_core/src/sumeragi/runtime_availability/parent_ladder.rs"),)),
-    m("HC1115", "global availability: restart every ascending parent read at the captured tip",
+    m("HC1123", "global availability: restart every ascending parent read at the captured tip",
       ["sumeragi::runtime_availability::tests::ascending_global_authority_does_not_restart_at_the_tip"],
       causes=(ExpectedFailure("a peer that asks for the chain in order must not cost a walk from the tip for each block",
           "crates/iroha_core/src/sumeragi/runtime_availability/tests.rs"),)),
@@ -3542,6 +3599,14 @@ CORE_MUTATIONS = [
       ["sumeragi::lanes::executor::tests::future_only_lane_work_retries_without_an_empty_answer_or_new_traffic"],
       causes=(ExpectedFailure("future-only lane work must retry instead of reporting an empty payload",
           "crates/iroha_core/src/sumeragi/lanes/executor.rs"),)),
+
+    m("HC1122", "Proposer clock: take an output kept before its time for a later view",
+      ["sumeragi::executor::payload_owner::tests::output_kept_before_its_time_is_never_lent_to_a_later_view"],
+      causes=(ExpectedFailure("a later view must build its own output, not take one kept for an earlier view",
+          "crates/iroha_core/src/sumeragi/executor/payload_owner.rs",
+          worker_thread="sumeragi-publication-test",
+          join_source="crates/iroha_core/src/sumeragi/executor_publication_tests.rs",
+          join_message="publication worker fixture: Any { .. }"),)),
 
     m("HC260", "Proposer clock: publish original canonical payload before its clock boundary",
       ["sumeragi::executor::payload_owner::tests::proposer_clock_retains_final_input_and_canonical_output_until_due",
@@ -4147,12 +4212,47 @@ def serial_test_terminals(output):
     return results, valid and pending is None
 
 
+PANIC_HEADER = re.compile(r"^thread '[^']+'(?: \(\d+\))? panicked at [^\n]+:\n", re.M)
+PANIC = re.compile(r"^thread '([^']+)'(?: \(\d+\))? panicked at (.+):[0-9]+:[0-9]+:\n([^\n]*)", re.M)
+ISOLATED_HARNESS_SOURCE = "crates/iroha_core/src/unit_test_support.rs"
+
+
+def listed_panics(text):
+    """List each panic, and whether every panic header had the complete form."""
+    panics = [dict(thread=panic.group(1), source=panic.group(2), message=panic.group(3))
+              for panic in PANIC.finditer(text)]
+    return panics, len(panics) == len(PANIC_HEADER.findall(text))
+
+
+def isolated_child_panics(name, panics, body):
+    """Read the assertion of a test that `run_in_isolated_harness` ran in its own process.
+
+    The parent only relays the child's exit and quotes both child streams, each line behind
+    `  | `. Unless they show this one test failing alone, the parent's own panic stays.
+    """
+    relay = dict(thread=name, source=ISOLATED_HARNESS_SOURCE,
+                 message=f"{name} failed in its isolated harness")
+    if panics != [relay]:
+        return None
+    report = re.search(
+        r"^" + re.escape(relay["message"]) + r"\nstdout:\n((?:  \| [^\n]*\n)*)\nstderr:\n((?:  \| [^\n]*\n)*)",
+        body, re.M)
+    if report is None:
+        return None
+    stdout, stderr = (re.sub(r"^  \| ", "", quoted, flags=re.M) for quoted in report.groups())
+    terminals, terminals_valid = serial_test_terminals(stdout)
+    completions = [found[:5] for found in TEST_COMPLETION.findall(stdout)]
+    if (not terminals_valid or [found[:2] for found in terminals] != [(name, "FAILED")]
+            or TEST_RUNNING.findall(stdout) != ["1"] or completions != [("FAILED", "0", "1", "0", "0")]):
+        return None
+    child, complete = listed_panics(stderr)
+    return child if child and complete else None
+
+
 def captured_test_panics(output):
     """Keep each panic inside its exact libtest captured-output owner."""
     headers = list(re.finditer(r"^---- (\S+) stdout ----$", output, re.M))
     boundaries = list(re.finditer(r"^(?:---- \S+ stdout ----|failures:|test result:.*)$", output, re.M))
-    generic = re.compile(r"^thread '[^']+'(?: \(\d+\))? panicked at [^\n]+:\n", re.M)
-    exact = re.compile(r"^thread '([^']+)'(?: \(\d+\))? panicked at (.+):[0-9]+:[0-9]+:\n([^\n]*)", re.M)
     result = {}
     accounted = 0
     valid = True
@@ -4160,11 +4260,11 @@ def captured_test_panics(output):
         name = header.group(1)
         end = next((boundary.start() for boundary in boundaries if boundary.start() > header.start()), len(output))
         body = output[header.end():end]
-        panics = list(exact.finditer(body))
-        valid = valid and name not in result and len(panics) == len(list(generic.finditer(body)))
-        result[name] = [dict(thread=panic.group(1), source=panic.group(2), message=panic.group(3)) for panic in panics]
+        panics, complete = listed_panics(body)
+        valid = valid and name not in result and complete
         accounted += len(panics)
-    return result, valid and accounted == len(list(generic.finditer(output)))
+        result[name] = isolated_child_panics(name, panics, body) or panics
+    return result, valid and accounted == len(PANIC_HEADER.findall(output))
 
 
 def expected_test_failure(name, expected, panics):

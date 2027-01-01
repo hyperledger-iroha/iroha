@@ -110,7 +110,7 @@ Norito fixtures for the descriptor, signed handle, policy snapshot, two-dimensio
 
 - AXT policy snapshots are built from the Space Directory manifest set, lane catalog, and permanent per-dataspace handle-counter records. Each dataspace is mapped to its configured lane; active manifests contribute the manifest hash and activation epoch, while both `active_handle_era` and `next_handle_counter` are projected from the non-resetting authorization ratchet. If one or more effective manifest, issuer key, lane/incarnation, active/placeholder, removal, or reactivation transitions affect a dataspace in one block, the durable authorization generation and counter advance exactly once for that dataspace at the block boundary. The sticky `BlockResult.axt_transitioned_dataspaces` set makes transient A→B→A changes visible to validation and deterministic replay. Handles from an earlier generation therefore remain invalid even when they were pre-signed with a future sub-nonce. Generation zero is the absent/inactive sentinel; the first active generation is at least one. A never-authorized UAID binding without an active manifest may emit a zeroed manifest root, era, and counter; if a ratchet already exists, the placeholder must carry its exact retained generation and next value.
 - `current_slot` is derived from the exact candidate header timestamp during execution. Committed query/IVM views use a cached header only when its hash equals the current WSV tip, otherwise an authenticated matching-tip snapshot anchor; a non-genesis view without either source fails closed and never substitutes block height.
-- `slot_length_ms` and `max_clock_skew_ms` are bound by the execution-policy hash. A coordinated timing-policy change is a state-format hard cut that must migrate the policy and invalidate every outstanding handle rather than reinterpret existing expiry slots.
+- `slot_length_ms` and `max_clock_skew_ms` are bound by the execution-policy hash. A coordinated timing-policy change is a state-format hard cut that must migrate the policy and invalidate every outstanding handle rather than reinterpret existing expiry slots. It must advance every authorization generation, because the ledger may already have removed an expired family.
 - Telemetry surfaces the hydrated snapshot as `iroha_axt_policy_snapshot_version` (lower 64 bits of the Norito-encoded snapshot hash) and cache events via `iroha_axt_policy_snapshot_cache_events_total{event=cache_hit|cache_miss}`. Reject counters use the labels `lane`, `manifest`, `era`, `sub_nonce`, and `expiry` so operators can immediately see which field blocked a handle.
 
 ### Cross-dataspace composability checklist
@@ -140,7 +140,9 @@ native AMX custody and the source service together. On a running root, use
 for the missing steps. Native AMX capture and AXT receipts can be approved in
 either order on a keyed root. Each change needs SORA Parliament approval on
 the universal root or a threshold administrator certificate on a founded child,
-followed by support from every validator. Receipts start with successful
+followed by support from every validator. The
+[public Taira rollout](../docs/source/taira_axt_rollout.md) lists its remaining
+changes. Receipts start with successful
 Network inputs at the actual activation height on an upgraded root.
 Genesis installs the signed policies and has no parent committee to certify a
 spend source. Activation cannot create receipts for older inputs.
@@ -151,6 +153,12 @@ and signed RS16 availability against the original execution and its parent's
 committee, the D7 ordinary quantity statement opening and ordered effects,
 and the keyed post-transaction receipt opening. A locally available certificate
 or a detached issuer signature cannot replace missing evidence.
+
+The source and the redemption must belong to the same root. Core refuses an
+anchor whose network differs from its own, even when another root finalized the
+transfer. The source payment locks nothing and names no destination root, so
+redeeming it on several roots would count one payment more than once. Use the
+native AMX escrow protocol to exchange assets held on independent roots.
 
 The host retains the deployed entrypoint and caller chain through nested calls.
 Admission checks that authority, the source header and lane incarnation, both
@@ -295,11 +303,56 @@ Only `AxtAnchoredSpendV1` values with the required evidence can be redeemed.
 An issuer with local State access can call `State::axt_transfer_evidence_v1`
 with the finalized height, Network input position, exact execution-call hash
 and read limits. The reader checks the certified prefix and the retained
-ordinary writes and quantity tapes. It returns the anchor, successful receipt
-and evidence for that input. The evidence discloses **all** quantity effects
+ordinary writes and quantity tapes. It returns the anchor, successful receipt,
+evidence and original transfer transcripts for that input. The evidence discloses **all** quantity effects
 of the selected call, including fees and other transfer legs. Keep it within
 that call's disclosure policy. Missing archive data or a payment before service
 activation cannot yield a receipt.
+
+#### Issuing spends
+
+An issuer turns one finalized source call into redeemable spends in three
+offline steps. Each step writes one new private file and prints its SHA-256.
+The next step takes that digest as a pin and checks every value again.
+
+1. **Export.** On a host with a stopped copy of the node's store, run
+   `iroha3d --check-replay --axt-issuance-request REQUEST.json
+   --axt-issuance-output NEW_FILE`. The closed request names the network, source
+   height, input position, execution-call hash and the deployed contract that
+   will redeem. After a matched replay the export holds the evidence above and
+   the current issuer context, issuer key, lane, authorization generation, next
+   handle counter, contract code and ABI, all read from one State view. It uses
+   no issuer key.
+2. **Prove.** `iroha offline axt prove` takes the export and a JSON file with the
+   terms: descriptor, budget, group, last ledger slot and an optional first
+   counter. It refuses terms that redemption would refuse, then proves all
+   transfers of the call in one FASTPQ proof. It needs neither a key nor a node.
+3. **Sign.** `iroha offline axt sign` rebuilds the whole statement from the same
+   values, verifies the proof, and only then opens the issuer key file. It signs
+   the handles and spends and writes the exact `bytes` argument of the redeeming
+   contract. It submits nothing.
+
+[`AxtIssuanceBundleV1`, `AxtIssuanceTermsV1` and `AxtUnsignedIssuanceV1`](../crates/iroha_core/src/fastpq/axt_issuance.rs)
+are the three records. These rules follow from what redemption accepts:
+
+- The call must contain one or two transfers of one asset with equal, whole,
+  positive amounts. One proof carries one amount, and a contract argument holds
+  at most two spends. Other calls are refused before proving.
+- Handle counters must be redeemed in issuing order. The export gives the
+  network's next counter. While an earlier issuance for the same data space is
+  not redeemed, name the counter after its last one.
+- The terms belong to the proof. Changing the expiry or budget needs a new proof.
+- Each source transfer can be redeemed once. The network keeps a permanent record
+  of its coordinate, so a second issuance of the same transfer cannot be redeemed
+  after the first, whatever its counter or expiry.
+- Proving and signing do not authenticate source finality. The exporting node
+  did, and the pinned digest carries that result. Redemption verifies the
+  certificate, proof, signatures and every current value again.
+
+A change of issuer, manifest, lane, contract or authorization generation
+between export and redemption makes the spends unusable. Issue them again.
+
+#### Redeeming spends
 
 An issuer signs the deployed code hash. A Kotodama entrypoint can accept a
 fresh spend as `bytes` and call `AxtAnchoredSpendV1::parse(raw)` inside
@@ -518,12 +571,26 @@ amounts, so completed block admission must check `per_use` for each spend
 before updating the family record. A rejected spend consumes neither a budget
 nor a replay key. Replay of a committed result must retain one charge and both
 the nonce and source-transfer records.
-V1 does not yet prune this ledger. The permanent dataspace generation and exact
-asset incarnation provide the authority fences needed for a future deterministic
-compactor, but the first-release implementation deliberately retains every
-accepted family record until that compaction rule and its resource limits are
-specified and tested. Operators must account for this authenticated state
-growth.
+The closing step of each block removes expired records from this ledger. It
+takes expired exact-use guards from `axt_replay_ledger` in key order, then
+removes every family whose last guard it took once the block slot is greater
+than the family's `retain_until_slot`. No later block can charge such a family,
+because admission refuses a handle past its signed expiry and skew and block
+slots never decrease. One block removes at most 65,536 guards, the same number
+of spends it can admit, and later blocks take the rest. A family stays while any
+guard names it. Block admission accepts no other deletion from either ledger.
+A root with no spends writes nothing in this step.
+
+This rule belongs to the `iroha.runtime.axt.source_receipts.v1` closure, because
+removed records change the State root that the next block certifies. A release
+without the rule refuses the selection. Changing the rule for a root that has
+selected the service requires a new governed definition.
+
+An issuer may sign any `expiry_slot`, so a family signed with a distant expiry
+stays that long. `axt_spend_nonce_ledger` and
+`axt_source_transfer_replay_ledger` keep one row per spend permanently. An
+issuer could otherwise sign a new authorization for a transfer that was already
+redeemed.
 
 Unexpired exact-use replay guards, policy state, and permanent per-dataspace authorization ratchets are also consensus-persisted. Lane retirement, reassignment, issuer/key change, and dataspace removal never reset or delete a ratchet; they monotonically revoke both its generation and current counter. Replay guards use this two-dimensional authority, so deterministic cleanup cannot make an older or pre-signed future handle current after an identity cycle. Block admission hydrates replay and family-budget records only for referenced handles from the pre-block MVCC undo view, so validation cost is proportional to touched handles rather than historical ledger size.
 
@@ -539,7 +606,8 @@ asset, expiry, or issuer context fails closed.
 Canonical and auxiliary tiered state both account for the policy, permanent
 counter, live asset-incarnation, exact-use replay, and family-budget maps.
 Incarnation rows track exactly the currently registered asset definitions and
-are removed on unregister; counter and V1 family-budget rows are non-pruning.
+are removed on unregister. Counter rows are permanent. Family-budget rows leave
+with their last expired guard.
 Replay measured bytes include the dynamically sized authenticated family key,
 not only the compact replay identity. Every tiered map entry separately charges
 the canonical Norito-encoded map-key length plus its measured value footprint;
@@ -565,7 +633,7 @@ replay records without an exact family key, must not be loaded by defaulting a
 missing store or field to an empty value; deployments must re-genesis or rebuild
 at a chain boundary that invalidates every pre-cut handle and family. Exact-use
 replay rows remain deterministically prunable under the permanent generation
-fence, while cumulative family-budget rows are deliberately non-pruning in V1.
+fence, and a cumulative family-budget row leaves with its last expired guard.
 
 ## Error Catalog
 

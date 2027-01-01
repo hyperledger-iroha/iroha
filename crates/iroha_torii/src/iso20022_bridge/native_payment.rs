@@ -297,7 +297,7 @@ fn native_payment_from_object(object: &norito::json::Map) -> Option<IsoNativePay
 pub struct IsoNativePaymentRequest {
     incarnation: IsoRecordIncarnation,
     /// Existing lifecycle journal identity.
-    pub(crate) message_id: String,
+    pub(crate) key: IsoMessageKey,
     /// Independently retained complete monetary intent.
     pub(crate) intent: SettleAtomic,
     /// This gateway's original signed attempt, which may differ from the successful business carrier.
@@ -318,14 +318,14 @@ impl Iso20022BridgeRuntime {
                 .then(|| {
                     Ok(IsoNativePaymentRequest {
                         incarnation: entry.incarnation.clone(),
-                        message_id: entry.key().clone(),
+                        key: entry.key().clone(),
                         intent: payment.intent()?,
                         attempted_hash: entry.transaction_hash.clone(),
                     })
                 })
             })
             .collect::<Result<Vec<_>, MsgError>>()?;
-        requests.sort_by(|left, right| left.message_id.cmp(&right.message_id));
+        requests.sort_by(|left, right| left.key.cmp(&right.key));
         Ok(requests)
     }
 
@@ -340,7 +340,7 @@ impl Iso20022BridgeRuntime {
         let _guard = self.state_lock.lock();
         let original = self
             .records
-            .get(&binding.message_id)
+            .get(&binding.key)
             .ok_or(MsgError::ValidationFailed)?;
         if original.incarnation != binding.incarnation
             || original.transaction_hash != binding.transaction_hash
@@ -354,7 +354,7 @@ impl Iso20022BridgeRuntime {
             .map(|payment| {
                 Ok(IsoNativePaymentRequest {
                     incarnation: original.incarnation.clone(),
-                    message_id: binding.message_id.clone(),
+                    key: binding.key.clone(),
                     intent: payment.intent()?,
                     attempted_hash: original.transaction_hash.clone(),
                 })
@@ -374,7 +374,7 @@ impl Iso20022BridgeRuntime {
         let _guard = self.state_lock.lock();
         let previous = self
             .records
-            .get(&request.message_id)
+            .get(&request.key)
             .map(|record| record.clone())
             .ok_or(IsoStatusHistoryLimitError::MissingReservation)?;
         let retained = previous
@@ -462,7 +462,7 @@ impl Iso20022BridgeRuntime {
                 record.detail = outcome.rejection;
             }
         })?;
-        if !self.commit_record_candidate(&request.message_id, Some(&previous), candidate) {
+        if !self.commit_record_candidate(&request.key, Some(&previous), candidate) {
             return Err(IsoStatusHistoryLimitError::Persistence);
         }
         Ok(())
@@ -471,12 +471,12 @@ impl Iso20022BridgeRuntime {
     /// Finish pending reports only after the original native business effect has been authenticated.
     pub(crate) fn resolve_native_payment_return_reports(
         &self,
-        original_id: &str,
+        original_key: &IsoMessageKey,
     ) -> Result<(), IsoStatusHistoryLimitError> {
         let _guard = self.state_lock.lock();
         let original = self
             .records
-            .get(original_id)
+            .get(original_key)
             .ok_or(IsoStatusHistoryLimitError::MissingReservation)?;
         let payment = original
             .context
@@ -493,7 +493,7 @@ impl Iso20022BridgeRuntime {
             .records
             .iter()
             .filter_map(|entry| {
-                (pending_return_original(entry.value()) == Some(original_id))
+                (pending_return_original(entry.value()).as_ref() == Some(original_key))
                     .then(|| entry.key().clone())
             })
             .collect::<Vec<_>>();
@@ -504,10 +504,10 @@ impl Iso20022BridgeRuntime {
         // TODO: close an unsuccessful native intent only from authenticated committed
         // absence at its expiry. One rejected attempted carrier is not that evidence.
         if conflicting {
-            for id in reports {
+            for key in reports {
                 let previous = self
                     .records
-                    .get(&id)
+                    .get(&key)
                     .map(|entry| entry.clone())
                     .ok_or(IsoStatusHistoryLimitError::MissingReservation)?;
                 let report = previous
@@ -516,7 +516,7 @@ impl Iso20022BridgeRuntime {
                     .clone()
                     .ok_or(IsoStatusHistoryLimitError::MissingReservation)?;
                 self.commit_resolved_return_report(
-                    &id,
+                    &key,
                     previous,
                     report,
                     IsoReturnReportDisposition::InvalidTerms,

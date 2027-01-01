@@ -189,6 +189,14 @@ enum CaptureStatus {
 }
 
 impl FastpqSourceCaptureAccumulator {
+    /// Whether recording fresh sources under these keys cannot change or fail the scope.
+    pub(crate) fn accepts_new<'a>(&self, entry_hashes: impl IntoIterator<Item = &'a Hash>) -> bool {
+        matches!(self.status, CaptureStatus::Open)
+            && entry_hashes
+                .into_iter()
+                .all(|entry_hash| !self.entries.contains_key(entry_hash))
+    }
+
     #[cfg(test)]
     /// Require an exact healthy, still-owned selection without transferring captures.
     /// Validation changes neither entries nor the seal/error state.
@@ -254,6 +262,20 @@ impl FastpqSourceCaptureAccumulator {
             return Err(FastpqSourceCaptureError::CaptureNotSealed);
         }
         Ok(&self.entries)
+    }
+
+    /// Keep the agreement that the census of a dense `inventory` established, so
+    /// that the first read below does not look up every entry a second time.
+    ///
+    /// The caller compared each entry with the capture of its own call, and
+    /// neither side can change after sealing. Mutable bindings are never kept.
+    pub(crate) fn latch_projection(&self, inventory: &Arc<FastpqSourceInventoryV1>) {
+        if let CaptureStatus::Sealed(verified) = &self.status
+            && !self.entries.is_empty()
+            && self.entries.len() == inventory.entries().len()
+        {
+            let _ = verified.set(Arc::downgrade(inventory));
+        }
     }
 
     /// Compare every mutable data space binding on every read. Once the

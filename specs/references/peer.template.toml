@@ -241,6 +241,7 @@ expected_hash_file = "genesis.expected_hash"
 # init_mode = "strict"               # "fast" trusts a signed current snapshot plus marker/count/tip, skips deep audits, and quarantines production until a Strict restart
 # store_dir = "./storage"
 # blocks_in_memory = 1024
+# resident_block_bytes = 2147483648  # Charged bytes of decoded blocks in memory, beside the count; zero is invalid
 
 [logger]
 # level = "INFO"
@@ -266,6 +267,14 @@ expected_hash_file = "genesis.expected_hash"
 # verifier_concurrency = 2             # ballot proofs verified at once
 # verification_rate_per_sec = 8        # proof verifications started per second, all sources
 # verification_burst = 16              # proof verifications started in one burst
+
+## Proof checks that fee-exempt SCCP transactions cause at admission, for each client address or
+## peer. Local pacing only: it never decides validity, and fee-paying transactions are not paced.
+## Work is counted in Ethereum light-client updates.
+[queue.sccp_proofs]
+# tracked_sources = 4096               # sources tracked at once
+# verification_rate_per_sec = 8        # work one source may cause per second
+# verification_burst = 32              # work an idle source may cause at once
 
 # Local diagnostic resources only. Native proof limits are chain policy
 # (the committed `zk_validity_policy_v1` parameter).

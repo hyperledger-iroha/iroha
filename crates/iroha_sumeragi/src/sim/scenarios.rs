@@ -1,4 +1,4 @@
-//! Fault scenarios F1–F39 of §13.3, each a function of the seed. Committee sizes rotate over
+//! Fault scenarios F1–F41 of §13.3, each a function of the seed. Committee sizes rotate over
 //! `n ∈ {1, 4, 5, 7, 22}` where meaningful (small sizes first, so that the few default seeds of
 //! a debug run stay fast); every other random choice is drawn from a side stream of the seed.
 
@@ -57,6 +57,7 @@ pub const ALL: &[(&str, Builder)] = &[
     ("exact-quorum", exact_quorum_adversary),
     ("F38", f38),
     ("F39", f39),
+    ("F41", f41),
 ];
 
 fn pick<T: Copy>(seed: u64, options: &[T]) -> T {
@@ -1876,6 +1877,7 @@ pub fn f39(seed: u64) -> Scenario {
         due_work_max_lag_ms: lag,
         wall_offsets,
         leads,
+        early_builds: false,
     });
     sc.demotion_window = 8;
     if variant == 2 {
@@ -1885,6 +1887,47 @@ pub fn f39(seed: u64) -> Scenario {
     sc.checks.progress = 5;
     let recovered_at = if variant == 2 { sc.heal_at } else { 30_000 };
     sc.checks.windows = vec![(0, recovered_at, sc.duration, 5)];
+    sc
+}
+
+/// Four rotating honest leaders with continuous work, a one-second cadence and builds of
+/// `build` ms (inclusive); every other latency is fixed.
+pub(super) fn steady_cadence(name: &str, seed: u64, build: (Millis, Millis)) -> Scenario {
+    let mut sc = Scenario::base(name, seed, 4);
+    sc.duration = 32_000;
+    sc.params.block_time = 1_000;
+    sc.workload = Some(Workload {
+        every_min: 20,
+        every_max: 40,
+        ..Workload::default()
+    });
+    sc.checks.no_view_change = true;
+    sc.net.delay_min = 5;
+    sc.net.delay_max = 5;
+    sc.net.bandwidth = 0;
+    let profile = Profile {
+        build_min: build.0,
+        build_max: build.1,
+        exec_base: 250,
+        exec_per_kib: 0,
+        write_min: 1,
+        write_max: 1,
+        cpu_us_per_pairing: 0,
+        cpu_us_per_event: 0,
+        ..Profile::default()
+    };
+    sc.profiles = vec![profile; 4];
+    sc
+}
+
+/// F41: builds ahead of the clock floor (§9.1). Honest leaders whose build times differ by
+/// less than the guard know the floor of every next block and keep the exact cadence.
+pub fn f41(seed: u64) -> Scenario {
+    let mut sc = steady_cadence("F41", seed, (100, 130));
+    sc.clock_guard = Some(ClockGuard {
+        early_builds: true,
+        ..ClockGuard::default()
+    });
     sc
 }
 

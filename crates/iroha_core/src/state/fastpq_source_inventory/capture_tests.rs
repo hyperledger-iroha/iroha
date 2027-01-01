@@ -168,7 +168,11 @@ fn with_original_quota_inspection(protocol: bool, inspect: impl FnOnce(&mut Stat
                 block.finalize_fastpq_source_inventory_from(
                     None,
                     |block| block.validate_owned_fastpq_sources(sources),
-                    |block, tx_set| block.build_owned_fastpq_source_inventory(sources, tx_set),
+                    |block, tx_set| {
+                        block
+                            .build_owned_fastpq_source_inventory(sources, tx_set)
+                            .map(|(built, _)| built)
+                    },
                 )?;
                 inspect(block, hash);
                 Ok(())
@@ -203,7 +207,11 @@ fn duplicate_owned_finalization_preserves_original_inventory_phase_and_refusal()
                     block.finalize_fastpq_source_inventory_from(
                         None,
                         |block| block.validate_owned_fastpq_sources(sources),
-                        |block, tx_set| block.build_owned_fastpq_source_inventory(sources, tx_set),
+                        |block, tx_set| {
+                            block
+                                .build_owned_fastpq_source_inventory(sources, tx_set)
+                                .map(|(built, _)| built)
+                        },
                     )?;
                     let original = Arc::clone(
                         block

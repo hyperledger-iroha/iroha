@@ -6,6 +6,7 @@ mod manifest;
 pub mod payload;
 mod queries;
 pub mod sampling;
+pub mod taikai;
 pub mod upload;
 pub use manifest::DaManifestResponse;
 pub use queries::{

@@ -1508,6 +1508,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         UseOwner::Other(Use::Record, RECORD_IDENTITY),
     ),
     function(
+        "crates/iroha_core/src/state/fastpq_source_inventory/staged_transcripts.rs",
+        "install_source_outputs",
+        1,
+        UseOwner::Other(Use::BlockContent, ATTACHED_BLOCK_WIRE),
+    ),
+    function(
         "crates/iroha_core/src/state/keyed_state.rs",
         "project_keyed_state_transition",
         1,

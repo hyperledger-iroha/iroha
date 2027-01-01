@@ -73,8 +73,8 @@ The contract is created only through `SCCP_EVM_DEPLOYER` (the keyless
 deterministic-deployment proxy, §5.2.1) with salt `0^32` and init code
 `SCCP_EVM_CREATION_CODE ‖ abi.encode(arguments)`. The address depends on both
 the creation code and the constructor arguments. The artifact lock pins
-18,354 bytes of creation code. The nine constructor words bring the init code
-to 18,642 bytes. The deployed runtime is 17,142 bytes.
+18,830 bytes of creation code. The nine constructor words bring the init code
+to 19,118 bytes. The deployed runtime is 17,611 bytes.
 
 ## Entry points
 
@@ -94,7 +94,9 @@ Views: `committeeState`, `checkpointHeader`, `pauseState`, `mintingPaused`
 (the effective pause at `block.timestamp`), `consensusInstance`,
 `initialCommittee`, `equivocated`, `maxValidityMs`, `isConsumed`,
 `controlNonce`, `opCount`, `transferNonces`, `tairaNetworkId`, `routeRevision`,
-`maxWrappedSupply`, plus the ERC-20 surface with ERC-6093 errors. `opCount`
+`maxWrappedSupply` and `contractURI` (ERC-7572 token metadata, which names the
+one Taira network that redeems the token, §4.18), plus the ERC-20 surface with
+ERC-6093 errors. `opCount`
 counts finalizations, voids, burns and applied controls, never checkpoints or
 rotations, and saturates at `2^64 − 1` (§5.1.1). Two ABI JSON details change
 no selector and no encoding (§5.2.2): the third output of `pauseState()` is
@@ -251,9 +253,9 @@ execution evidence for the contract, not a measurement of a BSC node.
   `control_v1.json` row by row: outcome or exact error with its arguments,
   logs as raw topics and data, return value, and the full state after every
   step. Every certificate and scenario also runs through
-  `SccpDirtyMemoryHarness.sol`. It also rebuilds all 24 selectors and eight
+  `SccpDirtyMemoryHarness.sol`. It also rebuilds all 25 selectors and eight
   event topics of the Rust `evm_calldata_v1.json`, executes its 13 golden
-  calls and 15 views, compares its four logs and recorded view returns,
+  calls and 16 views, compares its four logs and recorded view returns,
   and deploys its P4 sample at the CREATE2 address derived from the locked
   creation code and all nine constructor words. The P4 sender and return
   recipient use the 50-byte Ed25519 commitments in the BSC and TON mainnet
@@ -294,7 +296,7 @@ for work on an unlocked source) and `SCCP_CORRIDOR_PYTHON_BIN`.
 The table gives whole-transaction gas for the Ethereum profile on the locked
 EDR `0.25.0` runtime. The gas suite checks each row against
 `test/gas_baseline_v1.json` with a tolerance of 0.9..1.1 ×.
-The BSC profile differs by at most 67 gas. A full-path certificate costs
+The BSC profile differs by at most 150 gas. A full-path certificate costs
 exactly 1,200 gas more under Osaka because EIP-7883 reprices the four
 `MODEXP` field reductions of hash-to-G2. All other costs agree across
 hardforks. `n` is the committee size and `X` the finality header.
@@ -303,26 +305,26 @@ hardforks. `n` is the committee size and `X` the finality header.
 |---|---|---|
 | `submitCheckpoints`, 1 certificate, n = 4 / 7 / 31 | 253,265 / 260,396 / 316,706 | 254,465 / 261,596 / 317,906 |
 | … with rotation, heartbeat (slot B), n = 4 / 7 / 31 | 256,928 / 264,047 / 320,357 | 258,128 / 265,247 / 321,557 |
-| … with rotation, cached heartbeat (slot B), n = 4 / 7 / 31 | 65,756 / 71,281 / 145,800 | 65,756 / 71,281 / 145,800 |
+| … with rotation, cached heartbeat (slot B), n = 4 / 7 / 31 | 65,780 / 71,293 / 145,770 | 65,780 / 71,293 / 145,770 |
 | … with rotation, key change (root and slot B), n = 4 / 7 / 31 | 259,680 / 266,859 / 323,169 | 260,880 / 268,059 / 324,369 |
 | … each extra certificate, n = 4 / 7 / 31 | 221,999 / 229,169 / 285,735 | 223,199 / 230,369 / 286,935 |
 | `submitCheckpoints`, 16 certificates, n = 4 / 7 / 31 | 3,583,256 / 3,697,934 / 4,602,731 | 3,602,456 / 3,717,134 / 4,621,931 |
 | `submitCheckpoints`, 16 rotations (key changes), n = 4 / 7 / 31 | 3,641,552 / 3,756,230 / 4,661,015 | 3,660,752 / 3,775,430 / 4,680,215 |
 | `finalizeFromCheckpoint`, 1-leaf block, existing balance, used bitmap word | 71,421 | 71,421 |
-| `finalizeFromCheckpoint`, 1-leaf block, first operation | 139,773 | 139,773 |
+| `finalizeFromCheckpoint`, 1-leaf block, first operation | 139,809 | 139,809 |
 | `finalizeFromCheckpoint`, 512-leaf block, 32-sibling history path | 148,888 | 148,888 |
 | `voidExpiredFromCheckpoint`, 1-leaf block / 512-leaf block with history path | 58,395 / 118,687 | 58,395 / 118,687 |
 | `applyControlFromCheckpoint`, 1-leaf block / 512-leaf block with history path | 51,217 / 94,410 | 51,217 / 94,410 |
-| `finalizeFromTaira` inline, new `X`, existing balance, n = 4 / 7 / 31 | 288,863 / 296,005 / 352,317 | 290,063 / 297,205 / 353,517 |
-| `finalizeFromTaira` inline, new `X`, first operation, n = 4 / 7 / 31 | 356,153 / 363,355 / 419,679 | 357,353 / 364,555 / 420,879 |
-| `finalizeFromTaira` inline, stored `X` (cheap path), n = 4 / 7 / 31 | 92,587 / 98,101 / 155,110 | 92,587 / 98,101 / 155,110 |
-| `applyControl` inline, n = 4 / 7 / 31 | 267,553 / 274,671 / 330,995 | 268,753 / 275,871 / 332,195 |
-| `voidExpired` inline, n = 4 / 7 / 31 | 274,739 / 281,881 / 338,205 | 275,939 / 283,081 / 339,405 |
+| `finalizeFromTaira` inline, new `X`, existing balance, n = 4 / 7 / 31 | 288,887 / 296,017 / 352,293 | 290,087 / 297,217 / 353,493 |
+| `finalizeFromTaira` inline, new `X`, first operation, n = 4 / 7 / 31 | 356,213 / 363,343 / 419,667 | 357,413 / 364,543 / 420,867 |
+| `finalizeFromTaira` inline, stored `X` (cheap path), n = 4 / 7 / 31 | 92,599 / 98,113 / 155,020 | 92,599 / 98,113 / 155,020 |
+| `applyControl` inline, n = 4 / 7 / 31 | 267,553 / 274,695 / 331,007 | 268,753 / 275,895 / 332,207 |
+| `voidExpired` inline, n = 4 / 7 / 31 | 274,717 / 281,847 / 338,159 | 275,917 / 283,047 / 339,359 |
 | `voidFrozen`, 1 nonce | 54,479 | 54,479 |
 | `voidFrozen`, 256 nonces in one / two bitmap words | 450,227 / 472,857 | 450,227 / 472,857 |
 | `transferToTaira`, 34-byte recipient, first / later burn of the sender | 68,608 / 51,520 | 68,608 / 51,520 |
 | `transferToTaira`, 1024-byte recipient, later burn | 75,791 | 75,791 |
-| deployment through `SCCP_EVM_DEPLOYER` | 3,826,018 | 3,826,018 |
+| deployment through `SCCP_EVM_DEPLOYER` | 3,927,431 | 3,927,431 |
 
 "First operation" also initializes the recipient's balance, the bitmap word
 and slot C. At n = 31, the EIP-7623 calldata floor sets the gas cost of both

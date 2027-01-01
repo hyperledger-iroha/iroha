@@ -25,13 +25,13 @@ fn default_soranet_handshake() -> ActualSoranetHandshake {
 }
 #[test]
 fn test_encryption() {
-    use iroha_crypto::encryption::{ChaCha20Poly1305, SymmetricEncryptor};
+    use iroha_crypto::encryption::{Aes256Gcm, SymmetricEncryptor};
     const TEST_KEY: [u8; 32] = [
         5, 87, 82, 183, 220, 57, 107, 49, 227, 4, 96, 231, 198, 88, 153, 11, 22, 65, 56, 45, 237,
         35, 231, 165, 122, 153, 14, 68, 13, 84, 5, 24,
     ];
     let encryptor =
-        SymmetricEncryptor::<ChaCha20Poly1305>::new_with_key(TEST_KEY).expect("valid key length");
+        SymmetricEncryptor::<Aes256Gcm>::new_with_key(TEST_KEY).expect("valid key length");
     let message = b"Some ciphertext";
     let aad = b"Iroha3 AAD";
     let ciphertext = encryptor

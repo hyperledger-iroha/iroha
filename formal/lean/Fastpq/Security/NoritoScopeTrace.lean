@@ -15,6 +15,8 @@ register sizes depend on Rust's target layout. -/
 -- Rust: crates/norito/src/core.rs::fn reserve_decode_sequence_storage<
 -- Rust: crates/norito/src/core.rs::fn visit_sequence_plan<
 -- Rust: crates/norito/src/core.rs::fn decode_vec_from_slice_serial<
+-- Rust: crates/norito/src/core.rs::fn decode_typed_sequence<
+-- Rust: crates/norito/src/core/scalar_sequence.rs::const fn select<
 -- Rust: crates/norito/src/core.rs::fn inspect_field_len(
 -- Rust: crates/norito/src/core.rs::fn decode_context_field_into(
 -- Rust: crates/norito/src/core.rs::struct SequenceSpan {

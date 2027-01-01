@@ -15,7 +15,7 @@ from .common import (
 from .destination import ControlProof, Deployment
 from .keccak import event_topic, keccak256
 from .merkle import control_leaf, control_leaf_preimage, control_leaf_ton_builders, tree_path
-from .payload import BSC, ETHEREUM, EXTERNAL, TAIRA, TON, TON_GLOBAL_IDS, TON_TESTNET, TON_TESTNET_KUSD, lane_bytes
+from .payload import BSC, ETHEREUM, EXTERNAL, SOLANA, TAIRA, TON, TON_GLOBAL_IDS, TON_TESTNET, TON_TESTNET_KUSD, lane_bytes
 from .scenario import CertificatePool, Scenario
 from .taira import Committee, TairaSim
 
@@ -89,6 +89,8 @@ def matrix() -> list[dict]:
     rows = []
     until = T0 + 10 * DAY
     for target in EXTERNAL:
+        if target is SOLANA:
+            continue  # its control leaves are in `solana_v1.json`
         for revision, nonce in ((1, 1), (7, (1 << 32) + 5)):
             for track, pp, fp in ((1, 1, 0), (1, 0, 0), (1, 1, until), (1, 0, until), (2, 0, until), (2, 1, until)):
                 tag = bytes([target.tag, revision & 0xFF, track, pp]) + nonce.to_bytes(8, "big")

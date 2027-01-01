@@ -67,8 +67,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Name,
-        reason: "The SCCP foundation recipe names its selected TON testnet light client module.",
-        literals: &[r"iroha.sccp.light_client.ton-testnet.v2"],
+        reason: "The SCCP foundation recipes name the light client modules that they select.",
+        literals: &[
+            r"iroha.sccp.light_client.solana-mainnet.v1",
+            r"iroha.sccp.light_client.ton-testnet.v2",
+        ],
     },
     OtherDomains {
         usage: Use::Record,
@@ -133,7 +136,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         usage: Use::Record,
         reason: "Immutable reference closure of the governed AXT receipt service",
         literals: &[
-            r"iroha:runtime:axt:source-receipts:v1:keyed-state-ordered-effects-ordinary-write",
+            r"iroha:runtime:axt:source-receipts:v1:keyed-state-ordered-effects-ordinary-write-expired-family-pruning",
         ],
     },
     OtherDomains {
@@ -1213,6 +1216,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha:fastpq:original-retirement:v1\0",
             r"iroha:fastpq:quantity-authorization:v1\0",
             r"iroha:fastpq:source-execution-entries:v1\0",
+            r"iroha:fastpq:source-inventory:public-transcript-range:v1\0",
             r"iroha:fastpq:source-inventory:public-transcripts:v1\0",
             r"iroha:fastpq:supply-authorization:v1",
             r"iroha:fastpq:unanchored-transfer-diagnostic:v1|",

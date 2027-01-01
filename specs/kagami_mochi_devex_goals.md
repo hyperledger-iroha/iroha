@@ -565,8 +565,16 @@ also keeps its standalone capture after releasing its gateway owner.
 Each runtime selection uses a bounded checkpoint-import scope across its three temporary custody
 readers. When the three readers join under one shared renderer, each initial interval inspector
 borrows that exact immutable profile for its entry and exit comparisons. The inspector reopens
-its child lock and checks the provider slot at both boundaries. The body parser still validates
-the full profile independently on entry and exit. The renderer checks the complete image before
+its child lock and checks the provider slot at both boundaries, including successful observations
+of an absent or pending dispatch. A pair of lock opens around only immutable shared image and
+slot comparisons shares one private directory scope. Ancestry is checked at entry and on every
+ordinary exit. Both opens check the original file identity. A directory change restored wholly
+between those ancestry checks may go unseen. Full profile reads keep separate directory scopes
+before and after each read. To select policy, the shared reader opens each provider role file
+afresh under its original private directory. It checks the directory ancestry before and after
+the read and again after decoding. The Ed25519 key must still match the role account. Signing,
+owned profiles and callers with active decode limits retain their independent reads.
+The body parser still validates the full profile independently on entry and exit. The renderer checks the complete image before
 opening the children and after joining them, including on ordinary refusal. A change restored
 entirely between observations can go unseen. Serial inspections keep their independent checks.
 An owned peer start or one bounded refresh of the same renderer can lend its import scope to

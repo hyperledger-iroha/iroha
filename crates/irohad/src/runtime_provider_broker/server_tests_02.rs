@@ -446,8 +446,7 @@ fn evidence_transparency_test_body()
 fn request_auth_catalog() -> IrohaRuntimeProviderBindingsV1 {
     IrohaRuntimeProviderBindingsV1::qualified_governance_request_auth_for_test(
         "server-test-chain",
-        IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator,
-        SERVER_TEST_IPFS_AUTH_HANDLE,
+        SERVER_TEST_HEAD_AUTH_HANDLE,
         7,
         TEST_POLICY_DIGEST,
         test_auth_public_key(),
@@ -1558,7 +1557,7 @@ fn server_test_backends() -> RuntimeProviderBrokerBackendsV1 {
         .with_governance_dag_signer(Arc::new(ServerTestGovernanceSigner))
 }
 fn request_auth_backends() -> RuntimeProviderBrokerBackendsV1 {
-    RuntimeProviderBrokerBackendsV1::new().with_governance_dag_ipfs_authenticator(Arc::new(
+    RuntimeProviderBrokerBackendsV1::new().with_governance_dag_head_authenticator(Arc::new(
         ServerTestGovernanceRequestAuthenticator::exact(),
     ))
 }
@@ -1575,17 +1574,15 @@ fn request_auth_server_test_state() -> BrokerServerStateV1 {
     prepare_test_server_state(&request_auth_catalog(), request_auth_backends())
         .expect("prepare exact request-auth broker state")
 }
-fn canonical_request_auth_test_request(
-    scope: node::GovernanceDagAuthenticationScope,
-) -> node::GovernanceDagCanonicalRequestV1 {
+fn canonical_request_auth_test_request() -> node::GovernanceDagCanonicalRequestV1 {
     node::GovernanceDagCanonicalRequestV1::try_new(
-        scope,
-        "POST",
-        "https://kubo.example/api/v0/dag/put?pin=true",
+        node::GovernanceDagAuthenticationScope::SignedHead,
+        "PUT",
+        "https://governance-ingress.invalid/head",
         vec![
             node::GovernanceDagCanonicalRequestHeaderV1::try_new(
                 "content-type",
-                "application/vnd.ipld.car",
+                "application/vnd.iroha.norito",
             )
             .expect("canonical request-auth header"),
         ],
@@ -2347,13 +2344,8 @@ fn observation(binding: &ProviderBindingWireV1) -> ProviderObservationWireV1 {
         } else {
             None
         };
-    let governance_request_ingress_qualification = matches!(
-        binding.slot,
-        slot if slot
-            == IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator.wire_id()
-            || slot
-                == IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator.wire_id()
-    )
+    let governance_request_ingress_qualification = (binding.slot
+        == IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator.wire_id())
     .then(|| {
         let qualification = node::GovernanceDagRequestIngressQualificationV1::try_new(
             qualification_from_binding(binding).expect("test request-auth provider qualification"),

@@ -14,6 +14,21 @@ spec in `specs/taikai_segment_envelope.md` and the evidence template in
 `fixtures/documentation/taikai_anchor_lineage_packet.md` by focusing on the operational
 signals exported by Torii and the SoraFS orchestrator.
 
+## What the spool keeps, and for how long
+
+An anchor is optional (`torii.da_ingest.taikai_anchor`). Torii deletes the evidence of a
+fragment after its retention, one hour by default:
+
+- Without an anchor, the files named below disappear with the fragment.
+- With an anchor, the evidence of a fragment stays until the anchor has acknowledged the
+  fragment and the routing manifest of its window. An anchor that does not answer therefore
+  fills the storage budget, and Torii then refuses media with HTTP 507.
+- A stream without fragments for a day is retired with its routing history.
+
+The alert `TaikaiCustodyNearlyFull` in `dashboards/alerts/taikai_viewer_rules.yml` fires at 80
+percent of a budget. Copy evidence that you need for longer. The
+[storage rules](taikai_ingest_plan.md#storage-and-retirement) have the details.
+
 ## Quickstart (Sev 1 / Sev 2)
 
 1. **Capture the active spool artefacts.** Copy the most recent
@@ -89,8 +104,8 @@ retrieval uses the normal bounded multi-provider SoraFS fetch path.
 - Treat `taikai-anchor-<slug>.ok.invalid-<blake3>` as evidence of a rejected
   legacy or invalid acknowledgement. Torii quarantines these markers without
   retiring the source upload, then continues processing other batch items.
-- If overlap or stale digests are detected, block further ingest for that
-  alias and open an SN13-C incident.
+- Torii refuses overlapping windows and stale digests by itself. If the files show one,
+  they were changed outside Torii. Copy the spool before anything else.
 
 ### 2. Query Prometheus for ingest health
 
@@ -143,8 +158,7 @@ retrieval uses the normal bounded multi-provider SoraFS fetch path.
 ### 4. Confirm alert and dashboard wiring
 
 - Make sure Alertmanager targets exist for every rule defined in
-  `dashboards/alerts/taikai_viewer_rules.yml`. Missing receivers block SN13-C
-  promotion.
+  `dashboards/alerts/taikai_viewer_rules.yml`.
 - When testing new clusters, run `test_sorafs_fetch_alerts.sh` and the Taikai
   viewer smoke harness to trigger synthetic drift/error spikes. Verify alerts
   fire and auto-close once the condition clears.

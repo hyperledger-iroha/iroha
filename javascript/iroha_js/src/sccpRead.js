@@ -17,6 +17,7 @@ const EXTERNAL_NETWORKS = Object.freeze({
   "ton-mainnet": "ton_mainnet",
   "ton-testnet": "ton_testnet",
   "ton-testnet-kusd": "ton_testnet_kusd",
+  "solana-mainnet": "solana_mainnet",
 });
 const ROUTE_IDS = Object.freeze({
   ethereum_mainnet: "taira_eth_xor",
@@ -24,9 +25,12 @@ const ROUTE_IDS = Object.freeze({
   ton_mainnet: "taira_ton_xor",
   ton_testnet: "taira_ton_testnet_xor",
   ton_testnet_kusd: "taira_ton_testnet_kusd",
+  solana_mainnet: "taira_sol_xor",
 });
 // Networks with a light client of their own; ton_testnet verifies ton_testnet_kusd.
-const SOURCE_CHAINS = Object.freeze(["ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet"]);
+const SOURCE_CHAINS = Object.freeze([
+  "ethereum_mainnet", "bsc_mainnet", "ton_mainnet", "ton_testnet", "solana_mainnet",
+]);
 
 function fail(context, expected) {
   throw new TypeError(`${context} must be ${expected}`);
@@ -203,7 +207,10 @@ const tonCode = fields({ hash, depth: u16 });
 const deployment = tagged("family", "deployment", {
   evm: fields({ address: hex(20), runtime_code_hash: hash }),
   ton: fields({ master_account: hash, minter_code: tonCode, wallet_code: tonCode, bucket_code: tonCode }),
+  solana: fields({ program: hash, route: hash, program_hash: hash }),
 });
+const deploymentFamily = (name) =>
+  name.startsWith("ton_") ? "ton" : name === "solana_mainnet" ? "solana" : "evm";
 const revision = fields({
   revision: u32, deployment, destination_word: hash,
   initial_committee: fields({ generation: u64, committee_root: hash, start_height: u64, until_ms: u64 }),
@@ -251,7 +258,7 @@ export function normalizeSccpRegistryV1(value) {
   for (const entry of value) {
     if (entry.route_id !== ROUTE_IDS[entry.network.network]) fail(`${context}.route_id`, "the current network route id");
     for (const item of Object.values(entry.revisions)) {
-      const family = ["ton_mainnet", "ton_testnet", "ton_testnet_kusd"].includes(entry.network.network) ? "ton" : "evm";
+      const family = deploymentFamily(entry.network.network);
       if (item.deployment.family !== family) fail(`${context}.deployment.family`, "the network's deployment family");
     }
   }

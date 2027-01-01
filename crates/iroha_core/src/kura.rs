@@ -6,6 +6,7 @@ mod block_hash_range;
 #[cfg(any(test, feature = "iroha-core-tests"))]
 mod certificate_corruption_test_support;
 pub(crate) mod checkpoint_prefix;
+mod early_body;
 mod fastpq_artifact_store;
 pub(crate) mod history_checkpoints;
 mod journal_scan;
@@ -14,6 +15,7 @@ mod lane_storage;
 mod membership_storage;
 #[cfg(windows)]
 mod native_sidecar_transaction;
+pub(crate) mod retained_result;
 mod runtime_boundary;
 mod sidecar_index_extents;
 #[cfg(any(test, feature = "iroha-core-tests"))]
@@ -164,6 +166,8 @@ include!("kura/windows_evidence.rs");
 std::thread_local! {
     pub(crate) static INDEX_TREE_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static INDEX_STRUCTURE_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Complete canonical writes from the installed result on this thread.
+    static APPEND_RESULT_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static APPEND_FRAME_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Run once after the reader has released the resident chain and before it consults storage.
     static AFTER_BLOCK_READ_SNAPSHOT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
@@ -337,6 +341,8 @@ pub struct Kura {
     transaction_entrypoint_index: ResidentMutex<TransactionEntrypointIndex>,
     /// Strict decoder inputs for recurring parent reads. This never authenticates a slot.
     pub(crate) parent_frames: iroha_data_model::sumeragi_finality::ParentWireCache,
+    /// The helper that writes a large executed body before its certificate.
+    early_bodies: early_body::EarlyBodies,
     /// Authenticated native identities of checkpoint heights for off-chain
     /// history reads; node-local and never consensus authority.
     history_checkpoints: history_checkpoints::HistoryCheckpoints,
@@ -413,6 +419,12 @@ pub struct Kura {
     /// Number of most recent non-genesis blocks stored in memory.
     /// The genesis block is always retained for metrics and replay.
     blocks_in_memory: NonZeroUsize,
+    /// Charges and byte limit of the decoded bodies in `block_data`.
+    resident_charges: Mutex<ResidentBodyCharges>,
+    /// Evicted bodies on their way to the storage thread.
+    retired_bodies: Mutex<RetiredBodies>,
+    /// Certificates of recent appends, for metadata reads after their bodies left.
+    certified_heights: Mutex<CertifiedHeights>,
     fastpq_artifact_policy: iroha_config::parameters::actual::KuraFastpqArtifactPolicy,
     /// Optional telemetry sink for storage and durable finality reporting.
     telemetry: OnceLock<StateTelemetry>,
@@ -498,6 +510,8 @@ mod resident_inventory;
 use resident_inventory::{AssociationCount, ResidentMutex};
 include!("kura/canonical_cache_and_outbox.rs");
 include!("kura/resident_inventory_owners.rs");
+include!("kura/resident_body_limit.rs");
+include!("kura/certified_heights.rs");
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum BlockNotify {
     NewBlock,
@@ -511,6 +525,18 @@ impl Kura {
     /// Retain the original configured pool through membership restore, replay, and edits.
     pub(crate) fn transaction_history_budget(&self) -> iroha_allocation::AllocationBudget {
         self.transaction_history_budget.clone()
+    }
+    /// Give a test chain the transaction-history allowance that a node takes from
+    /// `kura.transaction_history_bytes`. The blank test Kura has the default.
+    #[cfg(any(test, feature = "iroha-core-tests"))]
+    pub fn set_transaction_history_bytes_for_testing(&self, bytes: NonZeroUsize) {
+        self.transaction_history_budget.set_limit_bytes(bytes.get());
+    }
+    /// Reserved and allowed bytes of the transaction history.
+    #[cfg(any(test, feature = "iroha-core-tests"))]
+    pub fn transaction_history_usage_for_testing(&self) -> (usize, usize) {
+        let budget = &self.transaction_history_budget;
+        (budget.reserved_bytes(), budget.limit_bytes())
     }
     /// Snapshot a resident candidate without loading or trusting it. The parent
     /// reader still acquires the current frame independently and checks every byte.
@@ -650,6 +676,12 @@ impl Kura {
             .entrypoint_hashes
             .reserve_exact(block.network_entrypoint_count());
         let mut carrier_hash = None;
+        // These keys stay in this height's sets until the entire carrier is
+        // removed. Equal adjacent keys cannot add a membership or a charge.
+        // AccountId derives Eq and Ord over the same fixed commitment bytes.
+        let mut last_authority = None;
+        let mut last_timestamp = None;
+        let mut last_status = None;
         let unmetered = norito::core::unmetered_encode_root();
         for (input_index, entrypoint) in block.network_entrypoints().enumerate() {
             let input_index = u32::try_from(input_index).expect("validated Network index range");
@@ -666,6 +698,7 @@ impl Kura {
                 index.nested_associations.inserted(true); // inventory key
             }
             if let Some(authority) = entrypoint.authority_opt()
+                && (!unmetered || last_authority.replace(authority) != Some(authority))
                 && inventory.authorities.insert(authority.clone())
             {
                 index.nested_associations.inserted(true);
@@ -677,6 +710,7 @@ impl Kura {
                 index.nested_associations.inserted(inserted);
             }
             if let Some(timestamp_ms) = entrypoint.creation_time_ms()
+                && (!unmetered || last_timestamp.replace(timestamp_ms) != Some(timestamp_ms))
                 && inventory.timestamps_ms.insert(timestamp_ms)
             {
                 index.nested_associations.inserted(true);
@@ -688,7 +722,9 @@ impl Kura {
                 index.nested_associations.inserted(inserted);
             }
             let status = output.result().is_ok();
-            if inventory.result_statuses.insert(status) {
+            if (!unmetered || last_status.replace(status) != Some(status))
+                && inventory.result_statuses.insert(status)
+            {
                 index.nested_associations.inserted(true);
                 let inserted = index
                     .heights_by_result_status
@@ -1441,6 +1477,16 @@ impl Kura {
                     configured_store_dir.clone(),
                 )
             })?;
+        let resident_block_bytes = config.resident_block_bytes.get();
+        if resident_block_bytes == 0 || usize::try_from(resident_block_bytes).is_err() {
+            return Err(Error::IO(
+                std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "kura.resident_block_bytes must be nonzero and representable as usize",
+                ),
+                configured_store_dir,
+            ));
+        }
         let membership_storage = membership_storage::MembershipStorage::new(
             config.membership_storage,
         )
@@ -1681,6 +1727,7 @@ impl Kura {
                 &resource_inventory,
             ),
             parent_frames: Default::default(),
+            early_bodies: Default::default(),
             history_checkpoints: history_checkpoints::HistoryCheckpoints::new(
                 config.history_checkpoint_cache_capacity.get(),
             ),
@@ -1733,6 +1780,9 @@ impl Kura {
             disk_usage_total_initialized: AtomicBool::new(false),
             disk_usage_total_last_refresh: AtomicU64::new(0),
             blocks_in_memory,
+            resident_charges: Mutex::new(ResidentBodyCharges::new(resident_block_bytes)),
+            retired_bodies: Mutex::new(RetiredBodies::default()),
+            certified_heights: Mutex::new(CertifiedHeights::default()),
             fastpq_artifact_policy: config.fastpq_artifacts,
             native_context_archive_max_bytes: config.native_context_archive_max_bytes,
             telemetry: OnceLock::new(),
@@ -1916,6 +1966,7 @@ impl Kura {
                 &resource_inventory,
             ),
             parent_frames: Default::default(),
+            early_bodies: Default::default(),
             history_checkpoints: history_checkpoints::HistoryCheckpoints::default(),
             retained_attestation: crate::sumeragi::finality::RetainedAttestation::default(),
             block_notify_tx,
@@ -1959,6 +2010,11 @@ impl Kura {
             disk_usage_total_initialized: AtomicBool::new(true),
             disk_usage_total_last_refresh: AtomicU64::new(0),
             blocks_in_memory,
+            resident_charges: Mutex::new(ResidentBodyCharges::new(
+                iroha_config::parameters::defaults::kura::RESIDENT_BLOCK_BYTES.get(),
+            )),
+            retired_bodies: Mutex::new(RetiredBodies::default()),
+            certified_heights: Mutex::new(CertifiedHeights::default()),
             fastpq_artifact_policy:
                 iroha_config::parameters::defaults::kura::FASTPQ_ARTIFACT_POLICY,
             native_context_archive_max_bytes:
@@ -5269,6 +5325,7 @@ impl Kura {
             .lock()
             .take()
             .expect("Kura writer thread already started");
+        let _frees_retired_bodies = FreesRetiredBodies::start(kura);
         let mut should_exit = false;
         loop {
             if shutdown_signal.is_sent() {
@@ -5296,6 +5353,9 @@ impl Kura {
                 drop(prune_guard);
             }
             if should_exit {
+                if let Err(error) = kura.abandon_early_body() {
+                    warn!(?error, "could not remove an unused block body on shutdown");
+                }
                 let _prune_guard = kura.prune_lock.lock();
                 if kura.prune_recovery_is_required() {
                     error!("Kura writer stopped because canonical prune recovery requires restart");
@@ -5313,6 +5373,7 @@ impl Kura {
                 info!("Kura has flushed sidecars and pending fsync state and is shutting down.");
                 return;
             }
+            kura.free_retired_bodies();
             let wait_for_fsync = {
                 let guard = kura.block_store.lock();
                 guard.next_fsync_wait()
@@ -5568,33 +5629,50 @@ impl Kura {
         lower_bound: Option<u64>,
         upper_bound: Option<u64>,
     ) -> Option<BTreeSet<NonZeroUsize>> {
+        let mut heights = None;
+        self.narrow_block_heights_by_transaction_timestamp_range(
+            &mut heights,
+            lower_bound,
+            upper_bound,
+        )?;
+        heights
+    }
+
+    /// Intersect with the inclusive transaction timestamp range. An unavailable
+    /// index returns `None` without changing the selection, even for zero candidates.
+    pub(crate) fn narrow_block_heights_by_transaction_timestamp_range(
+        &self,
+        candidates: &mut Option<BTreeSet<NonZeroUsize>>,
+        lower_bound: Option<u64>,
+        upper_bound: Option<u64>,
+    ) -> Option<()> {
         if self.prune_recovery_is_required()
             || self.canonical_storage_poisoned.load(Ordering::Acquire)
         {
             return None;
         }
+        // Contradictory bounds need no index, even during a partial rebuild.
         if let (Some(lower), Some(upper)) = (lower_bound, upper_bound)
             && lower > upper
         {
-            return Some(BTreeSet::new());
+            *candidates = Some(BTreeSet::new());
+            return Some(());
         }
         let index = self.transaction_entrypoint_index.lock();
         if self.prune_recovery_is_required() {
             return None;
         }
-        let heights = index.complete.then(|| {
+        let read = index.complete.then(|| {
             let lower = lower_bound.map_or(Bound::Unbounded, Bound::Included);
             let upper = upper_bound.map_or(Bound::Unbounded, Bound::Included);
-            index
-                .heights_by_timestamp_ms
-                .range((lower, upper))
-                .flat_map(|(_, heights)| heights.iter().copied())
-                .collect()
+            IndexedCandidates::read_timestamp_range(candidates.as_ref(), &index, (lower, upper))
         });
         if self.prune_recovery_is_required() {
             return None;
         }
-        heights
+        drop(index);
+        read?.intersect(candidates);
+        Some(())
     }
     /// Resolve block heights containing committed transactions with the given result status.
     ///
@@ -5635,9 +5713,21 @@ impl Kura {
         candidates: &mut Option<BTreeSet<NonZeroUsize>>,
         authority: &AccountId,
     ) {
-        self.narrow_block_heights_by_index_entry(candidates, |index| {
-            index.heights_by_authority.get(authority)
-        });
+        let _ = self.narrow_block_heights_by_transaction_authorities(
+            candidates,
+            std::slice::from_ref(authority),
+        );
+    }
+    /// Intersect with the union of authority entries. A failed lookup invalidates
+    /// the list plan, leaving `candidates` unchanged.
+    pub(crate) fn narrow_block_heights_by_transaction_authorities(
+        &self,
+        candidates: &mut Option<BTreeSet<NonZeroUsize>>,
+        authorities: &[AccountId],
+    ) -> Option<()> {
+        self.narrow_block_heights_by_index_entries(candidates, authorities, |index| {
+            &index.heights_by_authority
+        })
     }
     /// Narrow `candidates` to the block heights that hold a transaction with result `is_ok`.
     ///
@@ -5650,49 +5740,58 @@ impl Kura {
         candidates: &mut Option<BTreeSet<NonZeroUsize>>,
         is_ok: bool,
     ) {
-        self.narrow_block_heights_by_index_entry(candidates, |index| {
-            index.heights_by_result_status.get(&is_ok)
-        });
+        let _ = self.narrow_block_heights_by_transaction_result_statuses(candidates, &[is_ok]);
     }
-    // The index is locked once for one entry and checked as the height lookups check it.
-    // `candidates` change only after the last check, so an index that stops answering
-    // during the read leaves them as they were.
-    //
-    // TODO: a plan still copies a whole index entry when it has no smaller candidate set
-    // yet (a single authority or result filter) and for every value of a list filter, and
-    // the entrypoint and timestamp lookups always copy. Ending those copies needs entries
-    // that a reader can keep without this lock (shared snapshots that the index replaces
-    // on insert and remove) and a transaction walk in `smartcontracts/isi/tx.rs` that
-    // iterates the smallest entry and asks the others for membership.
-    fn narrow_block_heights_by_index_entry(
+    /// Intersect with the union of result entries. A failed lookup invalidates
+    /// the list plan, leaving `candidates` unchanged.
+    pub(crate) fn narrow_block_heights_by_transaction_result_statuses(
         &self,
         candidates: &mut Option<BTreeSet<NonZeroUsize>>,
-        entry: impl FnOnce(&TransactionEntrypointIndex) -> Option<&BTreeSet<NonZeroUsize>>,
-    ) {
-        if self.prune_recovery_is_required()
-            || self.canonical_storage_poisoned.load(Ordering::Acquire)
-        {
-            return;
-        }
-        let index = self.transaction_entrypoint_index.lock();
-        if self.prune_recovery_is_required() || !index.complete {
-            return;
-        }
-        let read = IndexedCandidates::read(candidates.as_ref(), entry(&index));
-        if self.prune_recovery_is_required() {
-            return;
-        }
-        drop(index);
-        match read {
-            IndexedCandidates::Narrowed(narrowed) => *candidates = Some(narrowed),
-            IndexedCandidates::Copied(copy) => {
-                if let Some(candidates) = candidates {
-                    candidates.retain(|height| copy.contains(height));
-                } else {
-                    *candidates = Some(copy);
-                }
+        statuses: &[bool],
+    ) -> Option<()> {
+        self.narrow_block_heights_by_index_entries(candidates, statuses, |index| {
+            &index.heights_by_result_status
+        })
+    }
+    // Keep one lock and one set of availability checks per key, even after a full
+    // match. Combine the answers outside the lock and publish only after all reads.
+    // TODO: plans without a selective prior filter still copy whole entries. Avoiding
+    // these copies requires shared snapshots and a walk over the smallest entry.
+    fn narrow_block_heights_by_index_entries<K: Ord>(
+        &self,
+        candidates: &mut Option<BTreeSet<NonZeroUsize>>,
+        keys: &[K],
+        entries: impl Fn(&TransactionEntrypointIndex) -> &BTreeMap<K, BTreeSet<NonZeroUsize>>,
+    ) -> Option<()> {
+        let Some((first, rest)) = keys.split_first() else {
+            return Some(());
+        };
+        let read = |key: &K| {
+            if self.prune_recovery_is_required()
+                || self.canonical_storage_poisoned.load(Ordering::Acquire)
+            {
+                return None;
             }
+            let index = self.transaction_entrypoint_index.lock();
+            if self.prune_recovery_is_required() || !index.complete {
+                return None;
+            }
+            let read = IndexedCandidates::read(candidates.as_ref(), entries(&index).get(key));
+            if self.prune_recovery_is_required() {
+                return None;
+            }
+            Some(read)
+        };
+        let mut result = read(first)?;
+        if !rest.is_empty() {
+            let mut union = result.into_heights();
+            for key in rest {
+                union.extend(read(key)?.into_heights());
+            }
+            result = IndexedCandidates::Copied(union);
         }
+        result.intersect(candidates);
+        Some(())
     }
 
     /// Return a bounded chronological page of exact-schema Kaigi signal locators.
@@ -6448,12 +6547,11 @@ impl Kura {
     }
     fn block_required_bytes(
         block: &SignedBlock,
-        proposal: Option<&mut AppendProposal<'_>>,
+        mut proposal: Option<&mut AppendProposal<'_>>,
     ) -> Result<u64> {
-        let compared = proposal.as_ref().map(|p| p.compared);
-        let reusable = compared.is_some_and(|p| p.covers_stored_wire(block));
-        let wire = block.canonical_wire_with_proposal(compared)?;
-        let frame_len = u64::try_from(wire.as_framed().len())?;
+        let reusable = proposal.as_ref().is_some_and(|p| p.covers(block));
+        let wire = AppendProposal::encode(proposal.as_deref_mut(), block)?;
+        let frame_len = wire.frame_len();
         if let Some(proposal) = proposal {
             proposal.budgeted = reusable.then_some(wire);
         }
@@ -6904,7 +7002,8 @@ impl Kura {
             let last = block_store.read_block_index(persisted as u64 - 1)?;
             last.start.saturating_add(last.length)
         };
-        let data_file_len = block_store.data_file_len()?;
+        // An early body waits for its append, which counts the whole frame itself.
+        let data_file_len = block_store.published_data_len()?;
         let index_file_len = block_store.index_file_len()?;
         let hashes_file_len = block_store.hashes_file_len()?;
         let indexed_index_len = persisted_u64.saturating_mul(BlockIndex::SIZE);
@@ -6926,20 +7025,28 @@ impl Kura {
     fn check_storage_budget(
         &self,
         block: &SignedBlock,
-        proposal: Option<&mut AppendProposal<'_>>,
+        mut proposal: Option<&mut AppendProposal<'_>>,
     ) -> Result<()> {
         if self.max_disk_usage_bytes == 0 || self.store_root.as_os_str().is_empty() {
             return Ok(());
         }
         // Keep the optional handoff local until all quota checks succeed.
-        let mut measured = proposal.as_ref().map(|p| AppendProposal {
+        let mut measured = proposal.as_mut().map(|p| AppendProposal {
             compared: p.compared,
+            result: p.result.take(),
+            opening: p.opening,
             budgeted: None,
         });
         self.ensure_disk_usage_initialized()?;
         let (persisted_count, unindexed_bytes) = self.persisted_count_and_unindexed_bytes()?;
         let pending = self.pending_block_bytes(persisted_count, unindexed_bytes)?;
-        let used = self.kura_total_disk_usage_bytes()?;
+        // The requirement below counts the frame of an early body again. The writer lock keeps
+        // another execution of this height from adding bytes between the two readings.
+        let used = {
+            let _writer = self.lock_block_store_for_write();
+            self.kura_total_disk_usage_bytes()?
+                .saturating_sub(self.early_tail_bytes()?)
+        };
         let required = [
             pending,
             self.membership_storage.pending_bytes(),
@@ -6975,6 +7082,8 @@ impl Kura {
         }
         if let (Some(proposal), Some(measured)) = (proposal, measured) {
             proposal.budgeted = measured.budgeted;
+            // Kept only behind an early body, in case the journal needs the whole frame.
+            proposal.result = measured.result;
         }
         Ok(())
     }
@@ -7342,14 +7451,18 @@ impl Kura {
         }
         Ok(true)
     }
-    // Drop cached blocks that are already persisted and outside the retention window.
-    // Keep the genesis block plus the most recent `blocks_in_memory` persisted blocks.
+    // Take the cached blocks that are already persisted and outside the retention window.
+    // Keep the genesis block plus the most recent `blocks_in_memory` persisted blocks, or
+    // fewer once `charges` exceeds its byte limit. The caller frees what moves to `evicted`
+    // after it has released its locks.
     fn drop_persisted_blocks(
         block_data: &mut BlockData,
         persisted_count: usize,
         blocks_in_memory: usize,
+        charges: &mut ResidentBodyCharges,
+        evicted: &mut Vec<iroha_data_model::block::SharedSignedBlock>,
     ) {
-        let drop_before = persisted_count.saturating_sub(blocks_in_memory);
+        let drop_before = charges.advance(persisted_count, blocks_in_memory);
         let limit = drop_before.min(block_data.len());
         if limit <= 1 {
             return;
@@ -7362,16 +7475,18 @@ impl Kura {
             // evicts only what just left the window instead of rescanning the chain.
             BlockData::Dense(entries) => {
                 for entry in entries[1..limit].iter_mut().rev() {
-                    if entry.1.take().is_none() {
+                    let Some(body) = entry.1.take() else {
                         break;
-                    }
+                    };
+                    evicted.push(body);
                 }
             }
             BlockData::Deferred { entries, .. } => {
                 for (_, entry) in entries.range_mut(1..limit).rev() {
-                    if entry.1.take().is_none() {
+                    let Some(body) = entry.1.take() else {
                         break;
-                    }
+                    };
+                    evicted.push(body);
                 }
             }
         }
@@ -8121,6 +8236,10 @@ impl BlockStore {
             checkpoint_prefix: None,
             commit_marker_count: 0,
             commit_marker_pending: None,
+            early_body: None,
+            #[cfg(any(test, feature = "iroha-core-tests"))]
+            early_bodies_finished: 0,
+            journal_sync_failed: false,
             deferred_da_recovery_fault: None,
             #[cfg(test)]
             fail_next_da_rewrite_before_marker: AtomicBool::new(false),
@@ -8132,6 +8251,10 @@ impl BlockStore {
             crash_next_da_rewrite_before_marker: AtomicBool::new(false),
             #[cfg(test)]
             crash_next_da_rewrite_after_marker: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_next_journal_sync: None,
+            #[cfg(test)]
+            fail_next_early_write: false,
             #[cfg(test)]
             fail_next_commit_marker_write: AtomicBool::new(false),
             #[cfg(test)]
@@ -9259,6 +9382,7 @@ impl BlockStore {
         Ok(image)
     }
     fn durable_marker_before_rewrite(&mut self) -> Result<BlockStoreCommitMarker> {
+        self.ensure_journal_syncs_succeeded()?;
         self.flush_pending_fsync(true)?;
         self.read_commit_marker()?.ok_or_else(|| {
             self.invalid_da_block_rewrite_stage("durable commit marker is unavailable")
@@ -9816,6 +9940,7 @@ impl BlockStore {
         if path.as_os_str().is_empty() {
             return Ok(());
         }
+        self.ensure_journal_syncs_succeeded()?;
         #[cfg(test)]
         if self
             .fail_next_commit_marker_write_and_readback
@@ -10221,6 +10346,7 @@ impl BlockStore {
     /// before EOF. Their maximum end therefore equals EOF even for nonmonotone
     /// offsets. The clean path can omit the pre-truncation audit and extent scan.
     fn prepare_strict_journals(&mut self, require_existing_files: bool) -> Result<()> {
+        self.ensure_journal_syncs_succeeded()?;
         Kura::reject_retired_snapshot_tail(&self.path_to_blockchain)?;
         self.drop_cached_handles();
         let marker = self.read_commit_marker()?;
@@ -10253,6 +10379,7 @@ impl BlockStore {
         if self.path_to_blockchain.as_os_str().is_empty() {
             return Ok(());
         }
+        self.ensure_journal_syncs_succeeded()?;
         Kura::reject_retired_snapshot_tail(&self.path_to_blockchain)?;
         let index_len = self
             .ensure_index_file()?
@@ -10340,6 +10467,7 @@ impl BlockStore {
         self.data_file = None;
         self.index_file = None;
         self.hashes_file = None;
+        self.early_body = None;
         self.invalidate_data_mmap();
     }
     fn next_fsync_wait(&self) -> Option<Duration> {
@@ -10367,13 +10495,39 @@ impl BlockStore {
         if !self.fsync.is_due(now, force) {
             return Ok(());
         }
-        // Sync index last so the commit marker only advances after data/hashes/index. A pending
-        // marker makes them durable with its own final sync; without one they sync by themselves.
+        if let Err(error) = self.sync_journals() {
+            // The kernel may drop the pages of a failed sync and report the next one as
+            // successful. No later flush or append of this store may commit those bytes.
+            self.commit_marker_pending = None;
+            self.fsync.clear();
+            self.journal_sync_failed = true;
+            return Err(Self::unknown_da_rewrite_state(
+                "a sync of the canonical block journals failed",
+                &error,
+            ));
+        }
+        self.commit_pending_marker()?;
+        self.fsync.clear();
+        Ok(())
+    }
+    /// Sync the journals, the index last, so that the commit marker only advances after
+    /// data, hashes and index. A pending marker makes them durable with its own final sync;
+    /// without one they sync by themselves.
+    fn sync_journals(&mut self) -> Result<()> {
         self.sync_target(FsyncTarget::Data, Self::ensure_data_file)?;
         self.sync_target(FsyncTarget::Hashes, Self::ensure_hashes_file)?;
         self.sync_target(FsyncTarget::Index, Self::ensure_index_file)?;
-        self.commit_pending_marker()?;
-        self.fsync.clear();
+        Ok(())
+    }
+    /// Refuse every publication after a failed journal sync; see `journal_sync_failed`.
+    fn ensure_journal_syncs_succeeded(&self) -> Result<()> {
+        if self.journal_sync_failed {
+            return Err(Error::DaBlockRewriteCommitStateUnknown {
+                detail: "a sync of the canonical block journals failed; their durable state is \
+                         unknown until the store is opened again"
+                    .to_owned(),
+            });
+        }
         Ok(())
     }
     fn commit_pending_marker(&mut self) -> Result<()> {
@@ -10467,7 +10621,18 @@ impl BlockStore {
     ) -> Result<()> {
         let start = Instant::now();
         let marker_follows = self.commit_marker_pending.is_some();
+        #[cfg(test)]
+        let refused = self
+            .fail_next_journal_sync
+            .take_if(|refused| *refused == target)
+            .is_some();
         let result = open(self)?.try_io(|inner| {
+            #[cfg(test)]
+            if refused {
+                return Err(std::io::Error::other(
+                    "injected canonical journal sync failure",
+                ));
+            }
             if marker_follows {
                 order_before_marker(inner)
             } else {
@@ -10511,8 +10676,9 @@ impl BlockStore {
             }
         }
     }
-    /// Return the length of the data file, with a mapping that covers a read ending at
-    /// `end` whenever the file does and the platform grants one.
+    /// Return the readable length of the data file, with a mapping that covers a read ending
+    /// at `end` whenever the file does and the platform grants one. An early body is not
+    /// readable and never mapped, so writing it leaves every kept mapping valid.
     ///
     /// A mapping is kept while the file is at least as long as the mapping and the read
     /// ends inside it. Every writer that changes or cuts bytes below the mapped length
@@ -10521,7 +10687,7 @@ impl BlockStore {
     /// is not an error: the caller then reads the requested range from the file.
     fn ensure_data_mmap(&mut self, end: u64) -> Result<u64> {
         self.ensure_data_file_present()?;
-        let len = self.data_file_len()?;
+        let len = self.published_data_len()?;
         if len == 0 {
             self.invalidate_data_mmap();
             return Ok(len);
@@ -10967,6 +11133,7 @@ impl BlockStore {
         if self.path_to_blockchain.as_os_str().is_empty() {
             return Ok(());
         }
+        self.early_body = None;
         if count == 0 {
             self.invalidate_data_mmap();
             let data_file = self.ensure_data_file()?;
@@ -11101,6 +11268,7 @@ impl BlockStore {
         block_data: &[u8],
     ) -> Result<()> {
         self.invalidate_data_mmap();
+        self.early_body = None;
         let data_file = self.ensure_data_file()?;
         let end = start_location_in_data_file + block_data.len() as u64;
         let current_len = data_file.try_io(|file| file.metadata().map(|meta| meta.len()))?;
@@ -11389,6 +11557,45 @@ impl BlockStore {
         result
     }
 
+    /// Offset where the frame at this zero-based height begins, after the last inline body.
+    fn append_start(&mut self, start_height: u64) -> Result<u64> {
+        if start_height == 0 {
+            return Ok(0);
+        }
+        let mut idx = start_height.saturating_sub(1);
+        loop {
+            let entry = self.read_block_index(idx)?;
+            if !entry.is_evicted() && !self.valid_checkpoint_omission(idx + 1, &entry) {
+                return entry
+                    .start
+                    .checked_add(entry.length)
+                    .ok_or(Error::CorruptedBlockRange {
+                        start: entry.start,
+                        length: entry.length,
+                        data_len: entry.start,
+                    });
+            }
+            if idx == 0 {
+                return Ok(0);
+            }
+            idx = idx.saturating_sub(1);
+        }
+    }
+
+    /// Whether an append moves this body to a DA sidecar because the inline journals would
+    /// pass the disk limit.
+    fn append_evicts(
+        start: u64,
+        len: u64,
+        block_count_after: u64,
+        max_disk_usage_bytes: u64,
+    ) -> bool {
+        let metadata_bytes =
+            block_count_after.saturating_mul(BlockIndex::SIZE + SIZE_OF_BLOCK_HASH);
+        let projected_inline_bytes = start.saturating_add(len).saturating_add(metadata_bytes);
+        max_disk_usage_bytes > 0 && projected_inline_bytes > max_disk_usage_bytes
+    }
+
     #[allow(clippy::too_many_lines)]
     fn append_block_batch_at<B: core::ops::Deref<Target = SignedBlock>>(
         &mut self,
@@ -11400,33 +11607,14 @@ impl BlockStore {
         if blocks.is_empty() {
             return Ok(());
         }
+        self.ensure_journal_syncs_succeeded()?;
         self.recover_canonical_storage_stages()?;
         debug!(
             start_height,
             batch_len = blocks.len(),
             "append_block_batch start"
         );
-        let start_location_in_data_file = if start_height == 0 {
-            0
-        } else {
-            let mut idx = start_height.saturating_sub(1);
-            loop {
-                let entry = self.read_block_index(idx)?;
-                if !entry.is_evicted() && !self.valid_checkpoint_omission(idx + 1, &entry) {
-                    break entry.start.checked_add(entry.length).ok_or(
-                        Error::CorruptedBlockRange {
-                            start: entry.start,
-                            length: entry.length,
-                            data_len: entry.start,
-                        },
-                    )?;
-                }
-                if idx == 0 {
-                    break 0;
-                }
-                idx = idx.saturating_sub(1);
-            }
-        };
+        let start_location_in_data_file = self.append_start(start_height)?;
         debug!(
             start_height,
             start_location_in_data_file, "append_block_batch computed start location"
@@ -11435,6 +11623,8 @@ impl BlockStore {
         let mut lengths = Vec::with_capacity(blocks.len());
         let mut offsets = Vec::with_capacity(blocks.len());
         let mut hashes = Vec::with_capacity(blocks.len());
+        // The two ends of a frame whose body these journals already hold.
+        let mut early_rest = None;
         for (idx, block) in blocks.iter().enumerate() {
             debug!(
                 start_height,
@@ -11444,22 +11634,41 @@ impl BlockStore {
             // Only a single immutable carrier can consume the exact frame
             // counted by this same store. Discard a miss before re-encoding.
             let budgeted = proposal.as_mut().and_then(|p| {
-                p.budgeted.take().filter(|wire| {
-                    blocks.len() == 1
-                        && p.compared.covers_stored_wire(block)
-                        && wire.payload().len() as u64 <= norito::core::max_archive_len()
-                })
+                p.budgeted
+                    .take()
+                    .filter(|wire| blocks.len() == 1 && p.covers(block) && wire.current())
             });
-            let wire = if let Some(wire) = budgeted {
+            let mut wire = if let Some(wire) = budgeted {
                 #[cfg(test)]
                 APPEND_FRAME_REUSES.set(APPEND_FRAME_REUSES.get() + 1);
                 wire
             } else {
-                block.canonical_wire_with_proposal(proposal.as_ref().map(|p| p.compared))?
+                AppendProposal::encode(proposal.as_mut(), block)?
             };
-            let frame = wire.into_vec();
-            let frame_len = u64::try_from(frame.len())?;
-            frames.push(frame);
+            if let Some(identity) = wire.early_identity() {
+                let height = start_height.saturating_add(1);
+                let start = start_location_in_data_file;
+                if blocks.len() != 1
+                    || Self::append_evicts(start, wire.frame_len(), height, max_disk_usage_bytes)
+                    || !self.can_finish_early_body(height, start, identity)?
+                {
+                    if let Some(proposal) = &mut proposal {
+                        proposal.opening = None;
+                    }
+                    wire = AppendProposal::encode(proposal.as_mut(), block)?;
+                }
+            }
+            if let Some(proposal) = &mut proposal {
+                proposal.result = None;
+            }
+            let frame_len = wire.frame_len();
+            frames.push(match wire.into_bytes() {
+                retained_result::WireBytes::Whole(frame) => frame,
+                retained_result::WireBytes::Rest(rest) => {
+                    early_rest = Some(rest);
+                    Vec::new()
+                }
+            });
             lengths.push(frame_len);
             hashes.push(block.hash());
             debug!(
@@ -11480,10 +11689,7 @@ impl BlockStore {
             let block_count_after = start_height
                 .saturating_add(u64::try_from(idx)?)
                 .saturating_add(1);
-            let metadata_bytes =
-                block_count_after.saturating_mul(BlockIndex::SIZE + SIZE_OF_BLOCK_HASH);
-            let projected_inline_bytes = cursor.saturating_add(*len).saturating_add(metadata_bytes);
-            let evict = max_disk_usage_bytes > 0 && projected_inline_bytes > max_disk_usage_bytes;
+            let evict = Self::append_evicts(cursor, *len, block_count_after, max_disk_usage_bytes);
             evicted.push(evict);
             if evict {
                 offsets.push(EVICTED_BLOCK_START);
@@ -11491,7 +11697,6 @@ impl BlockStore {
                     start_height,
                     block_idx = idx,
                     frame_len = *len,
-                    projected_inline_bytes,
                     max_disk_usage_bytes,
                     "append_block_batch sidecarring block body"
                 );
@@ -11512,6 +11717,10 @@ impl BlockStore {
             frames = frames.len(),
             "append_block_batch preparing to write data"
         );
+        if early_rest.is_none() {
+            // Every whole write starts from the same file as it does without early bodies.
+            self.withdraw_early_body()?;
+        }
         let rewrite_stage = self.prepare_da_block_rewrite_stage(
             start_height,
             &frames,
@@ -11520,17 +11729,24 @@ impl BlockStore {
             &hashes,
         )?;
         // A mapping of the data file outlives only an append that extends the file: no
-        // staged rewrite, the file ends exactly where the new frames start, and the
+        // staged rewrite, the readable file ends exactly where the new frames start, and the
         // mapping ends at or before that offset. Every other write changes or cuts bytes
         // a mapping may show, so the mapping is dropped before the first journal write.
         let append_extends_mapped_file = self.data_mmap.is_some()
             && rewrite_stage.is_none()
             && self.data_mmap_len <= start_location_in_data_file
             && self
-                .data_file_len()
+                .published_data_len()
                 .is_ok_and(|len| len == start_location_in_data_file);
         if !append_extends_mapped_file {
             self.invalidate_data_mmap();
+        }
+        // The bytes now belong to this append. A failure leaves them like any other
+        // unindexed suffix, and the next attempt writes the whole frame.
+        self.early_body = None;
+        #[cfg(any(test, feature = "iroha-core-tests"))]
+        {
+            self.early_bodies_finished += usize::from(early_rest.is_some());
         }
         let journal_result = (|| -> Result<()> {
             let data_file = self.ensure_data_file()?;
@@ -11545,6 +11761,12 @@ impl BlockStore {
                         continue;
                     }
                     file.write_all(frame)?;
+                }
+                if let Some(rest) = &early_rest {
+                    file.write_all(&rest.head)?;
+                    let field = start_location_in_data_file.saturating_add(rest.field_at);
+                    file.seek(SeekFrom::Start(field))?;
+                    file.write_all(&rest.field)?;
                 }
                 debug!(start_height, "append_block_batch flushing data file");
                 file.flush()?;
@@ -12112,6 +12334,8 @@ pub(crate) mod tests {
     include!("kura/tests/14b_metadata_physical_resource_tests.rs");
     include!("kura/tests/15_remaining_physical_writer_tests.rs");
     include!("kura/tests/16_resource_file_admission_tests.rs");
+    include!("kura/tests/23_resident_body_limit.rs");
+    include!("kura/tests/24_early_body.rs");
     #[cfg(any(
         windows,
         all(unix, not(any(target_os = "redox", target_os = "espidf")))

@@ -5,11 +5,16 @@ use std::{
     sync::Arc,
 };
 
-use iroha_data_model::fastpq::{FastpqSourceStatementContextV1, TransferTranscript};
+use iroha_data_model::{
+    fastpq::{FastpqSourceStatementContextV1, TransferTranscript},
+    parameter::FastpqSourceLimitsV1,
+};
 
 use super::{Hash, StateBlock, output_capacity::OwnedExecutionSources};
 use crate::fastpq::FastpqSourceExecutionEntryV1;
-use crate::fastpq::source_reservation::admission::SourceQuotaSeal;
+use crate::fastpq::source_reservation::admission::{
+    PreparedSourceQuota, SourceEntryMeter, SourceQuotaSeal,
+};
 #[cfg(test)]
 use crate::fastpq::{
     FastpqSourceStatementBuildLimits, TransferArchiveDiagnostic, TransferEntryDiagnostic,
@@ -28,11 +33,80 @@ pub(super) use content_verification::DrainedWitness;
 #[cfg(test)]
 mod owned_transfer_diagnostic;
 mod public_seal;
+pub(in crate::state) mod staged_transcripts;
 #[cfg(test)]
 mod statement_reservation;
 use public_seal::SourceTranscriptSeal;
 #[cfg(test)]
 use public_seal::seal_public_transcripts;
+
+/// Finalized transcripts of one block under their entry identities.
+type TranscriptMap = BTreeMap<Hash, Vec<TransferTranscript>>;
+
+/// What the census of the actual sources leaves beside the inventory it built.
+#[derive(Debug, Default)]
+struct CensusRemainder {
+    /// The sealed map's copy for the calling thread's recorder, if a worker made it.
+    recorded: Option<TranscriptMap>,
+    /// Every entry is an actual call and matched its own applied capture.
+    dense: bool,
+}
+
+/// Consecutive transcript keys that one worker measures. A smaller map stays on
+/// the calling thread. The total does not depend on the split.
+const PART_KEYS: usize = 128;
+
+/// Run `own` on the calling thread while workers copy and measure the same
+/// immutable transcripts. Workers see no ledger and give no verdict.
+///
+/// Either output may be absent. The caller then copies or measures for itself.
+fn read_beside<T>(
+    transcripts: &TranscriptMap,
+    pool: Option<&rayon::ThreadPool>,
+    copy: bool,
+    meter: Option<SourceEntryMeter>,
+    own: impl FnOnce() -> T,
+) -> (T, Option<TranscriptMap>, Option<FastpqSourceLimitsV1>) {
+    use iroha_data_model::account::address::{ChainDiscriminantGuard, chain_discriminant};
+
+    let Some(pool) = pool.filter(|pool| {
+        transcripts.len() >= PART_KEYS
+            && pool.current_num_threads() > 1
+            && norito::core::unmetered_encode_root()
+    }) else {
+        return (own(), None, None);
+    };
+    let profile = chain_discriminant();
+    let mut copied = None;
+    let mut parts = Vec::new();
+    parts.resize_with(transcripts.len().div_ceil(PART_KEYS), || None);
+    let (copied_slot, part_slots) = (&mut copied, &mut parts);
+    let result = pool.in_place_scope(|scope| {
+        if copy {
+            scope.spawn(move |_| *copied_slot = Some(transcripts.clone()));
+        }
+        if let Some(meter) = meter {
+            scope.spawn(move |scope| {
+                let mut rest = transcripts.iter();
+                for part in part_slots {
+                    let entries = rest.clone().take(PART_KEYS);
+                    scope.spawn(move |_| {
+                        let _profile = ChainDiscriminantGuard::enter(profile);
+                        *part = meter.total(entries);
+                    });
+                    rest.by_ref().take(PART_KEYS).for_each(drop);
+                }
+            });
+        }
+        own()
+    });
+    let measured = parts
+        .into_iter()
+        .try_fold(FastpqSourceLimitsV1::ZERO, |total, part| {
+            total.checked_add_entries(part?).ok()
+        });
+    (result, copied, measured)
+}
 
 /// Complete local source projection captured by a validator's block execution.
 ///
@@ -120,6 +194,9 @@ pub(super) struct SourceQuotaInventorySeal {
     inventory: Arc<FastpqSourceInventoryV1>,
     quota: SourceQuotaSeal,
     failed: std::sync::atomic::AtomicBool,
+    /// One optional handoff to the original checked recorder drain. No scratch
+    /// or credit follows the inventory Arc into finalized history.
+    transcript_frames: std::sync::Mutex<Option<staged_transcripts::WitnessFrames>>,
 }
 
 impl SourceQuotaInventorySeal {
@@ -216,15 +293,26 @@ impl StateBlock<'_> {
         pending: Option<crate::fastpq::PendingTransferTranscriptDigests>,
     ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<String>> {
         let original_limit = RecorderTranscripts::unmetered_limit();
+        let mut census = CensusRemainder::default();
         let result = self.finalize_fastpq_source_inventory_from(
             pending,
             |state| state.validate_owned_fastpq_sources(sources),
-            |state, tx_set_hash| state.build_owned_fastpq_source_inventory(sources, tx_set_hash),
+            |state, tx_set_hash| {
+                let (built, remainder) =
+                    state.build_owned_fastpq_source_inventory(sources, tx_set_hash)?;
+                census = remainder;
+                Ok(built)
+            },
         );
         // Only this original completed producer may retain the quantity census.
         // Diagnostic incompleteness never grants D7 authority or changes business results.
         match result {
             Ok(()) => {
+                if census.dense
+                    && let Some(Ok(inventory)) = &self.fastpq_source_inventory
+                {
+                    self.fastpq_source_captures.latch_projection(inventory);
+                }
                 // Mandatory original source commitment is admitted before optional
                 // archive retention; physical refusal leaves no consensus result.
                 self.retain_finalized_quantity_source()?;
@@ -233,7 +321,9 @@ impl StateBlock<'_> {
                 // and sealed this exact map. Only its own recorder copy can reuse
                 // that public hash at first drain. No caller can supply the pair.
                 crate::exec_witness::synchronize_fastpq_transcripts_with(|| {
-                    let map = self.fastpq_transcripts.clone();
+                    let map = census
+                        .recorded
+                        .unwrap_or_else(|| self.fastpq_transcripts.clone());
                     let original = match (&self.fastpq_source_inventory, original_limit) {
                         (Some(Ok(inventory)), Some(limit))
                             if RecorderTranscripts::unmetered_limit() == Some(limit) =>
@@ -335,22 +425,21 @@ impl StateBlock<'_> {
                     time_calls,
                     tx_set_hash,
                 )?;
-                let quota = state.reconcile_source_quota(inventory.entries())?;
+                let quota = state
+                    .inventory_source_quota()?
+                    .reconcile_and_retain(inventory.entries(), &state.fastpq_transcripts)?;
                 Ok((inventory, quota))
             },
         )
     }
 
-    fn reconcile_source_quota(
-        &self,
-        entries: &[FastpqSourceExecutionEntryV1],
-    ) -> Result<SourceQuotaSeal, String> {
+    /// Borrow the original frozen journals at the reconciliation boundary.
+    fn inventory_source_quota(&self) -> Result<&PreparedSourceQuota, String> {
         self.fastpq_source_quota
             .as_ref()
             .ok_or("source capacity was not frozen")?
             .as_ref()
-            .map_err(std::clone::Clone::clone)?
-            .reconcile_and_retain(entries, &self.fastpq_transcripts)
+            .map_err(std::clone::Clone::clone)
     }
 
     /// Shared exact digest/seal/latch boundary; source authority is checked first.
@@ -380,15 +469,20 @@ impl StateBlock<'_> {
                     crate::fastpq::TranscriptBatchError::MissingTransactionSetCommitment.to_string()
                 })?;
             // Check shape and supplied digests before legacy digest finalization.
-            self.validate_fastpq_source_transcript_shape()?;
-            let prepared = std::mem::take(&mut self.prepared_transfer_digests);
+            // The match changes nothing. It accepts only bundles of exactly one
+            // transcript with one delta under its own key, so it implies the shape.
             let covered = self
                 .state_ref
                 .pipeline_parallelism()
                 .pool()
                 .is_some_and(|pool| {
-                    prepared.all_prepared_transcripts_match(&self.fastpq_transcripts, &pool)
+                    self.prepared_transfer_digests
+                        .all_prepared_transcripts_match(&self.fastpq_transcripts, &pool)
                 });
+            if !covered {
+                self.validate_fastpq_source_transcript_shape()?;
+            }
+            let prepared = std::mem::take(&mut self.prepared_transfer_digests);
             let missing = !covered
                 && crate::fastpq::validate_precomputed_transfer_transcript_digests_in_map(
                     &self.fastpq_transcripts,
@@ -419,6 +513,7 @@ impl StateBlock<'_> {
                     inventory: Arc::clone(&inventory),
                     quota,
                     failed: std::sync::atomic::AtomicBool::new(false),
+                    transcript_frames: std::sync::Mutex::new(None),
                 });
                 self.fastpq_source_inventory = Some(Ok(inventory));
                 Ok(())
@@ -433,11 +528,13 @@ impl StateBlock<'_> {
         }
     }
 
+    /// Preserve producer order while reconciling original captures and all
+    /// three quota journals against the finalized transcript map.
     fn build_owned_fastpq_source_inventory(
         &self,
         sources: &OwnedExecutionSources,
         tx_set_hash: [u8; 32],
-    ) -> Result<(FastpqSourceInventoryV1, SourceQuotaSeal), String> {
+    ) -> Result<((FastpqSourceInventoryV1, SourceQuotaSeal), CensusRemainder), String> {
         let frozen = self
             .fastpq_source_context
             .as_ref()
@@ -456,7 +553,12 @@ impl StateBlock<'_> {
             .try_reserve_exact(sources.entries().len())
             .map_err(|_| "host cannot retain owned FASTPQ sources")?;
         let pool = self.state_ref.pipeline_parallelism().pool();
-        let ((entries, transcript_entry_hashes), transcript_seal, quota) =
+        // capture_transcript(Some(call), ...) produces only ExecutionCall rows.
+        // Equal lengths exclude appended purposes and, with distinct calls,
+        // prove that the hashes are the original call set.
+        let is_dense =
+            |entries: usize, hashes: usize| entries == sources.entries().len() && entries == hashes;
+        let census = || {
             public_seal::seal_during_census(
                 &self.fastpq_transcripts,
                 pool.as_deref(),
@@ -543,18 +645,54 @@ impl StateBlock<'_> {
                     }
                     Ok((entries, captures.keys().copied().collect()))
                 },
-                |(entries, _)| self.reconcile_source_quota(entries),
-            )?;
-        Ok((
-            FastpqSourceInventoryV1 {
-                source: frozen.source,
-                entries,
-                transcript_entry_hashes,
-                transcript_seal,
-                tx_set_hash,
-            },
-            quota,
-        ))
+                |(entries, hashes)| {
+                    if is_dense(entries.len(), hashes.len()) {
+                        // The workers still measure these bundles.
+                        return Ok(None);
+                    }
+                    self.inventory_source_quota()?
+                        .reconcile_and_retain(entries, &self.fastpq_transcripts)
+                        .map(Some)
+                },
+            )
+        };
+        // Only a dense block can use the workers' measurement. A missing quota
+        // is reported at its own place below.
+        let meter = (sources.entries().len() == captures.len())
+            .then(|| self.inventory_source_quota().ok()?.final_meter().ok())
+            .flatten();
+        let (sealed, recorded, measured) = read_beside(
+            &self.fastpq_transcripts,
+            pool.as_deref(),
+            crate::exec_witness::may_synchronize_fastpq_transcripts(),
+            meter,
+            census,
+        );
+        let ((entries, transcript_entry_hashes), transcript_seal, quota) = sealed?;
+        let dense = is_dense(entries.len(), transcript_entry_hashes.len());
+        let quota = if let Some(quota) = quota {
+            quota
+        } else {
+            let quota = self.inventory_source_quota()?;
+            quota
+                .try_retain_dense_calls(
+                    &transcript_entry_hashes,
+                    &self.fastpq_transcripts,
+                    measured,
+                )
+                .map_or_else(
+                    || quota.reconcile_and_retain(&entries, &self.fastpq_transcripts),
+                    Ok,
+                )?
+        };
+        let inventory = FastpqSourceInventoryV1 {
+            source: frozen.source,
+            entries,
+            transcript_entry_hashes,
+            transcript_seal,
+            tx_set_hash,
+        };
+        Ok(((inventory, quota), CensusRemainder { recorded, dense }))
     }
 
     fn validate_fastpq_source_transcript_shape(&self) -> Result<(), String> {

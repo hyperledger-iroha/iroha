@@ -36,7 +36,10 @@ pub struct VerifyArgs {
     /// Configured endpoint override; empty uses the SCCP client configuration.
     #[arg(long, default_value = "")]
     rpc_url: String,
-    /// Additional EVM checkpoint heights to inspect (at most sixteen).
+    /// Solana: your own build of `contracts/solana/sccp`. The program must run exactly this code.
+    #[arg(long)]
+    solana_program_file: Option<PathBuf>,
+    /// Additional EVM or Solana checkpoint heights to inspect (at most sixteen).
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..), num_args = 1..=16)]
     checkpoint_height: Vec<u64>,
 }
@@ -406,6 +409,37 @@ fn verify_evm(
     Ok(())
 }
 
+fn verify_solana(
+    context: &impl RunContext,
+    client: &BlockingClient,
+    original: &origin::AuthenticatedOrigin,
+    args: &VerifyArgs,
+    registration: &SccpRegisterRouteActionV1,
+) -> Result<()> {
+    ensure!(
+        args.checkpoint_height.len() <= 16,
+        "too many sampled checkpoints"
+    );
+    let observed = solana::deploy::review(
+        &context.sccp_config()?,
+        &args.rpc_url,
+        args.solana_program_file.as_deref(),
+        original,
+        registration,
+        &args.checkpoint_height,
+    )?;
+    verify_committee(
+        client,
+        original,
+        registration.initial_committee.generation,
+        &observed.committee,
+    )?;
+    for (height, id) in observed.checkpoints {
+        verify_checkpoint(context, client, &args.origin, height, id)?;
+    }
+    Ok(())
+}
+
 pub fn verify(context: &mut impl RunContext, args: &VerifyArgs) -> Result<()> {
     let client = blocking(context)?;
     let original = origin::authenticate_origin(context, &client, &args.origin)?;
@@ -426,6 +460,9 @@ pub fn verify(context: &mut impl RunContext, args: &VerifyArgs) -> Result<()> {
         SccpDeploymentV1::Evm(_) => verify_evm(context, &client, &original, args, &registration)?,
         SccpDeploymentV1::Ton(_) => {
             ton_account::verify(context, &client, &original, args, &registration, keys)?
+        }
+        SccpDeploymentV1::Solana(_) => {
+            verify_solana(context, &client, &original, args, &registration)?
         }
     }
     context.println("Deployment review passed: locked code, exact proposal identity, pristine monetary/control state, and original native committee/checkpoints. This read-only review does not register or authorize the route.")

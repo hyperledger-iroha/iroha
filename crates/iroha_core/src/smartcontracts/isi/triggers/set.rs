@@ -2843,6 +2843,11 @@ impl<'block, 'set> SetTransaction<'block, 'set> {
     /// Count distinct keys touched in each persistent trigger store by this child.
     #[cfg(test)]
     pub(crate) fn family_write_touch_count_for_testing(&self) -> usize {
+        self.persistent_touches()
+    }
+
+    /// Count this child's touched keys over every persistent trigger store.
+    pub(crate) fn persistent_touches(&self) -> usize {
         // Destructure exhaustively so a new store requires an explicit decision.
         let Self {
             lifecycle_block_work: _,

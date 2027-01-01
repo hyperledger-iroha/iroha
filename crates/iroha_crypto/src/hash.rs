@@ -14,6 +14,11 @@ use sha2::Sha256;
 use sha3::Keccak256;
 use std::{borrow::ToOwned as _, format, hash, marker::PhantomData, str::FromStr, string::String};
 use zeroize::Zeroize;
+
+#[cfg(test)]
+mod lane_tests;
+pub(crate) mod lanes;
+
 /// Hash of Iroha entities. Currently supports only blake2b-32.
 /// The least significant bit of hash is set to 1.
 ///

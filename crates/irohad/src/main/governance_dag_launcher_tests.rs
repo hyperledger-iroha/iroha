@@ -55,10 +55,6 @@ fn standard_launcher_qualifies_and_supervises_governance_dag_service_adapters() 
     );
     for (field, builder) in [
         (
-            "sorafs_governance_dag_ipfs_authenticator",
-            "with_ipfs_authenticator",
-        ),
-        (
             "sorafs_governance_dag_head_authenticator",
             "with_head_authenticator",
         ),

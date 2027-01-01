@@ -2,13 +2,23 @@ import Fastpq.Security.PaymentOrigin
 
 /-! Compare the two result vectors of committed_transaction_heights with
 the independent admission predicates. Each ordinary or revealed transaction
-has one prepared signed identity. Other carriers consume no signed row. -/
+has one prepared signed identity. Other carriers consume no signed row.
+
+The reader collects every key first and asks the history once. Its keys and
+places are computed here. The ordered search inside one sorted run is an input:
+`locate` must find the entry of each key that the run holds. -/
 
 -- Rust: crates/iroha_core/src/block.rs::fn committed_transaction_heights<'b>(
--- Rust: crates/iroha_core/src/block.rs::fn validate_static_with_snapshot(
+-- Rust: crates/iroha_core/src/block.rs::fn validate_static_with_snapshot<
+-- Rust: crates/iroha_core/src/state/storage_transactions.rs::fn get_each(&self, keys: &[Key], _pool:
+-- Rust: crates/iroha_core/src/state/storage_transactions.rs::fn get_each(&self, keys: &[Key], pool:
+-- Rust: crates/iroha_core/src/state/storage_transactions/runs.rs::pub(super) fn heights_at_cut(
+-- Rust: crates/iroha_core/src/state/storage_transactions/runs.rs::fn locate(
+-- Rust: crates/iroha_core/src/state/storage_transactions/runs.rs::fn lower_bound_from(
+-- Rust: crates/iroha_core/src/state/storage_transactions/runs.rs::fn spacing(
 -- Rust: crates/iroha_core/src/block.rs::fn signed_transaction_from_entrypoint(
 -- Rust: crates/iroha_core/src/block.rs::fn collect_external_signed_transactions(
--- Rust: crates/iroha_core/src/block.rs::fn prepare_external_transactions<'b>(
+-- Rust: crates/iroha_core/src/block.rs::fn prepare_external_transactions_and_digests<'b>(
 -- Rust: crates/iroha_core/src/tx.rs::pub(crate) fn matches_inputs<'owner>(
 -- Rust: crates/iroha_core/src/tx.rs::pub(crate) fn owners(&self) -> Vec<Option<PreparedSigned<'b>>>
 -- Rust: crates/iroha_core/src/tx.rs::fn check_input(
@@ -97,6 +107,155 @@ theorem aligned (env : Environment) (lookup : Lookup) (rows : List Input) :
       simp only [List.map_cons,List.filterMap_cons,(prepared env r).2,ih]
   simp only [vectors,h]
   simp only [cache,first,List.map_map,Function.comp_def,(prepared env _).1]
+
+/-- Carriers after the signed rows of the block have their places. An external
+carrier takes the next signed place, a reveal skips one, and every other key
+gets a new place at the end. -/
+def place : List Row → List Nat → List Hash → List Nat × List Hash
+  | [], _, keys => ([],keys)
+  | .external k::rs, [], keys =>
+    let rest := place rs [] (keys ++ [k])
+    (keys.length::rest.1,rest.2)
+  | .external _::rs, p::ps, keys =>
+    let rest := place rs ps keys
+    (p::rest.1,rest.2)
+  | .reveal k _::rs, ps, keys =>
+    let rest := place rs ps.tail (keys ++ [k])
+    (keys.length::rest.1,rest.2)
+  | .other k::rs, ps, keys =>
+    let rest := place rs ps (keys ++ [k])
+    (keys.length::rest.1,rest.2)
+
+/-- One `get_each` answers all collected keys in input order. Rust indexes its
+answers, so a place outside the list would panic. -/
+def batched (each : List Hash → List Height) (rows : List Row) :
+    List (Option Height) × List (Option Height) :=
+  let signed := rows.filterMap intent
+  let places := List.range signed.length
+  let carriers := place rows places signed
+  let heights := each carriers.2
+  (places.map (heights[·]?),carriers.1.map (heights[·]?))
+
+theorem place_exact (lookup : Lookup) (rows : List Row) (ps : List Nat) (keys : List Hash)
+    (known : ∀ p ∈ ps, p < keys.length) :
+    (∃ more, (place rows ps keys).2 = keys ++ more) ∧
+    (place rows ps keys).1.map (((place rows ps keys).2.map lookup)[·]?) =
+      (collect lookup rows (ps.filterMap ((keys.map lookup)[·]?))).1.map some := by
+  induction rows generalizing ps keys with
+  | nil => exact ⟨⟨[],(List.append_nil _).symm⟩,rfl⟩
+  | cons r rs ih =>
+    have old : ∀ (more : List Hash) p, p < keys.length →
+        ((keys ++ more).map lookup)[p]? = (keys.map lookup)[p]? := by
+      intro more p small
+      rw [List.map_append,List.getElem?_append_left (by simpa using small)]
+    have held : ∀ (more : List Hash) (qs : List Nat), (∀ p ∈ qs, p < keys.length) →
+        qs.filterMap (((keys ++ more).map lookup)[·]?) = qs.filterMap ((keys.map lookup)[·]?) := by
+      intro more qs small
+      induction qs with
+      | nil => rfl
+      | cons q qs step =>
+        rw [List.filterMap_cons,List.filterMap_cons,old more q (small q List.mem_cons_self),
+          step fun p mem => small p (List.mem_cons_of_mem _ mem)]
+    have grown : ∀ k, ∀ qs : List Nat, (∀ p ∈ qs, p < keys.length) →
+        ∀ p ∈ qs, p < (keys ++ [k]).length := by
+      intro k qs small p mem
+      have := small p mem
+      simp only [List.length_append,List.length_singleton]
+      omega
+    have fresh : ∀ k (more : List Hash),
+        ((keys ++ [k] ++ more).map lookup)[keys.length]? = some (lookup k) := by
+      intro k more
+      simp
+    cases r with
+    | external k =>
+      cases ps with
+      | nil =>
+        obtain ⟨⟨more,grew⟩,same⟩ := ih [] (keys ++ [k]) (by simp)
+        refine ⟨⟨k::more,by simp [place,grew]⟩,?_⟩
+        simp only [place,List.map_cons,same]
+        rw [grew,fresh]
+        simp [collect]
+      | cons p ps =>
+        have rest : ∀ q ∈ ps, q < keys.length := fun q mem => known q (List.mem_cons_of_mem _ mem)
+        have here := known p List.mem_cons_self
+        obtain ⟨⟨more,grew⟩,same⟩ := ih ps keys rest
+        refine ⟨⟨more,by simp [place,grew]⟩,?_⟩
+        have found : (keys.map lookup)[p]? = some (lookup keys[p]) := by simp [here]
+        simp only [place,List.map_cons,same]
+        rw [grew,old more p here,List.filterMap_cons,found]
+        rfl
+    | reveal k inner =>
+      have rest : ∀ q ∈ ps.tail, q < keys.length := fun q mem => known q (List.mem_of_mem_tail mem)
+      obtain ⟨⟨more,grew⟩,same⟩ := ih ps.tail (keys ++ [k]) (grown k _ rest)
+      refine ⟨⟨k::more,by simp [place,grew]⟩,?_⟩
+      have next : (ps.filterMap ((keys.map lookup)[·]?)).tail =
+          ps.tail.filterMap ((keys.map lookup)[·]?) := by
+        cases ps with
+        | nil => rfl
+        | cons p ps =>
+          have here := known p List.mem_cons_self
+          have found : (keys.map lookup)[p]? = some (lookup keys[p]) := by simp [here]
+          rw [List.filterMap_cons,found]
+          rfl
+      simp only [place,List.map_cons,same]
+      rw [grew,fresh,held [k] _ rest,← next]
+      rfl
+    | other k =>
+      obtain ⟨⟨more,grew⟩,same⟩ := ih ps (keys ++ [k]) (grown k _ known)
+      refine ⟨⟨k::more,by simp [place,grew]⟩,?_⟩
+      simp only [place,List.map_cons,same]
+      rw [grew,fresh,held [k] _ known]
+      simp [collect]
+
+theorem range_read {α : Type} : ∀ xs : List α, (List.range xs.length).map (xs[·]?) = xs.map some
+  | [] => rfl
+  | x::xs => by
+    rw [List.length_cons,List.range_succ_eq_map,List.map_cons,List.map_map]
+    exact congrArg (some x :: ·) (range_read xs)
+
+/-- Both batched vectors are the single lookups of `vectors`, with every index
+in range. `exact` is the meaning of `get_each`: each key alone, in input order. -/
+theorem batched_vectors (each : List Hash → List Height) (lookup : Lookup) (rows : List Row)
+    (exact : ∀ keys, each keys = keys.map lookup) :
+    batched each rows =
+      ((vectors lookup rows).1.map some,(vectors lookup rows).2.map some) := by
+  have inRange : ∀ p ∈ List.range (rows.filterMap intent).length,
+      p < (rows.filterMap intent).length := fun _ => List.mem_range.mp
+  obtain ⟨⟨more,grew⟩,same⟩ := place_exact lookup rows _ _ inRange
+  have read : (List.range (rows.filterMap intent).length).map ((cache lookup rows)[·]?) =
+      (cache lookup rows).map some := by
+    have h := range_read (cache lookup rows)
+    rwa [cache,List.length_map] at h
+  have all : (List.range (rows.filterMap intent).length).filterMap ((cache lookup rows)[·]?) =
+      cache lookup rows := by
+    have h := congrArg (List.filterMap id) read
+    simpa only [List.filterMap_map,Function.comp_def,id,List.filterMap_some] using h
+  have first : (List.range (rows.filterMap intent).length).map
+      (((rows.filterMap intent ++ more).map lookup)[·]?) = (cache lookup rows).map some := by
+    rw [← read]
+    apply List.map_congr_left
+    intro p mem
+    rw [cache,List.map_append,List.getElem?_append_left (by simpa using inRange p mem)]
+  simp only [batched,exact,vectors,same]
+  rw [grew,first]
+  exact congrArg (fun hs => ((cache lookup rows).map some,(collect lookup rows hs).1.map some)) all
+
+/-- History is a list of sorted runs, newest first. The newest run holding a key
+decides its height, `heights_at_cut` keeps the heights below the tip and the keys
+of the tip come last. The answer is the membership read of each key alone. -/
+def atCut (tip : Tip) (runs : List (List (Hash × UInt64))) (k : Hash) : Height :=
+  if tip.keys.contains k then some tip.height
+  else (runs.findSome? (List.lookup k)).filter (· < tip.height)
+
+theorem atCut_eq (tip : Tip) (runs : List (List (Hash × UInt64))) (k : Hash) :
+    atCut tip runs k = membership ⟨some tip,runs.flatten⟩ false k := by
+  have newest : runs.findSome? (List.lookup k) = runs.flatten.lookup k := by
+    induction runs with
+    | nil => rfl
+    | cons run runs ih =>
+      rw [List.findSome?_cons,List.flatten_cons,List.lookup_append,← ih]
+      cases run.lookup k <;> rfl
+  simp [atCut,membership,newest]
 
 def clean (n : UInt64) (hs : List Height) := !(hs.any fun h => h.any (· < n))
 

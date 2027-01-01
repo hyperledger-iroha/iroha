@@ -1,6 +1,6 @@
-//! Compare two disjoint ranges of an already decoded transaction sequence.
+//! Compare consecutive ranges of an already decoded transaction sequence.
 //! The caller owns the canonical field walk, the sequence count and every
-//! error. Only the original bytes of a successfully compared suffix can be
+//! error. Only the original bytes of a successfully compared range can be
 //! forwarded to its enclosing frame. No decoded graph is copied or cached.
 
 use std::sync::{Arc, LazyLock};
@@ -22,10 +22,17 @@ use crate::{
 };
 use norito::core::{self, DecodeBudgetContext, EncodeValueDepthGuard, Encoder};
 
-// One extra comparison at a time across readers and append. This control cannot
-// compete with either the original reader or the independent result decoder.
-static WORKER: LazyLock<AllocationBudget> =
-    LazyLock::new(|| AllocationBudget::new(DecodeBudgetContext::allocation_layout().size()));
+/// Threads that may join one caller. Each holds one process-wide counter slot.
+const HELPERS: usize = 7;
+
+// Readers and append share these slots. A busy slot leaves its range to the
+// caller. They cannot compete with either the original reader or the
+// independent result decoder. A published parent has two decoders at once, so
+// there are slots for the helpers of both. An append at the same moment can
+// still take some; those ranges stay with their caller.
+static WORKERS: LazyLock<AllocationBudget> = LazyLock::new(|| {
+    AllocationBudget::new(2 * HELPERS * DecodeBudgetContext::allocation_layout().size())
+});
 
 const MIN_BYTES: usize = 128 * 1024;
 const MIN_ENTRIES: usize = 256;
@@ -103,6 +110,26 @@ fn frame_probe<'a>(payload: &'a BlockPayload, frame: &'a [u8]) -> Option<(Payloa
 }
 
 impl SignedBlock {
+    /// Compare an unexecuted proposal while helpers share its long transfer
+    /// sequence. The caller already checked that result and certificate are
+    /// absent. `None` leaves the ordinary traversal to the caller.
+    pub(in crate::block) fn split_resultless_match(
+        &self,
+        wire: &[u8],
+    ) -> Option<Result<bool, norito::Error>> {
+        let frame = wire.strip_prefix(&[Self::WIRE_VERSION])?;
+        let (payload, _) = frame_probe(&self.payload, frame)?;
+        let proposal = SignedBlockOutputCandidate {
+            signatures: OutputFieldRef(&self.signatures),
+            payload: OutputFieldRef(&payload),
+            result: None,
+            commit_certificate: None,
+        };
+        Some(Self::matches_proposal_wire(&proposal, wire, || {
+            self.checked_raw_resultless_payload_len()
+        }))
+    }
+
     /// Compare the original proposal at append. Without a lane merge its
     /// entire payload is unchanged. Write both absent options explicitly,
     /// even though the execution now has a result and a certificate.
@@ -198,7 +225,7 @@ struct Entries<'a> {
 }
 
 // Vec<TransactionEntrypoint> writes the sequence count followed by exactly
-// these framed elements. Both ranges use the same typed child writers.
+// these framed elements. Every range uses the same typed child writers.
 struct Elements<'a>(&'a [TransactionEntrypoint]);
 
 impl SerializePayload for Elements<'_> {
@@ -230,7 +257,7 @@ pub(in crate::block) fn closed_transfer(entry: &TransactionEntrypoint) -> bool {
             ))
 }
 
-fn same_registry(original: &Option<Arc<InstructionRegistry>>) -> bool {
+pub(super) fn same_registry(original: &Option<Arc<InstructionRegistry>>) -> bool {
     match (original, installed_instruction_registry()) {
         (None, None) => true,
         (Some(original), Some(current)) => Arc::ptr_eq(original, &current),
@@ -244,26 +271,38 @@ impl SerializePayload for Entries<'_> {
         if let Some(pool) = FRAME_WORKER.take() {
             return self.compare(writer, &pool);
         }
-        self.compare(writer, &WORKER)
+        self.compare(writer, &WORKERS)
     }
 }
 
-impl Entries<'_> {
+/// Consecutive elements and the source bytes that should spell them.
+type Part<'a> = (&'a [TransactionEntrypoint], &'a [u8]);
+
+impl<'a> Entries<'a> {
     // Inspect only for scheduling. DecodeField already admitted and decoded
     // the complete vector. The caller compares these same prefixes anew.
-    fn suffix(&self, split: usize) -> Option<&[u8]> {
+    fn ranges(&self) -> Option<Vec<Part<'a>>> {
         let (count, width) = core::inspect_raw_seq_len_slice(self.bytes).ok()?;
         if count != self.values.len() {
             return None;
         }
         let mut rest = self.bytes.get(width..)?;
-        for _ in 0..split {
-            let (len, prefix) =
-                core::inspect_raw_len_from_slice_with_flags(rest, core::header_flags::COMPACT_LEN)
-                    .ok()?;
-            rest = rest.get(prefix.checked_add(len)?..)?;
+        let share = count.div_ceil(HELPERS + 1).max(1);
+        let mut ranges = Vec::with_capacity(HELPERS + 1);
+        for values in self.values.chunks(share) {
+            let mut after = rest;
+            for _ in values {
+                let (len, prefix) = core::inspect_raw_len_from_slice_with_flags(
+                    after,
+                    core::header_flags::COMPACT_LEN,
+                )
+                .ok()?;
+                after = after.get(prefix.checked_add(len)?..)?;
+            }
+            ranges.push((values, &rest[..rest.len() - after.len()]));
+            rest = after;
         }
-        Some(rest)
+        Some(ranges)
     }
 
     fn compare(
@@ -271,53 +310,67 @@ impl Entries<'_> {
         writer: &mut Encoder<'_>,
         pool: &AllocationBudget,
     ) -> Result<(), norito::Error> {
-        let (first, last) = self.values.split_at(self.values.len() / 2);
         if core::encode_work_accounting_active()
             || core::effective_decode_flags() != Some(core::header_flags::COMPACT_LEN)
         {
             return self.values.serialize(writer);
         }
-        let Some(bytes) = self.suffix(first.len()) else {
+        let Some(ranges) = self.ranges() else {
+            return self.values.serialize(writer);
+        };
+        let Some(((first, _), later)) = ranges.split_first() else {
             return self.values.serialize(writer);
         };
         // The prepared comparator has private counters to debit. Ordinary
         // frame comparison has no decode scope and must not create one. Keep
-        // exactly the same worker slot occupied through the join in both modes.
-        let (charges, _slot) = if let Some(limits) = core::active_decode_limits_remaining() {
-            let Ok(charges) = DecodeBudgetContext::try_new_owned(limits, pool) else {
-                return self.values.serialize(writer);
-            };
-            (Some(charges), None)
-        } else {
-            let Ok(slot) = pool.try_reserve(DecodeBudgetContext::allocation_layout()) else {
-                return self.values.serialize(writer);
-            };
-            (None, Some(slot))
-        };
+        // exactly the same worker slots occupied through the join in both modes.
+        let limits = core::active_decode_limits_remaining();
+        let jobs: Vec<_> = later
+            .iter()
+            .map(|(values, bytes)| {
+                let credit = match limits {
+                    Some(limits) => DecodeBudgetContext::try_new_owned(limits, pool)
+                        .ok()
+                        .map(|charges| (Some(charges), None)),
+                    None => pool
+                        .try_reserve(DecodeBudgetContext::allocation_layout())
+                        .ok()
+                        .map(|slot| (None, Some(slot))),
+                };
+                (*values, *bytes, credit)
+            })
+            .collect();
+        if jobs.iter().all(|(_, _, credit)| credit.is_none()) {
+            return self.values.serialize(writer);
+        }
         let chain = chain_discriminant();
-        let registry = installed_instruction_registry();
+        let registry = &installed_instruction_registry();
         std::thread::scope(|scope| {
-            let job = std::thread::Builder::new()
-                .stack_size(16 * 1024 * 1024)
-                .spawn_scoped(scope, || {
-                    let _chain = ChainDiscriminantGuard::enter(chain);
-                    let compare = || {
-                        // Recreate the enclosing derived Wire and Payload levels.
-                        let _wire = EncodeValueDepthGuard::enter()?;
-                        let _payload = EncodeValueDepthGuard::enter()?;
-                        norito::codec::verify_exact_payload(&Elements(last), bytes)
-                    };
-                    same_registry(&registry)
-                        && match &charges {
-                            Some(charges) => charges.with(compare),
-                            None => compare(),
-                        }
-                        .is_ok()
-                        && same_registry(&registry)
+            let mut running = Vec::with_capacity(jobs.len());
+            for (values, bytes, credit) in &jobs {
+                let job = credit.as_ref().and_then(|(charges, _)| {
+                    std::thread::Builder::new()
+                        .stack_size(16 * 1024 * 1024)
+                        .spawn_scoped(scope, move || {
+                            let _chain = ChainDiscriminantGuard::enter(chain);
+                            let compare = || {
+                                // Recreate the enclosing derived Wire and Payload levels.
+                                let _wire = EncodeValueDepthGuard::enter()?;
+                                let _payload = EncodeValueDepthGuard::enter()?;
+                                norito::codec::verify_exact_payload(&Elements(values), bytes)
+                            };
+                            same_registry(registry)
+                                && match charges {
+                                    Some(charges) => charges.with(compare),
+                                    None => compare(),
+                                }
+                                .is_ok()
+                                && same_registry(registry)
+                        })
+                        .ok()
                 });
-            let Ok(job) = job else {
-                return self.values.serialize(writer);
-            };
+                running.push(job);
+            }
             let prefix = (|| {
                 core::write_seq_len(
                     writer,
@@ -325,37 +378,46 @@ impl Entries<'_> {
                 )?;
                 Elements(first).serialize(writer)
             })();
-            let matched = job.join().unwrap_or(false);
+            // Join every helper before the first error can return.
+            let matched: Vec<_> = running
+                .into_iter()
+                // A helper panic is a miss: the caller retries that range at its serial position, which keeps
+                // every earlier error first and repeats any panic that depends on the data.
+                .map(|job| job.is_some_and(|job| job.join().unwrap_or(false)))
+                .collect();
             prefix?;
-            // The original private counters advance only at this position.
-            // A miss retries only the original suffix under those counters.
-            if matched
-                && same_registry(&registry)
-                && charges
-                    .as_ref()
-                    .is_none_or(|c| c.charge_to_active().is_ok())
-            {
-                #[cfg(test)]
-                EXACT_SUFFIXES.set(EXACT_SUFFIXES.get() + 1);
-                writer.write_all(bytes)?;
-                Ok(())
-            } else {
-                Elements(last).serialize(writer)
+            for ((values, bytes, credit), matched) in jobs.iter().zip(matched) {
+                // The original private counters advance only at this position.
+                // A miss retries only its original range under those counters.
+                if matched
+                    && same_registry(registry)
+                    && credit
+                        .as_ref()
+                        .and_then(|(charges, _)| charges.as_ref())
+                        .is_none_or(|charges| charges.charge_to_active().is_ok())
+                {
+                    #[cfg(test)]
+                    EXACT_RANGES.set(EXACT_RANGES.get() + 1);
+                    writer.write_all(bytes)?;
+                } else {
+                    Elements(values).serialize(writer)?;
+                }
             }
+            Ok(())
         })
     }
 }
 
 #[cfg(test)]
 thread_local! {
-    static EXACT_SUFFIXES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static EXACT_RANGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     // Give one full-frame comparison its own slot so another test cannot
     // consume the process-wide reservation. Admission and matching are unchanged.
     static FRAME_WORKER: std::cell::Cell<Option<AllocationBudget>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{
         AccountId, AssetId, NetworkId,
@@ -367,7 +429,7 @@ mod tests {
     use iroha_model_base::domain::DomainId;
     use norito::{codec::Encode, core::DecodeFlagsGuard};
 
-    fn transfer(quantity: u32) -> TransactionEntrypoint {
+    pub(in crate::block::prepared_signatures) fn transfer(quantity: u32) -> TransactionEntrypoint {
         let key = KeyPair::from_seed(vec![13; 32], Algorithm::Ed25519);
         let authority = AccountId::new(key.public_key().clone());
         let recipient = KeyPair::from_seed(vec![14; 32], Algorithm::Ed25519);
@@ -398,7 +460,7 @@ mod tests {
 
     // Use the same installed registry as the comparison thread even when
     // the test runner reuses a thread with a local registry override.
-    fn with_shared_registry(check: fn()) {
+    pub(in crate::block::prepared_signatures) fn with_shared_registry(check: fn()) {
         std::thread::Builder::new()
             .stack_size(16 * 1024 * 1024)
             .spawn(move || {
@@ -411,11 +473,11 @@ mod tests {
     }
 
     #[test]
-    fn transaction_suffix_matches_original_vector_and_preserves_first_error_and_quota() {
-        with_shared_registry(check_transaction_suffix);
+    fn transaction_ranges_match_original_vector_and_preserve_first_error_and_quota() {
+        with_shared_registry(check_transaction_ranges);
     }
 
-    fn check_transaction_suffix() {
+    fn check_transaction_ranges() {
         struct Probe<'a>(Entries<'a>, &'a AllocationBudget);
         impl SerializePayload for Probe<'_> {
             fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), norito::Error> {
@@ -431,10 +493,12 @@ mod tests {
             core::decode_field_canonical::<Vec<TransactionEntrypoint>>(&bytes).unwrap();
         assert_eq!(used, bytes.len());
         assert_eq!(decoded, rows);
-        let available = AllocationBudget::new(DecodeBudgetContext::allocation_layout().size());
+        let slot = DecodeBudgetContext::allocation_layout().size();
+        let available = AllocationBudget::new(HELPERS * slot);
+        let single = AllocationBudget::new(slot);
         let busy = AllocationBudget::new(0);
         let run = |source: &[u8], expected: &[u8], pool: &AllocationBudget| {
-            EXACT_SUFFIXES.set(0);
+            EXACT_RANGES.set(0);
             let _layout = DecodeFlagsGuard::enter(core::default_encode_flags());
             let _wire = EncodeValueDepthGuard::enter().unwrap();
             let _payload = EncodeValueDepthGuard::enter().unwrap();
@@ -453,16 +517,36 @@ mod tests {
         };
         let serial = run(&bytes, &bytes, &busy);
         assert!(serial.0.is_ok());
-        assert_eq!(EXACT_SUFFIXES.get(), 0);
+        assert_eq!(EXACT_RANGES.get(), 0);
+        // Nine rows make five ranges, so four helpers have work.
         assert_eq!(run(&bytes, &bytes, &available), serial);
-        assert_eq!(EXACT_SUFFIXES.get(), 1);
-        for position in [0, 8, bytes.len() - 1] {
+        assert_eq!(EXACT_RANGES.get(), 4);
+        assert_eq!(run(&bytes, &bytes, &single), serial);
+        assert_eq!(EXACT_RANGES.get(), 1);
+        // A damaged last byte leaves the three ranges before it intact.
+        for (position, hits) in [(0, 0), (8, 0), (bytes.len() - 1, 3)] {
             let mut changed = bytes.clone();
             changed[position] ^= 1;
             let refused = run(&changed, &changed, &busy);
             assert!(refused.0.is_err());
             assert_eq!(run(&changed, &changed, &available), refused);
-            assert_eq!(EXACT_SUFFIXES.get(), 0);
+            assert_eq!(EXACT_RANGES.get(), hits);
+        }
+        // Damage in any row, alone or before another, keeps the serial result.
+        let plan = {
+            let _flags = DecodeFlagsGuard::enter(core::header_flags::COMPACT_LEN);
+            core::plan_binary_sequence(&bytes, core::header_flags::COMPACT_LEN).unwrap()
+        };
+        for first in 0..rows.len() {
+            for second in first..rows.len() {
+                let mut changed = bytes.clone();
+                changed[plan.spans[first].start + 40] ^= 1;
+                changed[plan.spans[second].end - 1] ^= 1;
+                let refused = run(&changed, &changed, &busy);
+                assert!(refused.0.is_err());
+                assert_eq!(run(&changed, &changed, &available), refused);
+                assert_eq!(run(&changed, &changed, &single), refused);
+            }
         }
         // A malformed first length stops the prefix before the suffix is due.
         let mut wrong = bytes.clone();
@@ -470,7 +554,7 @@ mod tests {
         let first_error = run(&bytes, &wrong, &busy);
         assert!(first_error.0.is_err());
         assert_eq!(run(&bytes, &wrong, &available), first_error);
-        assert_eq!(EXACT_SUFFIXES.get(), 0);
+        assert_eq!(EXACT_RANGES.get(), 0);
         // A raw byte difference is sticky even while the writer continues.
         wrong.clone_from(&bytes);
         wrong[16] ^= 1;
@@ -478,7 +562,7 @@ mod tests {
         assert!(sticky.0.is_err());
         assert_eq!(run(&bytes, &wrong, &available), sticky);
         assert_eq!(run(&bytes[..bytes.len() - 1], &bytes, &available), serial);
-        assert_eq!(EXACT_SUFFIXES.get(), 0);
+        assert_eq!(EXACT_RANGES.get(), 0);
         assert!(!same_registry(&Some(Arc::new(InstructionRegistry::new()))));
     }
 
@@ -516,19 +600,19 @@ mod tests {
             };
             let limits = norito::canonical_decode_limits(wire.len());
             let mut decoder = PreparedSignedBlockSignaturesDecode::new(&pool).unwrap();
-            EXACT_SUFFIXES.set(0);
+            EXACT_RANGES.set(0);
             FRAME_WORKER.set(Some(worker.clone()));
             let decoded = decoder.decode(&original, span, limits).unwrap();
             assert!(installed_instruction_registry().is_some());
             assert_eq!(FRAME_WORKER.take().is_none(), !mixed);
             assert_eq!(worker.reserved_bytes(), 0);
-            assert_eq!(EXACT_SUFFIXES.get(), usize::from(!mixed));
+            assert_eq!(EXACT_RANGES.get(), usize::from(!mixed));
             assert_eq!(decoded.encode_wire().unwrap(), wire);
-            EXACT_SUFFIXES.set(0);
+            EXACT_RANGES.set(0);
             let retried =
                 core::with_decode_limits_scope(limits, || decoder.decode(&original, span, limits))
                     .unwrap();
-            assert_eq!(EXACT_SUFFIXES.get(), 0);
+            assert_eq!(EXACT_RANGES.get(), 0);
             assert!(decoded.same_signature_custody(&retried));
             assert_eq!(retried.encode_wire().unwrap(), wire);
         }
@@ -600,13 +684,13 @@ mod tests {
             for (slot, hits) in [(worker.clone(), 1), (AllocationBudget::new(0), 0)] {
                 let mut block = proposal.clone();
                 FRAME_WORKER.set(Some(slot));
-                EXACT_SUFFIXES.set(0);
+                EXACT_RANGES.set(0);
                 assert_eq!(
                     install(&mut block, &fixture::limits()).unwrap(),
                     Some(expected)
                 );
                 assert!(FRAME_WORKER.take().is_none());
-                assert_eq!(EXACT_SUFFIXES.get(), hits);
+                assert_eq!(EXACT_RANGES.get(), hits);
                 assert_eq!(worker.reserved_bytes(), 0);
                 assert_eq!(block.executed_block_wire_identity().unwrap(), expected);
             }
@@ -643,6 +727,52 @@ mod tests {
 
     #[cfg(feature = "transparent_api")]
     #[test]
+    fn unexecuted_proposal_shares_its_complete_comparison() {
+        with_shared_registry(|| {
+            let executed = signed_parent();
+            let proposal = executed.canonical_resultless_proposal().unwrap();
+            let wire = proposal.encode_wire().unwrap();
+            let slot = DecodeBudgetContext::allocation_layout().size();
+            let workers = AllocationBudget::new(HELPERS * slot);
+            let check = |bytes: &[u8]| {
+                // A caller with its own limits always takes the serial traversal.
+                let serial = core::with_decode_limits_scope(
+                    core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 256),
+                    || proposal.matches_resultless_proposal_wire(bytes),
+                );
+                FRAME_WORKER.set(Some(workers.clone()));
+                EXACT_RANGES.set(0);
+                let shared = proposal.matches_resultless_proposal_wire(bytes);
+                drop(FRAME_WORKER.take());
+                assert_eq!(workers.reserved_bytes(), 0);
+                assert_eq!(
+                    shared.as_ref().map_err(ToString::to_string),
+                    serial.as_ref().map_err(ToString::to_string)
+                );
+                (shared.unwrap(), EXACT_RANGES.get())
+            };
+            assert_eq!(check(&wire), (true, HELPERS));
+            for index in [0, 128, 256, 512] {
+                let mut other = proposal.clone();
+                other.payload.external_entrypoints[index] = transfer(999);
+                assert!(!check(&other.encode_wire().unwrap()).0);
+            }
+            for at in [0, 1, 20, wire.len() / 2, wire.len() - 1] {
+                let mut changed = wire.clone();
+                changed[at] ^= 1;
+                assert!(!check(&changed).0);
+            }
+            assert!(!check(&wire[..wire.len() - 1]).0);
+            let mut trailing = wire.clone();
+            trailing.push(0);
+            assert!(!check(&trailing).0);
+            // Results stay outside a proposal, whatever its payload matches.
+            assert!(!executed.matches_resultless_proposal_wire(&wire).unwrap());
+        });
+    }
+
+    #[cfg(feature = "transparent_api")]
+    #[test]
     fn durable_comparison_matches_the_original_signed_proposal_and_preserves_limits() {
         with_shared_registry(|| {
             use crate::{
@@ -671,9 +801,9 @@ mod tests {
             let worker = AllocationBudget::new(DecodeBudgetContext::allocation_layout().size());
             for (slot, hits) in [(worker.clone(), 1), (AllocationBudget::new(0), 0)] {
                 FRAME_WORKER.set(Some(slot));
-                EXACT_SUFFIXES.set(0);
+                EXACT_RANGES.set(0);
                 let compared = ComparedProposal::compare(&block, &wire).unwrap().unwrap();
-                assert_eq!(EXACT_SUFFIXES.get(), hits);
+                assert_eq!(EXACT_RANGES.get(), hits);
                 assert!(FRAME_WORKER.take().is_none());
                 assert_eq!(worker.reserved_bytes(), 0);
                 assert!(compared.covers_stored_wire(&block));
@@ -690,7 +820,7 @@ mod tests {
                 );
             };
             // Recompute each alternative frame, including its valid checksum.
-            // A matching suffix can never vouch for the prefix or later fields.
+            // A matching range can never vouch for the prefix or later fields.
             for index in [0, 512] {
                 let mut other = original.clone();
                 other.payload.external_entrypoints[index] = transfer(999);
@@ -791,13 +921,13 @@ mod tests {
             let worker = AllocationBudget::new(DecodeBudgetContext::allocation_layout().size());
             for (slot, hits) in [(worker.clone(), 1), (AllocationBudget::new(0), 0)] {
                 FRAME_WORKER.set(Some(slot));
-                EXACT_SUFFIXES.set(0);
+                EXACT_RANGES.set(0);
                 let measured = MeasuredBlockWire::measure(block.clone(), &wire);
                 assert!(measured.proposal_identity().is_some());
                 assert_eq!(measured.executed_identity().unwrap(), expected);
                 assert!(SharedSignedBlock::ptr_eq(measured.block(), &block));
                 assert!(FRAME_WORKER.take().is_none());
-                assert_eq!(EXACT_SUFFIXES.get(), hits);
+                assert_eq!(EXACT_RANGES.get(), hits);
                 assert_eq!(worker.reserved_bytes(), 0);
             }
             // Changing the certificate preserves both projected identities.
@@ -834,7 +964,7 @@ mod tests {
         let cache = ParentWireCache::default();
         let read = |resident| {
             FRAME_WORKER.set(Some(worker.clone()));
-            EXACT_SUFFIXES.set(0);
+            EXACT_RANGES.set(0);
             let measured = cache
                 .decode(
                     SharedSignedBlock::reserve(&pool).unwrap(),
@@ -844,7 +974,7 @@ mod tests {
                 )
                 .unwrap();
             assert!(FRAME_WORKER.take().is_none());
-            assert_eq!(EXACT_SUFFIXES.get(), 1);
+            assert_eq!(EXACT_RANGES.get(), 1);
             assert_eq!(worker.reserved_bytes(), 0);
             assert_eq!(measured.block().encode_wire().unwrap(), wire);
             measured.into_block()
@@ -877,11 +1007,11 @@ mod tests {
         assert!(second_field(&bad_prefix[core::Header::SIZE..]).is_none());
         assert!(verify_ordinary_frame(&block, &bad_prefix).is_err());
 
-        EXACT_SUFFIXES.set(0);
+        EXACT_RANGES.set(0);
         FRAME_WORKER.set(Some(AllocationBudget::new(0)));
         verify_ordinary_frame(&block, frame).unwrap();
         assert!(FRAME_WORKER.take().is_none());
-        assert_eq!(EXACT_SUFFIXES.get(), 0);
+        assert_eq!(EXACT_RANGES.get(), 0);
 
         FRAME_WORKER.set(Some(worker));
         core::with_decode_limits_scope(norito::canonical_decode_limits(wire.len()), || {
@@ -901,6 +1031,6 @@ mod tests {
         let _layout = DecodeFlagsGuard::enter(0);
         verify_ordinary_frame(&block, frame).unwrap();
         assert!(FRAME_WORKER.take().is_some());
-        assert_eq!(EXACT_SUFFIXES.get(), 0);
+        assert_eq!(EXACT_RANGES.get(), 0);
     }
 }

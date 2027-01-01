@@ -1487,6 +1487,7 @@
     ["crates/iroha_core/src/sumeragi/amx/native/retained/global/snapshot/fixed.rs", "chain_literal", "TairaGlobal", 1],
     ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "bsc-mainnet", 1],
     ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "ethereum-mainnet", 1],
+    ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "solana-mainnet", 1],
     ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "sora-taira", 1],
     ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "ton-mainnet", 1],
     ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "ton-testnet", 1],
@@ -1641,6 +1642,8 @@
     ["crates/iroha_core/src/smartcontracts/isi/world.rs", "node_policy_read", "pipeline.ivm_max_cycles_upper_bound", 3],
     ["crates/iroha_core/src/state/output_network.rs", "node_policy_read", "pipeline.quarantine_max_txs_per_block", 2],
     ["crates/iroha_core/src/state/output_network.rs", "node_policy_read", "pipeline.quarantine_tx_max_gas", 2],
+    ["crates/iroha_core/src/state/output_payment_run.rs", "node_policy_read", "pipeline.quarantine_max_txs_per_block", 1],
+    ["crates/iroha_core/src/state/output_payment_run.rs", "node_policy_read", "pipeline.quarantine_tx_max_gas", 1],
     ["crates/iroha_core/src/state/repair_rehearsal.rs", "node_policy_read", "pipeline.quarantine_max_txs_per_block", 1],
     ["crates/iroha_core/src/tx.rs", "node_policy_read", "pipeline.ivm_max_cycles_upper_bound", 1],
     ["crates/iroha_core/src/tx.rs", "node_policy_read", "pipeline.ivm_max_decoded_bytes", 1],
@@ -1871,7 +1874,9 @@
      "contains": "pub enum FraudRiskBand {"
     }
    ],
-   "sites": [],
+   "sites": [
+    ["crates/iroha_core/src/state/payment_child.rs", "node_policy_read", "fraud.policy", 1]
+   ],
    "anchors": [
     {
      "path": "crates/iroha_data_model/src/fraud/admission_policy.rs",
@@ -2797,8 +2802,9 @@
    "gates": "anchored AXT: typed unavailable, suspended or unsupported outcomes other than local-resource failures and version checks, which have their own entries. The names fall into two groups, which `note` separates for this entry: outcomes of an engine, profile, provider or protocol that is not available or not finished (EngineUnavailable, ProtocolUnavailable, CompiledProfileUnavailable, NotImplemented and the like), and rejections of a carried parameter value this release does not define (an unsupported degree, bit length, authority kind or layout).",
    "decided_by": "Committed State already decides it.",
    "attribution": "read",
-   "note": "`UnsupportedServices` rejects a service profile that cannot resolve the selected AXT source receipts definition. `AuthenticatedLedgerTimeUnavailable` (crates/iroha_data_model/src/nexus/axt.rs): committed non-genesis State exposes no consensus-authenticated time. A condition of committed State, the same on every validator; no operation is unfinished and nothing is switched.",
+   "note": "`UnsupportedAmount` (crates/iroha_core/src/fastpq/axt_issuance.rs) refuses to issue a spend for an amount that is zero, fractional or wider than 128 bits, before any proof exists. `UnsupportedServices` rejects a service profile that cannot resolve the selected AXT source receipts definition. `AuthenticatedLedgerTimeUnavailable` (crates/iroha_data_model/src/nexus/axt.rs): committed non-genesis State exposes no consensus-authenticated time. A condition of committed State, the same on every validator; no operation is unfinished and nothing is switched.",
    "sites": [
+    ["crates/iroha_core/src/fastpq/axt_issuance.rs", "unavailable", "unsupported", 3],
     ["crates/iroha_core/src/runtime/catalog/axt_source_receipts.rs", "unavailable", "unsupported", 1],
     ["crates/iroha_data_model/src/nexus/axt.rs", "unavailable", "unavailable", 1]
    ]
@@ -2823,14 +2829,14 @@
      "name": "local_fastpq_allocation_refusal_does_not_record_axt_rejection"
     },
     {
-     "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",
-     "name": "only_local_allocation_failure_defers_the_attempt"
+     "path": "crates/iroha_core/src/execution_attempt.rs",
+     "name": "fastpq_deferral_keeps_every_local_refusal_and_no_verdict"
     }
    ],
    "sites": [
     ["crates/fastpq_prover/src/axt_binding/source_occurrence.rs", "unavailable", "local_resource", 3],
     ["crates/iroha_core/src/block/valid/axt_spend.rs", "unavailable", "local_resource", 1],
-    ["crates/iroha_core/src/state/axt_source_transfer.rs", "unavailable", "local_resource", 3],
+    ["crates/iroha_core/src/state/axt_source_transfer.rs", "unavailable", "local_resource", 1],
     ["crates/iroha_core/src/state/axt_source_transfer.rs", "unavailable", "unavailable", 1],
     ["crates/iroha_core/src/state/axt_spend_issuer.rs", "unavailable", "local_resource", 1]
    ]
@@ -3049,7 +3055,7 @@
    "sites": [
     ["crates/fastpq_prover/src/gadgets/public_transfer_statement/execution_effect/funded_preparation.rs", "activation", "lifecycle", 2],
     ["crates/iroha_core/src/state/fastpq_quantity_capture.rs", "activation", "lifecycle", 19],
-    ["crates/iroha_core/src/state/fastpq_quantity_write_plan.rs", "activation", "lifecycle", 12],
+    ["crates/iroha_core/src/state/fastpq_quantity_write_plan.rs", "activation", "lifecycle", 13],
     ["crates/iroha_data_model/src/fastpq/execution_effect.rs", "activation", "lifecycle", 1]
    ]
   },
@@ -3088,8 +3094,8 @@
     ["crates/fastpq_prover/src/error.rs", "unavailable", "unsupported", 1],
     ["crates/iroha_core/src/fastpq/source_prefix_lengths.rs", "unavailable", "unsupported", 2],
     ["crates/iroha_core/src/state/fastpq_quantity_capture.rs", "unavailable", "unsupported", 13],
-    ["crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal.rs", "unavailable", "unsupported", 12],
-    ["crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source.rs", "unavailable", "unsupported", 4],
+    ["crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal.rs", "unavailable", "unsupported", 13],
+    ["crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source.rs", "unavailable", "unsupported", 5],
     ["crates/iroha_core/src/state/fastpq_quantity_capture/source_census.rs", "unavailable", "unsupported", 4],
     ["crates/iroha_data_model/src/fastpq/execution_effect/admitted/fixed.rs", "unavailable", "unsupported", 1],
     ["crates/iroha_data_model/src/fastpq/source_statement.rs", "unavailable", "unsupported", 1]
@@ -3122,7 +3128,7 @@
     ["crates/iroha_core/src/state/fastpq_quantity_capture.rs", "unavailable", "local_resource", 1],
     ["crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal.rs", "unavailable", "local_resource", 1],
     ["crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source.rs", "unavailable", "local_resource", 3],
-    ["crates/iroha_core/src/state/fastpq_quantity_write_plan.rs", "unavailable", "local_resource", 3]
+    ["crates/iroha_core/src/state/fastpq_quantity_write_plan.rs", "unavailable", "local_resource", 4]
    ],
    "note": "The autonomous producer classifies original typed capacity, allocator, Interrupted/WouldBlock and missing optional transport causes; fixed bounds, malformed proofs, identity mismatches and invariants remain terminal. Retrying retains the exact source, statement index and original error. Neither retry nor terminal local proof-production failure rejects or credits a ledger payment. Missing source transport invokes the isolated original-seed executor; no live State or settlement status is published. Exact-root transform preparation/publication and its payload accessor retain the same typed DeviceUnavailable result for missing required GPU execution; Auto/CPU dispatch keeps its deterministic CPU behavior. These are local execution-resource outcomes, not proof-profile or acceptance selectors.",
    "tests": [
@@ -3954,7 +3960,7 @@
    "gates": "Kaigi: code that names an activation or a lifecycle state.",
    "decided_by": "Committed State already decides it.",
    "attribution": "path_rule",
-   "note": "`relay_lifecycle_guard_v1::ensure_no_active_manifest_reference` refuses to retire a relay that a committed call still references: a referential-integrity check on committed State.",
+   "note": "`relay_lifecycle_guard_v1::ensure_no_active_manifest_reference` refuses to retire a relay that a committed call still references: a referential-integrity check on committed State. The earlier modules that the typed-calls addition may follow, the lifecycle module among them, are listed once for every catalog addition by ReleaseCatalog::native_bundles in runtime/catalog/single_rebind.rs, outside this family; a governed selection in committed State activates the addition.",
    "sites": [
     ["crates/iroha_core/src/smartcontracts/isi/kaigi.rs", "activation", "lifecycle", 3]
    ]
@@ -4516,7 +4522,7 @@
    "gates": "SCCP proofs: code that names an activation or a lifecycle state.",
    "decided_by": "Outside the ZK delivery plan; recorded for visibility only.",
    "attribution": "path_rule",
-   "note": "SCCP bridge proofs and governed routes are outside the products of the ZK delivery plan. Proof-admission limits remain the committed ZK validity policy (cfg.zk.validity_policy). Route activation, suspension deadlines and generation membership are committed bridge State. Individually read forgery execution/restoration, liability, evidence and penalty rows use activation_height as the original validator-registration coordinate: captured lane, account, key and activation must agree with retained generation membership; current committee membership cannot substitute. These rows do not establish complete SCCP launch or retirement qualification (sccp.qualification and sccp.unavailable). Persisting a suspension table and cleaning expired rows alone does not establish pause-panel or selective-lift behavior. The forgery offender registration coordinate (`activation_height: offender.activation_height`) moved from forgery/execution.rs into forgery/execution/event_graph.rs. Shared reference_fixture_support.rs is now declared directly under #[cfg(test)] in sccp/mod.rs. Its fixture-only activation and deadline fields are excluded by the existing scanner; production route activation, committed deadlines and remaining SCCP limitations remain recorded unchanged. The TON client reads the activated bucket count to check whether a consumption lookup is in range. Native readiness reads the committed Parliament lifecycle policy and pending work. The projection confers no launch authority. The installed SCCP storage transform and the runtime layout table name SccpLcProfileActivationV1 as the stored value type. The network key expands while the profile row retains its type. These declarations do not activate a profile.",
+   "note": "SCCP bridge proofs and governed routes are outside the products of the ZK delivery plan. Proof-admission limits remain the committed ZK validity policy (cfg.zk.validity_policy). Route activation, suspension deadlines and generation membership are committed bridge State. Individually read forgery execution/restoration, liability, evidence and penalty rows use activation_height as the original validator-registration coordinate: captured lane, account, key and activation must agree with retained generation membership; current committee membership cannot substitute. These rows do not establish complete SCCP launch or retirement qualification (sccp.qualification and sccp.unavailable). Persisting a suspension table and cleaning expired rows alone does not establish pause-panel or selective-lift behavior. The forgery offender registration coordinate (`activation_height: offender.activation_height`) moved from forgery/execution.rs into forgery/execution/event_graph.rs. Shared reference_fixture_support.rs is now declared directly under #[cfg(test)] in sccp/mod.rs. Its fixture-only activation and deadline fields are excluded by the existing scanner; production route activation, committed deadlines and remaining SCCP limitations remain recorded unchanged. The TON client reads the activated bucket count to check whether a consumption lookup is in range. Native readiness reads the committed Parliament lifecycle policy and pending work. The projection confers no launch authority. The installed SCCP storage transform and the runtime layout table name SccpLcProfileActivationV1 as the stored value type. The network key expands while the profile row retains its type. These declarations do not activate a profile. The module names that an SCCP catalog addition may follow are listed by ReleaseCatalog::native_bundles in runtime/catalog/single_rebind.rs; the governed selection still activates the addition.",
    "sites": [
     ["crates/iroha_cli/src/sccp/mod.rs", "activation", "activation", 10],
     ["crates/iroha_cli/src/sccp/origin.rs", "activation", "activation", 9],
@@ -4562,6 +4568,7 @@
     ["crates/iroha_core/src/state/sccp_snapshot_state.rs", "unavailable", "suspended", 7],
     ["crates/iroha_core/src/sumeragi/evidence/sccp_record.rs", "activation", "activation", 2],
     ["crates/iroha_core/src/sumeragi/penalties/sccp.rs", "activation", "activation", 2],
+    ["crates/iroha_data_model/src/isi/installed_sccp.rs", "activation", "activation", 4],
     ["crates/iroha_data_model/src/isi/installed_sccp/governance.rs", "activation", "activation", 5],
     ["crates/iroha_data_model/src/isi/installed_sccp/governance.rs", "activation", "lifecycle", 6],
     ["crates/iroha_data_model/src/isi/installed_sccp/governance.rs", "unavailable", "suspended", 3],
@@ -4569,7 +4576,7 @@
     ["crates/iroha_data_model/src/sccp/events.rs", "activation", "activation", 6],
     ["crates/iroha_data_model/src/sccp/events.rs", "unavailable", "suspended", 1],
     ["crates/iroha_data_model/src/sccp/generation.rs", "activation", "activation", 2],
-    ["crates/iroha_data_model/src/sccp/governance.rs", "activation", "activation", 19],
+    ["crates/iroha_data_model/src/sccp/governance.rs", "activation", "activation", 20],
     ["crates/iroha_data_model/src/sccp/governance.rs", "unavailable", "suspended", 6],
     ["crates/iroha_data_model/src/sccp/light_client.rs", "activation", "activation", 2],
     ["crates/iroha_data_model/src/sccp/native.rs", "activation", "activation", 5],
@@ -4654,6 +4661,28 @@
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/light_client_metadata.rs", "time_budget", "deadline", 18],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/message_metadata.rs", "time_budget", "deadline", 13],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/reconciliation.rs", "time_budget", "deadline", 4]
+   ]
+  },
+  {
+   "id": "sccp.proof_ingress_pacing",
+   "kind": "wall_clock",
+   "status": "not_a_gate",
+   "owner": null,
+   "path": "crates/iroha_core/src/queue/proof_ingress.rs",
+   "symbol": "pub(super) fn charge_sccp_proof(",
+   "gates": "How many proof checks of fee-exempt SCCP transactions one submission source may cause at this node's queue ([queue.sccp_proofs]).",
+   "decided_by": "Nothing in consensus. The allowance is back-pressure of the local queue: a refused submission gets the retryable queue::Error::Full before its proof is checked, and no verdict on the proof is recorded.",
+   "attribution": "read",
+   "note": "LightClientAdmission and charge_forwarded_proofs use the local clock to pace verification. An unused frame returns its charge. Queue admission refunds the source allowance for a successful peer self-claim without refunding shared work. Block validation, execution and proposal selection never read it. It does not apply to a transaction that pays the ordinary fee or to this node's own keeper, and evidence keeps its separate pairing bucket (specs/sccp.md sections 4.9 and 4.19).",
+   "tests": [
+    {
+     "path": "crates/iroha_core/src/queue/proof_ingress/tests.rs",
+     "name": "a_source_repays_the_work_it_started_before_it_starts_more"
+    }
+   ],
+   "sites": [
+    ["crates/iroha_core/src/queue.rs", "core_wall_clock", "instant", 1],
+    ["crates/iroha_core/src/queue/proof_ingress.rs", "wall_clock", "instant", 1]
    ]
   },
   {
@@ -4775,6 +4804,7 @@
     ["crates/iroha_data_model/src/soracloud/hosting.rs", "activation", "lifecycle", 8],
     ["crates/iroha_data_model/src/soracloud/schema.rs", "activation", "lifecycle", 10],
     ["crates/iroha_torii/src/soracloud.rs", "activation", "lifecycle", 42],
+    ["crates/iroha_torii_shared/src/soracloud_status.rs", "activation", "lifecycle", 2],
     ["crates/iroha_cli/src/soracloud.rs", "unavailable", "unavailable", 13],
     ["crates/iroha_core/src/runtime/soracloud_service_permission.rs", "activation", "activation", 2],
     ["crates/iroha_core/src/runtime/soracloud_service_permission.rs", "activation", "lifecycle", 1],
@@ -6338,8 +6368,9 @@
     ["crates/iroha_core/src/sumeragi/evidence_history/funded_attribution/restore.rs", "unavailable", "unsupported", 1],
     ["crates/iroha_data_model/src/sccp/events.rs", "unavailable", "unavailable", 5],
     ["crates/iroha_data_model/src/sccp/inbound.rs", "unavailable", "unavailable", 1],
-    ["crates/iroha_torii/src/sccp/native.rs", "unavailable", "unavailable", 6],
+    ["crates/iroha_torii/src/sccp/native.rs", "unavailable", "unavailable", 5],
     ["crates/iroha_torii/src/sccp/native.rs", "unavailable", "unsupported", 1],
+    ["crates/iroha_torii/src/sccp/solana/service.rs", "unavailable", "unavailable", 1],
     ["crates/irohad/src/sccp_keeper.rs", "unavailable", "unavailable", 4],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs", "unavailable", "unavailable", 4],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/liability.rs", "unavailable", "unavailable", 6],
@@ -6548,7 +6579,7 @@
    "gates": "An admitted query worker waits for the original busy State owner within its caller deadline and stop flag. A snapshot capture that met a busy owner is repeated until its caller deadline.",
    "decided_by": "The original ReleaseWait permits a fresh State acquisition; the clock only bounds the local wait and supplies no State or finality authority.",
    "attribution": "read",
-   "note": "StateViewWaiter::wait checks stop and the unchanged absolute deadline before polling the original release. Spurious or foreign wakes cannot extend it. Expiry returns false and cancels the waiter registration; finality interval reads retain the original Busy refusal or cancellation. Every retry reacquires State owners. State::snapshot_after_busy waits for the release named by the busy refusal, captures again and returns that refusal once the deadline has passed; the first capture runs whatever the clock says. Its callers are Torii read routes and the publication service of irohad. This is query-service resource control, not transaction validity or a protocol timeout.",
+   "note": "StateViewWaiter::wait checks stop and the unchanged absolute deadline before polling the original release. Spurious or foreign wakes cannot extend it. Expiry returns false and cancels the waiter registration; finality interval reads retain the original Busy refusal or cancellation. Every retry reacquires State owners. This is query-service resource control, not transaction validity or a protocol timeout. State::snapshot_after_busy (state/world_state_snapshot.rs) applies the same rule to read-only captures of the World: the first capture always runs, only the release that refused it permits another one, no wake resets the deadline, and expiry returns the original Busy refusal. Its callers are the Torii reads of provider discovery, resource names, transparent settlement and stream-token custody and the Musubi stock discovery of irohad; no block, transaction or proof check calls it.",
    "sites": [
     ["crates/iroha_core/src/state/view_acquisition.rs", "core_wall_clock", "instant", 1],
     ["crates/iroha_core/src/state/world_state_snapshot.rs", "core_wall_clock", "instant", 2]
@@ -6759,7 +6790,7 @@
    "gates": "Deciding an anonymous ballot can fail for this node alone: the board stored for its scope does not recompute, the proof verifier or a pinned frame cannot run, or an envelope or context cannot be decoded or encoded under local resources.",
    "decided_by": "BallotInputErrorV1::is_local and BallotBudgetErrorV1::is_local keep these refusals apart from the verdicts: block execution and block validation defer the block (ExecutionDeferral::VerifierArtifactsUnavailable) and never record a rejection or invalidate the block, and the queue's ballot partition returns Error::Deferred and reserves nothing.",
    "attribution": "read",
-   "note": "The identifiers are the Unavailable variants of BallotInputErrorV1 and BallotBudgetErrorV1, the protocol crate's VerificationUnavailableV1 and BallotExecutionErrorV1::Unavailable they carry, and the queue partition's `unavailable` helper that maps them to Error::Deferred. None reads configuration, a feature, an environment variable or a clock, and none is unfinished work: the verdicts of the same code (an invalid ballot invalidates its block; the two recorded ballot rejections) come from committed State and the carried bytes.",
+   "note": "The identifiers are the Unavailable variants of BallotInputErrorV1 and BallotBudgetErrorV1, the protocol crate's VerificationUnavailableV1 and BallotExecutionErrorV1::Unavailable they carry, and the queue partition's `unavailable` helper that maps them to Error::Deferred. None reads configuration, a feature, an environment variable or a clock, and none is unfinished work: the verdicts of the same code (an invalid ballot invalidates its block; the two recorded ballot rejections) come from committed State and the carried bytes. Application ballots also defer on local failures during envelope decoding, poll lookup, precheck or verification.",
    "tests": [
     {
      "path": "crates/iroha_core/src/governance/parliament_anonymous/ballot_input_tests.rs",
@@ -6771,8 +6802,8 @@
     }
    ],
    "sites": [
-    ["crates/iroha_core/src/governance/parliament_anonymous/ballot_input.rs", "unavailable", "unavailable", 15],
-    ["crates/iroha_core/src/queue/anonymous_ballots.rs", "unavailable", "unavailable", 6]
+    ["crates/iroha_core/src/governance/parliament_anonymous/ballot_input.rs", "unavailable", "unavailable", 19],
+    ["crates/iroha_core/src/queue/anonymous_ballots.rs", "unavailable", "unavailable", 10]
    ]
   },
   {
@@ -6785,10 +6816,10 @@
    "gates": "The queue's partition of signerless anonymous ballots: the typed refusal of a submission its admission checks reject (queue::Error::UnsupportedTransactionAdmission with the stable admission code) and the deadline of a resident ballot's queue residence.",
    "decided_by": "Committed State already decides it.",
    "attribution": "read",
-   "note": "Queue admission is this node's own decision of what it keeps, gossips and offers to a proposer; it never decides whether a ballot is valid. The `unsupported` hits are Error::UnsupportedTransactionAdmission, the queue's existing typed refusal, carrying the code of the ordered admission check that rejected the submission (size, canonical frame, network, scope, window, profile, stamp) or of a rejected proof; the same carried bytes are judged again by every validator at execution against committed State. The window status at admission and at the proposer's offer uses the local clock only to refuse or withhold a ballot early (a locally due or locally closed window); block execution decides the window from the canonical block time. The `deadline` hit is expiry_deadline_with_enqueue_timestamp, the local queue residence of an input without a creation time, as for a sealed commitment: it reclaims a carrier this node keeps and is no validity rule. Nothing here reads node configuration, a feature or an environment variable; the partition's working bounds are recorded in specs/zk_resource_contract.json.",
+   "note": "Queue admission is this node's own decision of what it keeps, gossips and offers to a proposer; it never decides whether a ballot is valid. The `unsupported` hits are Error::UnsupportedTransactionAdmission, the queue's existing typed refusal, carrying the code of the ordered admission check that rejected the submission (size, canonical frame, network, scope, window, profile, stamp) or of a rejected proof; the same carried bytes are judged again by every validator at execution against committed State. The window status at admission and at the proposer's offer uses the local clock only to refuse or withhold a ballot early (a locally due or locally closed window); block execution decides the window from the canonical block time. The `deadline` hit is expiry_deadline_with_enqueue_timestamp, the local queue residence of an input without a creation time, as for a sealed commitment: it reclaims a carrier this node keeps and is no validity rule. Nothing here reads node configuration, a feature or an environment variable; the partition's working bounds are recorded in specs/zk_resource_contract.json. For application polls the queue uses the same refusal for a closed window, failed precheck or invalid proof.",
    "sites": [
     ["crates/iroha_core/src/queue/anonymous_ballots.rs", "time_budget", "deadline", 1],
-    ["crates/iroha_core/src/queue/anonymous_ballots.rs", "unavailable", "unsupported", 4]
+    ["crates/iroha_core/src/queue/anonymous_ballots.rs", "unavailable", "unsupported", 5]
    ]
   },
   {
@@ -7729,7 +7760,7 @@
    "test-network-parliament-signers": {"class": "availability_gate", "entry": "feature.test_network_hooks", "cfg_sites": 2},
    "test-network-private-settlement-evidence": {"class": "availability_gate", "entry": "feature.test_network_hooks", "cfg_sites": 0},
    "zk-ipa-native": {"class": "validity_gate", "entry": "feature.zk_halo2_family", "cfg_sites": 1},
-   "zk-preverify": {"class": "validity_gate", "entry": "feature.zk_halo2_family", "cfg_sites": 18},
+   "zk-preverify": {"class": "validity_gate", "entry": "feature.zk_halo2_family", "cfg_sites": 20},
    "zk-proof-tags": {"class": "validity_gate", "entry": "feature.zk_halo2_family", "cfg_sites": 0},
    "zk-tests": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
    "kagemusha-simulator": {"class": "development_or_test", "reason": "Explicit nonshipping software-key wallet simulator for genuine-proof merchant acceptance; not a node release feature."}
@@ -7757,7 +7788,7 @@
    "application": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
    "bfv-accel": {"class": "acceleration", "reason": "Hardware acceleration or parallelism with a deterministic scalar fallback."},
    "bfv-test-fixtures": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
-   "bls": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 117},
+   "bls": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 118},
    "consensus": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
    "crypto-parity-tests": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
    "default": {"class": "packaging", "reason": "The default feature set of the crate."},
@@ -7911,9 +7942,9 @@
   }
  },
  "summary": {
-  "entries": 254,
-  "sites": 1699,
-  "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 133, "open": 39, "out_of_plan": 21, "unsupported": 18},
-  "by_owner": {"-": 154, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 30, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
+  "entries": 255,
+  "sites": 1709,
+  "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 134, "open": 39, "out_of_plan": 21, "unsupported": 18},
+  "by_owner": {"-": 155, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 30, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
  }
 }

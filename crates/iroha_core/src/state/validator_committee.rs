@@ -11,6 +11,7 @@ use crate::beacon::{
     seat_readiness::verify_global_threshold_beacon_seat_readiness_v1,
 };
 use crate::execution_attempt::ExecutionAttemptError as Attempt;
+use crate::smartcontracts::isi::staking::positions;
 use iroha_data_model::sumeragi::epoch::{
     BeaconEpochBindingV1, ValidatorEpochAuthorizationV1, ValidatorEpochDecisionV1,
     ValidatorGenerationV1,
@@ -154,16 +155,10 @@ fn prepare_staking_obligations(
                 .checked_add(parameters.evidence_horizon_blocks())
                 .and_then(|height| height.checked_add(parameters.slashing_delay_blocks()))
                 .ok_or("committee custody liability height overflows")?;
-            for (share_key, share) in world
-                .public_lane_stake_shares()
-                .iter()
-                .filter(|(share_key, _)| share_key.0 == key.0 && share_key.1 == key.1)
-            {
-                // Only the operator underwrites renewed service. A nomination
-                // already exiting is pinned to the last duty frozen at its request.
-                if share_key.2 != key.1 {
-                    continue;
-                }
+            // Only the operator underwrites renewed service. A nomination
+            // already exiting is pinned to the last duty frozen at its request.
+            let share_key = (key.0, key.1.clone(), key.1.clone());
+            if let Some(share) = world.public_lane_stake_shares().get(&share_key) {
                 let mut retained = share.clone();
                 for pending in retained.pending_unbonds.values_mut() {
                     pending.slashable_through_height =
@@ -172,7 +167,7 @@ fn prepare_staking_obligations(
                         pending.liability_release_height.max(release);
                 }
                 if &retained != share {
-                    updates.shares.push((share_key.clone(), retained));
+                    updates.shares.push((share_key, retained));
                 }
             }
         } else if let Some(requested) = record.election_exit_height
@@ -237,11 +232,7 @@ fn validate_retained_staking_obligations(
         else {
             continue;
         };
-        for (_, share) in world
-            .public_lane_stake_shares()
-            .iter()
-            .filter(|(share_key, _)| share_key.0 == key.0 && share_key.1 == key.1)
-        {
+        for (_, share) in positions(world, &key.0, &key.1) {
             if share.pending_unbonds.values().any(|pending| {
                 (share.staker == record.validator && pending.slashable_through_height < through)
                     || pending.liability_release_height < pending.slashable_through_height

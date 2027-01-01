@@ -356,14 +356,9 @@ fn register_hosting_test_peer(app: &SharedAppState, peer: &Peer) {
 /// One hosted request that `peer` forwards for the client at `remote_ip`.
 #[cfg(feature = "app_api")]
 fn hosted_message(peer: &Peer, remote_ip: Option<&str>) -> PeerMessage<iroha_core::NetworkMessage> {
-    let request = iroha_core::NetworkMessage::ToriiProxyRequest(Arc::new(ToriiProxyRequestV1 {
-        schema_version: TORII_PROXY_REQUEST_VERSION_V1,
-        request_id: Hash::new(b"hosted-request"),
-        deadline_unix_ms: crate::torii_proxy_test_deadline_unix_ms(),
-        hop_count: 0,
-        max_hops: 3,
-        visited_peer_ids: Vec::new(),
-        request: ToriiProxyRequestKindV1::HostedHttp(
+    lane_message(
+        peer,
+        ToriiProxyRequestKindV1::HostedHttp(
             iroha_core::torii_proxy::ToriiHostedHttpProxyRequestV1 {
                 service_name: "web_portal".to_owned(),
                 service_version: "2026.02.0".to_owned(),
@@ -376,9 +371,56 @@ fn hosted_message(peer: &Peer, remote_ip: Option<&str>) -> PeerMessage<iroha_cor
                 remote_ip: remote_ip.map(ToOwned::to_owned),
             },
         ),
+    )
+}
+
+/// One request of `peer` for a lane.
+#[cfg(feature = "app_api")]
+fn lane_message(
+    peer: &Peer,
+    request: ToriiProxyRequestKindV1,
+) -> PeerMessage<iroha_core::NetworkMessage> {
+    let request = iroha_core::NetworkMessage::ToriiProxyRequest(Arc::new(ToriiProxyRequestV1 {
+        schema_version: TORII_PROXY_REQUEST_VERSION_V1,
+        request_id: Hash::new(b"hosted-request"),
+        deadline_unix_ms: crate::torii_proxy_test_deadline_unix_ms(),
+        hop_count: 0,
+        max_hops: 3,
+        visited_peer_ids: Vec::new(),
+        request,
     }));
     let bytes = norito::to_bytes(&request).unwrap().len();
     PeerMessage::new(peer.clone(), request, bytes)
+}
+
+#[cfg(feature = "app_api")]
+#[tokio::test]
+async fn solana_shares_leave_the_sequential_worker_and_its_memory_free() {
+    use iroha_sccp::solana::request::SolanaAttestationRequestV1;
+
+    let app = crate::mk_app_state_for_tests();
+    let network = iroha_core::IrohaNetwork::closed_for_tests();
+    let peer = hosting_test_peer(0x7e);
+    let (requests, mut request_rx) = mpsc::channel(1);
+    let (hosted, mut hosted_rx) = mpsc::channel(1);
+    let queues = WorkQueues { requests, hosted };
+    let share =
+        ToriiProxyRequestKindV1::SolanaShare(SolanaAttestationRequestV1::Clock { seconds: 600 });
+    dispatch(&app, &network, &queues, lane_message(&peer, share.clone())).await;
+    assert!(hosted_rx.try_recv().is_err(), "no node of this network");
+
+    register_hosting_test_peer(&app, &peer);
+    // Someone else uses all of the memory for requests that run one at a time.
+    let Ok(_memory) = try_acquire_torii_proxy_receiver_memory(&app) else {
+        panic!("nobody else uses it");
+    };
+    dispatch(&app, &network, &queues, lane_message(&peer, share)).await;
+    let work = hosted_rx.try_recv().expect("an admitted request");
+    assert!(matches!(
+        &work.request.request,
+        ToriiProxyRequestKindV1::SolanaShare(_)
+    ));
+    assert!(request_rx.try_recv().is_err());
 }
 
 #[cfg(feature = "app_api")]

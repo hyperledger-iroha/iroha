@@ -139,6 +139,7 @@ export async function getIsoStatusTransport(client, messageId, options) {
     {
       paymentResponseLabel: "ISO status response",
       headers: { Accept: "application/json" },
+      params: options.sender ? { sender: options.sender } : undefined,
       signal: options.signal,
       retryProfile: options.retryProfile,
       operatorSigningContext: options.operatorSigningContext,

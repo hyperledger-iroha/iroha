@@ -2,11 +2,11 @@
 use super::*;
 use crate::ClassifyAdmission;
 use crate::network::admission_class_tests::AdmissionFixture as Fixture;
-use iroha_crypto::{Algorithm, KeyPair, encryption::ChaCha20Poly1305};
+use iroha_crypto::{Algorithm, KeyPair, encryption::Aes256Gcm};
 use iroha_model_base::peer::Peer;
 use stream::CreditStream;
 
-type Cipher = ChaCha20Poly1305;
+type Cipher = Aes256Gcm;
 fn key(seed: u8) -> KeyPair {
     KeyPair::try_from_seed(vec![seed; 32], Algorithm::BlsNormal).unwrap()
 }

@@ -2040,6 +2040,13 @@ fn handle_budget_record_enforces_limits_atomically_and_roundtrips() {
         .expect("valid persisted record");
     assert_eq!(record.consumed(), &Quantity::from(10_u64));
     assert_eq!(record.retain_until_slot(), 20, "retention is monotonic");
+    assert!(!record.is_expired(20), "the deadline slot can still charge");
+    assert!(record.is_expired(21));
+    let mut endless = record.clone();
+    endless
+        .try_consume(&key, &Quantity::from(1_u64), u64::MAX)
+        .expect("an issuer may sign the greatest slot");
+    assert!(!endless.is_expired(u64::MAX));
     record
         .try_consume(&key, &Quantity::from(10_u64), 30)
         .expect("the per-use cap does not cap the cumulative budget");
@@ -3455,7 +3462,64 @@ fn policy_snapshot_validation_rejects_order_duplicates_and_stale_versions() {
     );
 }
 #[test]
-fn proof_envelope_shape_matches_manifest_accepts_envelope_and_rejects_raw_root() {
+fn a_local_proof_decode_refusal_is_never_an_invalid_spend() {
+    let issuer = KeyPair::from_seed(vec![0x33; 32], Algorithm::Ed25519);
+    let context = issuer_context(test_network_id(b"sequence-network"), DataSpaceId::new(7));
+    let handle = sample_asset_handle_draft()
+        .sign_by_issuer_v1(context, issuer.private_key())
+        .expect("sign reusable handle");
+    let anchor =
+        sample_finalized_spend_anchor(context.network_id, context.asset_dsid, handle.target_lane);
+    let signed = sample_anchored_spend_draft(handle, &anchor)
+        .sign_by_issuer_v1(
+            anchor,
+            100,
+            AxtSpendNonceV1::try_new([0x77; 32]).expect("non-zero nonce"),
+            issuer.private_key(),
+        )
+        .expect("sign the anchored spend");
+    let exhausted =
+        norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+    norito::core::with_decode_limits_scope(exhausted, || {
+        assert!(matches!(
+            signed.issuer_payload_v1(),
+            Err(AxtAnchoredSpendValidationErrorV1::LocalProofDecode(_))
+        ));
+        assert!(matches!(
+            AxtSourceTransferReplayKeyV1::from_spend_v1(&signed),
+            Err(AxtAnchoredSpendValidationErrorV1::LocalProofDecode(_))
+        ));
+        let proof = signed.draft.proof.as_ref().expect("inline proof");
+        assert!(
+            proof_envelope_for_manifest(
+                proof,
+                anchor.dataspace_id,
+                signed.draft.handle.manifest_view_root,
+            )
+            .is_err()
+        );
+    });
+    signed.issuer_payload_v1().expect("the same spend is valid");
+    let mut malformed = signed;
+    malformed
+        .draft
+        .proof
+        .as_mut()
+        .expect("proof")
+        .payload
+        .truncate(8);
+    assert_eq!(
+        malformed.issuer_payload_v1(),
+        Err(AxtAnchoredSpendValidationErrorV1::Proof)
+    );
+}
+fn proof_shape_matches(proof: &ProofBlob, dsid: DataSpaceId, manifest_root: [u8; 32]) -> bool {
+    proof_envelope_for_manifest(proof, dsid, manifest_root)
+        .expect("no local decode refusal")
+        .is_some()
+}
+#[test]
+fn proof_envelope_for_manifest_accepts_envelope_and_rejects_raw_root() {
     let dsid = DataSpaceId::new(17);
     let manifest_root = [0xA5; 32];
     let envelope = AxtProofEnvelope {
@@ -3472,11 +3536,7 @@ fn proof_envelope_shape_matches_manifest_accepts_envelope_and_rejects_raw_root()
         payload: encoded,
         expiry_slot: None,
     };
-    assert!(proof_envelope_shape_matches_manifest(
-        &proof,
-        dsid,
-        manifest_root
-    ));
+    assert!(proof_shape_matches(&proof, dsid, manifest_root));
     let missing_binding = AxtProofEnvelope {
         dsid,
         manifest_root,
@@ -3490,7 +3550,7 @@ fn proof_envelope_shape_matches_manifest_accepts_envelope_and_rejects_raw_root()
         payload: norito::to_bytes(&missing_binding).expect("encode envelope"),
         expiry_slot: None,
     };
-    assert!(!proof_envelope_shape_matches_manifest(
+    assert!(!proof_shape_matches(
         &missing_binding_proof,
         dsid,
         manifest_root
@@ -3499,11 +3559,7 @@ fn proof_envelope_shape_matches_manifest_accepts_envelope_and_rejects_raw_root()
         payload: manifest_root.to_vec(),
         expiry_slot: Some(5),
     };
-    assert!(!proof_envelope_shape_matches_manifest(
-        &raw_proof,
-        dsid,
-        manifest_root
-    ));
+    assert!(!proof_shape_matches(&raw_proof, dsid, manifest_root));
     let mut oversized_envelope = envelope;
     oversized_envelope.proof = vec![0; MAX_AXT_PROOF_BLOB_PAYLOAD_BYTES];
     let oversized_payload =
@@ -3513,11 +3569,7 @@ fn proof_envelope_shape_matches_manifest_accepts_envelope_and_rejects_raw_root()
         payload: oversized_payload,
         expiry_slot: None,
     };
-    assert!(!proof_envelope_shape_matches_manifest(
-        &oversized,
-        dsid,
-        manifest_root
-    ));
+    assert!(!proof_shape_matches(&oversized, dsid, manifest_root));
 }
 #[test]
 fn fastpq_binding_shape_requires_strictly_increasing_target_dsids() {
@@ -3557,7 +3609,7 @@ fn fastpq_binding_shape_requires_canonical_remote_spend_commitment_set() {
     );
 }
 #[test]
-fn proof_envelope_shape_matches_manifest_rejects_alternate_layout_and_restores_flags() {
+fn proof_envelope_for_manifest_rejects_alternate_layout_and_restores_flags() {
     let dsid = DataSpaceId::new(21);
     let manifest_root = [0xD2; 32];
     let envelope = AxtProofEnvelope {
@@ -3596,20 +3648,12 @@ fn proof_envelope_shape_matches_manifest_rejects_alternate_layout_and_restores_f
             norito::core::effective_decode_flags(),
             Some(alternate_flags)
         );
-        assert!(proof_envelope_shape_matches_manifest(
-            &canonical_proof,
-            dsid,
-            manifest_root
-        ));
+        assert!(proof_shape_matches(&canonical_proof, dsid, manifest_root));
         assert_eq!(
             norito::core::effective_decode_flags(),
             Some(alternate_flags)
         );
-        assert!(!proof_envelope_shape_matches_manifest(
-            &alternate_proof,
-            dsid,
-            manifest_root
-        ));
+        assert!(!proof_shape_matches(&alternate_proof, dsid, manifest_root));
         assert_eq!(
             norito::core::effective_decode_flags(),
             Some(alternate_flags)
@@ -3618,7 +3662,7 @@ fn proof_envelope_shape_matches_manifest_rejects_alternate_layout_and_restores_f
     assert_eq!(norito::core::effective_decode_flags(), prior_flags);
 }
 #[test]
-fn proof_envelope_shape_matches_manifest_rejects_synthetic_binding_shape() {
+fn proof_envelope_for_manifest_rejects_synthetic_binding_shape() {
     let dsid = DataSpaceId::new(20);
     let manifest_root = [0xC1; 32];
     let mut binding = sample_fastpq_binding(dsid);
@@ -3636,11 +3680,7 @@ fn proof_envelope_shape_matches_manifest_rejects_synthetic_binding_shape() {
         payload: norito::to_bytes(&envelope).expect("encode envelope"),
         expiry_slot: None,
     };
-    assert!(!proof_envelope_shape_matches_manifest(
-        &proof,
-        dsid,
-        manifest_root
-    ));
+    assert!(!proof_shape_matches(&proof, dsid, manifest_root));
     let mut binding = sample_fastpq_binding(dsid);
     binding.claim_type = "synthetic".to_string();
     let envelope = AxtProofEnvelope {
@@ -3656,11 +3696,7 @@ fn proof_envelope_shape_matches_manifest_rejects_synthetic_binding_shape() {
         payload: norito::to_bytes(&envelope).expect("encode envelope"),
         expiry_slot: None,
     };
-    assert!(!proof_envelope_shape_matches_manifest(
-        &proof,
-        dsid,
-        manifest_root
-    ));
+    assert!(!proof_shape_matches(&proof, dsid, manifest_root));
     let mut binding = sample_fastpq_binding(dsid);
     binding.target_dsids.clear();
     let envelope = AxtProofEnvelope {
@@ -3676,14 +3712,10 @@ fn proof_envelope_shape_matches_manifest_rejects_synthetic_binding_shape() {
         payload: norito::to_bytes(&envelope).expect("encode envelope"),
         expiry_slot: None,
     };
-    assert!(!proof_envelope_shape_matches_manifest(
-        &proof,
-        dsid,
-        manifest_root
-    ));
+    assert!(!proof_shape_matches(&proof, dsid, manifest_root));
 }
 #[test]
-fn proof_envelope_shape_matches_manifest_rejects_mismatch() {
+fn proof_envelope_for_manifest_rejects_mismatch() {
     let dsid = DataSpaceId::new(18);
     let other = DataSpaceId::new(19);
     let manifest_root = [0xB4; 32];
@@ -3702,28 +3734,16 @@ fn proof_envelope_shape_matches_manifest_rejects_mismatch() {
         payload: encoded,
         expiry_slot: None,
     };
-    assert!(!proof_envelope_shape_matches_manifest(
-        &proof,
-        dsid,
-        manifest_root
-    ));
+    assert!(!proof_shape_matches(&proof, dsid, manifest_root));
     let raw_proof = ProofBlob {
         payload: bad_root.to_vec(),
         expiry_slot: Some(7),
     };
-    assert!(!proof_envelope_shape_matches_manifest(
-        &raw_proof,
-        dsid,
-        manifest_root
-    ));
+    assert!(!proof_shape_matches(&raw_proof, dsid, manifest_root));
     let zero_root = [0u8; 32];
     let zero_proof = ProofBlob {
         payload: zero_root.to_vec(),
         expiry_slot: None,
     };
-    assert!(!proof_envelope_shape_matches_manifest(
-        &zero_proof,
-        dsid,
-        zero_root
-    ));
+    assert!(!proof_shape_matches(&zero_proof, dsid, zero_root));
 }

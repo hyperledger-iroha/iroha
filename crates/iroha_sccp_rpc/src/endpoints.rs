@@ -82,11 +82,18 @@ pub enum HttpEndpointKind {
     EthereumBeacon,
     /// BNB Smart Chain JSON-RPC.
     Bsc,
+    /// Solana JSON-RPC.
+    Solana,
 }
 
 impl HttpEndpointKind {
     /// Every HTTP endpoint list.
-    pub const ALL: [Self; 3] = [Self::EthereumExecution, Self::EthereumBeacon, Self::Bsc];
+    pub const ALL: [Self; 4] = [
+        Self::EthereumExecution,
+        Self::EthereumBeacon,
+        Self::Bsc,
+        Self::Solana,
+    ];
 
     /// Configuration key of the list.
     pub const fn as_str(self) -> &'static str {
@@ -94,6 +101,7 @@ impl HttpEndpointKind {
             Self::EthereumExecution => "ethereum_execution",
             Self::EthereumBeacon => "ethereum_beacon",
             Self::Bsc => "bsc",
+            Self::Solana => "solana",
         }
     }
 
@@ -103,6 +111,7 @@ impl HttpEndpointKind {
             Self::EthereumExecution => defaults::sccp::endpoints::ETHEREUM_EXECUTION,
             Self::EthereumBeacon => defaults::sccp::endpoints::ETHEREUM_BEACON,
             Self::Bsc => defaults::sccp::endpoints::BSC,
+            Self::Solana => defaults::sccp::endpoints::SOLANA,
         }
     }
 
@@ -112,6 +121,7 @@ impl HttpEndpointKind {
             Self::EthereumExecution => &endpoints.ethereum_execution,
             Self::EthereumBeacon => &endpoints.ethereum_beacon,
             Self::Bsc => &endpoints.bsc,
+            Self::Solana => &endpoints.solana,
         }
     }
 }
@@ -1023,8 +1033,8 @@ mod tests {
         }
         assert_eq!(
             HttpEndpointKind::ALL.map(HttpEndpointKind::as_str),
-            ["ethereum_execution", "ethereum_beacon", "bsc"],
-            "the HTTP endpoint kinds are execution, beacon and BSC"
+            ["ethereum_execution", "ethereum_beacon", "bsc", "solana"],
+            "the HTTP endpoint kinds are execution, beacon, BSC and Solana"
         );
         let keeper = SccpLightClientKeeper::default();
         let from_config =

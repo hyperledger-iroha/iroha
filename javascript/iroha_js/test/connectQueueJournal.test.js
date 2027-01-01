@@ -462,6 +462,50 @@ test("memory journal pop oldest removes entries", async () => {
   assert.equal(Number(remaining[0].sequence), 3);
 });
 
+test("memory journal decodes each live record once when draining one at a time", async (t) => {
+  const journal = new ConnectQueueJournal("AQID", { storage: "memory" });
+  const sequences = [4, 1, 3, 2];
+  for (const sequence of sequences) {
+    await journal.append("app", sequence, [sequence], { receivedAtMs: 10 });
+  }
+  const decode = t.mock.method(ConnectJournalRecord, "decode");
+  const pops = await Promise.all(sequences.map(() => journal.popOldest("app", 1, { nowMs: 11 })));
+  assert.deepEqual(pops.map(([record]) => record.sequence), sequences.map(BigInt));
+  assert.equal(decode.mock.callCount(), sequences.length);
+  assert.deepEqual(await journal.records("app", { nowMs: 11 }), []);
+});
+
+test("a memory pop expires the unpopped tail even if the clock later moves back", async () => {
+  const journal = new ConnectQueueJournal("AQID", { storage: "memory" });
+  await journal.append("app", 1, [1], { receivedAtMs: 10 });
+  await journal.append("app", 2, [2], { receivedAtMs: 10, ttlMs: 5 });
+  await journal.append("app", 3, [3], { receivedAtMs: 10 });
+  await journal.append("wallet", 4, [4], { receivedAtMs: 10 });
+  const [first] = await journal.popOldest("app", 1, { nowMs: 15 });
+  assert.equal(first.sequence, 1n);
+  const remaining = await journal.records("app", { nowMs: 14 });
+  assert.deepEqual(remaining.map((record) => record.sequence), [3n]);
+  const reverse = await journal.popOldest("wallet", 1, { nowMs: 14 });
+  assert.deepEqual(reverse.map((record) => record.sequence), [4n]);
+});
+
+test("memory pops skip corrupt frames and full reads discard them permanently", async (t) => {
+  const journal = new ConnectQueueJournal("AQID", { storage: "memory" });
+  const encode = t.mock.method(ConnectJournalRecord.prototype, "encode");
+  for (const sequence of [1, 2, 3, 4, 5]) {
+    await journal.append("app", sequence, [sequence], { receivedAtMs: 10 });
+  }
+  const damaged = [encode.mock.calls[1].result, encode.mock.calls[3].result];
+  for (const frame of damaged) frame[frame.length - 1] ^= 1;
+  const clock = { nowMs: 11 };
+  const popped = await journal.popOldest("app", 2, clock);
+  assert.deepEqual(popped.map((record) => record.sequence), [1n, 3n]);
+  const remaining = await journal.records("app", clock);
+  assert.deepEqual(remaining.map((record) => record.sequence), [5n]);
+  for (const frame of damaged) frame[frame.length - 1] ^= 1;
+  assert.deepEqual(await journal.popOldest("app", 5, clock), remaining);
+});
+
 test("memory journal enforces limits", async () => {
   const journal = new ConnectQueueJournal("AQQDAQ", {
     storage: "memory",

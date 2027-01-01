@@ -85,7 +85,7 @@ variable {a : Caller} {s cache : Nat} {b d : Stack} {m : Process}
 
 private theorem storedQ (room : Space a s cache) (acc : Access a m)
     (h : Resident a s cache b m d) (p : Nat) (v : Bytes) (size : v.length = 32)
-    (lo : sp a-80 ≤ p) (hi : p+32 ≤ sp a+641) :
+    (lo : sp a-1696 ≤ p) (hi : p+32 ≤ sp a+641) :
     ∃ out, storeQ m p v = some out ∧ Resident a s cache b out (put d p v) ∧
       Access a out ∧ bytes out = put (bytes m) p v := by
   have wr := acc true p 32 lo hi

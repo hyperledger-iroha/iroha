@@ -24,6 +24,9 @@ pub(crate) mod global_state;
 pub mod phase;
 /// Committed private-settlement extension policy and original local refusal ownership.
 pub(crate) mod policy;
+/// One-shot process cuts for real-process restart trials; shipping builds never compile them.
+#[cfg(any(test, feature = "test-network-private-settlement-evidence"))]
+pub(crate) mod process_cut;
 /// Purpose-separated participant votes, quorum certificates, and receipts.
 pub(crate) mod protocol;
 /// Durable access-controlled restricted sidecar storage.

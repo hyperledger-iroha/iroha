@@ -118,6 +118,13 @@ It uses the governed keyed State activation: the network takes its certified ste
 Parliament family, and a real vote with notice and all four support signatures selects
 `iroha.kaigi.sessions.v1`. Neither the ledger nor a client gets a test switch for it.
 
+The Parliament decision reader acquires all four signed row batches at one applied
+height. Only a 429 or 503 for that read can restart capture. It discards partial
+batches, checks the tip again and signs fresh requests within the same eight
+attempts. A denied grant, invalid binding or failed proof ends verification.
+The harness waits for validators and their disposable brokers to shut down on
+startup failure, on an early campaign exit and before the final file checks.
+
 Every member uses the SDK against its own validator. Its trust is the signed genesis: it verifies
 each decision up to the validator's tip with the native Sumeragi verifier, takes the State schema that
 the harness computes from the enacted selection, and accepts rows only with a proof against that
@@ -146,7 +153,7 @@ again on the live channels. A rejected media frame always fails the test.
 | Incomplete, reordered, hidden and changed rows, an earlier block, an earlier schema | Each fails verification of a batch that verified before. The reader takes no earlier block. |
 | An auditor's grants | The header alone is not enough. Header and page give a view without a seat. After a revocation Torii answers 403 and the reader has no view. A restored grant works again. |
 | Eviction while the guest's validator is down | The guest's route reports revocation and its request for another ticket fails. The other two get new keys and go on. The guest, with its old view and all payloads, opens nothing. After the restart its validator refuses the roster. It needs a new invitation and returns with a fresh media identity. |
-| Relay interruption | Both relays carry sessions before the primary stops. The two affected members get fresh session labels through the surviving exit. All three exchange encrypted media. |
+| Relay interruption | Match each live label to its initial ticket and join on the same hub connection. Both relays must carry live sessions. Stop the relay serving two members, even if admission retries changed their routes. Both affected members must open new sessions and receive fresh labels through the surviving exit. Ticket renewals do not count. All three exchange encrypted media. |
 | Hub restart | On Unix, at least one joined member must authenticate the original hub's signed `Unavailable` for its prior session. Forced termination on other systems provides no such evidence. A new hub process reopens the same private state. All three members reconnect with fresh session labels and exchange encrypted media. |
 | Cold restart of all four validators | The same roster is proven everywhere, and media goes on with a room that existed before. |
 | Payment | A host's usage report and an idle session move no money. The claim of a third account pays the host the price of the acknowledged time once. A forged voucher and an early refund get the exact native refusal. |
@@ -182,6 +189,11 @@ First run these exact non-network leaves from the captured binaries with `--exac
 - Network harness: `kaigi_privacy_network::kaigi_proof_corruption_preserves_framing_and_public_instances`
 - Network harness: `kaigi_privacy_network::kaigi_standing_requires_exact_admission_and_usage`
 - Core: `privacy_release_evidence::kaigi::tests::typed_call_proofs_bind_the_constant_authorization_root`
+- Campaign harness: `parliament::campaign_shutdown_waits_on_error_and_hands_off_once`
+- Campaign harness: `parliament::decision::row_backoff_respects_proof_capacity_and_never_retries_an_authority_error`
+- Campaign harness: `parliament::decision::unavailable_row_discards_the_partial_cut_and_bounds_all_retries`
+- Campaign harness: `parliament::kaigi::media::network::joins_pair_only_with_initial_opens_on_the_same_socket`
+- Campaign harness: `parliament::kaigi::media::failover_uses_current_joins_even_after_a_route_retry`
 - Campaign harness: `parliament::kaigi::private_usage_matches_the_release_segments`
 - Campaign harness: `parliament::kaigi::signed_genesis_with_kaigi_keys_fits_the_input_limit`
 - Campaign harness: `parliament::kaigi::media::processes::readiness_requires_a_bound_local_port`

@@ -2043,6 +2043,17 @@ impl SignedTransaction {
         identity_probe::note_call(self);
         self.memoized_entrypoint_hash()
     }
+    /// Read an already established intent without encoding or initializing a cold memo.
+    /// This counts as one identity request, including on a miss. Admission callers
+    /// must establish gate coverage before inspecting even a warm transaction.
+    #[cfg(feature = "transparent_api")]
+    #[inline]
+    pub fn installed_entrypoint_hash(&self) -> Option<HashOf<TransactionEntrypoint>> {
+        #[cfg(any(test, feature = "identity-probe"))]
+        identity_probe::note_call(self);
+        self.entrypoint_hash.0.get().copied()
+    }
+
     #[inline]
     fn memoized_entrypoint_hash(&self) -> Result<HashOf<TransactionEntrypoint>, norito::Error> {
         self.entrypoint_hash
@@ -2065,6 +2076,47 @@ impl SignedTransaction {
         let hash = match self.entrypoint_hash.0.get() {
             Some(hash) => *hash,
             None => self.compute_entrypoint_hash()?,
+        };
+        Ok(PreparedEntrypointIdentity {
+            transaction: self,
+            hash,
+        })
+    }
+    /// [`Self::prepare_entrypoint_identity`] together with the payload hash that the
+    /// signature covers, from one bare fixed V1 serialization of the payload.
+    ///
+    /// Each value equals its independent derivation, and the codec work differs from it, for
+    /// the reasons [`Self::canonical_identities`] gives.
+    ///
+    /// # Errors
+    /// Returns the original codec failure without producing a partial identity.
+    pub fn prepare_signed_intent(
+        &self,
+    ) -> Result<(PreparedEntrypointIdentity<'_>, HashOf<TransactionPayload>), norito::Error> {
+        #[cfg(any(test, feature = "identity-probe"))]
+        {
+            identity_probe::note_call(self);
+            identity_probe::note_computation(self);
+        }
+        let payload = norito::codec::encode_bare_with_layout(
+            &self.payload,
+            norito::core::WireLayout::Compact,
+        )?;
+        let intent = self.intent_of_encoded(&payload)?;
+        Ok((intent, HashOf::from_untyped_unchecked(Hash::new(&payload))))
+    }
+    /// The memoized intent, or else the hash of the external projection around `payload`,
+    /// this transaction's own bare payload bytes.
+    fn intent_of_encoded(
+        &self,
+        payload: &[u8],
+    ) -> Result<PreparedEntrypointIdentity<'_>, norito::Error> {
+        let hash = match self.entrypoint_hash.0.get() {
+            Some(hash) => *hash,
+            None => {
+                let intent = HashOf::try_new(&EncodedExternalEntrypoint(payload))?;
+                HashOf::from_untyped_unchecked(Hash::from(intent))
+            }
         };
         Ok(PreparedEntrypointIdentity {
             transaction: self,
@@ -2162,21 +2214,12 @@ impl SignedTransaction {
             },
             &mut envelope,
         )?;
-        let entrypoint = match self.entrypoint_hash.0.get() {
-            Some(hash) => *hash,
-            None => {
-                let intent = HashOf::try_new(&EncodedExternalEntrypoint(&payload))?;
-                HashOf::from_untyped_unchecked(Hash::from(intent))
-            }
-        };
+        let entrypoint = self.intent_of_encoded(&payload)?;
         Ok(SignedTransactionIdentities {
             payload_hash: HashOf::from_untyped_unchecked(Hash::new(&payload)),
             envelope_hash: HashOf::from_untyped_unchecked(Hash::new(&envelope)),
             envelope_len: envelope.len(),
-            entrypoint: PreparedEntrypointIdentity {
-                transaction: self,
-                hash: entrypoint,
-            },
+            entrypoint,
         })
     }
     /// Injects a set of fictitious instructions into the transaction payload for testing.

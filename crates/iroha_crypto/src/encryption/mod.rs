@@ -13,23 +13,47 @@
 //! with the same `key`.
 //!
 //! [`crate::encryption::SymmetricEncryptor`] accepts the algorithms that implement
-//! [`crate::encryption::Cipher`]. [`crate::encryption::ChaCha20Poly1305`] is the only one,
-//! as it is the only one used by the Iroha p2p transport protocol.
+//! [`crate::encryption::Cipher`]. [`crate::encryption::Aes256Gcm`] seals the records of the Iroha
+//! p2p transport protocol. [`crate::encryption::ChaCha20Poly1305`] seals everything else.
 //!
 //! The portable [`crate::encryption::Cipher`] kernels are monomorphic functions of this
 //! crate. With `p2p-accel`, `SymmetricEncryptor::new_for_transport` uses the TLS
-//! provider's in-place implementation of the same algorithm. A consumer executes the code
+//! provider's in-place implementation of the same algorithm. A transport key seals at most
+//! [`crate::encryption::TRANSPORT_SEAL_LIMIT`] records. A consumer executes the code
 //! this crate generates for the cipher whatever its own build profile is. A generic
 //! [`aead::AeadInOut`] call is instead instantiated in the crate that makes it: a node built
 //! without optimization then seals and opens every transport frame with an unoptimized
 //! cipher, which costs seconds per maximum-size consensus payload.
 use crate::SessionKey;
 use aead::{AeadCore, AeadInOut, KeyInit, TagPosition};
+#[cfg(feature = "p2p-accel")]
+pub use aes_gcm::Aes256Gcm;
 pub use chacha20poly1305::ChaCha20Poly1305;
 use rand::rngs::SysError;
 use rand::rngs::SysRng;
 use rand_core::TryRng;
-use std::{convert::TryFrom, mem, vec::Vec};
+use std::{
+    convert::TryFrom,
+    mem,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    vec::Vec,
+};
+
+/// AES-256-GCM with the same 96-bit nonce and 128-bit tag as the RustCrypto
+/// alias. Using the direct AES dependency avoids enabling its default hardware
+/// dispatch in builds that did not request acceleration.
+#[cfg(not(feature = "p2p-accel"))]
+pub type Aes256Gcm = aes_gcm::AesGcm<aes::Aes256, aes::cipher::consts::U12>;
+
+/// Records that one end of a transport session may seal under its key.
+///
+/// Both ends seal with random 96-bit nonces under one session key. A repeated nonce would
+/// expose the AES-GCM authentication key, so NIST SP 800-38D section 8.3 allows at most
+/// 2^32 such seals per key. Each end may use half of them.
+pub const TRANSPORT_SEAL_LIMIT: u64 = 1 << 31;
 /// An error that can occur during encryption or decryption
 #[derive(thiserror::Error, Debug, Clone, Copy)]
 pub enum Error {
@@ -51,9 +75,9 @@ pub enum Error {
     /// Provided key material has an invalid length
     #[error("Provided key material has an invalid length")]
     InvalidKeyLength,
-}
-fn random_nonce<E: AeadCore>() -> Result<aead::Nonce<E>, Error> {
-    random_nonce_from_rng::<E, _>(&mut SysRng)
+    /// The transport key has sealed as many records as is safe with random nonces
+    #[error("Transport key reached its limit of sealed records")]
+    SealLimit,
 }
 fn random_nonce_from_rng<E, R>(rng: &mut R) -> Result<aead::Nonce<E>, Error>
 where
@@ -84,6 +108,11 @@ mod sealed {
         const TRANSPORT_ALGORITHM: &'static aws_lc_rs::aead::Algorithm =
             &aws_lc_rs::aead::CHACHA20_POLY1305;
     }
+    impl Sealed for super::Aes256Gcm {
+        #[cfg(feature = "p2p-accel")]
+        const TRANSPORT_ALGORITHM: &'static aws_lc_rs::aead::Algorithm =
+            &aws_lc_rs::aead::AES_256_GCM;
+    }
 }
 /// An AEAD algorithm whose detached seal and open kernels this crate compiles.
 ///
@@ -112,27 +141,34 @@ pub trait Cipher: AeadInOut + KeyInit + sealed::Sealed {
         tag: &aead::Tag<Self>,
     ) -> Result<(), aead::Error>;
 }
-impl Cipher for ChaCha20Poly1305 {
-    #[inline(never)]
-    fn seal_detached(
-        &self,
-        nonce: &aead::Nonce<Self>,
-        aad: &[u8],
-        message: &mut [u8],
-    ) -> Result<aead::Tag<Self>, aead::Error> {
-        self.encrypt_inout_detached(nonce, aad, message.into())
-    }
-    #[inline(never)]
-    fn open_detached(
-        &self,
-        nonce: &aead::Nonce<Self>,
-        aad: &[u8],
-        message: &mut [u8],
-        tag: &aead::Tag<Self>,
-    ) -> Result<(), aead::Error> {
-        self.decrypt_inout_detached(nonce, aad, message.into(), tag)
-    }
+/// Compile the never-inlined kernels of one algorithm in this crate.
+macro_rules! cipher_kernels {
+    ($cipher:ty) => {
+        impl Cipher for $cipher {
+            #[inline(never)]
+            fn seal_detached(
+                &self,
+                nonce: &aead::Nonce<Self>,
+                aad: &[u8],
+                message: &mut [u8],
+            ) -> Result<aead::Tag<Self>, aead::Error> {
+                self.encrypt_inout_detached(nonce, aad, message.into())
+            }
+            #[inline(never)]
+            fn open_detached(
+                &self,
+                nonce: &aead::Nonce<Self>,
+                aad: &[u8],
+                message: &mut [u8],
+                tag: &aead::Tag<Self>,
+            ) -> Result<(), aead::Error> {
+                self.decrypt_inout_detached(nonce, aad, message.into(), tag)
+            }
+        }
+    };
 }
+cipher_kernels!(ChaCha20Poly1305);
+cipher_kernels!(Aes256Gcm);
 /// The message and tag slots of `message || tag` or `tag || message` storage, by the
 /// algorithm's tag position. `None` when the storage cannot hold a tag.
 fn split_tag<E: AeadCore>(body: &mut [u8]) -> Option<(&mut [u8], &mut [u8])> {
@@ -152,7 +188,7 @@ fn split_tag<E: AeadCore>(body: &mut [u8]) -> Option<(&mut [u8], &mut [u8])> {
 enum Backend<E> {
     Portable(E),
     #[cfg(feature = "p2p-accel")]
-    Transport(std::sync::Arc<aws_lc_rs::aead::LessSafeKey>),
+    Transport(Arc<aws_lc_rs::aead::LessSafeKey>),
 }
 
 impl<E: Cipher> Backend<E> {
@@ -213,6 +249,8 @@ where
     E: Cipher,
 {
     encryptor: Backend<E>,
+    /// Records sealed under a transport key by all handles to it. `None` has no limit.
+    seals: Option<Arc<AtomicU64>>,
 }
 impl<E> SymmetricEncryptor<E>
 where
@@ -222,6 +260,7 @@ where
     pub fn new(encryptor: E) -> Self {
         Self {
             encryptor: Backend::Portable(encryptor),
+            seals: None,
         }
     }
 
@@ -229,6 +268,8 @@ where
     ///
     /// With `p2p-accel` the TLS provider selects a native kernel for the host.
     /// The portable implementation uses the same key, nonce, AAD and tag layout.
+    /// This handle and its clones together seal at most [`TRANSPORT_SEAL_LIMIT`] records with
+    /// generated nonces. Afterwards they return [`Error::SealLimit`] but still open records.
     ///
     /// # Errors
     /// Returns [`Error::InvalidKeyLength`] for a wrong key size or
@@ -245,10 +286,14 @@ where
                 UnboundKey::new(algorithm, key).map_err(|_| Error::Encryption(aead::Error))?;
             Ok(Self {
                 encryptor: Backend::Transport(LessSafeKey::new(key).into()),
+                seals: Some(Arc::default()),
             })
         }
         #[cfg(not(feature = "p2p-accel"))]
-        Self::new_with_key(key)
+        Ok(Self {
+            seals: Some(Arc::default()),
+            ..Self::new_with_key(key)?
+        })
     }
     /// Create a new [`SymmetricEncryptor`] from a [`SessionKey`]
     ///
@@ -273,7 +318,8 @@ where
     ///
     /// # Errors
     /// Returns [`Error::NonceGeneration`] if random nonce generation fails,
-    /// [`Error::InertNonce`] if the RNG returns all-zero nonce material, or
+    /// [`Error::InertNonce`] if the RNG returns all-zero nonce material,
+    /// [`Error::SealLimit`] if a transport key is exhausted, or
     /// [`Error::Encryption`] if the cipher rejects the payload.
     pub fn encrypt_easy<A: AsRef<[u8]>>(&self, aad: A, plaintext: A) -> Result<Vec<u8>, Error> {
         let mut envelope = Vec::new();
@@ -288,7 +334,8 @@ where
     ///
     /// # Errors
     /// Returns [`Error::NonceGeneration`] if random nonce generation fails,
-    /// [`Error::InertNonce`] if the RNG returns all-zero nonce material, or
+    /// [`Error::InertNonce`] if the RNG returns all-zero nonce material,
+    /// [`Error::SealLimit`] if a transport key is exhausted, or
     /// [`Error::Encryption`] if the cipher rejects the payload.
     pub fn encrypt_easy_into<'a, A: AsRef<[u8]>>(
         &self,
@@ -296,7 +343,7 @@ where
         plaintext: A,
         out: &'a mut Vec<u8>,
     ) -> Result<&'a [u8], Error> {
-        let nonce = random_nonce::<E>()?;
+        let nonce = self.fresh_nonce(&mut SysRng)?;
         let plaintext = plaintext.as_ref();
         let nonce_len = mem::size_of::<aead::Nonce<E>>();
         let tag_len = mem::size_of::<aead::Tag<E>>();
@@ -316,7 +363,8 @@ where
     ///
     /// # Errors
     /// Returns [`Error::NotEnoughData`] for missing nonce/tag slots,
-    /// [`Error::NonceGeneration`] or [`Error::InertNonce`] for nonce failure, or
+    /// [`Error::NonceGeneration`] or [`Error::InertNonce`] for nonce failure,
+    /// [`Error::SealLimit`] if a transport key is exhausted, or
     /// [`Error::Encryption`] if the cipher rejects the payload.
     pub fn encrypt_easy_in_place<A: AsRef<[u8]>>(
         &self,
@@ -337,8 +385,21 @@ where
         if data.len() < nonce_len + tag_len {
             return Err(Error::NotEnoughData);
         }
-        let nonce = random_nonce_from_rng::<E, _>(rng)?;
+        let nonce = self.fresh_nonce(rng)?;
         self.seal_envelope(&nonce, aad, data)
+    }
+
+    /// Draw a random nonce, counting it against the limit of a transport key.
+    fn fresh_nonce<R: TryRng<Error = SysError>>(
+        &self,
+        rng: &mut R,
+    ) -> Result<aead::Nonce<E>, Error> {
+        if let Some(seals) = &self.seals
+            && seals.fetch_add(1, Ordering::Relaxed) >= TRANSPORT_SEAL_LIMIT
+        {
+            return Err(Error::SealLimit);
+        }
+        random_nonce_from_rng::<E, _>(rng)
     }
 
     /// Seal an envelope whose message slot is initialized, writing `nonce` and the tag
@@ -559,7 +620,7 @@ mod tests {
     #[test]
     fn encrypt_with_nonce_roundtrip() {
         let encryptor = encryptor();
-        let nonce = random_nonce::<ChaCha20Poly1305>().expect("nonce");
+        let nonce = random_nonce_from_rng::<ChaCha20Poly1305, _>(&mut SysRng).expect("nonce");
         let aad = b"encrypt test";
         let message = b"Hello and Goodbye!";
         let ciphertext = encryptor
@@ -680,3 +741,6 @@ mod initialized_tests;
 
 #[cfg(test)]
 mod kernel_tests;
+
+#[cfg(test)]
+mod transport_tests;

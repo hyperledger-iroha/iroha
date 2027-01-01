@@ -739,7 +739,7 @@ fn catalog_slot_ids_enforce_every_sparse_slot_multiplicity_and_reject_unknowns()
             slot.wire_id(),
         );
     }
-    for unknown in [0, 53, 61, u16::MAX] {
+    for unknown in [0, 8, 53, 61, u16::MAX] {
         assert_eq!(
             validate_catalog_slot_ids([unknown]),
             Err(BrokerError::BindingMismatch),
@@ -1669,15 +1669,18 @@ fn governance_checkpoint_slot_wire_mapping_roundtrips_replay_state() {
         (Slot::PublishIntent, 2),
         (Slot::ProducerCheckpoint, 3),
         (Slot::ProducerPublishIntent, 4),
-        (Slot::IpfsRequestReplay, 5),
         (Slot::SignedHeadRequestReplay, 6),
     ] {
         assert_eq!(sealed_slot_to_wire(slot), wire);
         assert_eq!(sealed_slot_from_wire(wire), Ok(slot));
     }
-    assert_eq!(sealed_slot_from_wire(0), Err(BrokerError::Protocol));
-    assert_eq!(sealed_slot_from_wire(7), Err(BrokerError::Protocol));
-    assert!(!sealed_slot_is_transient(Slot::IpfsRequestReplay));
+    // Code 5 stays unassigned.
+    for unassigned in [0, 5, 7] {
+        assert_eq!(
+            sealed_slot_from_wire(unassigned),
+            Err(BrokerError::Protocol)
+        );
+    }
     assert!(!sealed_slot_is_transient(Slot::SignedHeadRequestReplay));
 }
 #[test]

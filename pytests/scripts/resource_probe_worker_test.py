@@ -255,6 +255,51 @@ def test_capture_failure_retains_partial_files_without_qualifying_reference(tmp_
     assert not (path / 'preflight-0000000000.json').exists()
 
 
+def test_capture_syncs_all_body_names_before_the_manifest_and_then_its_name(tmp_path, monkeypatch):
+    path = capture_dir(tmp_path)
+    sync = os.fsync
+    order = []
+
+    def record(fd):
+        sync(fd)
+        info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode):
+            order.append('directory')
+        else:
+            name, = [p.name for p in path.iterdir() if p.stat().st_ino == info.st_ino]
+            order.append(name)
+
+    with worker.CaptureDirectory(path, allocation()) as directory:
+        monkeypatch.setattr(worker.os, 'fsync', record)
+        reference = directory.publish('preflight', 0, observation(), probe._Deadline(1))
+    bodies = [f'preflight-0000000000-peer-{peer:04}-{role}.body'
+              for peer in range(4) for role in ('status', 'metrics')]
+    assert order == [*bodies, 'directory', reference.name, 'directory']
+
+
+@pytest.mark.parametrize('failure', [1, 2])
+def test_capture_directory_sync_failure_cannot_return_a_manifest(tmp_path, monkeypatch, failure):
+    path = capture_dir(tmp_path)
+    sync = os.fsync
+    barriers = []
+
+    def fail_directory(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            barriers.append(len(list(path.iterdir())))
+            if len(barriers) == failure:
+                raise OSError('directory sync failed')
+        sync(fd)
+
+    with worker.CaptureDirectory(path, allocation()) as directory:
+        monkeypatch.setattr(worker.os, 'fsync', fail_directory)
+        with pytest.raises(OSError, match='directory sync failed'):
+            directory.publish('preflight', 0, observation(), probe._Deadline(1))
+        assert barriers == [8, 9][:failure]
+        assert (path / 'preflight-0000000000.json').exists() == (failure == 2)
+        with pytest.raises(probe.ProbeError, match='capture_owner_failed'):
+            directory.publish('preflight', 0, observation(), probe._Deadline(1))
+
+
 def test_capture_timeout_covers_flush_and_publication(tmp_path, monkeypatch):
     clock = [10_000_000_000]
     monkeypatch.setattr(probe.time, 'monotonic_ns', lambda: clock[0])

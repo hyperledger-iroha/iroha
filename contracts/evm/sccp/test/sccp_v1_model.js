@@ -1277,7 +1277,7 @@ const CONTROL_TYPE =
   "tuple(uint64 controlNonce, uint8 track, bool parliamentPaused, uint64 fastPauseUntilMs, bytes32 certificateId, " +
   `bytes32 effectHash, uint32 leafIndex, bytes32[] path, ${BLOCK_TYPE} block)`;
 
-/** The 24 functions of the §5.2.2 selector table, written from the specification. */
+/** The 25 functions of the §5.2.2 selector table, written from the specification. */
 const SCCP_FUNCTIONS = Object.freeze([
   `function submitCheckpoints(${CERTIFICATE_TYPE}[] certificates)`,
   `function finalizeFromTaira(${CERTIFICATE_TYPE} certificate, ${MESSAGE_TYPE} proof) returns (bytes32)`,
@@ -1305,6 +1305,7 @@ const SCCP_FUNCTIONS = Object.freeze([
   "function tairaNetworkId() view returns (bytes32)",
   "function routeRevision() view returns (uint32)",
   "function maxWrappedSupply() view returns (uint256)",
+  "function contractURI() view returns (string)",
 ]);
 
 const ERC20_FUNCTIONS = Object.freeze([

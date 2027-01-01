@@ -33,6 +33,17 @@ use iroha_data_model::fastpq::{
 use iroha_data_model::isi::error::InstructionExecutionError;
 use source_census::QuantitySourceCensusState;
 
+#[cfg(test)]
+thread_local! {
+    /// One original quantity preparation at which a competing owner takes all
+    /// but the specified number of bytes. Consumed before the first admission.
+    pub(super) static QUANTITY_PRESSURE: std::cell::Cell<Option<(Hash, usize)>> =
+        const { std::cell::Cell::new(None) };
+    /// Starve just the optional parent backing after all mandatory admissions.
+    pub(super) static ARCHIVE_PRESSURE: std::cell::Cell<Option<Hash>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// A finite diagnostic; no attacker-controlled message or unbounded evidence is retained.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QuantityCaptureIssue {
@@ -83,6 +94,11 @@ pub struct QuantityMutationObservation {
     plan: Option<QuantityWritePlan<QuantityWriteKey, Quantity>>,
 }
 impl QuantityMutationObservation {
+    /// Whether no typed or raw operation is still open or was left unowned.
+    pub(super) const fn is_unused(&self) -> bool {
+        !self.owned && !self.unowned && self.plan.is_none()
+    }
+
     /// Mark an actual mutation after fallible prechecks and before the first write.
     pub(crate) fn changed(&mut self) {
         if !self.owned {
@@ -282,6 +298,56 @@ impl QuantityCandidateArchive {
         pending.observe(&child);
         child.apply();
         self.apply(pending);
+    }
+
+    /// Every retained source fact in archive order. The count of applied World
+    /// children is left out: it is checked against the original storage owners.
+    #[cfg(test)]
+    pub(super) fn facts_for_test(&self) -> (Vec<(Hash, Vec<u8>)>, String) {
+        use iroha_data_model::fastpq::FastpqExecutionEffectCommitmentV1;
+
+        // QuantityTape's Debug output only gives the number of effects. Compare
+        // the actual canonical frame and independently replay each complete tape.
+        let tapes = self
+            .entries
+            .iter()
+            .map(|(hash, entry)| {
+                let wire = entry.wire();
+                if self.issue.is_none() {
+                    let replay = FastpqExecutionEffectCommitmentV1::try_from(wire).unwrap();
+                    assert_eq!(self.commitments.get(hash), Some(&replay));
+                }
+                (*hash, norito::encode_canonical(wire).unwrap())
+            })
+            .collect();
+        let accounting = format!(
+            "{:?} {:?} {:?} {}",
+            self.entries
+                .iter()
+                .map(|(_, entry)| entry.measurement)
+                .collect::<Vec<_>>(),
+            self.usage,
+            self.issue,
+            self.commitments.facts_for_test()
+        );
+        (tapes, accounting)
+    }
+
+    /// Distinguish an optional tape prefix from the full mandatory journal.
+    #[cfg(test)]
+    pub(super) fn payment_counts_for_test(&self) -> (usize, usize) {
+        (self.entries.len(), self.commitments.entry_count())
+    }
+
+    /// Give a single disposable observation a data space fee balance.
+    #[cfg(test)]
+    pub(super) fn substitute_payment_fee_scope_for_test(&mut self, dataspace: DataSpaceId) {
+        assert_eq!(self.entries.len(), 1);
+        self.entries.for_each_mut(|entry| {
+            entry.tape.substitute_fee_scope_for_test(
+                iroha_data_model::asset::AssetBalanceScope::Dataspace(dataspace),
+            );
+        });
     }
 
     /// Inspect the original optional-capture diagnostic without changing custody.
@@ -1129,6 +1195,16 @@ impl StateTransaction<'_, '_> {
             },
         };
         let authority_digest = self.prepared_transfer_digests.authority_digest(authority);
+        #[cfg(test)]
+        let _pressure = QUANTITY_PRESSURE.get().and_then(|(target, leave)| {
+            if target != entry_hash {
+                return None;
+            }
+            QUANTITY_PRESSURE.set(None);
+            let budget = self.pipeline_ivm_prepared_cache.execution_budget();
+            let take = budget.limit_bytes() - budget.reserved_bytes() - leave;
+            Some(budget.try_reserve_bytes(take).unwrap())
+        });
         let (journal, frame) = match PreparedQuantityJournal::prepare(
             self,
             context,
@@ -1309,6 +1385,13 @@ impl StateTransaction<'_, '_> {
             .entries
             .prepare_growth(None, pending_capacity, budget)
             .map_err(QuantityCaptureIssue::from_buffer)?;
+        #[cfg(test)]
+        let _archive_pressure = (ARCHIVE_PRESSURE.get() == Some(entry_hash)).then(|| {
+            ARCHIVE_PRESSURE.set(None);
+            budget
+                .try_reserve_bytes(budget.limit_bytes() - budget.reserved_bytes())
+                .unwrap()
+        });
         let parent_backing = parent
             .entries
             .prepare_growth(

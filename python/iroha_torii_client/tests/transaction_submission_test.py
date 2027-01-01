@@ -462,6 +462,7 @@ def test_explicit_auth_and_session_defaults_are_preserved_with_tuple_timeout() -
         (400, "PRTRY:SCCP_EVIDENCE_REJECTED"),
         (400, "PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION"),
         (400, "PRTRY:PROVED_EXECUTION_UNAVAILABLE"),
+        (400, "PRTRY:ADDRESS_BOUND_EXECUTION_REQUIRED"),
         (400, "PRTRY:RUNTIME_REJECTED"),
         (400, None),
         (403, "PRTRY:UNREGISTERED_AUTHORITY"),

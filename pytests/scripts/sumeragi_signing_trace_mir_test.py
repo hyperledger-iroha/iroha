@@ -26,6 +26,7 @@ def test_frame_inventory(trace_mir):
     facts = trace.frame(trace_mir)
     assert facts["cuts"] == ["commit_height", "on_block_applied"]
     assert set(facts["dynamic"]) == trace.DYNAMIC_CALLEES
+    assert ("request_authoring", "<dyn crypto::Crypto as crypto::Crypto>::hash_payload") in facts["dynamic"]
     assert {family for family, _ in facts["writers"].values()} == {
         "prepare", "vote", "timeout", "persist", "proposal", "advance", "learn"}
 
@@ -78,6 +79,10 @@ MUTATIONS = {
     # A new trait-object callee reached from handle.
     "new dynamic callee": lambda m: mutate_item(
         m, "route", "_4 = copy ((*_1).35: u8);", "_4 = copy ((*_1).35: u8);\n        _99 = <dyn Fn() as Fn<()>>::call(copy _98, const ()) -> [return: bb1, unwind continue];"),
+    # Even a previously reviewed trait method is forbidden at the hashing site.
+    "wrong authoring method": lambda m: mutate_item(
+        m, "request_authoring", "<dyn crypto::Crypto as crypto::Crypto>::hash_payload(",
+        "<dyn crypto::Crypto as crypto::Crypto>::verify("),
     # advance_to proposes unconditionally.
     "unconditional propose": lambda m: mutate_item(
         m, "advance_to", "switchInt(copy _3) -> [0: bb30, otherwise: bb29];", "goto -> bb29;"),

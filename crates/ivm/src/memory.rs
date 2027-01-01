@@ -708,13 +708,8 @@ impl Memory {
     }
     /// Preload data into the input region. Used by tests/host before execution.
     pub fn preload_input(&mut self, offset: u64, bytes: &[u8]) -> Result<(), VMError> {
-        if offset > Memory::INPUT_SIZE {
-            return Err(VMError::Trap(VmTrap::MemoryOutOfBounds));
-        }
-        let len = bytes.len() as u64;
-        let end_off = offset
-            .checked_add(len)
-            .ok_or(VMError::Trap(VmTrap::MemoryOutOfBounds))?;
+        // Overflow saturates above the input window and is rejected by the same check.
+        let end_off = offset.saturating_add(bytes.len() as u64);
         if end_off > Memory::INPUT_SIZE {
             return Err(VMError::Trap(VmTrap::MemoryOutOfBounds));
         }
@@ -2734,6 +2729,38 @@ mod tests {
         assert_eq!(budget.reserved_bytes(), 0);
     }
     #[test]
+    fn merkle_updates_preserve_leaf_rounding_and_heap_overlap_for_empty_writes() {
+        let mut memory = Memory::new_with_stack_limit(Memory::MIN_STACK_SIZE).unwrap();
+        let heap = Memory::HEAP_START as usize;
+        let end = heap + Memory::HEAP_MAX_SIZE as usize;
+        for (start, len, leaves, touches_heap) in [
+            (heap, 0, 0, false),
+            (heap + 32, 0, 0, true),
+            (heap + 1, 0, 1, true),
+            (end, 0, 0, false),
+            (end + 1, 0, 1, false),
+            (heap - 32, 32, 1, false),
+            (heap - 1, 2, 2, true),
+            (end - 1, 2, 2, true),
+            (end, 4096, 128, false),
+            (heap + 31, 4098, 130, true),
+        ] {
+            memory.dirty_chunks.clear();
+            memory.modified_chunks.clear();
+            memory.heap_contains_data = false;
+            memory.dirty = false;
+            memory.update_merkle(start, len);
+            assert!(memory.dirty);
+            assert_eq!(memory.heap_contains_data, touches_heap);
+            let first = start / MERKLE_CHUNK_BYTES;
+            for set in [&memory.dirty_chunks, &memory.modified_chunks] {
+                assert_eq!(set.len(), leaves);
+                assert!(set.iter().eq(first..first + leaves));
+            }
+        }
+    }
+
+    #[test]
     fn bulk_writes_match_per_leaf_tracking_across_commits() {
         let mut memory = Memory::new_with_stack_limit(Memory::MIN_STACK_SIZE).unwrap();
         let mut pending = DirtyChunks::new(memory.merkle_leaf_count(), None).unwrap();
@@ -2902,16 +2929,28 @@ mod tests {
     #[test]
     fn preload_input_out_of_bounds_fails() {
         let mut mem = Memory::new();
-        // Offset equal to INPUT_SIZE should be rejected even for empty writes.
-        assert!(matches!(
-            mem.preload_input(Memory::INPUT_SIZE, &[1]),
-            Err(VMError::Trap(VmTrap::MemoryOutOfBounds))
-        ));
-        // Writing past the end should also fail.
-        assert!(matches!(
-            mem.preload_input(Memory::INPUT_SIZE - 1, &[1, 2]),
-            Err(VMError::Trap(VmTrap::MemoryOutOfBounds))
-        ));
+        let end = Memory::INPUT_SIZE;
+        for (offset, bytes) in [
+            (end, &[1][..]),
+            (end - 1, &[1, 2]),
+            (end + 1, &[]),
+            (u64::MAX, &[1]),
+            (u64::MAX - 95, &[1; 96]),
+        ] {
+            assert!(matches!(
+                mem.preload_input(offset, bytes),
+                Err(VMError::Trap(VmTrap::MemoryOutOfBounds))
+            ));
+        }
+        assert!(!mem.dirty);
+        assert!(mem.dirty_chunks.is_empty() && mem.modified_chunks.is_empty());
+
+        // A write may end exactly at the window boundary, including an empty write there.
+        mem.preload_input(end, &[]).unwrap();
+        assert!(mem.dirty_chunks.is_empty() && mem.modified_chunks.is_empty());
+        mem.preload_input(end - 96, &[0xa5; 96]).unwrap();
+        assert_eq!(mem.dirty_chunks.len(), 3);
+        assert_eq!(mem.modified_chunks.len(), 3);
     }
     /// VM stage of the resource contract (`specs/zk_resource_contract.json`, groups
     /// `guest_memory` and `vm_handles`): the heap and the input window are inclusive at their

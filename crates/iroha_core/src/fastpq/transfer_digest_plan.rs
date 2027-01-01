@@ -4,6 +4,7 @@ mod accounts;
 use super::{
     Hash, PoseidonDigestScratch, TransferDeltaTranscript, append_transfer_fields, halo2_poseidon,
 };
+use crate::block::ahead::{Ahead, Batches};
 use accounts::Accounts;
 use iroha_allocation::{AllocationBudget, ChargedBuffer};
 use iroha_data_model::{
@@ -12,23 +13,73 @@ use iroha_data_model::{
     transaction::{Executable, SignedTransaction},
 };
 use rayon::{ThreadPool, prelude::*};
-use std::sync::LazyLock;
+#[cfg(feature = "iroha-core-tests")]
+use std::sync::atomic::AtomicBool;
+use std::sync::{
+    Arc, LazyLock,
+    atomic::{AtomicU64, Ordering},
+};
+
+/// Lets a benchmark compare both schedules in one program: with it neither digests nor
+/// signature equations start before State reaches them. Node builds do not contain it.
+#[cfg(feature = "iroha-core-tests")]
+pub(crate) static STAGING_DISABLED: AtomicBool = AtomicBool::new(false);
 
 // Cover a full large proposal. The separate process-wide scratch pool fits two
 // concurrent 20,000-payment plans without consuming State execution credits.
 const MAX_PAYMENTS: usize = 32_768;
 const MAX_WORDS: usize = 40;
+/// Staged rows per pool job. A worker returns to State's requests within about a millisecond,
+/// while most rows still share one absorbed prefix.
+const STAGED_ROWS: usize = 64;
 const _: () = assert!(MAX_PAYMENTS <= u16::MAX as usize && MAX_WORDS <= u8::MAX as usize);
 static PREPARATION_BUDGET: LazyLock<AllocationBudget> =
     LazyLock::new(|| AllocationBudget::new(16 * 1024 * 1024));
 
+/// One digest, written once by whichever thread hashes the row and readable by all.
+///
+/// A run is shared while the pool completes it, and an unfinished row is only a miss. The
+/// charged row has no room for a separate flag. [`Hash::prehashed`] always sets the lowest bit
+/// of the last byte, so the last word of a digest is never zero and marks it complete.
+#[derive(Default)]
+struct DigestCell([AtomicU64; 4]);
+
+impl DigestCell {
+    fn set(&self, digest: Hash) {
+        #[cfg(test)]
+        assert!(self.get().is_none(), "completed payment hashed twice");
+        let bytes = <[u8; Hash::LENGTH]>::from(digest);
+        // The mark is stored last and releases the words before it.
+        for (cell, word) in self.0.iter().zip(bytes.as_chunks::<8>().0) {
+            cell.store(u64::from_ne_bytes(*word), Ordering::Release);
+        }
+    }
+
+    fn get(&self) -> Option<Hash> {
+        let [a, b, c, mark] = &self.0;
+        let mark = mark.load(Ordering::Acquire);
+        if mark == 0 {
+            return None;
+        }
+        let [a, b, c] = [a, b, c].map(|word| word.load(Ordering::Relaxed));
+        let mut bytes = [0; Hash::LENGTH];
+        for (to, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip([a, b, c, mark]) {
+            *to = word.to_ne_bytes();
+        }
+        Some(Hash::prehashed(bytes))
+    }
+}
+
 struct PaymentDigest {
     call: Hash,
     words: [u64; MAX_WORDS],
+    /// Position before prefix sorting. Only a complete, unfiltered staged
+    /// plan uses this to recheck the original frozen call at every ordinal.
+    ordinal: u16,
     // A byte covers the fixed preimage. On 64-bit hosts this saves eight
     // bytes per row, enough for the optional call index below.
     len: u8,
-    digest: Option<Hash>,
+    digest: DigestCell,
 }
 
 impl PaymentDigest {
@@ -43,13 +94,19 @@ impl PaymentDigest {
             .as_chunks::<2>()
             .0
     }
+
+    /// Complete exactly one occurrence.
+    fn finish(&self, state: &halo2_poseidon::PoseidonWordPrefix, depth: usize) {
+        self.digest.set(Hash::prehashed(
+            state.hash_suffix(&self.packed()[2 * depth..]),
+        ));
+    }
 }
 
-// Walk a compressed radix tree over sorted pairs, without allocating nodes.
-// The first and last rows determine the common prefix of the entire slice.
-// Absorb it once before distributing branches, even across worker boundaries.
+/// Absorb each common prefix once in both schedules. Rows that end at the same depth or
+/// branch apart are split into parallel jobs of `grain` rows.
 fn hash_payment_chunk(
-    rows: &mut [PaymentDigest],
+    rows: &[PaymentDigest],
     state: halo2_poseidon::PoseidonWordPrefix,
     depth: usize,
     grain: usize,
@@ -57,9 +114,7 @@ fn hash_payment_chunk(
     // A singleton has no more shared work. Finish directly from the
     // inherited state without comparing its remaining pairs to themselves.
     if let [row] = rows {
-        row.digest = Some(Hash::prehashed(
-            state.hash_suffix(&row.packed()[2 * depth..]),
-        ));
+        row.finish(&state, depth);
         return;
     }
     let Some((first, last)) = rows.first().zip(rows.last()) else {
@@ -71,15 +126,12 @@ fn hash_payment_chunk(
     let state = state.extend(&first[..common]);
     let shared = depth + common;
     if common == first.len() && common == last.len() {
-        let start = 2 * shared;
-        let finish = |row: &mut PaymentDigest| {
-            row.digest = Some(Hash::prehashed(state.hash_suffix(&row.packed()[start..])));
-        };
+        let finish = |row: &PaymentDigest| row.finish(&state, shared);
         if rows.len() > grain {
-            rows.par_chunks_mut(grain)
-                .for_each(|chunk| chunk.iter_mut().for_each(finish));
+            rows.par_chunks(grain)
+                .for_each(|chunk| chunk.iter().for_each(finish));
         } else {
-            rows.iter_mut().for_each(finish);
+            rows.iter().for_each(finish);
         }
         return;
     }
@@ -87,16 +139,20 @@ fn hash_payment_chunk(
     // one more pair, so recursion is bounded by the packed preimage width.
     let same_branch =
         |a: &PaymentDigest, b: &PaymentDigest| a.prefix().get(shared) == b.prefix().get(shared);
-    let branch = |chunk: &mut [PaymentDigest]| hash_payment_chunk(chunk, state, shared, grain);
+    let visit = |chunk: &[PaymentDigest]| hash_payment_chunk(chunk, state, shared, grain);
     if rows.len() > grain {
-        rows.par_chunk_by_mut(same_branch).for_each(branch);
+        rows.par_chunk_by(same_branch).for_each(visit);
     } else {
-        rows.chunk_by_mut(same_branch).for_each(branch);
+        rows.chunk_by(same_branch).for_each(visit);
     }
 }
 
-fn hash_payments(rows: &mut [PaymentDigest], pool: Option<&ThreadPool>) {
+fn sort_payments(rows: &mut [PaymentDigest]) {
     rows.sort_unstable_by(|left, right| left.prefix().cmp(right.prefix()));
+}
+
+/// Hash sorted rows, dividing them among the workers of `pool`.
+fn hash_payments(rows: &[PaymentDigest], pool: Option<&ThreadPool>) {
     let initial = halo2_poseidon::PoseidonWordPrefix::new(&[]);
     match pool {
         Some(pool) if rows.len() > 1 && pool.current_num_threads() > 1 => {
@@ -108,15 +164,48 @@ fn hash_payments(rows: &mut [PaymentDigest], pool: Option<&ThreadPool>) {
 }
 
 /// Locally computed hashes, retained only through validation of the original block.
+///
+/// A staged plan shares its runs with the pool jobs that complete them. Dropping the plan
+/// cancels the rest and returns every charge before the drop ends.
 #[derive(Default)]
-pub(crate) struct PreparedTransferDigests(Option<DigestRuns>, Accounts);
+pub(crate) struct PreparedTransferDigests(
+    Option<Arc<DigestRuns>>,
+    Accounts,
+    Option<Ahead<DigestRuns>>,
+);
 
-/// The first run is ready before the first input. The second is detached for
-/// parallel preparation and is visible to readers only after the scoped join.
-/// The rows of both runs are admitted before either optional index.
+/// Execution makes the first run ready before the first input and joins the
+/// second after the lead. Both row buffers precede either optional index.
 struct DigestRuns {
     first: DigestRun,
     rest: Option<DigestRun>,
+    /// Test-only fault, taken from the State thread that stages the runs.
+    #[cfg(test)]
+    panic: bool,
+}
+
+impl DigestRuns {
+    /// The rows of the first run and then those of the second, in the order of their batches.
+    fn batches(&self) -> impl Iterator<Item = &[PaymentDigest]> {
+        std::iter::once(&self.first)
+            .chain(&self.rest)
+            .flat_map(|run| run.rows.as_slice().chunks(STAGED_ROWS))
+    }
+}
+
+impl Batches for DigestRuns {
+    fn count(&self) -> usize {
+        self.batches().count()
+    }
+
+    fn run(&self, batch: usize) {
+        #[cfg(test)]
+        if self.panic {
+            std::panic::panic_any("injected digest unwind");
+        }
+        let rows = self.batches().nth(batch).expect("a counted batch");
+        hash_payments(rows, None);
+    }
 }
 
 /// For large runs, retain the prefix-sorted rows in place and index their
@@ -171,16 +260,25 @@ impl DigestRun {
         true
     }
 
-    fn finish(&mut self, pool: Option<&ThreadPool>) {
+    /// Bring equal prefixes together and index the calls. An indexed run never moves a row
+    /// again, so the pool can complete it behind a shared reference.
+    fn arrange(&mut self) -> bool {
         let rows = self.rows.as_mut_slice();
-        hash_payments(rows, pool);
-        if let Some(positions) = &mut self.positions
-            && Self::index_calls(rows, positions)
-        {
-            return;
+        sort_payments(rows);
+        self.positions
+            .as_mut()
+            .is_some_and(|positions| Self::index_calls(rows, positions))
+    }
+
+    fn finish(&mut self, pool: Option<&ThreadPool>) {
+        let indexed = self.arrange();
+        hash_payments(self.rows.as_slice(), pool);
+        if !indexed {
+            self.positions = None;
+            self.rows
+                .as_mut_slice()
+                .sort_unstable_by_key(|row| row.call);
         }
-        self.positions = None;
-        rows.sort_unstable_by_key(|row| row.call);
     }
 
     fn lookup(&self, call: &Hash, words: &[u64]) -> Option<Hash> {
@@ -194,7 +292,7 @@ impl DigestRun {
         };
         let row = &rows[index];
         if row.packed() == words {
-            row.digest
+            row.digest.get()
         } else {
             None
         }
@@ -211,7 +309,8 @@ pub(crate) struct CompletedPaymentHashes(DigestRun);
 impl CompletedPaymentHashes {
     /// Expose the second run to live execution and source sealing together.
     pub(crate) fn install(self, prepared: &mut PreparedTransferDigests) {
-        prepared.0.as_mut().expect("original payment plan").rest = Some(self.0);
+        let runs = prepared.0.as_mut().and_then(Arc::get_mut);
+        runs.expect("original payment plan").rest = Some(self.0);
     }
 }
 
@@ -250,32 +349,34 @@ impl PreparedTransferDigests {
         lead: usize,
     ) -> (Self, Option<PendingPaymentHashes>) {
         let accounts = Accounts::new(sources.size_hint().1.unwrap_or(0), &PREPARATION_BUDGET);
-        let payments = sources.filter_map(|(call, signed)| {
-            let Executable::Instructions(instructions) = signed.instructions() else {
-                return None;
-            };
-            let [instruction] = instructions.as_ref() else {
-                return None;
-            };
-            let any = instruction.as_any();
-            let payment =
-                if let Some(TransferBox::Asset(payment)) = any.downcast_ref::<TransferBox>() {
-                    payment
-                } else {
-                    any.downcast_ref::<TransferAsset>()?
-                };
-            // Bound speculative packing to short key identities. Other accounts
-            // and instruction shapes compute the hash during movement preparation.
-            let ed25519 = |account: &iroha_data_model::account::AccountId| {
-                account.single_key_algorithm() == Ok(iroha_crypto::Algorithm::Ed25519)
-            };
-            (payment.source.account() == signed.authority()
-                && ed25519(signed.authority())
-                && ed25519(&payment.destination)
-                && !payment.object.is_zero())
-            .then_some((call, payment))
-        });
+        let payments = sources.filter_map(|(call, tx)| Some((call, Self::payment(tx)?)));
         Self::pack(payments, pool, &PREPARATION_BUDGET, lead, accounts)
+    }
+
+    /// One common eligibility check for both the gated and the frozen inputs.
+    fn payment(signed: &SignedTransaction) -> Option<&TransferAsset> {
+        let Executable::Instructions(instructions) = signed.instructions() else {
+            return None;
+        };
+        let [instruction] = instructions.as_ref() else {
+            return None;
+        };
+        let any = instruction.as_any();
+        let payment = if let Some(TransferBox::Asset(payment)) = any.downcast_ref::<TransferBox>() {
+            payment
+        } else {
+            any.downcast_ref::<TransferAsset>()?
+        };
+        // Bound speculative packing to short key identities. Other accounts
+        // and instruction shapes compute the hash during movement preparation.
+        let ed25519 = |account: &iroha_data_model::account::AccountId| {
+            account.single_key_algorithm() == Ok(iroha_crypto::Algorithm::Ed25519)
+        };
+        (payment.source.account() == signed.authority()
+            && ed25519(signed.authority())
+            && ed25519(&payment.destination)
+            && !payment.object.is_zero())
+        .then_some(payment)
     }
 
     #[cfg(test)]
@@ -294,10 +395,40 @@ impl PreparedTransferDigests {
         lead: usize,
         mut accounts: Accounts,
     ) -> (Self, Option<PendingPaymentHashes>) {
-        let mut payments = payments.peekable();
-        if payments.peek().is_none() {
+        let lead = if pool.is_some_and(|p| p.current_num_threads() > 1) {
+            lead
+        } else {
+            usize::MAX
+        };
+        let Some((rows, tail)) = Self::pack_rows(payments, budget, lead, &mut accounts) else {
             return (Self::default(), None);
-        }
+        };
+        let mut first = DigestRun::new(rows, budget);
+        first.finish(pool);
+        let runs = DigestRuns {
+            first,
+            rest: None,
+            #[cfg(test)]
+            panic: false,
+        };
+        let pending = tail.map(|rows| PendingPaymentHashes(DigestRun::new(rows, budget)));
+        accounts.index(budget);
+        (Self(Some(Arc::new(runs)), accounts, None), pending)
+    }
+
+    /// Both schedules use the same charged rows, capacity ceiling, field
+    /// encodings and delimiter. The ordinary schedule also accepts a partial run.
+    fn pack_rows<'a>(
+        payments: impl Iterator<Item = (Hash, &'a TransferAsset)>,
+        budget: &AllocationBudget,
+        lead: usize,
+        accounts: &mut Accounts,
+    ) -> Option<(
+        ChargedBuffer<PaymentDigest>,
+        Option<ChargedBuffer<PaymentDigest>>,
+    )> {
+        let mut payments = payments.peekable();
+        payments.peek()?;
         // Size a partial plan under contention. This observation is only a hint:
         // ChargedBuffer still admits the entire backing before allocation. A race
         // or a missed row takes the ordinary exact scalar path at both consumers.
@@ -309,22 +440,18 @@ impl PreparedTransferDigests {
             .min(MAX_PAYMENTS)
             .min(available / size_of::<PaymentDigest>());
         if capacity == 0 {
-            return (Self::default(), None);
+            return None;
         }
-        let first_len = if pool.is_some_and(|p| p.current_num_threads() > 1) {
-            lead.clamp(1, capacity)
-        } else {
-            capacity
-        };
+        let first_len = lead.clamp(1, capacity);
         let Ok(mut rows) = ChargedBuffer::new(first_len, budget) else {
-            return (Self::default(), None);
+            return None;
         };
         let mut tail = None;
         let mut scratch = Vec::new();
         if scratch.try_reserve_exact(MAX_WORDS).is_err() {
-            return (Self::default(), None);
+            return None;
         }
-        for (call, transfer) in payments.take(capacity) {
+        for (ordinal, (call, transfer)) in payments.take(capacity).enumerate() {
             scratch.clear();
             if let Some(prefix) = accounts.payment_prefix(transfer, &mut scratch) {
                 prefix.pack(&mut scratch, &call);
@@ -346,8 +473,9 @@ impl PreparedTransferDigests {
             let row = PaymentDigest {
                 call,
                 words,
+                ordinal: u16::try_from(ordinal).expect("bounded payment count"),
                 len: u8::try_from(scratch.len()).expect("bounded payment preimage"),
-                digest: None,
+                digest: DigestCell::default(),
             };
             if rows.as_slice().len() < first_len {
                 rows.push_reserved(row);
@@ -361,12 +489,123 @@ impl PreparedTransferDigests {
                 rest.push_reserved(row);
             }
         }
+        Some((rows, tail))
+    }
+
+    /// Maximum number of ordinary inputs before the first payment run.
+    pub(crate) const OBSERVATION_PREFIX: usize = 128;
+
+    /// Pack a complete payment block on State and let the pool hash it in small batches while
+    /// State goes on. The inputs have passed the block gate and each call is its installed
+    /// intent. Only State reserves scratch, none of it from an execution allowance, and no
+    /// admission receipt is involved.
+    pub(crate) fn stage_signed<'a>(
+        pool: &ThreadPool,
+        sources: impl ExactSizeIterator<Item = Option<(Hash, &'a SignedTransaction)>> + Clone,
+    ) -> Option<Self> {
+        #[cfg(test)]
+        if let Some(budget) = crate::block::valid::payment_overlap_probe::stage() {
+            return Self::stage_in(pool, sources, &budget);
+        }
+        #[cfg(feature = "iroha-core-tests")]
+        if STAGING_DISABLED.load(Ordering::Relaxed) {
+            return None;
+        }
+        Self::stage_in(pool, sources, &PREPARATION_BUDGET)
+    }
+
+    /// A partial pack or an unsupported input abandons the entire prediction.
+    /// Only the ordinary path accepts sparse plans.
+    fn stage_in<'a>(
+        pool: &ThreadPool,
+        sources: impl ExactSizeIterator<Item = Option<(Hash, &'a SignedTransaction)>> + Clone,
+        budget: &AllocationBudget,
+    ) -> Option<Self> {
+        let count = sources.len();
+        if !(2 * Self::OBSERVATION_PREFIX..=MAX_PAYMENTS).contains(&count) || !Self::can_stage() {
+            return None;
+        }
+        let lead = Self::staged_lead(count, sources.clone().map(|source| Some(source?.1)));
+        let mut accounts = Accounts::new(count, budget);
+        let payments = sources.map_while(|source| {
+            let (call, tx) = source?;
+            if !tx.metadata().is_empty() || tx.attachments().is_some() {
+                return None;
+            }
+            Some((call, Self::payment(tx)?))
+        });
+        let (rows, tail) = Self::pack_rows(payments, budget, lead, &mut accounts)?;
+        let tail = tail?;
+        if rows.as_slice().len() != lead || tail.as_slice().len() != count - lead {
+            return None;
+        }
         let mut first = DigestRun::new(rows, budget);
-        first.finish(pool);
-        let runs = DigestRuns { first, rest: None };
-        let pending = tail.map(|rows| PendingPaymentHashes(DigestRun::new(rows, budget)));
-        accounts.index(budget);
-        (Self(Some(runs), accounts), pending)
+        let mut rest = DigestRun::new(tail, budget);
+        if !first.arrange() || !rest.arrange() || !accounts.index(budget) {
+            return None;
+        }
+        accounts.staged = true;
+        let runs = Arc::new(DigestRuns {
+            first,
+            rest: Some(rest),
+            #[cfg(test)]
+            panic: crate::block::valid::payment_overlap_probe::panic_digests(),
+        });
+        let hashing = Ahead::start(pool, Arc::clone(&runs));
+        Some(Self(Some(runs), accounts, Some(hashing)))
+    }
+
+    /// Both ends must use an ordinary unmetered canonical encoding.
+    fn can_stage() -> bool {
+        norito::core::unmetered_encode_root()
+            && norito::core::effective_decode_flags().is_none()
+            && norito::core::default_encode_flags() == norito::core::WireLayout::Compact.code()
+    }
+
+    /// Activate only for the identical complete, admitted and unquarantined
+    /// call sequence, with its first run ready. Until then even the account
+    /// projections are invisible. On a miss cancel the remaining batches and
+    /// drop both charges before the ordinary plan tries to reserve.
+    pub(crate) fn resume(
+        mut self,
+        pool: Option<&ThreadPool>,
+        lead: usize,
+        count: usize,
+        frozen_call: impl Fn(usize) -> Option<Hash>,
+    ) -> Option<Self> {
+        if !self.1.staged || !Self::can_stage() || pool.is_none_or(|p| p.current_num_threads() < 2)
+        {
+            return None;
+        }
+        let runs = self.0.as_ref()?;
+        let head = runs.first.rows.as_slice();
+        let tail = runs.rest.as_ref()?.rows.as_slice();
+        if head.len() != lead
+            || head.len() + tail.len() != count
+            || !head
+                .iter()
+                .chain(tail)
+                .all(|row| frozen_call(usize::from(row.ordinal)) == Some(row.call))
+        {
+            return None;
+        }
+        self.2.as_ref()?.finish(lead.div_ceil(STAGED_ROWS));
+        self.1.staged = false;
+        #[cfg(test)]
+        crate::block::valid::payment_overlap_probe::resumed();
+        Some(self)
+    }
+
+    /// Whether the pool may still be completing the second run of a staged plan.
+    pub(crate) fn hashing(&self) -> bool {
+        self.2.is_some()
+    }
+
+    /// Complete a staged plan, helping with the batches that no worker has claimed.
+    pub(crate) fn join(&mut self) {
+        if let Some(hashing) = self.2.take() {
+            hashing.finish(usize::MAX);
+        }
     }
 
     /// Borrow only empty backing from this block. Both packing paths rebuild
@@ -399,19 +638,32 @@ impl PreparedTransferDigests {
         call: &Hash,
         scratch: &mut PoseidonDigestScratch,
     ) -> Hash {
-        let words = if let Some(prefix) = self.1.delta_prefix(delta) {
-            prefix.pack(&mut scratch.words, call);
-            scratch.words.as_slice()
-        } else {
-            scratch.pack(delta, call)
-        };
+        let words = self.occurrence_words(delta, call, scratch);
         self.lookup(call, words)
             .unwrap_or_else(|| Hash::prehashed(halo2_poseidon::hash_u64_words_bytes(words)))
     }
 
-    /// Verify a complete map of prepared singleton payments without serializing
-    /// any fields on workers. A miss gives the whole traversal back to the owner,
-    /// including selection of the first failure and any missing-digest work.
+    /// Pack every word of one occurrence from its live fields. A payer whose
+    /// prepared payment has the same recipient and amount supplies those words.
+    fn occurrence_words<'s>(
+        &self,
+        delta: &TransferDeltaTranscript,
+        call: &Hash,
+        scratch: &'s mut PoseidonDigestScratch,
+    ) -> &'s [u64] {
+        if let Some(prefix) = self.1.delta_prefix(delta) {
+            prefix.pack(&mut scratch.words, call);
+            scratch.words.as_slice()
+        } else {
+            scratch.pack(delta, call)
+        }
+    }
+
+    /// Verify a complete map of prepared singleton payments on workers. They
+    /// pack the live fields exactly as the owner would, and a payment matches
+    /// only if every packed word is the prepared one. A miss gives the whole
+    /// traversal back to the owner, including selection of the first failure
+    /// and any missing-digest work.
     pub(crate) fn all_prepared_transcripts_match(
         &self,
         transcripts: &std::collections::BTreeMap<
@@ -425,7 +677,8 @@ impl PreparedTransferDigests {
                 && norito::core::effective_decode_flags().is_none()
                 && norito::core::default_encode_flags() == norito::core::WireLayout::Compact.code()
         };
-        if self.0.is_none()
+        if self.1.staged
+            || self.0.is_none()
             || transcripts.len() < 256
             || pool.current_num_threads() < 2
             || !eligible()
@@ -443,9 +696,9 @@ impl PreparedTransferDigests {
         pool.install(|| {
             batches
                 .par_bridge()
-                .map_init(Vec::new, |words, (first, rest)| {
-                    words.clear();
-                    if !eligible() || words.try_reserve_exact(MAX_WORDS).is_err() {
+                .map_init(PoseidonDigestScratch::default, |scratch, (first, rest)| {
+                    scratch.words.clear();
+                    if !eligible() || scratch.words.try_reserve_exact(MAX_WORDS).is_err() {
                         return false;
                     }
                     std::iter::once(first)
@@ -460,12 +713,9 @@ impl PreparedTransferDigests {
                             ) else {
                                 return false;
                             };
-                            let Some(prefix) = self.1.delta_prefix(delta) else {
-                                return false;
-                            };
                             // Bind the live typed fields and the entire call, including
                             // the final shared word and delimiter, as in digest().
-                            prefix.pack(words, call);
+                            let words = self.occurrence_words(delta, call, scratch);
                             transcript.batch_hash == *call
                                 && self.lookup(call, words) == Some(digest)
                         })
@@ -475,6 +725,9 @@ impl PreparedTransferDigests {
     }
 
     fn lookup(&self, call: &Hash, words: &[u64]) -> Option<Hash> {
+        if self.1.staged {
+            return None;
+        }
         let runs = self.0.as_ref()?;
         runs.rest
             .as_ref()
@@ -537,6 +790,275 @@ mod tests {
         )
         .with_instructions(payments)
         .sign(ALICE_KEYPAIR.private_key())
+    }
+
+    /// Another thread sees either no digest or all of it, never the words of an unfinished one.
+    #[test]
+    fn a_digest_read_while_it_is_written_is_absent_or_complete() {
+        let digests: Vec<Hash> = (0..16_384_usize)
+            .map(|index| Hash::new(index.to_le_bytes()))
+            .collect();
+        let cells: Vec<DigestCell> = digests.iter().map(|_| DigestCell::default()).collect();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                for (cell, digest) in cells.iter().zip(&digests) {
+                    cell.set(*digest);
+                }
+            });
+            start.wait();
+            for (cell, digest) in cells.iter().zip(&digests) {
+                let found = loop {
+                    if let Some(found) = cell.get() {
+                        break found;
+                    }
+                    std::hint::spin_loop();
+                };
+                assert_eq!(found, *digest);
+            }
+        });
+    }
+
+    /// Pack the full target shape with reusable signed terms and distinct calls,
+    /// then abandon the hashing. The second order repeats 128 payers as well,
+    /// but only after too many others. Neither case executes any transaction.
+    #[test]
+    fn staged_lead_matches_both_twenty_thousand_payment_orders() {
+        use iroha_crypto::{Algorithm, KeyPair};
+        use iroha_data_model::account::AccountId;
+        let network = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
+            b"payment order",
+        )));
+        let (_, delta) = payment();
+        // An all-zero seed is not an admissible Ed25519 key.
+        let terms: Vec<_> = (1_u16..=384)
+            .map(|i| {
+                let key = KeyPair::from_seed(i.to_le_bytes().repeat(16), Algorithm::Ed25519);
+                let payer = AccountId::new(key.public_key().clone());
+                TransactionBuilder::new(
+                    network,
+                    payer.clone(),
+                    FeePaymentIntent::authority(vec![], None),
+                )
+                .with_instructions([TransferAsset::asset_quantity(
+                    AssetId::of(delta.asset_definition.clone(), payer),
+                    1_u32,
+                    BOB_ID.clone(),
+                )])
+                .sign(key.private_key())
+            })
+            .collect();
+        let calls: Vec<_> = (0_u32..20_000)
+            .map(|i| Hash::new(i.to_le_bytes()))
+            .collect();
+        let order: Vec<_> = (0..calls.len()).collect();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let budget = AllocationBudget::new(16 << 20);
+        for (crowded_start, expected) in [(false, 128), (true, 3_200)] {
+            let sources = calls.iter().copied().enumerate().map(|(index, call)| {
+                let payer = match (crowded_start, index) {
+                    (true, 0..384) => index,
+                    _ => index % 128,
+                };
+                Some((call, &terms[payer]))
+            });
+            let frozen = PreparedTransferDigests::frozen_lead_for_test(
+                &order,
+                sources.clone().map(|source| source.unwrap().1),
+            );
+            assert_eq!(frozen, expected);
+            let staged = PreparedTransferDigests::stage_in(&pool, sources, &budget).unwrap();
+            assert_eq!(
+                staged.0.as_ref().unwrap().first.rows.as_slice().len(),
+                expected
+            );
+            let active = staged
+                .resume(Some(&pool), frozen, calls.len(), |i| calls.get(i).copied())
+                .unwrap();
+            assert!(active.hashing());
+            // An unfinished suffix is cancelled, and its charge is back at once.
+            drop(active);
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
+    }
+
+    /// State must get every digest whether the pool has hashed all of the rows or is too
+    /// busy to hash any. A staged projection serves nobody before its admission.
+    #[test]
+    fn staged_payments_match_scalar_digests_on_idle_and_blocked_pools() {
+        let (transfer, delta) = payment();
+        let mut other = transfer.clone();
+        other.object = Quantity::from(2_u32);
+        let one = signed(vec![transfer]);
+        let two = signed(vec![other]);
+        let calls: Vec<_> = (0_u32..269).map(|i| Hash::new(i.to_le_bytes())).collect();
+        let sources = || {
+            calls
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(i, call)| Some((call, if i % 3 == 1 { &two } else { &one })))
+        };
+        let budget = AllocationBudget::new(1 << 20);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let mut scratch = PoseidonDigestScratch::default();
+        let expected: Vec<_> = calls
+            .iter()
+            .enumerate()
+            .map(|(i, call)| {
+                let mut delta = delta.clone();
+                if i % 3 == 1 {
+                    delta.amount = Quantity::from(2_u32);
+                }
+                (
+                    scratch.pack(&delta, call).to_vec(),
+                    poseidon_preimage_digest(&delta, call),
+                )
+            })
+            .collect();
+        let hashed = |run: &DigestRun| {
+            run.rows
+                .as_slice()
+                .iter()
+                .filter(|row| row.digest.get().is_some())
+                .count()
+        };
+        for blocked in [false, true] {
+            let gate = crate::block::ahead::tests::BlockedPool::new(&pool, blocked);
+            let staged = PreparedTransferDigests::stage_in(&pool, sources(), &budget).unwrap();
+            assert!(staged.hashing());
+            assert!(staged.multisig_path(&ALICE_ID).is_none());
+            assert!(staged.1.delta_prefix(&delta).is_none());
+            assert_eq!(staged.lookup(&calls[0], &expected[0].0), None);
+            let mut active = staged
+                .resume(Some(&pool), 128, calls.len(), |i| calls.get(i).copied())
+                .unwrap();
+            assert!(active.multisig_path(&ALICE_ID).is_some());
+            let runs = active.0.as_ref().unwrap();
+            assert_eq!(hashed(&runs.first), 128);
+            if blocked {
+                // State hashed the lead alone and left the suffix to the pool.
+                assert_eq!(hashed(runs.rest.as_ref().unwrap()), 0);
+                assert_eq!(active.lookup(&calls[128], &expected[128].0), None);
+            }
+            active.join();
+            assert!(!active.hashing());
+            for (call, (words, digest)) in calls.iter().zip(&expected) {
+                assert_eq!(active.lookup(call, words), Some(*digest));
+                assert!(active.lookup(call, &words[1..]).is_none());
+            }
+            drop(active);
+            // No queued job retains a row or its charge, even if it never ran.
+            assert_eq!(budget.reserved_bytes(), 0);
+            drop(gate);
+        }
+    }
+
+    /// A run with a repeated call has no index, and its rows would have to be sorted again
+    /// after hashing. Such a run never reaches the pool.
+    #[test]
+    fn staging_gives_up_on_an_unindexed_run() {
+        let (transfer, _) = payment();
+        let single = signed(vec![transfer]);
+        let budget = AllocationBudget::new(1 << 20);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        for duplicate in [false, true] {
+            let sources = (0_u32..256).map(|i| {
+                let call = if duplicate && i == 255 { 254 } else { i };
+                Some((Hash::new(call.to_le_bytes()), &single))
+            });
+            let staged = PreparedTransferDigests::stage_in(&pool, sources, &budget);
+            assert_eq!(staged.is_some(), !duplicate);
+            drop(staged);
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
+    }
+
+    /// Any value a digest can take reads back unchanged, and only a stored one does.
+    #[test]
+    fn digest_cell_distinguishes_every_digest_from_an_absent_one() {
+        let cell = DigestCell::default();
+        assert_eq!(cell.get(), None);
+        for bytes in [[0; Hash::LENGTH], [u8::MAX; Hash::LENGTH]] {
+            let cell = DigestCell::default();
+            cell.set(Hash::prehashed(bytes));
+            assert_eq!(cell.get(), Some(Hash::prehashed(bytes)));
+        }
+        // The charged row must not outgrow the full block that the scratch pool admits.
+        assert!(size_of::<DigestCell>() <= size_of::<Option<Hash>>());
+    }
+
+    /// A late unsupported source, a local meter or a different frozen plan
+    /// must leave all backing available to the ordinary execution path.
+    #[test]
+    fn staged_payment_misses_drop_all_charges_before_fallback() {
+        let (transfer, _) = payment();
+        let single = signed(vec![transfer.clone()]);
+        let multiple = signed(vec![transfer.clone(), transfer]);
+        let calls: Vec<_> = (0_u32..256).map(|i| Hash::new(i.to_le_bytes())).collect();
+        let budget = AllocationBudget::new(1 << 20);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let stage = |budget: &AllocationBudget, unsupported| {
+            let sources = calls.iter().copied().enumerate().map(|(i, call)| {
+                Some((
+                    call,
+                    if unsupported && i == 255 {
+                        &multiple
+                    } else {
+                        &single
+                    },
+                ))
+            });
+            PreparedTransferDigests::stage_in(&pool, sources, budget)
+        };
+        assert!(stage(&budget, true).is_none());
+        assert_eq!(budget.reserved_bytes(), 0);
+        let bytes = budget.peak_reserved_bytes();
+        assert!(bytes > 0);
+        let partial = AllocationBudget::new(bytes - 1);
+        assert!(stage(&partial, false).is_none());
+        assert_eq!(partial.reserved_bytes(), 0);
+        drop(stage(&budget, false).unwrap());
+        let short_index = AllocationBudget::new(budget.peak_reserved_bytes() - 1);
+        assert!(stage(&short_index, false).is_none());
+        assert_eq!(short_index.reserved_bytes(), 0);
+        let call = |i: usize| calls.get(i).copied();
+        for fault in 0..4 {
+            let staged = stage(&budget, false).unwrap();
+            assert!(
+                staged
+                    .resume(
+                        (fault != 0).then_some(&pool),
+                        if fault == 1 { 129 } else { 128 },
+                        calls.len(),
+                        |i| match (fault, i) {
+                            (2, 0) => None,
+                            (3, 255) => call(254),
+                            _ => call(i),
+                        },
+                    )
+                    .is_none()
+            );
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
+        let staged = stage(&budget, false).unwrap();
+        let _nested = norito::core::EncodeValueDepthGuard::enter().unwrap();
+        assert!(stage(&budget, false).is_none());
+        assert!(staged.resume(Some(&pool), 128, calls.len(), call).is_none());
+        assert_eq!(budget.reserved_bytes(), 0);
     }
 
     #[test]
@@ -750,15 +1272,17 @@ mod tests {
                 PaymentDigest {
                     call: Hash::new(index.to_le_bytes()),
                     words,
+                    ordinal: u16::try_from(index).unwrap(),
                     len: u8::try_from(len).unwrap(),
-                    digest: None,
+                    digest: DigestCell::default(),
                 }
             })
             .collect::<Vec<_>>();
-        hash_payments(&mut rows, None);
+        sort_payments(&mut rows);
+        hash_payments(&rows, None);
         for row in rows {
             assert_eq!(
-                row.digest,
+                row.digest.get(),
                 Some(Hash::prehashed(halo2_poseidon::hash_u64_words_bytes(
                     row.packed()
                 )))
@@ -766,11 +1290,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn nested_ragged_and_repeated_prefixes_match_scalar_across_workers() {
+    /// Unequal depths and sibling groups that share a long payer prefix.
+    fn ragged_rows() -> Vec<PaymentDigest> {
         // One prefix ends at each possible depth. The largest sibling group
         // spans several worker chunks and differs only in its private suffix.
-        let mut rows = (0..97_usize)
+        (0..97_usize)
             .rev()
             .map(|index| {
                 let mut words = [7; MAX_WORDS];
@@ -782,22 +1306,29 @@ mod tests {
                 PaymentDigest {
                     call: Hash::new(index.to_le_bytes()),
                     words,
+                    ordinal: u16::try_from(index).unwrap(),
                     len: u8::try_from(len).unwrap(),
-                    digest: None,
+                    digest: DigestCell::default(),
                 }
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    #[test]
+    fn nested_ragged_and_repeated_prefixes_match_scalar_across_workers() {
+        let mut rows = ragged_rows();
         for workers in [1, 2, 5] {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(workers)
                 .build()
                 .unwrap();
-            hash_payments(&mut [], Some(&pool));
+            hash_payments(&[], Some(&pool));
             rows.rotate_left(37);
-            hash_payments(&mut rows, Some(&pool));
+            sort_payments(&mut rows);
+            hash_payments(&rows, Some(&pool));
             for row in &mut rows {
                 assert_eq!(
-                    row.digest.take(),
+                    std::mem::take(&mut row.digest).get(),
                     Some(Hash::prehashed(halo2_poseidon::hash_u64_words_bytes(
                         row.packed()
                     ))),
@@ -1141,9 +1672,104 @@ mod tests {
             assert!(!plan.all_prepared_transcripts_match(&transcripts, &pool));
             assert_eq!(transcripts[&key][0], before);
         }
+        // The inventory skips its own shape check after a match, so none of
+        // the shapes which that check refuses may ever match.
+        let mut empty = original.clone();
+        empty.deltas.clear();
+        let mut foreign = original.clone();
+        foreign.batch_hash = Hash::new(b"another call");
+        for bundle in [
+            Vec::new(),
+            vec![empty.clone()],
+            vec![original.clone(), empty],
+            vec![original, foreign],
+        ] {
+            transcripts.insert(key, bundle);
+            assert!(!plan.all_prepared_transcripts_match(&transcripts, &pool));
+        }
         assert_eq!(budget.reserved_bytes(), reserved);
         drop(plan);
         assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    /// Only a payer's first payment prepares its account words. Payments of any
+    /// other amount or recipient must match on workers as well, and a change of
+    /// any live field, call or digest must still return the map to its owner.
+    #[test]
+    fn parallel_seal_packs_payments_that_no_account_projection_fits() {
+        let (one, first) = payment();
+        let mut two = one.clone();
+        two.object = Quantity::from(70_000_u32);
+        two.destination = iroha_test_samples::CARPENTER_ID.clone();
+        let mut second = first.clone();
+        second.amount = two.object.clone();
+        second.to_account = two.destination.clone();
+        let calls: Vec<_> = (0_u32..300).map(|i| Hash::new(i.to_le_bytes())).collect();
+        let chosen = |index: usize| {
+            if index.is_multiple_of(3) {
+                (&one, &first)
+            } else {
+                (&two, &second)
+            }
+        };
+        let budget = AllocationBudget::new(1 << 20);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let (mut plan, pending) = PreparedTransferDigests::pack(
+            calls
+                .iter()
+                .enumerate()
+                .map(|(i, &call)| (call, chosen(i).0)),
+            Some(&pool),
+            &budget,
+            129,
+            Accounts::new(8, &budget),
+        );
+        let ((), completed) = pending.unwrap().finish_during(&pool, || ());
+        completed.install(&mut plan);
+        assert!(plan.1.delta_prefix(&first).is_some());
+        assert!(plan.1.delta_prefix(&second).is_none());
+        let authority_digest = super::super::authority_digest(&ALICE_ID);
+        let mut transcripts = calls
+            .iter()
+            .enumerate()
+            .map(|(i, &call)| {
+                let delta = chosen(i).1;
+                (
+                    call,
+                    vec![TransferTranscript {
+                        batch_hash: call,
+                        authority_digest,
+                        deltas: vec![delta.clone()],
+                        poseidon_preimage_digest: Some(poseidon_preimage_digest(delta, &call)),
+                    }],
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert!(plan.all_prepared_transcripts_match(&transcripts, &pool));
+        assert_eq!(
+            validate_precomputed_transfer_transcript_digests_in_map(&transcripts, &plan),
+            Ok(false)
+        );
+        // Input 1 has no account projection.
+        let key = calls[1];
+        let original = transcripts[&key][0].clone();
+        for mutation in 0..5 {
+            let row = &mut transcripts.get_mut(&key).unwrap()[0];
+            *row = original.clone();
+            match mutation {
+                0 => row.poseidon_preimage_digest = Some(Hash::new(b"substituted")),
+                1 => row.poseidon_preimage_digest = None,
+                2 => row.deltas[0].amount = Quantity::from(70_001_u32),
+                3 => row.deltas[0].to_account = BOB_ID.clone(),
+                _ => row.batch_hash = Hash::new(b"another call"),
+            }
+            assert!(!plan.all_prepared_transcripts_match(&transcripts, &pool));
+        }
+        transcripts.insert(key, vec![original]);
+        assert!(plan.all_prepared_transcripts_match(&transcripts, &pool));
     }
 
     #[test]

@@ -40,8 +40,6 @@ pub struct IrohaRuntimeDeps {
     sorafs_fenced_transparency_head_reader:
         Option<Arc<dyn sorafs_node::FencedTransparencyAuthoritativeHeadReaderV1>>,
     sorafs_governance_dag_signer: Option<Arc<dyn sorafs_node::GovernanceDagRuntimeSigner>>,
-    sorafs_governance_dag_ipfs_authenticator:
-        Option<Arc<dyn sorafs_node::GovernanceDagRequestAuthenticator>>,
     sorafs_governance_dag_head_authenticator:
         Option<Arc<dyn sorafs_node::GovernanceDagRequestAuthenticator>>,
     sorafs_governance_dag_checkpoint_store:
@@ -307,7 +305,6 @@ impl IrohaRuntimeDeps {
             && self.sorafs_fenced_transparency_publisher.is_none()
             && self.sorafs_fenced_transparency_head_reader.is_none()
             && self.sorafs_governance_dag_signer.is_none()
-            && self.sorafs_governance_dag_ipfs_authenticator.is_none()
             && self.sorafs_governance_dag_head_authenticator.is_none()
             && self.sorafs_governance_dag_checkpoint_store.is_none()
             && self.sorafs_stream_token_signer_client.is_none()
@@ -410,11 +407,6 @@ impl IrohaRuntimeDeps {
         with_sorafs_governance_dag_signer(
             signer: Arc<dyn sorafs_node::GovernanceDagRuntimeSigner>,
         ) => sorafs_governance_dag_signer;
-        /// Attach the production Kubo/IPFS/IPNS request authenticator for the
-        /// supervised Governance DAG service.
-        with_sorafs_governance_dag_ipfs_authenticator(
-            authenticator: Arc<dyn sorafs_node::GovernanceDagRequestAuthenticator>,
-        ) => sorafs_governance_dag_ipfs_authenticator;
         /// Attach the production signed-head compare-and-swap authenticator for
         /// the supervised Governance DAG service.
         with_sorafs_governance_dag_head_authenticator(

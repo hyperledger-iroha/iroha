@@ -80,7 +80,6 @@ fun onInternalMessage(in: InMessage) {
     var storage = BucketStorage.load();
     assert (in.senderAddress == storage.minterAddress) throw SccpErrors.NotMinter;
     var receipts = storage.recovery.load();
-    sccpReserveFloor(sccpBucketFloor(), in.valueCoins);
     match (msg) {
         SccpRecoveryDispatch => {
             assert (msg.operationId > 0) throw SccpErrors.BadRecovery;
@@ -92,7 +91,7 @@ fun onInternalMessage(in: InMessage) {
                 // Admission and funding precede the replay flag mutation.
                 assert (
                     contract.getOriginalBalance() >=
-                    sccpBucketFloor() + sccpGasFee(SCCP_GAS_RECOVERY)
+                    sccpBucketFloor(receipts.count + 1) + sccpGasFee(SCCP_GAS_RECOVERY)
                 ) throw SccpErrors.NotEnoughValue;
                 if (msg.stage == SCCP_RECOVERY_ACTIVATE) {
                     assert (msg.nonce == storage.index) throw SccpErrors.BadRange;
@@ -137,6 +136,7 @@ fun onInternalMessage(in: InMessage) {
                 storage.recovery = receipts.toCell();
                 storage.save();
             }
+            sccpReserveFloor(sccpBucketFloor(receipts.count), in.valueCoins);
             sccpSendRecoveryAck(
                 storage.minterAddress,
                 msg.operationId,
@@ -149,6 +149,7 @@ fun onInternalMessage(in: InMessage) {
         }
         SccpRecoveryConfirm => {
             val result = receipts.confirm(msg.operationId, msg.stage, msg.attempt);
+            sccpReserveFloor(sccpBucketFloor(receipts.count), in.valueCoins);
             sccpSendRecoveryAck(
                 storage.minterAddress,
                 msg.operationId,
@@ -163,6 +164,7 @@ fun onInternalMessage(in: InMessage) {
             receipts.drop(msg.operationId, msg.stage, msg.attempt);
             storage.recovery = receipts.toCell();
             storage.save();
+            sccpReserveFloor(sccpBucketFloor(receipts.count), in.valueCoins);
             sccpSendRecoveryAck(
                 storage.minterAddress,
                 msg.operationId,

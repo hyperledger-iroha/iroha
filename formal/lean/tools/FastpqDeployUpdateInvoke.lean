@@ -91,8 +91,9 @@ theorem invoked (src : Source disk b a s cache) (img : DeployConsumer.Image disk
   obtain ⟨t,calls,out⟩ := ran src saved.live sched (PlatformBorrow.regions borrow) xs mem
   have perm := saved.acc.same (batch_allow calls)
   have kept := DeploySpill.readback src space borrow h sched width mem calls (raw.length+32)
+  have key := DeploySpill.batchKey src saved.live sched (PlatformBorrow.regions borrow) mem calls saved.key
   rw [data] at out
-  obtain ⟨final,live⟩ := saved.advance space out perm input.apart input.data (by omega)
+  obtain ⟨final,live⟩ := saved.advance space out perm key input.apart input.data (by omega)
   exact ⟨_,final,commit space.low start req stop calls ctx perm kept,live⟩
 
 #print axioms invoked

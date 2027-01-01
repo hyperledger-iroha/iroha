@@ -6,14 +6,14 @@ namespace Iroha.Isi.Governance.Sccp
 variable {P : Type}
 
 /-- The installed genesis selection and compiled recipe lookups. Each selection symbol denotes
-the complete selection, supplied by the authenticated genesis owner. A missing catalog or failed
-first lookup gives `sccp = none`. The protocol account derivation is a host function of the
+the complete selection, supplied by the authenticated genesis owner. `foundations` has one lookup
+for each recipe that `is_sccp_foundation` consults, in its order; `none` is a missing catalog or a
+failed lookup. The protocol account derivation is a host function of the
 network, route id and asset text. It takes neither the operator nor a custom parameter. -/
 structure EscrowContext where
   network : Nat
   selection : Nat
-  sccp : Option Nat
-  combined : Option Nat
+  foundations : List (Option Nat)
   deriveAccount : Nat → String → String → AccountId
 
 /-- Genesis facts next to the route state. Policy validation, the epoch bound and the genesis
@@ -32,12 +32,21 @@ structure GState (P : Type) where
 
 namespace Initialize
 
-/-- `is_sccp_foundation` compares the installed selection with the two compiled recipes.
-The second lookup is reached only when the first succeeded and its selection differs. -/
-def founded (c : EscrowContext) : Option Bool :=
-  match c.sccp with
-  | none => none
-  | some s => if c.selection = s then some true else c.combined.map fun t => decide (c.selection = t)
+/-- Compare a selection with the recipes in order. A lookup is reached only when every earlier one
+succeeded with a different selection. -/
+def foundedBy (selection : Nat) : List (Option Nat) → Option Bool
+  | [] => some false
+  | none :: _ => none
+  | some s :: rest => if selection = s then some true else foundedBy selection rest
+
+/-- `is_sccp_foundation` compares the installed selection with the four compiled recipes. -/
+def founded (c : EscrowContext) : Option Bool := foundedBy c.selection c.foundations
+
+theorem foundedBy_compiled (selection : Nat) (ids : List Nat) :
+    foundedBy selection (ids.map some) = some (decide (selection ∈ ids)) := by
+  induction ids with
+  | nil => rfl
+  | cons s rest ih => by_cases h : selection = s <;> simp [foundedBy, h, ih]
 
 /-- External domain IDs in registration order. The two TON testnet routes have distinct
 derivation inputs even though the chain supplying their light client is the same. -/
@@ -129,20 +138,16 @@ theorem selected_inventory {p nonce} {w w' : World (GState P)}
   obtain ⟨_, e, he, _, rfl⟩ := (ok_iff ..).1 h
   exact ⟨e, he, rfl, rfl⟩
 
-/-- With both recipes compiled, only the SCCP and combined founding selections add KUSD. -/
-theorem exact_profiles {p nonce s t} {w w' : World (GState P)}
+/-- With every recipe compiled, only the SCCP founding selections add KUSD. -/
+theorem exact_profiles {p nonce} {ids : List Nat} {w w' : World (GState P)}
     (h : (exec p nonce).run w = .ok ((), w'))
-    (hs : w.fam.escrows.sccp = some s) (ht : w.fam.escrows.combined = some t) :
-    let nets := registrations w.fam.escrows
-      (decide (w.fam.escrows.selection = s ∨ w.fam.escrows.selection = t))
+    (hs : w.fam.escrows.foundations = ids.map some) :
+    let nets := registrations w.fam.escrows (decide (w.fam.escrows.selection ∈ ids))
     w'.ledger = withAccounts w.ledger (nets.map (·.2)) ∧
     w'.fam.base.routes = routes nets w.fam.base.routes := by
   obtain ⟨extended, he, hn⟩ := selected_inventory h
-  have hsel : founded w.fam.escrows =
-      some (decide (w.fam.escrows.selection = s ∨ w.fam.escrows.selection = t)) := by
-    by_cases ha : w.fam.escrows.selection = s
-    · simp [founded, hs, ha]
-    · simp [founded, hs, ht, ha]
+  have hsel : founded w.fam.escrows = some (decide (w.fam.escrows.selection ∈ ids)) := by
+    rw [founded, hs, foundedBy_compiled]
   rw [hsel] at he
   rw [Option.some.inj he]
   exact hn

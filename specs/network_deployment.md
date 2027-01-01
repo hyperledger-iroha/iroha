@@ -547,6 +547,7 @@ max_external_committee_peers = 12           # on-chain budget; committee_sources
 
 [policy]      # not consensus-bound -> policy_digest (changes roll, never reset)
 # Torii public ingress limits, MCP, storage budget/weights (from defaults.rs:97-160), WSV memory,
+# decoded blocks in memory (kura.resident_block_bytes, a quarter of systemd_memory_max),
 # Soracloud capacities, fail-closed egress, Inrou ceilings, snapshot.create_every_ms = 600000.
 
 [host]        # host policy that is not node configuration -> policy_digest

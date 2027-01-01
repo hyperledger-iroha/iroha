@@ -1,9 +1,10 @@
-import FastpqDeployCallerRoute
+import FastpqDeployMirVerify
 
 /-! Run the fixed-width adapter with the decoded challenge caller.
 Every staged key, digest and signature of the required widths yields a
 verdict. For the submitted transfer the decoded payload, signature and
-authority identify the inputs to the accepting run. -/
+authority identify the inputs to the accepting run. Each verdict now
+also identifies whether the adapter reaches the directly linked object. -/
 namespace Fastpq.Security.DeployCaller
 open DeployConsumer (accepts stageAdapter adapterRegs)
 open DeployVerify (Verdict)
@@ -26,7 +27,11 @@ def Run (disk : Stack) (s cache : Nat) (initial : Stack) (fallback : Resolver)
   ∃ t, DeployVerify.load fileSize disk s initial (resolver s cache fallback) = some t ∧
     ∀ p, Space p s cache → ∀ u reg prior, ∃ out,
       executeAdapter (stageAdapter t p k sig msg.toList) p s cache u reg prior = some out ∧
-      Verdict disk (p+4096) s (adapterRegs p) k sig msg out ∧ extra p out
+      Verdict disk (p+4096) s (adapterRegs p) k sig msg out ∧
+      (DeployRelink.Entered disk (stageAdapter t p k sig msg.toList) p s cache u reg prior k sig msg out ↔
+        DeployConsumer.Allowed k sig) ∧
+      DeployMir.AtCall disk (stageAdapter t p k sig msg.toList) p s cache u prior k sig msg out ∧
+      extra p out
 
 theorem total (ok : DeployBind.check fileSize disk = true) (l : Locations s cache)
     (initial : Stack) (fallback : Resolver) (key : k.length = 32) (width : sig.length = 64)
@@ -38,7 +43,9 @@ theorem total (ok : DeployBind.check fileSize disk = true) (l : Locations s cach
   obtain ⟨img,args,next⟩ := DeployService.staged ok l gap ready key width msg
   have checked := (DeployHash.recovered img (DeployBind.accepted ok).1).1
   obtain ⟨out,result,verdict⟩ := DeployVerify.executed img checked args u
-  exact ⟨out,(executeAdapter_eq ok l gap img args next u reg prior).trans result,verdict,trivial⟩
+  have run := (executeAdapter_eq ok l gap img args next u reg prior).trans result
+  exact ⟨out,run,verdict,DeployRelink.entered_iff ok l gap img args run,
+    DeployMir.atCall prior ok l gap img args next verdict,trivial⟩
 
 theorem accepted (ok : DeployBind.check fileSize disk = true) (l : Locations s cache)
     (initial : Stack) (fallback : Resolver) (yes : SignatureInput.verifyEd k msg sig = true) :
@@ -47,8 +54,8 @@ theorem accepted (ok : DeployBind.check fileSize disk = true) (l : Locations s c
   obtain ⟨t,e,all⟩ := total ok l initial fallback (SignatureInput.strict point).1 len msg
   refine ⟨t,e,?_⟩
   intro p gap u reg prior
-  obtain ⟨out,result,v,_⟩ := all p gap u reg prior
-  exact ⟨out,result,v,v.accepts_iff.mpr yes⟩
+  obtain ⟨out,result,v,entered,mir,_⟩ := all p gap u reg prior
+  exact ⟨out,result,v,entered,mir,v.accepts_iff.mpr yes⟩
 
 structure Verified (raw : Bytes) (d : Evidence) : Prop where
   prior : DeployPost.Verified raw d
@@ -58,6 +65,7 @@ structure Verified (raw : Bytes) (d : Evidence) : Prop where
   submitted : ∃ e, SignedWire.decode raw = some e ∧ d.tx.payloadBytes = e.payload ∧
     d.tx.signature = e.signature ∧ d.tx.witness = .ed25519 e.key ∧
     PaymentDigest.identity e.key = d.tx.payload.authority.toList ∧
+    DeployConsumer.Allowed e.key e.signature ∧
     ∀ disk, DeployBind.check fileSize disk = true → ∀ s cache, Locations s cache →
       ∀ initial fallback,
         Run disk s cache initial fallback e.key e.signature (SignatureRoute.message d)
@@ -72,7 +80,8 @@ theorem verified {raw : Bytes} {d : Evidence} (h : SignatureRoute.Bound raw d) :
     (fun _ _ => 0) effects
   have yes := pass mach .graviola
   rw [SignatureRoute.exact_call,sig] at yes
-  refine ⟨DeployPost.verified h,?_,e,wire,pl,sig,k,auth,
+  obtain ⟨q,point,_,nz,_⟩ := SignatureInput.terms.mp yes
+  refine ⟨DeployPost.verified h,?_,e,wire,pl,sig,k,auth,⟨⟨q,point⟩,nz⟩,
     fun _ ok _ _ l initial fallback => accepted ok l initial fallback yes⟩
   intro disk ok s cache l initial fallback key sig
   exact total ok l initial fallback

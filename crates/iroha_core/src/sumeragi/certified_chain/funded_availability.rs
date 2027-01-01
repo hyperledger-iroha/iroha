@@ -98,11 +98,12 @@ pub(super) fn verify(
             reason,
         })
     };
-    let verified = iroha_sumeragi::availability::verify_availability(
+    let (verified, payload) = iroha_sumeragi::availability::verify_availability_with_payload(
         instance,
         config,
         header,
         availability.as_slice(),
+        payload,
         crypto,
     )
     .map_err(|error| malformed(format!("signed availability: {error:?}")))?;
@@ -131,8 +132,8 @@ pub(super) fn verify(
     .map_err(VerificationReadError::Deferred)?;
     debug_assert_eq!(original.remaining_bytes(), 0);
     verified
-        .verify_payload(
-            payload,
+        .verify_hashed_payload(
+            &payload,
             scratch.codeword.as_mut_slice(),
             scratch.workspace.as_mut_slice(),
             crypto,

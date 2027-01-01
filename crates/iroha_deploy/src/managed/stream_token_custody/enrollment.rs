@@ -821,25 +821,30 @@ impl ManagedStreamTokenCustody {
     ) -> Result<Option<(Selected<Original>, ManagedCustodyEnrollmentInterval)>> {
         self.authority.validate_profile_with_runtime(read)?;
         self.validate_policy(policy)?;
-        let Some(history) = body_history::BodyHistory::open_with_imports(
+        let selected = match body_history::BodyHistory::open_with_imports(
             self,
             CustodyPurpose::InitialEnroll,
             imports,
-        )?
-        else {
-            return Ok(None);
-        };
-        history.matches_policy(policy)?;
-        let original = match history.into_selected() {
-            Ok(original) => original,
-            Err(super::super::Error::Bootstrap(ManagedBootstrapFailure::TransitionPending)) => {
-                return Ok(None);
+        )? {
+            None => None,
+            Some(history) => {
+                history.matches_policy(policy)?;
+                match history.into_selected() {
+                    Ok(original) => {
+                        let interval = original.interval()?;
+                        Some((original, interval))
+                    }
+                    Err(super::super::Error::Bootstrap(
+                        ManagedBootstrapFailure::TransitionPending,
+                    )) => None,
+                    Err(error) => return Err(error),
+                }
             }
-            Err(error) => return Err(error),
         };
-        let selected = original.interval()?;
+        // Absence and a pending dispatch are successful observations too. Recheck the
+        // child's own lock before returning either to the renderer.
         self.authority.validate_profile_with_runtime(read)?;
-        Ok(Some((original, selected)))
+        Ok(selected)
     }
 
     pub(super) fn retained_configuration(
@@ -968,6 +973,60 @@ mod local_inspection_tests {
     //! Optional inspection preserves absence and refuses changed retained material.
 
     use super::*;
+
+    #[test]
+    fn absent_initial_interval_closes_the_child_lock_in_each_read_mode() {
+        use crate::localnet::service_authorities::count_profile_images;
+        use crate::managed::service_authority::{
+            NetworkPurpose, profile_validation_test_support::operation_paths,
+        };
+        let _guard = crate::managed::native_test_guard();
+        let temporary = tempfile::tempdir().unwrap();
+        let ports = crate::managed::LocalnetPorts::reserve().unwrap();
+        let prepared = crate::localnet::prepare_localnet_at(
+            "custody-absent-interval",
+            &temporary.path().join("generation"),
+            &ports,
+            crate::localnet::LocalnetServiceProfile::StreamTokenAuthorities,
+            None,
+        )
+        .unwrap();
+        let parent =
+            ServiceAuthority::open_network(&prepared, NetworkPurpose::ServiceObservation).unwrap();
+        let provider = crate::managed::native_operation::test_support::provider_id(&prepared, 0);
+        let child = ManagedStreamTokenCustody::open_from_original(&parent, provider).unwrap();
+        let policy = super::super::transport_tests::policy(&child);
+        let intent = parent.original_intent().unwrap();
+        let read = intent.runtime_read().unwrap();
+        let inspect = |joined| {
+            operation_paths(|| {
+                count_profile_images(|| {
+                    if joined {
+                        child.inspect_local_initial_interval_in_runtime(&policy, &read)
+                    } else {
+                        child.inspect_local_initial_interval_if_present(&policy)
+                    }
+                })
+            })
+        };
+        let ((serial, full), paths) = inspect(false);
+        assert_eq!(serial.unwrap(), None);
+        assert_eq!(full, 2);
+        assert_eq!(paths, vec![child.authority.directory.path().to_owned(); 4]);
+        let ((joined, images), observed) = inspect(true);
+        assert_eq!(joined.unwrap(), None);
+        assert_eq!(images, 0);
+        assert_eq!(observed, paths);
+        // A token created before a physical decoder budget cannot suppress either full check.
+        let finite = 64 * 1024 * 1024;
+        let limits = norito::DecodeLimits::new(finite, finite, finite, finite, 64);
+        let budget = norito::core::DecodeBudgetContext::new(limits);
+        let ((metered, images), observed) = budget.with(|| inspect(true));
+        assert_eq!(metered.unwrap(), None);
+        assert_eq!(images, full);
+        assert_eq!(observed, paths);
+        intent.finish().unwrap();
+    }
 
     #[test]
     fn optional_initial_inspection_preserves_absence_and_rejects_changed_material() {

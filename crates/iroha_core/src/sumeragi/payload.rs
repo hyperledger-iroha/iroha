@@ -14,6 +14,9 @@ use std::{borrow::Borrow, num::NonZeroUsize, time::Duration};
 #[cfg(test)]
 use iroha_primitives::time::TimeSource;
 
+mod gas_budget;
+
+use self::gas_budget::{GasBudget, GasNeed};
 use super::lanes::routing::{GLOBAL_LANE, RoutingInputs, read_routing_root_scope};
 use crate::{
     block::{BlockBuilder, ValidBlock},
@@ -299,7 +302,7 @@ pub fn assemble_with_merges(
 pub(crate) fn assemble_with_parent_service(
     state: &State,
     assembly: Assembly<'_>,
-    transactions: &[impl Borrow<AcceptedTransaction<'static>>],
+    transactions: &[impl Borrow<AcceptedTransaction<'static>> + Sync],
     merges: &MergeProposal,
     parent_service: Option<&super::certified_chain::ParentServicePreparation>,
     include_da: bool,
@@ -572,10 +575,58 @@ fn current_sccp_forgery(
     }
 }
 
+/// Smallest own selection whose proposal graph is built beside the parent check.
+const MIN_OVERLAPPED_INPUTS: usize = 256;
+
+/// Run `job` on one worker of `pool` while the calling thread runs `work`, and join both.
+/// Without a usable pool the calling thread runs `job` and then `work`; a busy pool is waited
+/// for. `job` reads only its captures and the caller's address profile, so its value does not
+/// depend on the thread.
+fn join_worker<T: Send, U>(
+    pool: Option<&rayon::ThreadPool>,
+    job: impl FnOnce() -> T + Send,
+    work: impl FnOnce() -> U,
+) -> (T, U) {
+    use iroha_data_model::account::address::{ChainDiscriminantGuard, chain_discriminant};
+
+    let unscoped = || {
+        norito::core::unmetered_encode_root()
+            && norito::core::effective_decode_flags().is_none()
+            && !norito::core::prepaid_validation_active()
+    };
+    let Some(pool) = pool.filter(|pool| {
+        pool.current_num_threads() > 1 && rayon::current_thread_index().is_none() && unscoped()
+    }) else {
+        let value = job();
+        return (value, work());
+    };
+    let profile = chain_discriminant();
+    let mut job = Some(job);
+    let mut value = None;
+    let other = pool.in_place_scope(|scope| {
+        scope.spawn(|_| {
+            // A worker waiting inside another codec scope leaves the job to the caller.
+            if unscoped()
+                && let Some(job) = job.take()
+            {
+                let _profile = ChainDiscriminantGuard::enter(profile);
+                value = Some(job());
+            }
+        });
+        work()
+    });
+    let value = match (value, job) {
+        (Some(value), _) => value,
+        (None, Some(job)) => job(),
+        (None, None) => unreachable!("a started job returns its value or unwinds"),
+    };
+    (value, other)
+}
+
 fn build_at(
     state: &State,
     assembly: Assembly<'_>,
-    transactions: &[impl Borrow<AcceptedTransaction<'static>>],
+    transactions: &[impl Borrow<AcceptedTransaction<'static>> + Sync],
     merges: &MergeProposal,
     time: Duration,
     parent_service: Option<&super::certified_chain::ParentServicePreparation>,
@@ -640,30 +691,22 @@ fn build_at(
         Some((records, pins)) => (Some(records), Some(pins)),
         None => (None, None),
     };
-    let mut proposal =
-        BlockBuilder::network_proposal(transactions, assembly.view, assembly.parent, time)
-            .ok_or(PayloadError::TimeOverflow)?
-            .with_da_commitments(da_commitments)
-            .with_da_pin_intents(da_pins)
-            .with_da_proof_policies(Some(crate::da::active_proof_policy_bundle_at_height(
-                &nexus, height,
-            )))
-            .with_confidential_features((!confidential.is_empty()).then_some(confidential))
-            .with_execution_context((!execution_context.is_empty()).then_some(execution_context))
-            .into_network_proposal();
-    let mut effects = if npos {
-        let header = proposal.header();
-        Some(
-            super::penalties::PenaltyApplier::new(state, None)
-                .derive_npos_consensus_effects(&header)
-                .map_err(staking_preparation_error)?,
-        )
-    } else {
-        None
+    let policies = crate::da::active_proof_policy_bundle_at_height(&nexus, height);
+    let build_proposal = move || {
+        let builder =
+            BlockBuilder::network_proposal(transactions, assembly.view, assembly.parent, time)?
+                .with_da_commitments(da_commitments)
+                .with_da_pin_intents(da_pins)
+                .with_da_proof_policies(Some(policies))
+                .with_confidential_features((!confidential.is_empty()).then_some(confidential))
+                .with_execution_context(
+                    (!execution_context.is_empty()).then_some(execution_context),
+                );
+        Some(builder.into_network_proposal())
     };
-    if height > 2 {
+    let parent_original = || {
         let view = state.view();
-        let original = parent_service
+        parent_service
             .map_or_else(
                 || {
                     super::certified_chain::CertifiedChain::new_for_parent_service(&view).and_then(
@@ -682,10 +725,35 @@ fn build_at(
                     PayloadError::RoutingDeferred(reason)
                 }
                 error => PayloadError::ParentService(error.to_string()),
-            })?;
+            })
+    };
+    // The proposal graph and the parent check read separate immutable inputs. Their errors
+    // keep the order of the serial path: proposal, then staking effects, then parent.
+    let (proposal, parent_original) = if height > 2 {
+        let pool = state
+            .pipeline_parallelism()
+            .pool()
+            .filter(|_| transactions.len() >= MIN_OVERLAPPED_INPUTS);
+        let (proposal, original) = join_worker(pool.as_deref(), build_proposal, parent_original);
+        (proposal, Some(original))
+    } else {
+        (build_proposal(), None)
+    };
+    let mut proposal = proposal.ok_or(PayloadError::TimeOverflow)?;
+    let mut effects = if npos {
+        let header = proposal.header();
+        Some(
+            super::penalties::PenaltyApplier::new(state, None)
+                .derive_npos_consensus_effects(&header)
+                .map_err(staking_preparation_error)?,
+        )
+    } else {
+        None
+    };
+    if let Some(original) = parent_original {
         effects
             .get_or_insert_with(Default::default)
-            .parent_service_commit_qc = Some(original);
+            .parent_service_commit_qc = Some(original?);
     }
     proposal.set_npos_consensus_effects(effects);
     Ok(proposal)
@@ -946,7 +1014,10 @@ pub(super) fn select_with_input_limit(
     let committed_time_ms = crate::smartcontracts::isi::sccp::hold::committed_time_ms(view)
         .map_err(|error| PayloadError::SignatureCustodyInvariant(error.to_string()))?;
     let mut sccp_budget = SccpExemptBlockBudgetV1::new(view.world());
-    let mut verifier_budget = SccpVerifierBudgetV1::new(&view.zk().sccp, view.execution_budget());
+    let mut verifier_budget = SccpVerifierBudgetV1::new(&view.zk().sccp);
+    let mut gas_budget = GasBudget::new(crate::state::gas_limit_from_parameters(
+        view.world().parameters(),
+    ));
     let mut forgery_selected = false;
     let mut future_input = false;
     let mut original_parent = None;
@@ -1088,11 +1159,20 @@ pub(super) fn select_with_input_limit(
                 continue;
             }
         }
-        // A proof beyond the block's verifier limits would be committed as a failure although
-        // the next block can still execute it.
-        if !sccp_budget.admit(class) || !verifier_budget.admit(transaction.entrypoint(), class) {
+        // Work beyond the block's gas or verifier limits would be committed as a failure
+        // although the next block can still execute it.
+        let Some(gas) = queue.admitted_gas(&transaction.hash_as_entrypoint()) else {
+            // The transaction left the queue after this window was read.
+            continue;
+        };
+        let gas = GasNeed::new(transaction.entrypoint(), class, gas);
+        if !gas_budget.fits(&gas)
+            || !sccp_budget.admit(class)
+            || !verifier_budget.admit(transaction.entrypoint(), class)
+        {
             continue;
         }
+        gas_budget.take(&gas);
         forgery_selected |= class == Some(SccpExemptClassV1::ForgeryEvidence);
         wire_reserved = next;
         bytes += transaction.encoded_len();

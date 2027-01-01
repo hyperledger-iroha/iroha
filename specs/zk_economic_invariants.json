@@ -1525,7 +1525,7 @@
    "lifecycle": {
     "retained_state_readability": {
      "status": "defined",
-     "statement": "A verified allocation is one committed record under a key derived from program, asset and lease id; it keeps the proof digest and statement digest, not the proof. Anchored spends retain handle, issuer nonce, source transfer and family budget records.",
+     "statement": "A verified allocation is one committed record under a key derived from program, asset and lease id; it keeps the proof digest and statement digest, not the proof. Anchored spends keep issuer nonce and source transfer records permanently; exact-use guards leave after expiry, and a family budget record leaves with its last guard.",
      "sites": [
       {
        "path": "crates/iroha_core/src/smartcontracts/isi/world.rs",

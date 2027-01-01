@@ -87,9 +87,9 @@ use crate::{
     },
     ethereum_source::{
         EthereumExecutionError, EthereumExecutionHeaderFieldsV1, EthereumLogRef, EthereumMptRoleV1,
-        EthereumNativeLightClientBootstrapV1, EthereumNativeLightClientUpdateV1,
-        EthereumNativeMptProofV1, EthereumNativeSyncCommitteeV1, EthereumReceiptRef,
-        decode_account, decode_execution_header, decode_storage_word,
+        EthereumNativeExecutionHeaderV1, EthereumNativeLightClientBootstrapV1,
+        EthereumNativeLightClientUpdateV1, EthereumNativeMptProofV1, EthereumNativeSyncCommitteeV1,
+        EthereumReceiptRef, decode_account, decode_execution_header, decode_storage_word,
     },
     v1::{
         constants::MAX_VOID_FROZEN_RANGE_EVM,
@@ -1659,6 +1659,23 @@ fn saturating_u32(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
 
+/// Whether an update's own, unverified contents are newer than `head`: a finalized block above
+/// the finalized head, or the committee of a period above the newest one.
+pub(super) fn claims_progress(advance: &EthereumLcAdvanceV1, head: &SccpLcHeadV1) -> bool {
+    advance.updates.iter().any(|update| {
+        let finalized = match &update.finalized_header.execution {
+            Some(EthereumNativeExecutionHeaderV1::Capella(header)) => Some(header.block_number),
+            Some(EthereumNativeExecutionHeaderV1::Deneb(header)) => Some(header.base.block_number),
+            None => None,
+        };
+        let learned = update.next_sync_committee.as_ref().and_then(|_| {
+            sync_committee_period_at_slot(update.attested_header.beacon.slot).checked_add(1)
+        });
+        finalized.is_some_and(|height| height > head.latest_finalized.source_height)
+            || learned.is_some_and(|period| period > head.latest_set_id)
+    })
+}
+
 /// Work of an advance: one BLS check per update.
 pub(super) fn advance_work(advance: &EthereumLcAdvanceV1) -> SccpVerifierWorkV1 {
     SccpVerifierWorkV1 {
@@ -1913,7 +1930,29 @@ mod tests {
         )
         .expect("re-proving stored data succeeds");
         assert!(again.is_empty());
+        assert!(claims_progress(&advance, &client.head));
+        assert!(
+            !claims_progress(&advance, &light_client(&memory).head),
+            "an advance that the head already covers claims nothing"
+        );
         assert_eq!(advance_work(&advance).ethereum_light_client_updates, 1);
+        // Either claim is enough, and one new update among stored ones carries the advance.
+        let head = light_client(&memory).head;
+        let finality_only = SyntheticUpdateSpecV1 {
+            include_next_committee: false,
+            ..spec(&chain, 240)
+        };
+        for update in [finality_only, spec(&chain, 240)] {
+            let mut updates = advance.updates.clone();
+            updates.push(chain.update(&update));
+            assert!(claims_progress(&advance_of(updates), &head));
+        }
+        let mut older_block = head;
+        older_block.latest_finalized.source_height = u64::MAX;
+        assert!(!claims_progress(&advance, &older_block));
+        older_block.latest_set_id = PERIOD;
+        assert!(claims_progress(&advance, &older_block));
+        assert!(!claims_progress(&advance_of(Vec::new()), &client.head));
     }
 
     #[test]

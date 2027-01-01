@@ -66,6 +66,7 @@ def initializeRust :=
   " Self { t_base: local.t_base, t_max_eff, level_cap: " ++ countRust "local.t_base" ++ ",
     start_cap: local.start_cap, decay_after: local.decay_after, start_level: 0,
     fast_streak: 0, last_exec_ms: None, latency_ewma: None, qc_lat_ewma: QC_LATENCY_INITIAL,
+    build_started: None, leader_turns: [None; 3], floor: None,
     #[cfg(sumeragi_mutation = \"ML25\")] failed_with_proposal: false, } }"
 
 /-- The setter uses the retained base to refresh the cache for this cap. -/

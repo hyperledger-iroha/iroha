@@ -53,7 +53,7 @@ ANCHOR_DIR = "anchors"
 ANCHOR_VERSION = 1
 INDEX_DIGEST_FIELD = "index_sha256"
 INDEX_FILE = "messages.index.json"
-INDEX_VERSION = 3
+INDEX_VERSION = 4
 LATEST_ANCHOR_FILE = "latest.notary.json"
 PERSISTED_RECORD_DIGEST_FIELD = "record_sha256"
 PERSISTED_RECORD_VERSION = 3
@@ -455,6 +455,7 @@ PERSISTED_HISTORY_KEYS = {
     "reason_code",
 }
 AUDIT_INDEX_RECORD_KEYS = {
+    "admitting_participant_id",
     "message_id",
     "filename",
     "record_sha256",
@@ -1448,8 +1449,11 @@ def _require_optional_nonnegative_int(value: Any, label: str) -> int | None:
     return _require_nonnegative_int(value, label)
 
 
-def _expected_message_filename(message_id: str) -> str:
-    return f"{sha256_hex(message_id.encode('utf-8'))}.json"
+def _expected_message_filename(sender: str, message_id: str) -> str:
+    """Name the durable file of a message, whose id is unique per sender."""
+
+    key = f"{len(sender.encode('utf-8'))}:{sender}{message_id}"
+    return f"{sha256_hex(key.encode('utf-8'))}.json"
 
 
 def _require_pacs002_code(value: Any, label: str) -> str:
@@ -1661,6 +1665,11 @@ def _verify_persisted_record_source(
         f"{label}.parties",
         value["metadata"],
     )
+    sender = value["parties"]["admitting_participant_id"]
+    if sender != index_record.get("admitting_participant_id"):
+        raise ReceiptError(
+            f"{label}.parties.admitting_participant_id does not match audit index record"
+        )
     _require_nonnegative_int(
         value.get("replay_expires_at_ms"),
         f"{label}.replay_expires_at_ms",
@@ -1903,12 +1912,16 @@ def _verify_audit_index_record_source(record: Any, label: str) -> None:
     if type(record) is not dict:
         raise ReceiptError(f"{label} must be an object")
     _require_exact_keys(record, AUDIT_INDEX_RECORD_KEYS, label)
+    sender = _require_nonsecret_clean_string(
+        record.get("admitting_participant_id"),
+        f"{label}.admitting_participant_id",
+    )
     message_id = _require_nonsecret_clean_string(
         record.get("message_id"),
         f"{label}.message_id",
     )
     filename = _require_nonsecret_clean_string(record.get("filename"), f"{label}.filename")
-    expected_filename = _expected_message_filename(message_id)
+    expected_filename = _expected_message_filename(sender, message_id)
     if filename != expected_filename:
         raise ReceiptError(
             f"{label}.filename must be digest-addressed as {expected_filename}"
@@ -1948,8 +1961,8 @@ def _verify_audit_index_record_source(record: Any, label: str) -> None:
 
 
 def _reject_duplicate_audit_index_records(records: list[Any], label: str) -> None:
+    # The file name binds the sender and the message id, which may repeat across senders.
     seen: dict[str, dict[str, int]] = {
-        "message_id": {},
         "filename": {},
         PERSISTED_RECORD_DIGEST_FIELD: {},
     }

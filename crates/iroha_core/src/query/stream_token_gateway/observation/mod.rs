@@ -239,22 +239,15 @@ fn capture_subject(
     expected: &StreamTokenGatewayCheckExpectedV1,
     now_ms: u64,
 ) -> Result<Subject, Error> {
-    let current = storage::read_current(
-        view.world(),
-        &expected.network_id,
-        expected.qualification.gateway_id,
-    )
-    .map_err(|_| Error::Authority)?
-    .ok_or(Error::Authority)?;
-    if current.policy.policy.qualification != expected.qualification {
-        return Err(Error::Authority);
-    }
-    let rows = WorldGatewayRows::new(
+    let (rows, current) = WorldGatewayRows::load_current(
         view.world(),
         &expected.network_id,
         expected.qualification.gateway_id,
     )
     .map_err(|_| Error::Authority)?;
+    if current.policy.policy.qualification != expected.qualification {
+        return Err(Error::Authority);
+    }
     match &expected.selector {
         Selector::Qualification => Ok(Subject::Qualification),
         Selector::Admission(request) | Selector::Serving(request) => {
@@ -349,15 +342,15 @@ pub fn stream_token_gateway_expiry_due_v1(
     let budget = state.ivm_execution_budget();
     budget.with_deferred_refund_notifications(|_| {
         let view = state.view();
-        let current =
-            storage::read_current(view.world(), view.network_id(), qualification.gateway_id)
-                .map_err(|_| Error::Authority)?
-                .ok_or(Error::Authority)?;
+        let (rows, current) = WorldGatewayRows::load_current(
+            view.world(),
+            view.network_id(),
+            qualification.gateway_id,
+        )
+        .map_err(|_| Error::Authority)?;
         if current.policy.policy.qualification != qualification {
             return Err(Error::Authority);
         }
-        let rows = WorldGatewayRows::new(view.world(), view.network_id(), qualification.gateway_id)
-            .map_err(|_| Error::Authority)?;
         let first = rows
             .expiry_prefix(through_unix_ms, 1)
             .map_err(|_| Error::Authority)?;

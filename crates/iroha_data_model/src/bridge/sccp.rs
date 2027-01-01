@@ -59,6 +59,10 @@ pub enum SccpNetworkV1 {
     #[codec(index = 70)]
     #[norito(rename = "ton_testnet_kusd")]
     TonTestnetKusd,
+    /// Solana mainnet. Taira's validators attest its events (`specs/sccp.md` §4.13.6).
+    #[codec(index = 71)]
+    #[norito(rename = "solana_mainnet")]
+    SolanaMainnet,
 }
 impl SccpNetworkV1 {
     /// Return the SCCP protocol domain carried by messages for this profile.
@@ -71,6 +75,7 @@ impl SccpNetworkV1 {
             Self::TonMainnet => 4,
             Self::TonTestnet => 6,
             Self::TonTestnetKusd => 7,
+            Self::SolanaMainnet => 8,
         }
     }
     /// Return the canonical, stable textual key for this exact profile.
@@ -83,6 +88,7 @@ impl SccpNetworkV1 {
             Self::TonMainnet => "ton-mainnet",
             Self::TonTestnet => "ton-testnet",
             Self::TonTestnetKusd => "ton-testnet-kusd",
+            Self::SolanaMainnet => "solana-mainnet",
         }
     }
     /// Parse an exact canonical profile key.
@@ -99,6 +105,7 @@ impl SccpNetworkV1 {
             "ton-mainnet" => Some(Self::TonMainnet),
             "ton-testnet" => Some(Self::TonTestnet),
             "ton-testnet-kusd" => Some(Self::TonTestnetKusd),
+            "solana-mainnet" => Some(Self::SolanaMainnet),
             _ => None,
         }
     }
@@ -108,7 +115,9 @@ impl SccpNetworkV1 {
         match self {
             Self::TonMainnet => Some(-239),
             Self::TonTestnet | Self::TonTestnetKusd => Some(-3),
-            Self::EthereumMainnet | Self::BscMainnet | Self::SoraTaira => None,
+            Self::EthereumMainnet | Self::BscMainnet | Self::SolanaMainnet | Self::SoraTaira => {
+                None
+            }
         }
     }
     /// Return the profile that names this profile's chain.
@@ -125,14 +134,19 @@ impl SccpNetworkV1 {
             | Self::EthereumMainnet
             | Self::BscMainnet
             | Self::TonMainnet
-            | Self::TonTestnet => self,
+            | Self::TonTestnet
+            | Self::SolanaMainnet => self,
         }
     }
     /// Return whether this external profile names a chain, so a light client can exist for it.
     #[must_use]
     pub const fn is_source_chain(self) -> bool {
         match self {
-            Self::EthereumMainnet | Self::BscMainnet | Self::TonMainnet | Self::TonTestnet => true,
+            Self::EthereumMainnet
+            | Self::BscMainnet
+            | Self::TonMainnet
+            | Self::TonTestnet
+            | Self::SolanaMainnet => true,
             Self::SoraTaira | Self::TonTestnetKusd => false,
         }
     }
@@ -140,6 +154,19 @@ impl SccpNetworkV1 {
     #[must_use]
     pub const fn is_ton(self) -> bool {
         self.ton_global_id().is_some()
+    }
+    /// Return whether this profile uses EVM contracts.
+    #[must_use]
+    pub const fn is_evm(self) -> bool {
+        matches!(self, Self::EthereumMainnet | Self::BscMainnet)
+    }
+    /// Return whether events of this profile count because Taira's validators attest them, and
+    /// not because the source chain's own signatures prove them.
+    ///
+    /// Releases and refunds of such a profile are delayed and limited (`specs/sccp.md` §4.13.6).
+    #[must_use]
+    pub const fn is_attested(self) -> bool {
+        matches!(self, Self::SolanaMainnet)
     }
     /// Return whether this profile belongs to the SORA domain.
     #[must_use]
@@ -156,17 +183,18 @@ impl SccpNetworkV1 {
 mod tests {
     use super::*;
     use norito::codec::DecodeAll as _;
-    const NETWORKS: [SccpNetworkV1; 6] = [
+    const NETWORKS: [SccpNetworkV1; 7] = [
         SccpNetworkV1::SoraTaira,
         SccpNetworkV1::EthereumMainnet,
         SccpNetworkV1::BscMainnet,
         SccpNetworkV1::TonMainnet,
         SccpNetworkV1::TonTestnet,
         SccpNetworkV1::TonTestnetKusd,
+        SccpNetworkV1::SolanaMainnet,
     ];
     #[test]
     fn network_inventory_and_profile_keys_are_exact() {
-        assert_eq!(NETWORKS.len(), 6);
+        assert_eq!(NETWORKS.len(), 7);
         for network in NETWORKS {
             assert_eq!(
                 SccpNetworkV1::from_profile_key(network.profile_key()),
@@ -185,6 +213,8 @@ mod tests {
             "tron_mainnet",
             "tron-nile",
             "tron-shasta",
+            "solana",
+            "solana_mainnet",
             "solana-mainnet-beta",
             "solana-testnet",
             "solana_testnet",
@@ -201,6 +231,8 @@ mod tests {
         assert_eq!(SccpNetworkV1::TonMainnet.domain_id(), 4);
         assert_eq!(SccpNetworkV1::TonTestnet.domain_id(), 6);
         assert_eq!(SccpNetworkV1::TonTestnetKusd.domain_id(), 7);
+        assert_eq!(SccpNetworkV1::SolanaMainnet.domain_id(), 8);
+        assert_eq!(SccpNetworkV1::SolanaMainnet.ton_global_id(), None);
         assert_eq!(SccpNetworkV1::TonTestnetKusd.ton_global_id(), Some(-3));
         assert_eq!(SccpNetworkV1::TonTestnet.ton_global_id(), Some(-3));
         assert_eq!(SccpNetworkV1::TonMainnet.ton_global_id(), Some(-239));
@@ -243,7 +275,7 @@ mod tests {
             15,
             63,
             0x43,
-            71,
+            72,
             u32::MAX,
         ] {
             let encoded = unsupported_tag.encode();
@@ -262,6 +294,7 @@ mod tests {
             (SccpNetworkV1::TonMainnet, 0x44),
             (SccpNetworkV1::TonTestnet, 0x45),
             (SccpNetworkV1::TonTestnetKusd, 0x46),
+            (SccpNetworkV1::SolanaMainnet, 0x47),
         ];
         for (network, tag) in expected {
             assert_eq!(
@@ -313,6 +346,16 @@ mod tests {
                 )
             );
             assert_eq!(network.is_external(), !network.is_sora());
+            assert_eq!(
+                network.is_attested(),
+                network == SccpNetworkV1::SolanaMainnet
+            );
+            // Every external profile belongs to exactly one contract family.
+            let families = [network.is_evm(), network.is_ton(), network.is_attested()];
+            assert_eq!(
+                families.iter().filter(|family| **family).count(),
+                usize::from(network.is_external())
+            );
             assert_eq!(network.is_sora(), network == SccpNetworkV1::SoraTaira);
         }
     }

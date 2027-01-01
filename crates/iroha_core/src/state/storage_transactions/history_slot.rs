@@ -1,26 +1,27 @@
-//! Original prepaid tree physical custody, retained by the membership writer.
-use super::{history::*, *};
-use concread::bptree::{
-    BptreeMapAbandonment, BptreeMapCommitRetirement, BptreeMapCommitSlot, BptreeMapOwnedAcquisition,
+//! Original prepaid history custody, retained by the membership writer.
+use super::{
+    history::{Pending, physical_error},
+    run_cell::{Acquisition, Retired, Work},
+    *,
 };
 use iroha_allocation::release::{DeferredRelease, ReleaseGuard};
 
-type Acquired<'a> = ReleaseGuard<'a, BptreeMapOwnedAcquisition<'a, Key, Value, Mode>>;
-type Preparing<'a> = ReleaseGuard<'a, BptreeMapCommitSlot<'a, Key, Value, Mode>>;
-type Abandoned = BptreeMapAbandonment<Key, Value, Mode>;
-type Retired = BptreeMapCommitRetirement<Key, Value, Mode>;
+type Acquired<'a> = ReleaseGuard<'a, Acquisition<'a>>;
 enum Phase<'a> {
     Original(Work),
+    /// The writer lock is held; its generation is not checked yet.
     Acquired(Acquired<'a>),
-    Preparing(Preparing<'a>),
-    Abandoned(Abandoned),
+    /// The generation matched. The reader lock may be held too.
+    Preparing(Acquired<'a>),
+    /// Terminal: a checked publication was given up. Never retry authority.
+    Abandoned(Work),
     Published(Retired),
 }
 
 /// Native payload cleanup and actual notices, all after physical release.
 pub(super) struct Cleanup {
     _pending: Option<Pending>,
-    _abandoned: Option<Abandoned>,
+    _abandoned: Option<Work>,
     _retired: Option<Retired>,
     _reader: Option<DeferredRelease>,
     _writer: Option<DeferredRelease>,
@@ -93,24 +94,18 @@ impl<'a> Slot<'a> {
                 unreachable!()
             };
             let wait = self.target.history_release_wait();
-            let writer = match acquired
-                .try_map_preserving_release(concread::bptree::BptreeMapOwnedAcquisition::validate)
-            {
-                Ok(writer) => writer,
-                Err((acquired, error)) => {
-                    self.phase = Some(Phase::Acquired(acquired));
-                    return Err(physical_error(error, wait));
-                }
-            };
-            self.phase = Some(Phase::Preparing(
-                writer.map_preserving_release(concread::bptree::BptreeMapWriteTxn::commit_slot),
-            ));
+            if let Err(error) = acquired.validate() {
+                self.phase = Some(Phase::Acquired(acquired));
+                return Err(physical_error(error, wait));
+            }
+            self.phase = Some(Phase::Preparing(acquired));
         }
         let wait = self.target.blocks.observe_reader_release();
-        let Some(Phase::Preparing(slot)) = self.phase.as_mut() else {
+        let Some(Phase::Preparing(acquired)) = self.phase.as_mut() else {
             unreachable!()
         };
-        slot.try_prepare()
+        acquired
+            .try_prepare()
             .map_err(|error| physical_error(error, wait))?;
         self.prepared = true;
         Ok(())
@@ -120,58 +115,40 @@ impl<'a> Slot<'a> {
     }
     pub(super) fn publish(&mut self) {
         assert!(self.prepared, "original prepared membership history");
-        let Some(Phase::Preparing(slot)) = self.phase.take() else {
+        let Some(Phase::Preparing(acquired)) = self.phase.take() else {
             unreachable!()
         };
-        let (retired, writer) =
-            slot.release_deferred(|slot| slot.into_prepared().publish().release());
+        let ((retired, reader), writer) = acquired.release_deferred(Acquisition::publish);
+        self.reader_release = Some(reader);
         self.writer_release = Some(writer);
         self.phase = Some(Phase::Published(retired));
         self.prepared = false;
     }
-    /// Release every physical tree owner while retaining all payloads/notices.
+    /// Release every physical history lock while retaining all payloads/notices.
     pub(super) fn release(&mut self) {
         self.prepared = false;
         self.phase = match self.phase.take() {
-            Some(Phase::Acquired(acquired)) => {
-                let (work, writer) =
-                    acquired.release_deferred(concread::bptree::BptreeMapOwnedAcquisition::abort);
-                self.writer_release = Some(writer);
-                Some(Phase::Original(work))
-            }
-            Some(Phase::Preparing(slot)) => {
-                let ((work, reader), writer) = slot.release_deferred(|slot| {
-                    let (writer, reader) = slot.abort_retaining();
-                    (writer.abort_retaining(), reader)
-                });
-                self.reader_release = reader;
-                self.writer_release = Some(writer);
-                Some(Phase::Abandoned(work))
-            }
+            Some(Phase::Acquired(acquired)) => Some(Phase::Original(self.unlock(acquired))),
+            Some(Phase::Preparing(acquired)) => Some(Phase::Abandoned(self.unlock(acquired))),
             phase => phase,
         };
     }
-    /// Detach the same original cursor after normal admitted preparation.
+    /// Free both locks of one acquisition, keeping its successor and notices.
+    fn unlock(&mut self, acquired: Acquired<'a>) -> Work {
+        let ((work, reader), writer) = acquired.release_deferred(Acquisition::abort);
+        self.reader_release = reader;
+        self.writer_release = Some(writer);
+        work
+    }
+    /// Detach the same original successor after normal admitted preparation.
     pub(super) fn recover(&mut self) -> Pending {
         self.prepared = false;
-        let work = match self.phase.take().expect("original tree custody") {
+        let work = match self.phase.take().expect("original history custody") {
             Phase::Original(work) => work,
-            Phase::Acquired(acquired) => {
-                let (work, writer) =
-                    acquired.release_deferred(concread::bptree::BptreeMapOwnedAcquisition::abort);
-                self.writer_release = Some(writer);
-                work
+            Phase::Acquired(acquired) | Phase::Preparing(acquired) => self.unlock(acquired),
+            Phase::Abandoned(_) | Phase::Published(_) => {
+                panic!("terminal history is not retry authority")
             }
-            Phase::Preparing(slot) => {
-                let ((work, reader), writer) = slot.release_deferred(|slot| {
-                    let (writer, reader) = slot.abort_retaining();
-                    (writer.detach(), reader)
-                });
-                self.reader_release = reader;
-                self.writer_release = Some(writer);
-                work
-            }
-            _ => panic!("terminal history is not retry authority"),
         };
         let mut pending = self.pending.take().expect("original pending metadata");
         pending.work = Some(work);
@@ -204,7 +181,7 @@ impl<'a> Slot<'a> {
             );
         }
     }
-    /// A detached semantic journal owns its cursor independently; it releases
+    /// A detached semantic journal owns its successor independently; it releases
     /// only the preparation-slot loan, retaining the actual notice in cleanup.
     pub(super) fn recover_detached(&mut self) -> Pending {
         let mut pending = self.recover();

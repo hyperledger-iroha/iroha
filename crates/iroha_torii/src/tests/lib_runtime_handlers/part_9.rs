@@ -432,6 +432,20 @@ fn soracloud_status_app_for_test(nexus: iroha_config::parameters::actual::Nexus)
     }
     app
 }
+/// A caller whose signature was verified and who holds no permission.
+#[cfg(feature = "app_api")]
+pub(crate) fn ordinary_verified_caller_for_test()
+-> axum::Extension<crate::app_auth::VerifiedCanonicalRequest> {
+    let signer = checked_torii_test_ed25519_keypair(0xd2, "derive an ordinary caller")
+        .public_key()
+        .clone();
+    axum::Extension(crate::app_auth::VerifiedCanonicalRequest {
+        account: AccountId::new(signer.clone()),
+        signer: signer.clone(),
+        verified_signers: vec![signer],
+        offchain_signing_key: false,
+    })
+}
 #[tokio::test]
 #[cfg(feature = "app_api")]
 async fn soracloud_status_handler_returns_snapshot_sections() {
@@ -447,6 +461,7 @@ async fn soracloud_status_handler_returns_snapshot_sections() {
         State(app),
         HeaderMap::new(),
         crate::loopback_connect_info(),
+        ordinary_verified_caller_for_test(),
         None,
     )
     .await
@@ -514,6 +529,7 @@ async fn soracloud_status_routing_for_test(
         State(app),
         HeaderMap::new(),
         crate::loopback_connect_info(),
+        ordinary_verified_caller_for_test(),
         None,
     )
     .await
@@ -2230,14 +2246,14 @@ async fn appeal_finance_publication_routes_authenticate_before_decoding() {
     }
     #[derive(Debug)]
     struct RouterGovernanceDagCheckpointState {
-        records: [Option<GovernanceDagSealedStateRecord>; 6],
-        generation_floors: [u64; 6],
+        records: [Option<GovernanceDagSealedStateRecord>; 5],
+        generation_floors: [u64; 5],
     }
     impl Default for RouterGovernanceDagCheckpointState {
         fn default() -> Self {
             Self {
                 records: std::array::from_fn(|_| None),
-                generation_floors: [0; 6],
+                generation_floors: [0; 5],
             }
         }
     }
@@ -2254,8 +2270,7 @@ async fn appeal_finance_publication_routes_authenticate_before_decoding() {
                 GovernanceDagSealedStateSlot::PublishIntent => 1,
                 GovernanceDagSealedStateSlot::ProducerCheckpoint => 2,
                 GovernanceDagSealedStateSlot::ProducerPublishIntent => 3,
-                GovernanceDagSealedStateSlot::IpfsRequestReplay => 4,
-                GovernanceDagSealedStateSlot::SignedHeadRequestReplay => 5,
+                GovernanceDagSealedStateSlot::SignedHeadRequestReplay => 4,
             }
         }
         fn expected_qualification() -> GovernanceDagRuntimeProviderQualificationV1 {

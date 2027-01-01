@@ -1646,22 +1646,14 @@ mod unix_main {
             let mut config = broker_node_config_for_test(&policy);
             let service = &mut config.torii.sorafs_storage.governance_dag_service;
             service.enabled = true;
-            service.head_mode = "ipns".into();
-            service.signed_head_url = None;
-            service.head_authenticator_handle = None;
-            service.head_authenticator_revision = None;
-            service.head_authenticator_policy_digest = None;
-            service.head_request_auth_public_key = None;
-            service.ipfs_api_url = Some("https://governance-ingress.invalid/ipfs/".into());
-            service.ipns_name = Some("k51qzi5uqu5dtest".into());
-            service.ipns_key_name = Some("governance-head".into());
-            service.ipfs_authenticator_handle = Some("vault://governance/ipfs-primary".into());
-            service.ipfs_authenticator_revision = Some(1);
-            service.ipfs_authenticator_policy_digest = Some([0xA3; 32]);
+            service.signed_head_url = Some("https://governance-ingress.invalid/head".into());
+            service.head_authenticator_handle = Some("vault://governance/head-primary".into());
+            service.head_authenticator_revision = Some(1);
+            service.head_authenticator_policy_digest = Some([0xA3; 32]);
             // Canonical Ed25519 base-point public key; no secret key is needed.
             let mut public_key = [0x66; 32];
             public_key[0] = 0x58;
-            service.ipfs_request_auth_public_key = Some(public_key);
+            service.head_request_auth_public_key = Some(public_key);
             service.checkpoint_store_handle = Some("kms://governance/checkpoint-primary".into());
             service.checkpoint_store_revision = Some(1);
             service.checkpoint_store_policy_digest = Some([0xA4; 32]);
@@ -1693,7 +1685,7 @@ mod unix_main {
                     .map(irohad::IrohaRuntimeProviderBindingV1::slot)
                     .collect::<Vec<_>>(),
                 vec![
-                    IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator,
+                    IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator,
                     IrohaRuntimeProviderSlotV1::GovernanceDagCheckpointStore,
                 ]
             );

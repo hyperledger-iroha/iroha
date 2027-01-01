@@ -1140,13 +1140,15 @@ fun dispatchMinterMessage(senderAddress: address, valueCoins: coins, body: slice
             assert (st.initialized) throw SccpErrors.NotInitialized;
             val config = st.config.load();
             sccpRequireBoundChain(config.profileTag);
-            val required = sccpRetryRequiredValue();
-            sccpCheckEntryValue(valueCoins, required);
             var recovery = st.recovery.load();
             val found = recovery.operations.get(msg.operationId);
             assert (found.isFound) throw SccpErrors.NothingToRetry;
             var operation = found.loadValue().load();
             assert (operation.phase != SCCP_RECOVERY_QUEUED) throw SccpErrors.BadRecovery;
+            val required = sccpRetryRequiredValue(
+                sccpActivationsLeft(operation, st.deployedBuckets),
+            );
+            sccpCheckEntryValue(valueCoins, required);
             sccpReserveMinterFloor(valueCoins, required);
             if (operation.phase == SCCP_RECOVERY_FAILED) {
                 operation.retry();
@@ -1330,9 +1332,27 @@ fun onBouncedMessage(in: InMessageBounced) {
 // ---------------------------------------------------------------------------
 // Get methods (§5.3.6).
 
+/// `value` as 64 uppercase hexadecimal digits, the body of a `NetworkId`
+/// literal on Taira.
+fun sccpHexString(value: uint256): string {
+    var digits = beginCell();
+    var shift = 256;
+    repeat (64) {
+        shift -= 4;
+        val digit = (value >> shift) & 15;
+        digits.storeUint(digit + (digit < 10 ? 48 : 55), 8);
+    }
+    return digits.endCell() as unknown as string;
+}
+
 /// TEP-64 on-chain content of `profile`'s token, built at run time from
-/// constants (§5.3.1). Both assets have 9 decimals on Taira and on TON.
-fun buildJettonContent(profile: SccpTonProfile): Cell<OnchainMetadataReply> {
+/// constants and the bound network (§5.3.1). Both assets have 9 decimals on
+/// Taira and on TON. The description tells holders which Taira network
+/// redeems the token: a Taira reset strands the supply (§4.18).
+fun buildJettonContent(
+    profile: SccpTonProfile,
+    tairaNetworkId: uint256,
+): Cell<OnchainMetadataReply> {
     val kusd = profile.isKusd();
     val name = kusd ? "Taira KUSD" : "Taira XOR";
     val symbol = kusd ? "tKUSD" : "tXOR";
@@ -1340,6 +1360,13 @@ fun buildJettonContent(profile: SccpTonProfile): Cell<OnchainMetadataReply> {
     metadata.contentDict.set("name".sha256(), name.prefixWith00());
     metadata.contentDict.set("symbol".sha256(), symbol.prefixWith00());
     metadata.contentDict.set("decimals".sha256(), "9".prefixWith00());
+    val description = StringBuilder
+        .create()
+        .append(kusd ? "Taira test KUSD" : "Taira test XOR")
+        .append("; redeemable only on Taira network ")
+        .append(sccpHexString(tairaNetworkId))
+        .build();
+    metadata.contentDict.set("description".sha256(), description.prefixWith00());
     return metadata.toCell();
 }
 
@@ -1350,7 +1377,7 @@ get fun get_jetton_data(): JettonDataReply {
         totalSupply: st.totalSupply,
         mintable: true,
         adminAddress: null,
-        jettonContent: buildJettonContent({ tag: config.profileTag }),
+        jettonContent: buildJettonContent({ tag: config.profileTag }, config.tairaNetworkId),
         jettonWalletCode: config.walletCode,
     };
 }
@@ -1472,9 +1499,18 @@ get fun checkpoint_required_value(): int {
     return sccpMinterQuote(sccpCheckpointRequiredValue());
 }
 
-/// Required value of `sccp_retry`.
-get fun retry_required_value(): int {
-    return sccpMinterQuote(sccpRetryRequiredValue());
+/// Required value of `sccp_retry` for the retained operation `operationId`:
+/// the stages its chain still has to run (§5.3.5). `NothingToRetry` when no
+/// such operation is retained.
+get fun retry_required_value(operationId: int): int {
+    val st = MinterStorage.load();
+    val found = st.recovery.load().operations.get(operationId);
+    assert (found.isFound) throw SccpErrors.NothingToRetry;
+    return sccpMinterQuote(
+        sccpRetryRequiredValue(
+            sccpActivationsLeft(found.loadValue().load(), st.deployedBuckets),
+        ),
+    );
 }
 
 /// `MINTER_FLOOR` at current prices (§5.3.5).

@@ -54,14 +54,16 @@ theorem scheduled_amounts (s l a x c) (h : prepareUnbond s l a x = .ok c) :
     ∃ sh, shareAt s x.key = .ok sh ∧
       sh.bonded = c.share.bonded + x.amount ∧
       (x.id,⟨x.id,x.amount,x.atMs,c.throughHeight,c.liabilityRelease,(takeLots sh.lots x.amount).1⟩) ∈ c.share.pending := by
-  by_cases nom : (x.key.2.1 != x.key.2.2) = true
-  · simp only [prepareUnbond,if_pos nom,bindOK,Pure.pure,Except.pure,Except.ok.injEq] at h
-    obtain ⟨_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,sh,hs,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,b,hb,_,_,_,_,rfl⟩ := h
-    refine ⟨sh,hs,(minus _ _ _ hb).symm,?_⟩
-    simp [List.mem_mergeSort]
-  · simp only [prepareUnbond,if_neg nom,bindOK,Pure.pure,Except.pure,Except.ok.injEq] at h
-    obtain ⟨_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,sh,hs,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,b,hb,_,_,_,_,rfl⟩ := h
-    refine ⟨sh,hs,(minus _ _ _ hb).symm,?_⟩
-    simp [List.mem_mergeSort]
+  simp only [prepareUnbond,bindOK,Pure.pure,Except.pure,Except.ok.injEq] at h
+  obtain ⟨_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,sh,hs,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,b,hb,_,_,_,_,rfl⟩ := h
+  refine ⟨sh,hs,(minus _ _ _ hb).symm,?_⟩
+  simp [List.mem_mergeSort]
+
+/-- Every accepted withdrawal, by its owner or for a closed validator, matures within the bound. -/
+theorem scheduled_release_bounded (s l a x c) (h : prepareUnbond s l a x = .ok c) :
+    ∃ money, s.monetary.read = .ok money ∧ x.atMs <= latestRelease s money := by
+  simp only [prepareUnbond,bindOK,guardOK,decide_eq_true_eq] at h
+  obtain ⟨_,_,money,hm,_,_,_,_,_,hr,_⟩ := h
+  exact ⟨money,hm,hr⟩
 
 end Iroha.Isi.Finance.Staking

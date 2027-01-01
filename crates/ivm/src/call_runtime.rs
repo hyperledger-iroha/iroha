@@ -451,10 +451,7 @@ impl IVM {
         }
         if let Some(key) = cursor_key {
             let cursor =
-                iroha_data_model::smart_contract::state_cursor::StateCursorV1::decode_frame(
-                    tlv.payload,
-                )
-                .map_err(|_| VMError::Trap(VmTrap::NoritoInvalid))?;
+                ivm_abi::state_cursor::decode_cursor_frame(tlv.payload, VmTrap::NoritoInvalid)?;
             if Some(cursor.key_schema_hash)
                 != iroha_data_model::smart_contract::entrypoint::state_key_schema_hash_v1(key)
             {
@@ -463,7 +460,7 @@ impl IVM {
         }
         if let Some(kind) = leaf_kind {
             return crate::argument_record::validate_pointer_payload(kind, tlv.payload)
-                .map_err(|_| VMError::Trap(VmTrap::NoritoInvalid));
+                .map_err(crate::error::trap_unless_deferred(VmTrap::NoritoInvalid));
         }
         if matches!(
             tlv.type_id,
@@ -623,6 +620,61 @@ mod tests {
                     Err(VMError::Trap(VmTrap::NoritoInvalid))
                 ));
             }
+        }
+    }
+
+    #[test]
+    fn call_boundary_values_defer_a_local_decode_refusal_and_trap_malformed_bytes() {
+        use iroha_data_model::smart_contract::{
+            entrypoint::{
+                EntrypointValueTypeNodeV1, EntrypointValueTypeV1, state_key_schema_hash_v1,
+            },
+            state_cursor::StateCursorV1,
+        };
+        use ivm_abi::{error::VmDeferral, pointer_abi::encode_tlv};
+        let key = EntrypointValueTypeV1 {
+            nodes: vec![EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Name)],
+        };
+        let cursor = StateCursorV1 {
+            instance: "local::test".into(),
+            map: "balances".parse().unwrap(),
+            schema_hash: [0; 32],
+            key_schema_hash: state_key_schema_hash_v1(&key).expect("scalar key schema"),
+            last_key: "balances/00".parse().unwrap(),
+        }
+        .encode_frame()
+        .unwrap();
+        let name = "marker".parse::<iroha_model_base::name::Name>().unwrap();
+        let name = ivm_abi::codec::encode_canonical_norito(&name).unwrap();
+        let mut vm = boolean_root(1_000_000);
+        let cases = [
+            (PointerType::NoritoBytes, &cursor, Some(&key), None),
+            (
+                PointerType::Name,
+                &name,
+                None,
+                Some(EntrypointValueKindV1::Name),
+            ),
+        ];
+        for (kind, payload, cursor_key, leaf) in cases {
+            let word = vm
+                .alloc_host_tlv(&encode_tlv(kind, payload).unwrap())
+                .unwrap();
+            let mut check =
+                |word| vm.validate_call_pointer_role(word, Some(kind as u16), cursor_key, leaf);
+            check(word).expect("canonical value");
+            let exhausted =
+                norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+            assert!(matches!(
+                norito::core::with_decode_limits_scope(exhausted, || check(word)),
+                Err(VMError::Deferred(VmDeferral::DecodeDeferred(_)))
+            ));
+            let short = encode_tlv(kind, &payload[..8]).unwrap();
+            let short = vm.alloc_host_tlv(&short).unwrap();
+            assert!(matches!(
+                vm.validate_call_pointer_role(short, Some(kind as u16), cursor_key, leaf),
+                Err(VMError::Trap(VmTrap::NoritoInvalid))
+            ));
         }
     }
 

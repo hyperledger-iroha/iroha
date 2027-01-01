@@ -32,6 +32,10 @@ theorem bond_succeeds : (bond ⟨7⟩ ⟨shareKey, 10 * Q, 1, bondPlan⟩).succe
   decide +kernel
 witness "iroha.instruction.v1::staking::BondPublicLaneStake" := bond_succeeds
 
+/-- One millisecond past the delay and one nominal epoch is refused. -/
+theorem exit_beyond_bound_refused :
+    (exitValidator ⟨5⟩ (1, ⟨5⟩) 30001).succeeds w0 = false := by decide +kernel
+
 def unbondRequest : UnbondRequest := ⟨shareKey, 10 * Q, 1, 25000⟩
 
 theorem schedule_succeeds : (scheduleUnbond ⟨7⟩ unbondRequest).succeeds w0 = true := by
@@ -43,6 +47,24 @@ def scheduled : World State :=
   match (scheduleUnbond ⟨7⟩ unbondRequest).run w0 with
   | .ok (_, v) => {v with fam := {v.fam with height := 60, nowMs := 30000}}
   | .error _ => w0
+
+/-- A validator's own withdrawal obeys the same bound. What stays must meet the registration
+minimum of 20 units: 60 bonded units can fall to 20 or to zero, but not to 10. -/
+theorem self_unbond_bounds :
+    let floor := world {state0 with
+      monetary := {state0.monetary with prestate := some {money with minimum := 20 * Q}}}
+    let run := fun amount atMs => (scheduleUnbond ⟨5⟩ ⟨ownKey, amount, 9, atMs⟩).succeeds floor
+    run (60 * Q) 30000 = true ∧ run (60 * Q) 30001 = false ∧
+      run (40 * Q) 30000 = true ∧ run (50 * Q) 30000 = false := by
+  decide +kernel
+
+/-- An unrelated account can return a closed validator's complete position, and only all of it. -/
+theorem stranger_returns_closed_stake :
+    let closed := world {state0 with validators :=
+      [((1, ⟨5⟩), {validator5 with status := .exited, electionExit := some 15, deactivation := some 15})]}
+    let run := fun w amount => (scheduleUnbond ⟨8⟩ ⟨shareKey, amount, 9, 30000⟩).succeeds w
+    run closed (40 * Q) = true ∧ run closed (30 * Q) = false ∧ run w0 (40 * Q) = false := by
+  decide +kernel
 
 def finalizePlan : Plan := ⟨some 1, 65, stakeAsset, ⟨⟨7⟩, ⟨1⟩, .global⟩, 10 * Q, .unbond 10 1⟩
 

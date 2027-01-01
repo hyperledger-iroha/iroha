@@ -310,7 +310,6 @@ class CaptureDirectory:
                      and _identity(os.stat(name, dir_fd=self.fd, follow_symlinks=False)) == _identity(completed),
                      'capture_file_changed')
             self.validate()
-            os.fsync(self.fd)
             deadline.remaining()
             self._pending_index += 1
             return BodyReference(name, expected, len(raw))
@@ -394,11 +393,19 @@ class CaptureDirectory:
         self._bytes += used_bytes
         self._peer_scope = scope
         self._pending, self._pending_index = tuple(planned), 0
+        # Each body is synced and read back individually. All names belong to
+        # this pinned directory, so one directory sync commits the complete set
+        # before the manifest can be created. A partial set has no reference.
         for name, body, cap in self._pending:
             if self._pending_index == len(self._pending) - 1:
+                os.fsync(self.fd)
+                deadline.remaining()
                 self._check_allocation()
             reference = self._write_reserved(name, body, cap, deadline)
         _require(self._pending_index == len(self._pending), 'capture_write_incomplete')
+        os.fsync(self.fd)
+        deadline.remaining()
+        self.validate()
         self._check_allocation()
         self._pending = None
         self._failed = False

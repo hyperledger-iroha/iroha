@@ -658,16 +658,34 @@ fn cancellation_drops_bytes_when_the_in_flight_dispatch_admitted_nothing() {
 }
 
 #[test]
+fn native_payment_rejects_a_multistep_plan_before_journal_creation() {
+    let mut plan = plan();
+    plan.kind = WorkflowKindV1::NativePayment;
+    let error = WorkflowJournalV1::new(&plan, &binding(), 1_000_000)
+        .expect_err("native payments require a single transaction");
+    assert_eq!(error.code, WorkflowErrorCode::InvalidInput);
+    assert_eq!(error.stage, super::WorkflowStage::Plan);
+}
+
+#[test]
 fn undispatched_expiry_is_scoped_to_amx_and_checked_across_replacement() {
+    let fresh = |kind| {
+        let mut plan = plan();
+        plan.kind = kind;
+        if kind == WorkflowKindV1::NativePayment {
+            // Keep the same transaction and two identity slots, without the DKG suffix.
+            plan.steps.truncate(1);
+        }
+        let mut journal = WorkflowJournalV1::new(&plan, &binding(), 1_000_000).unwrap();
+        journal.sequence = 1;
+        journal
+    };
     for kind in [
         WorkflowKindV1::Dkg,
         WorkflowKindV1::NativePayment,
         WorkflowKindV1::AmxRelay,
     ] {
-        let mut plan = plan();
-        plan.kind = kind;
-        let mut journal = WorkflowJournalV1::new(&plan, &binding(), 1_000_000).unwrap();
-        journal.sequence = 1;
+        let mut journal = fresh(kind);
         for input in [
             TransactionInputV1::OpenAttempt,
             TransactionInputV1::BuildStarted,
@@ -725,17 +743,13 @@ fn undispatched_expiry_is_scoped_to_amx_and_checked_across_replacement() {
                 attempt.evidence.as_mut().unwrap().kind = evidence;
                 assert!(invalid.validate().is_err());
             }
-            let mut other = self::journal();
-            other.steps[0].transaction = journal.steps[0].transaction.clone();
-            assert!(other.validate().is_err());
-            assert!(
-                other.steps[0]
-                    .transaction
-                    .as_ref()
-                    .unwrap()
-                    .validate(2)
-                    .is_err()
-            );
+            let operation = journal.steps[0].transaction.as_ref().unwrap();
+            assert!(operation.validate(2).is_err());
+            for other_kind in [WorkflowKindV1::Dkg, WorkflowKindV1::NativePayment] {
+                let mut other = fresh(other_kind);
+                other.steps[0].transaction = Some(operation.clone());
+                assert!(other.validate().is_err());
+            }
         }
     }
 }

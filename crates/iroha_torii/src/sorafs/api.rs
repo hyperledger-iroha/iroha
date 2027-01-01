@@ -6042,16 +6042,14 @@ fn validate_governance_dag_mirror_index(index: &Value) -> Result<(), Response> {
         "by_encoded_blake3",
         "by_payload_kind",
     ];
-    const MIRROR_HEAD_FIELDS: [&str; 5] = [
+    const MIRROR_HEAD_FIELDS: [&str; 4] = [
         "head_block_cid_hex",
         "block_count",
         "generated_at",
-        "ipfs_cid",
         "blake3",
     ];
-    const MIRROR_ARCHIVE_FIELDS: [&str; 4] =
-        ["generation", "archived_block_count", "blake3", "ipfs_cid"];
-    const MIRROR_BLOCK_FIELDS: [&str; 11] = [
+    const MIRROR_ARCHIVE_FIELDS: [&str; 3] = ["generation", "archived_block_count", "blake3"];
+    const MIRROR_BLOCK_FIELDS: [&str; 10] = [
         "position",
         "sequence",
         "timestamp",
@@ -6060,7 +6058,6 @@ fn validate_governance_dag_mirror_index(index: &Value) -> Result<(), Response> {
         "node_cid_hex",
         "blake3",
         "encoded_len",
-        "ipfs_cid",
         "submission_publisher_account_digest_hex",
         "submission_origin",
     ];
@@ -6096,22 +6093,14 @@ fn validate_governance_dag_mirror_index(index: &Value) -> Result<(), Response> {
     let archive_generation = required_map_u64(archive, "generation", context)?;
     let archived_block_count = required_map_u64(archive, "archived_block_count", context)?;
     let archive_blake3 = required_nullable_governance_string(archive, "blake3", context)?;
-    let archive_ipfs_cid = required_nullable_governance_string(archive, "ipfs_cid", context)?;
     let archive_is_canonical = if archive_generation == 0 {
-        archived_block_count == 0 && archive_blake3.is_none() && archive_ipfs_cid.is_none()
+        archived_block_count == 0 && archive_blake3.is_none()
     } else {
         archived_block_count != 0
             && archive_generation <= archived_block_count
             && archive_blake3
                 .as_deref()
                 .is_some_and(|digest| digest.len() == 64 && is_canonical_lower_hex(digest, 64))
-            && archive_ipfs_cid.as_deref().is_some_and(|value| {
-                decode_content_cid(value).is_some_and(|bytes| {
-                    bytes.len() == 36
-                        && bytes.starts_with(&[0x01, 0x55, 0x12, 0x20])
-                        && encode_content_cid(&bytes) == value
-                })
-            })
     };
     if !archive_is_canonical {
         return Err(json_error(
@@ -6154,12 +6143,6 @@ fn validate_governance_dag_mirror_index(index: &Value) -> Result<(), Response> {
         ));
     }
     required_map_u64(head, "generated_at", context)?;
-    if required_map_string(head, "ipfs_cid", context)?.is_empty() {
-        return Err(json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "governance DAG mirror head metadata is noncanonical",
-        ));
-    }
     let blocks = index
         .get("blocks")
         .and_then(Value::as_array)
@@ -6243,7 +6226,6 @@ fn validate_governance_dag_mirror_index(index: &Value) -> Result<(), Response> {
         let normalized_payload_kind = normalize_governance_publish_kind(&payload_kind)?;
         if normalized_payload_kind != payload_kind
             || required_map_u64(block, "encoded_len", &entry_context)? == 0
-            || required_map_string(block, "ipfs_cid", &entry_context)?.is_empty()
         {
             return Err(json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -8253,23 +8235,6 @@ fn governance_dag_source_payload_bytes(
             format!("failed to derive canonical governance source payload bytes: {err}"),
         )
     })
-}
-#[cfg(test)]
-fn governance_dag_raw_ipfs_cid(bytes: &[u8]) -> String {
-    const CID_VERSION_V1: u8 = 0x01;
-    const RAW_CODEC: u8 = 0x55;
-    const SHA2_256_MULTIHASH: u8 = 0x12;
-    const SHA2_256_DIGEST_LENGTH: u8 = 32;
-    let digest = iroha_crypto::sha256(bytes);
-    let mut cid = Vec::with_capacity(4 + digest.len());
-    cid.extend_from_slice(&[
-        CID_VERSION_V1,
-        RAW_CODEC,
-        SHA2_256_MULTIHASH,
-        SHA2_256_DIGEST_LENGTH,
-    ]);
-    cid.extend_from_slice(&digest);
-    canonical_lower_base32_cid(&cid)
 }
 fn required_nullable_governance_string(
     map: &Map,
@@ -31614,7 +31579,7 @@ mod advert_tests {
         extract::{DefaultBodyLimit, Path as AxumPath},
         http::Request,
         response::IntoResponse,
-        routing::{get, post},
+        routing::get,
     };
     use blake3;
     use ed25519_dalek::{Signer, SigningKey};
@@ -32178,14 +32143,14 @@ mod advert_tests {
     include!("api/governance_dag_signer_test_impl.rs");
     #[derive(Debug)]
     struct ApiTestGovernanceDagCheckpointStoreState {
-        records: [Option<GovernanceDagSealedStateRecord>; 6],
-        generation_floors: [u64; 6],
+        records: [Option<GovernanceDagSealedStateRecord>; 5],
+        generation_floors: [u64; 5],
     }
     impl Default for ApiTestGovernanceDagCheckpointStoreState {
         fn default() -> Self {
             Self {
                 records: std::array::from_fn(|_| None),
-                generation_floors: [0; 6],
+                generation_floors: [0; 5],
             }
         }
     }
@@ -32204,8 +32169,7 @@ mod advert_tests {
                 GovernanceDagSealedStateSlot::PublishIntent => 1,
                 GovernanceDagSealedStateSlot::ProducerCheckpoint => 2,
                 GovernanceDagSealedStateSlot::ProducerPublishIntent => 3,
-                GovernanceDagSealedStateSlot::IpfsRequestReplay => 4,
-                GovernanceDagSealedStateSlot::SignedHeadRequestReplay => 5,
+                GovernanceDagSealedStateSlot::SignedHeadRequestReplay => 4,
             }
         }
     }
@@ -32355,7 +32319,6 @@ mod advert_tests {
     }
     #[derive(Default)]
     struct ApiTestGovernancePublicationHttpInner {
-        objects: BTreeMap<String, Vec<u8>>,
         head: Option<Vec<u8>>,
         head_generation: u64,
     }
@@ -32365,94 +32328,6 @@ mod advert_tests {
         let mut response = Response::new(body.into());
         *response.status_mut() = status;
         response
-    }
-    fn api_test_find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-        (!needle.is_empty())
-            .then(|| {
-                haystack
-                    .windows(needle.len())
-                    .position(|window| window == needle)
-            })
-            .flatten()
-    }
-    fn api_test_query_arg(raw_query: Option<&str>) -> Option<&str> {
-        raw_query?.split('&').find_map(|pair| {
-            let (key, value) = pair.split_once('=')?;
-            (key == "arg").then_some(value)
-        })
-    }
-    async fn api_test_governance_ipfs_add(
-        State(state): State<ApiTestGovernancePublicationHttpState>,
-        headers: HeaderMap,
-        body: Bytes,
-    ) -> Response {
-        let Some(boundary) = headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("multipart/form-data; boundary="))
-        else {
-            return api_test_http_response(StatusCode::BAD_REQUEST, Body::empty());
-        };
-        let Some(payload_start) =
-            api_test_find_bytes(&body, b"\r\n\r\n").and_then(|offset| offset.checked_add(4))
-        else {
-            return api_test_http_response(StatusCode::BAD_REQUEST, Body::empty());
-        };
-        let suffix = format!("\r\n--{boundary}--\r\n");
-        if !body.ends_with(suffix.as_bytes()) || payload_start > body.len() - suffix.len() {
-            return api_test_http_response(StatusCode::BAD_REQUEST, Body::empty());
-        }
-        let payload = body[payload_start..body.len() - suffix.len()].to_vec();
-        let cid = governance_dag_raw_ipfs_cid(&payload);
-        state
-            .0
-            .lock()
-            .expect("lock Governance DAG publication HTTP state")
-            .objects
-            .insert(cid.clone(), payload);
-        api_test_http_response(StatusCode::OK, format!(r#"{{"Hash":"{cid}"}}"#))
-    }
-    async fn api_test_governance_ipfs_pin_add() -> Response {
-        api_test_http_response(StatusCode::OK, "{}")
-    }
-    async fn api_test_governance_ipfs_pin_ls(
-        State(state): State<ApiTestGovernancePublicationHttpState>,
-        axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
-    ) -> Response {
-        let Some(cid) = api_test_query_arg(raw_query.as_deref()) else {
-            return api_test_http_response(StatusCode::BAD_REQUEST, Body::empty());
-        };
-        let exists = state
-            .0
-            .lock()
-            .expect("lock Governance DAG publication HTTP state")
-            .objects
-            .contains_key(cid);
-        let body = if exists {
-            format!(r#"{{"Keys":{{"{cid}":{{}}}}}}"#)
-        } else {
-            r#"{"Keys":{}}"#.to_owned()
-        };
-        api_test_http_response(StatusCode::OK, body)
-    }
-    async fn api_test_governance_ipfs_cat(
-        State(state): State<ApiTestGovernancePublicationHttpState>,
-        axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
-    ) -> Response {
-        let Some(cid) = api_test_query_arg(raw_query.as_deref()) else {
-            return api_test_http_response(StatusCode::BAD_REQUEST, Body::empty());
-        };
-        let payload = state
-            .0
-            .lock()
-            .expect("lock Governance DAG publication HTTP state")
-            .objects
-            .get(cid)
-            .cloned();
-        payload.map_or_else(
-            || api_test_http_response(StatusCode::NOT_FOUND, Body::empty()),
-            |payload| api_test_http_response(StatusCode::OK, payload),
-        )
     }
     async fn api_test_governance_head_get(
         State(state): State<ApiTestGovernancePublicationHttpState>,
@@ -32498,10 +32373,6 @@ mod advert_tests {
     ) {
         let state = ApiTestGovernancePublicationHttpState::default();
         let router = Router::new()
-            .route("/api/v0/add", post(api_test_governance_ipfs_add))
-            .route("/api/v0/pin/add", post(api_test_governance_ipfs_pin_add))
-            .route("/api/v0/pin/ls", post(api_test_governance_ipfs_pin_ls))
-            .route("/api/v0/cat", post(api_test_governance_ipfs_cat))
             .route(
                 "/head",
                 get(api_test_governance_head_get).put(api_test_governance_head_put),
@@ -40219,7 +40090,7 @@ mod advert_tests {
         // neither wait for the exclusive lock nor read any admission again.
         let reader = cache.read().await;
         let second = tokio::time::timeout(
-            Duration::from_secs(5),
+            crate::test_utils::HANG_LIMIT,
             provider_list_response(&app, &cache, 1, || now),
         )
         .await

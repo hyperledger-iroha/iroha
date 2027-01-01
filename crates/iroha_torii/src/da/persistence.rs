@@ -486,6 +486,122 @@ fn da_ingest_signed_receipt_assignment_paths(
     ))
 }
 
+/// Remove the durable DA records of one reclaimed fragment of a paid stream.
+///
+/// The caller has raised the stream floor past this sequence, or knows that no
+/// receipt consumed it. Every step tolerates records removed by an earlier try.
+/// Without `network_id` the sequence belongs to another ticket, whose assignment stays.
+///
+/// # Errors
+/// Refuses substituted file types and reports I/O failures.
+#[cfg(feature = "app_api")]
+pub(super) fn remove_reclaimed_fragment(
+    spool_dir: &Path,
+    network_id: Option<&NetworkId>,
+    lane_epoch: LaneEpoch,
+    sequence: u64,
+    ticket: &StorageTicketId,
+) -> std::io::Result<()> {
+    let remove = |path: &Path| match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+        Ok(metadata) if !metadata.file_type().is_file() => Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!("reclaimed DA record is not a file: {}", path.display()),
+        )),
+        Ok(_) => fs::remove_file(path),
+    };
+    let LaneEpoch { lane_id, epoch } = lane_epoch;
+    let fingerprint = ReplayFingerprint::from(*ticket.as_bytes());
+    if let Some(directory) = existing_ticket_artifact_dir(spool_dir, ticket)? {
+        remove(&directory.join(PDP_COMMITMENT_ARTIFACT_FILE_NAME))?;
+        remove(&directory.join(MANIFEST_ARTIFACT_FILE_NAME))?;
+        remove_unpublished_artifacts(&directory)?;
+        match fs::remove_dir(&directory) {
+            Ok(()) => sync_parent_dir(&directory)?,
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            // Leave files that this node did not write. They hold no custody.
+            Err(err) => {
+                warn!(?err, path = %directory.display(), "reclaimed DA ticket directory is not empty");
+            }
+        }
+    }
+    for path in [
+        da_pin_intent_file_path(spool_dir, lane_id, epoch, sequence, ticket, &fingerprint),
+        da_pin_scope_file_path(spool_dir, lane_id, epoch, sequence, ticket, &fingerprint),
+        receipt_file_path(spool_dir, lane_epoch, sequence, fingerprint),
+    ] {
+        remove(&path)?;
+    }
+    sync_dir(spool_dir)?;
+    let Some(network_id) = network_id else {
+        return Ok(());
+    };
+    let (signed, signed_temp) =
+        da_ingest_signed_receipt_assignment_paths(spool_dir, network_id, lane_id, epoch, sequence)?;
+    let (assigned, assigned_temp) =
+        da_ingest_server_assignment_paths(spool_dir, network_id, lane_id, epoch, sequence)?;
+    let _guard = DA_INGEST_SERVER_ASSIGNMENT_LOCK
+        .get_or_init(|| NonPoisoningMutex::new(()))
+        .lock();
+    if validate_existing_da_ingest_server_assignment_dirs(&assigned)? {
+        for path in [&signed_temp, &signed, &assigned_temp, &assigned] {
+            remove(path)?;
+        }
+        sync_parent_dir(&assigned)?;
+    }
+    Ok(())
+}
+
+/// Remove the assignment directory of a paid stream.
+///
+/// `closed` streams accept no request, so an assignment that never received a receipt goes
+/// too. Otherwise only an empty directory is removed.
+#[cfg(feature = "app_api")]
+pub(super) fn remove_stream_assignments(
+    spool_dir: &Path,
+    network_id: &NetworkId,
+    lane_epoch: LaneEpoch,
+    closed: bool,
+) -> std::io::Result<()> {
+    let (path, _) = da_ingest_server_assignment_paths(
+        spool_dir,
+        network_id,
+        lane_epoch.lane_id,
+        lane_epoch.epoch,
+        0,
+    )?;
+    let _guard = DA_INGEST_SERVER_ASSIGNMENT_LOCK
+        .get_or_init(|| NonPoisoningMutex::new(()))
+        .lock();
+    if validate_existing_da_ingest_server_assignment_dirs(&path)?
+        && let Some(directory) = path.parent()
+    {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            if !closed {
+                return Ok(());
+            }
+            let name = entry.file_name();
+            let sequence = name
+                .to_str()
+                .map(|name| name.trim_start_matches('.'))
+                .and_then(|name| name.get(..16))
+                .filter(|hex| u64::from_str_radix(hex, 16).is_ok());
+            if sequence.is_none() || !entry.file_type()?.is_file() {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("unexpected DA assignment entry {}", entry.path().display()),
+                ));
+            }
+            fs::remove_file(entry.path())?;
+        }
+        fs::remove_dir(directory)?;
+        sync_parent_dir(directory)?;
+    }
+    Ok(())
+}
+
 fn install_da_ingest_server_assignment(
     temp_path: &Path,
     target_path: &Path,
@@ -1242,6 +1358,14 @@ impl ReplayCursorStore {
         }
         self.checkpoint_locked(&mut guard)?;
         Ok(removed)
+    }
+    /// Release one window. The checkpoint is written even if memory no longer holds the
+    /// window, because an earlier attempt may have failed before it became durable.
+    #[cfg(feature = "app_api")]
+    fn release_lane_epoch(&self, lane_epoch: LaneEpoch) -> eyre::Result<()> {
+        let mut guard = self.lock_state();
+        guard.highest.remove(&lane_epoch);
+        self.checkpoint_locked(&mut guard)
     }
     fn highest_sequence(&self, lane_epoch: LaneEpoch) -> Option<u64> {
         self.lock_state().highest.get(&lane_epoch).copied()
@@ -2217,10 +2341,11 @@ impl ReceiptScanSummary {
         }
         Ok(())
     }
-    fn validate_contiguous(&self, lane_epoch: LaneEpoch) -> eyre::Result<()> {
-        if self.minimum_sequence != 0 {
+    /// `origin` is zero, or the durable floor of a paid stream with reclaimed fragments.
+    fn validate_contiguous(&self, lane_epoch: LaneEpoch, origin: u64) -> eyre::Result<()> {
+        if self.minimum_sequence != origin {
             return Err(eyre!(
-                "durable DA receipt sequence for lane {:?} starts at {}; expected 0",
+                "durable DA receipt sequence for lane {:?} starts at {}; expected {origin}",
                 lane_epoch,
                 self.minimum_sequence
             ));
@@ -2393,10 +2518,30 @@ impl DaReceiptLog {
             .wrap_err_with(|| format!("failed to create DA receipt directory {}", dir.display()))?;
         archive_receipts_outside_allow_set(&dir, &retain)?;
         cursor_store.retain_lane_epochs(&retain)?;
+        let floors = super::floors::load_all(&dir)
+            .wrap_err_with(|| format!("failed to load DA stream floors in {}", dir.display()))?;
+        for (lane_epoch, floor) in &floors {
+            // Reclaimed sequences stay consumed even if the cursor file was lost. A stream
+            // whose window was already released keeps its floor until its last files are
+            // gone. It must not take the window of a stream that is still in use.
+            if cursor_store.highest_sequence(*lane_epoch).is_none()
+                && cursor_store.highest_sequences().len() >= cursor_store.max_lane_epochs().get()
+            {
+                warn!(
+                    ?lane_epoch,
+                    "no replay window is left for a retiring DA stream"
+                );
+                continue;
+            }
+            cursor_store
+                .record(*lane_epoch, floor.sequence - 1)
+                .wrap_err_with(|| format!("failed to seed stream floor for {lane_epoch:?}"))?;
+        }
         let index = Self::load_existing(
             &dir,
             &signer_public_key,
             cursor_store.max_lane_epochs(),
+            &floors,
             &retain,
         )?;
         let mut known_lane_epochs = BTreeSet::new();
@@ -2453,6 +2598,11 @@ impl DaReceiptLog {
                 .into_iter()
                 .map(|(lane_epoch, _)| lane_epoch),
         );
+        // Every receipt belongs to a known window, and an interrupted archive
+        // leaves its window known. Do not list the whole spool on each request.
+        if known.iter().all(|lane_epoch| retain(*lane_epoch)) {
+            return Ok(Vec::new());
+        }
         known.extend(archive_receipts_outside_allow_set(&self.dir, &retain)?);
         let retired = known
             .into_iter()
@@ -2462,6 +2612,64 @@ impl DaReceiptLog {
         guard.retain(|lane_epoch, _| retain(*lane_epoch));
         Ok(retired)
     }
+    /// The highest DA sequence consumed in this replay window, if the window exists.
+    #[cfg(feature = "app_api")]
+    pub(super) fn window_head(&self, lane_epoch: LaneEpoch) -> Option<u64> {
+        self.cursor_store.highest_sequence(lane_epoch)
+    }
+
+    /// Replay windows of one epoch and the highest DA sequence consumed in each.
+    #[cfg(feature = "app_api")]
+    pub(super) fn epoch_windows(&self, epoch: u64) -> Vec<(LaneEpoch, u64)> {
+        self.cursor_store
+            .lock_state()
+            .highest
+            .iter()
+            .filter(|(window, _)| window.epoch == epoch)
+            .map(|(window, head)| (*window, *head))
+            .collect()
+    }
+
+    /// Retained paid stream windows and the configured limit for all windows.
+    #[cfg(feature = "app_api")]
+    pub(super) fn paid_window_usage(&self) -> (usize, usize) {
+        let paid = self
+            .cursor_store
+            .lock_state()
+            .highest
+            .keys()
+            .filter(|window| {
+                iroha_data_model::taikai::TaikaiStreamBindingV1::is_stream_epoch(window.epoch)
+            })
+            .count();
+        (paid, self.cursor_store.max_lane_epochs().get())
+    }
+
+    /// Release the replay window of a finished paid stream.
+    ///
+    /// The caller holds the replay lifecycle lock, has reclaimed every fragment,
+    /// and refuses the stream's opening transaction from now on.
+    ///
+    /// # Errors
+    /// Refuses a window that still has receipts, and cursor checkpoint failures.
+    #[cfg(feature = "app_api")]
+    pub(super) fn retire_stream_window(
+        &self,
+        lane_epoch: LaneEpoch,
+        floor: u64,
+    ) -> eyre::Result<()> {
+        let mut guard = self.lock_index();
+        let head = self.cursor_store.highest_sequence(lane_epoch);
+        if head.is_some_and(|head| head.checked_add(1) != Some(floor)) {
+            return Err(eyre!(
+                "DA stream window {lane_epoch:?} still has receipts at or above {floor}"
+            ));
+        }
+        self.cursor_store.release_lane_epoch(lane_epoch)?;
+        guard.remove(&lane_epoch);
+        Ok(())
+    }
+
     /// Construct a non-durable in-memory receipt log.
     ///
     /// This is suitable for tests and diagnostics only. Production startup rejects an unavailable
@@ -2784,8 +2992,11 @@ impl DaReceiptLog {
         dir: &Path,
         signer_public_key: &PublicKey,
         max_lane_epochs: NonZeroUsize,
+        floors: &BTreeMap<LaneEpoch, super::floors::StreamFloor>,
         retain: &impl Fn(LaneEpoch) -> bool,
     ) -> eyre::Result<ReceiptIndex> {
+        let origin =
+            |lane_epoch: &LaneEpoch| floors.get(lane_epoch).map_or(0, |floor| floor.sequence);
         let mut summaries: BTreeMap<LaneEpoch, ReceiptScanSummary> = BTreeMap::new();
         let Some(dir_entries) = open_spool_dir_no_follow(dir)? else {
             return Ok(BTreeMap::new());
@@ -2815,7 +3026,10 @@ impl DaReceiptLog {
                     )
                 })?;
                 let filename_lane_epoch = LaneEpoch::new(filename_key.lane_id, filename_key.epoch);
-                if !retain(filename_lane_epoch) {
+                // Below the floor only an interrupted reclamation is left.
+                if !retain(filename_lane_epoch)
+                    || filename_key.sequence < origin(&filename_lane_epoch)
+                {
                     return Ok(());
                 }
                 let (receipt_key, stored) =
@@ -2877,7 +3091,7 @@ impl DaReceiptLog {
         }
         let mut index = BTreeMap::new();
         for (lane_epoch, summary) in summaries {
-            summary.validate_contiguous(lane_epoch)?;
+            summary.validate_contiguous(lane_epoch, origin(&lane_epoch))?;
             index.insert(lane_epoch, summary.head);
         }
         Ok(index)
@@ -2941,6 +3155,22 @@ fn receipt_file_path(
     spool_dir.join(format!(
         "{RECEIPT_FILE_PREFIX}-{lane:08x}-{epoch:016x}-{sequence:016x}-{ticket_hex}-{fingerprint_hex}.norito",
         epoch = lane_epoch.epoch,
+    ))
+}
+/// Whether the durable receipt at this DA sequence belongs to `ticket`.
+#[cfg(feature = "app_api")]
+pub(super) fn has_receipt(
+    spool_dir: &Path,
+    lane_epoch: LaneEpoch,
+    sequence: u64,
+    ticket: &StorageTicketId,
+) -> std::io::Result<bool> {
+    let fingerprint = ReplayFingerprint::from(*ticket.as_bytes());
+    spool_artifact_exists(&receipt_file_path(
+        spool_dir,
+        lane_epoch,
+        sequence,
+        fingerprint,
     ))
 }
 fn parse_receipt_file_key(path: &Path) -> eyre::Result<ReceiptFileKey> {
@@ -3272,6 +3502,8 @@ fn existing_artifact_path_if_matching(
     }
     let existing = read_regular_spool_artifact(target_path, artifact, expected.len())?;
     if existing == expected {
+        // The write that left this file may have failed before its last flush.
+        sync_parent_dir(target_path)?;
         return Ok(Some(target_path.to_path_buf()));
     }
     Err(std::io::Error::new(
@@ -3389,7 +3621,7 @@ fn write_temp_artifact(tmp_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     let mut file = options.open(tmp_path)?;
     file.write_all(bytes)?;
-    file.sync_all()
+    iroha_fs::sync_file(&file)
 }
 fn temp_artifact_write_error(tmp_path: &Path, err: std::io::Error) -> std::io::Error {
     if err.kind() == ErrorKind::AlreadyExists {
@@ -3407,6 +3639,44 @@ fn allocate_artifact_temp_counter(counter: &AtomicU64) -> std::io::Result<u64> {
 fn artifact_temp_suffix() -> std::io::Result<String> {
     let counter = allocate_artifact_temp_counter(&ARTIFACT_TEMP_COUNTER)?;
     Ok(format!("{}-{counter:016x}", std::process::id()))
+}
+/// Whether `name` ends like the name of an artifact that is still being written.
+#[cfg(feature = "app_api")]
+fn is_unpublished_artifact(name: &OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.rsplit_once(".tmp-"))
+        .filter(|(artifact, _)| !artifact.is_empty())
+        .and_then(|(_, suffix)| suffix.split_once('-'))
+        .is_some_and(|(process, counter)| {
+            process.parse::<u32>().is_ok()
+                && counter.len() == 16
+                && counter.bytes().all(|digit| digit.is_ascii_hexdigit())
+        })
+}
+/// Remove the artifacts in `directory` that a stopped process began and never published.
+///
+/// An artifact gets its final name once it is complete, so nothing refers to these files.
+/// No writer may use the directory meanwhile.
+///
+/// # Errors
+/// Fails when the directory cannot be listed or one of the files cannot be removed.
+#[cfg(feature = "app_api")]
+pub(super) fn remove_unpublished_artifacts(directory: &Path) -> std::io::Result<usize> {
+    let Some(entries) = open_spool_dir_no_follow(directory)? else {
+        return Ok(0);
+    };
+    let mut removed = 0;
+    for entry in entries {
+        let entry = entry?;
+        if is_unpublished_artifact(&entry.file_name()) && entry.file_type()?.is_file() {
+            remove_temp_artifact(&entry.path())?;
+            removed += 1;
+        }
+    }
+    if removed != 0 {
+        sync_dir(directory)?;
+    }
+    Ok(removed)
 }
 fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
@@ -3490,6 +3760,40 @@ mod temp_artifact_tests {
         let mut payload = signature.payload().to_vec();
         payload[..replacement_r.len()].copy_from_slice(replacement_r);
         Signature::from_bytes(&payload)
+    }
+    #[cfg(feature = "app_api")]
+    #[test]
+    fn artifacts_that_a_stopped_process_never_published_are_removed() {
+        let temp = tempdir().unwrap();
+        let spool = temp.path().canonicalize().unwrap();
+        assert_eq!(
+            remove_unpublished_artifacts(&spool.join("missing")).unwrap(),
+            0
+        );
+        for name in [
+            format!(".da-receipt-1.tmp-{}", artifact_temp_suffix().unwrap()),
+            "taikai-trm-state-a.tmp-1-00000000000000ff".to_owned(),
+        ] {
+            fs::write(spool.join(name), b"half").unwrap();
+        }
+        let mut kept = [
+            "da-receipt-1.norito",
+            ".da-receipt-1.tmp-1",
+            ".da-receipt-1.tmp-1-ff",
+            ".da-receipt-1.tmp-x-00000000000000ff",
+            ".tmp-1-00000000000000ff",
+        ];
+        kept.sort_unstable();
+        for name in kept {
+            fs::write(spool.join(name), b"kept").unwrap();
+        }
+        assert_eq!(remove_unpublished_artifacts(&spool).unwrap(), 2);
+        let mut left: Vec<_> = fs::read_dir(&spool)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort_unstable();
+        assert_eq!(left, kept);
     }
     fn panic_while_holding_replay_cursor_store(store: &ReplayCursorStore) {
         let result = catch_unwind(AssertUnwindSafe(|| {
@@ -4273,7 +4577,7 @@ mod temp_artifact_tests {
         valid.observe(1, receipt_head(1, 2)).expect("observe one");
         valid.observe(2, receipt_head(2, 3)).expect("observe two");
         valid
-            .validate_contiguous(lane_epoch)
+            .validate_contiguous(lane_epoch, 0)
             .expect("contiguous receipt summary");
         assert_eq!(valid.head.sequence, 2);
         let mut corrupt = ReceiptScanSummary::new(0, receipt_head(0, 1));
@@ -4284,7 +4588,7 @@ mod temp_artifact_tests {
         let mut corrupt = ReceiptScanSummary::new(0, receipt_head(0, 1));
         corrupt.observe(2, receipt_head(2, 3)).expect("observe gap");
         assert!(
-            corrupt.validate_contiguous(lane_epoch).is_err(),
+            corrupt.validate_contiguous(lane_epoch, 0).is_err(),
             "a duplicate must not conceal a missing sequence"
         );
     }

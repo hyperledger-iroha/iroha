@@ -12,7 +12,7 @@ identity memo and allocation outcome to the host. Step S validity of the
 selected transfer comes independently from charged authentication. -/
 
 -- Rust: crates/iroha_core/src/block.rs::fn validate_with_profile<'state>(
--- Rust: crates/iroha_core/src/block.rs::fn prepare_external_transactions<'b>(
+-- Rust: crates/iroha_core/src/block.rs::fn prepare_external_transactions_and_digests<'b>(
 -- Rust: crates/iroha_core/src/block.rs::pub(crate) struct VerifiedSignature(
 -- Rust: crates/iroha_core/src/tx.rs::pub(crate) fn block_input_identities(
 -- Rust: crates/iroha_core/src/tx.rs::fn from_inputs(inputs: Vec<GatedInput<'b>>) -> Self {

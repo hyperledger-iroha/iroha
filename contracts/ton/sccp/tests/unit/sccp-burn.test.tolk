@@ -536,7 +536,7 @@ get fun `test owners outside workchain 0 cannot burn`() {
         env.minter.address,
         createMessage({
             bounce: BounceMode.NoBounce,
-            value: sccpWalletRecoveryFloor() + grams("1"),
+            value: sccpWalletFloor(1) + grams("1"),
             dest: sccpWalletDeployment(owner, env.minter.address, build("SccpTairaXorWallet")),
             body: SccpRecoveryDispatch {
                 operationId: 1,

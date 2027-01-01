@@ -562,7 +562,11 @@ fn a_founding_selection_covers_exactly_what_the_network_needs() {
     use iroha_core::runtime::catalog;
     for (operator, referenda, expected) in [
         (false, false, None),
-        (true, false, Some(catalog::sccp_genesis_parameter_v1())),
+        (
+            true,
+            false,
+            Some(catalog::sccp_solana_genesis_parameter_v1()),
+        ),
         (
             false,
             true,
@@ -571,7 +575,7 @@ fn a_founding_selection_covers_exactly_what_the_network_needs() {
         (
             true,
             true,
-            Some(catalog::sccp_citizen_referenda_genesis_parameter_v1()),
+            Some(catalog::sccp_solana_citizen_referenda_genesis_parameter_v1()),
         ),
     ] {
         assert_eq!(
@@ -583,6 +587,33 @@ fn a_founding_selection_covers_exactly_what_the_network_needs() {
 }
 
 #[test]
+fn every_recipe_with_referenda_founds_them() {
+    use iroha_core::runtime::catalog;
+    for (recipe, founds) in [
+        (catalog::citizen_referenda_genesis_parameter_v1(), true),
+        (catalog::sccp_citizen_referenda_genesis_parameter_v1(), true),
+        (
+            catalog::sccp_solana_citizen_referenda_genesis_parameter_v1(),
+            true,
+        ),
+        (catalog::sccp_genesis_parameter_v1(), false),
+        (catalog::sccp_solana_genesis_parameter_v1(), false),
+        (catalog::npos_election_genesis_parameter_v1(), false),
+    ] {
+        let recipe = recipe.unwrap();
+        let name = recipe.id().to_string();
+        let mut parameters = Parameters::default();
+        parameters.set_parameter(Parameter::Custom(recipe));
+        assert_eq!(
+            founds_citizen_referenda(&parameters).unwrap(),
+            founds,
+            "{name}"
+        );
+    }
+    assert!(!founds_citizen_referenda(&Parameters::default()).unwrap());
+}
+
+#[test]
 fn a_second_founding_recipe_is_found_whichever_it_is() {
     use iroha_core::runtime::catalog;
     let recipes = [
@@ -591,6 +622,8 @@ fn a_second_founding_recipe_is_found_whichever_it_is() {
         catalog::sccp_genesis_parameter_v1().unwrap(),
         catalog::citizen_referenda_genesis_parameter_v1().unwrap(),
         catalog::sccp_citizen_referenda_genesis_parameter_v1().unwrap(),
+        catalog::sccp_solana_genesis_parameter_v1().unwrap(),
+        catalog::sccp_solana_citizen_referenda_genesis_parameter_v1().unwrap(),
         catalog::npos_election_genesis_parameter_v1().unwrap(),
     ];
     for selected in &recipes {
@@ -968,6 +1001,7 @@ fn seat_parliament_seats_a_generated_network_once() {
         sccp_operator_public_key: Some(proposer_key.public_key().clone()),
         citizen_referenda: false,
         escrow_court_public_key: None,
+        fhe_governor_public_key: None,
         citizen_dir: None,
     };
     let mut output = Vec::new();
@@ -1270,6 +1304,7 @@ fn seat_parliament_fits_canonical_genesis_and_refuses_overflow_before_publicatio
             sccp_operator_public_key: Some(operator_key.public_key().clone()),
             citizen_referenda: false,
             escrow_court_public_key: None,
+            fhe_governor_public_key: None,
             citizen_dir: None,
         }
         .run_with_writer(&mut Vec::new())
@@ -1331,11 +1366,50 @@ fn seat_parliament_fits_canonical_genesis_and_refuses_overflow_before_publicatio
     assert_eq!(parameters.custom()[foundation.id()], foundation);
 }
 
+/// Holders of exactly the FHE scope that seating grants. Any other FHE grant fails the test.
+fn fhe_governance_grants(genesis: &iroha_genesis::RawGenesisTransaction) -> Vec<AccountId> {
+    let expected = fhe_governance_permission();
+    genesis
+        .instructions()
+        .filter_map(
+            |instruction| match instruction.as_any().downcast_ref::<GrantBox>() {
+                Some(GrantBox::Permission(grant)) if grant.object.name() == expected.name() => {
+                    assert_eq!(grant.object, expected);
+                    Some(grant.destination.clone())
+                }
+                _ => None,
+            },
+        )
+        .collect()
+}
+
+#[test]
+fn one_account_can_hold_the_court_and_the_fhe_policy() {
+    let both = account(94);
+    let instructions = civic_genesis_instructions(None, Some(&both), Some(&both), |_| false);
+    assert_eq!(
+        instructions
+            .iter()
+            .filter_map(registered_account)
+            .collect::<Vec<_>>(),
+        [both.clone()],
+        "genesis must register an account once"
+    );
+    assert_eq!(instructions.len(), 3);
+    let known = civic_genesis_instructions(None, None, Some(&both), |id| *id == both);
+    assert_eq!(
+        known.len(),
+        1,
+        "a registered account only receives the grant"
+    );
+    assert!(civic_genesis_instructions(None, None, None, |_| false).is_empty());
+}
+
 /// Every optional feature at once, on the genesis that a TAIRA reset seats. The bootstrap limits
 /// allow eleven signed transactions, so nothing here may add one.
 #[cfg(unix)]
 #[test]
-fn seat_parliament_founds_referenda_and_a_court_within_the_canonical_genesis() {
+fn seat_parliament_founds_every_civic_office_within_the_canonical_genesis() {
     use iroha_data_model::parameter::FastpqSourcePolicyV1;
 
     let temp = tempfile::tempdir().unwrap();
@@ -1353,6 +1427,7 @@ fn seat_parliament_founds_referenda_and_a_court_within_the_canonical_genesis() {
         sccp_operator_public_key: Some(key(93).public_key().clone()),
         citizen_referenda: true,
         escrow_court_public_key: Some(key(94).public_key().clone()),
+        fhe_governor_public_key: Some(key(95).public_key().clone()),
         citizen_dir: None,
     }
     .run_with_writer(&mut output)
@@ -1438,9 +1513,20 @@ fn seat_parliament_founds_referenda_and_a_court_within_the_canonical_genesis() {
         )
         .collect::<Vec<_>>();
     assert_eq!(grants, [court]);
+
+    // One FHE governor for one service and policy, also without funds.
+    let governor = account(95);
+    assert_eq!(
+        report["fhe_governor"].as_str(),
+        Some(governor.to_string().as_str())
+    );
+    assert_eq!(report["fhe_service"].as_str(), Some(FHE_CHECK_SERVICE));
+    assert_eq!(report["fhe_policy"].as_str(), Some(FHE_CHECK_POLICY));
+    assert_eq!(registered.iter().filter(|id| **id == governor).count(), 1);
+    assert_eq!(fhe_governance_grants(&after), [governor]);
     assert_eq!(
         report["founding_recipe"].as_str(),
-        Some("runtime_sccp_citizen_referenda_foundation_v1")
+        Some("runtime_sccp_solana_citizen_referenda_foundation_v1")
     );
 
     // Other tools read the citizen manifest, so it has no new field.
@@ -1546,7 +1632,7 @@ fn a_seating_selects_one_founding_recipe_for_what_the_network_needs() {
 
 #[cfg(unix)]
 #[test]
-fn seat_parliament_refuses_a_court_or_a_voting_asset_that_cannot_work() {
+fn seat_parliament_refuses_an_office_or_a_voting_asset_that_cannot_work() {
     use std::os::unix::fs::PermissionsExt as _;
 
     let _chain = ChainDiscriminantGuard::enter(TAIRA_CHAIN_DISCRIMINANT);
@@ -1576,7 +1662,9 @@ fn seat_parliament_refuses_a_court_or_a_voting_asset_that_cannot_work() {
         )
         .unwrap();
     };
-    let refusal = |citizen_referenda, court: Option<iroha_crypto::PublicKey>| {
+    let refusal = |citizen_referenda,
+                   court: Option<iroha_crypto::PublicKey>,
+                   fhe_governor: Option<iroha_crypto::PublicKey>| {
         let genesis = fs::read(localnet.join("genesis.json")).unwrap();
         let error = SeatParliament {
             localnet_dir: localnet.clone(),
@@ -1586,6 +1674,7 @@ fn seat_parliament_refuses_a_court_or_a_voting_asset_that_cannot_work() {
             sccp_operator_public_key: None,
             citizen_referenda,
             escrow_court_public_key: court,
+            fhe_governor_public_key: fhe_governor,
             citizen_dir: None,
         }
         .run_with_writer(&mut Vec::new())
@@ -1598,12 +1687,17 @@ fn seat_parliament_refuses_a_court_or_a_voting_asset_that_cannot_work() {
 
     // Conviction counts whole units of a fixed scale, so creation would always fail.
     write_genesis(NumericSpec::unconstrained());
-    let error = refusal(true, None);
+    let error = refusal(true, None, None);
     assert!(error.contains("no fixed decimal scale"), "{error}");
     write_genesis(NumericSpec::fractional(9));
-    let published = PUBLISHED_SAMPLE_PUBLIC_KEYS[0].parse().unwrap();
-    let error = refusal(false, Some(published));
+    let published: iroha_crypto::PublicKey = PUBLISHED_SAMPLE_PUBLIC_KEYS[0].parse().unwrap();
+    let error = refusal(false, Some(published.clone()), None);
     assert!(error.contains("anyone could rule on disputes"), "{error}");
+    let error = refusal(false, None, Some(published));
+    assert!(
+        error.contains("replace or revoke the FHE policy"),
+        "{error}"
+    );
 }
 
 /// The check that the reset tooling repeats on the signed network.
@@ -1627,7 +1721,12 @@ fn a_genesis_with_referenda_needs_custody_that_no_published_key_controls() {
     .into();
     let custody = fixture_ballot_custody();
     let mut complete = vec![asset.clone()];
-    complete.extend(civic_genesis_instructions(Some(&custody), None, |_| false));
+    complete.extend(civic_genesis_instructions(
+        Some(&custody),
+        None,
+        None,
+        |_| false,
+    ));
     let prepared = SeatingProfile::from_toml(&referendum_seating_config_toml()).unwrap();
     let default = SeatingProfile::from_toml(&canonical_seating_config_toml()).unwrap();
     require_referendum_founding(&prepared, &with_referenda(complete.clone())).unwrap();
@@ -1652,7 +1751,7 @@ fn a_genesis_with_referenda_needs_custody_that_no_published_key_controls() {
     }
     let error = refusal(
         &prepared,
-        civic_genesis_instructions(Some(&custody), None, |_| false),
+        civic_genesis_instructions(Some(&custody), None, None, |_| false),
     );
     assert!(
         error.contains("does not register the voting asset"),
@@ -1719,6 +1818,7 @@ fn seat_parliament_refuses_unseatable_requests() {
         sccp_operator_public_key: None,
         citizen_referenda: false,
         escrow_court_public_key: None,
+        fhe_governor_public_key: None,
         citizen_dir: None,
     };
     let error = format!(
@@ -1771,6 +1871,10 @@ fn seat_parliament_and_doctor_flags_parse() {
         seat.escrow_court_public_key.is_none(),
         "no escrow court by default"
     );
+    assert!(
+        seat.fhe_governor_public_key.is_none(),
+        "no FHE governor by default"
+    );
     assert!(seat.citizen_dir.is_none());
     for citizens in ["0", "257"] {
         assert!(
@@ -1811,6 +1915,8 @@ fn seat_parliament_and_doctor_flags_parse() {
         "--citizen-referenda",
         "--escrow-court-public-key",
         &key.public_key().to_string(),
+        "--fhe-governor-public-key",
+        &key.public_key().to_string(),
     ])
     .unwrap();
     let crate::taira::Command::SeatParliament(seat) = parsed.command else {
@@ -1819,6 +1925,10 @@ fn seat_parliament_and_doctor_flags_parse() {
     assert!(seat.citizen_referenda);
     assert_eq!(
         seat.escrow_court_public_key.as_ref(),
+        Some(key.public_key())
+    );
+    assert_eq!(
+        seat.fhe_governor_public_key.as_ref(),
         Some(key.public_key())
     );
     assert!(parse_public_key("not-a-key").is_err());
@@ -1852,12 +1962,12 @@ fn sccp_genesis_instruction_uses_taira_defaults_and_a_fresh_nonce() {
 
 /// The founding selection that lets an operator activate the routes it registers.
 fn sccp_foundation() -> iroha_data_model::parameter::CustomParameter {
-    iroha_core::runtime::catalog::sccp_genesis_parameter_v1().unwrap()
+    iroha_core::runtime::catalog::sccp_solana_genesis_parameter_v1().unwrap()
 }
 
 /// The founding selection of an operator's network whose citizens also hold referenda.
 fn combined_foundation() -> iroha_data_model::parameter::CustomParameter {
-    iroha_core::runtime::catalog::sccp_citizen_referenda_genesis_parameter_v1().unwrap()
+    iroha_core::runtime::catalog::sccp_solana_citizen_referenda_genesis_parameter_v1().unwrap()
 }
 
 #[test]

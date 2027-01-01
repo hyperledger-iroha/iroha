@@ -93,11 +93,11 @@ impl Lane {
         dropped
     }
 
-    fn pop(&mut self) -> Option<(PublicKey, WireMessage)> {
+    fn next_peer(&self) -> Option<&PublicKey> {
         if self.len == 0 {
             return None;
         }
-        let next = match &self.cursor {
+        match &self.cursor {
             Some(last) => self
                 .peers
                 .range::<PublicKey, _>((
@@ -106,13 +106,17 @@ impl Lane {
                 ))
                 .find(|(_, q)| !q.is_empty())
                 .or_else(|| self.peers.iter().find(|(_, q)| !q.is_empty()))
-                .map(|(k, _)| k.clone()),
+                .map(|(k, _)| k),
             None => self
                 .peers
                 .iter()
                 .find(|(_, q)| !q.is_empty())
-                .map(|(k, _)| k.clone()),
-        }?;
+                .map(|(k, _)| k),
+        }
+    }
+
+    fn pop(&mut self) -> Option<(PublicKey, WireMessage)> {
+        let next = self.next_peer()?.clone();
         let queue = self.peers.get_mut(&next)?;
         let msg = queue.pop_front()?;
         if queue.is_empty() {
@@ -185,6 +189,30 @@ impl Lanes {
         self.local.len() + self.fifo_queue.len() + self.classes.iter().map(|l| l.len).sum::<usize>()
     }
 
+    fn class_order(&self) -> [usize; 3] {
+        if self.since_bulk >= 9 && self.classes[2].len > 0 {
+            [2, 0, 1]
+        } else {
+            [0, 1, 2]
+        }
+    }
+
+    /// Inspect the exact next message without moving the fairness cursor or any queue entry.
+    pub(super) fn next_manifest(&self) -> Option<(u64, u32)> {
+        if self.fifo || !self.local.is_empty() {
+            return None;
+        }
+        let lane = self
+            .class_order()
+            .into_iter()
+            .find(|&i| self.classes[i].len != 0)?;
+        let next = &self.classes[lane];
+        match next.peers.get(next.next_peer()?)?.front()? {
+            WireMessage::PayloadManifest(m) => Some((m.header.height, m.header.payload_len)),
+            _ => None,
+        }
+    }
+
     /// Next event by priority.
     pub fn pop(&mut self) -> Option<Event> {
         if let Some(event) = self.local.pop_front() {
@@ -196,9 +224,7 @@ impl Lanes {
             }
             return Some(Event::Message { from, msg });
         }
-        let bulk_turn = self.since_bulk >= 9 && self.classes[2].len > 0;
-        let order: [usize; 3] = if bulk_turn { [2, 0, 1] } else { [0, 1, 2] };
-        for lane in order {
+        for lane in self.class_order() {
             if let Some((from, msg)) = self.classes[lane].pop() {
                 self.since_bulk = if lane == 2 { 0 } else { self.since_bulk + 1 };
                 return Some(Event::Message { from, msg });
@@ -760,11 +786,8 @@ mod tests {
         assert!(lanes.is_empty());
     }
 
-    #[test]
-    fn io_barrier() {
-        let mut io = Io::default();
-        let mut barrier = Barrier::default();
-        let block = fixture_body(
+    fn test_body() -> AvailableBody {
+        fixture_body(
             BlockHeader {
                 control_witness: crate::types::ControlWitness::empty(),
                 epoch: crate::testing::TEST_EPOCH.id,
@@ -780,7 +803,61 @@ mod tests {
                 skipped_leaders: Vec::new(),
             },
             &encode_tx(1, false, 0),
+        )
+    }
+
+    #[test]
+    fn pending_manifest_preserves_priority_and_peer_order() {
+        let body = test_body();
+        let manifest = WireMessage::PayloadManifest(crate::message::PayloadManifest {
+            header: body.header().clone(),
+            availability: body.availability().clone(),
+        });
+        let request = WireMessage::PayloadRequest(crate::message::PayloadRequest {
+            instance: Hash32::ZERO,
+            height: 1,
+            block_hash: Hash32::ZERO,
+        });
+        let first = PublicKey::new(vec![1; 32]).unwrap();
+        let second = PublicKey::new(vec![2; 32]).unwrap();
+        let mut lanes = Lanes::default();
+        for from in [&first, &first, &second] {
+            lanes.push_message(from.clone(), manifest.clone(), TrafficClass::Proposal);
+        }
+        let shape = Some((1, body.header().payload_len));
+        assert_eq!(lanes.next_manifest(), shape);
+        lanes.push_message(second.clone(), request.clone(), TrafficClass::Control);
+        assert_eq!(lanes.next_manifest(), None);
+        assert_eq!(
+            lanes.pop(),
+            Some(Event::Message {
+                from: second.clone(),
+                msg: request
+            })
         );
+        lanes.push_local(Event::Tick);
+        assert_eq!(lanes.next_manifest(), None);
+        assert_eq!(lanes.pop(), Some(Event::Tick));
+        for from in [first.clone(), second, first] {
+            assert_eq!(lanes.next_manifest(), shape);
+            assert_eq!(lanes.next_manifest(), shape);
+            assert_eq!(
+                lanes.pop(),
+                Some(Event::Message {
+                    from,
+                    msg: manifest.clone()
+                })
+            );
+        }
+        assert!(lanes.is_empty());
+        assert_eq!(lanes.next_manifest(), None);
+    }
+
+    #[test]
+    fn io_barrier() {
+        let mut io = Io::default();
+        let mut barrier = Barrier::default();
+        let block = test_body();
         let (b, t1) = io.write(0, 5, Write::Body(Box::new(block.clone())));
         assert!(
             barrier

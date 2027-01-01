@@ -59,7 +59,7 @@ pub struct StreamTokenIssuer {
     signer: SignerDriverV1,
     verifying_key: VerifyingKey,
     defaults: TokenDefaults,
-    issuance_budgets: Mutex<BTreeMap<StreamTokenQuotaSubject, IssuanceBudget>>,
+    issuance_budgets: Mutex<IssuanceBudgets>,
     max_issuance_budgets: usize,
     max_seen_epoch: AtomicU64,
     undelivered: Mutex<Option<delivery::UndeliveredIssue>>,
@@ -114,6 +114,36 @@ struct IssuanceBudget {
     window_start: Instant,
     /// Issuances already consumed within the window.
     used: u32,
+}
+#[derive(Default)]
+struct IssuanceBudgets {
+    entries: BTreeMap<StreamTokenQuotaSubject, IssuanceBudget>,
+    oldest_start: Option<Instant>,
+}
+impl IssuanceBudgets {
+    fn get(&self, subject: &StreamTokenQuotaSubject) -> Option<&IssuanceBudget> {
+        self.entries.get(subject)
+    }
+    fn prune_if_due(&mut self, now: Instant) {
+        if self
+            .oldest_start
+            .is_none_or(|start| now.saturating_duration_since(start) < ISSUANCE_QUOTA_WINDOW)
+        {
+            return;
+        }
+        self.oldest_start = None;
+        self.entries.retain(|_, budget| {
+            if now.saturating_duration_since(budget.window_start) >= ISSUANCE_QUOTA_WINDOW {
+                return false;
+            }
+            self.oldest_start = Some(
+                self.oldest_start
+                    .unwrap_or(budget.window_start)
+                    .min(budget.window_start),
+            );
+            true
+        });
+    }
 }
 /// Overrides supplied when minting a token.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -214,7 +244,7 @@ impl StreamTokenIssuer {
             signer,
             verifying_key,
             defaults,
-            issuance_budgets: Mutex::new(BTreeMap::new()),
+            issuance_budgets: Mutex::default(),
             max_issuance_budgets: MAX_ISSUANCE_SUBJECTS,
             max_seen_epoch: AtomicU64::new(0),
             undelivered: Mutex::default(),
@@ -331,10 +361,8 @@ impl StreamTokenIssuer {
             .issuance_budgets
             .lock()
             .map_err(|_| StreamTokenIssuerError::IssuanceQuotaStateUnavailable)?;
-        budgets.retain(|_, budget| {
-            now.saturating_duration_since(budget.window_start) < ISSUANCE_QUOTA_WINDOW
-        });
-        if let Some(budget) = budgets.get_mut(&quota_subject) {
+        budgets.prune_if_due(now);
+        if let Some(budget) = budgets.entries.get_mut(&quota_subject) {
             let elapsed = now.saturating_duration_since(budget.window_start);
             if budget.used >= limit {
                 let remaining =
@@ -351,18 +379,20 @@ impl StreamTokenIssuer {
             budget.used += 1;
             return Ok(limit - budget.used);
         }
-        if budgets.len() >= self.max_issuance_budgets {
+        if budgets.entries.len() >= self.max_issuance_budgets {
             return Err(StreamTokenIssuerError::IssuanceQuotaCapacityExceeded {
                 capacity: self.max_issuance_budgets,
             });
         }
-        budgets.insert(
+        budgets.entries.insert(
             quota_subject,
             IssuanceBudget {
                 window_start: now,
                 used: 1,
             },
         );
+        // Concurrent issuers can take the lock in a different order from Instant::now().
+        budgets.oldest_start = Some(budgets.oldest_start.unwrap_or(now).min(now));
         Ok(limit - 1)
     }
     fn observe_epoch(&self, now: u64) -> Result<(), StreamTokenIssuerError> {

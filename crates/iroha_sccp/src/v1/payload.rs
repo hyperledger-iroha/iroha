@@ -20,9 +20,9 @@ use iroha_data_model::bridge::SccpNetworkV1;
 use super::{
     amount::check_lane_amount,
     constants::{
-        ASSET_ID_XOR, CODEC_CANONICAL_TEXT, CODEC_EVM_ADDRESS20, CODEC_TAIRA_ACCOUNT,
-        CODEC_TON_ACCOUNT36, MAX_CANONICAL_TEXT_BYTES, MAX_PAYLOAD_BYTES, MAX_TAIRA_ACCOUNT_BYTES,
-        PAYLOAD_KIND_TRANSFER, PAYLOAD_VERSION,
+        ASSET_ID_XOR, CODEC_CANONICAL_TEXT, CODEC_EVM_ADDRESS20, CODEC_SOLANA_ADDRESS32,
+        CODEC_TAIRA_ACCOUNT, CODEC_TON_ACCOUNT36, MAX_CANONICAL_TEXT_BYTES, MAX_PAYLOAD_BYTES,
+        MAX_TAIRA_ACCOUNT_BYTES, PAYLOAD_KIND_TRANSFER, PAYLOAD_VERSION,
     },
     hashes,
     network::{self, account_codec, network_from_domain},
@@ -119,8 +119,8 @@ impl PayloadAccountV1 {
 ///
 /// Codec 1 is printable ASCII of 1..=256 bytes; 2 is 20 nonzero bytes; 3 is 1..=1024 bytes
 /// (Taira decodes the `AccountAddress` itself); 7 is a big-endian `i32` workchain 0 then a
-/// nonzero 32-byte account id. Codecs 4, 5, 6 and every other value are unassigned; codec 5
-/// belonged to the removed TRON profile.
+/// nonzero 32-byte account id; 8 is 32 nonzero bytes, a Solana address. Codecs 4, 5, 6 and every
+/// other value are unassigned; codec 5 belonged to the removed TRON profile.
 #[must_use]
 pub fn is_valid_account(codec: u8, bytes: &[u8]) -> bool {
     match codec {
@@ -130,6 +130,7 @@ pub fn is_valid_account(codec: u8, bytes: &[u8]) -> bool {
         CODEC_TON_ACCOUNT36 => {
             bytes.len() == 36 && bytes[..4] == [0; 4] && bytes[4..].iter().any(|byte| *byte != 0)
         }
+        CODEC_SOLANA_ADDRESS32 => bytes.len() == 32 && bytes.iter().any(|byte| *byte != 0),
         _ => false,
     }
 }
@@ -659,6 +660,7 @@ mod tests {
                 bytes.extend_from_slice(&[0x44; 32]);
                 bytes
             }
+            SccpNetworkV1::SolanaMainnet => vec![0x88; 32],
             SccpNetworkV1::SoraTaira => taira_account(),
         }
     }

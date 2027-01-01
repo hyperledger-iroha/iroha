@@ -2,9 +2,9 @@
 export type SccpUnsignedIntegerV1 = number | bigint;
 /** Fixed-size native byte arrays are uppercase hex text without a prefix. */
 export type SccpHexV1 = string;
-export type SccpExternalNetworkKeyV1 = "ethereum-mainnet" | "bsc-mainnet" | "ton-mainnet" | "ton-testnet" | "ton-testnet-kusd";
+export type SccpExternalNetworkKeyV1 = "ethereum-mainnet" | "bsc-mainnet" | "ton-mainnet" | "ton-testnet" | "ton-testnet-kusd" | "solana-mainnet";
 export interface SccpExternalNetworkV1 {
-  network: "ethereum_mainnet" | "bsc_mainnet" | "ton_mainnet" | "ton_testnet" | "ton_testnet_kusd";
+  network: "ethereum_mainnet" | "bsc_mainnet" | "ton_mainnet" | "ton_testnet" | "ton_testnet_kusd" | "solana_mainnet";
   profile: null;
 }
 export interface SccpPublicReadOptionsV1 { signal?: AbortSignal }
@@ -75,6 +75,7 @@ export interface SccpCommitteePinV1 {
 export interface SccpTonCodeRefV1 { hash: SccpHexV1; depth: number }
 export type SccpDeploymentV1 =
   | { family: "evm"; deployment: { address: SccpHexV1; runtime_code_hash: SccpHexV1 } }
+  | { family: "solana"; deployment: { program: SccpHexV1; route: SccpHexV1; program_hash: SccpHexV1 } }
   | { family: "ton"; deployment: {
     master_account: SccpHexV1;
     minter_code: SccpTonCodeRefV1;

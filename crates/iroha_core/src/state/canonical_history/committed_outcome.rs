@@ -29,6 +29,9 @@
 //! bytes. Every returned outcome is bound by a hash to the journal or to `R`. This is a
 //! positive-membership reader: it refuses an unresolved identity instead of asserting absence,
 //! because the skipped non-reveal bodies and their variant tags do not authenticate absence.
+//! [`crate::state::State::read_committed_external_execution`] reads one external transaction
+//! with its complete output. It decodes that transaction, never another one, and compares only
+//! the authenticated input hashes, so there it can also answer that there is no such input.
 //!
 //! Every byte comes from one exact window of the durable slot. The SCCP header selector
 //! groups its windows inside one journal fence for each original successor.
@@ -49,7 +52,7 @@ use iroha_data_model::{
     },
     query::error::{CanonicalHistoryError, QueryExecutionFail},
     sumeragi_finality::{CertifiedResultError, CertifiedResultV1, EpochValidationScope},
-    transaction::TransactionEntrypoint,
+    transaction::{SignedTransaction, TransactionEntrypoint},
 };
 use iroha_sumeragi::types::Hash32;
 
@@ -57,7 +60,7 @@ use super::{CanonicalHistoryReadBudget, CanonicalHistorySource, WalkStart};
 use crate::{
     execution_attempt::{ExecutionAttemptError, canonical_decode_attempt_error},
     kura::history_checkpoints::HistoryCheckpoint,
-    smartcontracts::isi::tx::CommittedNetworkOutcome,
+    smartcontracts::isi::tx::{CommittedExternalExecution, CommittedNetworkOutcome},
     sumeragi::certified_chain::ChainReadError,
 };
 
@@ -761,15 +764,47 @@ impl<'a> FrameWindows<'a> {
         Ok(())
     }
 
-    /// Results of the matched Network inputs, after streaming every output hash into the
-    /// certified output commitment.
-    fn matched_results(
+    /// The external transaction at input `index`, decoded and checked against its committed
+    /// hash. That hash covers the signed payload; the signature beside it is not part of it.
+    /// `None` if the input is of another kind.
+    fn external_transaction(
+        &mut self,
+        entrypoints: Span,
+        inputs: &[HashOf<TransactionEntrypoint>],
+        index: usize,
+    ) -> Result<Option<SignedTransaction>, ReadError> {
+        let (count, mut at) = self.sequence(entrypoints)?;
+        if usize::try_from(count).ok() != Some(inputs.len()) {
+            return Err(invalid(
+                "Network input count differs from its execution context",
+            ));
+        }
+        for _ in 0..index {
+            at = self.prefixed(at, entrypoints)?.end()?;
+        }
+        let element = self.prefixed(at, entrypoints)?;
+        let entrypoint: TransactionEntrypoint = self.decode(element)?;
+        if inputs.get(index) != Some(&entrypoint.hash()) {
+            return Err(invalid(
+                "Network input differs from its committed input hash",
+            ));
+        }
+        Ok(match entrypoint {
+            TransactionEntrypoint::External(transaction) => Some(transaction),
+            _ => None,
+        })
+    }
+
+    /// `project` of the outputs of the matched Network inputs, after streaming every output
+    /// hash into the certified output commitment.
+    fn matched_outputs<R>(
         &mut self,
         layout: &BlockLayout,
         inputs: usize,
         matches: &BTreeSet<u32>,
         commitment: Option<MerkleTreeCommitment<ExecutionOutputV1>>,
-    ) -> Result<Vec<Result<(), ProfiledTransactionRejection>>, ReadError> {
+        project: fn(ExecutionOutputV1, u64) -> Result<R, ReadError>,
+    ) -> Result<Vec<R>, ReadError> {
         let result = self
             .option(layout.result)?
             .ok_or_else(|| invalid("finalized carrier holds no execution outputs"))?;
@@ -793,6 +828,7 @@ impl<'a> FrameWindows<'a> {
                     index,
                     &mut governance_prefix,
                     matches,
+                    project,
                     &mut results,
                 ) {
                     Ok(leaf) => {
@@ -828,14 +864,16 @@ impl<'a> FrameWindows<'a> {
     }
 
     // Hash one output element; decode it only when its index is matched.
-    fn output_leaf(
+    #[allow(clippy::too_many_arguments)]
+    fn output_leaf<R>(
         &mut self,
         at: &mut u64,
         outputs: Span,
         index: u64,
         governance_prefix: &mut u64,
         matches: &BTreeSet<u32>,
-        results: &mut Vec<Result<(), ProfiledTransactionRejection>>,
+        project: fn(ExecutionOutputV1, u64) -> Result<R, ReadError>,
+        results: &mut Vec<R>,
     ) -> Result<HashOf<ExecutionOutputV1>, ReadError> {
         let element = self.prefixed(*at, outputs)?;
         *at = element.end()?;
@@ -861,8 +899,22 @@ impl<'a> FrameWindows<'a> {
         if HashOf::from_untyped_unchecked(self.hash(&[], element)?) != leaf {
             return Err(invalid("matched execution output is not canonical"));
         }
-        results.push(matched_network_result(output, network_index)?);
+        results.push(project(output, network_index)?);
         Ok(leaf)
+    }
+}
+
+// The complete output of one Network input. Decode/hashing above authenticates the whole row.
+fn matched_network_output(
+    output: ExecutionOutputV1,
+    index: u64,
+) -> Result<ExecutionOutputV1, ReadError> {
+    match output.network_index() {
+        None => Err(invalid("matched Network input has no Network output")),
+        Some(source) if u64::from(source) != index => {
+            Err(invalid("matched Network output names another input"))
+        }
+        Some(_) => Ok(output),
     }
 }
 
@@ -956,13 +1008,23 @@ fn core_header(
     Ok((header, core_hash))
 }
 
-/// Authenticate one exact Network transaction outcome at `height` (see the module docs).
-fn read_outcome(
+/// The authenticated target frame of one walk, before any of its rows is read.
+struct Target<'a, 'b> {
+    frame: &'a mut FrameWindows<'b>,
+    layout: &'a BlockLayout,
+    header: &'a BlockHeader,
+    certificate: &'a CommitCertificate,
+    scope: iroha_data_model::block::consensus::SumeragiRootScope,
+}
+
+/// Authenticate the block at `height` (see the module docs) and read it with `kernel`.
+/// Returns its Iroha header and what the kernel found.
+fn read_target<R>(
     history: &CanonicalHistorySource<'_>,
     height: NonZeroUsize,
-    identity: &HashOf<TransactionEntrypoint>,
     work: &mut SourceWork,
-) -> Result<CommittedNetworkOutcome, ReadError> {
+    kernel: impl FnOnce(Target<'_, '_>) -> Result<R, ReadError>,
+) -> Result<(BlockHeader, R), ReadError> {
     let tip = history.walk_tip(height, height)?;
     let target = u64::try_from(height.get()).map_err(|_| QueryExecutionFail::GasBudgetExceeded)?;
     let start = history
@@ -1032,10 +1094,15 @@ fn read_outcome(
             },
         );
         if source_height == target {
-            let results =
-                target_outcome(&mut frame, &layout, &header, &certificate, scope, identity)
-                    .map_err(source_refusal)?;
-            return Ok(CommittedNetworkOutcome { header, results });
+            let found = kernel(Target {
+                frame: &mut frame,
+                layout: &layout,
+                header: &header,
+                certificate: &certificate,
+                scope,
+            })
+            .map_err(source_refusal)?;
+            return Ok((header, found));
         }
         expected_core = core.parent_hash;
         expected_result = core.parent_result;
@@ -1048,75 +1115,130 @@ fn read_outcome(
     ))
 }
 
-// The outcome kernel at the authenticated target: certified result, inputs, aliases, outputs.
-// Returns the results of the matched Network inputs, in input order.
-fn target_outcome(
-    frame: &mut FrameWindows<'_>,
-    layout: &BlockLayout,
-    header: &BlockHeader,
-    certificate: &CommitCertificate,
-    scope: iroha_data_model::block::consensus::SumeragiRootScope,
-    identity: &HashOf<TransactionEntrypoint>,
-) -> Result<Vec<Result<(), ProfiledTransactionRejection>>, ReadError> {
-    let height = frame.height;
-    let certified = CertifiedResultV1::decode_with_validation(
-        certificate.result_preimage(),
-        scope.into(),
-        &mut EpochValidationScope::new(),
-    )
-    .map_err(|error| certified_result_error(height, error))?;
-    let timestamp_ms = u64::try_from(header.creation_time().as_millis())
-        .map_err(|_| invalid("block time exceeds u64 milliseconds"))?;
-    certified
-        .check_block(height, timestamp_ms)
+/// The authenticated Network inputs of one target and what commits its outputs.
+struct TargetInputs {
+    hashes: Vec<HashOf<TransactionEntrypoint>>,
+    entrypoints: Span,
+    outputs: Option<MerkleTreeCommitment<ExecutionOutputV1>>,
+}
+
+impl Target<'_, '_> {
+    /// The certified result of the target and the input hashes it commits.
+    fn inputs(&mut self) -> Result<TargetInputs, ReadError> {
+        let height = self.frame.height;
+        let certified = CertifiedResultV1::decode_with_validation(
+            self.certificate.result_preimage(),
+            self.scope.into(),
+            &mut EpochValidationScope::new(),
+        )
         .map_err(|error| certified_result_error(height, error))?;
-    let execution = &certified.commitment().execution;
-    if certified.commitment().height != height {
-        return Err(chain_error(&ChainReadError::ExecutionMismatch { height }));
-    }
-    execution.validate().map_err(|error| {
-        chain_error(&ChainReadError::Malformed {
-            height,
-            reason: error.to_string(),
-        })
-    })?;
-    // `read_outcome` bound this exact preimage to authenticated R and the State journal.
-    // Counts in that validated commitment, unlike raw sequence prefixes, establish the
-    // minimum target work even before its necessarily over-budget rows can be inspected.
-    frame.work.certified_target_rows(
-        execution
-            .transaction_input_commitment
-            .map_or(0, |value| value.leaf_count().get()),
-        execution
-            .transaction_output_commitment
-            .map_or(0, |value| value.leaf_count().get()),
-    )?;
-    let payload =
-        frame.exact_fields::<{ PayloadField::ExecutionContext as usize + 1 }>(layout.payload)?;
-    let inputs = frame.input_hashes(&payload, header, execution.transaction_input_commitment)?;
-    let mut matches = BTreeSet::new();
-    for (index, hash) in inputs.iter().enumerate() {
-        if hash == identity {
-            matches.insert(u32::try_from(index).map_err(|_| invalid("Network index overflows"))?);
+        let timestamp_ms = u64::try_from(self.header.creation_time().as_millis())
+            .map_err(|_| invalid("block time exceeds u64 milliseconds"))?;
+        certified
+            .check_block(height, timestamp_ms)
+            .map_err(|error| certified_result_error(height, error))?;
+        let execution = &certified.commitment().execution;
+        if certified.commitment().height != height {
+            return Err(chain_error(&ChainReadError::ExecutionMismatch { height }));
         }
+        execution.validate().map_err(|error| {
+            chain_error(&ChainReadError::Malformed {
+                height,
+                reason: error.to_string(),
+            })
+        })?;
+        // `read_target` bound this exact preimage to authenticated R and the State journal.
+        // Counts in that validated commitment, unlike raw sequence prefixes, establish the
+        // minimum target work even before its necessarily over-budget rows can be inspected.
+        self.frame.work.certified_target_rows(
+            execution
+                .transaction_input_commitment
+                .map_or(0, |value| value.leaf_count().get()),
+            execution
+                .transaction_output_commitment
+                .map_or(0, |value| value.leaf_count().get()),
+        )?;
+        let payload = self
+            .frame
+            .exact_fields::<{ PayloadField::ExecutionContext as usize + 1 }>(self.layout.payload)?;
+        Ok(TargetInputs {
+            hashes: self.frame.input_hashes(
+                &payload,
+                self.header,
+                execution.transaction_input_commitment,
+            )?,
+            entrypoints: payload[PayloadField::ExternalEntrypoints as usize],
+            outputs: execution.transaction_output_commitment,
+        })
     }
-    frame.reveal_aliases(
-        payload[PayloadField::ExternalEntrypoints as usize],
-        &inputs,
-        identity,
-        &mut matches,
-    )?;
-    if matches.is_empty() {
-        return Err(invalid(
-            "committed Network identity has no authenticated outcome",
-        ));
+
+    /// The results of every Network input with the committed `identity`, in input order.
+    fn outcome(
+        mut self,
+        identity: &HashOf<TransactionEntrypoint>,
+    ) -> Result<Vec<Result<(), ProfiledTransactionRejection>>, ReadError> {
+        let inputs = self.inputs()?;
+        let mut matches = direct_inputs(&inputs.hashes, identity)?;
+        self.frame
+            .reveal_aliases(inputs.entrypoints, &inputs.hashes, identity, &mut matches)?;
+        if matches.is_empty() {
+            return Err(invalid(
+                "committed Network identity has no authenticated outcome",
+            ));
+        }
+        self.frame.matched_outputs(
+            self.layout,
+            inputs.hashes.len(),
+            &matches,
+            inputs.outputs,
+            matched_network_result,
+        )
     }
-    frame.matched_results(
-        layout,
-        inputs.len(),
-        &matches,
-        execution.transaction_output_commitment,
-    )
+
+    /// The external transaction `identity` and its complete output, if this block holds
+    /// exactly one. The input list is authenticated, so `None` is as reliable as a match.
+    fn external_execution(
+        mut self,
+        identity: &HashOf<TransactionEntrypoint>,
+    ) -> Result<Option<(SignedTransaction, ExecutionOutputV1)>, ReadError> {
+        let inputs = self.inputs()?;
+        let matches = direct_inputs(&inputs.hashes, identity)?;
+        let (Some(index), 1) = (matches.first(), matches.len()) else {
+            return Ok(None);
+        };
+        let index = usize::try_from(*index).map_err(|_| invalid("Network index overflows"))?;
+        let Some(transaction) =
+            self.frame
+                .external_transaction(inputs.entrypoints, &inputs.hashes, index)?
+        else {
+            return Ok(None);
+        };
+        let output = self
+            .frame
+            .matched_outputs(
+                self.layout,
+                inputs.hashes.len(),
+                &matches,
+                inputs.outputs,
+                matched_network_output,
+            )?
+            .pop()
+            .ok_or_else(|| invalid("a matched Network input has no execution output"))?;
+        Ok(Some((transaction, output)))
+    }
+}
+
+/// Indices of the Network inputs whose own committed hash is `identity`.
+fn direct_inputs(
+    inputs: &[HashOf<TransactionEntrypoint>],
+    identity: &HashOf<TransactionEntrypoint>,
+) -> Result<BTreeSet<u32>, ReadError> {
+    inputs
+        .iter()
+        .enumerate()
+        .filter(|(_, hash)| *hash == identity)
+        .map(|(index, _)| u32::try_from(index).map_err(|_| invalid("Network index overflows")))
+        .collect()
 }
 
 /// Decoded original header DATA retaining its caller's exact graph reservation.
@@ -1279,6 +1401,56 @@ impl crate::state::State {
         max_bytes: u64,
         read_budget: &CanonicalHistoryReadBudget,
     ) -> Result<CommittedNetworkOutcome, ReadError> {
+        let (header, results) =
+            self.read_committed_target(height, max_work, max_bytes, read_budget, |target| {
+                target.outcome(identity)
+            })?;
+        Ok(CommittedNetworkOutcome { header, results })
+    }
+
+    /// Authenticate the external transaction `hash` in the block at `height` together with its
+    /// complete execution output, for an off-chain reader.
+    ///
+    /// Reads bounded windows like [`Self::read_committed_network_outcome`], under the same
+    /// limits and refusals. Only this one transaction and its output are decoded, so no other
+    /// transaction can make the read refuse. `None` means that the block holds no external
+    /// transaction with this hash, or more than one. A sealed reveal is not an external
+    /// transaction. The transaction's signature is not covered by the hash and is returned as
+    /// this node stored it.
+    ///
+    /// # Errors
+    /// Those of [`Self::read_committed_network_outcome`], except for an unresolved identity.
+    pub fn read_committed_external_execution(
+        &self,
+        height: NonZeroUsize,
+        hash: HashOf<SignedTransaction>,
+        max_work: u64,
+        max_bytes: u64,
+        read_budget: &CanonicalHistoryReadBudget,
+    ) -> Result<Option<CommittedExternalExecution>, ReadError> {
+        let identity = crate::tx::external_entrypoint_hash_from_signed_hash(hash);
+        let (header, found) =
+            self.read_committed_target(height, max_work, max_bytes, read_budget, |target| {
+                target.external_execution(&identity)
+            })?;
+        Ok(
+            found.map(|(transaction, output)| CommittedExternalExecution {
+                header,
+                transaction,
+                output,
+            }),
+        )
+    }
+
+    /// Capture one State cut, read its block at `height` with `kernel` and recheck the cut.
+    fn read_committed_target<R>(
+        &self,
+        height: NonZeroUsize,
+        max_work: u64,
+        max_bytes: u64,
+        read_budget: &CanonicalHistoryReadBudget,
+        kernel: impl FnOnce(Target<'_, '_>) -> Result<R, ReadError>,
+    ) -> Result<(BlockHeader, R), ReadError> {
         if max_work == 0 || max_bytes == 0 {
             return Err(QueryExecutionFail::GasBudgetExceeded.into());
         }
@@ -1310,7 +1482,7 @@ impl crate::state::State {
             max_blocks: max_work,
             max_bytes,
         };
-        let outcome = read_budget.with(|| read_outcome(&history, height, identity, &mut work));
+        let outcome = read_budget.with(|| read_target(&history, height, &mut work, kernel));
         // A permanent refusal describes this exact canonical target, just like a positive
         // outcome. Recheck its identity before exporting that classification; retain every
         // pre-existing execution refusal and its original owner unchanged.

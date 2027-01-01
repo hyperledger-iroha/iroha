@@ -14,8 +14,8 @@
 //!   plus fee float, and `RegisterCitizen` to the unsigned genesis manifest in batches that
 //!   fit the bootstrap quantity limit. On request it also founds the network with referenda that
 //!   citizens create (`--citizen-referenda`) and with a court for marketplace escrow disputes
-//!   (`--escrow-court-public-key`). Re-signing the
-//!   manifest stays with `kagami genesis sign`;
+//!   (`--escrow-court-public-key`), and names the governor of one FHE check policy
+//!   (`--fhe-governor-public-key`). Re-signing the manifest stays with `kagami genesis sign`;
 //! - the genesis citizen census that `iroha taira public-reset prepare-public-inputs` uses to
 //!   refuse an unseated network ([`require_seated_localnet`]).
 //!
@@ -44,7 +44,12 @@ use iroha::{
             CustomParameter, Parameter, Parameters, ParliamentBallotParametersV1,
             ParliamentLifecycleParametersV1, RuntimeUpgradePolicyV1, sccp_operator,
         },
+        permission::Permission,
         sccp::params::SccpParametersV1,
+        soracloud::{
+            SORACLOUD_FHE_GOVERNANCE_PERMISSION_SCOPE_VERSION_V1,
+            SoracloudFheGovernancePermissionScopeV1,
+        },
     },
     executor_data_model::permission::{
         escrow::CanResolveEscrowDispute, governance::CanManageParliament,
@@ -52,7 +57,7 @@ use iroha::{
     },
 };
 use iroha_crypto::{Algorithm, ExposedPrivateKey, KeyPair};
-use iroha_primitives::numeric::Quantity;
+use iroha_primitives::{json::Json, numeric::Quantity};
 use norito::json::{self, JsonDeserialize, JsonSerialize, Map, Value};
 use zeroize::Zeroizing;
 
@@ -66,6 +71,10 @@ pub const CANONICAL_TAIRA_PROFILE: &str =
 pub const DEFAULT_GENESIS_CITIZENS: u32 = 16;
 /// Default XOR fee float minted to every genesis citizen on top of its bond.
 pub const DEFAULT_FEE_FLOAT_XOR: &str = "1000";
+/// The Soracloud service whose FHE policy the genesis governor of a seated network administers.
+pub const FHE_CHECK_SERVICE: &str = "taira_fhe_check";
+/// The FHE policy of [`FHE_CHECK_SERVICE`] that the genesis governor administers.
+pub const FHE_CHECK_POLICY: &str = "taira_bfv_exact_lift";
 /// Upper bound on genesis citizens rendered by one seating run.
 const MAX_GENESIS_CITIZENS: u32 = 256;
 // A citizen's mint and bond transfer share one execution entry. Keep the
@@ -871,16 +880,17 @@ pub fn require_seated_genesis<'a>(
     Ok(census)
 }
 
-/// Whether a genesis with these parameters founds citizen referenda, alone or with SCCP.
+/// Whether a genesis with these parameters founds citizen referenda, alone or with SCCP. This
+/// asks for every recipe that contains them, also one that a seating no longer selects.
 fn founds_citizen_referenda(parameters: &Parameters) -> Result<bool> {
-    for operator in [false, true] {
-        if let Some(selection) = founding_selection(operator, true)?
-            && parameters.custom().contains_key(selection.id())
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    use iroha_core::runtime::catalog;
+    Ok([
+        catalog::citizen_referenda_genesis_parameter_v1()?,
+        catalog::sccp_citizen_referenda_genesis_parameter_v1()?,
+        catalog::sccp_solana_citizen_referenda_genesis_parameter_v1()?,
+    ]
+    .iter()
+    .any(|recipe| parameters.custom().contains_key(recipe.id())))
 }
 
 /// Refuse a genesis that founds citizen referenda under a profile their voters cannot use.
@@ -1210,22 +1220,45 @@ pub fn citizen_genesis_instructions(
     Ok(instructions)
 }
 
+/// Governance of one FHE policy of one Soracloud service, the only FHE scope that seating grants.
+///
+/// The permission names an exact service and policy, so its holder can govern no other FHE
+/// material. TAIRA accepts only the public BFV test keys whatever the holder registers.
+pub fn fhe_governance_permission() -> Permission {
+    Permission::new(
+        "CanGovernSoracloudFhe".into(),
+        Json::new(SoracloudFheGovernancePermissionScopeV1 {
+            schema_version: SORACLOUD_FHE_GOVERNANCE_PERMISSION_SCOPE_VERSION_V1,
+            service_name: FHE_CHECK_SERVICE.parse().expect("constant service name"),
+            policy_name: FHE_CHECK_POLICY.parse().expect("constant policy name"),
+        }),
+    )
+}
+
 /// The genesis instructions that register the ballot custody of citizen referenda, and register
-/// and appoint the first member of the escrow court. `known` tells which accounts genesis already
-/// registers. The instructions move no value, so they fit beside a full batch of citizens.
+/// and appoint the first member of the escrow court and the governor of the FHE check policy.
+/// `known` tells which accounts genesis already registers. One account may hold both offices. The
+/// instructions move no value, so they fit beside a full batch of citizens.
 pub fn civic_genesis_instructions(
     custody: Option<&BallotCustody>,
     court: Option<&AccountId>,
+    fhe_governor: Option<&AccountId>,
     known: impl Fn(&AccountId) -> bool,
 ) -> Vec<InstructionBox> {
     let accounts = custody.into_iter().flatten().map(|(_, account)| account);
+    let mut registered = BTreeSet::new();
     let mut instructions: Vec<InstructionBox> = accounts
         .chain(court)
-        .filter(|account| !known(account))
+        .chain(fhe_governor)
+        .filter(|account| !known(account) && registered.insert(*account))
         .map(|account| Register::account(Account::new(account.clone())).into())
         .collect();
     if let Some(court) = court {
         instructions.push(Grant::account_permission(CanResolveEscrowDispute, court.clone()).into());
+    }
+    if let Some(governor) = fhe_governor {
+        instructions
+            .push(Grant::account_permission(fhe_governance_permission(), governor.clone()).into());
     }
     instructions
 }
@@ -1254,9 +1287,9 @@ fn founding_selection(operator: bool, referenda: bool) -> Result<Option<CustomPa
     use iroha_core::runtime::catalog;
     Ok(match (operator, referenda) {
         (false, false) => None,
-        (true, false) => Some(catalog::sccp_genesis_parameter_v1()?),
+        (true, false) => Some(catalog::sccp_solana_genesis_parameter_v1()?),
         (false, true) => Some(catalog::citizen_referenda_genesis_parameter_v1()?),
-        (true, true) => Some(catalog::sccp_citizen_referenda_genesis_parameter_v1()?),
+        (true, true) => Some(catalog::sccp_solana_citizen_referenda_genesis_parameter_v1()?),
     })
 }
 
@@ -1272,6 +1305,8 @@ fn other_founding_recipe(
         catalog::sccp_genesis_parameter_v1()?,
         catalog::citizen_referenda_genesis_parameter_v1()?,
         catalog::sccp_citizen_referenda_genesis_parameter_v1()?,
+        catalog::sccp_solana_genesis_parameter_v1()?,
+        catalog::sccp_solana_citizen_referenda_genesis_parameter_v1()?,
         catalog::npos_election_genesis_parameter_v1()?,
     ]
     .into_iter()
@@ -1546,6 +1581,13 @@ pub struct SeatParliament {
     /// does not exist yet. Off unless given.
     #[arg(long, value_name = "PUBLIC_KEY", value_parser = parse_public_key)]
     pub escrow_court_public_key: Option<iroha_crypto::PublicKey>,
+    /// Grant `CanGovernSoracloudFhe` to the account of this public key for exactly the service
+    /// `taira_fhe_check` and the policy `taira_bfv_exact_lift`. Its holder registers, rotates and
+    /// revokes that policy once the service is deployed. Only a holder can grant the permission to
+    /// others, so a network founded without one can never run an FHE job. Genesis registers the
+    /// account, unfunded, if it does not exist yet. Off unless given.
+    #[arg(long, value_name = "PUBLIC_KEY", value_parser = parse_public_key)]
+    pub fhe_governor_public_key: Option<iroha_crypto::PublicKey>,
     /// Fresh owner-only directory for the citizen keys; defaults to
     /// `<localnet-dir>/runtime/taira-parliament-citizens`.
     #[arg(long, value_name = "DIR")]
@@ -1764,6 +1806,17 @@ impl SeatParliament {
                 "escrow court {court} is controlled by a key published in this repository, so anyone could rule on disputes"
             ));
         }
+        let fhe_governor = self
+            .fhe_governor_public_key
+            .as_ref()
+            .map(|key| AccountId::new(key.clone()));
+        if let Some(governor) = &fhe_governor
+            && published_accounts().contains(governor)
+        {
+            return Err(eyre!(
+                "FHE governor {governor} is controlled by a key published in this repository, so anyone could replace or revoke the FHE policy"
+            ));
+        }
         let mut document: Value = json::from_slice(&genesis_bytes)?;
         let sccp_operator = seat_genesis_parameters(
             &manifest,
@@ -1798,6 +1851,7 @@ impl SeatParliament {
                 || *account == escrow
                 || Some(account) == sccp_operator.as_ref()
                 || Some(account) == escrow_court.as_ref()
+                || Some(account) == fhe_governor.as_ref()
         }) {
             return Err(eyre!("a generated citizen collides with a genesis account"));
         }
@@ -1823,6 +1877,7 @@ impl SeatParliament {
                 instructions.extend(civic_genesis_instructions(
                     ballot_custody.as_ref(),
                     escrow_court.as_ref(),
+                    fhe_governor.as_ref(),
                     |account| {
                         census.registered_accounts.contains(account)
                             || new_operator == Some(account)
@@ -1970,6 +2025,11 @@ impl SeatParliament {
         }
         if let Some(court) = &escrow_court {
             report.insert("escrow_court".into(), Value::from(court.to_string()));
+        }
+        if let Some(governor) = &fhe_governor {
+            report.insert("fhe_governor".into(), Value::from(governor.to_string()));
+            report.insert("fhe_service".into(), Value::from(FHE_CHECK_SERVICE));
+            report.insert("fhe_policy".into(), Value::from(FHE_CHECK_POLICY));
         }
         report.insert(
             "previous_network_id".into(),

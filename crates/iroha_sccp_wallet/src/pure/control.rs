@@ -198,6 +198,11 @@ impl VerifiedControlBundleV1 {
     pub const fn is_checkpoint(&self) -> bool {
         self.certificate.is_checkpoint()
     }
+    /// The verified certificate, for a destination that stores it before it is used.
+    #[must_use]
+    pub const fn certificate(&self) -> &VerifiedCertificateV1 {
+        &self.certificate
+    }
     /// Exact nonce that will be applied.
     #[must_use]
     pub const fn control_nonce(&self) -> u64 {

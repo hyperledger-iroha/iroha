@@ -646,7 +646,7 @@ fn expand_from_view<'state>(
         // The fresh gate's refusals are the block's held refusals without a merge too, so the
         // rescue counts above and static validation see the same refusals.
         if let Some(inputs) = checked {
-            held = inputs.into_refusals();
+            held.regate(inputs);
         }
         return Ok(Expansion {
             state,

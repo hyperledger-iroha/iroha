@@ -11,7 +11,7 @@ are governed by the memory and frame theorems in the imported modules. -/
 
 -- Rust: crates/fastpq_prover/src/backend/deep_engine.rs::fn verify_bound(
 -- Rust: crates/fastpq_prover/src/backend/deep_engine.rs::fn verify_committed(
--- Rust: crates/iroha_core/src/block.rs::fn validate_static_with_snapshot(
+-- Rust: crates/iroha_core/src/block.rs::fn validate_static_with_snapshot<
 
 namespace Fastpq.Security.ReturnedPayment
 open FieldRealization FixedAirInputs VerifierSchedule Native

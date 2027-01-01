@@ -179,47 +179,28 @@ fn append_binding(
 }
 pub(super) fn governance_request_ingress_binding_from_service(
     service: &iroha_config::parameters::actual::SorafsGovernanceDagService,
-    scope: sorafs_node::GovernanceDagAuthenticationScope,
 ) -> Result<sorafs_node::GovernanceDagRequestIngressBindingV1, IrohaRuntimeProviderRegistryErrorV1>
 {
-    let (slot, endpoint, public_key, max_body_bytes) = match scope {
-        sorafs_node::GovernanceDagAuthenticationScope::Ipfs => {
-            let slot = IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator;
-            (
-                slot,
-                service.ipfs_api_url.as_deref(),
-                service.ipfs_request_auth_public_key,
-                sorafs_node::governance_service::authenticated_ipfs_wire_body_max_bytes(
-                    service.max_request_bytes.0,
-                )
-                .map_err(|_| IrohaRuntimeProviderRegistryErrorV1::InvalidBinding(slot))?,
-            )
-        }
-        sorafs_node::GovernanceDagAuthenticationScope::SignedHead => (
+    let invalid = || {
+        IrohaRuntimeProviderRegistryErrorV1::InvalidBinding(
             IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator,
-            service.signed_head_url.as_deref(),
-            service.head_request_auth_public_key,
-            service.max_request_bytes.0,
-        ),
+        )
     };
-    // IPFS framing adds bytes even to an empty logical body. It must not
-    // turn an invalid zero configured request limit into a valid binding.
-    if service.max_request_bytes.0 == 0 {
-        return Err(IrohaRuntimeProviderRegistryErrorV1::InvalidBinding(slot));
-    }
-    let endpoint = endpoint.ok_or(IrohaRuntimeProviderRegistryErrorV1::InvalidBinding(slot))?;
-    let endpoint_binding =
-        sorafs_node::governance_dag_request_ingress_endpoint_binding_v1(scope, endpoint)
-            .map_err(|_| IrohaRuntimeProviderRegistryErrorV1::InvalidBinding(slot))?;
+    let scope = sorafs_node::GovernanceDagAuthenticationScope::SignedHead;
+    let endpoint_binding = sorafs_node::governance_dag_request_ingress_endpoint_binding_v1(
+        scope,
+        service.signed_head_url.as_deref().ok_or_else(invalid)?,
+    )
+    .map_err(|_| invalid())?;
     sorafs_node::GovernanceDagRequestIngressBindingV1::try_new(
         scope,
         endpoint_binding,
-        public_key.ok_or(IrohaRuntimeProviderRegistryErrorV1::InvalidBinding(slot))?,
-        max_body_bytes,
+        service.head_request_auth_public_key.ok_or_else(invalid)?,
+        service.max_request_bytes.0,
         service.request_auth_max_envelope_lifetime_secs,
         service.request_auth_max_future_skew_secs,
     )
-    .map_err(|_| IrohaRuntimeProviderRegistryErrorV1::InvalidBinding(slot))
+    .map_err(|_| invalid())
 }
 fn collect_storage_security_bindings(
     config: &Config,
@@ -316,83 +297,26 @@ fn collect_storage_security_bindings(
     }
     let governance_service = &storage.governance_dag_service;
     if governance_service.enabled {
-        let ipfs_slot = IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator;
-        let ipfs_ingress_binding = governance_request_ingress_binding_from_service(
-            governance_service,
-            sorafs_node::GovernanceDagAuthenticationScope::Ipfs,
-        )?;
         append_required_governance_request_auth_binding(
             bindings,
-            ipfs_slot,
-            governance_service.ipfs_authenticator_handle.as_deref(),
-            governance_service.ipfs_authenticator_revision,
-            governance_service.ipfs_authenticator_policy_digest,
-            Some(ipfs_ingress_binding),
+            IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator,
+            governance_service.head_authenticator_handle.as_deref(),
+            governance_service.head_authenticator_revision,
+            governance_service.head_authenticator_policy_digest,
+            Some(governance_request_ingress_binding_from_service(
+                governance_service,
+            )?),
         )?;
-        match governance_service.head_mode.as_str() {
-            "signed_http"
-                if governance_service.ipns_name.is_none()
-                    && governance_service.ipns_key_name.is_none() =>
-            {
-                let head_slot = IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator;
-                let head_ingress_binding = governance_request_ingress_binding_from_service(
-                    governance_service,
-                    sorafs_node::GovernanceDagAuthenticationScope::SignedHead,
-                )?;
-                append_required_governance_request_auth_binding(
-                    bindings,
-                    head_slot,
-                    governance_service.head_authenticator_handle.as_deref(),
-                    governance_service.head_authenticator_revision,
-                    governance_service.head_authenticator_policy_digest,
-                    Some(head_ingress_binding),
-                )?;
-            }
-            "ipns"
-                if governance_service.signed_head_url.is_none()
-                    && governance_service
-                        .ipns_name
-                        .as_deref()
-                        .is_some_and(|name| !name.is_empty())
-                    && governance_service
-                        .ipns_key_name
-                        .as_deref()
-                        .is_some_and(|name| !name.is_empty())
-                    && governance_service.head_authenticator_handle.is_none()
-                    && governance_service.head_authenticator_revision.is_none()
-                    && governance_service
-                        .head_authenticator_policy_digest
-                        .is_none()
-                    && governance_service.head_request_auth_public_key.is_none() => {}
-            _ => {
-                return Err(IrohaRuntimeProviderRegistryErrorV1::InvalidBinding(
-                    IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator,
-                ));
-            }
-        }
-    } else {
-        if governance_service.ipfs_authenticator_handle.is_some()
-            || governance_service.ipfs_authenticator_revision.is_some()
-            || governance_service
-                .ipfs_authenticator_policy_digest
-                .is_some()
-            || governance_service.ipfs_request_auth_public_key.is_some()
-        {
-            return Err(IrohaRuntimeProviderRegistryErrorV1::InvalidBinding(
-                IrohaRuntimeProviderSlotV1::GovernanceDagIpfsAuthenticator,
-            ));
-        }
-        if governance_service.head_authenticator_handle.is_some()
-            || governance_service.head_authenticator_revision.is_some()
-            || governance_service
-                .head_authenticator_policy_digest
-                .is_some()
-            || governance_service.head_request_auth_public_key.is_some()
-        {
-            return Err(IrohaRuntimeProviderRegistryErrorV1::InvalidBinding(
-                IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator,
-            ));
-        }
+    } else if governance_service.head_authenticator_handle.is_some()
+        || governance_service.head_authenticator_revision.is_some()
+        || governance_service
+            .head_authenticator_policy_digest
+            .is_some()
+        || governance_service.head_request_auth_public_key.is_some()
+    {
+        return Err(IrohaRuntimeProviderRegistryErrorV1::InvalidBinding(
+            IrohaRuntimeProviderSlotV1::GovernanceDagHeadAuthenticator,
+        ));
     }
     let checkpoint_store_configured = governance_service.checkpoint_store_handle.is_some()
         || governance_service.checkpoint_store_revision.is_some()

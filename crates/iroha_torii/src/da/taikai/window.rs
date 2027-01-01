@@ -328,6 +328,72 @@ pub(crate) fn store_segment(
     )
 }
 
+/// Whether the record of this fragment still occupies its slot. An acknowledged
+/// checkpoint retires every slot that it covers.
+pub(super) fn holds_slot(
+    spool_dir: &Path,
+    alias: &TaikaiAliasBinding,
+    envelope: &TaikaiSegmentEnvelopeV1,
+) -> io::Result<bool> {
+    let Some(slots) = open_slots(&spool_path(spool_dir)?)? else {
+        return Ok(false);
+    };
+    let Some(position) = slots.open_child_optional(sequence_name(
+        alias,
+        &envelope.event_id,
+        &envelope.stream_id,
+        envelope.segment_sequence,
+    ))?
+    else {
+        return Ok(false);
+    };
+    let name = slot_name(&slot_id(
+        alias,
+        &envelope.event_id,
+        &envelope.stream_id,
+        &envelope.rendition_id,
+        envelope.segment_sequence,
+    ));
+    Ok(position.read_optional(&name, MAX_SLOT_BYTES)?.is_some())
+}
+
+/// Release the slot of a fragment whose retention has expired.
+///
+/// The caller holds the stream lock and has durably closed this media position.
+/// A checkpoint that still claims it is refused for the missing record.
+pub(super) fn release_slot(
+    spool_dir: &Path,
+    alias: &TaikaiAliasBinding,
+    envelope: &TaikaiSegmentEnvelopeV1,
+) -> io::Result<()> {
+    let Some(slots) = open_slots(&spool_path(spool_dir)?)? else {
+        return Ok(());
+    };
+    let Some(position) = slots.open_child_optional(sequence_name(
+        alias,
+        &envelope.event_id,
+        &envelope.stream_id,
+        envelope.segment_sequence,
+    ))?
+    else {
+        return Ok(());
+    };
+    let name = slot_name(&slot_id(
+        alias,
+        &envelope.event_id,
+        &envelope.stream_id,
+        &envelope.rendition_id,
+        envelope.segment_sequence,
+    ));
+    if position.read_optional(&name, MAX_SLOT_BYTES)?.is_some() {
+        position.remove_private(&name)?;
+    }
+    if position.entries(MAX_RENDITIONS)?.is_empty() {
+        position.remove_empty()?;
+    }
+    Ok(())
+}
+
 /// Publish a bounded immutable record under the caller's stream lock.
 pub(super) fn write_evidence(
     staging_root: &Path,
@@ -469,6 +535,23 @@ pub(super) fn retire_window(
     }
     for sequence in trm.segment_window.start_sequence..=trm.segment_window.end_sequence {
         if let Some(position) = window_position(Some(&slots), trm, sequence)? {
+            position.remove_empty()?;
+        }
+    }
+    Ok(())
+}
+
+/// Give up the slots of a checkpoint that can no longer be sealed.
+pub(super) fn abandon_window(spool: &Path, trm: &TaikaiRoutingManifestV1) -> io::Result<()> {
+    trm.validate().map_err(invalid)?;
+    let Some(slots) = open_slots(spool)? else {
+        return Ok(());
+    };
+    for sequence in trm.segment_window.start_sequence..=trm.segment_window.end_sequence {
+        if let Some(position) = window_position(Some(&slots), trm, sequence)? {
+            for name in position.entries(MAX_RENDITIONS)? {
+                position.remove_private(name)?;
+            }
             position.remove_empty()?;
         }
     }
@@ -1072,6 +1155,24 @@ mod tests {
         assert_eq!(slots.entries(10).unwrap().len(), 1);
         later.wallclock_unix_ms += 1;
         assert!(validate_segment(dir.path(), &trm.alias_binding, &later).is_err());
+    }
+
+    #[test]
+    fn an_unsealable_checkpoint_gives_up_only_its_own_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let (trm, segments) = fixture();
+        let later = envelope("video", 2, 5);
+        for segment in segments[1..].iter().chain([&later]) {
+            store_segment(dir.path(), &trm.alias_binding, segment).unwrap();
+        }
+        let spool = spool_path(dir.path()).unwrap();
+        for _ in 0..2 {
+            abandon_window(&spool, &trm).unwrap();
+            for segment in &segments {
+                assert!(!holds_slot(dir.path(), &trm.alias_binding, segment).unwrap());
+            }
+            assert!(holds_slot(dir.path(), &trm.alias_binding, &later).unwrap());
+        }
     }
 
     #[test]

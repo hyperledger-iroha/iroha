@@ -13,8 +13,6 @@ ingest_service,publisher_service,mirror_datastore,operator_recovery,dashboard_ap
 604800
 --max-route-latency-ms
 1500
---max-pin-lag-secs
-1800
 --max-head-age-secs
 1800
 --min-blocks

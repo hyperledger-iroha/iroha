@@ -2950,6 +2950,19 @@ fn inbound_metadata(message_id: &str, message_type: &str) -> IsoMessageMetadata 
         false,
     )
 }
+/// Name a message sent by the originator bank of [`sample_config`].
+fn originator_message(message_id: &str) -> IsoMessageKey {
+    IsoMessageKey::new("originator-bank", message_id)
+}
+/// Name a message sent by the counterparty bank of [`sample_config`].
+fn counterparty_message(message_id: &str) -> IsoMessageKey {
+    IsoMessageKey::new("counterparty-bank", message_id)
+}
+/// Index entry of a business id used by the originator bank of [`sample_config`].
+fn originator_business_id(business_id: &str) -> (String, String) {
+    let id = normalise_business_message_id(business_id).expect("non-empty business id");
+    ("originator-bank".to_owned(), id)
+}
 fn record_original(runtime: &Iso20022BridgeRuntime, message_id: &str, message_type: &str) {
     assert!(
         runtime.check_and_record_inbound(message_id, &(inbound_metadata(message_id, message_type))),
@@ -7121,7 +7134,9 @@ fn securities_profile_rejects_unknown_reference_crosswalk_values() {
         }
     }
     assert!(
-        runtime.message_status("sese.023:DVP-FIXTURE-1").is_none(),
+        runtime
+            .message_status(&originator_message("sese.023:DVP-FIXTURE-1"))
+            .is_none(),
         "rejected reference-data drift must not create a settlement record"
     );
 }
@@ -7159,7 +7174,9 @@ fn securities_profile_requires_sese023_ledger_crosswalk_snapshots() {
             "{missing} should fail closed, got {err:?}"
         );
         assert!(
-            runtime.message_status("sese.023:DVP-FIXTURE-1").is_none(),
+            runtime
+                .message_status(&originator_message("sese.023:DVP-FIXTURE-1"))
+                .is_none(),
             "missing {missing} must not create a settlement record"
         );
     }
@@ -7274,7 +7291,9 @@ fn securities_profile_rejects_incomplete_sese023_ledger_crosswalk_rows() {
             "{label} should fail closed, got {err:?}"
         );
         assert!(
-            runtime.message_status("sese.023:DVP-FIXTURE-1").is_none(),
+            runtime
+                .message_status(&originator_message("sese.023:DVP-FIXTURE-1"))
+                .is_none(),
             "incomplete {label} mapping must not create a settlement record"
         );
     }
@@ -7323,7 +7342,9 @@ fn securities_profile_rejects_sese023_ledger_crosswalk_value_mismatches() {
             other => panic!("{label} produced unexpected error: {other:?}"),
         }
         assert!(
-            runtime.message_status("sese.023:DVP-FIXTURE-1").is_none(),
+            runtime
+                .message_status(&originator_message("sese.023:DVP-FIXTURE-1"))
+                .is_none(),
             "mismatched {label} must not create a settlement record"
         );
     }
@@ -7391,7 +7412,9 @@ fn checked_in_securities_fixtures_reject_profile_version_and_root_drift() {
         .expect_err("sese.023 parser must reject a sese.025-style document root");
     assert!(matches!(err, MsgError::UnknownMessageType));
     assert!(
-        runtime.message_status("sese.023:DVP-FIXTURE-1").is_none(),
+        runtime
+            .message_status(&originator_message("sese.023:DVP-FIXTURE-1"))
+            .is_none(),
         "negative fixture drift must not create a securities settlement record"
     );
 }
@@ -7430,14 +7453,14 @@ fn checked_in_colr012_fixture_records_collateral_context() {
     assert_eq!(message_id, "colr.012:COLR-FIXTURE-1");
     assert!(runtime.check_and_record_inbound(&message_id, &(metadata)));
     let outcome = runtime
-        .apply_inbound_lifecycle_message(&message_id, "colr.012", &parsed)
+        .apply_inbound_lifecycle_message(&originator_message(&message_id), "colr.012", &parsed)
         .expect("record colr.012 lifecycle");
     assert_eq!(outcome.action(), "recorded");
     assert_eq!(outcome.lifecycle_status_code(), Some("ACSC"));
     assert_eq!(outcome.lifecycle_reason_code(), Some("MARGIN"));
     assert_eq!(outcome.referenced_message_id(), None);
     let status = runtime
-        .message_status(&message_id)
+        .message_status(&originator_message(&message_id))
         .expect("colr.012 durable status");
     assert_eq!(status.status_label(), "Accepted");
     assert_eq!(status.pacs002_code(), "ACSP");
@@ -8124,14 +8147,14 @@ fn live_profile_idempotency_rejects_validated_business_message_id_and_uetr_repla
             .uetr_index
             .get(&normalise_uetr("123e4567-e89b-12d3-a456-426614174500"))
             .map(|entry| entry.clone()),
-        Some("rail-msg-1".to_owned())
+        Some(originator_message("rail-msg-1"))
     );
     assert_eq!(
         runtime
             .business_message_id_index
-            .get("SWIFT-REPLAY-1")
+            .get(&originator_business_id("SWIFT-REPLAY-1"))
             .map(|entry| entry.value().clone()),
-        Some("rail-msg-1".to_owned())
+        Some(originator_message("rail-msg-1"))
     );
 }
 #[test]
@@ -8310,9 +8333,9 @@ fn profile_idempotency_rejects_replayed_business_message_id() {
     assert_eq!(
         runtime
             .business_message_id_index
-            .get("biz-duplicate")
+            .get(&originator_business_id("biz-duplicate"))
             .map(|entry| entry.value().clone()),
-        Some("msg-1".to_owned())
+        Some(originator_message("msg-1"))
     );
 }
 #[test]
@@ -8432,16 +8455,22 @@ fn durable_in_flight_reservation_pins_capacity_until_transaction_binding() {
             .check_and_record_inbound("capacity-racer", &(inbound_metadata("racer", "pacs.008"))),
         "an unresolved reservation must not be evicted to admit another payment"
     );
-    assert!(runtime.update_message_context("in-flight", IsoMessageContext::default()));
-    assert!(runtime.bind_transaction_hash("in-flight", "tx-in-flight"));
+    assert!(runtime.update_message_context(
+        &originator_message("in-flight"),
+        IsoMessageContext::default()
+    ));
+    assert!(runtime.bind_transaction_hash(&originator_message("in-flight"), "tx-in-flight"));
     assert_eq!(
         runtime
-            .message_status("in-flight")
+            .message_status(&originator_message("in-flight"))
             .expect("reservation survives")
             .transaction_hash(),
         Some("tx-in-flight")
     );
-    assert!(!runtime.update_message_context("missing", IsoMessageContext::default()));
+    assert!(
+        !runtime
+            .update_message_context(&originator_message("missing"), IsoMessageContext::default())
+    );
 }
 #[test]
 fn rejected_original_identity_blocks_both_exact_and_changed_retries() {
@@ -8456,7 +8485,7 @@ fn rejected_original_identity_blocks_both_exact_and_changed_retries() {
     );
     assert!(runtime.check_and_record_inbound("exact-retry", &(original)));
     assert!(runtime.mark_rejected(
-        "exact-retry",
+        &originator_message("exact-retry"),
         Some("definite pre-admission rejection".to_owned()),
         Some("ED05")
     ));
@@ -8472,13 +8501,16 @@ fn queued_lifecycle_rejection_keeps_transaction_identity_and_blocks_retry() {
     let lifecycle_id = "queued-lifecycle-rejection-status";
     let original = inbound_metadata(original_id, "pacs.008");
     assert!(runtime.check_and_record_inbound(original_id, &(original)));
-    runtime.mark_accepted(original_id, "tx-queued-lifecycle-rejection");
+    runtime.mark_accepted(
+        &originator_message(original_id),
+        "tx-queued-lifecycle-rejection",
+    );
     record_lifecycle(&runtime, lifecycle_id, "pacs.002");
     assert_eq!(
         runtime
             .apply_lifecycle_update(
-                lifecycle_id,
-                original_id,
+                &originator_message(lifecycle_id),
+                &originator_message(original_id),
                 "pacs.002",
                 Some("RJCT"),
                 Some("AC04"),
@@ -8487,7 +8519,9 @@ fn queued_lifecycle_rejection_keeps_transaction_identity_and_blocks_retry() {
             .expect("lifecycle rejection applies"),
         "marked_rejected"
     );
-    let status = runtime.message_status(original_id).expect("status");
+    let status = runtime
+        .message_status(&originator_message(original_id))
+        .expect("status");
     assert_eq!(status.status_label(), "Rejected");
     assert_eq!(
         status.transaction_hash(),
@@ -8497,16 +8531,17 @@ fn queued_lifecycle_rejection_keeps_transaction_identity_and_blocks_retry() {
         runtime
             .tx_hash_index
             .get("tx-queued-lifecycle-rejection")
-            .as_deref()
-            .map(String::as_str),
-        Some(original_id)
+            .map(|entry| entry.value().clone()),
+        Some(originator_message(original_id))
     );
     assert!(
         !runtime.check_and_record_inbound(original_id, &(original)),
         "an already-queued transaction must not become retryable from lifecycle status alone"
     );
     assert!(runtime.mark_transaction_applied("tx-queued-lifecycle-rejection", SystemTime::now()));
-    let settled = runtime.message_status(original_id).expect("settled status");
+    let settled = runtime
+        .message_status(&originator_message(original_id))
+        .expect("settled status");
     assert_eq!(settled.status_label(), "Accepted");
     assert_eq!(settled.pacs002_code(), "ACSC");
 }
@@ -8519,7 +8554,7 @@ fn candidate_execution_events_do_not_terminalize_queued_iso_payment() {
     assert!(
         runtime.check_and_record_inbound(message_id, &(inbound_metadata(message_id, "pacs.008")))
     );
-    runtime.mark_accepted(message_id, &hash_text);
+    runtime.mark_accepted(&originator_message(message_id), &hash_text);
 
     let approved = iroha_data_model::events::pipeline::TransactionEvent {
         hash,
@@ -8541,7 +8576,9 @@ fn candidate_execution_events_do_not_terminalize_queued_iso_payment() {
     crate::process_iso_bridge_transaction_event(&runtime, &rejected)
         .expect("candidate rejection is only a hint");
     assert!(runtime.has_queued_transaction_hash(&hash_text));
-    let status = runtime.message_status(message_id).expect("status");
+    let status = runtime
+        .message_status(&originator_message(message_id))
+        .expect("status");
     assert_eq!(status.status_label(), "Accepted");
     assert!(status.settled_at().is_none());
 }
@@ -8554,15 +8591,20 @@ fn pacs004_return_update_preserves_original_before_and_after_settlement() {
     record_lifecycle(&runtime, lifecycle_id, "pacs.004");
     for settled in [false, true] {
         if settled {
-            assert!(runtime.mark_settled(original_id, SystemTime::now()));
+            assert!(runtime.mark_settled(&originator_message(original_id), SystemTime::now()));
         }
-        let before =
-            persisted_record_value(original_id, &runtime.records.get(original_id).unwrap());
+        let before = persisted_record_value(
+            &originator_message(original_id),
+            &runtime
+                .records
+                .get(&originator_message(original_id))
+                .unwrap(),
+        );
         assert_eq!(
             runtime
                 .apply_lifecycle_update(
-                    lifecycle_id,
-                    original_id,
+                    &counterparty_message(lifecycle_id),
+                    &originator_message(original_id),
                     "pacs.004",
                     None,
                     Some("AC04"),
@@ -8572,12 +8614,18 @@ fn pacs004_return_update_preserves_original_before_and_after_settlement() {
             "recorded_return"
         );
         assert_eq!(
-            persisted_record_value(original_id, &runtime.records.get(original_id).unwrap()),
+            persisted_record_value(
+                &originator_message(original_id),
+                &runtime
+                    .records
+                    .get(&originator_message(original_id))
+                    .unwrap()
+            ),
             before
         );
         assert_eq!(
             runtime
-                .message_status(original_id)
+                .message_status(&originator_message(original_id))
                 .unwrap()
                 .transaction_hash(),
             Some(hash.as_str())
@@ -8625,14 +8673,18 @@ fn retry_replacement_rejects_conflicting_uetr() {
     );
     assert!(runtime.check_and_record_inbound("msg-1", &(first)));
     assert!(runtime.check_and_record_inbound("msg-2", &(second)));
-    runtime.mark_rejected("msg-1", Some("retry allowed".to_owned()), Some("ED05"));
+    runtime.mark_rejected(
+        &originator_message("msg-1"),
+        Some("retry allowed".to_owned()),
+        Some("ED05"),
+    );
     assert!(!runtime.check_and_record_inbound("msg-1", &(conflicting_retry)));
     assert_eq!(
         runtime
             .uetr_index
             .get(&normalise_uetr("123e4567-e89b-12d3-a456-426614174001"))
             .map(|entry| entry.clone()),
-        Some("msg-2".to_owned())
+        Some(originator_message("msg-2"))
     );
 }
 #[test]
@@ -8664,14 +8716,18 @@ fn retry_replacement_rejects_conflicting_business_message_id() {
     );
     assert!(runtime.check_and_record_inbound("msg-1", &(first)));
     assert!(runtime.check_and_record_inbound("msg-2", &(second)));
-    runtime.mark_rejected("msg-1", Some("retry allowed".to_owned()), Some("ED05"));
+    runtime.mark_rejected(
+        &originator_message("msg-1"),
+        Some("retry allowed".to_owned()),
+        Some("ED05"),
+    );
     assert!(!runtime.check_and_record_inbound("msg-1", &(conflicting_retry)));
     assert_eq!(
         runtime
             .business_message_id_index
-            .get(&normalise_business_message_id("biz-2").expect("non-empty business id"))
+            .get(&originator_business_id("biz-2"))
             .map(|entry| entry.clone()),
-        Some("msg-2".to_owned())
+        Some(originator_message("msg-2"))
     );
 }
 #[test]
@@ -8693,20 +8749,20 @@ fn durable_store_reloads_message_status() {
         );
         assert!(runtime.check_and_record_inbound("persisted-msg", &(metadata)));
         runtime.update_message_context(
-            "persisted-msg",
+            &originator_message("persisted-msg"),
             IsoMessageContext {
                 settlement_amount: Some("99.50".to_owned()),
                 settlement_currency: Some("USD".to_owned()),
                 ..IsoMessageContext::default()
             },
         );
-        runtime.mark_accepted("persisted-msg", "tx-persisted");
+        runtime.mark_accepted(&originator_message("persisted-msg"), "tx-persisted");
     }
     let reloaded = Iso20022BridgeRuntime::from_config(&config)
         .expect("cfg")
         .expect("enabled");
     let status = reloaded
-        .message_status("persisted-msg")
+        .message_status(&originator_message("persisted-msg"))
         .expect("reloaded status");
     assert_eq!(status.status_label(), "Accepted");
     assert_eq!(status.transaction_hash(), Some("tx-persisted"));
@@ -8716,7 +8772,7 @@ fn durable_store_reloads_message_status() {
     let persisted_path = store
         .path()
         .join("messages")
-        .join(message_filename("persisted-msg"));
+        .join(message_filename(&originator_message("persisted-msg")));
     let persisted = fs::read_to_string(persisted_path).expect("persisted JSON");
     let persisted_value =
         norito::json::from_json::<JsonValue>(&persisted).expect("persisted JSON parses");
@@ -8768,23 +8824,24 @@ fn status_transition_is_not_published_when_candidate_persistence_fails() {
     fs::rename(&messages_dir, &backup_dir).expect("move valid message store aside");
     fs::write(&messages_dir, b"block candidate persistence").expect("write directory blocker");
 
-    let returned = runtime.mark_accepted("atomic-status", "tx-must-not-publish");
+    let returned =
+        runtime.mark_accepted(&originator_message("atomic-status"), "tx-must-not-publish");
     assert_eq!(returned.status_label(), "Pending");
     let retained = runtime
-        .message_status("atomic-status")
+        .message_status(&originator_message("atomic-status"))
         .expect("original pending record retained");
     assert_eq!(retained.status_label(), "Pending");
     assert_eq!(retained.transaction_hash(), None);
     assert!(!runtime.tx_hash_index.contains_key("tx-must-not-publish"));
     let lifecycle_error = runtime
-        .try_transition_existing("atomic-status", |record| {
+        .try_transition_existing(&originator_message("atomic-status"), |record| {
             record.detail = Some("must not publish".to_owned());
         })
         .expect_err("lifecycle candidate persistence must fail");
     assert_eq!(lifecycle_error, IsoStatusHistoryLimitError::Persistence);
     assert_eq!(
         runtime
-            .message_status("atomic-status")
+            .message_status(&originator_message("atomic-status"))
             .expect("original record still retained")
             .detail(),
         None
@@ -8792,8 +8849,10 @@ fn status_transition_is_not_published_when_candidate_persistence_fails() {
 
     fs::remove_file(&messages_dir).expect("remove directory blocker");
     fs::rename(&backup_dir, &messages_dir).expect("restore valid message store");
-    let persisted = fs::read_to_string(messages_dir.join(message_filename("atomic-status")))
-        .expect("read original persisted record");
+    let persisted = fs::read_to_string(
+        messages_dir.join(message_filename(&originator_message("atomic-status"))),
+    )
+    .expect("read original persisted record");
     let value = norito::json::from_json::<JsonValue>(&persisted).expect("parse persisted record");
     let (_, record) = persisted_record_from_value(&value).expect("valid persisted record");
     assert_eq!(record.state, IsoMessageState::Pending);
@@ -8810,7 +8869,7 @@ fn lifecycle_apply_classifies_unavailable_journal_as_retryable() {
     let original_id = "journal-unavailable-original";
     let lifecycle_id = "journal-unavailable-status";
     record_original(&runtime, original_id, "pacs.008");
-    runtime.mark_accepted(original_id, "tx-journal-unavailable");
+    runtime.mark_accepted(&originator_message(original_id), "tx-journal-unavailable");
     record_lifecycle(&runtime, lifecycle_id, "pacs.002");
     let lifecycle = parse_message(
         "pacs.002",
@@ -8821,7 +8880,7 @@ fn lifecycle_apply_classifies_unavailable_journal_as_retryable() {
         .compatibility_lifecycle_authorization("pacs.002", &lifecycle)
         .expect("bind original record");
     let original_code = runtime
-        .message_status(original_id)
+        .message_status(&originator_message(original_id))
         .expect("original status")
         .pacs002_code()
         .to_owned();
@@ -8834,7 +8893,7 @@ fn lifecycle_apply_classifies_unavailable_journal_as_retryable() {
 
     let error = runtime
         .apply_inbound_lifecycle_message_with_evidence(
-            lifecycle_id,
+            &originator_message(lifecycle_id),
             "pacs.002",
             &lifecycle,
             &authorization,
@@ -8847,14 +8906,14 @@ fn lifecycle_apply_classifies_unavailable_journal_as_retryable() {
     ));
     assert_eq!(
         runtime
-            .message_status(original_id)
+            .message_status(&originator_message(original_id))
             .expect("original remains unchanged")
             .pacs002_code(),
         original_code
     );
     assert_eq!(
         runtime
-            .message_status(lifecycle_id)
+            .message_status(&originator_message(lifecycle_id))
             .expect("admitted lifecycle record remains pending")
             .status_label(),
         "Pending"
@@ -8871,7 +8930,7 @@ fn committed_lifecycle_journal_recovers_both_records_after_materialization_outag
     let original_id = "journal-outage-original";
     let lifecycle_id = "journal-outage-status";
     record_original(&runtime, original_id, "pacs.008");
-    runtime.mark_accepted(original_id, "tx-journal-outage");
+    runtime.mark_accepted(&originator_message(original_id), "tx-journal-outage");
     record_lifecycle(&runtime, lifecycle_id, "pacs.002");
     let lifecycle = parse_message(
         "pacs.002",
@@ -8884,13 +8943,17 @@ fn committed_lifecycle_journal_recovers_both_records_after_materialization_outag
     fs::rename(&messages_dir, &backup_dir).expect("move message store aside");
     fs::write(&messages_dir, b"block lifecycle materialization").expect("write blocker");
     let (outcome, lifecycle_status) = runtime
-        .apply_inbound_lifecycle_message_with_status(lifecycle_id, "pacs.002", &lifecycle)
+        .apply_inbound_lifecycle_message_with_status(
+            &originator_message(lifecycle_id),
+            "pacs.002",
+            &lifecycle,
+        )
         .expect("the durable journal is the lifecycle commit point");
     assert_eq!(outcome.action(), "marked_pending");
     assert_eq!(lifecycle_status.status_label(), "Accepted");
     assert_eq!(
         runtime
-            .message_status(original_id)
+            .message_status(&originator_message(original_id))
             .expect("journaled original after-image is visible")
             .pacs002_code(),
         "PDNG"
@@ -8899,7 +8962,7 @@ fn committed_lifecycle_journal_recovers_both_records_after_materialization_outag
     assert!(lifecycle_journal_path(store.path()).is_file());
     assert!(
         !runtime.mark_rejected(
-            lifecycle_id,
+            &originator_message(lifecycle_id),
             Some("must not overwrite a committed journal".to_owned()),
             None,
         ),
@@ -8917,14 +8980,14 @@ fn committed_lifecycle_journal_recovers_both_records_after_materialization_outag
     assert!(!lifecycle_journal_path(store.path()).exists());
     assert_eq!(
         reloaded
-            .message_status(original_id)
+            .message_status(&originator_message(original_id))
             .expect("original recovered")
             .pacs002_code(),
         "PDNG"
     );
     assert_eq!(
         reloaded
-            .message_status(lifecycle_id)
+            .message_status(&originator_message(lifecycle_id))
             .expect("lifecycle recovered")
             .status_label(),
         "Accepted"
@@ -8941,11 +9004,14 @@ fn lifecycle_journal_recovers_second_record_after_partial_roll_forward() {
     let original_id = "journal-partial-original";
     let lifecycle_id = "journal-partial-status";
     record_original(&runtime, original_id, "pacs.008");
-    runtime.mark_accepted(original_id, "tx-journal-partial");
+    runtime.mark_accepted(&originator_message(original_id), "tx-journal-partial");
     record_lifecycle(&runtime, lifecycle_id, "pacs.002");
     let (_, original) = runtime
         .prepare_lifecycle_update(
-            (lifecycle_id, original_id),
+            (
+                &originator_message(lifecycle_id),
+                &originator_message(original_id),
+            ),
             "pacs.002",
             Some("PDNG"),
             None,
@@ -8956,7 +9022,7 @@ fn lifecycle_journal_recovers_second_record_after_partial_roll_forward() {
     let original = original.expect("status transition mutates original");
     let lifecycle = runtime
         .prepare_lifecycle_record(
-            lifecycle_id,
+            &originator_message(lifecycle_id),
             None,
             Some("recorded test lifecycle".to_owned()),
         )
@@ -8980,11 +9046,11 @@ fn lifecycle_journal_recovers_second_record_after_partial_roll_forward() {
     let original_path = store
         .path()
         .join("messages")
-        .join(message_filename(original_id));
+        .join(message_filename(&originator_message(original_id)));
     let tombstone_path = store
         .path()
         .join(ISO_PERSISTED_REPLAY_TOMBSTONE_DIR)
-        .join(message_filename(original_id));
+        .join(message_filename(&originator_message(original_id)));
     for path in [&original_path, &tombstone_path] {
         let written = fs::read_to_string(path).expect("read ISO identity");
         let value = norito::json::from_json::<JsonValue>(&written).expect("decode identity");
@@ -9003,7 +9069,8 @@ fn lifecycle_journal_recovers_second_record_after_partial_roll_forward() {
         .materialize_lifecycle_journal_mutation(original_mutation, true)
         .expect("idempotent replay");
     assert_eq!(
-        runtime.durable_store_usage.lock().message_bytes[original_id],
+        runtime.durable_store_usage.lock().message_bytes
+            [&message_filename(&originator_message(original_id))],
         indented.len() as u64,
     );
     assert_eq!(
@@ -9022,7 +9089,9 @@ fn lifecycle_journal_recovers_second_record_after_partial_roll_forward() {
         .len() as u64;
     let max_bytes = {
         let mut usage = runtime.durable_store_usage.lock();
-        let expected = usage.bytes - usage.message_bytes[lifecycle_id] + new_size;
+        let expected = usage.bytes
+            - usage.message_bytes[&message_filename(&originator_message(lifecycle_id))]
+            + new_size;
         std::mem::replace(&mut usage.max_bytes, expected - 1)
     };
     assert!(!runtime.preflight_lifecycle_journal(&unchanged));
@@ -9039,14 +9108,14 @@ fn lifecycle_journal_recovers_second_record_after_partial_roll_forward() {
         .expect("enabled");
     assert_eq!(
         reloaded
-            .message_status(original_id)
+            .message_status(&originator_message(original_id))
             .expect("original recovered")
             .pacs002_code(),
         "PDNG"
     );
     assert_eq!(
         reloaded
-            .message_status(lifecycle_id)
+            .message_status(&originator_message(lifecycle_id))
             .expect("lifecycle recovered")
             .status_label(),
         "Accepted"
@@ -9068,7 +9137,8 @@ fn compact_audit_entry_matches_the_exact_record_digest_and_file_size_boundary() 
     let mut record = IsoMessageRecordV2::pending(Instant::now());
     let message_id = "audit-compact";
     record.detail = Some("quoted \"Δ\"\n".to_owned());
-    let encoded = persisted_record_json(message_id, &record).expect("encode message");
+    let encoded =
+        persisted_record_json(&originator_message(message_id), &record).expect("encode message");
     let cap = usize::try_from(ISO_PERSISTED_RECORD_MAX_BYTES).unwrap();
     record
         .detail
@@ -9076,10 +9146,12 @@ fn compact_audit_entry_matches_the_exact_record_digest_and_file_size_boundary() 
         .unwrap()
         .push_str(&"x".repeat(cap - encoded.len()));
 
-    let encoded = persisted_record_json(message_id, &record).expect("encode exact-bound message");
+    let encoded = persisted_record_json(&originator_message(message_id), &record)
+        .expect("encode exact-bound message");
     assert_eq!(encoded.len(), cap);
     let value = norito::json::from_json::<JsonValue>(&encoded).expect("decode message");
-    let entry = persisted_audit_index_entry_value(message_id, &record).expect("exact bound fits");
+    let entry = persisted_audit_index_entry_value(&originator_message(message_id), &record)
+        .expect("exact bound fits");
     assert_eq!(
         persisted_record_sha256(&entry).expect("audit entry digest"),
         persisted_record_sha256(&value).expect("stored record digest")
@@ -9087,10 +9159,12 @@ fn compact_audit_entry_matches_the_exact_record_digest_and_file_size_boundary() 
 
     record.detail.as_mut().unwrap().push('x');
     assert_eq!(
-        persisted_record_json(message_id, &record).unwrap().len(),
+        persisted_record_json(&originator_message(message_id), &record)
+            .unwrap()
+            .len(),
         cap + 1
     );
-    assert!(persisted_audit_index_entry_value(message_id, &record).is_none());
+    assert!(persisted_audit_index_entry_value(&originator_message(message_id), &record).is_none());
 }
 #[test]
 fn context_update_preserves_previous_record_when_candidate_exceeds_byte_cap() {
@@ -9104,13 +9178,13 @@ fn context_update_preserves_previous_record_when_candidate_exceeds_byte_cap() {
     let path = store
         .path()
         .join("messages")
-        .join(message_filename("oversized-candidate"));
+        .join(message_filename(&originator_message("oversized-candidate")));
     let before = fs::read(&path).expect("read original record");
     let oversized = "x".repeat(
         usize::try_from(ISO_PERSISTED_RECORD_MAX_BYTES).expect("record cap fits usize") + 1,
     );
     assert!(!runtime.update_message_context(
-        "oversized-candidate",
+        &originator_message("oversized-candidate"),
         IsoMessageContext {
             settlement_amount: Some(oversized),
             ..IsoMessageContext::default()
@@ -9118,7 +9192,7 @@ fn context_update_preserves_previous_record_when_candidate_exceeds_byte_cap() {
     ));
     assert_eq!(
         runtime
-            .message_status("oversized-candidate")
+            .message_status(&originator_message("oversized-candidate"))
             .expect("original record retained")
             .settlement_amount(),
         None
@@ -9187,7 +9261,7 @@ fn rewrite_persisted_tombstone(
     let path = store
         .path()
         .join(ISO_PERSISTED_REPLAY_TOMBSTONE_DIR)
-        .join(message_filename(message_id));
+        .join(message_filename(&originator_message(message_id)));
     let text = fs::read_to_string(&path).expect("persisted tombstone");
     let mut value = norito::json::from_json::<JsonValue>(&text).expect("tombstone JSON");
     {
@@ -9303,7 +9377,7 @@ fn startup_removes_exact_bounded_writer_crash_temps() {
         let store = TempDir::new().expect("tempdir");
         let owned_dir = store.path().join(directory);
         fs::create_dir_all(&owned_dir).expect("create owned store directory");
-        let target = message_filename("crashed-writer");
+        let target = message_filename(&originator_message("crashed-writer"));
         let temp_path = owned_dir.join(iso_record_temp_filename(&target, 42, 7));
         fs::write(&temp_path, [0xff, 0xfe, 0xfd]).expect("write partial crash temp");
         let mut config = sample_config();
@@ -9328,7 +9402,7 @@ fn startup_writer_temp_cleanup_is_budgeted_before_unlink() {
         let store = TempDir::new().expect("tempdir");
         let owned_dir = store.path().join("messages");
         fs::create_dir_all(&owned_dir).expect("create messages directory");
-        let target = message_filename("budgeted-crash-temp");
+        let target = message_filename(&originator_message("budgeted-crash-temp"));
         let temp_path = owned_dir.join(iso_record_temp_filename(&target, 42, 7));
         fs::write(&temp_path, b"x").expect("write crash temp");
         let entry = fs::read_dir(&owned_dir)
@@ -9450,11 +9524,15 @@ fn runtime_refuses_writes_beyond_the_restart_byte_budget() {
     runtime.durable_store_usage.lock().max_bytes = 1;
 
     assert!(!runtime.check_and_record_message("runtime-byte-budget"));
-    assert!(!runtime.records.contains_key("runtime-byte-budget"));
+    assert!(
+        !runtime
+            .records
+            .contains_key(&originator_message("runtime-byte-budget"))
+    );
     assert!(
         !runtime
             .replay_tombstones
-            .contains_key("runtime-byte-budget")
+            .contains_key(&originator_message("runtime-byte-budget"))
     );
     let usage = runtime.durable_store_usage.lock();
     assert_eq!(usage.bytes, 0);
@@ -9464,7 +9542,7 @@ fn runtime_refuses_writes_beyond_the_restart_byte_budget() {
 #[test]
 fn startup_rejects_unexpected_entries_in_owned_record_directories() {
     for directory in ["messages", ISO_PERSISTED_REPLAY_TOMBSTONE_DIR] {
-        let target = message_filename("writer-temp-lookalike");
+        let target = message_filename(&originator_message("writer-temp-lookalike"));
         for unexpected_name in [
             "unexpected.tmp".to_owned(),
             format!(".{target}.01.0.tmp"),
@@ -9498,7 +9576,7 @@ fn startup_rejects_symlinked_writer_temps_without_touching_the_target() {
         fs::create_dir_all(&owned_dir).expect("create owned store directory");
         let target_path = store.path().join("outside-writer-temp-target");
         fs::write(&target_path, b"must survive").expect("write symlink target");
-        let target = message_filename("symlinked-writer-temp");
+        let target = message_filename(&originator_message("symlinked-writer-temp"));
         let temp_path = owned_dir.join(iso_record_temp_filename(&target, 42, 7));
         std::os::unix::fs::symlink(&target_path, &temp_path).expect("symlink writer temp");
         let mut config = sample_config();
@@ -9527,13 +9605,13 @@ fn durable_unlink_keeps_accounting_when_directory_sync_fails() {
     let message_id = "directory-sync-failure";
     assert!(runtime.check_and_record_message(message_id));
     let messages_dir = store.path().join("messages");
-    let path = messages_dir.join(message_filename(message_id));
+    let path = messages_dir.join(message_filename(&originator_message(message_id)));
     let before_bytes = runtime.durable_store_usage.lock().bytes;
     let sync_called = std::cell::Cell::new(false);
 
     assert!(!runtime.remove_durable_identity_file_with_directory_sync(
         IsoDurableRecordKind::Message,
-        message_id,
+        &originator_message(message_id),
         &path,
         |parent| {
             sync_called.set(true);
@@ -9545,18 +9623,24 @@ fn durable_unlink_keeps_accounting_when_directory_sync_fails() {
     assert!(sync_called.get());
     assert!(!path.exists(), "unlink itself succeeded");
     assert!(
-        runtime.records.contains_key(message_id),
+        runtime
+            .records
+            .contains_key(&originator_message(message_id)),
         "the in-memory identity remains authoritative while durability is uncertain"
     );
     {
         let usage = runtime.durable_store_usage.lock();
         assert_eq!(usage.bytes, before_bytes);
-        assert!(usage.message_bytes.contains_key(message_id));
+        assert!(
+            usage
+                .message_bytes
+                .contains_key(&message_filename(&originator_message(message_id)))
+        );
     }
     let retry_sync_called = std::cell::Cell::new(false);
     assert!(runtime.remove_durable_identity_file_with_directory_sync(
         IsoDurableRecordKind::Message,
-        message_id,
+        &originator_message(message_id),
         &path,
         |parent| {
             retry_sync_called.set(true);
@@ -9569,7 +9653,11 @@ fn durable_unlink_keeps_accounting_when_directory_sync_fails() {
         "an already absent name still requires a durable directory sync"
     );
     let usage = runtime.durable_store_usage.lock();
-    assert!(!usage.message_bytes.contains_key(message_id));
+    assert!(
+        !usage
+            .message_bytes
+            .contains_key(&message_filename(&originator_message(message_id)))
+    );
     assert!(usage.bytes < before_bytes);
 }
 #[test]
@@ -9742,8 +9830,8 @@ fn lowering_store_capacity_preserves_every_unexpired_replay_identity() {
                     false,
                 )),
             ));
-            runtime.mark_accepted(message_id, &format!("tx-{message_id}"));
-            runtime.mark_settled(message_id, SystemTime::now());
+            runtime.mark_accepted(&originator_message(message_id), &format!("tx-{message_id}"));
+            runtime.mark_settled(&originator_message(message_id), SystemTime::now());
         }
     }
     // A record rename can commit immediately before the derived audit index is
@@ -9757,7 +9845,7 @@ fn lowering_store_capacity_preserves_every_unexpired_replay_identity() {
         let path = store
             .path()
             .join("messages")
-            .join(message_filename(message_id));
+            .join(message_filename(&originator_message(message_id)));
         rewrite_persisted_record(&path, |obj| {
             obj.insert("updated_at_ms".to_owned(), JsonValue::from(updated_at_ms));
         });
@@ -9770,16 +9858,32 @@ fn lowering_store_capacity_preserves_every_unexpired_replay_identity() {
     assert_eq!(reloaded.tx_hash_index.len(), 4);
     assert_eq!(reloaded.payload_hash_index.len(), 4);
     assert_eq!(reloaded.business_message_id_index.len(), 4);
-    assert!(reloaded.message_status("old").is_some());
-    assert!(reloaded.message_status("middle").is_some());
-    assert!(reloaded.message_status("tie-a").is_some());
-    assert!(reloaded.message_status("tie-z").is_some());
+    assert!(
+        reloaded
+            .message_status(&originator_message("old"))
+            .is_some()
+    );
+    assert!(
+        reloaded
+            .message_status(&originator_message("middle"))
+            .is_some()
+    );
+    assert!(
+        reloaded
+            .message_status(&originator_message("tie-a"))
+            .is_some()
+    );
+    assert!(
+        reloaded
+            .message_status(&originator_message("tie-z"))
+            .is_some()
+    );
     for protected in ["old", "middle", "tie-a", "tie-z"] {
         assert!(
             store
                 .path()
                 .join("messages")
-                .join(message_filename(protected))
+                .join(message_filename(&originator_message(protected)))
                 .exists()
         );
     }
@@ -9817,12 +9921,12 @@ fn assert_digest_correct_record_mutation_is_rejected(
                 false,
             )),
         ));
-        runtime.mark_accepted(message_id, &format!("tx-{message_id}"));
+        runtime.mark_accepted(&originator_message(message_id), &format!("tx-{message_id}"));
     }
     let path = store
         .path()
         .join("messages")
-        .join(message_filename(message_id));
+        .join(message_filename(&originator_message(message_id)));
     rewrite_persisted_record(&path, mutate);
     let error = runtime_config_error(
         &config,
@@ -9865,7 +9969,7 @@ fn assert_digest_correct_audit_mutation_is_rejected(
     assert!(
         error
             .to_string()
-            .contains("is invalid or corrupt for schema V3"),
+            .contains("is invalid or corrupt for schema V4"),
         "unexpected hard-cut error for {case}: {error:?}"
     );
 }
@@ -9899,7 +10003,7 @@ fn durable_store_retention_is_independent_from_dedupe_ttl() {
             false,
         )),
     ));
-    runtime.mark_accepted("ttl-kept-a", "tx-ttl-kept-a");
+    runtime.mark_accepted(&originator_message("ttl-kept-a"), "tx-ttl-kept-a");
     std::thread::sleep(Duration::from_millis(1));
     assert!(runtime.check_and_record_inbound(
         "ttl-kept-b",
@@ -9912,8 +10016,16 @@ fn durable_store_retention_is_independent_from_dedupe_ttl() {
             false,
         )),
     ));
-    assert!(runtime.message_status("ttl-kept-a").is_some());
-    assert!(runtime.message_status("ttl-kept-b").is_some());
+    assert!(
+        runtime
+            .message_status(&originator_message("ttl-kept-a"))
+            .is_some()
+    );
+    assert!(
+        runtime
+            .message_status(&originator_message("ttl-kept-b"))
+            .is_some()
+    );
     let index_value = read_audit_index(&store);
     assert_eq!(
         index_value
@@ -9943,8 +10055,8 @@ fn durable_store_never_evicts_an_unexpired_identity_for_capacity() {
             false,
         )),
     ));
-    runtime.mark_accepted("compact-old", "tx-compact-old");
-    runtime.mark_settled("compact-old", SystemTime::now());
+    runtime.mark_accepted(&originator_message("compact-old"), "tx-compact-old");
+    runtime.mark_settled(&originator_message("compact-old"), SystemTime::now());
     std::thread::sleep(Duration::from_millis(1));
     assert!(!runtime.check_and_record_inbound(
         "compact-new",
@@ -9957,19 +10069,27 @@ fn durable_store_never_evicts_an_unexpired_identity_for_capacity() {
             false,
         )),
     ));
-    assert!(runtime.message_status("compact-old").is_some());
-    assert!(runtime.message_status("compact-new").is_none());
+    assert!(
+        runtime
+            .message_status(&originator_message("compact-old"))
+            .is_some()
+    );
+    assert!(
+        runtime
+            .message_status(&originator_message("compact-new"))
+            .is_none()
+    );
     assert!(
         runtime
             .business_message_id_index
-            .get(&normalise_business_message_id("compact-old-biz").expect("business id"))
+            .get(&originator_business_id("compact-old-biz"))
             .is_some()
     );
     assert!(
         store
             .path()
             .join("messages")
-            .join(message_filename("compact-old"))
+            .join(message_filename(&originator_message("compact-old")))
             .exists()
     );
     let index_value = read_audit_index(&store);
@@ -10011,25 +10131,36 @@ fn durable_store_compacts_records_older_than_retention_window() {
             false,
         )),
     ));
-    runtime.mark_accepted("age-expired", "tx-age-expired");
-    runtime.mark_settled("age-expired", SystemTime::now());
+    runtime.mark_accepted(&originator_message("age-expired"), "tx-age-expired");
+    runtime.mark_settled(&originator_message("age-expired"), SystemTime::now());
     {
-        let mut record = runtime.records.get_mut("age-expired").expect("record");
+        let mut record = runtime
+            .records
+            .get_mut(&originator_message("age-expired"))
+            .expect("record");
         record.updated_at = SystemTime::UNIX_EPOCH;
     }
-    runtime.persist_message("age-expired");
-    assert!(runtime.message_status("age-expired").is_none());
-    assert!(runtime.replay_tombstones.contains_key("age-expired"));
+    runtime.persist_message(&originator_message("age-expired"));
+    assert!(
+        runtime
+            .message_status(&originator_message("age-expired"))
+            .is_none()
+    );
+    assert!(
+        runtime
+            .replay_tombstones
+            .contains_key(&originator_message("age-expired"))
+    );
     assert!(
         runtime
             .business_message_id_index
-            .contains_key(&normalise_business_message_id("age-expired-biz").expect("business id"))
+            .contains_key(&originator_business_id("age-expired-biz"))
     );
     assert!(
         !store
             .path()
             .join("messages")
-            .join(message_filename("age-expired"))
+            .join(message_filename(&originator_message("age-expired")))
             .exists()
     );
     let index_value = read_audit_index(&store);
@@ -10063,7 +10194,7 @@ fn durable_store_writes_tamper_evident_audit_index() {
                 false,
             )),
         ));
-        runtime.mark_accepted(message_id, tx_hash);
+        runtime.mark_accepted(&originator_message(message_id), tx_hash);
     }
     let index_value = read_audit_index(&store);
     let index_obj = index_value.as_object().expect("audit index object");
@@ -10150,7 +10281,10 @@ fn durable_store_exports_external_audit_notary_spool() {
             false,
         )),
     ));
-    runtime.mark_accepted("external-audit-msg", "tx-external-audit");
+    runtime.mark_accepted(
+        &originator_message("external-audit-msg"),
+        "tx-external-audit",
+    );
     let local = read_audit_index(&store);
     let external = read_external_audit_index(&export);
     assert_eq!(external, local);
@@ -10251,7 +10385,7 @@ fn durable_store_exports_audit_index_matching_persisted_manifest() {
             false,
         )),
     ));
-    runtime.mark_accepted("audit-export", "tx-export");
+    runtime.mark_accepted(&originator_message("audit-export"), "tx-export");
     let exported = runtime.audit_index();
     let persisted = read_audit_index(&store);
     assert_eq!(exported, persisted);
@@ -10300,13 +10434,13 @@ fn durable_store_audit_index_stops_startup_on_tampered_record() {
                     false,
                 )),
             ));
-            runtime.mark_accepted(message_id, tx_hash);
+            runtime.mark_accepted(&originator_message(message_id), tx_hash);
         }
     }
     let tampered_path = store
         .path()
         .join("messages")
-        .join(message_filename("audit-tampered"));
+        .join(message_filename(&originator_message("audit-tampered")));
     let original = fs::read_to_string(&tampered_path).expect("persisted JSON");
     assert!(original.contains("tx-tampered"));
     fs::write(&tampered_path, original.replace("tx-tampered", "tx-forged")).expect("tamper record");
@@ -10338,12 +10472,12 @@ fn durable_store_rejects_tampered_record_body() {
                 false,
             )),
         ));
-        runtime.mark_accepted("tamper-msg", "tx-original");
+        runtime.mark_accepted(&originator_message("tamper-msg"), "tx-original");
     }
     let path = store
         .path()
         .join("messages")
-        .join(message_filename("tamper-msg"));
+        .join(message_filename(&originator_message("tamper-msg")));
     let original = fs::read_to_string(&path).expect("persisted JSON");
     assert!(original.contains("tx-original"));
     let tampered = original.replace("tx-original", "tx-forged");
@@ -10391,7 +10525,7 @@ fn durable_store_rejects_missing_record_digest() {
     let path = store
         .path()
         .join("messages")
-        .join(message_filename("missing-digest-msg"));
+        .join(message_filename(&originator_message("missing-digest-msg")));
     let text = fs::read_to_string(&path).expect("persisted JSON");
     let mut value = norito::json::from_json::<JsonValue>(&text).expect("persisted JSON parses");
     let obj = value.as_object_mut().expect("persisted object");
@@ -10433,7 +10567,7 @@ fn durable_store_rejects_malformed_record_digest() {
     let path = store
         .path()
         .join("messages")
-        .join(message_filename("bad-digest-msg"));
+        .join(message_filename(&originator_message("bad-digest-msg")));
     let text = fs::read_to_string(&path).expect("persisted JSON");
     let mut value = norito::json::from_json::<JsonValue>(&text).expect("persisted JSON parses");
     let obj = value.as_object_mut().expect("persisted object");
@@ -10620,11 +10754,13 @@ fn durable_store_rejects_digest_correct_message_id_filename_drift() {
                 false,
             )),
         ));
-        runtime.mark_accepted("filename-drift", "tx-filename-drift");
+        runtime.mark_accepted(&originator_message("filename-drift"), "tx-filename-drift");
     }
     let messages_dir = store.path().join("messages");
-    let expected_path = messages_dir.join(message_filename("filename-drift"));
-    let drifted_path = messages_dir.join(message_filename("filename-drift-forged"));
+    let expected_path = messages_dir.join(message_filename(&originator_message("filename-drift")));
+    let drifted_path = messages_dir.join(message_filename(&originator_message(
+        "filename-drift-forged",
+    )));
     fs::rename(&expected_path, &drifted_path).expect("rename persisted record");
     let error = runtime_config_error(&config, "drifted ISO record filenames must stop startup");
     assert!(
@@ -10655,10 +10791,14 @@ fn durable_store_rejects_symlinked_record_on_reload() {
                 false,
             )),
         ));
-        runtime.mark_accepted("symlinked-record", "tx-symlinked-record");
+        runtime.mark_accepted(
+            &originator_message("symlinked-record"),
+            "tx-symlinked-record",
+        );
     }
     let messages_dir = store.path().join("messages");
-    let expected_path = messages_dir.join(message_filename("symlinked-record"));
+    let expected_path =
+        messages_dir.join(message_filename(&originator_message("symlinked-record")));
     let target_path = store.path().join("symlink-target.json");
     fs::rename(&expected_path, &target_path).expect("move persisted record");
     std::os::unix::fs::symlink(&target_path, &expected_path).expect("symlink persisted record");
@@ -10689,7 +10829,10 @@ fn durable_store_rejects_symlinked_messages_dir_on_reload() {
                 false,
             )),
         ));
-        runtime.mark_accepted("symlinked-messages-dir", "tx-symlinked-messages-dir");
+        runtime.mark_accepted(
+            &originator_message("symlinked-messages-dir"),
+            "tx-symlinked-messages-dir",
+        );
     }
     let store = TempDir::new().expect("store tempdir");
     std::os::unix::fs::symlink(
@@ -10879,14 +11022,14 @@ fn durable_store_refuses_oversized_update_without_mutating_original_record() {
     let path = store
         .path()
         .join("messages")
-        .join(message_filename("oversized-persist"));
+        .join(message_filename(&originator_message("oversized-persist")));
     assert!(path.exists(), "initial persisted record missing");
     let original_bytes = fs::read(&path).expect("original persisted record");
     let original_index = read_audit_index(&store);
     let oversized_detail =
         "x".repeat(usize::try_from(ISO_PERSISTED_RECORD_MAX_BYTES).expect("cap fits") + 1);
     assert!(!runtime.update_message_context(
-        "oversized-persist",
+        &originator_message("oversized-persist"),
         IsoMessageContext {
             ledger_id: Some(oversized_detail),
             ..IsoMessageContext::default()
@@ -10898,12 +11041,16 @@ fn durable_store_refuses_oversized_update_without_mutating_original_record() {
     );
     assert!(
         runtime
-            .message_status("oversized-persist")
+            .message_status(&originator_message("oversized-persist"))
             .unwrap()
             .ledger_id()
             .is_none()
     );
-    assert!(runtime.message_status("oversized-persist").is_some());
+    assert!(
+        runtime
+            .message_status(&originator_message("oversized-persist"))
+            .is_some()
+    );
     let index_value = read_audit_index(&store);
     assert_eq!(index_value, original_index);
     let index_obj = index_value.as_object().expect("audit index object");
@@ -10917,7 +11064,7 @@ fn durable_store_refuses_oversized_update_without_mutating_original_record() {
         .expect("enabled");
     assert!(
         reloaded
-            .message_status("oversized-persist")
+            .message_status(&originator_message("oversized-persist"))
             .unwrap()
             .ledger_id()
             .is_none()
@@ -11485,26 +11632,36 @@ fn pacs009_rejects_unknown_bic() {
 fn rejected_message_identity_remains_reserved_until_dedupe_expiry() {
     let runtime = sample_runtime();
     assert!(runtime.check_and_record_message("m1"));
-    runtime.mark_rejected("m1", Some("missing mapping".to_string()), None);
+    runtime.mark_rejected(
+        &originator_message("m1"),
+        Some("missing mapping".to_string()),
+        None,
+    );
     assert!(!runtime.check_and_record_message("m1"));
 }
 #[test]
 fn status_transitions_are_recorded() {
     let runtime = sample_runtime();
     assert!(runtime.check_and_record_message("m2"));
-    let pending = runtime.message_status("m2").expect("status");
+    let pending = runtime
+        .message_status(&originator_message("m2"))
+        .expect("status");
     assert_eq!(pending.status_label(), "Pending");
     assert!(pending.ledger_id().is_none());
     assert_eq!(pending.pacs002_code(), "ACTC");
-    let accepted_update = runtime.mark_accepted("m2", "hash-1");
+    let accepted_update = runtime.mark_accepted(&originator_message("m2"), "hash-1");
     assert_eq!(accepted_update.status_label(), "Accepted");
     assert_eq!(accepted_update.transaction_hash(), Some("hash-1"));
-    let accepted = runtime.message_status("m2").expect("status");
+    let accepted = runtime
+        .message_status(&originator_message("m2"))
+        .expect("status");
     assert_eq!(accepted.status_label(), "Accepted");
     assert_eq!(accepted.pacs002_code(), "ACSP");
     assert_eq!(accepted.transaction_hash(), Some("hash-1"));
     runtime.mark_transaction_applied("hash-1", SystemTime::now());
-    let settled = runtime.message_status("m2").expect("status");
+    let settled = runtime
+        .message_status(&originator_message("m2"))
+        .expect("status");
     assert_eq!(settled.pacs002_code(), "ACSC");
 }
 #[test]
@@ -11515,8 +11672,12 @@ fn memory_only_runtime_refuses_transaction_binding_before_queue_admission() {
         .expect("cfg")
         .expect("enabled");
     assert!(runtime.check_and_record_message("queue-unknown"));
-    assert!(!runtime.bind_transaction_hash("queue-unknown", "tx-queue-unknown"));
-    let status = runtime.message_status("queue-unknown").expect("status");
+    assert!(
+        !runtime.bind_transaction_hash(&originator_message("queue-unknown"), "tx-queue-unknown")
+    );
+    let status = runtime
+        .message_status(&originator_message("queue-unknown"))
+        .expect("status");
     assert_eq!(status.status_label(), "Pending");
     assert_eq!(status.transaction_hash(), None);
     assert!(!runtime.tx_hash_index.contains_key("tx-queue-unknown"));
@@ -11563,14 +11724,17 @@ fn durable_prepared_transaction_survives_reload_and_pins_capacity() {
             .expect("cfg")
             .expect("enabled");
         assert!(runtime.check_and_record_message("durable-prepared"));
-        assert!(runtime.bind_transaction_hash("durable-prepared", "tx-durable-prepared"));
+        assert!(runtime.bind_transaction_hash(
+            &originator_message("durable-prepared"),
+            "tx-durable-prepared"
+        ));
         assert!(!runtime.check_and_record_message("capacity-must-fail-closed"));
     }
     let reloaded = Iso20022BridgeRuntime::from_config(&config)
         .expect("cfg")
         .expect("enabled");
     let status = reloaded
-        .message_status("durable-prepared")
+        .message_status(&originator_message("durable-prepared"))
         .expect("original prepared transaction reloads");
     assert_eq!(status.transaction_hash(), Some("tx-durable-prepared"));
     assert_eq!(status.pacs002_code(), "ACTC");
@@ -11579,7 +11743,7 @@ fn durable_prepared_transaction_survives_reload_and_pins_capacity() {
     assert!(reloaded.mark_transaction_applied("tx-durable-prepared", SystemTime::now()));
     assert_eq!(
         reloaded
-            .message_status("durable-prepared")
+            .message_status(&originator_message("durable-prepared"))
             .expect("reconciled status")
             .pacs002_code(),
         "ACSC"
@@ -11663,30 +11827,35 @@ fn alternating_status_history_refuses_entry_overflow_before_memory_or_disk_mutat
     runtime
         .admit_authenticated_inbound(message_id, &(metadata), parties)
         .expect("precommit replay identity");
-    let admitted = runtime.records.get(message_id).expect("admitted record");
+    let admitted = runtime
+        .records
+        .get(&originator_message(message_id))
+        .expect("admitted record");
     record.metadata = admitted.metadata.clone();
     record.parties = admitted.parties.clone();
     record.replay_expires_at = admitted.replay_expires_at;
     drop(admitted);
-    runtime.records.insert(message_id.to_owned(), record);
+    runtime
+        .records
+        .insert(originator_message(message_id), record);
     runtime
         .tx_hash_index
-        .insert(tx_hash.to_owned(), message_id.to_owned());
-    runtime.persist_message(message_id);
+        .insert(tx_hash.to_owned(), originator_message(message_id));
+    runtime.persist_message(&originator_message(message_id));
     let path = store
         .path()
         .join("messages")
-        .join(message_filename(message_id));
+        .join(message_filename(&originator_message(message_id)));
     let before = fs::read(&path).expect("read exact-bound persisted record");
     assert!(!runtime.mark_rejected(
-        message_id,
+        &originator_message(message_id),
         Some("capacity overflow rejection".to_owned()),
         Some("RJCT"),
     ));
     let after = fs::read(&path).expect("capacity refusal must retain persisted record");
     assert_eq!(after, before);
     let status = runtime
-        .message_status(message_id)
+        .message_status(&originator_message(message_id))
         .expect("status remains present");
     assert_eq!(status.status_label(), "Accepted");
     assert_eq!(status.transaction_hash(), Some(tx_hash));
@@ -11694,9 +11863,8 @@ fn alternating_status_history_refuses_entry_overflow_before_memory_or_disk_mutat
         runtime
             .tx_hash_index
             .get(tx_hash)
-            .as_deref()
-            .map(String::as_str),
-        Some(message_id),
+            .map(|entry| entry.value().clone()),
+        Some(originator_message(message_id)),
         "capacity refusal must retain the transaction index"
     );
     assert_eq!(
@@ -11708,7 +11876,7 @@ fn alternating_status_history_refuses_entry_overflow_before_memory_or_disk_mutat
         .expect("reload enabled");
     assert_eq!(
         reloaded
-            .message_status(message_id)
+            .message_status(&originator_message(message_id))
             .expect("exact-bound persisted history reloads")
             .status_history()
             .len(),
@@ -11740,7 +11908,7 @@ fn change_reason_encoded_byte_cap_accepts_exact_boundary() {
     .expect("encode exact-bound change reasons");
     assert_eq!(canonical.len(), ISO_CHANGE_REASON_MAX_ENCODED_BYTES_V1);
     let mut overflow = IsoMessageRecordV2::pending(Instant::now());
-    let before = persisted_record_json("change-reason-overflow", &overflow)
+    let before = persisted_record_json(&originator_message("change-reason-overflow"), &overflow)
         .expect("encode pre-transition record");
     assert_eq!(
         overflow.try_transition(|candidate| {
@@ -11749,7 +11917,8 @@ fn change_reason_encoded_byte_cap_accepts_exact_boundary() {
         Err(IsoStatusHistoryLimitError::ChangeReasonEncodedBytes)
     );
     assert_eq!(
-        persisted_record_json("change-reason-overflow", &overflow).expect("encode refused record"),
+        persisted_record_json(&originator_message("change-reason-overflow"), &overflow)
+            .expect("encode refused record"),
         before
     );
 }
@@ -11764,15 +11933,15 @@ fn unknown_lifecycle_codes_refuse_unique_growth_before_memory_or_disk_mutation()
     let message_id = "bounded-unknown-lifecycle-codes";
     let lifecycle_id = "bounded-unknown-lifecycle-codes-status";
     record_original(&runtime, message_id, "pacs.008");
-    assert!(runtime.mark_queued(message_id));
+    assert!(runtime.mark_queued(&originator_message(message_id)));
     record_lifecycle(&runtime, lifecycle_id, "pacs.002");
     for index in 0..ISO_CHANGE_REASON_MAX_ENTRIES_V1 {
         let code = format!("U{index:03}");
         assert_eq!(
             runtime
                 .apply_lifecycle_update(
-                    lifecycle_id,
-                    message_id,
+                    &originator_message(lifecycle_id),
+                    &originator_message(message_id),
                     "pacs.002",
                     Some(&code),
                     None,
@@ -11782,7 +11951,9 @@ fn unknown_lifecycle_codes_refuse_unique_growth_before_memory_or_disk_mutation()
             "recorded_status_code"
         );
     }
-    let status = runtime.message_status(message_id).expect("bounded status");
+    let status = runtime
+        .message_status(&originator_message(message_id))
+        .expect("bounded status");
     assert_eq!(
         status.change_reason_codes().len(),
         ISO_CHANGE_REASON_MAX_ENTRIES_V1
@@ -11795,12 +11966,12 @@ fn unknown_lifecycle_codes_refuse_unique_growth_before_memory_or_disk_mutation()
     let path = store
         .path()
         .join("messages")
-        .join(message_filename(message_id));
+        .join(message_filename(&originator_message(message_id)));
     let before = fs::read(&path).expect("read exact-bound persisted record");
     assert_eq!(
         runtime.apply_lifecycle_update(
-            lifecycle_id,
-            message_id,
+            &originator_message(lifecycle_id),
+            &originator_message(message_id),
             "pacs.002",
             Some("U_OVERFLOW"),
             None,
@@ -11814,7 +11985,7 @@ fn unknown_lifecycle_codes_refuse_unique_growth_before_memory_or_disk_mutation()
     );
     assert_eq!(
         runtime
-            .message_status(message_id)
+            .message_status(&originator_message(message_id))
             .expect("status survives refusal")
             .change_reason_codes()
             .len(),
@@ -11825,7 +11996,7 @@ fn unknown_lifecycle_codes_refuse_unique_growth_before_memory_or_disk_mutation()
         .expect("reload enabled");
     assert_eq!(
         reloaded
-            .message_status(message_id)
+            .message_status(&originator_message(message_id))
             .expect("exact-bound change reasons reload")
             .change_reason_codes()
             .len(),
@@ -11836,8 +12007,14 @@ fn unknown_lifecycle_codes_refuse_unique_growth_before_memory_or_disk_mutation()
 fn rejected_status_carries_reason() {
     let runtime = sample_runtime();
     assert!(runtime.check_and_record_message("m3"));
-    runtime.mark_rejected("m3", Some("validation failed".to_string()), None);
-    let status = runtime.message_status("m3").expect("status");
+    runtime.mark_rejected(
+        &originator_message("m3"),
+        Some("validation failed".to_string()),
+        None,
+    );
+    let status = runtime
+        .message_status(&originator_message("m3"))
+        .expect("status");
     assert_eq!(status.status_label(), "Rejected");
     assert_eq!(status.pacs002_code(), "RJCT");
     assert_eq!(status.detail(), Some("validation failed"));
@@ -11855,9 +12032,11 @@ fn message_context_is_preserved_in_status() {
         ),
         ..IsoMessageContext::default()
     };
-    runtime.update_message_context(message_id, context.clone());
-    runtime.mark_accepted(message_id, "hash-ctx");
-    let status = runtime.message_status(message_id).expect("status");
+    runtime.update_message_context(&originator_message(message_id), context.clone());
+    runtime.mark_accepted(&originator_message(message_id), "hash-ctx");
+    let status = runtime
+        .message_status(&originator_message(message_id))
+        .expect("status");
     assert_eq!(status.ledger_id(), Some("ledger-A"));
     assert_eq!(
         status.source_account_id(),
@@ -11899,13 +12078,15 @@ fn payment_outbox_xml_uses_durable_amount_currency_and_escapes_reasons() {
     assert_eq!(context.settlement_amount(), Some("10.25"));
     assert_eq!(context.settlement_currency(), Some("USD"));
     assert!(runtime.check_and_record_message("m-outbox"));
-    runtime.update_message_context("m-outbox", context);
+    runtime.update_message_context(&originator_message("m-outbox"), context);
     runtime.mark_rejected(
-        "m-outbox",
+        &originator_message("m-outbox"),
         Some("return <detail> & audit".to_owned()),
         Some("PRTRY:RETURN<&>"),
     );
-    let status = runtime.message_status("m-outbox").expect("status");
+    let status = runtime
+        .message_status(&originator_message("m-outbox"))
+        .expect("status");
     let pacs004 = crate::iso_pacs004_xml(&status).expect("pacs.004 xml");
     assert!(pacs004.contains("<RtrdIntrBkSttlmAmt Ccy=\"USD\">10.25</RtrdIntrBkSttlmAmt>"));
     assert!(pacs004.contains("return &lt;detail&gt; &amp; audit"));
@@ -11921,31 +12102,37 @@ fn pacs004_outbox_refuses_missing_settlement_amount_or_currency() {
     let runtime = sample_runtime();
     assert!(runtime.check_and_record_message("m-missing-amount"));
     runtime.update_message_context(
-        "m-missing-amount",
+        &originator_message("m-missing-amount"),
         IsoMessageContext {
             settlement_currency: Some("USD".to_owned()),
             ..IsoMessageContext::default()
         },
     );
-    runtime.mark_rejected("m-missing-amount", Some("return".to_owned()), Some("BE01"));
-    let status = runtime.message_status("m-missing-amount").expect("status");
+    runtime.mark_rejected(
+        &originator_message("m-missing-amount"),
+        Some("return".to_owned()),
+        Some("BE01"),
+    );
+    let status = runtime
+        .message_status(&originator_message("m-missing-amount"))
+        .expect("status");
     let err = crate::iso_pacs004_xml(&status).expect_err("missing amount must fail");
     assert_outbox_error_contains(err, "settlement_amount");
     assert!(runtime.check_and_record_message("m-missing-currency"));
     runtime.update_message_context(
-        "m-missing-currency",
+        &originator_message("m-missing-currency"),
         IsoMessageContext {
             settlement_amount: Some("10".to_owned()),
             ..IsoMessageContext::default()
         },
     );
     runtime.mark_rejected(
-        "m-missing-currency",
+        &originator_message("m-missing-currency"),
         Some("return".to_owned()),
         Some("BE01"),
     );
     let status = runtime
-        .message_status("m-missing-currency")
+        .message_status(&originator_message("m-missing-currency"))
         .expect("status");
     let err = crate::iso_pacs004_xml(&status).expect_err("missing currency must fail");
     assert_outbox_error_contains(err, "settlement_currency");
@@ -11963,10 +12150,10 @@ fn securities_outbox_xml_uses_sese023_context_and_settlement_state() {
     assert_eq!(message_id, "sese.023:SETT-123");
     assert!(runtime.check_and_record_message(&message_id));
     runtime
-        .apply_inbound_lifecycle_message(&message_id, "sese.023", &parsed)
+        .apply_inbound_lifecycle_message(&originator_message(&message_id), "sese.023", &parsed)
         .expect("record sese.023");
     let accepted = runtime
-        .message_status(&message_id)
+        .message_status(&originator_message(&message_id))
         .expect("accepted status");
     assert_eq!(accepted.settlement_amount(), Some("1234.56"));
     assert_eq!(accepted.settlement_quantity(), Some("42"));
@@ -11975,15 +12162,19 @@ fn securities_outbox_xml_uses_sese023_context_and_settlement_state() {
     assert!(accepted_status.contains("<Sts><Cd>ACCP</Cd></Sts>"));
     parse_message("sese.024", accepted_status.as_bytes())
         .expect("generated accepted sese.024 parses");
-    runtime.mark_hold(&message_id, Some("NORE"));
-    let pending = runtime.message_status(&message_id).expect("pending status");
+    runtime.mark_hold(&originator_message(&message_id), Some("NORE"));
+    let pending = runtime
+        .message_status(&originator_message(&message_id))
+        .expect("pending status");
     let pending_status = crate::iso_sese024_xml(&pending);
     assert!(pending_status.contains("<Sts><Cd>PEND</Cd></Sts>"));
     assert!(pending_status.contains("<Rsn><Cd>NORE</Cd></Rsn>"));
     parse_message("sese.024", pending_status.as_bytes())
         .expect("generated pending sese.024 parses");
-    runtime.mark_settled(&message_id, SystemTime::now());
-    let settled = runtime.message_status(&message_id).expect("settled status");
+    runtime.mark_settled(&originator_message(&message_id), SystemTime::now());
+    let settled = runtime
+        .message_status(&originator_message(&message_id))
+        .expect("settled status");
     let confirmation = crate::iso_sese025_xml(&settled).expect("sese.025 xml");
     assert!(confirmation.contains("<TxId>SETT-123</TxId>"));
     assert!(confirmation.contains("<SttlmAmt Ccy=\"USD\">1234.56</SttlmAmt>"));
@@ -12093,28 +12284,32 @@ fn participant_catalog_binds_initial_from_and_scopes_reads_to_both_parties() {
         .expect("second durable authenticated admission");
     assert!(
         runtime
-            .authorized_message_status(originator.public_key(), "participant-payment")
-            .is_some()
+            .authorized_message_status(originator.public_key(), None, "participant-payment")
+            .is_ok()
     );
     assert!(
         runtime
-            .authorized_message_status(counterparty.public_key(), "participant-payment")
-            .is_some()
+            .authorized_message_status(counterparty.public_key(), None, "participant-payment")
+            .is_ok()
     );
     assert!(
         runtime
-            .authorized_message_status(audit_admin.public_key(), "participant-payment")
-            .is_some()
+            .authorized_message_status(audit_admin.public_key(), None, "participant-payment")
+            .is_ok()
     );
     assert!(
         runtime
-            .authorized_message_status(other_party.public_key(), "participant-payment")
-            .is_none()
+            .authorized_message_status(other_party.public_key(), None, "participant-payment")
+            .is_err()
     );
     assert!(
         runtime
-            .authorized_message_status(fixture_key_pair(0xAF).public_key(), "participant-payment")
-            .is_none()
+            .authorized_message_status(
+                fixture_key_pair(0xAF).public_key(),
+                None,
+                "participant-payment"
+            )
+            .is_err()
     );
 
     let originator_audit = runtime
@@ -12137,6 +12332,235 @@ fn participant_catalog_binds_initial_from_and_scopes_reads_to_both_parties() {
         runtime
             .audit_index_for(fixture_key_pair(0xAF).public_key())
             .is_none()
+    );
+}
+
+/// A config with a third participant, `other-bank`, that owns `OTHRDEFF`.
+fn config_with_other_bank(store: &TempDir) -> (actual::IsoBridge, KeyPair) {
+    let other_party = fixture_key_pair(0xAE);
+    let mut config = sample_config();
+    config.store_dir = Some(store.path().to_path_buf());
+    config.participants.push(actual::IsoBridgeParticipant {
+        id: "other-bank".to_owned(),
+        operator_keys: vec![other_party.public_key().clone()],
+        financial_identifiers: vec!["OTHRDEFF".to_owned()],
+        allowed_profiles: vec!["generic-iso20022".to_owned()],
+        roles: vec!["originator".to_owned(), "counterparty".to_owned()],
+    });
+    (config, other_party)
+}
+/// Send one payment to `MARKDEFF` through the authorization and admission of the handlers.
+fn admit_payment(
+    runtime: &Iso20022BridgeRuntime,
+    operator: &KeyPair,
+    from: &str,
+    message_id: &str,
+    metadata: &IsoMessageMetadata,
+) -> Result<IsoMessageKey, IsoAdmissionError> {
+    let payment = participant_message("pacs.008", from, "MARKDEFF", &format!("MsgId={message_id}"));
+    let parties = runtime
+        .authorize_initial_submission(operator.public_key(), runtime.default_profile(), &payment)
+        .expect("sender owns its From identity");
+    runtime.admit_authenticated_inbound(message_id, metadata, parties)
+}
+fn payment_metadata(business_id: &str, uetr: Option<&str>, payload: &str) -> IsoMessageMetadata {
+    IsoMessageMetadata::inbound(
+        "generic-iso20022",
+        "pacs.008",
+        (None, Some(business_id.to_owned()), uetr.map(str::to_owned)),
+        sha256_hex(payload.as_bytes()),
+        "snapshot".to_owned(),
+        false,
+    )
+}
+
+#[test]
+fn a_sender_cannot_use_up_the_message_ids_of_another() {
+    let store = TempDir::new().expect("tempdir");
+    let (config, other_party) = config_with_other_bank(&store);
+    let runtime = Iso20022BridgeRuntime::from_config(&config)
+        .expect("valid participant config")
+        .expect("enabled runtime");
+    let originator = fixture_key_pair(0xAB);
+    let counterparty = fixture_key_pair(0xAC);
+    let uetr = "11111111-1111-4111-8111-111111111111";
+
+    // The other bank takes the ids that the originator will use next.
+    let taken = admit_payment(
+        &runtime,
+        &other_party,
+        "OTHRDEFF",
+        "PAY-1",
+        &payment_metadata("BIZ-1", Some(uetr), "other"),
+    )
+    .expect("first sender");
+    let own = admit_payment(
+        &runtime,
+        &originator,
+        "DEUTDEFF",
+        "PAY-1",
+        &payment_metadata("BIZ-1", None, "originator"),
+    )
+    .expect("another sender's ids stay free");
+    assert_eq!(taken, IsoMessageKey::new("other-bank", "PAY-1"));
+    assert_eq!(own, originator_message("PAY-1"));
+    assert!(runtime.mark_rejected(&taken, Some("other".to_owned()), None));
+
+    let check = |runtime: &Iso20022BridgeRuntime| {
+        // A sender still cannot reuse its own message id or business message id, and an
+        // end-to-end reference or an exact payload stays reserved for everyone.
+        for (id, metadata) in [
+            ("PAY-1", payment_metadata("BIZ-2", None, "again")),
+            ("PAY-2", payment_metadata("BIZ-1", None, "again")),
+            ("PAY-2", payment_metadata("BIZ-2", Some(uetr), "again")),
+            ("PAY-2", payment_metadata("BIZ-2", None, "other")),
+        ] {
+            assert_eq!(
+                admit_payment(runtime, &originator, "DEUTDEFF", id, &metadata),
+                Err(IsoAdmissionError::Duplicate),
+                "{id} {metadata:?}"
+            );
+        }
+        // Every caller reads its own message; the receiver of both has to name a sender.
+        let sender = |operator: &KeyPair, sender: Option<&str>| {
+            runtime
+                .authorized_message_status(operator.public_key(), sender, "PAY-1")
+                .map(|status| {
+                    (
+                        status.admitting_participant_id().to_owned(),
+                        status.status_label(),
+                    )
+                })
+        };
+        let of_originator = Ok(("originator-bank".to_owned(), "Pending"));
+        let of_other = Ok(("other-bank".to_owned(), "Rejected"));
+        assert_eq!(sender(&originator, None), of_originator);
+        assert_eq!(sender(&other_party, None), of_other);
+        assert_eq!(
+            sender(&counterparty, None),
+            Err(IsoMessageLookupError::SeveralSenders)
+        );
+        assert_eq!(
+            sender(&counterparty, Some("originator-bank")),
+            of_originator
+        );
+        assert_eq!(sender(&counterparty, Some("other-bank")), of_other);
+        for hidden in ["other-bank", "counterparty-bank", "unknown-bank"] {
+            assert_eq!(
+                sender(&originator, Some(hidden)),
+                Err(IsoMessageLookupError::Unknown),
+                "{hidden}"
+            );
+        }
+        let audit = runtime
+            .audit_index_for(counterparty.public_key())
+            .expect("receiver audit index");
+        let senders = audit["records"]
+            .as_array()
+            .expect("audit entries")
+            .iter()
+            .map(|entry| entry["admitting_participant_id"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(senders, [Some("originator-bank"), Some("other-bank")]);
+    };
+    check(&runtime);
+    drop(runtime);
+    let restored = Iso20022BridgeRuntime::from_config(&config)
+        .expect("both messages reload")
+        .expect("enabled runtime");
+    check(&restored);
+}
+
+#[test]
+fn a_lifecycle_message_reaches_the_original_of_the_addressed_sender() {
+    let store = TempDir::new().expect("tempdir");
+    let (config, other_party) = config_with_other_bank(&store);
+    let runtime = Iso20022BridgeRuntime::from_config(&config)
+        .expect("valid participant config")
+        .expect("enabled runtime");
+    let originator = fixture_key_pair(0xAB);
+    let counterparty = fixture_key_pair(0xAC);
+    let mut originals = Vec::new();
+    for (operator, from) in [(&originator, "DEUTDEFF"), (&other_party, "OTHRDEFF")] {
+        let key = admit_payment(
+            &runtime,
+            operator,
+            from,
+            "PAY-1",
+            &payment_metadata("BIZ-1", None, from),
+        )
+        .expect("payment admitted");
+        runtime.mark_accepted(&key, &format!("tx-{from}"));
+        originals.push(key);
+    }
+    let labels = || {
+        originals
+            .iter()
+            .map(|key| {
+                runtime
+                    .message_status(key)
+                    .expect("original")
+                    .status_label()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(labels(), ["Accepted", "Accepted"]);
+
+    // The receiver rejects only the payment of the other bank.
+    let rejection = participant_message(
+        "pacs.002",
+        "MARKDEFF",
+        "OTHRDEFF",
+        "BizMsgIdr=status-1\nOrgnlMsgId=PAY-1\nTxSts=RJCT",
+    );
+    let profile = runtime.default_profile();
+    let authorization = runtime
+        .authorize_lifecycle_submission(counterparty.public_key(), profile, "pacs.002", &rejection)
+        .expect("receiver reports to the other bank");
+    let status = runtime
+        .admit_authenticated_inbound(
+            "status-1",
+            &inbound_metadata("status-1", "pacs.002"),
+            authorization.parties().clone(),
+        )
+        .expect("status admitted");
+    assert_eq!(status, counterparty_message("status-1"));
+    runtime
+        .apply_inbound_lifecycle_message_with_evidence(
+            &status,
+            "pacs.002",
+            &rejection,
+            &authorization,
+            None,
+        )
+        .expect("status applied");
+    assert_eq!(labels(), ["Accepted", "Rejected"]);
+
+    // A cancellation names a payment of its own sender.
+    let cancellation = participant_message(
+        "camt.056",
+        "DEUTDEFF",
+        "MARKDEFF",
+        "Undrlyg/TxInf/OrgnlGrpInf/OrgnlMsgId=PAY-1",
+    );
+    let authorization = runtime
+        .authorize_lifecycle_submission(originator.public_key(), profile, "camt.056", &cancellation)
+        .expect("originator cancels its own payment");
+    assert_eq!(
+        authorization.original.expect("bound original").key,
+        originals[0]
+    );
+}
+
+#[test]
+fn message_keys_never_share_a_durable_file() {
+    let names = [("ab", "c"), ("a", "bc"), ("1:a", "bc"), ("", "abc")]
+        .map(|(sender, id)| message_filename(&IsoMessageKey::new(sender, id)));
+    assert_eq!(names.iter().collect::<BTreeSet<_>>().len(), names.len());
+    assert!(
+        names
+            .iter()
+            .all(|name| is_canonical_durable_identity_filename(name))
     );
 }
 
@@ -12309,9 +12733,18 @@ fn lifecycle_apply_rejects_original_pruned_after_authorization() {
             original_parties,
         )
         .expect("original admitted");
-    runtime.mark_accepted("expiry-boundary-original", "tx-expiry-boundary");
-    assert!(runtime.mark_settled("expiry-boundary-original", SystemTime::now()));
-    assert!(runtime.lifecycle_reference_is_live_at("expiry-boundary-original", SystemTime::now(),));
+    runtime.mark_accepted(
+        &originator_message("expiry-boundary-original"),
+        "tx-expiry-boundary",
+    );
+    assert!(runtime.mark_settled(
+        &originator_message("expiry-boundary-original"),
+        SystemTime::now()
+    ));
+    assert!(runtime.lifecycle_reference_is_live_at(
+        &originator_message("expiry-boundary-original"),
+        SystemTime::now(),
+    ));
 
     let lifecycle = participant_message(
         "pacs.004",
@@ -12325,12 +12758,13 @@ fn lifecycle_apply_rejects_original_pruned_after_authorization() {
         .expect("counterparty is authorized before the original expires");
     runtime
         .records
-        .get_mut("expiry-boundary-original")
+        .get_mut(&originator_message("expiry-boundary-original"))
         .expect("original remains before retention pruning")
         .updated_at = SystemTime::UNIX_EPOCH;
-    assert!(
-        !runtime.lifecycle_reference_is_live_at("expiry-boundary-original", SystemTime::now(),)
-    );
+    assert!(!runtime.lifecycle_reference_is_live_at(
+        &originator_message("expiry-boundary-original"),
+        SystemTime::now(),
+    ));
 
     let lifecycle_metadata = inbound_metadata("expiry-boundary-return", "pacs.004");
     runtime
@@ -12341,13 +12775,15 @@ fn lifecycle_apply_rejects_original_pruned_after_authorization() {
         )
         .expect("lifecycle identity admitted after retention pruning");
     assert!(
-        runtime.message_status("expiry-boundary-original").is_none(),
+        runtime
+            .message_status(&originator_message("expiry-boundary-original"))
+            .is_none(),
         "admission must reproduce the retention-pruning side of the race"
     );
 
     let error = runtime
         .apply_inbound_lifecycle_message_with_evidence(
-            "expiry-boundary-return",
+            &counterparty_message("expiry-boundary-return"),
             "pacs.004",
             &lifecycle,
             &lifecycle_parties,
@@ -12360,12 +12796,16 @@ fn lifecycle_apply_rejects_original_pruned_after_authorization() {
     ));
     assert_eq!(
         runtime
-            .message_status("expiry-boundary-return")
+            .message_status(&counterparty_message("expiry-boundary-return"))
             .expect("failed lifecycle identity remains reserved")
             .status_label(),
         "Pending"
     );
-    assert!(runtime.mark_rejected("expiry-boundary-return", Some(error.to_string()), None,));
+    assert!(runtime.mark_rejected(
+        &counterparty_message("expiry-boundary-return"),
+        Some(error.to_string()),
+        None,
+    ));
     assert_eq!(
         runtime.admit_authenticated_inbound(
             "expiry-boundary-return",
@@ -12403,8 +12843,8 @@ fn lifecycle_authorization_rejects_prune_readmit_aba_and_old_settlement_hash() {
             original_parties,
         )
         .expect("first incarnation admitted");
-    runtime.mark_accepted("aba-original", "tx-aba-original-v1");
-    assert!(runtime.mark_settled("aba-original", SystemTime::now()));
+    runtime.mark_accepted(&originator_message("aba-original"), "tx-aba-original-v1");
+    assert!(runtime.mark_settled(&originator_message("aba-original"), SystemTime::now()));
 
     let lifecycle = participant_message(
         "pacs.002",
@@ -12418,14 +12858,14 @@ fn lifecycle_authorization_rejects_prune_readmit_aba_and_old_settlement_hash() {
     {
         let mut record = runtime
             .records
-            .get_mut("aba-original")
+            .get_mut(&originator_message("aba-original"))
             .expect("first incarnation remains");
         record.updated_at = SystemTime::UNIX_EPOCH;
         record.replay_expires_at = SystemTime::UNIX_EPOCH;
     }
     runtime
         .replay_tombstones
-        .get_mut("aba-original")
+        .get_mut(&originator_message("aba-original"))
         .expect("first incarnation tombstone")
         .expires_at = SystemTime::UNIX_EPOCH;
     runtime
@@ -12435,7 +12875,11 @@ fn lifecycle_authorization_rejects_prune_readmit_aba_and_old_settlement_hash() {
             authorization.parties().clone(),
         )
         .expect("lifecycle admission prunes the expired first incarnation");
-    assert!(!runtime.records.contains_key("aba-original"));
+    assert!(
+        !runtime
+            .records
+            .contains_key(&originator_message("aba-original"))
+    );
 
     let replacement_parties = runtime
         .authorize_initial_submission(originator.public_key(), profile, &original)
@@ -12447,11 +12891,11 @@ fn lifecycle_authorization_rejects_prune_readmit_aba_and_old_settlement_hash() {
             replacement_parties,
         )
         .expect("replacement incarnation admitted");
-    runtime.mark_accepted("aba-original", "tx-aba-original-v2");
+    runtime.mark_accepted(&originator_message("aba-original"), "tx-aba-original-v2");
 
     let error = runtime
         .apply_inbound_lifecycle_message_with_evidence(
-            "aba-status",
+            &counterparty_message("aba-status"),
             "pacs.002",
             &lifecycle,
             &authorization,
@@ -12466,7 +12910,7 @@ fn lifecycle_authorization_rejects_prune_readmit_aba_and_old_settlement_hash() {
         IsoLifecycleApplyError::Validation(MsgError::ValidationFailed)
     ));
     let replacement = runtime
-        .message_status("aba-original")
+        .message_status(&originator_message("aba-original"))
         .expect("replacement remains untouched");
     assert_eq!(replacement.transaction_hash(), Some("tx-aba-original-v2"));
     assert_ne!(replacement.pacs002_code(), "ACSC");
@@ -12593,7 +13037,10 @@ fn counterparty_owns_every_return_and_securities_lifecycle_message() {
 fn settling_pacs002_requires_successful_transaction_evidence() {
     let runtime = sample_runtime();
     record_original(&runtime, "settlement-evidence", "pacs.008");
-    runtime.mark_accepted("settlement-evidence", "tx-settlement-evidence");
+    runtime.mark_accepted(
+        &originator_message("settlement-evidence"),
+        "tx-settlement-evidence",
+    );
     let lifecycle_id = "settlement-evidence-status";
     assert!(
         runtime
@@ -12610,7 +13057,7 @@ fn settling_pacs002_requires_successful_transaction_evidence() {
     assert!(
         runtime
             .apply_inbound_lifecycle_message_with_evidence(
-                lifecycle_id,
+                &originator_message(lifecycle_id),
                 "pacs.002",
                 &lifecycle,
                 &authorization,
@@ -12620,7 +13067,7 @@ fn settling_pacs002_requires_successful_transaction_evidence() {
     );
     assert_ne!(
         runtime
-            .message_status("settlement-evidence")
+            .message_status(&originator_message("settlement-evidence"))
             .expect("original remains")
             .pacs002_code(),
         "ACSC"
@@ -12628,7 +13075,7 @@ fn settling_pacs002_requires_successful_transaction_evidence() {
     assert!(
         runtime
             .apply_inbound_lifecycle_message_with_evidence(
-                lifecycle_id,
+                &originator_message(lifecycle_id),
                 "pacs.002",
                 &lifecycle,
                 &authorization,
@@ -12642,7 +13089,7 @@ fn settling_pacs002_requires_successful_transaction_evidence() {
     );
     runtime
         .apply_inbound_lifecycle_message_with_evidence(
-            lifecycle_id,
+            &originator_message(lifecycle_id),
             "pacs.002",
             &lifecycle,
             &authorization,
@@ -12654,7 +13101,7 @@ fn settling_pacs002_requires_successful_transaction_evidence() {
         .expect("committed evidence permits settlement transition");
     assert_eq!(
         runtime
-            .message_status("settlement-evidence")
+            .message_status(&originator_message("settlement-evidence"))
             .expect("original settles")
             .pacs002_code(),
         "ACSC"
@@ -12674,16 +13121,24 @@ fn unexpired_replay_tombstone_survives_detail_pruning_and_restart() {
         .expect("enabled");
     let metadata = inbound_metadata("durable-replay", "pacs.008");
     assert!(runtime.check_and_record_inbound("durable-replay", &(metadata)));
-    runtime.mark_accepted("durable-replay", "tx-durable-replay");
-    runtime.mark_settled("durable-replay", SystemTime::now());
+    runtime.mark_accepted(&originator_message("durable-replay"), "tx-durable-replay");
+    runtime.mark_settled(&originator_message("durable-replay"), SystemTime::now());
     runtime
         .records
-        .get_mut("durable-replay")
+        .get_mut(&originator_message("durable-replay"))
         .expect("rich record")
         .updated_at = SystemTime::UNIX_EPOCH;
     runtime.compact_persisted_records();
-    assert!(!runtime.records.contains_key("durable-replay"));
-    assert!(runtime.replay_tombstones.contains_key("durable-replay"));
+    assert!(
+        !runtime
+            .records
+            .contains_key(&originator_message("durable-replay"))
+    );
+    assert!(
+        runtime
+            .replay_tombstones
+            .contains_key(&originator_message("durable-replay"))
+    );
     drop(runtime);
     let reloaded = Iso20022BridgeRuntime::from_config(&config)
         .expect("restart loads tombstone")
@@ -12709,7 +13164,7 @@ fn protected_replay_capacity_fails_closed_without_mutation() {
         runtime.admit_authenticated_inbound("two", &(inbound_metadata("two", "pacs.008")), second,),
         Err(IsoAdmissionError::ProtectedCapacity)
     );
-    assert!(!runtime.records.contains_key("two"));
+    assert!(!runtime.records.contains_key(&originator_message("two")));
 }
 
 #[test]
@@ -12730,11 +13185,15 @@ fn detail_persistence_failure_keeps_the_precommitted_replay_tombstone() {
         runtime.admit_authenticated_inbound("precommitted-replay", &(metadata), parties,),
         Err(IsoAdmissionError::PersistenceUnavailable)
     );
-    assert!(!runtime.records.contains_key("precommitted-replay"));
+    assert!(
+        !runtime
+            .records
+            .contains_key(&originator_message("precommitted-replay"))
+    );
     assert!(
         runtime
             .replay_tombstones
-            .contains_key("precommitted-replay")
+            .contains_key(&originator_message("precommitted-replay"))
     );
     drop(runtime);
     fs::remove_file(&messages).expect("remove rich-record blocker");
@@ -12777,7 +13236,7 @@ fn legacy_iso_record_store_fails_fast_with_schema_incompatibility() {
     let messages = store.path().join("messages");
     fs::create_dir_all(&messages).expect("messages directory");
     fs::write(
-        messages.join(message_filename("legacy-record")),
+        messages.join(message_filename(&originator_message("legacy-record"))),
         r#"{"version":1,"message_id":"legacy-record"}"#,
     )
     .expect("legacy record fixture");
@@ -12811,7 +13270,7 @@ fn persisted_record_rejects_same_id_profile_policy_drift_on_restart() {
             &(inbound_metadata("profile-policy-pinned", "pacs.008")),
         ));
         let status = runtime
-            .message_status("profile-policy-pinned")
+            .message_status(&originator_message("profile-policy-pinned"))
             .expect("pinned record");
         assert!(is_canonical_sha256_hex(
             status.pinned_profile_policy_sha256()
@@ -12961,14 +13420,17 @@ fn conflicting_v2_replay_and_transaction_identities_stop_startup() {
                     false,
                 )),
             ));
-            runtime.mark_accepted(message_id, &format!("{message_id}-transaction"));
+            runtime.mark_accepted(
+                &originator_message(message_id),
+                &format!("{message_id}-transaction"),
+            );
         }
     }
     rewrite_persisted_record(
         &transaction_store
             .path()
             .join("messages")
-            .join(message_filename("tx-owner-b")),
+            .join(message_filename(&originator_message("tx-owner-b"))),
         |object| {
             object.insert(
                 "transaction_hash".to_owned(),
@@ -13012,7 +13474,7 @@ fn conflicting_v2_replay_and_transaction_identities_stop_startup() {
         &replay_store
             .path()
             .join("messages")
-            .join(message_filename("replay-owner-b")),
+            .join(message_filename(&originator_message("replay-owner-b"))),
         |object| {
             object
                 .get_mut("metadata")
@@ -13065,7 +13527,11 @@ fn unversioned_or_malformed_iso_record_store_stops_startup() {
         let store = TempDir::new().expect("tempdir");
         let messages = store.path().join("messages");
         fs::create_dir_all(&messages).expect("messages directory");
-        fs::write(messages.join(message_filename(name)), contents).expect("record fixture");
+        fs::write(
+            messages.join(message_filename(&originator_message(name))),
+            contents,
+        )
+        .expect("record fixture");
         let mut config = sample_config();
         config.store_dir = Some(store.path().to_path_buf());
         let error = runtime_config_error(&config, "malformed ISO stores must stop startup");
@@ -13107,7 +13573,11 @@ fn persisted_iso_records_regenerate_a_missing_v3_audit_index() {
     let reloaded = Iso20022BridgeRuntime::from_config(&config)
         .expect("missing derived audit index is recoverable")
         .expect("enabled");
-    assert!(reloaded.message_status("audit-required").is_some());
+    assert!(
+        reloaded
+            .message_status(&originator_message("audit-required"))
+            .is_some()
+    );
     let regenerated = read_audit_index(&store);
     let object = regenerated.as_object().expect("audit index object");
     assert!(persisted_audit_index_digest_matches(object));
@@ -13124,12 +13594,12 @@ fn malformed_or_unversioned_iso_audit_index_stops_startup() {
         (
             "missing-version",
             r#"{"record_count":0,"records":[],"index_sha256":"00"}"#,
-            "does not advertise numeric schema version V3",
+            "does not advertise numeric schema version V4",
         ),
         (
             "string-version",
-            r#"{"version":"3","record_count":0,"records":[],"index_sha256":"00"}"#,
-            "does not advertise numeric schema version V3",
+            r#"{"version":"4","record_count":0,"records":[],"index_sha256":"00"}"#,
+            "does not advertise numeric schema version V4",
         ),
         (
             "legacy-version",
@@ -13138,8 +13608,8 @@ fn malformed_or_unversioned_iso_audit_index_stops_startup() {
         ),
         (
             "invalid-current-schema",
-            r#"{"version":3,"record_count":0,"records":[],"index_sha256":"00"}"#,
-            "is invalid or corrupt for schema V3",
+            r#"{"version":4,"record_count":0,"records":[],"index_sha256":"00"}"#,
+            "is invalid or corrupt for schema V4",
         ),
     ] {
         let store = TempDir::new().expect("tempdir");
@@ -13223,7 +13693,11 @@ fn valid_but_stale_iso_audit_index_is_regenerated_after_validation() {
     let reloaded = Iso20022BridgeRuntime::from_config(&config)
         .expect("valid stale derived index is recoverable")
         .expect("enabled");
-    assert!(reloaded.message_status("stale-audit").is_some());
+    assert!(
+        reloaded
+            .message_status(&originator_message("stale-audit"))
+            .is_some()
+    );
     let regenerated = read_audit_index(&store);
     let object = regenerated.as_object().expect("audit index object");
     assert!(persisted_audit_index_digest_matches(object));

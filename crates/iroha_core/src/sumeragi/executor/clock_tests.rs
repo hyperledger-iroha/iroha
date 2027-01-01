@@ -176,6 +176,37 @@ fn authenticated_proposer_time_above_floor_executes_and_replays_without_restampi
     });
 }
 
+/// §9.1: after an applied block the pacing hint is the exact wall time left before the next
+/// block's parent and cadence floor. A worker behind the published State gives none.
+#[test]
+fn time_to_next_block_counts_down_to_the_parent_cadence_floor() {
+    publication_tests::with_worker(|chain, worker, blocks, _events| {
+        let (block, qc) = publication_tests::executed(chain, worker);
+        worker.discard(block.header().height, &[]);
+        let (clock, source) = TimeSource::new_mock(Duration::ZERO);
+        let mut context = worker.context.clone();
+        context.time_source = source;
+        let mut executor = StateExecutor::spawn(context.clone()).unwrap();
+        assert_eq!(executor.prepare(&block, &qc).unwrap(), Some(qc.result));
+        blocks.append(&block, &qc).unwrap();
+        // A restart releases the original prepared owner before cold replay can acquire it.
+        drop(executor);
+        let mut restored = StateExecutor::spawn(context).unwrap();
+        restored.replay(&block, &qc).unwrap();
+        let parent = payload::decode(block.payload().as_slice()).unwrap();
+        let next = worker.scheduled(block.header().height + 1).unwrap();
+        let floor =
+            parent.header().creation_time() + Duration::from_millis(next.params.block_time_ms);
+        for left in [700, 1, 0].map(Duration::from_millis) {
+            clock.set(floor.checked_sub(left).unwrap());
+            assert_eq!(restored.time_to_next_block(), Some(left));
+        }
+        clock.set(floor + Duration::from_secs(5));
+        assert_eq!(restored.time_to_next_block(), Some(Duration::ZERO));
+        assert_eq!(worker.time_to_next_block(), None);
+    });
+}
+
 #[test]
 fn certified_execution_skips_clock_guards() {
     publication_tests::with_worker(|chain, worker, blocks, _events| {

@@ -567,7 +567,9 @@ fn source_inspection_refuses_capture_and_publication_across_success_error_and_un
                     None,
                     |state| state.validate_owned_fastpq_sources(sources),
                     |state, tx_set_hash| {
-                        state.build_owned_fastpq_source_inventory(sources, tx_set_hash)
+                        state
+                            .build_owned_fastpq_source_inventory(sources, tx_set_hash)
+                            .map(|(built, _)| built)
                     },
                 )?;
                 assert!(state.fastpq_source_inventory().unwrap().is_some());
@@ -1112,7 +1114,9 @@ fn inspected_original_capture_latches_late_applied_occurrence_after_source_drain
                 None,
                 |original| original.validate_owned_fastpq_sources(sources),
                 |original, tx_set_hash| {
-                    original.build_owned_fastpq_source_inventory(sources, tx_set_hash)
+                    original
+                        .build_owned_fastpq_source_inventory(sources, tx_set_hash)
+                        .map(|(built, _)| built)
                 },
             )?;
             let inventory = Arc::clone(

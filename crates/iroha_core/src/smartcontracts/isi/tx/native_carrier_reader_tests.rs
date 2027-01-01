@@ -185,6 +185,123 @@ fn checkpointed_carrier_reads_start_near_their_target() {
 }
 
 #[test]
+fn descending_checkpoint_carriers_read_each_body_once_with_identical_outputs() {
+    let mut chain = chain();
+    chain.commit(Vec::new());
+    chain.commit(Vec::new());
+    let kura = chain.kura();
+    // Measure the ordinary checkpoint walk on the same initially cold chain.
+    // It remembers each verified child, so the next step reads child and parent.
+    kura.history_checkpoints().clear();
+    kura.reset_canonical_query_reads_for_test();
+    let mut expected = Vec::new();
+    let mut source_work = 0;
+    let mut source_bytes = 0;
+    for height in (2..=chain.height()).rev() {
+        let at = NonZeroUsize::new(usize::try_from(height).unwrap()).unwrap();
+        let budget = history_read_budget();
+        let view = chain.state().view();
+        let history = view.canonical_history().with_read_budget(&budget);
+        budget
+            .with(|| {
+                history.visit_executed_backwards_from_checkpoints(
+                    at,
+                    at,
+                    |blocks, bytes| {
+                        source_work += blocks;
+                        source_bytes += bytes;
+                        Ok(())
+                    },
+                    |receipt| {
+                        assert_eq!(receipt.height(), height);
+                        let block = receipt.block();
+                        let validation = block
+                            .network_entrypoint_count()
+                            .max(block.execution_outputs().len())
+                            .max(1);
+                        expected.push((
+                            at,
+                            block.encode_wire().unwrap(),
+                            u64::try_from(validation).unwrap(),
+                        ));
+                        Ok(ControlFlow::Break(()))
+                    },
+                )
+            })
+            .unwrap();
+    }
+    assert_eq!(expected.len(), 3);
+    assert_eq!(source_work, 5);
+    assert_eq!(kura.canonical_query_reads_for_test(), (5, source_bytes));
+
+    kura.history_checkpoints().clear();
+    kura.reset_canonical_query_reads_for_test();
+    let mut read_bytes = 0;
+    for (at, wire, validation) in expected {
+        let bytes = u64::try_from(wire.len()).unwrap();
+        let carrier = chain
+            .state()
+            .read_executed_carrier_from_checkpoints(
+                at,
+                1 + validation,
+                bytes,
+                &history_read_budget(),
+            )
+            .unwrap();
+        assert_eq!(carrier.work_items(), 1 + validation);
+        assert_eq!(carrier.wire_bytes(), bytes);
+        assert_eq!(carrier.block().encode_wire().unwrap(), wire);
+        read_bytes += bytes;
+    }
+    assert_eq!(kura.canonical_query_reads_for_test(), (3, read_bytes));
+    assert!(read_bytes < source_bytes);
+}
+
+#[test]
+fn descending_checkpoint_carrier_retry_advances_only_past_admitted_children() {
+    let mut chain = chain();
+    chain.commit(Vec::new());
+    chain.commit(Vec::new());
+    let target = NonZeroUsize::new(2).unwrap();
+    let original = chain.committed(2);
+    let wire = original.block().encode_wire().unwrap();
+    let bytes = u64::try_from(wire.len()).unwrap();
+    let child_bytes = |height| {
+        u64::try_from(chain.committed(height).block().encode_wire().unwrap().len()).unwrap()
+    };
+    let tip_bytes = child_bytes(4);
+    let middle_bytes = child_bytes(3);
+    let kura = chain.kura();
+    kura.history_checkpoints().clear();
+    let budget = history_read_budget();
+    let read = |work, limit| {
+        chain
+            .state()
+            .read_executed_carrier_from_checkpoints(target, work, limit, &budget)
+    };
+    // The first two attempts each authenticate one skipped ancestor. A byte
+    // short at the target must still refuse before any target body I/O.
+    for (work, limit, reads) in [
+        (1, 1 << 40, (1, tip_bytes)),
+        (1_000, middle_bytes, (1, middle_bytes)),
+        (1_000, bytes - 1, (0, 0)),
+    ] {
+        kura.reset_canonical_query_reads_for_test();
+        assert!(matches!(
+            read(work, limit),
+            Err(ExecutionAttemptError::Rejected(
+                QueryExecutionFail::GasBudgetExceeded
+            ))
+        ));
+        assert_eq!(kura.canonical_query_reads_for_test(), reads);
+    }
+    let carrier = read(1_000, bytes).unwrap();
+    assert_eq!(kura.canonical_query_reads_for_test(), (1, bytes));
+    assert_eq!(carrier.wire_bytes(), bytes);
+    assert_eq!(carrier.block().encode_wire().unwrap(), wire);
+}
+
+#[test]
 fn checkpointed_reads_discard_foreign_journal_entries_and_recheck_execution() {
     use crate::kura::history_checkpoints::HistoryCheckpoint;
     let mut chain = chain();

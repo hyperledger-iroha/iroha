@@ -113,6 +113,19 @@ fn merge_preserves_unique_sources_and_earliest_fragment() {
 }
 
 #[test]
+fn only_an_open_scope_accepts_fresh_keys() {
+    let snapshot = snapshot();
+    let (known, fresh) = (Hash::new(b"known"), Hash::new(b"fresh"));
+    let mut scope = FastpqSourceCaptureAccumulator::default();
+    scope.record(snapshot.capture_transcript(Some(known), known, None, None, 0));
+    assert!(scope.accepts_new([&fresh]));
+    assert!(!scope.accepts_new([&fresh, &known]));
+    scope.record(Err(FastpqSourceCaptureError::ExecutionIdentityMismatch));
+    assert!(!scope.accepts_new([&fresh]));
+    assert!(!scope.accepts_new([]));
+}
+
+#[test]
 fn every_conflict_is_sticky_and_hides_all_partial_sources() {
     let snapshot = snapshot();
     let hash = Hash::new(b"call");

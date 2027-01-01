@@ -136,6 +136,10 @@
           "role": "test"
         },
         {
+          "path": "crates/iroha_core/src/execution_attempt.rs",
+          "role": "source"
+        },
+        {
           "path": "crates/iroha_core/src/frame_identity_tests.rs",
           "role": "test"
         },
@@ -181,10 +185,6 @@
         },
         {
           "path": "crates/iroha_core/src/state/axt_source_transfer/ordinary.rs",
-          "role": "source"
-        },
-        {
-          "path": "crates/iroha_core/src/state/axt_source_transfer/ordinary/positive.rs",
           "role": "source"
         },
         {
@@ -254,6 +254,8 @@
         {
           "tree": "crates/iroha_core/src/fastpq/",
           "files": [
+            "crates/iroha_core/src/fastpq/axt_issuance.rs",
+            "crates/iroha_core/src/fastpq/axt_issuance/tests.rs",
             "crates/iroha_core/src/fastpq/lane.rs",
             "crates/iroha_core/src/fastpq/lane/producer.rs",
             "crates/iroha_core/src/fastpq/lane/source.rs",

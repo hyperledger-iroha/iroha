@@ -366,11 +366,15 @@ fn checked_in_securities_fixtures_validate_and_link_through_torii_profile() {
     );
     assert!(runtime.check_and_record_inbound(&instruction_id, &(instruction_metadata)));
     let instruction_outcome = runtime
-        .apply_inbound_lifecycle_message(&instruction_id, "sese.023", &instruction)
+        .apply_inbound_lifecycle_message(
+            &originator_message(&instruction_id),
+            "sese.023",
+            &instruction,
+        )
         .expect("record BAH-wrapped sese.023 fixture");
     assert_eq!(instruction_outcome.action(), "recorded");
     let instruction_status = runtime
-        .message_status(&instruction_id)
+        .message_status(&originator_message(&instruction_id))
         .expect("instruction status");
     assert_eq!(instruction_status.status_label(), "Accepted");
     assert_eq!(instruction_status.settlement_quantity(), Some("500"));
@@ -407,7 +411,11 @@ fn checked_in_securities_fixtures_validate_and_link_through_torii_profile() {
     );
     assert!(runtime.check_and_record_inbound(&status_advice_id, &(status_advice_metadata)));
     let status_advice_outcome = runtime
-        .apply_inbound_lifecycle_message(&status_advice_id, "sese.024", &status_advice)
+        .apply_inbound_lifecycle_message(
+            &originator_message(&status_advice_id),
+            "sese.024",
+            &status_advice,
+        )
         .expect("apply BAH-wrapped sese.024 fixture");
     assert_eq!(
         status_advice_outcome.referenced_message_id(),
@@ -417,13 +425,13 @@ fn checked_in_securities_fixtures_validate_and_link_through_torii_profile() {
     assert_eq!(status_advice_outcome.lifecycle_reason_code(), Some("NORE"));
     assert_eq!(status_advice_outcome.action(), "marked_pending");
     let pending_instruction = runtime
-        .message_status(&instruction_id)
+        .message_status(&originator_message(&instruction_id))
         .expect("pending instruction status");
     assert_eq!(pending_instruction.status_label(), "Pending");
     assert_eq!(pending_instruction.pacs002_code(), "PDNG");
     assert_eq!(pending_instruction.hold_reason_code(), Some("NORE"));
     let status_advice_record = runtime
-        .message_status(&status_advice_id)
+        .message_status(&originator_message(&status_advice_id))
         .expect("status-advice lifecycle status");
     assert_eq!(status_advice_record.status_label(), "Accepted");
     assert_eq!(
@@ -479,10 +487,14 @@ fn checked_in_securities_fixtures_validate_and_link_through_torii_profile() {
         runtime
             .check_and_record_inbound(&confirmed_instruction_id, &(confirmed_instruction_metadata),)
     );
-    assert!(runtime.mark_queued(&confirmed_instruction_id));
+    assert!(runtime.mark_queued(&originator_message(&confirmed_instruction_id)));
     assert!(runtime.check_and_record_inbound(&confirmation_id, &(confirmation_metadata)));
     let confirmation_outcome = runtime
-        .apply_inbound_lifecycle_message(&confirmation_id, "sese.025", &confirmation)
+        .apply_inbound_lifecycle_message(
+            &originator_message(&confirmation_id),
+            "sese.025",
+            &confirmation,
+        )
         .expect("apply BAH-wrapped sese.025 fixture");
     assert_eq!(
         confirmation_outcome.referenced_message_id(),
@@ -490,11 +502,11 @@ fn checked_in_securities_fixtures_validate_and_link_through_torii_profile() {
     );
     assert_eq!(confirmation_outcome.action(), "marked_settled");
     let settled = runtime
-        .message_status("sese.023:PVP-FIXTURE-1")
+        .message_status(&originator_message("sese.023:PVP-FIXTURE-1"))
         .expect("referenced settlement status");
     assert_eq!(settled.pacs002_code(), "ACSC");
     let confirmation_status = runtime
-        .message_status(&confirmation_id)
+        .message_status(&originator_message(&confirmation_id))
         .expect("confirmation status");
     assert_eq!(confirmation_status.settlement_quantity(), Some("250000"));
     assert_eq!(confirmation_status.plan_atomicity(), Some("ALL_OR_NOTHING"));

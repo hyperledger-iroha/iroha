@@ -158,6 +158,27 @@ impl CapturedDirectory {
     }
 }
 
+impl RetainedServiceProfile {
+    /// Project a role's public key from a fresh native read under the original directory.
+    /// The caller owns the whole-profile checks around this policy projection.
+    pub(crate) fn fresh_provider_role_key(
+        &self,
+        prepared: &PreparedLocalnet,
+        manifest: &StreamTokenAuthorityManifest,
+        provider: ProviderId,
+        role: StreamTokenAuthorityRole,
+    ) -> crate::managed::Result<iroha_crypto::PublicKey> {
+        if prepared != &self.prepared || manifest != &self.manifest {
+            return Err(invalid());
+        }
+        let selected = self.manifest.provider(provider)?;
+        // Use the private directory itself. The captured key source would reuse the
+        // original bytes and miss a credential replacement during policy selection.
+        let directory = &self.image.provider(selected.slot)?.directory;
+        read_role_key(directory, selected.authority(role)?).map(|key| key.public_key().clone())
+    }
+}
+
 impl ServiceKeySource for CapturedDirectory {
     fn service_key(&self, name: &str) -> crate::managed::Result<KeyPair> {
         let key = decode_service_private_key(self.read(name, MAX_ROLE_CREDENTIAL_BYTES)?)?;

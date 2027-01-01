@@ -1,7 +1,8 @@
 import FastpqManifestCodec
 
-/-! Emit the same 72 frames as FastpqManifestOracle.rs. Exercise the
-production bounds and ordered scan on the generated sparse inventory. -/
+/-! Emit the same 264 frames as FastpqManifestOracle.rs. Exercise the
+production bounds and ordered scan on the generated sparse inventory.
+Trees of 0 to 65 leaves reach two full groups of 32 and a rest. -/
 namespace Fastpq.Security.ManifestReplay
 open SourceAdmission (Hash Source Entry Leaf)
 open ManifestCodec
@@ -26,7 +27,7 @@ def line (name : String) (i : Nat) (bs : Bytes) :=
 def run : IO Unit := do
   let mut es := []
   let mut ls := []
-  for n in List.range 18 do
+  for n in List.range 66 do
     let some bs := SourceManifest.build codec block es ls
       | throw (IO.userError s!"refused tree of size {n}")
     line "complete" n bs

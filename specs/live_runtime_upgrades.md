@@ -200,9 +200,11 @@ The release compiles each closed recipe from the baseline and these additions al
 |---|---|---|---|
 | `runtime_private_swap_foundation_v1` | `iroha.private_swap.v1` | five bindings and four empty tables | `private_swap_genesis_parameter_v1` |
 | `runtime_sccp_foundation_v1` | `iroha.sccp.risk.v1`, `iroha.sccp.light_client.ton-testnet.v2` | two bindings, five rebindings, two empty tables and one verifier hook | `sccp_genesis_parameter_v1` |
+| `runtime_sccp_solana_foundation_v1` | `iroha.sccp.risk.v1`, `iroha.sccp.light_client.ton-testnet.v2`, `iroha.sccp.light_client.solana-mainnet.v1` | those of `runtime_sccp_foundation_v1` and a second verifier hook | `sccp_solana_genesis_parameter_v1` |
 | `runtime_sorafs_reliability_foundation_v1` | `iroha.sorafs.reliability.v1` | seventeen existing SoraFS bindings move to its implementation; no interface or table is added | `sorafs_reliability_genesis_parameter_v1` |
 | `runtime_citizen_referenda_foundation_v1` | `iroha.governance.referenda.v1` | one binding, two rebindings and two empty tables | `citizen_referenda_genesis_parameter_v1` |
 | `runtime_sccp_citizen_referenda_foundation_v1` | `iroha.sccp.risk.v1`, `iroha.sccp.light_client.ton-testnet.v2`, `iroha.governance.referenda.v1` | three bindings, seven rebindings, four empty tables and one verifier hook | `sccp_citizen_referenda_genesis_parameter_v1` |
+| `runtime_sccp_solana_citizen_referenda_foundation_v1` | `iroha.sccp.risk.v1`, `iroha.sccp.light_client.ton-testnet.v2`, `iroha.sccp.light_client.solana-mainnet.v1`, `iroha.governance.referenda.v1` | those of `runtime_sccp_citizen_referenda_foundation_v1` and a second verifier hook | `sccp_solana_citizen_referenda_genesis_parameter_v1` |
 | `runtime_npos_election_foundation_v1` | `iroha.npos.election.v1` | one candidate registration binding selects [weighted elections](npos_election.md) | `npos_election_genesis_parameter_v1` |
 | `runtime_commission_only_foundation_v1` | `iroha.staking.commission.v1` | one validator registration binding permits commission-only terms | `commission_only_genesis_parameter` |
 | `runtime_axt_source_receipts_foundation_v1` | `iroha.runtime.lifecycle.v1`, `iroha.runtime.native_amx_capture.v1`, `iroha.runtime.axt.source_receipts.v1` | keyed State with lifecycle and native AMX capture projected onto the receipt service | `axt_source_receipts_genesis_parameter_v1` |
@@ -235,9 +237,9 @@ genesis. A genesis that signs one this release does not publish is invalid. It n
 starts on the baseline selection instead, so a misspelled recipe or one from another
 release cannot go unnoticed.
 
-A network founded with `runtime_sccp_foundation_v1` or
-`runtime_sccp_citizen_referenda_foundation_v1` can activate SCCP route revisions
-without a governed runtime change (`sccp.md` §4.14.8). Neither recipe selects a profile
+A network founded with one of the four `runtime_sccp_…` recipes can activate SCCP route
+revisions without a governed runtime change (`sccp.md` §4.14.8). Only the two with
+`solana` in their name include Solana's verifier. None of them selects a profile
 version or authorizes a route. This release compiles no SoraFS authority services
 (`iroha.sorafs.authority_governance.v1`) for a root that has selected the SCCP accounting, whether
 at genesis or by change set. Such a root needs a release that composes them first.

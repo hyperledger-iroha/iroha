@@ -5711,52 +5711,49 @@ Replay checks use $e$ with a Norito length. At both arm64 \texttt{pow58}
 call sites, Lean checks all 130 words and 22 nested calls for any contents of the 512-byte stack region.
 
 \textbf{Checking the signature.}
-Lean uses 24 Mach-O commands to read 10,304 instruction words and 2,016 bytes of literals.
-The 501-word test matches the point decoder for every 32-byte key $A$.
-The 11 Dalek routines use at most 1,840 stack bytes.
-The adapter rejects five key errors and an identity $R$ before passing a
-96-byte key. Lean checks 32 relocated words and traces six \texttt{memcpy} calls
-and one \texttt{bzero} call to their slots.
+Given the layout, Lean checks that the \mbox{32-byte} key is nonzero and compares
+all 50 authority bytes. With access to both buffers, the mapped code copies up to
+128 pending bytes. The verifier preserves the result pointer in X27. Live inputs,
+fee validation, account calculation, key parsing, encoding and compression remain open.
 
-Three SHA-512 updates absorb $R\parallel A\parallel m$. Lean reduces the digest in 138 modeled steps to $k$,
-its little-endian value modulo $\ell$, the order of $B$.
-The model then accepts exactly when $S<\ell$ and \mbox{$[S]B+[k](-A)$} encodes to $R$.
+Lean relinks 5,822 verifier words using nine recovered addresses.
+For $B$ of order $\ell$, the model rejects $S\geq\ell$ and reduces the little-endian SHA-512 digest of
+\mbox{$R\parallel A\parallel m$} modulo $\ell$ to $k$.
+For admissible $A$ and nonidentity $R$, it accepts iff the encoding of \mbox{$[k](-A)+[S]B$} matches $R$.
 
-The 607-byte transfer has a version byte and four fields (140, 413, 2 and
-51 bytes) for the 64-byte signature, 411-byte payload, absent multisig and
-32-byte key. In $e$, \mbox{\texttt{00 00 00 00 9b 03}} gives the tag and length
-$27+3\cdot128=411$. The signature check passes for $m$ and fails for $e$.
+The 64-byte signature uses offsets $14+2i$ for $0\le i<64$. The final 32 bytes hold $A$.
+In the 607-byte transfer, the \mbox{411-byte} payload starts at offset 143.
+The prefix for $e$ is \mbox{\texttt{00 00 00 00 9b 03}}. The signature verifies for $m$ and fails for $e$.
 
-The ordered digest covers $42+8+8+613=671$ bytes for one signed \mbox{613-byte} entry.
+For one signed \mbox{613-byte} entry, the ordered digest covers $42+8+8+613=671$ bytes.
 
 \textbf{What the node counts.}
 A 40-byte header replaces the version byte in the \mbox{646-byte} frame.
 Fees cover $411+40+50=501$ bytes. Rust and Lean meter the \mbox{606-byte} body
 as 462 elements and 2,714 bytes, including 316 elements and 1,535 bytes for the instruction.
 
-A receipt binds the body hash. A cache miss requires verification on $m$.
-Block~5 excludes hashes from block~4. A replacement for block~4 checks heights~1 through~3.
+Block receipts bind the envelope. Equation receipts bind the key, signature and $m$.
+Block~5 excludes block~4 hashes. A replacement block~4 checks heights~1--3.
 
 \textbf{Effect selection.}
 Only calls 2 and 5 move funds, so leaf~1 cites call~5.
 The \mbox{164-byte} D7 manifest binds both leaves.
 \texttt{BundleSelection} gives caller and ledger the same leaf and effect number.
 \texttt{CheckedPayment.witness} checks both updates.
-For $n$ effects with $B$ bytes of row data, preparation charges each active
-budget $n$ elements and $529n+B$ bytes. Lean tracks all five amounts and
-the single handoff of the 232-byte tape descriptor.
+For $n$ effects and $B$ row bytes, each active budget pays $n$ elements and
+$529n+B$ bytes. Leaf and pool addresses and the owner word fit in 64 bits.
 
 \textbf{Whose permission counts?}
-Lean checks the signer's grants in the opening ledger.
-The effect number selects the transfer, proof frame and root. The signed and
-archived amounts match byte for byte. The credit starts at the debit's closing root.
+Lean checks the signer's opening grants.
+Both changes use the exact decimal from the signed payload. Columns 269--284 hold the old and new
+leaf digests at row 0 for the debit and row 32,768 for the credit.
 
-\texttt{RegisteredPower} binds the modeled check to the signed entry. For the loaded AIR
-and $2^{40}$ queries, the probability of successful replay and acceptance without
+\texttt{RegisteredPending} binds the check to the signed entry. With the loaded AIR
+and $2^{40}$ queries, the chance of successful replay and acceptance without
 a matching witness is $<2^{-157}$ classically and $\le 2^{-114}$ for quantum queries.
 
 Both bounds exclude signature forgery and assume finality, source agreement,
-valid layouts and acquire--release ordering. The full binary and runtime remain unverified.
+valid layouts and acquire--release ordering. Batches, receipts and the full binary remain open.
 
 \clearpage
 \section{Guide to the Sources}

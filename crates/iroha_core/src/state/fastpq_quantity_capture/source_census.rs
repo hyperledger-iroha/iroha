@@ -64,6 +64,8 @@ impl QuantitySourceEntrySeal {
 #[cfg(test)]
 thread_local! {
     pub(super) static TAPE_MEASUREMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Independent tape replays whose final context hash was redundant.
+    static EQUAL_CHAINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Move-only retention of the exact original inventory and its quantity projection.
@@ -89,10 +91,37 @@ pub(super) struct QuantitySourceCensus {
     pool: AllocationBudget,
 }
 
+/// Replay from ordinal zero, counting the same immutable effects as we hash.
+/// No counter, prefix or commitment from the execution journal is an input.
+/// Compact tapes contain a length-prefixed context and a length-prefixed sequence of
+/// bare effects. `QuantityTapeLength` removes the standalone headers and
+/// padding and accounts for both the element and sequence length prefixes.
+/// A miss leaves the caller's original count and ordered replay untouched.
+fn measured_replay(
+    wire: &FastpqExecutionEffectsV1,
+) -> Option<(u64, FastpqExecutionEffectCommitmentV1)> {
+    if norito::core::effective_decode_flags().is_some() || norito::core::prepaid_validation_active()
+    {
+        return None;
+    }
+    let FastpqExecutionEffectsV1 { context, effects } = wire;
+    // This also requires an unmetered compact encoding root.
+    let mut length = QuantityTapeLength::new(*context, None)?;
+    let mut tape = FastpqExecutionEffectCommitmentV1::new(*context);
+    for effect in effects {
+        let frame = tape.append_measured(effect.into()).ok()??;
+        length = length.append(frame)?;
+    }
+    let bytes = u64::try_from(length.bytes()?).ok()?;
+    (bytes <= norito::core::max_archive_len()).then_some((bytes, tape))
+}
+
+/// Check one original tape's size, ordered commitment and live journal binding.
 fn entry_seal(
     archive: &QuantityCandidateArchive,
     source: FastpqSourceStatementContextV1,
     entry: FastpqSourceExecutionEntryV1,
+    encoded_contexts: bool,
 ) -> Result<(QuantitySourceEntrySeal, QuantityCandidateUsage, bool), QuantityCaptureIssue> {
     let context = FastpqExecutionEffectContextV1 { source, entry };
     let empty = FastpqExecutionEffectsV1 {
@@ -105,10 +134,14 @@ fn entry_seal(
     TAPE_MEASUREMENTS.set(TAPE_MEASUREMENTS.get() + 1);
     let effect_count =
         u32::try_from(wire.effects.len()).map_err(|_| QuantityCaptureIssue::Capacity)?;
-    let frame_bytes = u64::try_from(
-        norito::canonical_frame_len(wire).map_err(|_| QuantityCaptureIssue::InvalidFacts)?,
-    )
-    .map_err(|_| QuantityCaptureIssue::Capacity)?;
+    let replayed = measured_replay(wire);
+    let frame_bytes = match replayed {
+        Some((bytes, _)) => bytes,
+        None => u64::try_from(
+            norito::canonical_frame_len(wire).map_err(|_| QuantityCaptureIssue::InvalidFacts)?,
+        )
+        .map_err(|_| QuantityCaptureIssue::Capacity)?,
+    };
     let usage = if let Some(captured) = captured {
         if captured.context != context
             || wire.context != context
@@ -117,11 +150,13 @@ fn entry_seal(
             || captured.measurement.full.entries != 1
             || captured.measurement.full.deltas != u64::from(effect_count)
             || captured.measurement.full.statement_bytes != frame_bytes
-            || wire
-                .effects
-                .iter()
-                .enumerate()
-                .any(|(index, effect)| usize::try_from(effect.ordinal).ok() != Some(index))
+            // A completed append_measured already checked each contiguous ordinal.
+            || (replayed.is_none()
+                && wire
+                    .effects
+                    .iter()
+                    .enumerate()
+                    .any(|(index, effect)| usize::try_from(effect.ordinal).ok() != Some(index)))
         {
             return Err(QuantityCaptureIssue::InvalidFacts);
         }
@@ -129,10 +164,35 @@ fn entry_seal(
     } else {
         QuantityCandidateUsage::default()
     };
-    // Independently replay every effect and finalize the tape before
-    // consulting the live journal. This preserves context encoding failures.
-    let tape = FastpqExecutionEffectCommitmentV1::try_from(wire)
-        .map_err(|_| QuantityCaptureIssue::InvalidFacts)?;
+    // Replay every effect from ordinal zero without reading the journal.
+    let tape = match replayed {
+        Some((_, tape)) => tape,
+        None => FastpqExecutionEffectCommitmentV1::try_from(wire)
+            .map_err(|_| QuantityCaptureIssue::InvalidFacts)?,
+    };
+    // Looking up the original is pure. Only consume its verdict early on
+    // exact equality, including context, count and the independently rebuilt
+    // chain. The mandatory dense projection already encoded this very context.
+    // A measured replay requires an unmetered compact root and the complete
+    // tape (which contains the context) still fits the current archive cap.
+    // No output of the redundant final two hashes survives this comparison.
+    if encoded_contexts
+        && effect_count != 0
+        && replayed.is_some()
+        && frame_bytes <= norito::core::max_archive_len()
+        && let Ok((commitment, true)) = archive.commitments.original(context)
+        && tape == commitment
+    {
+        #[cfg(test)]
+        EQUAL_CHAINS.set(EQUAL_CHAINS.get() + 1);
+        let seal = QuantitySourceEntrySeal {
+            commitment,
+            frame_bytes,
+        };
+        return Ok((seal, usage, true));
+    }
+    // Retain the original encoding error before any journal error. Unequal
+    // chains still compare their final digests, even on an unmetered thread.
     let effects_digest = tape
         .digest()
         .map_err(|_| QuantityCaptureIssue::InvalidFacts)?;
@@ -170,13 +230,19 @@ pub(super) fn seal_entries(
 ) -> Result<(QuantityCandidateUsage, usize), QuantityCaptureIssue> {
     use rayon::prelude::*;
 
-    // A small block cannot amortize dispatch. A nested or metered caller must
-    // visit every value on the original thread, in its original codec scope.
+    // This borrow spans every worker and any ordered retry. A different
+    // slice, even one with equal entries, never inherits the encoding check.
+    let encoded = archive.commitments.encoded_all_contexts(source, inputs);
+
+    // A small block cannot amortize dispatch. Nesting, meters, explicit layouts
+    // and prepaid validation must stay on the caller's original thread.
     if inputs.len() >= 256
         && norito::core::unmetered_encode_root()
+        && norito::core::effective_decode_flags().is_none()
+        && !norito::core::prepaid_validation_active()
         && let Some(pool) = pool.filter(|pool| pool.current_num_threads() > 1)
     {
-        let (first, usage, found) = entry_seal(archive, source, inputs[0])?;
+        let (first, usage, found) = entry_seal(archive, source, inputs[0], encoded)?;
         // Initialize the fixed backing without a second result vector. Every
         // position except the first is overwritten before a successful return.
         for _ in inputs {
@@ -194,7 +260,7 @@ pub(super) fn seal_entries(
                     let mut present = 0usize;
                     for (slot, &input) in slots.iter_mut().zip(chunk) {
                         let (seal, contribution, found) =
-                            entry_seal(archive, source, input).ok()?;
+                            entry_seal(archive, source, input, encoded).ok()?;
                         *slot = seal;
                         subtotal = subtotal.checked_add(contribution)?;
                         present += usize::from(found);
@@ -216,7 +282,7 @@ pub(super) fn seal_entries(
     let mut usage = QuantityCandidateUsage::default();
     let mut present = 0usize;
     for &entry in inputs {
-        let (seal, contribution, found) = entry_seal(archive, source, entry)?;
+        let (seal, contribution, found) = entry_seal(archive, source, entry, encoded)?;
         present += usize::from(found);
         usage = usage
             .checked_add(contribution)
@@ -390,7 +456,8 @@ impl QuantitySourceCensus {
         let mut present = 0usize;
         for (retained, original) in self.entries.as_slice().iter().zip(self.inventory.entries()) {
             let found = if metered || retained.frame_bytes > norito::core::max_archive_len() {
-                let (current, _, found) = entry_seal(archive, self.inventory.source(), *original)?;
+                let (current, _, found) =
+                    entry_seal(archive, self.inventory.source(), *original, false)?;
                 if retained != &current {
                     return Err(QuantityCaptureIssue::InvalidFacts);
                 }
@@ -532,5 +599,284 @@ impl StateBlock<'_> {
                 .fastpq_quantity_candidate
                 .poison(issue);
         }
+    }
+}
+
+/// Differential checks against the complete tape writer and ordinary replay.
+#[cfg(test)]
+mod replay_tests {
+    use super::super::tests::with_sealed_quantity_source_census;
+    use super::*;
+    use crate::state::fastpq_source_inventory::native_capture_fixture::{
+        seal_native_source, with_native_capture_source,
+    };
+    use iroha_data_model::fastpq::{FastpqSourceExecutionKindV1, FastpqSourceRouteV1};
+    use norito::core as codec;
+
+    /// Only the original dense slice can consume the prior encoding. Check
+    /// both paths with the same paid tape, exact backing and nested codec.
+    #[test]
+    fn dense_replay_matches_detached_slice_and_nested_replay() {
+        with_native_capture_source(true, |_, mut block, _recording, mut proposal, _| {
+            let before = EQUAL_CHAINS.get();
+            seal_native_source(&mut block, &mut proposal).unwrap();
+            assert_eq!(EQUAL_CHAINS.get(), before + 1);
+            let archive = &block.fastpq_quantity_candidate;
+            let QuantitySourceCensusState::Sealed(census) = &archive.source_census else {
+                panic!("missing census")
+            };
+            let source = census.inventory.source();
+            let inputs = census.inventory.entries();
+            let copy = inputs.to_vec();
+            assert!(archive.commitments.encoded_all_contexts(source, inputs));
+            assert!(!archive.commitments.encoded_all_contexts(source, &copy));
+            let mut foreign = source;
+            foreign.height += 1;
+            assert!(!archive.commitments.encoded_all_contexts(foreign, inputs));
+            let short = AllocationBudget::new(0);
+            let visits = TAPE_MEASUREMENTS.get();
+            assert!(matches!(
+                QuantitySourceCensus::prepare(&block, &short),
+                Err(QuantityCaptureIssue::Admission(_))
+            ));
+            assert_eq!(TAPE_MEASUREMENTS.get(), visits);
+            assert_eq!(short.reserved_bytes(), 0);
+            let budget = AllocationBudget::new(size_of::<QuantitySourceEntrySeal>());
+            let replay = |rows: &[FastpqSourceExecutionEntryV1]| {
+                let mut out = ChargedBuffer::new(rows.len(), &budget).unwrap();
+                let totals = seal_entries(archive, source, rows, &mut out, None).unwrap();
+                assert_eq!(out.as_slice(), census.entries());
+                totals
+            };
+            let expected = replay(&copy);
+            {
+                let _depth = codec::EncodeValueDepthGuard::enter().unwrap();
+                assert_eq!(replay(inputs), expected);
+            }
+            assert_eq!(EQUAL_CHAINS.get(), before + 1);
+            assert_eq!(replay(inputs), expected);
+            assert_eq!(EQUAL_CHAINS.get(), before + 2);
+            assert_eq!(budget.reserved_bytes(), 0);
+        });
+    }
+
+    /// Even an explicit selection of the default layout requires caller-side
+    /// replay. Count real tape visits so an identical worker result cannot pass.
+    #[test]
+    fn explicit_layout_keeps_parallel_size_census_on_caller() {
+        with_sealed_quantity_source_census(|block, _, _, _| {
+            let archive = &block.fastpq_quantity_candidate;
+            let QuantitySourceCensusState::Sealed(census) = &archive.source_census else {
+                panic!("missing census")
+            };
+            let context = *census.entries()[0].commitment.context();
+            let mut inputs: Vec<_> = (0_u32..257)
+                .map(|index| FastpqSourceExecutionEntryV1 {
+                    entry_hash: Hash::new(index.to_le_bytes()),
+                    ..context.entry
+                })
+                .collect();
+            inputs[129] = context.entry;
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .unwrap();
+            let budget =
+                AllocationBudget::new(2 * inputs.len() * size_of::<QuantitySourceEntrySeal>());
+            let run = |workers| {
+                let before = TAPE_MEASUREMENTS.get();
+                let mut out = ChargedBuffer::new(inputs.len(), &budget).unwrap();
+                let totals =
+                    seal_entries(archive, context.source, &inputs, &mut out, workers).unwrap();
+                (TAPE_MEASUREMENTS.get() - before, totals, out)
+            };
+            assert_eq!(run(Some(&pool)).0, 1);
+            for layout in [codec::WireLayout::Compact, codec::WireLayout::Dense] {
+                let _layout = codec::WireLayoutGuard::enter(layout);
+                assert!(codec::unmetered_encode_root());
+                let (_, expected, serial) = run(None);
+                let (visits, actual, guarded) = run(Some(&pool));
+                assert_eq!(visits, inputs.len());
+                assert_eq!(actual, expected);
+                assert_eq!(guarded.as_slice(), serial.as_slice());
+            }
+            assert_eq!(budget.reserved_bytes(), 0);
+        });
+    }
+
+    /// A changed effect keeps its context, ordinal, count and encoded size.
+    /// The mandatory journal still seals, but the optional tape must fail.
+    #[test]
+    fn a_dense_manifest_cannot_certify_a_changed_tape() {
+        use crate::state::{StateReadOnly, output_capacity::ExecutionOutputSealMetadata};
+        use iroha_data_model::sumeragi_finality::SccpFinalityHeaderV1;
+
+        with_native_capture_source(true, |_, mut block, _recording, mut proposal, _| {
+            let budget = block.pipeline_ivm_prepared_cache.execution_budget().clone();
+            let altered = Hash::new(b"different tape authorization");
+            let before = EQUAL_CHAINS.get();
+            let mut changed = 0;
+            block.fastpq_quantity_candidate.entries.for_each_mut(|row| {
+                let mut effects = row.effects.clone();
+                assert_ne!(effects[0].authorization_context, altered);
+                effects[0].authorization_context = altered;
+                let tape = QuantityTape::prepare(
+                    row.context,
+                    &effects,
+                    &[],
+                    altered,
+                    altered,
+                    effects.len(),
+                    &budget,
+                )
+                .unwrap();
+                assert_eq!(
+                    measured_replay(tape.wire()).unwrap().0,
+                    row.measurement.full.statement_bytes
+                );
+                row.tape = tape;
+                changed += 1;
+            });
+            assert_eq!(changed, 1);
+            block
+                .seal_execution_outputs(&mut proposal, |state, source, _| {
+                    Ok::<_, String>(ExecutionOutputSealMetadata {
+                        sccp_finality_header: SccpFinalityHeaderV1::inactive(
+                            *state.network_id().as_bytes(),
+                            source.header().height().get(),
+                            source.header().creation_time_ms,
+                        )
+                        .unwrap(),
+                        committed_fragment_count: u64::try_from(state.committed_fragment_count())
+                            .unwrap(),
+                    })
+                })
+                .unwrap();
+            let archive = &block.fastpq_quantity_candidate;
+            let inventory = block
+                .fastpq_source_inventory
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap();
+            assert!(
+                archive
+                    .commitments
+                    .encoded_all_contexts(inventory.source(), inventory.entries())
+            );
+            assert_eq!(archive.issue, Some(QuantityCaptureIssue::InvalidFacts));
+            assert_eq!(EQUAL_CHAINS.get(), before);
+        });
+    }
+
+    /// Cover a paid transfer, all other effect tags and a long compact sequence.
+    #[test]
+    fn measured_replay_matches_full_frames_and_ordered_commitments() {
+        with_sealed_quantity_source_census(|block, _, _, _| {
+            let archive = &block.fastpq_quantity_candidate;
+            let QuantitySourceCensusState::Sealed(census) = &archive.source_census else {
+                panic!("original census retained")
+            };
+            let context = *census.entries()[0].commitment.context();
+            let original = archive.entries[&context.entry.entry_hash].wire();
+            let (transfer, values) = original
+                .effects
+                .iter()
+                .find_map(|effect| match &effect.kind {
+                    FastpqExecutionEffectKindV1::Transfer(values) => Some((effect, values)),
+                    _ => None,
+                })
+                .expect("signed transfer");
+            let change = FastpqExecutionSupplyChangeV1 {
+                balance: values.source.clone(),
+                amount: Quantity::from(1_u32),
+                balance_before: Quantity::from(128_u32),
+                balance_after: Quantity::from(127_u32),
+                supply_before: Quantity::from(u64::MAX),
+                supply_after: Quantity::from(u64::MAX - 1),
+            };
+            let kinds = [
+                transfer.kind.clone(),
+                FastpqExecutionEffectKindV1::Burn(change.clone()),
+                FastpqExecutionEffectKindV1::Mint(change),
+                FastpqExecutionEffectKindV1::Retire(values.source.asset.clone()),
+            ];
+            for route in [context.entry.route, FastpqSourceRouteV1::Unrouted] {
+                let mut wire = FastpqExecutionEffectsV1 {
+                    context,
+                    effects: Vec::new(),
+                };
+                wire.context.entry.route = route;
+                if route == FastpqSourceRouteV1::Unrouted {
+                    wire.context.entry.execution_kind =
+                        FastpqSourceExecutionKindV1::ProtocolPurpose;
+                }
+                for count in [0, 1, 2, 4, 64, 129] {
+                    for index in wire.effects.len()..count {
+                        wire.effects.push(FastpqExecutionEffectV1 {
+                            ordinal: u32::try_from(index).unwrap(),
+                            kind: kinds[index % kinds.len()].clone(),
+                            ..transfer.clone()
+                        });
+                    }
+                    let full = norito::encode_canonical(&wire).unwrap();
+                    let expected = FastpqExecutionEffectCommitmentV1::try_from(&wire).unwrap();
+                    let (bytes, replay) = measured_replay(&wire).unwrap();
+                    assert_eq!(bytes, u64::try_from(full.len()).unwrap());
+                    assert_eq!(replay, expected);
+                    assert_eq!(replay.digest().unwrap(), expected.digest().unwrap());
+                }
+                wire.effects[128].ordinal = 127;
+                assert!(measured_replay(&wire).is_none());
+                assert!(FastpqExecutionEffectCommitmentV1::try_from(&wire).is_err());
+            }
+        });
+    }
+
+    /// A scoped traversal must still see the original visits and refusals.
+    #[test]
+    fn census_replays_in_scope_and_preserves_codec_refusal() {
+        with_sealed_quantity_source_census(|block, _, _, _| {
+            let archive = &block.fastpq_quantity_candidate;
+            let QuantitySourceCensusState::Sealed(census) = &archive.source_census else {
+                panic!("original census retained")
+            };
+            let context = *census.entries()[0].commitment.context();
+            let wire = archive.entries[&context.entry.entry_hash].wire();
+            let run = || entry_seal(archive, context.source, context.entry, false);
+            let expected = run().unwrap();
+            assert_eq!(expected.0, census.entries()[0]);
+            let check = || {
+                assert!(measured_replay(wire).is_none());
+                assert_eq!(run().unwrap(), expected);
+            };
+            {
+                let _depth = codec::EncodeValueDepthGuard::enter().unwrap();
+                check();
+            }
+            {
+                let _layout = codec::DecodeFlagsGuard::enter(codec::WireLayout::Dense.code());
+                check();
+            }
+            codec::with_decode_limits_scope(norito::canonical_decode_limits(1 << 20), check);
+            let limits = codec::EncodeWorkLimits {
+                max_frame_bytes: 1 << 20,
+                max_byte_visits: usize::MAX,
+                max_operations: 0,
+                max_depth: 256,
+            };
+            let result = codec::with_bounded_encode_work(limits, || {
+                assert!(measured_replay(wire).is_none());
+                assert_eq!(run(), Err(QuantityCaptureIssue::InvalidFacts));
+                Ok(())
+            });
+            assert!(matches!(
+                result,
+                Err(codec::BoundedEncodeWorkError::Refused(
+                    codec::EncodeWorkRefusal::Operations
+                ))
+            ));
+            assert_eq!(run().unwrap(), expected);
+        });
     }
 }

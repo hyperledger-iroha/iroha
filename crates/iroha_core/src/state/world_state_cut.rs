@@ -561,13 +561,20 @@ pub(crate) enum OriginalSealError {
 impl StateBlock<'_> {
     /// Seal R and retain the corresponding pre-tail journal under one exclusive
     /// borrow. No projection can escape to a different overlay or later attempt.
-    pub(crate) fn seal_original_execution(
+    ///
+    /// `check` reads this overlay once, and its output follows a complete seal. It
+    /// may run while workers still hash the events: from there on the exclusive
+    /// borrow changes only the cut capture, which no output check reads. A codec
+    /// scope charges in order, so there and at genesis `check` runs after the seal.
+    pub(crate) fn seal_original_execution<T>(
         &mut self,
-    ) -> Result<WorldStateTransition, OriginalSealError> {
+        check: impl Fn(&Self) -> T,
+    ) -> Result<(WorldStateTransition, T), OriginalSealError> {
         use OriginalSealError::{Commitment, Journal};
         if crate::runtime::keyed_state::selected(self.world.runtime_selection.get()) {
             // The keyed seal itself retains the immutable execution version.
-            return self.seal_state_transition().map_err(Commitment);
+            let transition = self.seal_state_transition().map_err(Commitment)?;
+            return Ok((transition, check(self)));
         }
         let budget = self.state_ref.ivm_execution_budget();
         // Reserve the journal's two lane buffers and visited-field scratch before
@@ -576,8 +583,10 @@ impl StateBlock<'_> {
         // codec must still observe both independent traversals and their charges.
         let shared = (self.world_cut_capture.is_none() && norito::core::unmetered_encode_root())
             .then(|| JournalCapture::reserve_projection(&budget));
-        let (transition, post) = self
-            .lthash_transition()
+        let overlay: &Self = self;
+        let early = norito::core::unmetered_encode_root() && !overlay._curr_block.is_genesis();
+        let (transition, post, checked) = overlay
+            .lthash_transition(|| early.then(|| check(overlay)))
             .map_err(|reason| Commitment(CutError::Invalid(reason)))?;
         let expected = transition
             .world_state_root
@@ -589,7 +598,7 @@ impl StateBlock<'_> {
                     "World cut original result changed during retry".into(),
                 )));
             }
-            return Ok(transition);
+            return Ok((transition, checked.unwrap_or_else(|| check(self))));
         }
         let entries = post.entries();
         let capture = match shared {
@@ -608,7 +617,7 @@ impl StateBlock<'_> {
             )));
         }
         self.world_cut_capture = Some(capture);
-        Ok(transition)
+        Ok((transition, checked.unwrap_or_else(|| check(self))))
     }
 }
 

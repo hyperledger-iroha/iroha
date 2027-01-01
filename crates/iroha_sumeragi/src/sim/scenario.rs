@@ -274,6 +274,10 @@ pub struct ClockGuard {
     /// `wall + leads[k % len]`. Missing or empty: `[0]` (an honest builder, CT3); a Byzantine
     /// builder may post-date (positive) or back-date (negative) its blocks.
     pub leads: Vec<(usize, Vec<i64>)>,
+    /// Honest builders work ahead of the clock floor and hold the finished payload until it,
+    /// like the native builder, and tell the core the floor of every next block (§9.1). By
+    /// default they answer `EMPTY` until the floor.
+    pub early_builds: bool,
 }
 
 /// Performance bound checked by O-PERF (§8.2).

@@ -11,7 +11,7 @@
 //! Callers must enforce encoded and allocation limits
 //! before decoding, then validate shape. A successful shape check is not acceptance.
 
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::BTreeSet;
 
 use iroha_crypto::{Hash, HashOf};
 use norito::codec::{Decode, Encode};
@@ -1138,15 +1138,50 @@ pub fn validate_execution_outputs_v1<S: ExecutionInputs + ?Sized>(
     }
     let governance_rows = validate_governance_start_rows_v1(outputs, proposal_height)?;
     let outputs = &outputs[governance_rows..];
+    let mut calls = Vec::with_capacity(outputs.len());
+    let rows = validate_execution_rows(
+        outputs,
+        proposal,
+        proposal_height,
+        network_inputs,
+        &mut calls,
+    );
+    // `calls` holds the rows before the first other error, so a repeat among them comes first.
+    if repeats_ordinary_call(&mut calls) {
+        return Err("multiple outputs claim one execution call".into());
+    }
+    if rows? != network_inputs.input_count() {
+        return Err("execution outputs omit a network source".into());
+    }
+    Ok(())
+}
+
+/// Whether one call hash has several owners that are not all anonymous Network inputs.
+/// Sorting puts the owners of one hash next to each other, with an ordinary owner first, so
+/// the first two of them decide.
+fn repeats_ordinary_call(calls: &mut [(Hash, bool)]) -> bool {
+    calls.sort_unstable();
+    calls
+        .array_windows::<2>()
+        .any(|[(first, anonymous), (second, _)]| first == second && !*anonymous)
+}
+
+/// Check every row after the governance block-start rows on its own and against its
+/// predecessors, and count the Network rows. Each checked row appends its call hash and
+/// whether an anonymous Network input owns it; the caller refuses repeated calls.
+fn validate_execution_rows<S: ExecutionInputs + ?Sized>(
+    outputs: &[ExecutionOutputV1],
+    proposal: HashOf<BlockHeader>,
+    proposal_height: u64,
+    network_inputs: &S,
+    calls: &mut Vec<(Hash, bool)>,
+) -> Result<usize, String> {
     let mut network_count = 0_usize;
     let mut phase = 0_u8;
     let mut previous_pipeline = None;
     let mut previous_time = None;
     let mut time_event = None;
     let mut pipeline_triggers = BTreeSet::new();
-    // Preserve the first owner's kind so the anonymous-repeat exception cannot
-    // authorize a collision with an ordinary Network or internal call.
-    let mut calls = BTreeMap::new();
     for output in outputs {
         output.validate_structure(proposal_height, network_inputs)?;
         match output.execution_ref() {
@@ -1196,21 +1231,9 @@ pub fn validate_execution_outputs_v1<S: ExecutionInputs + ?Sized>(
             }
             _ => (output.execution_call_hash(proposal, network_inputs)?, false),
         };
-        match calls.entry(call) {
-            Entry::Vacant(entry) => {
-                entry.insert(anonymous_network);
-            }
-            Entry::Occupied(entry) => {
-                if !(*entry.get() && anonymous_network) {
-                    return Err("multiple outputs claim one execution call".into());
-                }
-            }
-        }
+        calls.push((call, anonymous_network));
     }
-    if network_count != network_inputs.input_count() {
-        return Err("execution outputs omit a network source".into());
-    }
-    Ok(())
+    Ok(network_count)
 }
 
 /// Complete canonical frame length of one governance block-start row: every limit of the

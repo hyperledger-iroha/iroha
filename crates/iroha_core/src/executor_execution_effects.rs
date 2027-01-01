@@ -527,6 +527,23 @@ impl StateTransaction<'_, '_> {
         }
     }
 
+    /// Whether this closed root would admit the same instruction with a longer
+    /// amount. The slack covers every width of an inline whole amount together
+    /// with the length prefixes that enclose it.
+    pub(crate) fn execution_effects_admit_any_amount(&self) -> bool {
+        const SLACK: u64 = 64;
+        match &self.execution_effects.state {
+            EffectState::Root(root) => {
+                root.max_bytes == 0
+                    || root
+                        .bytes
+                        .checked_add(SLACK)
+                        .is_some_and(|bytes| bytes <= root.max_bytes)
+            }
+            EffectState::Idle | EffectState::Broken(_) => false,
+        }
+    }
+
     /// A refused, unclosed, foreign or unwound root must never apply its effects.
     pub(crate) fn execution_effects_allow_apply(&self) -> bool {
         match &self.execution_effects.state {

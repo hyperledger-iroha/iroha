@@ -12,6 +12,7 @@ the descriptor classifications missing from the instruction model, and the struc
 -- Rust: crates/iroha_data_model/src/runtime/obligation.rs::pub fn execution_selection(
 -- Rust: crates/iroha_data_model/src/runtime/obligation.rs::pub fn execution_selection_with<
 -- Rust: crates/iroha_data_model/src/runtime/obligation.rs::pub fn broken_by(
+-- Rust: crates/iroha_data_model/src/runtime/obligation.rs::pub fn broken_by_with<
 -- Rust: crates/iroha_data_model/src/runtime/obligation.rs::pub fn implementation_for(
 -- Rust: crates/iroha_data_model/src/runtime/obligation.rs::pub fn closure(
 -- Rust: crates/iroha_data_model/src/runtime/obligation.rs::fn walk_dependencies<

@@ -1,6 +1,9 @@
 //! Data availability ingest handlers and persistence helpers for Torii.
 pub mod commitments;
 #[cfg(feature = "app_api")]
+mod custody;
+mod floors;
+#[cfg(feature = "app_api")]
 mod ingest;
 mod persistence;
 pub mod pin_intents;
@@ -11,6 +14,9 @@ mod source;
 mod spool;
 #[cfg(feature = "app_api")]
 mod taikai;
+mod work;
+#[cfg(feature = "app_api")]
+pub(crate) use custody::{MediaCustody, spawn_media_custody_worker};
 #[cfg(feature = "app_api")]
 pub use ingest::upload::handler_post_da_parts;
 #[cfg(feature = "app_api")]
@@ -24,9 +30,30 @@ pub use persistence::{DaReceiptLog, ReceiptInsertOutcome, ReplayCursorStore};
 pub use spool::{DaSpoolAction, DaSpoolActionOutput, DaSpoolBatch, DaSpoolBatchReport, DaSpooler};
 use std::collections::BTreeMap;
 #[cfg(feature = "app_api")]
+pub use taikai::readback::{handler_get_taikai_fragments, handler_get_taikai_shard};
+#[cfg(feature = "app_api")]
 pub use taikai::spawn_anchor_worker;
 #[cfg(feature = "app_api")]
+pub(crate) use taikai::stream::Openings;
+#[cfg(feature = "app_api")]
 pub use taikai::taikai_ingest::recover_pending_lineages as recover_pending_taikai_lineages;
+pub(crate) use work::DaWorkLimit;
+
+/// Remove what a stopped process had begun to write into the spool. Call this before any
+/// writer starts. This does not look into the ticket directories. There such a file leaves with
+/// its paid fragment, and a few small ones of ordinary data stay.
+///
+/// # Errors
+/// Fails when a spool directory cannot be listed or a file cannot be removed.
+#[cfg(feature = "app_api")]
+pub(crate) fn remove_unpublished_artifacts(spool: &std::path::Path) -> std::io::Result<usize> {
+    if spool.as_os_str().is_empty() {
+        return Ok(0);
+    }
+    let taikai = spool.join(taikai::TAIKAI_SPOOL_SUBDIR);
+    Ok(persistence::remove_unpublished_artifacts(spool)?
+        + persistence::remove_unpublished_artifacts(&taikai)?)
+}
 
 /// The request bounds raw index work. Reserve the much larger owned records
 /// only for visible rows, keeping at most one pointer per scanned row in the

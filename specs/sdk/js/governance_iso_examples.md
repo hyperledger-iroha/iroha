@@ -310,7 +310,9 @@ checks this before forwarding a copy to `onPoll`.
 Both helpers throw `IsoMessageTimeoutError` if the bridge never reports a
 terminal state. The lower-level `submitIsoPacs008` / `submitIsoPacs009` methods
 return immediately when you need to orchestrate custom polling logic, and
-`getIsoMessageStatus` exposes a single-shot lookup.
+`getIsoMessageStatus` exposes a single-shot lookup. Message ids are unique per
+sender. If several participants sent you the same id, pass `{ sender }` with the
+participant id of the one you mean.
 
 ### Related surfaces
 

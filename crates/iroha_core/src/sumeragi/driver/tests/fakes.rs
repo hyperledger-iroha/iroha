@@ -369,6 +369,8 @@ pub struct ExecState {
     pub fail_apply: u32,
     /// The configuration every commit schedules.
     pub config: HeightConfig,
+    /// Time left before the next block may be created, if the executor knows it.
+    pub next_block: Option<std::time::Duration>,
 }
 
 /// A deterministic executor over a shared [`ExecState`], with a gate that holds executions and
@@ -395,6 +397,7 @@ impl FakeExecutor {
                 rejected: Vec::new(),
                 fail_apply: 0,
                 config,
+                next_block: None,
             })),
             gate: Arc::new((std::sync::Mutex::new(true), Condvar::new())),
             waiting: Arc::new(AtomicUsize::new(0)),
@@ -625,6 +628,10 @@ impl Executor for FakeExecutor {
 
     fn reject(&mut self, _height: u64, _view: u64, block_hash: &Hash32) {
         self.state.lock().rejected.push(*block_hash);
+    }
+
+    fn time_to_next_block(&mut self) -> Option<std::time::Duration> {
+        self.state.lock().next_block
     }
 }
 

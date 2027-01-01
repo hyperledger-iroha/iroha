@@ -8,7 +8,7 @@ summary: Standard operating procedure for SNNet-1b salt rotation & recovery.
 > **Mostly not implemented.** The code can render and check a `SaltAnnouncementV1`
 > (`tools/soranet-handshake-harness`), and a gateway loads such files from a local
 > directory (`torii.sorafs_gateway.salt_schedule_dir`). The signed envelope, the Torii
-> routes, IPNS publication, use by relays and clients, the `soranet_salt_*` metrics and
+> routes, publication in the governance DAG, use by relays and clients, the `soranet_salt_*` metrics and
 > `check_soranet_salt_skew.sh` do not exist.
 
 This runbook is the canonical operating procedure for publishing the daily
@@ -21,13 +21,13 @@ teams whenever a rotation or recovery drill is executed.
 - Salt epoch publication (daily) via governance channel.
 - Missed epoch recovery steps for gateways/clients.
 - Atomic index swaps and rollback handling.
-- Client notification (Norito envelope + IPNS pointer).
+- Client notification (Norito envelope + signed governance DAG head).
 - Telemetry, evidence capture, and audit retention.
 - Tooling references for rehearsals and verification.
 
 ## Roles & Responsibilities
 - **Salt Council (3-of-5 Dilithium3 multisig):** Draft and sign the daily `SaltAnnouncementV1`, coordinate emergency rotations, and maintain the key custody log.
-- **Directory Authority:** Attach the Ed25519 witness signature, push announcements into IPNS/SoraNS, and archive signed payloads.
+- **Directory Authority:** Attach the Ed25519 witness signature, confirm that the signed governance DAG head and SoraNS name the announcement, and archive signed payloads.
 - **Torii Operators:** Publish the announcement through `/v1/soranet/salt/*`, monitor request success, and expose the latest digest to observability.
 - **Relay Operators:** Consume the announcement within the grace window, rotate caches, evict stale circuits, and surface skew metrics.
 - **Client & SDK Owners:** Ensure applications fetch updates, respect recovery windows, and provide user-facing error handling for `SaltMismatch`.
@@ -61,7 +61,7 @@ teams whenever a rotation or recovery drill is executed.
     ```
 - **Distribution pipeline:**
   1. Salt Council prepares the announcement, signs it, and submits to Torii.
-  2. The announcement is stored in the governance DAG and exposed via IPNS (`/ipns/salt.sora.net/<epoch_id>`). The SoraNS resolver mirrors the pointer.
+  2. The announcement is stored in the governance DAG. The DAG service's mirror serves its block, and the signed-HTTP head commits it. The SoraNS resolver mirrors the block CID.
   3. Torii exposes `GET /v1/soranet/salt/latest` and `GET /v1/soranet/salt/history` responses signed with the same Norito envelope. CLI helpers emit structured Norito JSON for SDK parity.
   4. Relays cache the latest two epochs. Clients store the latest `epoch_id` and salt for circuit operations.
 - **Header broadcast:** Control-plane channel (`/soranet/control/salt`) pushes announcement digests allowing clients to detect new epochs without polling.
@@ -72,7 +72,7 @@ teams whenever a rotation or recovery drill is executed.
 |--------|---------------|---------------|-------|
 | `soranet_salt_rotation_lag_seconds` | Target ≤ 600 s, warn at 600–900 s | Page Salt Council at ≥ 900 s lag for 3 consecutive samples | Mirrors the spec requirement that rotations stay within 15 minutes of midnight UTC. |
 | `soranet_salt_skew_gauge` | Target 0, warn when > 1 for 5 min | Page relay on-call when ≥ 2 for 5 min | Indicates how many relays still advertise the previous salt epoch. |
-| `soranet_salt_publish_latency_seconds` | Target ≤ 120 s, warn at 180 s | Page directory authority at ≥ 300 s | Measures signing → Torii publication latency; fetch IPNS logs when breached. |
+| `soranet_salt_publish_latency_seconds` | Target ≤ 120 s, warn at 180 s | Page directory authority at ≥ 300 s | Measures signing → Torii publication latency; fetch the governance DAG service logs when breached. |
 | `soranet_salt_client_catchup_seconds` | Target ≤ 300 s | Page SDK leads at ≥ 600 s | Derived from client telemetry; ensures apps ingest announcements quickly. |
 | `lagging_clients` | Target 0 | Page SDK leads when > 5 | Count of clients still serving the previous epoch after the grace window. |
 | `salt_publication_missed` | Always 0 | Immediate incident when 1 | Boolean gauge toggled when the publication window is exceeded. |
@@ -105,22 +105,22 @@ invoked (e.g., delayed rotation due to governance directives).
    cargo run -p soranet-handshake-harness --features dev-tools -- salt-verify \
      --vector fixtures/soranet_handshake/salt/epoch-<epoch>.norito.json
    ```
-3. Upload the signed payload to the governance staging bucket and prepare the IPNS publish command.
+3. Upload the signed payload to the governance staging bucket.
 
 ### T+/-0 Minutes - Publish
 1. Execute the governance submission to append the record to the DAG.
-2. Publish to IPNS/SoraNS:
+2. Wait until the DAG service's signed head commits the new block, then update the SoraNS record with its block CID:
    ```bash
-   ipfs name publish --key salt-gov /ipfs/<dag-cid>
+   curl -s "$GOVERNANCE_DAG_URL/v1/sorafs/governance/dag/digests/<payload-blake3-hex>" | jq
    ```
 3. Trigger the Torii ingestion hook (`POST /v1/soranet/salt/publish`) pointing at the new record.
 4. Notify relay operators via the `#soranet-ops` channel with the epoch number, hash digest, and rollout window.
 
 ### T+5 Minutes - Propagation Validation
-1. Fetch the announcement via Torii and IPNS; compare digests:
+1. Fetch the announcement via Torii and the signed block via the DAG service; compare digests:
    ```bash
    curl -s https://torii.sora.net/v1/soranet/salt/latest | jq '.announcement.epoch_id'
-   ipfs cat /ipns/salt.sora.net/<epoch_id> | jq '.announcement.epoch_id'
+   curl -s -o block.to "$GOVERNANCE_DAG_URL/v1/sorafs/governance/dag/blocks/<block-cid-hex>/bytes"
    ```
 2. Verify relays adopted the epoch by checking `soranet_salt_skew_gauge` (target 0) and the relay audit log.
 3. Confirm clients acknowledge the new epoch through the telemetry dashboard (`lagging_clients` must stay within tolerance).
@@ -148,7 +148,7 @@ invoked (e.g., delayed rotation due to governance directives).
 
 ## Telemetry & Audit Trail
 - **Metrics & alerts:** The [SLO matrix](#slo--alert-matrix) defines the thresholds that Alertmanager enforces. Exporters in `iroha_telemetry` populate the `soranet_salt_*` gauges, while the staging harness emits synthetic events for drills. Keep `soranet_salt_publication_timestamp` in sync with Torii responses so investigators can correlate dashboard spikes with raw payloads.
-- **Evidence capture:** Archive Torii responses, IPNS raw payload, signature bundle, alert IDs, and Grafana snapshots in the governance evidence store (`s3://soranet-ops/salt/<epoch_id>/`).
+- **Evidence capture:** Archive Torii responses, the signed DAG block, signature bundle, alert IDs, and Grafana snapshots in the governance evidence store (`s3://soranet-ops/salt/<epoch_id>/`).
 - **Audit hooks:** Run `scripts/telemetry/check_soranet_salt_skew.sh` after each publication to capture the skew report, and attach the textual summary plus JSON output to the change record.
 - **Quarterly verification:** Observability replays historical announcements through the harness to confirm signature validity, retention completeness, and that the SLO alerts still fire under simulated drift.
 
@@ -161,7 +161,7 @@ invoked (e.g., delayed rotation due to governance directives).
 
 ## Communication Workflow
 1. **Pre-announce:** Post T-60 reminder in `#soranet-ops`, tagging relay and client leads.
-2. **Publish notice:** Provide epoch number, Torii digest, and IPNS CID once signatures are live.
+2. **Publish notice:** Provide epoch number, Torii digest, and governance block CID once signatures are live.
 3. **Validation confirmation:** Reply with telemetry screenshots and audit log offsets when propagation completes.
 4. **Incident handling:** If alerts trigger, open an incident in the governance tracker referencing the epoch; include mitigation steps and timelines.
 

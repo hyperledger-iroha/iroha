@@ -30,8 +30,8 @@ max_pending_unbonds_per_share = 8
 unbonding_delay_ms = 0
 max_slash_bps = 10000
 stake_asset_id = "6TEAJqbb8oEPmLncoNiMRbLEK6tw"
-stake_escrow_account_id = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
-slash_sink_account_id = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
+stake_escrow_account_id = "sora2F8ﾖﾈｺcｷk6ﾅﾃ4ﾘCcM7ﾃCzdﾁdｾZHUfmﾑhrﾐM4ﾔﾒﾇjﾚﾅﾎPoヰrﾖﾑｸｴ9ﾚkﾆMbﾘｷ18M5BQC"
+slash_sink_account_id = "sora2F8ﾖﾈｺcｷk6ﾅﾃ4ﾘCcM7ﾃCzdﾁdｾZHUfmﾑhrﾐM4ﾔﾒﾇjﾚﾅﾎPoヰrﾖﾑｸｴ9ﾚkﾆMbﾘｷ18M5BQC"
 
 [genesis_recipe.root_fees]
 fee_asset_id = "6TEAJqbb8oEPmLncoNiMRbLEK6tw"
@@ -61,6 +61,9 @@ max_external_committee_peers = 0
 telemetry_profile = "extended"
 
 [policy.kura]
+# Decoded blocks in memory: a quarter of `host.systemd_memory_max`. Kept certificates may take
+# 1/16 more. The 2 GiB default does not fit this service.
+resident_block_bytes = 536870912
 fsync_mode = "batched"
 
 [policy.logger]

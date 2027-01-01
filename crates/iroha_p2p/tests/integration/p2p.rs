@@ -485,7 +485,7 @@ async fn two_networks() {
     let address1 = socket_addr!(127.0.0.1: {next_port()});
     let config1 = Config {
         // `max_frame_bytes` is the encrypted ceiling, while topic caps are
-        // plaintext. Reserve the fixed ChaCha20-Poly1305 nonce and tag.
+        // plaintext. Reserve the fixed AES-256-GCM nonce and tag.
         max_frame_bytes: 1_048_576 + DEFAULT_AEAD_FRAME_OVERHEAD_BYTES,
         ..trust_config(address1.clone(), TRUST_GOSSIP, idle_timeout)
     };
@@ -503,7 +503,7 @@ async fn two_networks() {
     let address2 = socket_addr!(127.0.0.1: {next_port()});
     let config2 = Config {
         // `max_frame_bytes` is the encrypted ceiling, while topic caps are
-        // plaintext. Reserve the fixed ChaCha20-Poly1305 nonce and tag.
+        // plaintext. Reserve the fixed AES-256-GCM nonce and tag.
         max_frame_bytes: 1_048_576 + DEFAULT_AEAD_FRAME_OVERHEAD_BYTES,
         ..trust_config(address2.clone(), TRUST_GOSSIP, idle_timeout)
     };

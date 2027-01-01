@@ -64,7 +64,7 @@ SHARED = {
     "sponge_permutations", "parse_rust_array", "matrix_weight", "table_inventory",
     "field_products", "backend_schedule", "proof_layout",
 }
-REVIEWED = "857b0da9c7bf5d00f389de5f598260dd1a7e9c59aa0b3b7b3995cbe101e232ec"
+REVIEWED = "a15d31b1da5a3fc69d46346eed1ffc6dc53f2be5242fff7ee04d2587a3af39a4"
 
 
 def _source(repo: Path) -> dict:

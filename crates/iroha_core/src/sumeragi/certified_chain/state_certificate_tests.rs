@@ -362,6 +362,69 @@ fn state_certificate_reads_only_target_and_parent_under_exact_source_limits() {
 }
 
 #[test]
+fn a_published_tip_authenticates_its_certificate_without_reading_later_blocks() {
+    let tip = |chain: &CertifiedTestChain| {
+        let view = chain.state().view();
+        view.native_execution_tip().expect("an executed chain")
+    };
+    let start = |time_ms| {
+        CertifiedTestChain::start(TestChainConfig::new(World::new(), time_ms)).expect("chain")
+    };
+    let mut chain = start(1_000);
+    let mut published = vec![tip(&chain)];
+    for _ in 0..5 {
+        chain.commit(Vec::new());
+        published.push(tip(&chain));
+    }
+    let view = chain.state().view();
+    let reader = CertifiedChain::new(&view).unwrap();
+    for original in &published[1..] {
+        let height = original.height();
+        // Two frames are enough at every height, and one is not.
+        for (frames, success) in [(2_u64, true), (1, false)] {
+            let mut left = frames;
+            let (result, observed) = relation_counts::measure(|| {
+                reader.certified_from_published_execution(*original, |count, _| {
+                    left = left.checked_sub(count).ok_or(
+                        crate::execution_attempt::ExecutionAttemptError::Deferred(
+                            ivm::error::ExecutionDeferral::CanonicalHistoryCapacity.into(),
+                        ),
+                    )?;
+                    Ok(())
+                })
+            });
+            if success {
+                assert_eq!(result.unwrap().id(), chain.committed(height).id());
+                assert_eq!(left, 0);
+                assert_eq!(observed.frames, [height, height - 1]);
+                assert_eq!(observed.qcs, [height]);
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(crate::execution_attempt::ExecutionAttemptError::Deferred(_))
+                ));
+                assert!(observed.qcs.is_empty());
+            }
+        }
+    }
+
+    let read = |tip| reader.certified_from_published_execution(tip, |_, _| Ok(()));
+    // Genesis has no certificate. A tip of another chain, or one above this view, is refused.
+    assert!(read(published[0]).is_err());
+    let mut other = start(1_500);
+    other.commit(Vec::new());
+    assert!(read(tip(&other)).is_err());
+    let earlier = start(1_000);
+    let view = earlier.state().view();
+    let reader = CertifiedChain::new(&view).unwrap();
+    assert!(
+        reader
+            .certified_from_published_execution(published[1], |_, _| Ok(()))
+            .is_err()
+    );
+}
+
+#[test]
 fn state_certificate_refuses_unanchored_history_and_foreign_source_modes() {
     let (chain, _) = chain();
     let frames = (1..=5)

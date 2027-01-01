@@ -616,9 +616,21 @@ fn default_limits_admit_and_select_the_largest_includable_transaction() {
         Err(crate::tx::AcceptTransactionFail::TransactionLimit(_))
     ));
 
-    // Queue admission under the default committed parameters.
+    // Queue admission under the default committed parameters, except the block gas: this test is
+    // about bytes, and a `Log` this long needs more gas than a default block holds.
+    let mut world = world_with_test_domains();
+    world
+        .set_parameter_for_testing(iroha_data_model::parameter::Parameter::Custom(
+            iroha_data_model::parameter::CustomParameter::new(
+                iroha_data_model::parameter::CustomParameterId::new(
+                    "ivm_gas_limit_per_block".parse().unwrap(),
+                ),
+                iroha_primitives::json::Json::new(2 * cap),
+            ),
+        ))
+        .expect("valid fixture parameters");
     let mut state = State::new(
-        world_with_test_domains(),
+        world,
         Kura::blank_kura_for_testing(),
         LiveQueryStore::start_test(),
     );
@@ -748,6 +760,15 @@ impl QueueAdmissionStateAccess for DeferredInclusionAccess {
     }
     fn verification_gas(&mut self) -> iroha_config::parameters::actual::ConfidentialGas {
         panic!("admission continued after a deferred includable assessment")
+    }
+    fn block_gas_limit(&self) -> u64 {
+        panic!("admission continued after a deferred includable assessment")
+    }
+    fn requires_address_bound_execution(
+        &mut self,
+        _transaction: &AcceptedTransaction<'_>,
+    ) -> Result<bool, crate::execution_attempt::ExecutionDeferred> {
+        Ok(false)
     }
     fn check_includable_transaction(
         &mut self,
@@ -1187,6 +1208,15 @@ impl QueueAdmissionStateAccess for AbsentAuthorityAccess {
     }
     fn verification_gas(&mut self) -> iroha_config::parameters::actual::ConfidentialGas {
         panic!("admission continued past the absent-authority row")
+    }
+    fn block_gas_limit(&self) -> u64 {
+        panic!("admission continued past the absent-authority row")
+    }
+    fn requires_address_bound_execution(
+        &mut self,
+        _transaction: &AcceptedTransaction<'_>,
+    ) -> Result<bool, crate::execution_attempt::ExecutionDeferred> {
+        Ok(false)
     }
     fn check_includable_transaction(
         &mut self,

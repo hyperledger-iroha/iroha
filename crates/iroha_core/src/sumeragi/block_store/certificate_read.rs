@@ -233,6 +233,30 @@ impl CertificateRead {
     }
 }
 
+/// Decode the header, quorum certificate and availability table of one certificate.
+///
+/// The predicate order equals [`CertificateRead::prepare`]. A refusal keeps nothing: the
+/// certificate stays with its owner, and these parts are small.
+pub(in crate::sumeragi) fn decode_parts(
+    certificate: &iroha_data_model::block::CommitCertificate,
+    budget: &AllocationBudget,
+) -> Result<(BlockHeader, Qc, AvailabilityFrame), CertificateReadError> {
+    let header = metadata::decoded_header(certificate.consensus_header())?;
+    let availability =
+        table_range(certificate.availability()).map_err(CertificateReadError::Decode)?;
+    let commit_qc = metadata::decoded_qc(certificate.commit_qc())?;
+    let mut backing = None;
+    fill(
+        &mut backing,
+        &certificate.availability()[availability],
+        budget,
+    )?;
+    let backing = backing.expect("original table backing");
+    let table = AvailabilityFrame::from_charged(backing, budget)
+        .map_err(|(_, error)| CertificateReadError::Admission(error))?;
+    Ok((header, commit_qc, table))
+}
+
 fn fill(
     destination: &mut Option<ChargedBuffer<u8>>,
     bytes: &[u8],

@@ -111,6 +111,69 @@ pub enum KeyedStateStep {
     ProfileCutover,
 }
 
+/// How a network approves a keyed State step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyedStateRoute {
+    /// A plan all four validators sign, from a selection only Taira's certified steps reach.
+    Certificate,
+    /// A proposal its SORA Parliament enacts, as on public Taira.
+    Parliament,
+}
+
+impl KeyedStateRoute {
+    /// Name of the route in operator reports.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Certificate => "certificate",
+            Self::Parliament => "parliament",
+        }
+    }
+}
+
+/// The keyed State step that can be approved from `previous`: how, which one, and its exact change
+/// set.
+///
+/// # Errors
+/// The certificate does not cover `previous` and `previous` has no Parliament able to enact a
+/// proposal, or [`next_change_set`] cannot draft the step.
+pub(crate) fn next_approvable_step(
+    network: NetworkId,
+    previous: &RootSelectionV1,
+    published: &impl DefinitionLookup,
+    effective_height: u64,
+    qualification: [u8; 32],
+) -> Result<(KeyedStateRoute, KeyedStateStep, ChangeSetV1), String> {
+    let uncertified = match taira_next_change_set(
+        network,
+        previous,
+        published,
+        effective_height,
+        qualification,
+    ) {
+        Ok((step, change)) => return Ok((KeyedStateRoute::Certificate, step, change)),
+        Err(error) => error,
+    };
+    super::catalog::parliament_runtime_enactment::require_production_support(previous)
+        .map_err(|error| format!("{uncertified}; {error}"))?;
+    let change = next_change_set(
+        network,
+        previous,
+        published,
+        effective_height,
+        qualification,
+    )?;
+    let adopts_kernel = change
+        .transitions
+        .iter()
+        .any(|transition| matches!(transition, SelectionTransitionV1::SetKernel(_)));
+    let step = if adopts_kernel {
+        KeyedStateStep::KernelAdoption
+    } else {
+        KeyedStateStep::ProfileCutover
+    };
+    Ok((KeyedStateRoute::Parliament, step, change))
+}
+
 /// Whether `selection` is exactly what the certified Time and Ironwood activation left on Taira:
 /// the compiled composition on the SoraFS repair kernel. No other selection carries that kernel
 /// past the repair, and only Taira's certified boundaries reach it.

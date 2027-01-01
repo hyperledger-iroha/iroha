@@ -194,6 +194,17 @@ mod tests {
         }
     }
     #[test]
+    fn base64_blocks_and_carry_match_across_large_writes() {
+        for len in [3309_usize, 65536] {
+            let mut bytes = [0xfb, 0xff, 0].repeat(len.div_ceil(3));
+            bytes.truncate(len);
+            let expected = "+/8A".repeat(len / 3) + ["", "+w==", "+/8="][len % 3];
+            for chunk in [1, 2, 3, 7, 64, 1024, len] {
+                assert_eq!(encode_chunks(&bytes, chunk), expected);
+            }
+        }
+    }
+    #[test]
     fn canonical_base64_json_has_closed_output_bound() {
         let value = vec![1_u64, 2, 3];
         let mut expected = String::new();

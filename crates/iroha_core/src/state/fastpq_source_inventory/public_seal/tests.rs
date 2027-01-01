@@ -61,17 +61,43 @@ fn append_frame<T: NoritoSerialize>(bytes: &mut Vec<u8>, value: &T) {
 }
 
 /// Independent buffered grammar reference, used only by these small test fixtures.
+/// The archive is one range, as in every map of at most 256 keys.
 fn reference_stream(archive: &BTreeMap<Hash, Vec<TransferTranscript>>) -> Vec<u8> {
-    // Intentionally repeat the specified domain rather than reusing the implementation constant.
+    assert!(archive.len() <= 256);
+    reference_range(&archive.iter().collect::<Vec<_>>()).0
+}
+
+/// The root commitment that the grammar gives for any map.
+fn reference_seal(archive: &BTreeMap<Hash, Vec<TransferTranscript>>) -> SourceTranscriptSeal {
     let mut bytes = b"iroha:fastpq:source-inventory:public-transcripts:v1\0".to_vec();
     append_frame(&mut bytes, &(archive.len() as u64));
+    let (mut transcript_count, mut delta_count) = (0, 0);
+    for range in archive.iter().collect::<Vec<_>>().chunks(256) {
+        let (stream, transcripts, deltas) = reference_range(range);
+        append_frame(&mut bytes, &Hash::new(stream));
+        transcript_count += transcripts;
+        delta_count += deltas;
+    }
+    append_frame(&mut bytes, &transcript_count);
+    append_frame(&mut bytes, &delta_count);
+    SourceTranscriptSeal {
+        digest: Hash::new(bytes),
+        transcript_count,
+        delta_count,
+    }
+}
+
+fn reference_range(entries: &[(&Hash, &Vec<TransferTranscript>)]) -> (Vec<u8>, u64, u64) {
+    // Intentionally repeat the specified domain rather than reusing the implementation constant.
+    let mut bytes = b"iroha:fastpq:source-inventory:public-transcript-range:v1\0".to_vec();
+    append_frame(&mut bytes, &(entries.len() as u64));
     let mut transcript_count = 0_u64;
     let mut delta_count = 0_u64;
-    for (key, bundle) in archive {
-        append_frame(&mut bytes, key);
+    for (key, bundle) in entries {
+        append_frame(&mut bytes, *key);
         append_frame(&mut bytes, &(bundle.len() as u64));
         transcript_count += bundle.len() as u64;
-        for transcript in bundle {
+        for transcript in *bundle {
             append_frame(&mut bytes, &transcript.batch_hash);
             append_frame(&mut bytes, &transcript.authority_digest);
             append_frame(&mut bytes, &transcript.poseidon_preimage_digest);
@@ -91,7 +117,7 @@ fn reference_stream(archive: &BTreeMap<Hash, Vec<TransferTranscript>>) -> Vec<u8
     }
     append_frame(&mut bytes, &transcript_count);
     append_frame(&mut bytes, &delta_count);
-    bytes
+    (bytes, transcript_count, delta_count)
 }
 
 #[test]
@@ -110,8 +136,8 @@ fn repeated_balance_frames_match_independent_stream_across_changes_and_flushes()
     write_public_transcript_stream(&original, &mut actual).unwrap();
     assert_eq!(actual, expected);
     assert_eq!(
-        seal_public_transcripts(&original).unwrap().digest,
-        Hash::new(expected)
+        seal_public_transcripts(&original).unwrap(),
+        reference_seal(&original)
     );
 }
 
@@ -122,16 +148,18 @@ fn streamed_seal_matches_complete_canonical_frame_reference() {
     assert_eq!(seal.transcript_count, 4);
     assert_eq!(seal.delta_count, 6);
     let reference = reference_stream(&original);
-    assert_eq!(seal.digest, Hash::new(&reference));
+    assert_eq!(seal, reference_seal(&original));
     let mut written = Vec::new();
     assert_eq!(
         write_public_transcript_stream(&original, &mut written).unwrap(),
         (4, 6)
     );
     assert_eq!(written, reference);
+    // Neither a range stream nor a stream without its domain is the commitment.
+    assert_ne!(seal.digest, Hash::new(&reference));
     assert_ne!(
         seal.digest,
-        Hash::new(&reference[PUBLIC_TRANSCRIPT_SEAL_DOMAIN.len()..])
+        Hash::new(&reference[PUBLIC_TRANSCRIPT_RANGE_DOMAIN.len()..])
     );
     assert_eq!(original, archive());
 }
@@ -231,7 +259,7 @@ fn empty_maps_bundles_and_transcripts_have_distinct_exact_commitments() {
     let mut changed = BTreeMap::new();
     let empty = seal_public_transcripts(&changed).unwrap();
     assert_eq!((empty.transcript_count, empty.delta_count), (0, 0));
-    assert_eq!(empty.digest, Hash::new(reference_stream(&changed)));
+    assert_eq!(empty, reference_seal(&changed));
     let key = Hash::new(b"empty bundle");
     changed.insert(key, Vec::new());
     let bundle = seal_public_transcripts(&changed).unwrap();
@@ -246,7 +274,7 @@ fn empty_maps_bundles_and_transcripts_have_distinct_exact_commitments() {
         (1, 0)
     );
     assert_ne!(occurrence.digest, bundle.digest);
-    assert_eq!(occurrence.digest, Hash::new(reference_stream(&changed)));
+    assert_eq!(occurrence, reference_seal(&changed));
 }
 
 #[test]
@@ -320,7 +348,7 @@ fn streaming_writer_errors_never_return_a_partial_digest() {
     let bytes = reference_stream(&original);
     for accepted in [
         0,
-        PUBLIC_TRANSCRIPT_SEAL_DOMAIN.len(),
+        PUBLIC_TRANSCRIPT_RANGE_DOMAIN.len(),
         bytes.len() / 2,
         bytes.len() - 1,
     ] {
@@ -335,8 +363,8 @@ fn streaming_writer_errors_never_return_a_partial_digest() {
         assert!(error.to_string().contains("injected writer failure"));
     }
     assert_eq!(
-        seal_public_transcripts(&original).unwrap().digest,
-        Hash::new(bytes)
+        seal_public_transcripts(&original).unwrap(),
+        reference_seal(&original)
     );
 }
 
@@ -452,7 +480,7 @@ fn canonical_field_preserves_inherited_serializer_resource_errors() {
 fn ordinary_bundle_adapter_preserves_original_map_stream_and_field_ownership() {
     for original in [BTreeMap::new(), archive()] {
         let expected = seal_public_transcripts(&original).unwrap();
-        let reference = reference_stream(&original);
+        let reference = reference_seal(&original);
         let mut bundles: Vec<TransferTranscriptBundle> = original
             .iter()
             .map(|(entry_hash, transcripts)| TransferTranscriptBundle {
@@ -461,7 +489,7 @@ fn ordinary_bundle_adapter_preserves_original_map_stream_and_field_ownership() {
             })
             .collect();
         assert_eq!(seal_public_transcript_bundles(&bundles).unwrap(), expected);
-        assert_eq!(expected.digest, Hash::new(reference));
+        assert_eq!(expected, reference);
         for bundle in &mut bundles {
             for transcript in &mut bundle.transcripts {
                 for delta in &mut transcript.deltas {
@@ -581,4 +609,109 @@ fn scoped_census_keeps_the_exact_seal_and_joins_on_refusal_and_unwind() {
     })
     .unwrap();
     assert_eq!(seal, expected);
+}
+
+/// One transcript under each of `keys` distinct keys.
+fn singletons(keys: usize) -> BTreeMap<Hash, Vec<TransferTranscript>> {
+    let bundle = archive().into_values().next().unwrap();
+    let map: BTreeMap<_, _> = (0..keys)
+        .map(|index| {
+            let key = Hash::new(index.to_be_bytes());
+            let mut transcript = bundle[index % 2].clone();
+            transcript.batch_hash = key;
+            (key, vec![transcript])
+        })
+        .collect();
+    assert_eq!(map.len(), keys);
+    map
+}
+
+/// A worker inside a codec scope of its own hashes nothing. That is a miss and
+/// not a verdict, whether it affects some of the ranges or all of them.
+#[test]
+fn ranges_without_a_result_restart_the_whole_map_on_the_caller() {
+    let map = singletons(700);
+    let expected = reference_seal(&map);
+    for metered in [1, 2] {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build_scoped(
+                |worker| {
+                    if worker.index() < metered {
+                        norito::core::with_decode_limits_scope(
+                            norito::canonical_decode_limits(1 << 20),
+                            || worker.run(),
+                        );
+                    } else {
+                        worker.run();
+                    }
+                },
+                |pool| {
+                    let (_, seal, ()) =
+                        seal_during_census(&map, Some(pool), || Ok(()), |()| Ok(())).unwrap();
+                    assert_eq!(seal, expected);
+                },
+            )
+            .unwrap();
+    }
+}
+
+/// Every split point is fixed by the map alone. One thread, several workers and
+/// the bundle adapter agree at each boundary, and the root binds range order.
+#[test]
+fn ranges_give_one_commitment_for_every_thread_count_and_bind_their_order() {
+    let pools = [2, 3].map(|threads| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+    });
+    for keys in [255, 256, 257, 512, 700] {
+        let map = singletons(keys);
+        let expected = reference_seal(&map);
+        assert_eq!(seal_public_transcripts(&map).unwrap(), expected);
+        let bundles: Vec<_> = map
+            .iter()
+            .map(|(entry_hash, transcripts)| TransferTranscriptBundle {
+                entry_hash: *entry_hash,
+                transcripts: transcripts.clone(),
+            })
+            .collect();
+        assert_eq!(seal_public_transcript_bundles(&bundles).unwrap(), expected);
+        for pool in &pools {
+            let (_, seal, ()) =
+                seal_during_census(&map, Some(pool), || Ok(()), |()| Ok(())).unwrap();
+            assert_eq!(seal, expected);
+        }
+        // One changed amount in any range, the last key included, is visible.
+        for position in [0, keys / 2, keys - 1] {
+            let mut changed = map.clone();
+            let rows = changed.values_mut().nth(position).unwrap();
+            rows[0].deltas[0].amount = Quantity::from(77_u32);
+            let changed_seal = reference_seal(&changed);
+            assert_ne!(changed_seal, expected);
+            let (_, seal, ()) =
+                seal_during_census(&changed, Some(&pools[0]), || Ok(()), |()| Ok(())).unwrap();
+            assert_eq!(seal, changed_seal);
+        }
+    }
+    let map = singletons(700);
+    let entries: Vec<_> = map
+        .iter()
+        .map(|(key, rows)| (key, rows.as_slice()))
+        .collect();
+    let mut ranges: Vec<_> = entries
+        .chunks(RANGE_KEYS)
+        .map(|range| seal_range(range.iter().copied()).unwrap())
+        .collect();
+    assert_eq!(join_ranges(700, &ranges).unwrap(), reference_seal(&map));
+    ranges.swap(0, 1);
+    assert_ne!(join_ranges(700, &ranges).unwrap(), reference_seal(&map));
+    // Counts are checked again when ranges are joined.
+    ranges[0].delta_count = u64::MAX;
+    assert!(
+        join_ranges(700, &ranges)
+            .unwrap_err()
+            .contains("count exceeds u64")
+    );
 }

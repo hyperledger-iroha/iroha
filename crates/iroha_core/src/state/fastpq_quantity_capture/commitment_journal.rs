@@ -41,6 +41,23 @@ pub(super) struct QuantityCommitmentJournal {
 }
 
 impl QuantityCommitmentJournal {
+    /// Every retained commitment in source order with the coverage status.
+    #[cfg(test)]
+    pub(super) fn facts_for_test(&self) -> String {
+        format!(
+            "{:?} {:?} {}",
+            self.entries.iter().collect::<Vec<_>>(),
+            self.unsupported,
+            self.invalid
+        )
+    }
+
+    /// Rows the present physical table can hold.
+    #[cfg(test)]
+    pub(super) fn capacity_for_test(&self) -> usize {
+        self.entries.capacity_after(None)
+    }
+
     pub(super) fn plan_appends(&mut self, count: usize, scratch: &AllocationBudget) {
         self.entries.plan_appends(count, scratch);
     }
@@ -136,6 +153,73 @@ impl QuantityCommitmentJournal {
         }
         pending.entries.for_each_mut(|entry| entry.baseline = None);
         self.entries.apply_pending(pending.entries, backing);
+    }
+}
+
+/// One checked run of fresh entries inside the present backing. No row is
+/// published yet.
+pub(super) struct PreparedRunJournal {
+    count: usize,
+    parent_len: usize,
+}
+
+impl QuantityCommitmentJournal {
+    /// Entries that fit before the ordinary owner has to grow the table, or
+    /// `None` if a run may not append here at all.
+    pub(super) fn run_room(&self) -> Option<usize> {
+        (!self.invalid
+            && self.unsupported.is_none()
+            && self.sealed.is_none()
+            && !self.entries.is_frozen())
+        .then(|| {
+            self.entries
+                .capacity_after(None)
+                .saturating_sub(self.entries.len())
+        })
+    }
+
+    /// Check a run of complete new commitments before its World child is applied.
+    /// Growth is a mandatory admission of the ordinary owner, so a run never
+    /// asks for it. `None` leaves the journal unchanged.
+    pub(super) fn prepare_run(
+        &self,
+        mut hashes: impl ExactSizeIterator<Item = Hash>,
+    ) -> Option<PreparedRunJournal> {
+        let count = hashes.len();
+        (count <= self.run_room()? && !hashes.any(|hash| self.entries.get(&hash).is_some()))
+            .then_some(PreparedRunJournal {
+                count,
+                parent_len: self.entries.len(),
+            })
+    }
+
+    /// Publish the run in source order after its World child was applied.
+    pub(super) fn append_run(
+        &mut self,
+        prepared: PreparedRunJournal,
+        rows: impl ExactSizeIterator<Item = FastpqExecutionEffectCommitmentV1>,
+    ) {
+        if self.sealed.is_some()
+            || self.entries.is_frozen()
+            || self.entries.len() != prepared.parent_len
+            || rows.len() != prepared.count
+            || self.run_room().is_none_or(|room| room < prepared.count)
+        {
+            self.invalid = true;
+            return;
+        }
+        for commitment in rows {
+            self.entries.insert_reserved(
+                commitment.context().entry.entry_hash,
+                Entry {
+                    commitment,
+                    baseline: None,
+                },
+            );
+        }
+        // Distinct keys were checked against the parent. A repeated key inside
+        // the run would have replaced a row instead of adding one.
+        self.invalid |= self.entries.len() != prepared.parent_len + prepared.count;
     }
 }
 

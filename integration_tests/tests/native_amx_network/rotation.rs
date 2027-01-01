@@ -649,7 +649,9 @@ fn perform_first_rotation_handoff(
                     ExitPublicLaneValidator {
                         lane_id: LaneId::SINGLE,
                         validator: owner.account.clone(),
-                        release_at_ms: committee_staking::finite_release_deadline()?,
+                        release_at_ms: committee_staking::finite_release_deadline(
+                            EPOCH * amx::CADENCE_MS,
+                        )?,
                     },
                     FeePaymentIntent::authority(vec![], None),
                 )

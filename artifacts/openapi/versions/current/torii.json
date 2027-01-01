@@ -9709,6 +9709,10 @@
             "const": 1,
             "type": "integer"
           },
+          "sensitive_fields_hidden": {
+            "description": "True when the caller does not hold CanManageSoracloud. `state_key` and `break_glass_reason` are then null, and `config_mutations`, `secret_mutations` and `required_secret_names` are empty.",
+            "type": "boolean"
+          },
           "service_count": {
             "format": "uint32",
             "maximum": 4294967295,
@@ -9735,7 +9739,8 @@
           "services",
           "recent_audit_events",
           "active_inrou_hosts",
-          "service_errors"
+          "service_errors",
+          "sensitive_fields_hidden"
         ],
         "type": "object"
       },
@@ -24804,6 +24809,9 @@
         "additionalProperties": false,
         "description": "One bounded entry in the party-scoped durable ISO 20022 V2 audit index.",
         "properties": {
+          "admitting_participant_id": {
+            "$ref": "#/components/schemas/Iso20022ParticipantIdV2"
+          },
           "business_message_id": {
             "$ref": "#/components/schemas/Iso20022NullableRecordStringV2"
           },
@@ -24852,6 +24860,7 @@
           }
         },
         "required": [
+          "admitting_participant_id",
           "message_id",
           "filename",
           "record_sha256",
@@ -24890,7 +24899,7 @@
             "type": "array"
           },
           "version": {
-            "const": 2,
+            "const": 4,
             "description": "First-release durable audit-index schema version.",
             "type": "integer"
           }
@@ -46512,7 +46521,7 @@
             "items": {
               "$ref": "#/components/schemas/SccpLcProfileStatusV1"
             },
-            "maxItems": 4,
+            "maxItems": 5,
             "minItems": 0,
             "type": "array"
           },
@@ -46559,7 +46568,7 @@
             "items": {
               "$ref": "#/components/schemas/SccpChainProfileViewV1"
             },
-            "maxItems": 4,
+            "maxItems": 5,
             "minItems": 0,
             "type": "array"
           },
@@ -47021,6 +47030,22 @@
               "deployment"
             ],
             "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "deployment": {
+                "$ref": "#/components/schemas/SccpSolanaDeploymentV1"
+              },
+              "family": {
+                "const": "solana"
+              }
+            },
+            "required": [
+              "family",
+              "deployment"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -47050,7 +47075,8 @@
               "bsc_mainnet",
               "ton_mainnet",
               "ton_testnet",
-              "ton_testnet_kusd"
+              "ton_testnet_kusd",
+              "solana_mainnet"
             ],
             "type": "string"
           },
@@ -47282,7 +47308,7 @@
             "items": {
               "$ref": "#/components/schemas/SccpFastPauseActiveViewV1"
             },
-            "maxItems": 5,
+            "maxItems": 6,
             "minItems": 0,
             "type": "array"
           },
@@ -47303,7 +47329,7 @@
             "items": {
               "$ref": "#/components/schemas/SccpFastPauseRoundViewV1"
             },
-            "maxItems": 10,
+            "maxItems": 12,
             "minItems": 0,
             "type": "array"
           },
@@ -47321,7 +47347,7 @@
             "items": {
               "$ref": "#/components/schemas/SccpFastPauseSuspendedViewV1"
             },
-            "maxItems": 5,
+            "maxItems": 6,
             "minItems": 0,
             "type": "array"
           }
@@ -49877,6 +49903,88 @@
         "required": [
           "network",
           "paused"
+        ],
+        "type": "object"
+      },
+      "SccpSolanaAttestationRequestV1": {
+        "description": "One permanent record of the Solana program, or a time that Solana's finalized clock has reached. The request never names an endpoint.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "detail": {
+                "additionalProperties": false,
+                "properties": {
+                  "address": {
+                    "description": "Base58 address of the record's account.",
+                    "maxLength": 44,
+                    "minLength": 32,
+                    "pattern": "^[1-9A-HJ-NP-Za-km-z]{32,44}$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "address"
+                ],
+                "type": "object"
+              },
+              "kind": {
+                "const": "record"
+              }
+            },
+            "required": [
+              "kind",
+              "detail"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "detail": {
+                "additionalProperties": false,
+                "properties": {
+                  "seconds": {
+                    "description": "Decimal Unix time in seconds, a positive multiple of 600.",
+                    "pattern": "^[1-9][0-9]{0,19}$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "seconds"
+                ],
+                "type": "object"
+              },
+              "kind": {
+                "const": "clock"
+              }
+            },
+            "required": [
+              "kind",
+              "detail"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "SccpSolanaDeploymentV1": {
+        "additionalProperties": false,
+        "description": "Solana program, its route account and the SHA-256 of the program's code.",
+        "properties": {
+          "program": {
+            "$ref": "#/components/schemas/SccpNonzeroUpperHex32"
+          },
+          "program_hash": {
+            "$ref": "#/components/schemas/SccpNonzeroUpperHex32"
+          },
+          "route": {
+            "$ref": "#/components/schemas/SccpNonzeroUpperHex32"
+          }
+        },
+        "required": [
+          "program",
+          "route",
+          "program_hash"
         ],
         "type": "object"
       },
@@ -94619,10 +94727,19 @@
         "description": "Return the V2 ISO 20022 message record, including immutable participant provenance, pinned profile/signature policy, and status history. Access is limited to either original participant or a separately configured audit-admin key.",
         "parameters": [
           {
-            "description": "ISO 20022 message id.",
+            "description": "ISO 20022 message id. It is unique per sender.",
             "in": "path",
             "name": "msg_id",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Participant id of the sender, the `admitting_participant_id` of the message. Without it the caller's own message is read first, then the only message with this id that the caller may read. A caller that received the id from several senders must name one.",
+            "in": "query",
+            "name": "sender",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -94712,10 +94829,19 @@
         "description": "Return party-scoped camt.029 XML from the durable V2 record, signed over the exact response bytes with the documented detached-signature headers.",
         "parameters": [
           {
-            "description": "ISO 20022 message id.",
+            "description": "ISO 20022 message id. It is unique per sender.",
             "in": "path",
             "name": "msg_id",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Participant id of the sender, the `admitting_participant_id` of the message. Without it the caller's own message is read first, then the only message with this id that the caller may read. A caller that received the id from several senders must name one.",
+            "in": "query",
+            "name": "sender",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -94814,10 +94940,19 @@
         "description": "Return party-scoped pacs.002 XML from the durable V2 record, signed over the exact response bytes with the documented detached-signature headers.",
         "parameters": [
           {
-            "description": "ISO 20022 message id.",
+            "description": "ISO 20022 message id. It is unique per sender.",
             "in": "path",
             "name": "msg_id",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Participant id of the sender, the `admitting_participant_id` of the message. Without it the caller's own message is read first, then the only message with this id that the caller may read. A caller that received the id from several senders must name one.",
+            "in": "query",
+            "name": "sender",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -94916,10 +95051,19 @@
         "description": "Return party-scoped pacs.004 XML from the durable V2 record, signed over the exact response bytes with the documented detached-signature headers.",
         "parameters": [
           {
-            "description": "ISO 20022 message id.",
+            "description": "ISO 20022 message id. It is unique per sender.",
             "in": "path",
             "name": "msg_id",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Participant id of the sender, the `admitting_participant_id` of the message. Without it the caller's own message is read first, then the only message with this id that the caller may read. A caller that received the id from several senders must name one.",
+            "in": "query",
+            "name": "sender",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -95018,10 +95162,19 @@
         "description": "Return party-scoped sese.024 XML from the durable V2 record, signed over the exact response bytes with the documented detached-signature headers.",
         "parameters": [
           {
-            "description": "ISO 20022 message id.",
+            "description": "ISO 20022 message id. It is unique per sender.",
             "in": "path",
             "name": "msg_id",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Participant id of the sender, the `admitting_participant_id` of the message. Without it the caller's own message is read first, then the only message with this id that the caller may read. A caller that received the id from several senders must name one.",
+            "in": "query",
+            "name": "sender",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -95120,10 +95273,19 @@
         "description": "Return party-scoped sese.025 XML from the durable V2 record, signed over the exact response bytes with the documented detached-signature headers.",
         "parameters": [
           {
-            "description": "ISO 20022 message id.",
+            "description": "ISO 20022 message id. It is unique per sender.",
             "in": "path",
             "name": "msg_id",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Participant id of the sender, the `admitting_participant_id` of the message. Without it the caller's own message is read first, then the only message with this id that the caller may read. A caller that received the id from several senders must name one.",
+            "in": "query",
+            "name": "sender",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -111065,6 +111227,7 @@
                     "PRTRY:SCCP_EVIDENCE_REJECTED",
                     "PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION",
                     "PRTRY:PROVED_EXECUTION_UNAVAILABLE",
+                    "PRTRY:ADDRESS_BOUND_EXECUTION_REQUIRED",
                     "PRTRY:RUNTIME_REJECTED"
                   ],
                   "example": "invalid_transaction_payload",
@@ -115955,7 +116118,7 @@
         "operationId": "sccpControlsV1",
         "parameters": [
           {
-            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`, `ton-testnet-kusd`).",
+            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`, `ton-testnet-kusd`, `solana-mainnet`).",
             "in": "path",
             "name": "network",
             "required": true,
@@ -115965,7 +116128,8 @@
                 "bsc-mainnet",
                 "ton-mainnet",
                 "ton-testnet",
-                "ton-testnet-kusd"
+                "ton-testnet-kusd",
+                "solana-mainnet"
               ],
               "type": "string"
             }
@@ -116076,7 +116240,7 @@
         "operationId": "sccpControlProofV1",
         "parameters": [
           {
-            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`, `ton-testnet-kusd`).",
+            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`, `ton-testnet-kusd`, `solana-mainnet`).",
             "in": "path",
             "name": "network",
             "required": true,
@@ -116086,7 +116250,8 @@
                 "bsc-mainnet",
                 "ton-mainnet",
                 "ton-testnet",
-                "ton-testnet-kusd"
+                "ton-testnet-kusd",
+                "solana-mainnet"
               ],
               "type": "string"
             }
@@ -116858,7 +117023,8 @@
                 "bsc-mainnet",
                 "ton-mainnet",
                 "ton-testnet",
-                "ton-testnet-kusd"
+                "ton-testnet-kusd",
+                "solana-mainnet"
               ],
               "type": "string"
             }
@@ -116886,7 +117052,8 @@
                 "bsc-mainnet",
                 "ton-mainnet",
                 "ton-testnet",
-                "ton-testnet-kusd"
+                "ton-testnet-kusd",
+                "solana-mainnet"
               ],
               "type": "string"
             }
@@ -117424,7 +117591,7 @@
         "operationId": "sccpLightClientV1",
         "parameters": [
           {
-            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`, `ton-testnet-kusd`).",
+            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`, `ton-testnet-kusd`, `solana-mainnet`).",
             "in": "path",
             "name": "network",
             "required": true,
@@ -117434,7 +117601,8 @@
                 "bsc-mainnet",
                 "ton-mainnet",
                 "ton-testnet",
-                "ton-testnet-kusd"
+                "ton-testnet-kusd",
+                "solana-mainnet"
               ],
               "type": "string"
             }
@@ -117514,7 +117682,7 @@
         "operationId": "sccpLightClientCheckpointsV1",
         "parameters": [
           {
-            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`, `ton-testnet-kusd`).",
+            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`, `ton-testnet-kusd`, `solana-mainnet`).",
             "in": "path",
             "name": "network",
             "required": true,
@@ -117524,7 +117692,8 @@
                 "bsc-mainnet",
                 "ton-mainnet",
                 "ton-testnet",
-                "ton-testnet-kusd"
+                "ton-testnet-kusd",
+                "solana-mainnet"
               ],
               "type": "string"
             }
@@ -117624,7 +117793,7 @@
         "operationId": "sccpLightClientSetsV1",
         "parameters": [
           {
-            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`, `ton-testnet-kusd`).",
+            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`, `ton-testnet-kusd`, `solana-mainnet`).",
             "in": "path",
             "name": "network",
             "required": true,
@@ -117634,7 +117803,8 @@
                 "bsc-mainnet",
                 "ton-mainnet",
                 "ton-testnet",
-                "ton-testnet-kusd"
+                "ton-testnet-kusd",
+                "solana-mainnet"
               ],
               "type": "string"
             }
@@ -117727,7 +117897,8 @@
                 "bsc-mainnet",
                 "ton-mainnet",
                 "ton-testnet",
-                "ton-testnet-kusd"
+                "ton-testnet-kusd",
+                "solana-mainnet"
               ],
               "type": "string"
             }
@@ -118050,7 +118221,7 @@
         "operationId": "sccpOutboundByNonceV1",
         "parameters": [
           {
-            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`, `ton-testnet-kusd`).",
+            "description": "External network profile key (`ethereum-mainnet`, `bsc-mainnet`, `ton-mainnet`, `ton-testnet`, `ton-testnet-kusd`, `solana-mainnet`).",
             "in": "path",
             "name": "network",
             "required": true,
@@ -118060,7 +118231,8 @@
                 "bsc-mainnet",
                 "ton-mainnet",
                 "ton-testnet",
-                "ton-testnet-kusd"
+                "ton-testnet-kusd",
+                "solana-mainnet"
               ],
               "type": "string"
             }
@@ -118213,6 +118385,125 @@
           "authentication": "torii_default",
           "schemaVersion": 1,
           "stableRouteId": "sccp.registry.read"
+        },
+        "x-iroha-tool-effect": "read"
+      }
+    },
+    "/v1/sccp/solana/attestations": {
+      "post": {
+        "description": "Reads the account or the clock from this node's own Solana endpoints and then collects the signatures of the current committee. The answer is ready for a transaction. Compare the record with your own Solana endpoint and check the signatures against the committee that you verified.",
+        "operationId": "sccpSolanaAttestationsV1",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SccpSolanaAttestationRequestV1"
+              }
+            },
+            "application/x-norito": {
+              "schema": {
+                "description": "Canonical Norito encoding of the JSON schema's typed payload.",
+                "format": "binary",
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SccpReadDocumentV1"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of the JSON schema's typed payload.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "`iroha_sccp::solana::request::SolanaAttestedV1`."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The body is malformed or the clock is no positive multiple of 600 seconds."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Solana is not active on this network, or no Solana deployment is registered."
+          },
+          "406": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Requested content type is not acceptable; supported: application/json, application/x-norito."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The account is no event record of a registered deployment, or the clock is not reached or long past (`sccp_solana_refused`)."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The request body exceeds 1024 bytes; the handler did not run."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "This node has no usable Solana endpoints, or too few validators signed in time (`sccp_solana_unavailable`). Ask again later."
+          }
+        },
+        "security": [
+          {},
+          {
+            "IrohaApiToken": []
+          }
+        ],
+        "summary": "Have the committee attest a Solana record or clock.",
+        "tags": [
+          "SCCP"
+        ],
+        "x-iroha-route-auth": {
+          "admission": "public",
+          "authentication": "torii_default",
+          "schemaVersion": 1,
+          "stableRouteId": "sccp.solana.attestations"
         },
         "x-iroha-tool-effect": "read"
       }
@@ -123549,7 +123840,7 @@
     },
     "/v1/soracloud/status": {
       "get": {
-        "description": "Fetch the exact V1 Soracloud service-health, routing, hosted-HTTP topology, resource-pressure, failed-admission, runtime-manager, and control-plane projections. Routing reports `configured_lane_count`, `declared_lane_count`, active lane ids/count, and autoscale-capacity lane ids/count separately. The runtime-manager projection leaves out host paths, process ids, listeners, error texts and effective environments. A service whose ledger state is inconsistent appears in `control_plane.service_errors`, and does not affect the other services. `inrou_readiness` describes what the queried node can reach.",
+        "description": "Fetch the exact V1 Soracloud service-health, routing, hosted-HTTP topology, resource-pressure, failed-admission, runtime-manager, and control-plane projections. Routing reports `configured_lane_count`, `declared_lane_count`, active lane ids/count, and autoscale-capacity lane ids/count separately. The runtime-manager projection leaves out host paths, process ids, listeners, error texts and effective environments. A service whose ledger state is inconsistent appears in `control_plane.service_errors`, and does not affect the other services. `inrou_readiness` describes what the queried node can reach. Only an account with CanManageSoracloud receives state keys, config and secret changes, required secret names and emergency-access reasons. For every other account they are left out and `control_plane.sensitive_fields_hidden` is true.",
         "parameters": [
           {
             "description": "Authorizing canonical account. Required with the signature/timestamp/nonce proof set; optional when X-Iroha-Witness identifies the subject account.",
@@ -147019,6 +147310,217 @@
           "stableRouteId": "sumeragi.status.stream_sse"
         },
         "x-iroha-tool-effect": "operator"
+      }
+    },
+    "/v1/taikai/streams/{transaction}/fragments": {
+      "get": {
+        "description": "Return the signed evidence of published fragments in DA order as a canonical Norito `TaikaiFragmentPageV1`. The viewer must verify the publisher signature and every commitment. An empty page keeps the `next` position until the publisher adds a fragment.",
+        "operationId": "taikaiFragmentsList",
+        "parameters": [
+          {
+            "description": "Hash of the signed transaction that opened the stream.",
+            "in": "path",
+            "name": "transaction",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-fA-F]{64}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "First DA sequence to return. The default is the oldest retained fragment.",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Most fragments to return.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "uint32",
+              "maximum": 64,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/x-norito": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "One page of published fragments."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The transaction hash, sequence, limit or shard index is invalid."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "This caller has too many answers that it has not read yet."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Retained media cannot be read now."
+          }
+        },
+        "security": [
+          {},
+          {
+            "IrohaApiToken": []
+          }
+        ],
+        "summary": "List published Taikai fragments.",
+        "tags": [
+          "DataAvailability"
+        ],
+        "x-iroha-route-auth": {
+          "admission": "public",
+          "authentication": "torii_default",
+          "schemaVersion": 1,
+          "stableRouteId": "data_availability.taikai.fragment.list"
+        },
+        "x-iroha-tool-effect": "read"
+      }
+    },
+    "/v1/taikai/streams/{transaction}/fragments/{sequence}/shards/{index}": {
+      "get": {
+        "description": "Return the exact data or parity shard committed at this index of the fragment's signed manifest. This operator serves it until the fragment's retention expires.",
+        "operationId": "taikaiShardRead",
+        "parameters": [
+          {
+            "description": "Hash of the signed transaction that opened the stream.",
+            "in": "path",
+            "name": "transaction",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-fA-F]{64}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "DA sequence of the fragment.",
+            "in": "path",
+            "name": "sequence",
+            "required": true,
+            "schema": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Shard index in the manifest.",
+            "in": "path",
+            "name": "index",
+            "required": true,
+            "schema": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Shard bytes."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The transaction hash, sequence, limit or shard index is invalid."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "This operator does not retain the shard, or its copy is damaged."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "This caller has too many answers that it has not read yet."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Retained media cannot be read now."
+          }
+        },
+        "security": [
+          {},
+          {
+            "IrohaApiToken": []
+          }
+        ],
+        "summary": "Read one retained Taikai shard.",
+        "tags": [
+          "DataAvailability"
+        ],
+        "x-iroha-route-auth": {
+          "admission": "public",
+          "authentication": "torii_default",
+          "schemaVersion": 1,
+          "stableRouteId": "data_availability.taikai.shard.read"
+        },
+        "x-iroha-tool-effect": "read"
       }
     },
     "/v1/telemetry/live": {

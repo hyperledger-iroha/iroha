@@ -97,6 +97,7 @@ fn empty_config_yields_every_default_with_key_dir_under_kura_store_dir() {
             defaults::sccp::endpoints::ETHEREUM_BEACON,
         ),
         (&endpoints.bsc, defaults::sccp::endpoints::BSC),
+        (&endpoints.solana, defaults::sccp::endpoints::SOLANA),
     ] {
         assert!(!list.is_empty());
         assert_eq!(list, &actual::compiled_http_endpoints(compiled));
@@ -186,6 +187,7 @@ fn endpoint_override_replaces_only_that_default_list() {
     );
     assert_eq!(endpoints.ethereum_beacon, compiled.ethereum_beacon);
     assert_eq!(endpoints.bsc, compiled.bsc);
+    assert_eq!(endpoints.solana, compiled.solana);
 }
 
 #[test]

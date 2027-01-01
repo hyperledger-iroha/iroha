@@ -1,5 +1,32 @@
 // Sole original native header/body source identity, borrowed before any execution.
 
+/// Below this size waking a worker costs more than the hash it would share.
+const MIN_PAYLOAD_OVERLAP_BYTES: usize = 256 * 1024;
+
+/// Compare a proposal with its complete wire and hash that wire in the native
+/// payload domain. Both only read the same borrowed bytes, so a pipeline worker
+/// can hash a large payload meanwhile. Neither result depends on the schedule,
+/// and the caller still reports a comparison error first.
+fn compare_and_hash_payload(
+    block: &SignedBlock,
+    native_payload: &[u8],
+    pool: Option<&rayon::ThreadPool>,
+) -> (Result<bool, norito::Error>, Hash) {
+    let compare = || block.matches_resultless_proposal_wire(native_payload);
+    let hash = || Hash::new_from_chunks(&[iroha_sumeragi::preimage::TAG_PAY, native_payload]);
+    let Some(pool) = pool.filter(|pool| {
+        native_payload.len() >= MIN_PAYLOAD_OVERLAP_BYTES && pool.current_num_threads() > 1
+    }) else {
+        return (compare(), hash());
+    };
+    let mut digest = None;
+    let matches = pool.in_place_scope(|scope| {
+        scope.spawn(|_| digest = Some(hash()));
+        compare()
+    });
+    (matches, digest.unwrap_or_else(hash))
+}
+
 /// Fixed source identity minted from an exact native proposal. This is not finality authority:
 /// the pristine schedule capture rechecks the instance, epoch and committed parent/result.
 /// No native Header/skipped-leader list or body allocation is cloned into this token.
@@ -97,11 +124,10 @@ impl ValidBlock {
         use iroha_data_model::sumeragi::epoch::BeaconEpochBindingV1;
 
         successor_context.pq_beacon = None;
-        let matches = block
-            .matches_resultless_proposal_wire(native_payload)
-            .map_err(|error| Self::execution_context_error(error.to_string()))?;
-        let payload_hash =
-            Hash::new_from_chunks(&[iroha_sumeragi::preimage::TAG_PAY, native_payload]);
+        let pool = state.pipeline_parallelism().pool();
+        let (matches, payload_hash) =
+            compare_and_hash_payload(block, native_payload, pool.as_deref());
+        let matches = matches.map_err(|error| Self::execution_context_error(error.to_string()))?;
         if !matches
             || native_header.height != block.header().height().get()
             || native_header.origin_view != block.header().view_change_index()

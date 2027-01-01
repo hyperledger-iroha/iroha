@@ -183,7 +183,7 @@ class NativeInventoryTests(unittest.TestCase):
     def test_real_checkout_matches_every_reviewed_owner(self):
         names = inventory.validate_native_source_inventory(ROOT)
         self.assertEqual(len(names), sum(len(row[-1]) for row in inventory.NATIVE_CORE_TEST_OWNERS))
-        self.assertEqual(len(names), 725)
+        self.assertEqual(len(names), 777)
         self.assertIn(
             "state::view_acquisition::tests::smart_contract_state_view_reads_the_committed_table_in_isolation",
             names,
@@ -364,7 +364,8 @@ class NativeInventoryTests(unittest.TestCase):
                  'f40_disjoint_restart_requires_room_for_the_exact_prepare_body',
                  'f40_disjoint_pair_retains_custody_until_a_third_store_reopens_in_view',
                  'f40_full_disjoint_stores_recover_when_the_third_original_signer_returns',
-                 'f40_disjoint_full_stores_recover_with_fresh_capacity_on_one_quorum')),
+                 'f40_disjoint_full_stores_recover_with_fresh_capacity_on_one_quorum',
+                 'f40_disjoint_full_stores_progress_without_new_capacity')),
             'native borrowed paid AMX proof custody': (
                 ('sumeragi/amx/native/tests.rs', 'sumeragi/amx/native/tests/paid_borrowed_custody.rs', 'paid_borrowed_custody', 'sumeragi::amx::native::tests::paid_borrowed_custody'),
                 ('native_amx_persisted_paid_borrowed_prepared_proof_clone_retains_original_graph_and_lifetime', 'native_amx_original_begin_instruction_refusal_preserves_same_pool_and_last_owner_ledger', 'native_amx_paid_owned_queue_and_payload_clones_retain_original_proof_graph_and_last_owner_charge')),
@@ -629,7 +630,7 @@ class NativeInventoryTests(unittest.TestCase):
             "tests",
             "state::storage_transactions::history::tests",
         ))
-        self.assertEqual(len(owner[-1]), 23)
+        self.assertEqual(len(owner[-1]), 26)
         self.assertEqual(owner[-1].count("ingress_admission_misses_use_the_pinned_membership_until_it_changes"), 1)
         self.assertEqual(owner[-1][:4], (
             "initial_native_tree_and_identity_have_one_exact_finite_admission",
@@ -789,6 +790,7 @@ class NativeInventoryTests(unittest.TestCase):
                 'sccp_ct5_completion_resamples_clock_and_retains_original_for_certified_retry',
                 'sccp_ct5_prepare_signing_resamples_original_after_valid_and_binds_every_coordinate',
                 'deterministic_time_floor_rejects_before_local_clock_refusal',
+                'time_to_next_block_counts_down_to_the_parent_cadence_floor',
             )),
             ('native original first Prepare admission', 'sumeragi/executor.rs', 'sumeragi/executor/prepare_admission_tests.rs', 'prepare_admission_tests', 'sumeragi::executor::prepare_admission_tests', (
                 'ct1_native_first_prepare_rechecks_original_clock_after_execution',
@@ -831,6 +833,9 @@ class NativeInventoryTests(unittest.TestCase):
                 'fresh_proposal_progress_recheck_uses_captured_time_with_original_signed_input',
                 'merge_floor_avoids_duplicate_original_parent_build_with_exact_wire_parity',
                 'empty_work_and_cadence_overflow_refuse_before_any_parent_build',
+                'overlapped_parent_check_keeps_the_serial_proposal_and_errors',
+                'proposal_job_uses_one_free_worker_and_otherwise_stays_on_the_caller',
+                'measured_transfer_ranges_keep_exact_admission_and_retry_backing',
             )),
         )
         by_label = {row[0]: row for row in inventory.NATIVE_CORE_TEST_OWNERS}

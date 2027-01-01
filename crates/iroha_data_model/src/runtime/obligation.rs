@@ -28,7 +28,7 @@
 //! A migration is the kernel's own obligation. Its committed [`MigrationRecordV1`] holds the
 //! cursor that survives restarts and suspension until the old storage is retired.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use iroha_allocation::{AllocationBudget, AllocationRefusal, ChargedBuffer, ChargedBufferError};
 use iroha_crypto::Hash;
@@ -347,9 +347,134 @@ fn discover_dependency(
     Ok(true)
 }
 
-/// Storage for the dependency walk, four arrays and wire IDs of an ephemeral selection.
+/// The distinct definitions one capture has reached and the stack of those whose declarations
+/// it has not followed yet. A metered caller funds both growing arrays from its own pool.
+enum FirstVisits<'a, E> {
+    Ordinary {
+        seen: BTreeSet<DefinitionId>,
+        pending: Vec<DefinitionId>,
+    },
+    Charged {
+        seen: ChargedBuffer<DefinitionId>,
+        pending: ChargedBuffer<DefinitionId>,
+        scratch: ExecutionScratch<'a, E>,
+    },
+}
+
+impl<'a, E> FirstVisits<'a, E> {
+    fn new(scratch: Option<ExecutionScratch<'a, E>>) -> Result<Self, E> {
+        let Some((budget, refused)) = scratch else {
+            return Ok(Self::Ordinary {
+                seen: BTreeSet::new(),
+                pending: Vec::new(),
+            });
+        };
+        Ok(Self::Charged {
+            seen: ChargedBuffer::new(4, budget).map_err(refused)?,
+            pending: ChargedBuffer::new(4, budget).map_err(refused)?,
+            scratch: (budget, refused),
+        })
+    }
+
+    /// Queue each vertex once, including in dense cyclic declaration graphs.
+    fn enqueue(&mut self, id: DefinitionId) -> Result<(), E> {
+        match self {
+            Self::Ordinary { seen, pending } => {
+                if seen.insert(id) {
+                    pending.push(id);
+                }
+            }
+            Self::Charged {
+                seen,
+                pending,
+                scratch: (budget, refused),
+            } => {
+                if discover_dependency(seen, id, budget).map_err(*refused)? {
+                    push_dependency(pending, id, budget).map_err(*refused)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn pop(&mut self) -> Option<DefinitionId> {
+        match self {
+            Self::Ordinary { pending, .. } => pending.pop(),
+            Self::Charged { pending, .. } => pending.pop(),
+        }
+    }
+}
+
+/// A temporary index of a capture whose length is known before its first entry. A metered
+/// caller charges that exact layout, and dropping the index returns the charge.
+enum ScratchList<T> {
+    Ordinary(Vec<T>),
+    Charged(ChargedBuffer<T>),
+}
+
+impl<T> ScratchList<T> {
+    fn new<E>(capacity: usize, scratch: Option<ExecutionScratch<'_, E>>) -> Result<Self, E> {
+        match scratch {
+            Some((budget, refused)) => ChargedBuffer::new(capacity, budget)
+                .map(Self::Charged)
+                .map_err(refused),
+            None => Ok(Self::Ordinary(Vec::with_capacity(capacity))),
+        }
+    }
+
+    fn push(&mut self, entry: T) {
+        match self {
+            Self::Ordinary(entries) => entries.push(entry),
+            Self::Charged(entries) => entries.push_reserved(entry),
+        }
+    }
+
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Ordinary(entries) => entries,
+            Self::Charged(entries) => entries.as_slice(),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        match self {
+            Self::Ordinary(entries) => entries,
+            Self::Charged(entries) => entries.as_mut_slice(),
+        }
+    }
+}
+
+/// How a capture reached one binding of the selection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    No,
+    Nested,
+    Terminal,
+}
+
+/// Copy `count` bindings into the caller's storage, each wire ID in its own exact array.
+fn copy_bindings<'a, S: ExecutionSelectionStorage>(
+    storage: &mut S,
+    count: usize,
+    bindings: impl Iterator<Item = &'a BindingV1>,
+) -> Result<Vec<BindingV1>, S::Error> {
+    let mut copy = storage.array(count)?;
+    for bound in bindings {
+        let mut bytes = storage.array(bound.wire_id.len())?;
+        bytes.extend_from_slice(bound.wire_id.as_bytes());
+        copy.push(BindingV1 {
+            wire_id: String::from_utf8(bytes).expect("copied a valid wire ID"),
+            interface: bound.interface,
+            implementation: bound.implementation,
+        });
+    }
+    Ok(copy)
+}
+
+/// Storage for the dependency walk, the arrays and the wire IDs of an ephemeral selection
+/// or a new capture. A selection has four arrays and a capture three.
 /// The walk releases its stack after traversal and its ordered set after materialization.
-/// A metered executor retains the other allocation owners while the selection is installed.
+/// A metered executor retains the other allocation owners while it uses the result.
 pub trait ExecutionSelectionStorage {
     /// Keep local allocation refusal separate from a rejected closure.
     type Error: From<ObligationError>;
@@ -358,7 +483,7 @@ pub trait ExecutionSelectionStorage {
     /// The ordinary unmetered registry uses its existing ordered set.
     fn dependency_scratch(&self) -> Option<ExecutionScratch<'_, Self::Error>>;
 
-    /// Begin materialization with the exact number of wire IDs in this selection.
+    /// Begin materialization with the exact number of wire IDs in this selection or capture.
     ///
     /// # Errors
     /// The caller could not admit the allocation bookkeeping.
@@ -413,6 +538,7 @@ impl CompletionCaptureV1 {
             terminal_effects.iter().map(String::as_str),
             height,
             true,
+            &mut OrdinaryStorage,
         )
     }
 
@@ -428,109 +554,159 @@ impl CompletionCaptureV1 {
         terminal_effects: &[&str],
         height: u64,
     ) -> Result<Self, ObligationError> {
+        Self::capture_native_with(
+            selection,
+            lookup,
+            terminal_effects,
+            height,
+            &mut OrdinaryStorage,
+        )
+    }
+
+    /// Construct the same native capture using the executor's allocation owner. The walk and
+    /// its indexes are released on return; the storage owns what the capture itself occupies.
+    ///
+    /// # Errors
+    /// Returns the same failures as [`Self::capture_native`] or the original storage refusal,
+    /// before any capture exists.
+    pub fn capture_native_with<S: ExecutionSelectionStorage>(
+        selection: &RootSelectionV1,
+        lookup: &impl DefinitionLookup,
+        terminal_effects: &[&str],
+        height: u64,
+        storage: &mut S,
+    ) -> Result<Self, S::Error> {
         Self::capture_roots(
             selection,
             lookup,
             terminal_effects.iter().copied(),
             height,
             false,
+            storage,
         )
     }
 
-    fn capture_roots<'a>(
+    fn capture_roots<'a, S: ExecutionSelectionStorage>(
         selection: &RootSelectionV1,
         lookup: &impl DefinitionLookup,
         terminal_effects: impl ExactSizeIterator<Item = &'a str>,
         height: u64,
         include_host_roots: bool,
-    ) -> Result<Self, ObligationError> {
-        let mut terminal = Vec::with_capacity(terminal_effects.len());
-        let mut reached: BTreeMap<&str, &BindingV1> = BTreeMap::new();
-        let mut pending = Vec::new();
-        let mut visited = BTreeSet::new();
-        // Queue each vertex once, including in dense cyclic declaration graphs.
-        let mut enqueue = |pending: &mut Vec<_>, id| {
-            if visited.insert(id) {
-                pending.push(id);
-            }
+        storage: &mut S,
+    ) -> Result<Self, S::Error> {
+        let bindings = selection.bindings.as_slice();
+        let position = |wire_id: &str| {
+            bindings
+                .binary_search_by(|bound| bound.wire_id.as_str().cmp(wire_id))
+                .ok()
         };
+        let scratch = storage.dependency_scratch();
+        let mut terminal = ScratchList::new(terminal_effects.len(), scratch)?;
+        // One mark per binding of the selection keeps the reached bindings in wire order.
+        let mut reached = ScratchList::new(bindings.len(), scratch)?;
+        for _ in bindings {
+            reached.push(Reach::No);
+        }
+        let mut visits = FirstVisits::new(scratch)?;
         for wire_id in terminal_effects {
-            let bound = binding(&selection.bindings, wire_id)
-                .ok_or_else(|| ObligationError::Unbound(wire_id.to_owned()))?;
+            let index =
+                position(wire_id).ok_or_else(|| ObligationError::Unbound(wire_id.to_owned()))?;
+            let bound = &bindings[index];
             if let Some(restricted) = [bound.interface, bound.implementation]
                 .into_iter()
                 .find(|definition| blocking(selection, definition, height))
             {
-                return Err(ObligationError::Restricted(restricted));
+                return Err(ObligationError::Restricted(restricted).into());
             }
-            terminal.push(bound.clone());
-            reached.insert(bound.wire_id.as_str(), bound);
-            enqueue(&mut pending, bound.interface);
-            enqueue(&mut pending, bound.implementation);
+            terminal.push(index);
+            reached.as_mut_slice()[index] = Reach::Terminal;
+            visits.enqueue(bound.interface)?;
+            visits.enqueue(bound.implementation)?;
         }
         let host_roots = if include_host_roots {
             selection.active.as_slice()
         } else {
             &[]
         };
-        let host_profiles: Vec<DefinitionId> = host_roots
-            .iter()
-            .copied()
-            .filter(|id| {
+        let hosts = || {
+            host_roots.iter().copied().filter(|id| {
                 matches!(
                     lookup.definition(id),
                     Some(DefinitionDescriptorV1::HostProfile(_))
                 )
             })
-            .collect();
-        for &id in &host_profiles {
-            enqueue(&mut pending, id);
+        };
+        for id in hosts() {
+            visits.enqueue(id)?;
         }
-        while let Some(definition) = pending.pop() {
+        while let Some(definition) = visits.pop() {
             let descriptor = lookup
                 .definition(&definition)
                 .ok_or(ObligationError::Unpublished(definition))?;
             if let DefinitionDescriptorV1::Interface(interface) = descriptor
-                && let Some(bound) = binding(&selection.bindings, &interface.wire_id)
-                && bound.interface == definition
+                && let Some(index) = position(&interface.wire_id)
+                && bindings[index].interface == definition
             {
-                reached.insert(bound.wire_id.as_str(), bound);
-                enqueue(&mut pending, bound.implementation);
+                let mark = &mut reached.as_mut_slice()[index];
+                if *mark == Reach::No {
+                    *mark = Reach::Nested;
+                }
+                visits.enqueue(bindings[index].implementation)?;
             }
             for (_, id) in descriptor.typed_dependencies() {
-                enqueue(&mut pending, id);
+                visits.enqueue(id)?;
             }
         }
+        drop(visits);
         // The implementation most reached interfaces are bound to answers them by default; the
-        // rest are listed. Ties go to the smaller identity.
-        let mut answered: BTreeMap<DefinitionId, usize> = BTreeMap::new();
-        for bound in reached.values() {
-            *answered.entry(bound.implementation).or_default() += 1;
+        // rest are listed. Ties go to the smaller identity, whose run comes first.
+        let answers = || {
+            bindings
+                .iter()
+                .zip(reached.as_slice())
+                .filter(|(_, mark)| **mark != Reach::No)
+                .map(|(bound, _)| bound.implementation)
+        };
+        let mut answered = ScratchList::new(answers().count(), scratch)?;
+        for implementation in answers() {
+            answered.push(implementation);
         }
+        answered.as_mut_slice().sort_unstable();
         let default_implementation = answered
-            .iter()
-            .max_by(|left, right| left.1.cmp(right.1).then(right.0.cmp(left.0)))
-            .map(|(implementation, _)| *implementation);
-        let nested: Vec<BindingV1> = reached
-            .values()
-            .filter(|bound| {
-                Some(bound.implementation) != default_implementation
-                    && binding(&terminal, &bound.wire_id).is_none()
-            })
-            .take(MAX_NESTED_BINDINGS + 1)
-            .map(|bound| (*bound).clone())
-            .collect();
-        if nested.len() > MAX_NESTED_BINDINGS {
-            return Err(ObligationError::TooWide);
+            .as_slice()
+            .chunk_by(|left, right| left == right)
+            .reduce(|most, run| if run.len() > most.len() { run } else { most })
+            .map(|run| run[0]);
+        drop(answered);
+        let nested = || {
+            bindings
+                .iter()
+                .zip(reached.as_slice())
+                .filter(|(bound, mark)| {
+                    **mark == Reach::Nested && Some(bound.implementation) != default_implementation
+                })
+                .map(|(bound, _)| bound)
+        };
+        let nested_count = nested().count();
+        if nested_count > MAX_NESTED_BINDINGS {
+            return Err(ObligationError::TooWide.into());
         }
+        let terminal = terminal.as_slice();
+        storage.begin(terminal.len() + nested_count)?;
+        let mut host_profiles = storage.array(hosts().count())?;
+        host_profiles.extend(hosts());
         Ok(Self {
             kernel: selection.kernel,
             commitment_profile: selection.commitment_profile,
             services_profile: selection.services_profile,
             host_profiles,
-            terminal,
+            terminal: copy_bindings(
+                storage,
+                terminal.len(),
+                terminal.iter().map(|&index| &bindings[index]),
+            )?,
             default_implementation,
-            nested,
+            nested: copy_bindings(storage, nested_count, nested())?,
         })
     }
 
@@ -660,6 +836,37 @@ impl CompletionCaptureV1 {
         Ok(())
     }
 
+    /// Add every definition of [`Self::closure`] to the caller's funded set, which stays sorted.
+    ///
+    /// `ids` is empty or holds the closures earlier calls added from the same definitions. Such
+    /// a set already contains everything its members declare, so the walk does not follow them
+    /// again and captures that share definitions cost their union.
+    ///
+    /// # Errors
+    /// Returns the failure of [`Self::closure`] or the original refusal of the walk or of the
+    /// growing set. `ids` is then incomplete, and its owner must drop it.
+    pub fn extend_closure<E: From<ObligationError>>(
+        &self,
+        lookup: &impl DefinitionLookup,
+        ids: &mut ChargedBuffer<DefinitionId>,
+        (budget, refused): ExecutionScratch<'_, E>,
+    ) -> Result<(), E> {
+        let mut pending = ChargedBuffer::new(4, budget).map_err(refused)?;
+        self.walk_dependencies(
+            lookup,
+            &mut pending,
+            |pending, id| {
+                if discover_dependency(ids, id, budget).map_err(refused)? {
+                    push_dependency(pending, id, budget).map_err(refused)?;
+                }
+                Ok::<(), E>(())
+            },
+            ChargedBuffer::pop,
+        )?;
+        ids.as_mut_slice().sort_unstable();
+        Ok(())
+    }
+
     fn selection_closure<S: ExecutionSelectionStorage>(
         &self,
         lookup: &impl DefinitionLookup,
@@ -671,19 +878,7 @@ impl CompletionCaptureV1 {
         // Both buffers start with the three profile slots and one further ID.
         // Dense and cyclic graphs use space proportional to distinct vertices reached.
         let mut seen = ChargedBuffer::new(4, budget).map_err(refused)?;
-        let mut pending = ChargedBuffer::new(4, budget).map_err(refused)?;
-        self.walk_dependencies(
-            lookup,
-            &mut pending,
-            |pending, id| {
-                if discover_dependency(&mut seen, id, budget).map_err(refused)? {
-                    push_dependency(pending, id, budget).map_err(refused)?;
-                }
-                Ok::<(), S::Error>(())
-            },
-            ChargedBuffer::pop,
-        )?;
-        seen.as_mut_slice().sort_unstable();
+        self.extend_closure(lookup, &mut seen, (budget, refused))?;
         Ok(SelectionClosure::Charged(seen))
     }
 
@@ -839,23 +1034,40 @@ impl CompletionCaptureV1 {
         successor: &RootSelectionV1,
         lookup: &impl DefinitionLookup,
     ) -> Result<Option<String>, ObligationError> {
-        for definition in self.closure(lookup)? {
-            if executes(predecessor, &definition) && !executes(successor, &definition) {
+        self.broken_by_with(predecessor, successor, lookup, &OrdinaryStorage)
+    }
+
+    /// Answer [`Self::broken_by`] with the closure in the executor's allocation owner. The
+    /// closure is released on return.
+    ///
+    /// # Errors
+    /// Returns the same failure as [`Self::broken_by`] or the original scratch refusal. A
+    /// refusal says nothing about whether `successor` preserves this closure.
+    pub fn broken_by_with<S: ExecutionSelectionStorage>(
+        &self,
+        predecessor: &RootSelectionV1,
+        successor: &RootSelectionV1,
+        lookup: &impl DefinitionLookup,
+        storage: &S,
+    ) -> Result<Option<String>, S::Error> {
+        let closure = self.selection_closure(lookup, storage)?;
+        for definition in closure.iter() {
+            if executes(predecessor, definition) && !executes(successor, definition) {
                 return Ok(Some(format!(
                     "needs {definition}, which is inactive or disabled"
                 )));
             }
-            let Some(DefinitionDescriptorV1::Interface(interface)) = lookup.definition(&definition)
+            let Some(DefinitionDescriptorV1::Interface(interface)) = lookup.definition(definition)
             else {
                 continue;
             };
-            let Some(captured) = self.implementation_for(&interface.wire_id, &definition, lookup)
+            let Some(captured) = self.implementation_for(&interface.wire_id, definition, lookup)
             else {
                 continue;
             };
             let bound = binding(&successor.bindings, &interface.wire_id);
             if bound.is_none_or(|bound| {
-                bound.interface != definition || bound.implementation != captured
+                bound.interface != *definition || bound.implementation != captured
             }) {
                 return Ok(Some(format!(
                     "{} is no longer bound as the obligation captured it",

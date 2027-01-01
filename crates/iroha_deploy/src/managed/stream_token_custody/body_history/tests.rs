@@ -1611,4 +1611,11 @@ fn initial_body_issued_before_provider_interval_is_refused_unretained_and_valid_
     assert!(root.join("anchor.nrt").is_file());
     assert!(reference.is_file());
     assert!(BodyHistory::open(&owner, purpose).unwrap().is_some());
+    // The parser and inspector both close custody even while no dispatch is selected.
+    let (interval, paths) =
+        crate::managed::service_authority::profile_validation_test_support::operation_paths(|| {
+            owner.inspect_local_initial_interval_if_present(&policy)
+        });
+    assert_eq!(interval.unwrap(), None);
+    assert_eq!(paths, vec![directory.path().to_owned(); 8]);
 }

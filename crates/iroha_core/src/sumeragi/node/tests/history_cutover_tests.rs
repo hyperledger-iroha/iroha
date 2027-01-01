@@ -70,6 +70,7 @@ fn store_config(root: &Path) -> KuraConfig {
         native_context_archive_max_bytes: defaults::kura::NATIVE_CONTEXT_ARCHIVE_MAX_BYTES,
         block_hash_history_bytes: defaults::kura::BLOCK_HASH_HISTORY_BYTES,
         transaction_history_bytes: defaults::kura::TRANSACTION_HISTORY_BYTES,
+        resident_block_bytes: defaults::kura::RESIDENT_BLOCK_BYTES,
         membership_storage: defaults::kura::MEMBERSHIP_STORAGE_POLICY,
         fastpq_artifacts: defaults::kura::FASTPQ_ARTIFACT_POLICY,
     }

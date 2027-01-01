@@ -547,6 +547,175 @@ fn snapshot_collector_retains_field_allocation_refusal_without_adding_a_row() {
 }
 
 #[test]
+fn complete_table_count_matches_a_full_scan_at_field_boundaries() {
+    let mut snapshot = WorldStateSnapshotV1 {
+        schema_hash: Hash::new(b"schema"),
+        entries: Vec::new(),
+    };
+    require_complete_table_count(&snapshot, "world.assets", 0).unwrap();
+    assert!(require_complete_table_count(&snapshot, "world.assets", 1).is_err());
+
+    for (field, keys) in [
+        ("world.accounts", 1),
+        ("world.assets", 3),
+        ("world.assets_metadata", 2),
+        ("world.smart_contract_state", 1),
+    ] {
+        for key in 1..=keys {
+            snapshot.entries.push(WorldStateSnapshotEntryV1 {
+                field_id: field.into(),
+                kind: WorldStateElementKindV1::Table,
+                key_hash: Some(Hash::prehashed([key; 32])),
+                value_hash: Hash::new(b"value"),
+            });
+        }
+    }
+    snapshot.root().unwrap();
+    for field in [
+        "world.a",
+        "world.accounts",
+        "world.asset",
+        "world.assets",
+        "world.assets_metadata",
+        "world.runtime_definitions",
+        "world.smart_contract_state",
+        "world.z",
+    ] {
+        let expected = snapshot
+            .entries
+            .iter()
+            .filter(|row| row.field_id == field)
+            .count();
+        for count in 0..=4 {
+            let result = require_complete_table_count(&snapshot, field, count);
+            assert_eq!(result.is_ok(), count == expected, "{field} count {count}");
+        }
+    }
+    snapshot.entries.swap(0, 1);
+    assert!(
+        snapshot.root().is_err(),
+        "unordered input must fail reconstruction"
+    );
+}
+
+#[test]
+fn complete_table_count_rejects_incompatible_rows_before_count_mismatches() {
+    let row = WorldStateSnapshotEntryV1 {
+        field_id: "world.assets".into(),
+        kind: WorldStateElementKindV1::Table,
+        key_hash: Some(Hash::new(b"key")),
+        value_hash: Hash::new(b"value"),
+    };
+    let mut snapshot = WorldStateSnapshotV1 {
+        schema_hash: Hash::new(b"schema"),
+        entries: vec![row.clone(), row],
+    };
+    for (index, kind, key) in [
+        (0, WorldStateElementKindV1::Table, None),
+        (1, WorldStateElementKindV1::Cell, None),
+        (1, WorldStateElementKindV1::Cell, Some(Hash::new(b"key"))),
+    ] {
+        let original = snapshot.entries[index].clone();
+        snapshot.entries[index].kind = kind;
+        snapshot.entries[index].key_hash = key;
+        assert!(snapshot.root().is_err());
+        for count in [1, 2] {
+            assert_eq!(
+                require_complete_table_count(&snapshot, "world.assets", count).unwrap_err(),
+                "World names original world.assets has an incompatible native field kind"
+            );
+        }
+        snapshot.entries[index] = original;
+    }
+}
+
+#[test]
+fn names_reader_verifies_repeated_withheld_values_and_preserves_codec_limits() {
+    use norito::core::{
+        BoundedEncodeWorkError, EncodeWorkLimits, EncodeWorkRefusal, with_bounded_encode_work,
+    };
+
+    let mut world = World::new();
+    let keys = ["private/a", "private/b"].map(|path| path.parse::<StatePath>().unwrap());
+    let value = vec![7_u8; 1024];
+    let mut snapshot = WorldStateSnapshotV1 {
+        schema_hash: Hash::new(b"schema"),
+        entries: Vec::new(),
+    };
+    for key in &keys {
+        world
+            .smart_contract_state_mut_for_testing()
+            .insert(key.clone(), value.clone());
+        snapshot.entries.push(WorldStateSnapshotEntryV1 {
+            field_id: "world.smart_contract_state".into(),
+            kind: WorldStateElementKindV1::Table,
+            key_hash: Some(hash_value(key).unwrap()),
+            value_hash: hash_value(&value).unwrap(),
+        });
+    }
+    snapshot.entries.sort_unstable_by_key(|row| row.key_hash);
+    snapshot.root().unwrap();
+    let budget = AllocationBudget::new(4096);
+    let read = |world: &World, snapshot: &WorldStateSnapshotV1| {
+        with_names_originals(snapshot, &world.view(), &budget, |_, _, originals, sns| {
+            assert_eq!(originals, [&keys[0], &keys[1]]);
+            assert!(sns.is_empty());
+            Ok(())
+        })
+    };
+    read(&world, &snapshot).unwrap();
+
+    // Enough for both short keys and one value. The repeated value must still be charged.
+    let limits = EncodeWorkLimits {
+        max_frame_bytes: usize::MAX,
+        max_byte_visits: value.len() + 128,
+        max_operations: usize::MAX,
+        max_depth: usize::MAX,
+    };
+    assert!(matches!(
+        with_bounded_encode_work(limits, || Ok(read(&world, &snapshot))),
+        Err(BoundedEncodeWorkError::Refused(
+            EncodeWorkRefusal::ByteVisits
+        ))
+    ));
+
+    let mismatch =
+        "World cut exact typed target world.smart_contract_state differs from certified execution";
+    let second = hash_value(&keys[1]).unwrap();
+    let index = snapshot
+        .entries
+        .iter()
+        .position(|row| row.key_hash == Some(second))
+        .unwrap();
+
+    // A different key with the same value and an unchanged count must fail.
+    let mut changed = snapshot.clone();
+    changed.entries[index].key_hash =
+        Some(hash_value(&"private/c".parse::<StatePath>().unwrap()).unwrap());
+    changed.entries.sort_unstable_by_key(|row| row.key_hash);
+    changed.root().unwrap();
+    assert_eq!(read(&world, &changed).unwrap_err().to_string(), mismatch);
+
+    // A different certified hash in the same slot must fail even for identical bytes.
+    let mut changed = snapshot.clone();
+    let row = &mut changed.entries[index];
+    let mut bytes = *row.value_hash.as_ref();
+    bytes[1] ^= 1;
+    row.value_hash = Hash::prehashed(bytes);
+    changed.root().unwrap();
+    assert_eq!(read(&world, &changed).unwrap_err().to_string(), mismatch);
+
+    // Conversely, neither a matching certified hash nor withholding the value is sufficient.
+    let mut different = value;
+    *different.last_mut().unwrap() ^= 1;
+    world
+        .smart_contract_state_mut_for_testing()
+        .insert(keys[1].clone(), different);
+    assert_eq!(read(&world, &snapshot).unwrap_err().to_string(), mismatch);
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[test]
 fn snapshot_collector_rejects_omission_duplicate_and_excess_elements() {
     let budget = AllocationBudget::new(1024 * 1024);
     let schema = Hash::new(b"schema");

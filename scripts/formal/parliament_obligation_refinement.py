@@ -378,30 +378,41 @@ RULES = {
                     .map_err(|error| ObligationError::ExecutionContext(error.to_string()))?;
                 Ok(selection)
             }"""),
-    "broken": (DATA, 'CompletionCaptureV1', 'pub fn broken_by(', """
+    "ordinary_broken": (DATA, 'CompletionCaptureV1', 'pub fn broken_by(', """
         pub fn broken_by(
                 &self,
                 predecessor: &RootSelectionV1,
                 successor: &RootSelectionV1,
                 lookup: &impl DefinitionLookup,
             ) -> Result<Option<String>, ObligationError> {
-                for definition in self.closure(lookup)? {
-                    if executes($before:ident, &definition) && !executes($after:ident, &definition) {
+                self.broken_by_with(predecessor, successor, lookup, &OrdinaryStorage)
+            }"""),
+    "broken": (DATA, 'CompletionCaptureV1', 'pub fn broken_by_with<', """
+        pub fn broken_by_with<S: ExecutionSelectionStorage>(
+                &self,
+                predecessor: &RootSelectionV1,
+                successor: &RootSelectionV1,
+                lookup: &impl DefinitionLookup,
+                storage: &S,
+            ) -> Result<Option<String>, S::Error> {
+                let closure = self.selection_closure(lookup, storage)?;
+                for definition in closure.iter() {
+                    if executes($before:ident, definition) && !executes($after:ident, definition) {
                         return Ok(Some(format!(
                             "needs {definition}, which is inactive or disabled"
                         )));
                     }
-                    let Some(DefinitionDescriptorV1::Interface(interface)) = lookup.definition(&definition)
+                    let Some(DefinitionDescriptorV1::Interface(interface)) = lookup.definition(definition)
                     else {
                         continue;
                     };
-                    let Some(captured) = self.implementation_for(&interface.wire_id, &definition, lookup)
+                    let Some(captured) = self.implementation_for(&interface.wire_id, definition, lookup)
                     else {
                         continue;
                     };
                     let bound = binding(&successor.bindings, &interface.wire_id);
                     if bound.is_none_or(|bound| {
-                        bound.interface $iface_cmp:tt definition || bound.implementation $impl_cmp:tt captured
+                        bound.interface $iface_cmp:tt *definition || bound.implementation $impl_cmp:tt captured
                     }) {
                         return Ok(Some(format!(
                             "{} is no longer bound as the obligation captured it",
@@ -564,20 +575,30 @@ RULES = {
                     return Ok(SelectionClosure::Ordinary(self.closure(lookup)?));
                 };
                 let mut seen = ChargedBuffer::new(4, budget).map_err(refused)?;
+                self.extend_closure(lookup, &mut seen, (budget, refused))?;
+                Ok(SelectionClosure::Charged(seen))
+            }"""),
+    "extend_closure": (DATA, 'CompletionCaptureV1', 'pub fn extend_closure<', """
+        pub fn extend_closure<E: From<ObligationError>>(
+                &self,
+                lookup: &impl DefinitionLookup,
+                ids: &mut ChargedBuffer<DefinitionId>,
+                (budget, refused): ExecutionScratch<'_, E>,
+            ) -> Result<(), E> {
                 let mut pending = ChargedBuffer::new(4, budget).map_err(refused)?;
                 self.walk_dependencies(
                     lookup,
                     &mut pending,
                     |pending, id| {
-                        if discover_dependency(&mut seen, id, budget).map_err(refused)? {
+                        if discover_dependency(ids, id, budget).map_err(refused)? {
                             push_dependency(pending, id, budget).map_err(refused)?;
                         }
-                        Ok::<(), S::Error>(())
+                        Ok::<(), E>(())
                     },
                     ChargedBuffer::pop,
                 )?;
-                seen.as_mut_slice().sort_unstable();
-                Ok(SelectionClosure::Charged(seen))
+                ids.as_mut_slice().sort_unstable();
+                Ok(())
             }"""),
     "closure": (DATA, 'CompletionCaptureV1', 'pub fn closure(', """
         pub fn closure(

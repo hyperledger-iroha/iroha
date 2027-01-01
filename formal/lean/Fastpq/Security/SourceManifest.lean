@@ -10,6 +10,7 @@ including sparse inventories where some calls produced no effects. -/
 -- Rust: crates/iroha_data_model/src/fastpq/source_statement.rs::pub struct FastpqOrdinarySourceStatementManifestV1 {
 -- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source.rs::fn manifest(
 -- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source.rs::fn dense_leaf(
+-- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source.rs::fn dense_original(
 -- Rust: crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness.rs::fn verify_source_binding(
 
 namespace Fastpq.Security.SourceManifest

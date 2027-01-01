@@ -45,6 +45,22 @@ change the funded terms. These rules change no block of a root that never
 carried such an instruction. All validators of a root must run the same release,
 and a root whose history contains one needs a governed successor.
 
+It also changes who can hold a registry slot, what staking costs and where
+slashed stake goes:
+
+- An exit or withdrawal can be scheduled for at most one nominal epoch past the
+  unbonding delay. A self bond that stays must meet the registration minimums.
+  After a validator's tenure has ended, any account may return a remaining
+  position to its owner ([rules](nexus_public_lanes.md#24-schedulepubliclaneunbond)).
+- Lookups of one validator's or one lane's rows read only that key range.
+- Each staking instruction pays a fixed charge for its largest work
+  ([gas](nexus_public_lanes.md#28-gas-charges)).
+- The shipped templates, Kagami's default policy and every compiled profile put
+  the stake escrow and the slash sink in a keyless protocol account. With the
+  published sample key there, anyone could spend slashed stake.
+- Registration preparation counts every validator that still holds stake, as
+  execution does, so it no longer quotes a plan for a slot that cannot be free.
+
 Two restart rules follow from the election's own inputs:
 
 - The last block B of an epoch with an ML-DSA beacon elects from the rows of both
@@ -742,6 +758,11 @@ signed validator and nominator claims on an authentically aged network; this is
 the one staking gate a disposable run cannot close.
 
 ### Resumable ledger qualification
+
+For each new proposal the harness waits for global confirmation and then
+for the reading validator to apply the same transaction. Both waits share
+one deadline. The next release key uses that validator’s next block height.
+A local timeout stops the session without submitting the proposal again.
 
 `scripts/validator_staking_ledger.py` carries one private four-validator ledger
 through the gate above while real time passes. `init` builds and pins every

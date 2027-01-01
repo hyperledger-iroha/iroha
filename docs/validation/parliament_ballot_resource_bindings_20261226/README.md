@@ -1,6 +1,6 @@
 # Parliament ballot resource source review
 
-[The delta](source-delta.json) binds 48 changed files and three additions
+[The delta](source-delta.json) binds 53 changed files and three additions
 to the [previous scope](../parliament_ballot_resource_bindings_20261222/codec-scope.json).
 It supplies no new executable, measurement, external review or release approval.
 The historical inventories and their timings keep their original identities.
@@ -14,6 +14,16 @@ membership alone cannot establish which providers reached a binary.
 The workspace now uses a local Apple Blocks dependency for Metal.
 That patch and the lockfile edits to the CLI, Core and adoption importer leave the
 211-package proof dependency closure unchanged.
+The package optimization overrides apply to development and test builds.
+They leave the release and deploy profiles used for timing unchanged.
+
+The transport dependency on `aes-gcm` uses its built-in AES provider only
+with `iroha_crypto/p2p-accel`. That provider enables the defaults of the
+shared AES crate. Other builds use the same AES-256-GCM type with the
+explicit AES dependency and a 96-bit nonce. The worker ledger still
+requires exactly `zeroize` for portable AES and `hardware` plus `zeroize`
+for accelerated AES. Cargo must report these features for the compiled
+artifacts. The lockfile includes optional dependencies for both builds.
 
 The primitives and two Norito derive manifests change package metadata
 and formatting. Their dependency declarations and feature lists are
@@ -29,6 +39,18 @@ Taira plan identifiers. Neither those identifiers nor the newly exported
 charged Merkle tree occur in a vote or registration frame.
 These paths add no heap owner. See the
 [slice scope tests](../../../crates/norito/src/core/slice_field_scope_tests.rs).
+The bounded prefix helper still debits one field. The exact-copy helpers
+for bulk readers leave the positional ballot decoder unchanged. The
+parallel hash module leaves the single network marker check and its
+diagnostic unchanged.
+
+Norito batches fixed-width scalar sequences. The ballot context still decodes
+the commitment and required-body vectors as records, with a span plan and
+one destination per vector. Raw byte vectors keep their eight-byte count,
+and fixed ballot fields keep their exact widths. The new division shortcut
+in `Numeric` leaves bond decoding unchanged. The application poll module
+and BLS verification helpers leave the canonical worker's call path unchanged.
+The lifecycle receipt edit changes a test diagnostic only.
 
 The signed transaction and its payload each borrow one record decoder.
 The decoder retains the layout and reads the current budget layers for
@@ -38,6 +60,10 @@ must consume its entire field. The payload still binds the attachment
 descriptor after the final extent check. These changes preserve the four
 envelope fields, nine payload fields and their order. A shared thread-local
 lookup supplies no evidence about the size of native thread storage.
+Reusing a prepared intent or a prior signature check during block
+admission leaves the signed registration frame and its witness unchanged.
+The economic draw-request lapse uses tag 9 in the lifecycle receipt.
+It carries one body and leaves the seal and vote encodings unchanged.
 
 The instruction pair reads the outer name field, the UTF-8 name and
 the framed payload field in order. Its byte vector still charges a
@@ -144,6 +170,12 @@ The crypto crate now exposes file custody and message authentication
 helpers. Only crate tests record the cleared session key on drop. Direct
 registration uses none of these paths. Its witness encoding, field lengths
 and charges are unchanged.
+SCCP proof verification uses batch checks for BLS committees and Ed25519
+signatures, which may use helper threads. Solana attestations use a
+separate aggregate check for committed committee keys. Solana address
+validation also uses a separate point check. Direct registration
+still checks its one witness on the calling thread. The SCCP wallet and
+RPC dependency changes leave the proof dependency closure unchanged.
 
 For a single Ed25519 witness the unmetered compact root encoder can reuse
 a successful length for a 32-byte key. The cache retains a length only.
@@ -167,6 +199,10 @@ the verifier's workspace. The registration wire and debit are unchanged.
 Core shares native prices with the IVM. Its batch meter visits borrowed
 instructions in order and stops at the first refusal. The Parliament
 registration rates and proof debit stay independent of those shared prices.
+The staking meter adds charges for individual staking instruction types.
+It returns no price for credential registration, which still reaches the
+same proof charge and payload calculation.
+
 The game meter branches on concrete game instructions. It returns no
 charge for a Parliament credential, which still reaches the registration
 meter. Declaring the installed sponsor module alongside the other installed

@@ -2,7 +2,7 @@
 use super::super::tests::{crypto, peer, pool, pool_with_maximum};
 use super::*;
 use futures::FutureExt as _;
-use iroha_crypto::encryption::ChaCha20Poly1305;
+use iroha_crypto::encryption::Aes256Gcm;
 
 #[test]
 fn reader_accepts_only_alignment_funded_by_the_envelope() {
@@ -38,7 +38,7 @@ async fn buffered_data_needs_two_reads_and_the_following_idle_ping_needs_one() {
         }
     }
 
-    let overhead = record::encrypted_len::<ChaCha20Poly1305>(0).unwrap();
+    let overhead = record::encrypted_len::<Aes256Gcm>(0).unwrap();
     let mut reading = Reading::new(8, overhead).unwrap();
     let binding = Binding {
         incoming: [1; 32],
@@ -62,7 +62,7 @@ async fn buffered_data_needs_two_reads_and_the_following_idle_ping_needs_one() {
     for header in [data, ping] {
         assert!(
             reading
-                .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
+                .advance::<Aes256Gcm>(&mut input, &mut ledger, &binding, false)
                 .await
                 .unwrap()
         );
@@ -107,7 +107,7 @@ impl AsyncRead for Fragmented<'_> {
 #[tokio::test]
 async fn ready_fragments_share_one_grant_and_stop_at_budget_pending_or_record_end() {
     const CHUNK: usize = 512;
-    let overhead = record::encrypted_len::<ChaCha20Poly1305>(0).unwrap();
+    let overhead = record::encrypted_len::<Aes256Gcm>(0).unwrap();
     let mut reading = Reading::new(8, overhead).unwrap();
     let binding = Binding {
         incoming: [1; 32],
@@ -133,7 +133,7 @@ async fn ready_fragments_share_one_grant_and_stop_at_budget_pending_or_record_en
     };
     for (polls, chunks) in [(5, 4), (7, 5)] {
         let complete = reading
-            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
+            .advance::<Aes256Gcm>(&mut input, &mut ledger, &binding, false)
             .now_or_never()
             .expect("a partial read must return control to the writer")
             .unwrap();
@@ -145,7 +145,7 @@ async fn ready_fragments_share_one_grant_and_stop_at_budget_pending_or_record_en
     }
     assert!(
         reading
-            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
+            .advance::<Aes256Gcm>(&mut input, &mut ledger, &binding, false)
             .await
             .unwrap()
     );
@@ -163,7 +163,7 @@ async fn ready_fragments_share_one_grant_and_stop_at_budget_pending_or_record_en
 async fn bulk_low_reader_finishes_eight_ready_fragments_but_never_waits_for_more() {
     const FRAGMENT: usize = 16 * 1024;
     const SIZE: usize = 256 * 1024;
-    let overhead = record::encrypted_len::<ChaCha20Poly1305>(0).unwrap();
+    let overhead = record::encrypted_len::<Aes256Gcm>(0).unwrap();
     let binding = Binding {
         incoming: [1; 32],
         outgoing: [2; 32],
@@ -214,7 +214,7 @@ async fn bulk_low_reader_finishes_eight_ready_fragments_but_never_waits_for_more
             pending_at,
         };
         let complete = reading
-            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, writer_pending)
+            .advance::<Aes256Gcm>(&mut input, &mut ledger, &binding, writer_pending)
             .now_or_never()
             .expect("a pending follow-up read must yield to the writer")
             .unwrap();
@@ -236,7 +236,7 @@ async fn bulk_low_reader_finishes_eight_ready_fragments_but_never_waits_for_more
         if !complete {
             assert!(
                 reading
-                    .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
+                    .advance::<Aes256Gcm>(&mut input, &mut ledger, &binding, false)
                     .await
                     .unwrap()
             );
@@ -255,7 +255,7 @@ async fn bulk_low_reader_finishes_eight_ready_fragments_but_never_waits_for_more
 #[tokio::test]
 async fn large_wire_storage_only_grows_for_an_equal_funded_successor() {
     const SIZE: usize = 64 * 1024;
-    let overhead = record::encrypted_len::<ChaCha20Poly1305>(0).unwrap();
+    let overhead = record::encrypted_len::<Aes256Gcm>(0).unwrap();
     let binding = Binding {
         incoming: [1; 32],
         outgoing: [2; 32],
@@ -301,7 +301,7 @@ async fn large_wire_storage_only_grows_for_an_equal_funded_successor() {
             let mut input = wire.as_slice();
             assert!(
                 reading
-                    .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
+                    .advance::<Aes256Gcm>(&mut input, &mut ledger, &binding, false)
                     .await
                     .unwrap()
             );
@@ -338,7 +338,7 @@ async fn large_wire_storage_only_grows_for_an_equal_funded_successor() {
 
 #[tokio::test]
 async fn control_storage_survives_partial_large_reads_and_grant_handoff() {
-    let overhead = record::encrypted_len::<ChaCha20Poly1305>(0).unwrap();
+    let overhead = record::encrypted_len::<Aes256Gcm>(0).unwrap();
     let mut reading = Reading::new(8, overhead).unwrap();
     let binding = Binding {
         incoming: [1; 32],
@@ -364,7 +364,7 @@ async fn control_storage_survives_partial_large_reads_and_grant_handoff() {
         let mut input = wire.as_slice();
         assert!(
             reading
-                .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
+                .advance::<Aes256Gcm>(&mut input, &mut ledger, &binding, false)
                 .await
                 .unwrap()
         );
@@ -390,7 +390,7 @@ async fn control_storage_survives_partial_large_reads_and_grant_handoff() {
         // Cancel after the header spends its grant, before any body byte.
         assert!(
             reading
-                .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
+                .advance::<Aes256Gcm>(&mut input, &mut ledger, &binding, false)
                 .now_or_never()
                 .is_none()
         );
@@ -398,7 +398,7 @@ async fn control_storage_survives_partial_large_reads_and_grant_handoff() {
         assert!(reading.parked_control.is_empty());
         assert!(
             reading
-                .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
+                .advance::<Aes256Gcm>(&mut input, &mut ledger, &binding, false)
                 .await
                 .unwrap()
         );
@@ -424,7 +424,7 @@ async fn control_storage_survives_partial_large_reads_and_grant_handoff() {
 
 #[tokio::test]
 async fn invalid_header_length_fails_on_the_fourth_prefix_byte() {
-    let overhead = record::encrypted_len::<ChaCha20Poly1305>(0).unwrap();
+    let overhead = record::encrypted_len::<Aes256Gcm>(0).unwrap();
     let mut ledger = Ledger::new(pool(3).bind(peer(42).id()).unwrap());
     let binding = Binding {
         incoming: [1; 32],
@@ -453,7 +453,7 @@ async fn invalid_header_length_fails_on_the_fourth_prefix_byte() {
             let mut reading = Reading::new(8, overhead).unwrap();
             assert!(matches!(
                 reading
-                    .advance::<ChaCha20Poly1305>(&mut input, state, &binding, false)
+                    .advance::<Aes256Gcm>(&mut input, state, &binding, false)
                     .await,
                 Err(Error::Format)
             ));
@@ -466,14 +466,14 @@ async fn invalid_header_length_fails_on_the_fourth_prefix_byte() {
             if split > 0 {
                 assert!(
                     !reading
-                        .advance::<ChaCha20Poly1305>(&mut first, &mut ledger, &binding, false)
+                        .advance::<Aes256Gcm>(&mut first, &mut ledger, &binding, false)
                         .await
                         .unwrap()
                 );
             }
             assert!(matches!(
                 reading
-                    .advance::<ChaCha20Poly1305>(&mut last, &mut ledger, &binding, false)
+                    .advance::<Aes256Gcm>(&mut last, &mut ledger, &binding, false)
                     .await,
                 Err(Error::Format)
             ));
@@ -485,8 +485,7 @@ async fn invalid_header_length_fails_on_the_fourth_prefix_byte() {
 
 #[tokio::test]
 async fn partial_granted_body_resumes_without_consuming_the_next_record() {
-    let mut reading =
-        Reading::new(64, record::encrypted_len::<ChaCha20Poly1305>(0).unwrap()).unwrap();
+    let mut reading = Reading::new(64, record::encrypted_len::<Aes256Gcm>(0).unwrap()).unwrap();
     let mut ledger = Ledger::new(pool(3).bind(peer(37).id()).unwrap());
     let binding = Binding {
         incoming: [1; 32],
@@ -505,13 +504,13 @@ async fn partial_granted_body_resumes_without_consuming_the_next_record() {
     writer.write_all(&prefix[..2]).await.unwrap();
     assert!(
         !reading
-            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
+            .advance::<Aes256Gcm>(&mut input, &mut ledger, &binding, false)
             .await
             .unwrap()
     );
     assert!(
         reading
-            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
+            .advance::<Aes256Gcm>(&mut input, &mut ledger, &binding, false)
             .now_or_never()
             .is_none()
     );
@@ -519,13 +518,13 @@ async fn partial_granted_body_resumes_without_consuming_the_next_record() {
     writer.write_all(&header[..5]).await.unwrap();
     assert!(
         !reading
-            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
+            .advance::<Aes256Gcm>(&mut input, &mut ledger, &binding, false)
             .await
             .unwrap()
     );
     assert!(
         reading
-            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
+            .advance::<Aes256Gcm>(&mut input, &mut ledger, &binding, false)
             .now_or_never()
             .is_none()
     );
@@ -540,7 +539,7 @@ async fn partial_granted_body_resumes_without_consuming_the_next_record() {
     // Cancel when the buffered header has spent its grant but no body has arrived.
     assert!(
         reading
-            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
+            .advance::<Aes256Gcm>(&mut input, &mut ledger, &binding, false)
             .now_or_never()
             .is_none()
     );
@@ -551,14 +550,14 @@ async fn partial_granted_body_resumes_without_consuming_the_next_record() {
     writer.write_all(&sealed[..split]).await.unwrap();
     assert!(
         !reading
-            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
+            .advance::<Aes256Gcm>(&mut input, &mut ledger, &binding, false)
             .await
             .unwrap()
     );
     assert_eq!(&reading.body[reading.body_start..], &sealed[..split]);
     assert!(
         reading
-            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
+            .advance::<Aes256Gcm>(&mut input, &mut ledger, &binding, false)
             .now_or_never()
             .is_none()
     );
@@ -567,7 +566,7 @@ async fn partial_granted_body_resumes_without_consuming_the_next_record() {
     writer.write_all(&next_record).await.unwrap();
     assert!(
         reading
-            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
+            .advance::<Aes256Gcm>(&mut input, &mut ledger, &binding, false)
             .await
             .unwrap()
     );
@@ -580,7 +579,7 @@ async fn partial_granted_body_resumes_without_consuming_the_next_record() {
     // All three parts of the buffered Ping finish in one reader turn.
     assert!(
         reading
-            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
+            .advance::<Aes256Gcm>(&mut input, &mut ledger, &binding, false)
             .await
             .unwrap()
     );
@@ -599,8 +598,7 @@ async fn partial_granted_body_resumes_without_consuming_the_next_record() {
 
 #[tokio::test]
 async fn data_without_an_exact_grant_is_refused_before_body_allocation() {
-    let mut reading =
-        Reading::new(8, record::encrypted_len::<ChaCha20Poly1305>(0).unwrap()).unwrap();
+    let mut reading = Reading::new(8, record::encrypted_len::<Aes256Gcm>(0).unwrap()).unwrap();
     let mut ledger = Ledger::new(pool(3).bind(peer(38).id()).unwrap());
     let binding = Binding {
         incoming: [1; 32],
@@ -618,13 +616,13 @@ async fn data_without_an_exact_grant_is_refused_before_body_allocation() {
     let mut input = wire.as_slice();
     assert!(matches!(
         reading
-            .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
+            .advance::<Aes256Gcm>(&mut input, &mut ledger, &binding, false)
             .await,
         Err(Error::Format)
     ));
     assert_eq!(
         input.len(),
-        record::encrypted_len::<ChaCha20Poly1305>(payload.len()).unwrap()
+        record::encrypted_len::<Aes256Gcm>(payload.len()).unwrap()
     );
     assert_eq!(reading.body.capacity(), 0);
     let head = &ledger.requests[Class::Lane.index()][0];
@@ -634,7 +632,7 @@ async fn data_without_an_exact_grant_is_refused_before_body_allocation() {
 
 #[tokio::test]
 async fn reset_keeps_storage_only_through_the_retention_limit() {
-    let overhead = record::encrypted_len::<ChaCha20Poly1305>(0).unwrap();
+    let overhead = record::encrypted_len::<Aes256Gcm>(0).unwrap();
     let mut reading = Reading::new(1, overhead).unwrap();
     let frames = InboundFrameByteBudgets::new(256 * 1024, 128 * 1024, 256 * 1024, 2).unwrap();
     assert!(frames.install_protected_sources(HashSet::new()));
@@ -663,7 +661,7 @@ async fn reset_keeps_storage_only_through_the_retention_limit() {
         let mut input = wire.as_slice();
         assert!(
             reading
-                .advance::<ChaCha20Poly1305>(&mut input, &mut ledger, &binding, false)
+                .advance::<Aes256Gcm>(&mut input, &mut ledger, &binding, false)
                 .await
                 .unwrap()
         );
@@ -688,7 +686,7 @@ async fn eof_during_granted_body_fences_stream_before_authentication() {
     let peer = peer(40);
     let (mut remote, transport) = tokio::io::duplex(4096);
     let (read, write) = tokio::io::split(transport);
-    let mut stream = CreditStream::<ChaCha20Poly1305, AdmissionFixture>::new(
+    let mut stream = CreditStream::<Aes256Gcm, AdmissionFixture>::new(
         negotiation::OwnedTransport {
             read: Box::new(read),
             write: Box::new(write),

@@ -130,7 +130,7 @@ bb2: _5 = &AvailableBody.payload; _0 = bytes::shared::<impl ByteSequence<SharedB
 bb3: _0 = const false; goto -> bb4;
 bb4: return;""",
     "bytes": """bool
-bb0: _3 = &(((*_1).0: bytes::shared::SharedBytes<D>).0: bytes::shared::Owner); _4 = discriminant((*_3)); switchInt(move _4) -> [0: bb3, 1: bb2, otherwise: bb1];
+bb0: _3 = &(((*_1).0: bytes::shared::SharedBytes<D>).0: bytes::shared::Owner<1>); _4 = discriminant((*_3)); switchInt(move _4) -> [0: bb3, 1: bb2, otherwise: bb1];
 bb1: unreachable;
 bb2: _5 = &(((*_3) as Admitted).0: iroha_allocation::ChargedShared<iroha_allocation::ChargedBuffer<u8>>); _0 = ChargedShared::<ChargedBuffer<u8>>::belongs_to(copy _5, copy _2) => bb4;
 bb3: _0 = const false; goto -> bb4;

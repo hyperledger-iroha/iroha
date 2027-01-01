@@ -12228,11 +12228,16 @@ export declare class ToriiClient {
   >;
   getIsoMessageStatus(
     messageId: string,
-    options?: { signal?: AbortSignal; retryProfile?: string },
+    options?: {
+      signal?: AbortSignal;
+      retryProfile?: string;
+      /** Participant that sent the message. Needed when several senders used the same id. */
+      sender?: string;
+    },
   ): Promise<IsoMessageStatusResponse | null>;
   waitForIsoMessageStatus(
     messageId: string,
-    options?: IsoMessageWaitOptions,
+    options?: IsoMessageWaitOptions & { sender?: string },
   ): Promise<IsoMessageStatusResponse>;
   getConnectStatus(): Promise<ConnectStatusSnapshot | null>;
   createConnectSession(input: {

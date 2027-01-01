@@ -659,7 +659,10 @@ fn foreign_output_binding_cannot_replace_the_original_completed_capture() {
                         key: b"foreign-cut".to_vec(),
                         value: vec![1],
                     });
-                let error = block.bind_execution_output_witness(&offered).unwrap_err();
+                let surface = block.capture_witness_surface(None).unwrap();
+                let error = block
+                    .bind_execution_output_witness(&offered, surface)
+                    .unwrap_err();
                 assert_eq!(error, "captured execution witness changed after sealing");
                 assert_eq!(
                     HashOf::new(block.exec_witness.as_ref().unwrap().wire()),
@@ -778,10 +781,14 @@ fn captured_witness_binding_rechecks_metered_and_reconstructed_wires() {
             let mut captured = block.take_exec_witness().unwrap();
             let bind = |block: &mut crate::state::StateBlock<'_>,
                         captured: &crate::state::CapturedExecWitness| {
-                let direct = block.bind_captured_execution_output_witness(captured, None);
+                let surface = block.capture_witness_surface(None).unwrap();
+                let direct = block.bind_captured_execution_output_witness(captured, surface);
                 let metered = norito::with_decode_limits_scope(
                     norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64),
-                    || block.bind_captured_execution_output_witness(captured, None),
+                    || {
+                        let surface = block.capture_witness_surface(None).unwrap();
+                        block.bind_captured_execution_output_witness(captured, surface)
+                    },
                 );
                 assert_eq!(direct, metered);
                 direct
@@ -797,6 +804,50 @@ fn captured_witness_binding_rechecks_metered_and_reconstructed_wires() {
             assert_eq!(
                 bind(&mut block, &captured).unwrap_err(),
                 "captured execution witness changed after sealing"
+            );
+        },
+    );
+}
+
+/// The surface is prepared before the binder runs. The binder still refuses a
+/// plan without one and any World changed since the first capture.
+#[test]
+fn witness_binding_requires_the_unchanged_surface_of_its_own_overlay() {
+    with_native_capture_source(
+        true,
+        |_state, mut block, _recording, mut native_source, _source| {
+            stage_marker_and_membership(&mut block);
+            seal_native_source(&mut block, &mut native_source).unwrap();
+            block.capture_exec_witness().unwrap();
+            let captured = block.take_exec_witness().unwrap();
+            assert_eq!(
+                block
+                    .bind_captured_execution_output_witness(&captured, None)
+                    .unwrap_err(),
+                "witness capture requires completed execution outputs"
+            );
+            let surface = block.capture_witness_surface(None).unwrap();
+            assert!(surface.is_some());
+            block
+                .bind_captured_execution_output_witness(&captured, surface)
+                .unwrap();
+
+            // Ordinary code cannot reach a sealed World. Change it below that guard.
+            let world = &mut block.fields.as_mut().unwrap().world;
+            world.smart_contract_state.insert(marker(), vec![2]);
+            let surface = block.capture_witness_surface(None).unwrap();
+            assert_eq!(
+                block
+                    .bind_captured_execution_output_witness(&captured, surface)
+                    .unwrap_err(),
+                "execution surface changed after witness capture"
+            );
+            assert_eq!(
+                block
+                    .verified_execution_output(&native_source)
+                    .map(drop)
+                    .unwrap_err(),
+                "World values changed after the execution output seal"
             );
         },
     );

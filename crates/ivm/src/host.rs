@@ -3645,6 +3645,8 @@ impl IVMHost for DefaultHost {
                     crate::vrf::VRF_VERIFY_DECODE_LIMITS_V1,
                 ) {
                     Ok(v) => v,
+                    // This node's own refusal is no status of the request.
+                    Err(error) if error.execution_deferral().is_some() => return Err(error),
                     Err(_) => {
                         vm.write_register(10, 0)?;
                         vm.write_register(11, ERR_DECODE)?;
@@ -3857,6 +3859,8 @@ impl IVMHost for DefaultHost {
                     crate::vrf::VRF_VERIFY_DECODE_LIMITS_V1,
                 ) {
                     Ok(v) => v,
+                    // This node's own refusal is no status of the request.
+                    Err(error) if error.execution_deferral().is_some() => return Err(error),
                     Err(_) => {
                         vm.write_register(10, 0)?;
                         vm.write_register(11, ERR_DECODE)?;
@@ -5631,6 +5635,40 @@ mod tests {
                 response_allocations: 0,
             }
         );
+    }
+    #[test]
+    fn vrf_local_decode_refusal_defers_without_a_status_and_then_retries() {
+        crate::set_banner_enabled(false);
+        let network_id = test_network_id(0x71);
+        let request = valid_vrf_request(network_id, b"retry");
+        let single = norito::to_bytes(&request).expect("encode request");
+        let batch = norito::to_bytes(&crate::vrf::VrfVerifyBatchRequest {
+            items: vec![request],
+        })
+        .expect("encode batch");
+        let exhausted =
+            norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        for (number, payload) in [
+            (syscalls::SYSCALL_VRF_VERIFY, single),
+            (syscalls::SYSCALL_VRF_VERIFY_BATCH, batch),
+        ] {
+            let mut vm = IVM::new(u64::MAX);
+            let mut host = DefaultHost::new().with_network_id(network_id);
+            let pointer = vm
+                .alloc_input_tlv(&test_tlv(PointerType::NoritoBytes, &payload))
+                .expect("allocate request");
+            vm.set_register(10, pointer);
+            vm.set_register(11, u64::MAX);
+            assert!(matches!(
+                norito::core::with_decode_limits_scope(exhausted, || host.syscall(number, &mut vm)),
+                Err(VMError::Deferred(VmDeferral::DecodeDeferred(_)))
+            ));
+            assert_eq!((vm.register(10), vm.register(11)), (pointer, u64::MAX));
+            assert_eq!(host.vrf_execution_counters().backend_invocations, 0);
+            host.syscall(number, &mut vm)
+                .expect("the same request completes");
+            assert_eq!(vm.register(11), 0);
+        }
     }
     #[test]
     fn default_host_vrf_batch_empty_request_is_rejected_without_output() {

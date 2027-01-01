@@ -1,6 +1,7 @@
 //! Opaque available-body custody; no detached validation flag can substitute for exact owners.
 use super::{
-    AcquisitionError, AvailabilityError, AvailabilityFrame, PayloadBytes, VerifiedManifest,
+    AcquisitionError, AvailabilityError, AvailabilityFrame, HashedPayload, PayloadBytes,
+    VerifiedManifest,
 };
 use crate::{
     bytes::ByteAdmissionError,
@@ -9,8 +10,9 @@ use crate::{
     types::{Hash32, HeightConfig},
 };
 use iroha_allocation::{AllocationBudget, ChargedBuffer, shared::ErasedShared};
-use iroha_primitives::erasure::rs16::compact::{
-    CodecAllocationError, encode_funded, reconstruct_funded,
+use iroha_primitives::erasure::rs16::{
+    Rs16Error,
+    compact::{CodecAllocationError, encode_funded, reconstruct_funded},
 };
 use std::{borrow::Borrow, fmt, ops::Deref};
 
@@ -149,19 +151,30 @@ impl VerifiedManifest<'_> {
         if !self.frame.admitted_to(budget) {
             return Err(AcquisitionError::Bytes(ByteAdmissionError::ForeignBudget));
         }
+        // The codec already refuses missing and inconsistent rows and nonzero padding. Compare
+        // the commitments of all its rows below in one pass, which the workers can share.
+        // Nothing leaves `reconstructed` before that pass and the payload check succeed.
         let reconstructed = reconstruct_funded(self.table.shape, received, budget, |index, row| {
-            if cfg!(sumeragi_mutation = "MS20d") {
-                self.table
-                    .shape
-                    .chunk_range(index)
-                    .is_some_and(|range| range.len() == row.len())
-            } else {
-                self.accepts_row(index, row, crypto)
-            }
+            self.table
+                .shape
+                .chunk_range(index)
+                .is_some_and(|range| range.len() == row.len())
         })
         .map_err(AcquisitionError::Codec)?;
+        let mut payload = HashedPayload {
+            bytes: reconstructed.payload(),
+            digest: None,
+        };
+        if !cfg!(sumeragi_mutation = "MS20d") {
+            let mut hash_payload = || {
+                payload.digest = Some(payload.digest(crypto));
+            };
+            self.table
+                .check_codeword(reconstructed.codeword(), Some(&mut hash_payload), crypto)
+                .map_err(|_| AcquisitionError::Codec(CodecAllocationError::Codec(Rs16Error)))?;
+        }
         self.table
-            .check_payload(reconstructed.payload(), crypto)
+            .check_payload(&payload, crypto)
             .map_err(AcquisitionError::Manifest)?;
         Ok(VerifiedMaterial {
             source: self.source(),
@@ -388,11 +401,12 @@ impl<Source: Borrow<AvailabilitySource>> BodyRestoration<Source> {
         self.payload
             .admit(budget)
             .map_err(RestorationError::Bytes)?;
-        let manifest = super::verify_manifest(
+        let (manifest, payload) = super::verify_manifest_with_payload(
             source.instance,
             &source.config,
             &self.header,
             &self.frame,
+            self.payload.as_slice(),
             budget,
             crypto,
         )
@@ -401,13 +415,13 @@ impl<Source: Borrow<AvailabilitySource>> BodyRestoration<Source> {
         // The sole restoration path then checks actual payload and every re-encoded row.
         manifest
             .table
-            .check_payload(self.payload.as_slice(), crypto)
+            .check_payload(&payload, crypto)
             .map_err(RestorationError::Invalid)?;
         let encoded = encode_funded(manifest.table.shape, self.payload.as_slice(), budget)
             .map_err(RestorationError::Codec)?;
         manifest
             .table
-            .check_codeword(encoded.codeword(), crypto)
+            .check_codeword(encoded.codeword(), None, crypto)
             .map_err(RestorationError::Invalid)
     }
 }

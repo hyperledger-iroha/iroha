@@ -38,7 +38,9 @@ _SCCP_SUBJECTS = (
 _SCCP_TON_NETWORKS = ("ton_mainnet", "ton_testnet", "ton_testnet_kusd")
 # The light client of `ton_testnet` verifies this route, which has none of its own.
 _SCCP_NETWORKS_WITHOUT_LIGHT_CLIENT = ("ton_testnet_kusd",)
-_SCCP_NETWORKS = ("ethereum_mainnet", "bsc_mainnet", *_SCCP_TON_NETWORKS)
+_SCCP_EVM_NETWORKS = ("ethereum_mainnet", "bsc_mainnet")
+_SCCP_SOLANA = "solana_mainnet"
+_SCCP_NETWORKS = (*_SCCP_EVM_NETWORKS, *_SCCP_TON_NETWORKS, _SCCP_SOLANA)
 _SCCP_ACTIONS = {
     "register_route": (
         "route",
@@ -595,7 +597,17 @@ def _sccp_deployment(value: Any, name: str, context: str) -> tuple[int, ...]:
     """Validate a deployment and return its canonical 32-byte destination word."""
     record = _exact(value, frozenset({"family", "deployment"}), context)
     label = f"{context}.deployment"
-    if record["family"] == "evm" and name not in _SCCP_TON_NETWORKS:
+    if record["family"] == "solana" and name == _SCCP_SOLANA:
+        deployed = _exact(
+            record["deployment"], frozenset({"program", "route", "program_hash"}), label
+        )
+        program = _bytes32(deployed["program"], f"{label}.program", nonzero=True)
+        route = _bytes32(deployed["route"], f"{label}.route", nonzero=True)
+        if program == route:
+            raise TypeError(f"{label}.route must differ from the program")
+        _bytes32(deployed["program_hash"], f"{label}.program_hash")
+        return route
+    if record["family"] == "evm" and name in _SCCP_EVM_NETWORKS:
         deployed = _exact(record["deployment"], frozenset({"address", "runtime_code_hash"}), label)
         address = deployed["address"]
         if not isinstance(address, list) or len(address) != 20:
@@ -653,12 +665,14 @@ def _sccp_light_client(value: Any, name: str, context: str) -> None:
     if _sccp_network(params["network"], f"{context}.network") != name:
         raise TypeError(f"{context}.network must match the action network")
     for field in json_fields:
-        derived = name in _SCCP_TON_NETWORKS and field in ("ws_bound_ms", "checkpoint_stride")
+        derived = (field == "ws_bound_ms" and name in _SCCP_TON_NETWORKS) or (
+            field == "checkpoint_stride" and name not in _SCCP_EVM_NETWORKS
+        )
         integer = _proposal_exact_json_uint(
             params[field], f"{context}.{field}", positive=not derived
         )
         if derived and integer != 0:
-            raise TypeError(f"{context}.{field} must be zero for TON")
+            raise TypeError(f"{context}.{field} must be zero for this network")
     if params["set_retention_ms"] < params["ws_bound_ms"]:
         raise TypeError(f"{context}.set_retention_ms must be at least ws_bound_ms")
     for field in u32_fields:
@@ -750,7 +764,7 @@ def _sccp_action(
             record["max_wrapped_supply"],
             f"{context}.max_wrapped_supply",
             1,
-            (1 << (96 if name in _SCCP_TON_NETWORKS else 128)) - 1,
+            (1 << (96 if name in _SCCP_TON_NETWORKS else 64 if name == _SCCP_SOLANA else 128)) - 1,
         )
         if word in destinations:
             raise TypeError(f"{context}.deployment repeats a registered destination word")
@@ -787,15 +801,16 @@ def _sccp_action(
             raise TypeError(f"{context}.paused must be a boolean")
     elif action == "activate_light_client_profile":
         version = _uint(record["version"], f"{context}.version", 0xFFFF_FFFF, positive=True)
-        if version < 2:
+        # Solana has no light-client profile from genesis, so its first one is version 1.
+        if version < 2 and name != _SCCP_SOLANA:
             raise TypeError(
                 f"{context}.version must be at least 2; version 1 is active from genesis"
             )
         _bytes32(record["profile_hash"], f"{context}.profile_hash", nonzero=True)
     elif action == "install_trusted_checkpoint":
-        if name in _SCCP_TON_NETWORKS:
+        if name not in _SCCP_EVM_NETWORKS:
             raise TypeError(
-                f"{context}.network cannot be TON; its light client reads no checkpoints"
+                f"{context}.network must be an EVM network; other light clients read no checkpoints"
             )
         _sccp_checkpoint(record["checkpoint"], f"{context}.checkpoint")
     elif action == "attest_deployment_progress":

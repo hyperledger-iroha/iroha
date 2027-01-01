@@ -73,12 +73,10 @@ def valid_manifest() -> dict:
         "governance_dag_instances": [
             {
                 "instance_id": "governance-dag-a",
-                "kubo_handle": "kubo-prod-primary-a",
                 "administrator_id": "dag-admin-a",
             },
             {
                 "instance_id": "governance-dag-b",
-                "kubo_handle": "kubo-prod-primary-b",
                 "administrator_id": "dag-admin-b",
             },
         ],
@@ -257,9 +255,9 @@ def test_schema_complete_production_topology_example_qualifies() -> None:
         ),
         (
             lambda payload: payload["governance_dag_instances"][1].update(
-                kubo_handle="kubo-prod-primary-a"
+                instance_id="governance-dag-a"
             ),
-            "Kubo runtime handles must be unique",
+            "Governance DAG instance identities must be unique",
         ),
         (
             lambda payload: payload["governance_dag_instances"][1].update(
