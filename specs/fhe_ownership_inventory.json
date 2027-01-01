@@ -12843,6 +12843,7 @@
     {"path": "crates/iroha_sccp/tests/reference_support/bls_support.rs", "purpose": "Independent SCCP BLS KeyGen reference using HKDF-SHA-256."},
     {"path": "scripts/sccp_reference/bls_sig.py", "purpose": "Independent SCCP BLS KeyGen reference using HKDF-SHA-256."},
     {"path": "Cargo.lock", "purpose": "Lock entry of the hkdf crate."},
+    {"path": "experiments/fastpq-xmss/Cargo.lock", "purpose": "The standalone FASTPQ XMSS experiment records the hkdf crate in its lockfile."},
     {"path": "experiments/kagemusha-spartan/Cargo.lock", "purpose": "Lock entry of the hkdf crate in the standalone Spartan experiment's lockfile."},
     {"path": "IrohaSwift/Sources/IrohaSwift/Confidential.swift", "purpose": "Confidential key hierarchy and note or memo key derivation."},
     {"path": "IrohaSwift/Sources/IrohaSwift/ConfidentialNote.swift", "purpose": "Confidential key hierarchy and note or memo key derivation."},
@@ -16581,6 +16582,7 @@
    "files": [
     {"path": "Cargo.lock", "patterns": ["fhe", "hkdf"]},
     {"path": "Cargo.toml", "patterns": ["bfv", "bgv", "fhe"]},
+    {"path": "experiments/fastpq-xmss/Cargo.lock", "patterns": ["fhe", "hkdf"]},
     {"path": "experiments/kagemusha-spartan/Cargo.lock", "patterns": ["fhe", "hkdf"]},
     {"path": "ci/rust_lanes.toml", "patterns": ["fhe"]},
     {"path": "crates/iroha_core_privacy/Cargo.toml", "patterns": ["fhe"]},
