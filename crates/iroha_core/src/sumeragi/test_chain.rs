@@ -432,6 +432,13 @@ impl core::fmt::Debug for StartFailure {
     }
 }
 
+// Replacing the process-wide registry, even with identical entries, invalidates
+// proposal validation scopes in other fixtures while their workers run.
+fn init_fixture_registry() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(iroha_genesis::init_instruction_registry);
+}
+
 impl CertifiedTestChain {
     /// Start a chain: build and sign genesis with the fixed committee, apply it to a fresh
     /// State over a fresh Kura, and spawn the executor.
@@ -471,7 +478,7 @@ impl CertifiedTestChain {
         config: TestChainConfig,
         signing_policy: iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
     ) -> Result<PreparedTestChainConfig, StartFailure> {
-        iroha_genesis::init_instruction_registry();
+        init_fixture_registry();
         let TestChainConfig {
             chain_id,
             mut world,
@@ -666,7 +673,7 @@ impl CertifiedTestChain {
         config: PreparedTestChainConfig,
         time_source: TimeSource,
     ) -> Result<Self, StartFailure> {
-        iroha_genesis::init_instruction_registry();
+        init_fixture_registry();
         let PreparedTestChainConfig {
             genesis: validated_genesis,
             manifest,
@@ -2951,6 +2958,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn repeated_fixture_registry_setup_preserves_proposal_validation_scope() {
+        init_fixture_registry();
+        let unchanged = iroha_data_model::sumeragi_finality::ComparedProposal::validation_scope();
+        init_fixture_registry();
+        assert!(unchanged());
+    }
+
+    #[test]
     fn staking_fixture_author_preserves_complete_bounds_and_selected_typed_currency() {
         use iroha_data_model::{
             asset::AssetDefinitionId, block::consensus::PublicLaneStakingPolicy,
@@ -3691,7 +3706,7 @@ mod tests {
     }
 
     fn prepared_config() -> PreparedTestChainConfig {
-        iroha_genesis::init_instruction_registry();
+        init_fixture_registry();
         let chain_id = ChainId::from("original-prepared-native-fixture");
         let genesis_key = KeyPair::from_seed(vec![0xD0; 32], Algorithm::Ed25519);
         let clock = KeyPair::from_seed(vec![0xD5; 32], Algorithm::Ed25519);
