@@ -15421,15 +15421,21 @@ fn resolve_torii_route_for_dataspace_id(
     app: &AppState,
     dataspace_id: iroha_model_base::topology::DataSpaceId,
 ) -> Result<RoutingDecision, queue::RoutingResolveError> {
-    let state_view = app.state.view();
+    resolve_torii_route_for_dataspace_id_in(&app.state.view(), dataspace_id, |lane_id| {
+        torii_lane_active_for_routing(app, lane_id)
+    })
+}
+fn resolve_torii_route_for_dataspace_id_in(
+    state_view: &iroha_core::state::StateView<'_>,
+    dataspace_id: DataSpaceId,
+    lane_active: impl Fn(LaneId) -> bool,
+) -> Result<RoutingDecision, queue::RoutingResolveError> {
     let nexus = state_view.nexus();
     let lane_id = nexus
         .lane_catalog
         .lanes()
         .iter()
-        .filter(|lane| {
-            lane.dataspace_id == dataspace_id && torii_lane_active_for_routing(app, lane.id)
-        })
+        .filter(|lane| lane.dataspace_id == dataspace_id && lane_active(lane.id))
         .map(|lane| lane.id)
         .min()
         .ok_or(queue::RoutingResolveError::NoLaneForDataspace { dataspace_id })?;
@@ -15524,7 +15530,7 @@ fn resolve_torii_target_account_routes(
             // Fresh private-dataspace accounts can be queryable on another authoritative peer
             // before the local world view can derive their account scope. Do not collapse those
             // reads to GLOBAL only; fan out across every configured dataspace route instead.
-            torii_all_dataspace_routes(app)
+            torii_all_dataspace_routes_in(&state_view)
                 .into_iter()
                 .map(|route| route.dataspace_id)
                 .collect()
@@ -15540,8 +15546,25 @@ fn resolve_torii_target_account_routes(
                 .collect()
         },
     );
-    dataspaces.extend(torii_public_dataspace_ids(app));
-    torii_routes_for_dataspaces(app, dataspaces)
+    dataspaces.extend(torii_public_dataspace_ids_in(&state_view));
+    // Without a cached header State derives lane authority from consensus-key
+    // activation heights. That can differ from the view height at bootstrap.
+    let use_view_height = match app.state.latest_block_header_fast() {
+        Some(header) => usize::try_from(header.height().get()) == Ok(state_view.height()),
+        None => state_view.height() == 0 && world.consensus_keys().is_empty(),
+    };
+    let lane_active = |lane_id| {
+        if use_view_height {
+            state_view.is_lane_active_for_authority(lane_id)
+        } else {
+            torii_lane_active_for_routing(app, lane_id)
+        }
+    };
+    // The set already supplies unique data spaces in route order.
+    dataspaces
+        .into_iter()
+        .map(|id| resolve_torii_route_for_dataspace_id_in(&state_view, id, lane_active))
+        .collect()
 }
 #[expect(
     clippy::result_large_err,

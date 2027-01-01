@@ -56899,8 +56899,21 @@ pub fn handle_v1_explorer_blocks_sync(
 // release cannot read those bodies, so it answers with the committed height and hash alone.
 #[cfg(all(test, feature = "app_api"))]
 routing_test! { async explorer_names_every_block_of_the_original_archive
-    let store = iroha_core::sumeragi::certified_chain::AdoptedTairaStore::new(3, 3);
+    let store = iroha_core::sumeragi::certified_chain::AdoptedTairaStore::new(3, 2);
     let first_current = store.last_archived() + 1;
+    // Kura can run ahead of the committed journal. Its last index entry is
+    // a candidate only and must not make that block visible to Explorer.
+    let pending = store.hash(first_current + 2);
+    assert!(store.kura().get_block_height_by_hash(pending).is_some());
+    let error = handle_v1_explorer_block_detail(
+        store.state().clone(),
+        MaybeTelemetry::disabled(),
+        DataspaceReadVisibility::all_for_tests(),
+        pending.to_string(),
+    )
+    .await
+    .expect_err("an indexed but uncommitted block has no public height");
+    assert_eq!(error.into_response().status(), StatusCode::NOT_FOUND);
     for height in 1..=first_current {
         let expected = norito::json::to_value(&store.hash(height)).expect("block hash JSON");
         for identifier in [height.to_string(), store.hash(height).to_string()] {
@@ -56951,6 +56964,7 @@ routing_test! { async explorer_blocks_falls_back_to_hash_only_committed_journal
         block_hashes.push_for_tests(second);
         block_hashes.commit_for_tests();
     }
+    assert_eq!(state.block_height_by_hash(second), None);
     let response = handle_v1_explorer_blocks(
         state.clone(),
         MaybeTelemetry::disabled(),
@@ -60419,7 +60433,11 @@ fn handle_v1_explorer_block_detail_sync(
         )?;
         let height = match lookup {
             ExplorerBlockIdentifier::Height(height) => height,
-            ExplorerBlockIdentifier::Hash(hash) => state.committed_block_height_for_hash(hash)
+            // State checks Kura's candidate against the journal. An unindexed block
+            // can still have a committed identity even when its body is unavailable.
+            ExplorerBlockIdentifier::Hash(hash) => state
+                .block_height_by_hash(hash)
+                .or_else(|| state.committed_block_height_for_hash(hash))
                 .ok_or_else(explorer_not_found)?,
         };
         let dto = explorer_history_block_row(state.as_ref(), height, visibility)?;

@@ -102,8 +102,8 @@ fn apply(
             digest,
         );
     }
-    let current = storage::read_current(tx.world(), &request.network_id, request.gateway_id)?
-        .ok_or(TransitionError::Unavailable)?;
+    let (rows, current) =
+        WorldGatewayRows::load_current(tx.world(), &request.network_id, request.gateway_id)?;
     let policy = &current.policy.policy;
     if policy.qualification.revision != request.expected_policy_revision
         || policy.qualification.policy_digest != request.expected_policy_digest
@@ -136,7 +136,6 @@ fn apply(
     } else {
         (delivery::Prepared::default(), None)
     };
-    let rows = WorldGatewayRows::new(tx.world(), &request.network_id, request.gateway_id)?;
     let input = TransitionInputs {
         policy,
         head: current.head.head,

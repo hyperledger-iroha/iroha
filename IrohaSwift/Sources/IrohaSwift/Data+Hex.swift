@@ -1,5 +1,24 @@
 import Foundation
 
+enum HexEncoding {
+    private static let lowercase = Array("0123456789abcdef".utf8)
+    private static let uppercase = Array("0123456789ABCDEF".utf8)
+
+    static func encode(_ bytes: some ContiguousBytes, uppercase: Bool = false) -> String {
+        let digits = uppercase ? Self.uppercase : Self.lowercase
+        return bytes.withUnsafeBytes { input in
+            // Each input byte initializes exactly two ASCII bytes in the final string.
+            String(unsafeUninitializedCapacity: input.count * 2) { output in
+                for (index, byte) in input.enumerated() {
+                    output[2 * index] = digits[Int(byte >> 4)]
+                    output[2 * index + 1] = digits[Int(byte & 0x0f)]
+                }
+                return input.count * 2
+            }
+        }
+    }
+}
+
 extension Data {
     public init?(hexString: String) {
         let len = hexString.count
@@ -17,6 +36,6 @@ extension Data {
     }
 
     func hexEncodedString() -> String {
-        map { String(format: "%02x", $0) }.joined()
+        HexEncoding.encode(self)
     }
 }

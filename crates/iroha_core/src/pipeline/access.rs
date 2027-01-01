@@ -39,11 +39,6 @@ use iroha_data_model::{
     smart_contract::manifest::{
         ContractManifest, DynamicAccessHint, EntrypointDescriptor, MANIFEST_METADATA_KEY,
     },
-    state::{
-        AccountMetadataKey, AccountRoleKey, AssetDefinitionMetadataKey, AssetMetadataKey,
-        CanonicalStateKey, DomainMetadataKey, NftMetadataKey, RwaMetadataKey,
-        StateAccessSetAdvisory, TriggerMetadataKey, TxQueueKey,
-    },
     transaction::{SignedTransaction, TransactionEntrypoint, executable::ContractInvocation},
 };
 use iroha_model_base::metadata::Metadata;
@@ -51,7 +46,7 @@ use iroha_model_base::topology::LaneId;
 use ivm::host::IVMHost;
 use mv::storage::StorageReadOnly; // bring trait into scope for .get()
 use parking_lot::RwLock;
-/// Canonical string key used for conflict detection (Norito-like ordering).
+/// Canonical string key ordered lexicographically for conflict detection.
 ///
 /// Keys are generated deterministically from data model identifiers such as
 /// `AccountId`, `DomainId`, `AssetDefinitionId`, `AssetId`, `NftId`, and `RwaId`.
@@ -1428,272 +1423,130 @@ fn select_entrypoint<'a>(
     None
 }
 /// Normalize manifest/entrypoint hint keys into canonical WSV keys plus state keys.
-#[allow(clippy::too_many_lines)]
 fn access_set_from_hint_keys(
     read_keys: &[String],
     write_keys: &[String],
     dynamic_reads: &[DynamicAccessHint],
     dynamic_writes: &[DynamicAccessHint],
 ) -> Option<AccessSet> {
-    let mut advisory = StateAccessSetAdvisory::default();
-    let mut state_reads: BTreeSet<String> = BTreeSet::new();
-    let mut state_writes: BTreeSet<String> = BTreeSet::new();
-    let ingest = |raw: &str,
-                  canonical: &mut Vec<CanonicalStateKey>,
-                  state_keys: &mut BTreeSet<String>|
-     -> Option<()> {
-        if raw == "*" {
-            state_keys.insert(raw.to_owned());
-            return Some(());
-        }
-        if let Some(rest) = raw.strip_prefix("state:") {
-            if rest.is_empty() {
-                return None;
+    // Scheduling needs only the rendered keys. The two sets already order and
+    // deduplicate them independently, so no Norito-sorted advisory is needed.
+    let mut set = AccessSet::new();
+    for (hints, keys) in [
+        (read_keys, &mut set.read_keys),
+        (write_keys, &mut set.write_keys),
+    ] {
+        for raw in hints {
+            // A canonical repeat is already validated. Avoid parsing and
+            // formatting expensive identifiers again, even across other hints.
+            if !keys.contains(raw) {
+                keys.insert(normalize_hint_key(raw)?);
             }
-            state_keys.insert(raw.to_owned());
-            return Some(());
         }
-        if let Some(rest) = raw.strip_prefix("zk:election:") {
-            if !iroha_data_model::governance::is_valid_governance_selector_v1(rest) {
-                return None;
-            }
-            state_keys.insert(raw.to_owned());
-            return Some(());
+    }
+    for hint in dynamic_reads {
+        ingest_dynamic_hint(hint, &mut set.read_keys)?;
+    }
+    for hint in dynamic_writes {
+        ingest_dynamic_hint(hint, &mut set.write_keys)?;
+        ingest_dynamic_hint(hint, &mut set.read_keys)?;
+    }
+    Some(set)
+}
+/// Validate one static hint and render the same key as instruction access derivation.
+fn normalize_hint_key(raw: &str) -> Option<AccessKey> {
+    if let Some(rest) = raw.strip_prefix("state:") {
+        return (!rest.is_empty()).then(|| raw.to_owned());
+    }
+    if matches!(
+        raw,
+        "*" | ACCOUNT_WILDCARD_KEY
+            | DOMAIN_WILDCARD_KEY
+            | ASSET_WILDCARD_KEY
+            | ASSET_DEF_WILDCARD_KEY
+    ) || is_authority_placeholder_key(raw)
+    {
+        return Some(raw.to_owned());
+    }
+    let (kind, rest) = raw.split_once(':')?;
+    match kind {
+        "zk" => {
+            let selector = rest.strip_prefix("election:")?;
+            iroha_data_model::governance::is_valid_governance_selector_v1(selector)
+                .then(|| raw.to_owned())
         }
-        if let Some(rest) = raw.strip_prefix("zk_asset:") {
+        "zk_asset" => {
             AssetDefinitionId::parse_address_literal(rest).ok()?;
-            state_keys.insert(raw.to_owned());
-            return Some(());
+            Some(raw.to_owned())
         }
-        if is_authority_placeholder_key(raw) {
-            state_keys.insert(raw.to_owned());
-            return Some(());
-        }
-        if raw == ACCOUNT_WILDCARD_KEY || raw == DOMAIN_WILDCARD_KEY {
-            state_keys.insert(raw.to_owned());
-            return Some(());
-        }
-        if raw == ASSET_WILDCARD_KEY || raw == ASSET_DEF_WILDCARD_KEY {
-            state_keys.insert(raw.to_owned());
-            return Some(());
-        }
-        if let Some(rest) = raw.strip_prefix("account.detail:") {
-            let mut parsed: Option<AccountMetadataKey> = None;
-            for split in [rest.split_once(':'), rest.rsplit_once(':')] {
-                let Some((id_raw, key_raw)) = split else {
-                    continue;
-                };
-                let Ok(key) = key_raw.parse::<Name>() else {
-                    continue;
-                };
-                if let Ok(id) = AccountId::parse_encoded(id_raw) {
-                    parsed = Some(AccountMetadataKey { id, key });
-                    break;
-                }
-            }
-            {
-                let key = parsed?;
-                canonical.push(CanonicalStateKey::AccountMetadata(key));
-            }
-            return Some(());
-        }
-        if let Some(rest) = raw.strip_prefix("domain.detail:") {
+        "account.detail" => [rest.split_once(':'), rest.rsplit_once(':')]
+            .into_iter()
+            .flatten()
+            .find_map(|(id, key)| {
+                let key = key.parse::<Name>().ok()?;
+                Some(key_account_detail(
+                    &AccountId::parse_encoded(id).ok()?,
+                    &key,
+                ))
+            }),
+        "domain.detail" => {
             let (id, key) = rest.split_once(':')?;
             let id = DomainId::parse_fully_qualified(id).ok()?;
-            let key: Name = key.parse().ok()?;
-            canonical.push(CanonicalStateKey::DomainMetadata(DomainMetadataKey {
-                id,
-                key,
-            }));
-            return Some(());
+            Some(key_domain_detail(&id, &key.parse().ok()?))
         }
-        if let Some(rest) = raw.strip_prefix("asset_def.detail:") {
+        "asset_def.detail" => {
             let (id, key) = rest.split_once(':')?;
             let id = AssetDefinitionId::parse_address_literal(id).ok()?;
-            let key: Name = key.parse().ok()?;
-            canonical.push(CanonicalStateKey::AssetDefinitionMetadata(
-                AssetDefinitionMetadataKey { id, key },
-            ));
-            return Some(());
+            Some(key_asset_def_detail(&id, &key.parse().ok()?))
         }
-        if let Some(rest) = raw.strip_prefix("asset.detail:") {
-            let mut parsed: Option<AssetMetadataKey> = None;
-            for split in [rest.split_once(':'), rest.rsplit_once(':')] {
-                let Some((id_raw, key_raw)) = split else {
-                    continue;
-                };
-                let Ok(key) = key_raw.parse::<Name>() else {
-                    continue;
-                };
-                if let Ok(id) = AssetId::parse_literal(id_raw) {
-                    parsed = Some(AssetMetadataKey { id, key });
-                    break;
-                }
-            }
-            {
-                let key = parsed?;
-                canonical.push(CanonicalStateKey::AssetMetadata(key));
-            }
-            return Some(());
-        }
-        if let Some(rest) = raw.strip_prefix("nft.detail:") {
+        "asset.detail" => [rest.split_once(':'), rest.rsplit_once(':')]
+            .into_iter()
+            .flatten()
+            .find_map(|(id, key)| {
+                let key = key.parse::<Name>().ok()?;
+                let id = AssetId::parse_literal(id).ok()?;
+                Some(format!("asset.detail:{id}:{key}"))
+            }),
+        "nft.detail" => {
             let (id, key) = rest.split_once(':')?;
-            let id: NftId = id.parse().ok()?;
-            let key: Name = key.parse().ok()?;
-            canonical.push(CanonicalStateKey::NftMetadata(NftMetadataKey { id, key }));
-            return Some(());
+            Some(key_nft_detail(&id.parse().ok()?, &key.parse().ok()?))
         }
-        if let Some(rest) = raw.strip_prefix("rwa.detail:") {
+        "rwa.detail" => {
             let (id, key) = rest.split_once(':')?;
-            let id: RwaId = id.parse().ok()?;
-            let key: Name = key.parse().ok()?;
-            canonical.push(CanonicalStateKey::RwaMetadata(RwaMetadataKey { id, key }));
-            return Some(());
+            Some(key_rwa_detail(&id.parse().ok()?, &key.parse().ok()?))
         }
-        if let Some(rest) = raw.strip_prefix("trigger.detail:") {
+        "trigger.detail" => {
             let (id, key) = rest.split_once(':')?;
             let id: TriggerId = id.parse().ok()?;
             let key: Name = key.parse().ok()?;
-            canonical.push(CanonicalStateKey::TriggerMetadata(TriggerMetadataKey {
-                id,
-                key,
-            }));
-            return Some(());
+            Some(format!("trigger.detail:{id}:{key}"))
         }
-        if let Some(rest) = raw.strip_prefix("role.binding:") {
-            let mut parsed: Option<AccountRoleKey> = None;
-            for split in [rest.split_once(':'), rest.rsplit_once(':')] {
-                let Some((account_raw, role_raw)) = split else {
-                    continue;
-                };
-                let Ok(role) = role_raw.parse::<RoleId>() else {
-                    continue;
-                };
-                if let Ok(account) = AccountId::parse_encoded(account_raw) {
-                    parsed = Some(AccountRoleKey { account, role });
-                    break;
-                }
-            }
-            {
-                let key = parsed?;
-                canonical.push(CanonicalStateKey::AccountRole(key));
-            }
-            return Some(());
-        }
-        if let Some(rest) = raw.strip_prefix("account:") {
-            match AccountId::parse_encoded(rest) {
-                Ok(id) => canonical.push(CanonicalStateKey::Account(id)),
-                Err(_) => return None,
-            }
-            return Some(());
-        }
-        if let Some(rest) = raw.strip_prefix("domain:") {
-            let id = DomainId::parse_fully_qualified(rest).ok()?;
-            canonical.push(CanonicalStateKey::Domain(id));
-            return Some(());
-        }
-        if let Some(rest) = raw.strip_prefix("asset_def:") {
-            if let Ok(id) = AssetDefinitionId::parse_address_literal(rest) {
-                canonical.push(CanonicalStateKey::AssetDefinition(id));
-            } else {
-                return None;
-            }
-            return Some(());
-        }
-        if let Some(rest) = raw.strip_prefix("asset:") {
-            match AssetId::parse_literal(rest) {
-                Ok(id) => canonical.push(CanonicalStateKey::Asset(id)),
-                Err(_) => return None,
-            }
-            return Some(());
-        }
-        if let Some(rest) = raw.strip_prefix("nft:") {
-            let id: NftId = rest.parse().ok()?;
-            canonical.push(CanonicalStateKey::Nft(id));
-            return Some(());
-        }
-        if let Some(rest) = raw.strip_prefix("rwa:") {
-            let id: RwaId = rest.parse().ok()?;
-            canonical.push(CanonicalStateKey::Rwa(id));
-            return Some(());
-        }
-        if let Some(rest) = raw.strip_prefix("trigger:") {
-            let id: TriggerId = rest.parse().ok()?;
-            canonical.push(CanonicalStateKey::Trigger(id));
-            return Some(());
-        }
-        if let Some(rest) = raw.strip_prefix("role:") {
-            let id: RoleId = rest.parse().ok()?;
-            canonical.push(CanonicalStateKey::Role(id));
-            return Some(());
-        }
-        if let Some(rest) = raw.strip_prefix("txqueue:") {
+        "role.binding" => [rest.split_once(':'), rest.rsplit_once(':')]
+            .into_iter()
+            .flatten()
+            .find_map(|(account, role)| {
+                let role = role.parse::<RoleId>().ok()?;
+                Some(key_role_binding(
+                    &AccountId::parse_encoded(account).ok()?,
+                    &role,
+                ))
+            }),
+        "account" => Some(key_account(&AccountId::parse_encoded(rest).ok()?)),
+        "domain" => Some(key_domain(&DomainId::parse_fully_qualified(rest).ok()?)),
+        "asset_def" => Some(key_asset_def(
+            &AssetDefinitionId::parse_address_literal(rest).ok()?,
+        )),
+        "asset" => Some(key_asset(&AssetId::parse_literal(rest).ok()?)),
+        "nft" => Some(key_nft(&rest.parse().ok()?)),
+        "rwa" => Some(key_rwa(&rest.parse().ok()?)),
+        "trigger" => Some(key_trigger(&rest.parse().ok()?)),
+        "role" => Some(key_role(&rest.parse().ok()?)),
+        "txqueue" => {
             let hash: iroha_crypto::HashOf<TransactionEntrypoint> = rest.parse().ok()?;
-            canonical.push(CanonicalStateKey::TxQueue(TxQueueKey { hash }));
-            return Some(());
+            Some(format!("txqueue:{hash}"))
         }
-        None
-    };
-    for key in read_keys {
-        ingest(key, &mut advisory.reads, &mut state_reads)?;
+        _ => None,
     }
-    for key in write_keys {
-        ingest(key, &mut advisory.writes, &mut state_writes)?;
-    }
-    for hint in dynamic_reads {
-        ingest_dynamic_hint(hint, &mut state_reads)?;
-    }
-    for hint in dynamic_writes {
-        ingest_dynamic_hint(hint, &mut state_writes)?;
-        ingest_dynamic_hint(hint, &mut state_reads)?;
-    }
-    advisory.canonicalize();
-    let render = |key: &CanonicalStateKey| -> AccessKey {
-        match key {
-            CanonicalStateKey::Domain(id) => format!("domain:{id}"),
-            CanonicalStateKey::Account(id) => format!("account:{id}"),
-            CanonicalStateKey::Asset(id) => format!("asset:{id}"),
-            CanonicalStateKey::AssetDefinition(id) => format!("asset_def:{id}"),
-            CanonicalStateKey::Nft(id) => format!("nft:{id}"),
-            CanonicalStateKey::Rwa(id) => format!("rwa:{id}"),
-            CanonicalStateKey::Trigger(id) => format!("trigger:{id}"),
-            CanonicalStateKey::Role(id) => format!("role:{id}"),
-            CanonicalStateKey::AccountPermissions(id) => format!("perm.account:{id}"),
-            CanonicalStateKey::AccountRole(key) => {
-                format!("role.binding:{}:{}", key.account, key.role)
-            }
-            CanonicalStateKey::TxQueue(key) => format!("txqueue:{}", key.hash),
-            CanonicalStateKey::DomainMetadata(key) => {
-                format!("domain.detail:{}:{}", key.id, key.key)
-            }
-            CanonicalStateKey::AccountMetadata(key) => {
-                format!("account.detail:{}:{}", key.id, key.key)
-            }
-            CanonicalStateKey::AssetDefinitionMetadata(key) => {
-                format!("asset_def.detail:{}:{}", key.id, key.key)
-            }
-            CanonicalStateKey::AssetMetadata(key) => format!("asset.detail:{}:{}", key.id, key.key),
-            CanonicalStateKey::NftMetadata(key) => format!("nft.detail:{}:{}", key.id, key.key),
-            CanonicalStateKey::RwaMetadata(key) => format!("rwa.detail:{}:{}", key.id, key.key),
-            CanonicalStateKey::TriggerMetadata(key) => {
-                format!("trigger.detail:{}:{}", key.id, key.key)
-            }
-        }
-    };
-    let mut set = AccessSet::new();
-    for key in advisory.reads {
-        set.add_read(render(&key));
-    }
-    for key in advisory.writes {
-        set.add_write(render(&key));
-    }
-    for key in state_reads {
-        set.add_read(key);
-    }
-    for key in state_writes {
-        set.add_write(key);
-    }
-    Some(set)
 }
 fn ingest_dynamic_hint(hint: &DynamicAccessHint, state_keys: &mut BTreeSet<String>) -> Option<()> {
     ivm::access_hints::validate_dynamic_access_hint_v1(hint).ok()?;
@@ -4684,6 +4537,55 @@ seiyaku DynamicAccessCounter { permission CanEnactGovernance;
             set.write_keys
                 .contains("asset_def:62Fk4FPcMuLvW5QjDGNF2a4jAmjM")
         );
+    }
+    #[test]
+    fn access_set_hints_deduplicate_normalized_keys_per_direction() {
+        let alice = iroha_test_samples::ALICE_ID.clone();
+        let asset = format!("62Fk4FPcMuLvW5QjDGNF2a4jAmjM#{alice}#dataspace:7");
+        let reads = [
+            "domain:Wonderland.UNIVERSAL".to_owned(),
+            "state:orders".to_owned(),
+            format!("asset.detail:{asset}:cursor"),
+            "domain:wonderland.universal".to_owned(),
+            "state:orders".to_owned(),
+            format!("asset.detail:{asset}:cursor"),
+        ];
+        let writes = [
+            "role:auditor".to_owned(),
+            "domain:Wonderland.universal".to_owned(),
+            "role:auditor".to_owned(),
+        ];
+        let set = access_set_from_hint_keys(&reads, &writes, &[], &[]).expect("valid hints");
+        assert_eq!(
+            set.read_keys,
+            BTreeSet::from([
+                format!("asset.detail:{asset}:cursor"),
+                "domain:wonderland.universal".to_owned(),
+                "state:orders".to_owned(),
+            ])
+        );
+        assert_eq!(
+            set.write_keys,
+            BTreeSet::from([
+                "domain:wonderland.universal".to_owned(),
+                "role:auditor".to_owned()
+            ])
+        );
+    }
+    #[test]
+    fn access_set_hints_reject_malformed_keys_after_valid_duplicates() {
+        let valid = vec!["domain:wonderland.universal".to_owned(); 32];
+        for invalid in [
+            "domain:wonderland",
+            "domain.detail:wonderland.universal:",
+            "state:",
+            "asset.detail:bad:cursor",
+        ] {
+            let mut mixed = valid.clone();
+            mixed.push(invalid.to_owned());
+            assert!(access_set_from_hint_keys(&mixed, &valid, &[], &[]).is_none());
+            assert!(access_set_from_hint_keys(&valid, &mixed, &[], &[]).is_none());
+        }
     }
     #[test]
     fn access_set_hints_accept_zk_state_keys() {

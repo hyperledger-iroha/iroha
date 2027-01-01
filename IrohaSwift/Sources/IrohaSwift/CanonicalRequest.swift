@@ -311,7 +311,7 @@ public struct CanonicalRequest {
         }
         let canonicalQuery = try canonicalQueryString(from: query)
         let hash = SHA256.hash(data: body)
-        let bodyHex = hash.compactMap { String(format: "%02x", $0) }.joined()
+        let bodyHex = HexEncoding.encode(hash)
         let rendered = "\(exactMethod.uppercased())\n\(exactPath)\n\(canonicalQuery)\n\(bodyHex)"
         return Data(rendered.utf8)
     }

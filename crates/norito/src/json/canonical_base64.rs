@@ -7,6 +7,13 @@ use std::io::{self, Write};
 const STANDARD_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
+#[inline]
+pub(super) fn base64_digits([a, b, c]: [u8; 3]) -> [u8; 4] {
+    let bits = u32::from_be_bytes([0, a, b, c]);
+    let digit = |shift: u32| STANDARD_ALPHABET[((bits >> shift) & 63) as usize];
+    [digit(18), digit(12), digit(6), digit(0)]
+}
+
 struct Base64Writer<'a> {
     output: &'a mut dyn JsonWriteSink,
     carry: [u8; 3],
@@ -22,16 +29,6 @@ impl<'a> Base64Writer<'a> {
             refusal: None,
         }
     }
-    // A short final block is zero-filled before extracting its six-bit digits.
-    #[inline]
-    fn emit_block(&mut self, [a, b, c]: [u8; 3], len: usize) -> Result<(), BoundedJsonError> {
-        let bits = u32::from_be_bytes([0, a, b, c]);
-        let digit = |shift: u32| char::from(STANDARD_ALPHABET[((bits >> shift) & 63) as usize]);
-        self.output.push(digit(18))?;
-        self.output.push(digit(12))?;
-        self.output.push(if len >= 2 { digit(6) } else { '=' })?;
-        self.output.push(if len == 3 { digit(0) } else { '=' })
-    }
     fn write_bytes(&mut self, mut bytes: &[u8]) -> Result<(), BoundedJsonError> {
         if self.carry_len != 0 {
             let take = (3 - self.carry_len).min(bytes.len());
@@ -41,12 +38,13 @@ impl<'a> Base64Writer<'a> {
             if self.carry_len != 3 {
                 return Ok(());
             }
-            self.emit_block(self.carry, 3)?;
+            self.output
+                .write_base64_blocks(std::slice::from_ref(&self.carry))?;
             self.carry_len = 0;
         }
         let (chunks, remainder) = bytes.as_chunks::<3>();
-        for chunk in chunks {
-            self.emit_block(*chunk, 3)?;
+        if !chunks.is_empty() {
+            self.output.write_base64_blocks(chunks)?;
         }
         self.carry[..remainder.len()].copy_from_slice(remainder);
         self.carry_len = remainder.len();
@@ -55,7 +53,11 @@ impl<'a> Base64Writer<'a> {
     fn finish(mut self) -> Result<(), BoundedJsonError> {
         if self.carry_len != 0 {
             self.carry[self.carry_len..].fill(0);
-            self.emit_block(self.carry, self.carry_len)?;
+            let mut digits = base64_digits(self.carry);
+            digits[self.carry_len + 1..].fill(b'=');
+            for digit in digits {
+                self.output.push(char::from(digit))?;
+            }
         }
         Ok(())
     }
@@ -186,6 +188,17 @@ mod tests {
             assert_eq!(encode_chunks(b"foob", chunk), "Zm9vYg==");
             assert_eq!(encode_chunks(b"fooba", chunk), "Zm9vYmE=");
             assert_eq!(encode_chunks(b"foobar", chunk), "Zm9vYmFy");
+        }
+    }
+    #[test]
+    fn base64_blocks_and_carry_match_across_large_writes() {
+        for len in [3309_usize, 65536] {
+            let mut bytes = [0xfb, 0xff, 0].repeat(len.div_ceil(3));
+            bytes.truncate(len);
+            let expected = "+/8A".repeat(len / 3) + ["", "+w==", "+/8="][len % 3];
+            for chunk in [1, 2, 3, 7, 64, 1024, len] {
+                assert_eq!(encode_chunks(&bytes, chunk), expected);
+            }
         }
     }
     #[test]

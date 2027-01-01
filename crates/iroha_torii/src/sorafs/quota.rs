@@ -29,7 +29,11 @@ impl StreamTokenQuotaTracker {
             inner: Arc::new(StreamTokenQuotaInner {
                 max_entries,
                 max_seen_epoch: AtomicU64::new(0),
-                windows: Mutex::new(BTreeMap::new()),
+                windows: Mutex::new(TokenQuotaWindows {
+                    entries: BTreeMap::new(),
+                    earliest_expiry: u64::MAX,
+                    oldest_seen: None,
+                }),
             }),
         }
     }
@@ -118,7 +122,40 @@ impl StreamTokenQuotaTracker {
 struct StreamTokenQuotaInner {
     max_entries: usize,
     max_seen_epoch: AtomicU64,
-    windows: Mutex<BTreeMap<String, TokenQuotaWindow>>,
+    windows: Mutex<TokenQuotaWindows>,
+}
+struct TokenQuotaWindows {
+    entries: BTreeMap<String, TokenQuotaWindow>,
+    earliest_expiry: u64,
+    // A lower bound. Refreshing a token may leave this early until the next sweep.
+    oldest_seen: Option<Instant>,
+}
+impl TokenQuotaWindows {
+    fn prune_if_due(&mut self, now: Instant, now_epoch: u64) {
+        if now_epoch < self.earliest_expiry
+            && self
+                .oldest_seen
+                .is_none_or(|seen| now.saturating_duration_since(seen) < QUOTA_WINDOW)
+        {
+            return;
+        }
+        self.earliest_expiry = u64::MAX;
+        self.oldest_seen = None;
+        self.entries.retain(|_, window| {
+            if window.expires_at_epoch <= now_epoch
+                || now.saturating_duration_since(window.last_seen) >= QUOTA_WINDOW
+            {
+                return false;
+            }
+            self.earliest_expiry = self.earliest_expiry.min(window.expires_at_epoch);
+            self.oldest_seen = Some(
+                self.oldest_seen
+                    .unwrap_or(window.last_seen)
+                    .min(window.last_seen),
+            );
+            true
+        });
+    }
 }
 impl StreamTokenQuotaInner {
     #[allow(clippy::too_many_arguments)]
@@ -158,11 +195,8 @@ impl StreamTokenQuotaInner {
             .windows
             .lock()
             .map_err(|_| StreamTokenQuotaError::StateUnavailable)?;
-        windows.retain(|_, window| {
-            window.expires_at_epoch > now_epoch
-                && now.saturating_duration_since(window.last_seen) < QUOTA_WINDOW
-        });
-        if let Some(window) = windows.get_mut(token_id) {
+        windows.prune_if_due(now, now_epoch);
+        if let Some(window) = windows.entries.get_mut(token_id) {
             if window.token_fingerprint != token_fingerprint
                 || window.limit != requests_per_minute
                 || window.rate_limit_bytes != rate_limit_bytes
@@ -170,19 +204,22 @@ impl StreamTokenQuotaInner {
             {
                 return Err(StreamTokenQuotaError::PolicyConflict);
             }
-            return window.consume(now, requested_bytes);
+            window.consume(now, requested_bytes)?;
+            // Time is sampled before locking, so even a refresh can move last_seen back.
+            windows.oldest_seen = Some(windows.oldest_seen.unwrap_or(now).min(now));
+            return Ok(());
         }
         if requested_bytes > rate_limit_bytes {
             return Err(StreamTokenQuotaError::ByteRateExceeded {
                 retry_after_secs: 1,
             });
         }
-        if windows.len() >= self.max_entries {
+        if windows.entries.len() >= self.max_entries {
             return Err(StreamTokenQuotaError::CapacityExceeded {
                 capacity: self.max_entries,
             });
         }
-        windows.insert(
+        windows.entries.insert(
             token_id.to_owned(),
             TokenQuotaWindow::new(
                 token_fingerprint,
@@ -193,6 +230,8 @@ impl StreamTokenQuotaInner {
                 now,
             ),
         );
+        windows.earliest_expiry = windows.earliest_expiry.min(expires_at_epoch);
+        windows.oldest_seen = Some(windows.oldest_seen.unwrap_or(now).min(now));
         Ok(())
     }
 }
@@ -436,6 +475,85 @@ mod tests {
                 START_EPOCH + 2,
             )
             .expect("expired entry pruned");
+    }
+    #[test]
+    fn epoch_sweep_tracks_earlier_insertions_and_retained_expiries() {
+        let tracker = StreamTokenQuotaTracker::with_capacity_for_tests(2);
+        let start = Instant::now();
+        let acquire = |token, ttl, epoch| {
+            tracker.try_acquire_at(
+                token,
+                [1; 32],
+                1,
+                START_EPOCH + ttl,
+                start,
+                START_EPOCH + epoch,
+            )
+        };
+        acquire(TOKEN_A, 20, 0).unwrap();
+        acquire(TOKEN_B, 10, 0).unwrap();
+        assert_eq!(
+            acquire(TOKEN_C, 30, 9),
+            Err(StreamTokenQuotaError::CapacityExceeded { capacity: 2 })
+        );
+        acquire(TOKEN_C, 30, 10).unwrap();
+        assert_eq!(
+            acquire(TOKEN_A, 40, 19),
+            Err(StreamTokenQuotaError::PolicyConflict)
+        );
+        acquire(TOKEN_A, 40, 20).unwrap();
+    }
+    #[test]
+    fn idle_sweep_honors_reordered_inserts_and_refreshes() {
+        let start = Instant::now();
+        for refresh in [false, true] {
+            let tracker = StreamTokenQuotaTracker::with_capacity_for_tests(2);
+            let acquire = |token, offset: Duration| {
+                tracker.try_acquire_at(
+                    token,
+                    [1; 32],
+                    2,
+                    START_EPOCH + 300,
+                    start + offset,
+                    START_EPOCH,
+                )
+            };
+            let delay = Duration::from_secs(10);
+            acquire(TOKEN_A, delay).unwrap();
+            if refresh {
+                acquire(TOKEN_B, delay).unwrap();
+            }
+            // An earlier sample reaches the lock after both later samples.
+            acquire(TOKEN_B, Duration::ZERO).unwrap();
+            assert_eq!(
+                acquire(TOKEN_C, QUOTA_WINDOW - Duration::from_nanos(1)),
+                Err(StreamTokenQuotaError::CapacityExceeded { capacity: 2 })
+            );
+            acquire(TOKEN_C, QUOTA_WINDOW).unwrap();
+            acquire(TOKEN_B, QUOTA_WINDOW + delay).unwrap();
+        }
+    }
+    #[test]
+    fn early_idle_sweep_preserves_a_refreshed_window() {
+        let tracker = StreamTokenQuotaTracker::with_capacity_for_tests(1);
+        let start = Instant::now();
+        let acquire = |token, second| {
+            tracker.try_acquire_at(
+                token,
+                [1; 32],
+                2,
+                START_EPOCH + 300,
+                start + Duration::from_secs(second),
+                START_EPOCH,
+            )
+        };
+        acquire(TOKEN_A, 0).unwrap();
+        acquire(TOKEN_A, 30).unwrap();
+        assert_eq!(
+            acquire(TOKEN_B, 60),
+            Err(StreamTokenQuotaError::CapacityExceeded { capacity: 1 })
+        );
+        acquire(TOKEN_B, 90).unwrap();
     }
     #[test]
     fn colliding_identifier_cannot_reset_policy() {

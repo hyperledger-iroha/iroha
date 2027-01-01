@@ -104,6 +104,39 @@ impl DirtyChunks {
         *word |= mask;
     }
 
+    /// Mark a half-open range in place, counting only newly set bits.
+    pub(crate) fn insert_range(&mut self, range: std::ops::Range<usize>) {
+        fn mark(word: &mut u64, mask: u64) -> usize {
+            let added = (!*word & mask).count_ones();
+            *word |= mask;
+            added as usize
+        }
+
+        assert!(
+            range.start <= range.end && range.end <= self.chunks,
+            "dirty range outside memory geometry"
+        );
+        if range.is_empty() {
+            return;
+        }
+        // Use the inclusive last bit so an aligned end never shifts by 64.
+        let last = range.end - 1;
+        let first_word = range.start / 64;
+        let last_word = last / 64;
+        let head = u64::MAX << (range.start % 64);
+        let tail = u64::MAX >> (63 - last % 64);
+        let words = self.words.as_mut_slice();
+        if first_word == last_word {
+            self.count += mark(&mut words[first_word], head & tail);
+        } else {
+            self.count += mark(&mut words[first_word], head);
+            for word in &mut words[first_word + 1..last_word] {
+                self.count += mark(word, u64::MAX);
+            }
+            self.count += mark(&mut words[last_word], tail);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn extend(&mut self, indices: impl IntoIterator<Item = usize>) {
         for index in indices {

@@ -5569,33 +5569,50 @@ impl Kura {
         lower_bound: Option<u64>,
         upper_bound: Option<u64>,
     ) -> Option<BTreeSet<NonZeroUsize>> {
+        let mut heights = None;
+        self.narrow_block_heights_by_transaction_timestamp_range(
+            &mut heights,
+            lower_bound,
+            upper_bound,
+        )?;
+        heights
+    }
+
+    /// Intersect with the inclusive transaction timestamp range. An unavailable
+    /// index returns `None` without changing the selection, even for zero candidates.
+    pub(crate) fn narrow_block_heights_by_transaction_timestamp_range(
+        &self,
+        candidates: &mut Option<BTreeSet<NonZeroUsize>>,
+        lower_bound: Option<u64>,
+        upper_bound: Option<u64>,
+    ) -> Option<()> {
         if self.prune_recovery_is_required()
             || self.canonical_storage_poisoned.load(Ordering::Acquire)
         {
             return None;
         }
+        // Contradictory bounds need no index, even during a partial rebuild.
         if let (Some(lower), Some(upper)) = (lower_bound, upper_bound)
             && lower > upper
         {
-            return Some(BTreeSet::new());
+            *candidates = Some(BTreeSet::new());
+            return Some(());
         }
         let index = self.transaction_entrypoint_index.lock();
         if self.prune_recovery_is_required() {
             return None;
         }
-        let heights = index.complete.then(|| {
+        let read = index.complete.then(|| {
             let lower = lower_bound.map_or(Bound::Unbounded, Bound::Included);
             let upper = upper_bound.map_or(Bound::Unbounded, Bound::Included);
-            index
-                .heights_by_timestamp_ms
-                .range((lower, upper))
-                .flat_map(|(_, heights)| heights.iter().copied())
-                .collect()
+            IndexedCandidates::read_timestamp_range(candidates.as_ref(), &index, (lower, upper))
         });
         if self.prune_recovery_is_required() {
             return None;
         }
-        heights
+        drop(index);
+        read?.intersect(candidates);
+        Some(())
     }
     /// Resolve block heights containing committed transactions with the given result status.
     ///
@@ -5636,9 +5653,21 @@ impl Kura {
         candidates: &mut Option<BTreeSet<NonZeroUsize>>,
         authority: &AccountId,
     ) {
-        self.narrow_block_heights_by_index_entry(candidates, |index| {
-            index.heights_by_authority.get(authority)
-        });
+        let _ = self.narrow_block_heights_by_transaction_authorities(
+            candidates,
+            std::slice::from_ref(authority),
+        );
+    }
+    /// Intersect with the union of authority entries. A failed lookup invalidates
+    /// the list plan, leaving `candidates` unchanged.
+    pub(crate) fn narrow_block_heights_by_transaction_authorities(
+        &self,
+        candidates: &mut Option<BTreeSet<NonZeroUsize>>,
+        authorities: &[AccountId],
+    ) -> Option<()> {
+        self.narrow_block_heights_by_index_entries(candidates, authorities, |index| {
+            &index.heights_by_authority
+        })
     }
     /// Narrow `candidates` to the block heights that hold a transaction with result `is_ok`.
     ///
@@ -5651,49 +5680,58 @@ impl Kura {
         candidates: &mut Option<BTreeSet<NonZeroUsize>>,
         is_ok: bool,
     ) {
-        self.narrow_block_heights_by_index_entry(candidates, |index| {
-            index.heights_by_result_status.get(&is_ok)
-        });
+        let _ = self.narrow_block_heights_by_transaction_result_statuses(candidates, &[is_ok]);
     }
-    // The index is locked once for one entry and checked as the height lookups check it.
-    // `candidates` change only after the last check, so an index that stops answering
-    // during the read leaves them as they were.
-    //
-    // TODO: a plan still copies a whole index entry when it has no smaller candidate set
-    // yet (a single authority or result filter) and for every value of a list filter, and
-    // the entrypoint and timestamp lookups always copy. Ending those copies needs entries
-    // that a reader can keep without this lock (shared snapshots that the index replaces
-    // on insert and remove) and a transaction walk in `smartcontracts/isi/tx.rs` that
-    // iterates the smallest entry and asks the others for membership.
-    fn narrow_block_heights_by_index_entry(
+    /// Intersect with the union of result entries. A failed lookup invalidates
+    /// the list plan, leaving `candidates` unchanged.
+    pub(crate) fn narrow_block_heights_by_transaction_result_statuses(
         &self,
         candidates: &mut Option<BTreeSet<NonZeroUsize>>,
-        entry: impl FnOnce(&TransactionEntrypointIndex) -> Option<&BTreeSet<NonZeroUsize>>,
-    ) {
-        if self.prune_recovery_is_required()
-            || self.canonical_storage_poisoned.load(Ordering::Acquire)
-        {
-            return;
-        }
-        let index = self.transaction_entrypoint_index.lock();
-        if self.prune_recovery_is_required() || !index.complete {
-            return;
-        }
-        let read = IndexedCandidates::read(candidates.as_ref(), entry(&index));
-        if self.prune_recovery_is_required() {
-            return;
-        }
-        drop(index);
-        match read {
-            IndexedCandidates::Narrowed(narrowed) => *candidates = Some(narrowed),
-            IndexedCandidates::Copied(copy) => {
-                if let Some(candidates) = candidates {
-                    candidates.retain(|height| copy.contains(height));
-                } else {
-                    *candidates = Some(copy);
-                }
+        statuses: &[bool],
+    ) -> Option<()> {
+        self.narrow_block_heights_by_index_entries(candidates, statuses, |index| {
+            &index.heights_by_result_status
+        })
+    }
+    // Keep one lock and one set of availability checks per key, even after a full
+    // match. Combine the answers outside the lock and publish only after all reads.
+    // TODO: plans without a selective prior filter still copy whole entries. Avoiding
+    // these copies requires shared snapshots and a walk over the smallest entry.
+    fn narrow_block_heights_by_index_entries<K: Ord>(
+        &self,
+        candidates: &mut Option<BTreeSet<NonZeroUsize>>,
+        keys: &[K],
+        entries: impl Fn(&TransactionEntrypointIndex) -> &BTreeMap<K, BTreeSet<NonZeroUsize>>,
+    ) -> Option<()> {
+        let Some((first, rest)) = keys.split_first() else {
+            return Some(());
+        };
+        let read = |key: &K| {
+            if self.prune_recovery_is_required()
+                || self.canonical_storage_poisoned.load(Ordering::Acquire)
+            {
+                return None;
             }
+            let index = self.transaction_entrypoint_index.lock();
+            if self.prune_recovery_is_required() || !index.complete {
+                return None;
+            }
+            let read = IndexedCandidates::read(candidates.as_ref(), entries(&index).get(key));
+            if self.prune_recovery_is_required() {
+                return None;
+            }
+            Some(read)
+        };
+        let mut result = read(first)?;
+        if !rest.is_empty() {
+            let mut union = result.into_heights();
+            for key in rest {
+                union.extend(read(key)?.into_heights());
+            }
+            result = IndexedCandidates::Copied(union);
         }
+        result.intersect(candidates);
+        Some(())
     }
 
     /// Return a bounded chronological page of exact-schema Kaigi signal locators.

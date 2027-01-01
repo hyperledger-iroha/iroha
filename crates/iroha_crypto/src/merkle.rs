@@ -2022,22 +2022,37 @@ impl MerkleTree<[u8; 32]> {
         digests: &[[u8; 32]],
         marked_words: &[u64],
     ) -> Result<(), MerkleError> {
+        // Each level walks this bitmap. Drop whole groups of empty words once,
+        // retaining absolute indices for the remaining span.
+        const EMPTY: [u64; 16] = [0; 16];
         let leaf_count = self.leaf_count();
-        let marks_in_range = marked_words
+        let mut words = marked_words;
+        while let Some((rest, &EMPTY)) = words.split_last_chunk::<16>() {
+            words = rest;
+        }
+        let end = words
             .iter()
             .rposition(|word| *word != 0)
-            .is_none_or(|index| {
-                let last = index * 64 + (63 - marked_words[index].leading_zeros() as usize);
-                last < leaf_count
-            });
+            .map_or(0, |i| i + 1);
+        let mut marked_words = &words[..end];
         if self.hash_scheme != MerkleHashScheme::Sha256V1
             || digests.len() != leaf_count
-            || !marks_in_range
+            || marked_words.len() > leaf_count.div_ceil(64)
+            || marked_words
+                .get(leaf_count / 64)
+                .is_some_and(|word| word >> (leaf_count % 64) != 0)
         {
             return Err(MerkleError::InvalidLayout(
                 "marked SHA-256 update requires the existing leaf count, scheme and range".into(),
             ));
         }
+        if marked_words.is_empty() {
+            return Ok(());
+        }
+        while let Some((&EMPTY, rest)) = marked_words.split_first_chunk::<16>() {
+            marked_words = rest;
+        }
+        let first = end - marked_words.len();
         let marked = || {
             marked_words.iter().enumerate().flat_map(|(index, word)| {
                 let mut remaining = *word;
@@ -2045,7 +2060,7 @@ impl MerkleTree<[u8; 32]> {
                     (remaining != 0).then(|| {
                         let bit = remaining.trailing_zeros() as usize;
                         remaining &= remaining - 1;
-                        index * 64 + bit
+                        (first + index) * 64 + bit
                     })
                 })
             })
@@ -2595,9 +2610,12 @@ mod tests {
                 }
                 let mut marked = MerkleTree::<[u8; 32]>::try_from_hashed_leaves_sha256(&initial)
                     .expect("bounded tree");
-                marked
-                    .update_marked_hashed_leaves_sha256(&digests, &words)
-                    .expect("marks inside the tree");
+                let retained = marked.allocated_bytes();
+                crate::test_allocations::without_allocations(|| {
+                    marked.update_marked_hashed_leaves_sha256(&digests, &words)
+                })
+                .expect("marks inside the tree");
+                assert_eq!(marked.allocated_bytes(), retained);
                 assert_eq!(marked, per_leaf, "{count} leaves, marks {marks:?}");
                 assert_eq!(
                     marked,
@@ -2613,8 +2631,11 @@ mod tests {
         let changed: Vec<[u8; 32]> = (0..65).map(|leaf| digest(leaf + 1)).collect();
         for (digests, words) in [
             (&changed[..64], vec![1_u64]),
+            (&changed[..64], vec![]),
             (&changed[..], vec![0, 0b10]),
             (&changed[..], vec![0, 0, 1]),
+            (&changed[..], vec![1, 0b11]),
+            (&changed[..], vec![1, 1, 1, 0]),
         ] {
             assert!(matches!(
                 tree.update_marked_hashed_leaves_sha256(digests, &words),
@@ -2622,6 +2643,77 @@ mod tests {
             ));
             assert_eq!(tree, unchanged);
         }
+    }
+
+    #[test]
+    fn marked_leaf_update_respects_word_boundaries_and_unmarked_digests() {
+        let mut expected = [[0x22; 32]; 129];
+        let mut tree = MerkleTree::try_from_hashed_leaves_sha256(&expected).unwrap();
+        // Unmarked entries differ deliberately, including on both no-op calls.
+        let digests = [[0x55; 32]; 129];
+        for (words, changed) in [
+            (&[][..], &[][..]),
+            (&[0; 5], &[][..]),
+            (&[1 << 63], &[63][..]),
+            (&[0, 0b11, 1, 0, 0], &[64, 65, 128][..]),
+        ] {
+            crate::test_allocations::without_allocations(|| {
+                tree.update_marked_hashed_leaves_sha256(&digests, words)
+            })
+            .unwrap();
+            for &index in changed {
+                expected[index] = digests[index];
+            }
+            let rebuilt = MerkleTree::try_from_hashed_leaves_sha256(&expected).unwrap();
+            assert_eq!(tree, rebuilt);
+            for index in [62, 63, 64, 65, 128] {
+                let leaf =
+                    HashOf::from_untyped_unchecked(Hash::prehashed(expected[index as usize]));
+                let proof = tree.get_proof(index).unwrap();
+                assert!(proof.verify_sha256(&leaf, &rebuilt.commitment().unwrap()));
+            }
+        }
+    }
+
+    #[test]
+    fn marked_leaf_update_preserves_indices_after_skipping_empty_words() {
+        let initial = vec![[0x22; 32]; 2_049];
+        for leaves in [&[1_024][..], &[1_024, 1_025], &[1_023, 1_024, 2_048]] {
+            let mut tree = MerkleTree::try_from_hashed_leaves_sha256(&initial).unwrap();
+            let mut expected = initial.clone();
+            let mut words = [0_u64; 49];
+            for &index in leaves {
+                words[index / 64] |= 1 << (index % 64);
+                expected[index] = [0x55; 32];
+            }
+            crate::test_allocations::without_allocations(|| {
+                tree.update_marked_hashed_leaves_sha256(&expected, &words)
+            })
+            .unwrap();
+            assert_eq!(
+                tree,
+                MerkleTree::try_from_hashed_leaves_sha256(&expected).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn marked_leaf_update_validates_empty_layouts_before_returning() {
+        let mut tree = MerkleTree::try_from_hashed_leaves_sha256(&[]).unwrap();
+        crate::test_allocations::without_allocations(|| {
+            tree.update_marked_hashed_leaves_sha256(&[], &[0, 0])
+        })
+        .unwrap();
+        assert_eq!(tree.root(), None);
+        assert!(matches!(
+            tree.update_marked_hashed_leaves_sha256(&[], &[1]),
+            Err(MerkleError::InvalidLayout(_))
+        ));
+        let mut application = MerkleTree::<[u8; 32]>::default();
+        assert!(matches!(
+            application.update_marked_hashed_leaves_sha256(&[], &[]),
+            Err(MerkleError::InvalidLayout(_))
+        ));
     }
 
     #[test]
