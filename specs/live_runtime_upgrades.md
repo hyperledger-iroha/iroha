@@ -244,6 +244,13 @@ version or authorizes a route. This release compiles no SoraFS authority service
 (`iroha.sorafs.authority_governance.v1`) for a root that has selected the SCCP accounting, whether
 at genesis or by change set. Such a root needs a release that composes them first.
 
+To enable [permissionless token registration](sccp.md#231-permissionless-token-registration)
+on an existing network, select the independent `iroha.sccp.tokens.v1` addition.
+It installs the empty `world.sccp_tokens` table and binds
+`iroha.sccp.register_token.v1`. Existing founding recipes stay unchanged.
+Once the addition is active and SCCP is enabled, any signer can pay to register
+an existing global asset without a governance proposal.
+
 `iroha.governance.referenda.v1` has no such limit. A baseline root, or one founded with
 `runtime_citizen_referenda_foundation_v1`, selects it and `iroha.sorafs.authority_governance.v1` in
 either order and reaches the same World schema.

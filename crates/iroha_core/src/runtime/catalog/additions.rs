@@ -139,7 +139,6 @@ pub const SCCP_TOKEN_REGISTRATION: Addition = Addition {
     storage: &[StorageAddition::Table("world.sccp_tokens")],
 };
 
-
 /// Only this selected owner recognizes the self-enrollment metadata selector.
 /// Anonymous inputs still require the separately governed ballot entrypoint.
 pub const APPLICATION_POLLS: Addition = Addition {

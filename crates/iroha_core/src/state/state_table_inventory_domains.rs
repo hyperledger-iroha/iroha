@@ -776,7 +776,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Name,
-        reason: "SCCP risk catalog module and wire identifiers for reconciliation funding and authenticated committee rotation.",
+        reason: "SCCP catalog modules and wire identifiers for reconciliation funding, authenticated committee rotation and paid token registration.",
         literals: &[
             r"iroha.sccp.fund_reconciliation.v1",
             r"iroha.sccp.prove_rotation.v1",

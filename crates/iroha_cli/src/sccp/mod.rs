@@ -7,7 +7,8 @@
 //! assigned at execution) and prints it. `status` shows the status union of any message id and
 //! `recent` the newest records.
 //!
-//! `register-token --asset <ID>` registers an existing asset definition with SCCP. Use
+//! `register-token --asset <ID>` registers a global-balance asset definition for 10 XOR
+//! from the signer, in addition to the transaction fee. Use
 //! `--emit-instructions` to inspect the unsigned instruction. `token --asset <ID>` reads its
 //! registration. The separate `routes` command shows which deployments are active.
 //!
@@ -103,8 +104,9 @@ pub enum Command {
     Routes,
     /// Register an existing asset definition with SCCP for 10 XOR plus the transaction fee.
     ///
-    /// Any account may register it. Check `iroha sccp token --asset <ID>` first.
-    /// Registration leaves bridge routes unchanged.
+    /// Any account may register a token with global balances. The signer pays the 10 XOR
+    /// even when a sponsor pays the transaction fee. Check `iroha sccp token --asset <ID>`
+    /// first. Bridge activation is separate. Check active deployments with `iroha sccp routes`.
     /// Use `iroha --emit-instructions sccp register-token --asset <ID>` to inspect the instruction
     /// or `iroha --fee-payer authority sccp register-token --asset <ID>` to submit it.
     RegisterToken(TokenArgs),
@@ -1882,7 +1884,7 @@ mod tests {
     fn token_commands_require_a_single_asset_definition_id() {
         use clap::Parser as _;
 
-        #[derive(clap::Parser)]
+        #[derive(clap::Parser, Debug)]
         struct Cli {
             #[command(subcommand)]
             command: Command,
@@ -1892,7 +1894,20 @@ mod tests {
             for invalid in ["KUSD", "kusd#sora", ""] {
                 assert!(Cli::try_parse_from(["sccp", action, "--asset", invalid]).is_err());
             }
+            let id = iroha::data_model::sccp::escrow::SCCP_TAIRA_KUSD_ASSET_DEFINITION_ID_V1;
+            assert!(Cli::try_parse_from(["sccp", action, "--asset", id, "--asset", id]).is_err());
         }
+        let help = Cli::try_parse_from(["sccp", "register-token", "--help"])
+            .expect_err("help exits before reading configuration");
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        let text = help
+            .to_string()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let fee = iroha_core::smartcontracts::isi::sccp::token_registration::REGISTRATION_FEE_XOR;
+        assert!(text.contains(&format!("{fee} XOR plus the transaction fee")));
+        assert!(text.contains("--emit-instructions"));
     }
 
     #[test]

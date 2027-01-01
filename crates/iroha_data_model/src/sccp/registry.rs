@@ -17,8 +17,18 @@ use std::collections::BTreeMap;
 
 /// Immutable SCCP registration receipt, keyed by the canonical asset definition.
 /// The payer is recorded for auditing only and receives no rights over the asset.
-#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode, IntoSchema, DeriveJsonSerialize,
-    DeriveJsonDeserialize, norito::NoritoSchema)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
 #[norito(no_fast_from_json, deny_unknown_fields)]
 #[norito_schema(name = "iroha_data_model::sccp::registry::SccpTokenRegistrationV1")]
 pub struct SccpTokenRegistrationV1 {

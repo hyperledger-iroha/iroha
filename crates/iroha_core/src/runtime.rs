@@ -155,6 +155,7 @@ pub fn activate_additions_for_testing(
         || through == catalog::additions::CHILD_ADMIN.module
         || through == catalog::additions::MULTISIG_REGISTRATION.module
         || through == catalog::additions::SCCP_RISK.module
+        || through == catalog::additions::SCCP_TOKEN_REGISTRATION.module
         || through == catalog::additions::KAIGI_SESSIONS.module
         || through == catalog::additions::NPOS_ELECTION.module
         || through == catalog::additions::INROU_WATERMARKS.module

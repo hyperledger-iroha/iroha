@@ -984,9 +984,9 @@ pub mod sccp_instruction_enum {
             sccp::{
                 AcceptSccpPausePanelSeatV1, AdvanceSccpLightClientV1, EndorseSccpFastPauseV1,
                 FundSccpReconciliationV1, InitializeSccpV1, ProveSccpForgedMintV1,
-                ProveSccpRotationV1, RecordSccpMessage, RegisterSccpTokenV1, ReportSccpLightClientEquivocationV1,
-                SettleSccpV1, SubmitSccpForgeryEvidenceV1, SubmitSccpInboundMessageV1,
-                SubmitSccpOutboundVoidV1,
+                ProveSccpRotationV1, RecordSccpMessage, RegisterSccpTokenV1,
+                ReportSccpLightClientEquivocationV1, SettleSccpV1, SubmitSccpForgeryEvidenceV1,
+                SubmitSccpInboundMessageV1, SubmitSccpOutboundVoidV1,
             },
         },
         sccp::{
@@ -1176,7 +1176,8 @@ pub mod sccp_instruction_enum {
                 RegisterSccpTokenV1::WIRE_ID,
                 RegisterSccpTokenV1 {
                     asset_definition: crate::sccp::escrow::sccp_taira_kusd_asset_definition_id(),
-                }.into(),
+                }
+                .into(),
             ),
         ]
     }

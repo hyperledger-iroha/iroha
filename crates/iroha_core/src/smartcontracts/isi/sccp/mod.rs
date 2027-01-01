@@ -86,8 +86,9 @@ use iroha_data_model::{
         sccp::{
             AcceptSccpPausePanelSeatV1, AdvanceSccpLightClientV1, EndorseSccpFastPauseV1,
             FundSccpReconciliationV1, InitializeSccpV1, ProveSccpForgedMintV1, ProveSccpRotationV1,
-            RecordSccpMessage, RegisterSccpTokenV1, ReportSccpLightClientEquivocationV1, SettleSccpV1,
-            SubmitSccpForgeryEvidenceV1, SubmitSccpInboundMessageV1, SubmitSccpOutboundVoidV1,
+            RecordSccpMessage, RegisterSccpTokenV1, ReportSccpLightClientEquivocationV1,
+            SettleSccpV1, SubmitSccpForgeryEvidenceV1, SubmitSccpInboundMessageV1,
+            SubmitSccpOutboundVoidV1,
         },
     },
 };
@@ -180,7 +181,7 @@ mod tests {
 
     #[test]
     fn every_v1_instruction_is_recognized_and_nothing_else_is() {
-        assert_eq!(SampleInstructions::all().len(), 13);
+        assert_eq!(SampleInstructions::all().len(), 14);
         for instruction in SampleInstructions::all() {
             assert!(is_sccp_instruction(&*instruction), "{instruction:?}");
         }

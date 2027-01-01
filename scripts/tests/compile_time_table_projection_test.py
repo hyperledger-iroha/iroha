@@ -18,7 +18,7 @@ KOTODAMA_MANIFEST = (
 )
 ISO_MANIFEST = ROOT / "crates/ivm/src/assets/iso20022_schema_v1/manifest.json"
 REGISTRY_PROVIDER_SHA256 = (
-    "2b6516d2978ce2d5d6bb051699672120cb3228bc5f603c253b08464cd6f2b120"
+    "c1d413322e6fcfb441c4a69c68a1c5aa4e6e2c63fe79447d856a9c8007f6218e"
 )
 
 
@@ -445,7 +445,7 @@ class CompileTimeTableProjectionTests(unittest.TestCase):
             len(rows),
             inventory.count("built_in_wire_id!(") + inventory.count("governance_wire_id!("),
         )
-        self.assertEqual(len(rows), 474)
+        self.assertEqual(len(rows), 476)
         self.assertEqual(len({row[1] for row in rows}), len(rows))
         self.assertEqual(len({row[3] for row in rows}), len(rows))
         self.assertEqual(
@@ -453,7 +453,7 @@ class CompileTimeTableProjectionTests(unittest.TestCase):
             {
                 "register_slice": 374,
                 "register": 36,
-                "register_tolerant": 55,
+                "register_tolerant": 57,
                 "register_slice_tolerant": 9,
             },
         )
@@ -523,6 +523,8 @@ class CompileTimeTableProjectionTests(unittest.TestCase):
              "register_tolerant", "iroha.sccp.fund_reconciliation.v1"),
             ("base", "crate::isi::sccp::ProveSccpRotationV1",
              "register_tolerant", "iroha.sccp.prove_rotation.v1"),
+            ("base", "crate::isi::sccp::RegisterSccpTokenV1",
+             "register_tolerant", "iroha.sccp.register_token.v1"),
             ("base", "crate::isi::parliament_candidate_activation::ScheduleParliamentCandidateActivationV1",
              "register_tolerant", "iroha.runtime.parliament_candidate_activation.schedule.v1"),
             ("base", "crate::isi::private_settlement::ActivatePaddedPrivateSettlementPoolV1",
@@ -549,6 +551,8 @@ class CompileTimeTableProjectionTests(unittest.TestCase):
             # iroha.governance.referenda.v1
             ("base", "crate::isi::citizen_referendum::CreateCitizenReferendumV1",
              "register_tolerant", "iroha.governance.citizen_referendum.create.v1"),
+            ("base", "crate::isi::producer_finance::ExecuteEconomicOperationV1",
+             "register_tolerant", "iroha.governance.economics.execute.v1"),
         }
         self.assertTrue(additions.issubset(rows))
         preceding = "".join("\t".join(row) + "\n" for row in rows if row not in additions)

@@ -21,8 +21,19 @@ use norito::codec::{Decode, Encode};
 /// Register an existing asset definition with SCCP. Any paying account may submit it.
 /// The caller cannot set an issuer, destination contract, or a withdrawal authority.
 #[derive(
-    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Decode, Encode, IntoSchema,
-    DeriveJsonSerialize, DeriveJsonDeserialize, norito::NoritoSchema,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
 #[norito(no_fast_from_json, deny_unknown_fields)]
 #[norito_schema(name = "iroha_data_model::isi::sccp::RegisterSccpTokenV1")]

@@ -245,7 +245,9 @@ fn reject_opaque_committee_operation(
 /// All SCCP operations that can debit a signer require signed instructions.
 fn is_sccp_signed_debit(instruction: &InstructionBox) -> bool {
     let any = instruction.as_any();
-    any.is::<RecordSccpMessage>() || any.is::<FundSccpReconciliationV1>() || any.is::<RegisterSccpTokenV1>()
+    any.is::<RecordSccpMessage>()
+        || any.is::<FundSccpReconciliationV1>()
+        || any.is::<RegisterSccpTokenV1>()
 }
 
 /// Explicit consent to current runtime bindings leaves the trigger's authority unchanged.
@@ -998,11 +1000,19 @@ mod tests {
 
     #[test]
     fn registration_charge_requires_a_signed_instruction() {
-        let register = || InstructionBox::from(crate::smartcontracts::isi::sccp::test_support::SampleInstructions::register_token());
+        let register = || {
+            InstructionBox::from(
+                crate::smartcontracts::isi::sccp::test_support::SampleInstructions::register_token(
+                ),
+            )
+        };
         for instruction in [register(), propose(vec![register()])] {
             assert_eq!(
-                check(&[instruction], None).map_err(crate::execution_attempt::expect_completed_rejection),
-                Err(OpaqueDeferredAuthorityError::SccpTokenRegistration { instruction_index: 0 })
+                check(&[instruction], None)
+                    .map_err(crate::execution_attempt::expect_completed_rejection),
+                Err(OpaqueDeferredAuthorityError::SccpTokenRegistration {
+                    instruction_index: 0
+                })
             );
         }
     }

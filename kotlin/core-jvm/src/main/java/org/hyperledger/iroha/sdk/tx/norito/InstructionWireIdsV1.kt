@@ -392,6 +392,7 @@ internal object InstructionWireIdsV1 {
         "iroha.rwa",
         "iroha.sccp.fund_reconciliation.v1",
         "iroha.sccp.prove_rotation.v1",
+        "iroha.sccp.register_token.v1",
         "iroha.set_key_value",
         "iroha.set_parameter",
         "iroha.settlement",
