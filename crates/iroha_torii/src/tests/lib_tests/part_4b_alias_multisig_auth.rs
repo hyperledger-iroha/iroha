@@ -1146,10 +1146,15 @@ async fn direct_result_handler_fails_closed_with_no_configured_api_tokens() {
     let state = Arc::get_mut(&mut app).expect("unique app state");
     state.require_api_token = true;
     state.api_token_digests = Arc::new(limits::ApiTokenDigestSet::default());
-    let error =
-        handler_soracloud_status(State(app), HeaderMap::new(), loopback_connect_info(), None)
-            .await
-            .expect_err("handler-local API-token validation must fail closed");
+    let error = handler_soracloud_status(
+        State(app),
+        HeaderMap::new(),
+        loopback_connect_info(),
+        crate::tests_runtime_handlers::ordinary_verified_caller_for_test(),
+        None,
+    )
+    .await
+    .expect_err("handler-local API-token validation must fail closed");
     assert_unconfigured_api_token_error(error);
 }
 #[tokio::test]

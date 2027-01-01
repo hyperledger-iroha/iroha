@@ -1120,6 +1120,30 @@ pub struct ControlPlaneSnapshot {
     /// Services whose ledger state cannot be projected. The others are unaffected.
     pub service_errors: Vec<ControlPlaneServiceError>,
     pub recent_audit_events: Vec<ControlPlaneAuditEvent>,
+    /// Whether the fields that only a Soracloud manager may read were left out.
+    pub sensitive_fields_hidden: bool,
+}
+impl ControlPlaneSnapshot {
+    /// Leave out what only an account that manages Soracloud may read.
+    ///
+    /// Config and secret changes go as a whole: they carry the config values and the secret
+    /// envelopes, which have their own restricted reads.
+    fn hide_sensitive_fields(&mut self) {
+        for event in &mut self.recent_audit_events {
+            event.state_key = None;
+            event.config_mutations.clear();
+            event.secret_mutations.clear();
+            event.break_glass_reason = None;
+        }
+        for revision in self
+            .services
+            .iter_mut()
+            .filter_map(|service| service.latest_revision.as_mut())
+        {
+            revision.required_secret_names.clear();
+        }
+        self.sensitive_fields_hidden = true;
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalReadRouteMatch {
@@ -6133,7 +6157,20 @@ pub fn control_plane_snapshot(
         services,
         service_errors,
         recent_audit_events: audit.recent,
+        sensitive_fields_hidden: false,
     })
+}
+/// The control-plane status of all services, with what `caller` may read.
+pub fn control_plane_snapshot_for_caller(
+    app: &SharedAppState,
+    caller: &crate::app_auth::VerifiedCanonicalRequest,
+    audit_limit: usize,
+) -> Result<ControlPlaneSnapshot, SoracloudError> {
+    let mut snapshot = control_plane_snapshot(app, None, audit_limit)?;
+    if !manages_soracloud(app.state.view().world(), &caller.account) {
+        snapshot.hide_sensitive_fields();
+    }
+    Ok(snapshot)
 }
 /// What a status response needs from the audit log, collected in one pass.
 struct AuditIndex<'world> {
@@ -10295,6 +10332,7 @@ mod tests {
             services: vec![service],
             service_errors: Vec::new(),
             recent_audit_events: vec![audit],
+            sensitive_fields_hidden: false,
         };
         assert_required_collection!(
             snapshot,
@@ -11583,11 +11621,12 @@ mod tests {
     fn soracloud_manager_permission() -> Permission {
         Permission::new("CanManageSoracloud".into(), Json::new(()))
     }
-    /// An app and one registered, signature-verified caller who does or does not manage Soracloud.
-    fn app_with_soracloud_reader(
+    /// A world with one registered, signature-verified caller who does or does not manage
+    /// Soracloud.
+    fn world_with_soracloud_reader(
         manages: bool,
     ) -> (
-        SharedAppState,
+        iroha_core::state::World,
         axum::Extension<crate::app_auth::VerifiedCanonicalRequest>,
     ) {
         use iroha_data_model::Registrable as _;
@@ -11603,13 +11642,26 @@ mod tests {
             );
         }
         (
-            crate::tests_runtime_handlers::mk_native_app_state_for_tests_with_world(world),
+            world,
             axum::Extension(crate::app_auth::VerifiedCanonicalRequest {
                 account,
                 signer: signer.clone(),
                 verified_signers: vec![signer],
                 offchain_signing_key: false,
             }),
+        )
+    }
+    /// An app on [`world_with_soracloud_reader`].
+    fn app_with_soracloud_reader(
+        manages: bool,
+    ) -> (
+        SharedAppState,
+        axum::Extension<crate::app_auth::VerifiedCanonicalRequest>,
+    ) {
+        let (world, caller) = world_with_soracloud_reader(manages);
+        (
+            crate::tests_runtime_handlers::mk_native_app_state_for_tests_with_world(world),
+            caller,
         )
     }
     #[tokio::test]

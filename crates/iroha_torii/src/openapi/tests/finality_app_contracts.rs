@@ -448,7 +448,7 @@ fn generated_spec_documents_exact_soracloud_priority_contracts() {
     let status_operation = openapi_operation(&document, "/v1/soracloud/status", "get");
     text_contracts! { operation_response_schema_ref(status_operation, "200", "/v1/soracloud/status") => "#/components/schemas/SoracloudStatusV1"; }
     let status = contract_text(status_operation.get("description"), "Soracloud status description");
-    for phrase in ["configured_lane_count", "declared_lane_count", "active lane ids/count", "autoscale-capacity lane ids/count"] {
+    for phrase in ["configured_lane_count", "declared_lane_count", "active lane ids/count", "autoscale-capacity lane ids/count", "CanManageSoracloud", "control_plane.sensitive_fields_hidden"] {
         assert!(status.contains(phrase));
     }
     let join = openapi_operation(&document, "/v1/soracloud/hf/lease/join", "post");

@@ -9709,6 +9709,10 @@
             "const": 1,
             "type": "integer"
           },
+          "sensitive_fields_hidden": {
+            "description": "True when the caller does not hold CanManageSoracloud. `state_key` and `break_glass_reason` are then null, and `config_mutations`, `secret_mutations` and `required_secret_names` are empty.",
+            "type": "boolean"
+          },
           "service_count": {
             "format": "uint32",
             "maximum": 4294967295,
@@ -9735,7 +9739,8 @@
           "services",
           "recent_audit_events",
           "active_inrou_hosts",
-          "service_errors"
+          "service_errors",
+          "sensitive_fields_hidden"
         ],
         "type": "object"
       },
@@ -123607,7 +123612,7 @@
     },
     "/v1/soracloud/status": {
       "get": {
-        "description": "Fetch the exact V1 Soracloud service-health, routing, hosted-HTTP topology, resource-pressure, failed-admission, runtime-manager, and control-plane projections. Routing reports `configured_lane_count`, `declared_lane_count`, active lane ids/count, and autoscale-capacity lane ids/count separately. The runtime-manager projection leaves out host paths, process ids, listeners, error texts and effective environments. A service whose ledger state is inconsistent appears in `control_plane.service_errors`, and does not affect the other services. `inrou_readiness` describes what the queried node can reach.",
+        "description": "Fetch the exact V1 Soracloud service-health, routing, hosted-HTTP topology, resource-pressure, failed-admission, runtime-manager, and control-plane projections. Routing reports `configured_lane_count`, `declared_lane_count`, active lane ids/count, and autoscale-capacity lane ids/count separately. The runtime-manager projection leaves out host paths, process ids, listeners, error texts and effective environments. A service whose ledger state is inconsistent appears in `control_plane.service_errors`, and does not affect the other services. `inrou_readiness` describes what the queried node can reach. Only an account with CanManageSoracloud receives state keys, config and secret changes, required secret names and emergency-access reasons. For every other account they are left out and `control_plane.sensitive_fields_hidden` is true.",
         "parameters": [
           {
             "description": "Authorizing canonical account. Required with the signature/timestamp/nonce proof set; optional when X-Iroha-Witness identifies the subject account.",

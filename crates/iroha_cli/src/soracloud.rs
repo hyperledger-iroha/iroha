@@ -12029,6 +12029,7 @@ struct NetworkControlPlaneSnapshotV1 {
     services: Vec<ServiceStatusOutput>,
     service_errors: Vec<iroha_torii_shared::soracloud_status::ControlPlaneServiceError>,
     recent_audit_events: Vec<NetworkControlPlaneAuditEventV1>,
+    sensitive_fields_hidden: bool,
 }
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
 #[norito(deny_unknown_fields)]
@@ -12077,7 +12078,8 @@ struct NetworkControlPlaneAuditEventV1 {
     signed_by: String,
 }
 impl NetworkControlPlaneAuditEventV1 {
-    fn validate(&self) -> Result<()> {
+    /// Check the event. `hidden` tells that Torii left out the fields for Soracloud managers.
+    fn validate(&self, hidden: bool) -> Result<()> {
         let parse_exact_name = |field: &str, value: &str| -> Result<Name> {
             let name = value
                 .parse::<Name>()
@@ -12109,7 +12111,7 @@ impl NetworkControlPlaneAuditEventV1 {
                 "Soracloud control-plane audit `signed_by` must use exact canonical V1 spelling"
             ));
         }
-        SoraServiceAuditEventV1 {
+        let mut event = SoraServiceAuditEventV1 {
             schema_version: SORA_SERVICE_AUDIT_EVENT_VERSION_V1,
             sequence: self.sequence,
             // Torii's control-plane projection intentionally omits the already-committed
@@ -12147,9 +12149,16 @@ impl NetworkControlPlaneAuditEventV1 {
             service_lease_commitment: self.service_lease_commitment,
             lease_reporting_epoch_rollover: self.lease_reporting_epoch_rollover.clone(),
             signer,
+        };
+        if hidden {
+            iroha_torii_shared::soracloud_status::stand_in_for_hidden_audit_fields(&mut event)
+                .map_err(|field| {
+                    eyre!("Soracloud control-plane audit `{field}` must be hidden in this status")
+                })?;
         }
-        .validate()
-        .map_err(|error| eyre!("invalid Soracloud control-plane audit event V1: {error}"))
+        event
+            .validate()
+            .map_err(|error| eyre!("invalid Soracloud control-plane audit event V1: {error}"))
     }
 }
 
@@ -13462,6 +13471,17 @@ fn decode_network_control_plane_snapshot(
     }
     for service in &control_plane.services {
         service.validate_inrou_readiness()?;
+        if control_plane.sensitive_fields_hidden
+            && service
+                .latest_revision
+                .as_ref()
+                .is_some_and(|revision| !revision.required_secret_names.is_empty())
+        {
+            return Err(eyre!(
+                "Soracloud service `{}` must hide `required_secret_names` in this status",
+                service.service_name
+            ));
+        }
     }
     let mut previous_active_validator: Option<&AccountId> = None;
     for (index, capability) in control_plane.active_inrou_hosts.iter().enumerate() {
@@ -13496,9 +13516,11 @@ fn decode_network_control_plane_snapshot(
         .zip(encoded_audit_events)
         .enumerate()
     {
-        event.validate().wrap_err_with(|| {
-            format!("invalid Soracloud control-plane recent audit event at index {index}")
-        })?;
+        event
+            .validate(control_plane.sensitive_fields_hidden)
+            .wrap_err_with(|| {
+                format!("invalid Soracloud control-plane recent audit event at index {index}")
+            })?;
         let canonical = json::to_value(event).wrap_err_with(|| {
             format!("failed to re-encode Soracloud control-plane audit event at index {index}")
         })?;
