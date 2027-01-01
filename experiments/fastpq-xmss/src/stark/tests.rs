@@ -187,13 +187,15 @@ fn dense_intervals_have_no_internal_padding_at_requested_sizes() {
         };
         let layout = Layout::new(&statement).unwrap();
         let parents: usize = widths.into_iter().map(usize::from).sum();
-        let (states, blocks, domain) = statement.trace_counts();
+        let (states, blocks, sizes) = statement.trace_counts();
         assert_eq!(
             states,
             count * (104 + count.next_power_of_two().ilog2() as usize) + parents
         );
         assert_eq!(blocks, states.div_ceil(512));
-        assert_eq!(domain, states.next_power_of_two());
+        assert_eq!(sizes, domains::plan(states));
+        assert_eq!(1 << layout.log_n(), states.next_power_of_two());
+        assert!(sizes.iter().sum::<usize>() >= states);
         assert_eq!(layout.offsets[126] - layout.offsets[94], parents);
         assert_eq!(layout.interval(148).end, states);
         assert!(layout.interval(149).is_empty());
@@ -229,4 +231,44 @@ fn dense_trace_binds_unaligned_runs_and_only_pads_the_suffix() {
     assert!(trace[pos..].iter().all(|state| *state == [0; 25]));
     let bytes = prove_states(&statement, &states).unwrap();
     assert!(Proof { bytes }.verify(&statement));
+}
+
+#[test]
+fn split_trace_authenticates_both_roots_and_the_crossing_parent_row() {
+    // A single full-committee QC places the split inside the fourth
+    // XMSS parent row. Both domains must agree with one global vote proof.
+    let (batch, sigs) = generate(31, 1);
+    let (statement, mut states) = witness::inputs(&batch, &sigs).unwrap();
+    let layout = Layout::new(&statement).unwrap();
+    assert_eq!(layout.domains, [2048, 1024]);
+    let boundary = layout.domains[0];
+    let parents = layout.interval(97);
+    assert!(parents.contains(&(boundary - 1)) && parents.contains(&boundary));
+    let proof = Proof {
+        bytes: prove_states(&statement, &states).unwrap(),
+    };
+    assert!(proof.verify(&statement));
+
+    let mut swapped = proof.clone();
+    swapped.bytes[..64].rotate_left(32);
+    assert!(!swapped.verify(&statement));
+    for root in [0, 32] {
+        let mut missing = proof.clone();
+        missing.bytes.drain(root..root + 32);
+        assert!(!missing.verify(&statement));
+    }
+    for pos in [0, 32, 64, 88, proof.proof_bytes() - 1] {
+        let mut changed = proof.clone();
+        changed.bytes[pos] ^= 1;
+        assert!(!changed.verify(&statement));
+    }
+    // Bypass preflight. All permutations are recomputed correctly, but
+    // a parent on either side has the wrong public parameter.
+    for pos in [boundary - 1, boundary] {
+        let rank = pos - parents.start;
+        states[rank * LOCAL + 97][0] ^= 1;
+        let bytes = prove_states(&statement, &states).unwrap();
+        assert!(!Proof { bytes }.verify(&statement));
+        states[rank * LOCAL + 97][0] ^= 1;
+    }
 }
