@@ -78,7 +78,10 @@ fn adopted_checkpoint_four_seats_restore_ratify_restart_and_pay() {
         crate::runtime::keyed_state::install_for_test(&mut world);
         world
     };
-    let chain = chain_with_world(4, 200, |_| Vec::new(), keyed_world);
+    // Adoption requires each original record to have no signing activity above H.
+    // Keep the first idle timeout at H+1 beyond the time allowed for all four
+    // seats to apply H and stop. Each payment explicitly wakes the leader.
+    let chain = chain_with_world(4, 600_000, |_| Vec::new(), keyed_world);
     let disks = stored_disks(&chain);
     let states = disks
         .iter()
