@@ -5,6 +5,9 @@
 use super::*;
 use crate::recursive::whole::point::support::{Support, indices};
 
+#[path = "functional.rs"]
+pub(in crate::recursive::whole::gap) mod functional;
+
 const SIDE: usize = 1024;
 const _: () = assert!(SIDE * SIDE == LEN);
 type Four = [Q; 4];
@@ -83,6 +86,15 @@ impl Form {
         }
     }
 
+    // The commitment contains A, not the public translation D.
+    // Subtract the known part from the packet side of the equation.
+    fn correct(mut self, shifts: &[F; 29]) -> Self {
+        for (&v, &w) in shifts.iter().zip(&self.offsets) {
+            self.target -= Q::from(v) * w;
+        }
+        self
+    }
+
     fn weight(&self, j: usize) -> Q {
         let a = self.left[j / SIDE];
         let b = self.right[j % SIDE];
@@ -126,8 +138,9 @@ pub(in crate::recursive::whole::gap) fn observe(
     query: &narrow::Query,
     s: &Statement,
     image: &image::Cubics,
+    shifts: &[F; 29],
 ) -> Result<()> {
-    h.update(b"KP/SCALAR/WEIGHTS/1");
+    h.update(b"KP/SCALAR/SHIFT/1");
     h.update((occupied as u64).to_le_bytes());
     for (i, anchor) in indices(occupied)? {
         h.update((i as u32).to_le_bytes());
@@ -135,7 +148,7 @@ pub(in crate::recursive::whole::gap) fn observe(
     }
     for i in 0..7 {
         let rho = scalar(i);
-        let f = Form::new(query, s, image, rho);
+        let f = Form::new(query, s, image, rho).correct(shifts);
         for v in [rho, f.target]
             .iter()
             .chain(f.left.iter().flatten())
@@ -157,13 +170,14 @@ pub(in crate::recursive::whole::gap) fn check(
     s: &Statement,
     image: &image::Cubics,
     coins: &[F; 29],
+    shifts: &[F; 29],
 ) -> Result<()> {
     let start = Instant::now();
     ensure!(source.width() + coins.len() <= 1 << 19);
     (0..7usize)
         .into_par_iter()
         .try_for_each(|i| -> Result<()> {
-            let f = Form::new(query, s, image, scalar(i));
+            let f = Form::new(query, s, image, scalar(i)).correct(shifts);
             ensure!(
                 f.evaluate(source, occupied, coins)? == f.target,
                 "scalar source mismatch"
@@ -219,6 +233,7 @@ fn scalar_weights_include_offsets_and_all_three_sites() -> Result<()> {
         let rows = q.make_image(&s, &Residues(image), &[F::ZERO; 8], &coins)?;
         let v = Form::new(&q, &s, &rows, rho);
         ensure!(v.target - f.target == f.offsets[j]);
+        ensure!(v.correct(&coins).target == f.target);
     }
     Ok(())
 }

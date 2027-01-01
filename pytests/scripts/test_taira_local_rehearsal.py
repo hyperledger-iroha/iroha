@@ -175,6 +175,25 @@ class ProcessTests(Scratch):
             (self.tmp / name).mkdir()
         return rehearsal.Network(self.tmp, rehearsal.Bounds(1, 1))
 
+    def test_balance_uses_only_the_account_owners_client(self):
+        net = self.network()
+        citizens = net.root / rehearsal.CITIZENS
+        citizens.mkdir(parents=True)
+        (citizens / "citizens.json").write_text(json.dumps({
+            "citizenship_asset_id": "xor",
+            "citizens": [
+                {"account_id": "payer", "client_config_file": "payer.toml"},
+                {"account_id": "recipient", "client_config_file": "recipient.toml"},
+            ],
+        }))
+        release = mock.sentinel.release
+        with mock.patch.object(net, "iroha", return_value=b'{"quantity": "7"}') as query:
+            self.assertEqual(net.balance(release, "recipient"), "7")
+            with self.assertRaisesRegex(Refusal, "balance owner"):
+                net.balance(release, "unknown")
+        query.assert_called_once_with(release, citizens / "recipient.toml", "ledger", "asset", "get",
+                                      "--definition", "xor", "--account", "recipient")
+
     def test_teardown_ends_own_children_and_no_other_process(self):
         net = self.network()
         sleeper = [sys.executable, "-c", "import time; time.sleep(60)"]

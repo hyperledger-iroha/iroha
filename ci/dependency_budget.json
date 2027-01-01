@@ -836,7 +836,7 @@
     "schema_version": 1
   },
   "baseline": {
-    "manifest_fingerprint": "sha256:4ad39efc9da23594f671e236d0a097f6d3571181af695662c7f42e9e2912472c",
+    "manifest_fingerprint": "sha256:a8b747df387f63dd121cca0d4d68e5bc7447d696009ed17de5107731b54f2371",
     "refresh_command": "python3 scripts/check_dependency_budget.py --config ci/dependency_budget.json --write-baseline"
   },
   "denied_required_packages": [

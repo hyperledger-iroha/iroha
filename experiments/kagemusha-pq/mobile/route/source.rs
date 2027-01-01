@@ -1,5 +1,6 @@
 //! The fixed-length SHA-384 outer source seal. Same input bytes as gap::source.
-//! The inner digest still requires a private opening of the encoded table.
+//! The eight limbs hold the public hiding commitment. Its private
+//! input covers the table and the sender's secret pads and offsets.
 use super::sha_gates::{LimbGate, SigmaGate};
 use super::*;
 use plonky2::iop::target::BoolTarget;
@@ -98,24 +99,32 @@ const ROUND: [u64; 80] = [
     0x6c44198c4a475817,
 ];
 const LABEL: &[u8; 7] = b"KP/RM/1";
-const CHUNKS: [(usize, usize); 3] = [(0, 24), (24, 24), (48, 16)];
+const OFFSETS: [usize; 2] = [0, LimbGate::BITS];
+const MASK: u64 = (1u64 << LimbGate::BITS) - 1;
+const _: () = assert!(2 * LimbGate::BITS == 64);
 #[derive(Clone, Copy)]
 struct Word {
     bit: [Target; 64],
-    limb: [Target; 3],
+    limb: [Target; 2],
 }
 impl Word {
     fn fixed(b: &mut B, x: u64) -> Self {
         Self {
             bit: from_fn(|i| b.constant_bool((x >> i) & 1 == 1).target),
-            limb: CHUNKS.map(|(i, k)| b.constant(F::from_canonical_u64((x >> i) & ((1 << k) - 1)))),
+            limb: OFFSETS.map(|i| b.constant(F::from_canonical_u64((x >> i) & MASK))),
         }
     }
     fn message(b: &mut B, data: &[Target]) -> Self {
         // Bytes in network order with little-endian bits per byte.
         let bit = from_fn(|i| data[i ^ 56]);
-        let limb = CHUNKS
-            .map(|(i, k)| b.le_sum(bit[i..i + k].iter().copied().map(BoolTarget::new_unsafe)));
+        let limb = OFFSETS.map(|i| {
+            b.le_sum(
+                bit[i..i + LimbGate::BITS]
+                    .iter()
+                    .copied()
+                    .map(BoolTarget::new_unsafe),
+            )
+        });
         Self { bit, limb }
     }
     fn shrink(&self, i: usize, r: usize, s: usize, k: usize, z: Target) -> [Target; 3] {
@@ -126,7 +135,7 @@ impl Word {
         ]
     }
 }
-// SHA-512 schedule in 24,24,16-bit limbs. For A use
+// SHA-512 schedule in two 32-bit limbs. For A use
 // E' + big_sigma0(A) + Maj(A,B,C) + !D + 1 (mod 2^64).
 enum Mix {
     Expand(Word, Word),
@@ -135,7 +144,7 @@ enum Mix {
     Feed,
 }
 impl Mix {
-    fn partial(&self, b: &mut B, start: usize, width: usize) -> Target {
+    fn partial(&self, b: &mut B, start: usize) -> Target {
         let zero = b.zero();
         let flags = match self {
             Self::Expand(..) => [false, false],
@@ -146,23 +155,17 @@ impl Mix {
         let row = b.add_gate(SigmaGate, flags.map(F::from_bool).to_vec());
         for j in 0..8 {
             let i = start + j;
-            let (p, q) = if j >= width {
-                ([zero; 3], [zero; 3])
-            } else {
-                match *self {
-                    Self::Expand(x, y) => {
-                        (x.shrink(i, 1, 8, 7, zero), y.shrink(i, 19, 61, 6, zero))
-                    }
-                    Self::Choose(x, y, z) => (
-                        [14, 18, 41].map(|a| x.bit[(i + a) % 64]),
-                        [x.bit[i], y.bit[i], z.bit[i]],
-                    ),
-                    Self::Majority(x, y, z) => (
-                        [28, 34, 39].map(|a| x.bit[(i + a) % 64]),
-                        [x.bit[i], y.bit[i], z.bit[i]],
-                    ),
-                    Self::Feed => unreachable!(),
-                }
+            let (p, q) = match *self {
+                Self::Expand(x, y) => (x.shrink(i, 1, 8, 7, zero), y.shrink(i, 19, 61, 6, zero)),
+                Self::Choose(x, y, z) => (
+                    [14, 18, 41].map(|a| x.bit[(i + a) % 64]),
+                    [x.bit[i], y.bit[i], z.bit[i]],
+                ),
+                Self::Majority(x, y, z) => (
+                    [28, 34, 39].map(|a| x.bit[(i + a) % 64]),
+                    [x.bit[i], y.bit[i], z.bit[i]],
+                ),
+                Self::Feed => unreachable!(),
             };
             for (k, x) in p.into_iter().chain(q).enumerate() {
                 b.connect(x, Target::wire(row, 6 * j + k));
@@ -176,18 +179,11 @@ impl Mix {
         let mut carry = b.constant_bool(minus).target;
         let mut out = Word {
             bit: [zero; 64],
-            limb: [zero; 3],
+            limb: [zero; 2],
         };
-        for (j, (offset, width)) in CHUNKS.into_iter().enumerate() {
-            let mask = (1u64 << width) - 1;
-            let constant = if minus { mask } else { (k >> offset) & mask };
-            let terms = from_fn::<_, 4, _>(|r| {
-                if 8 * r >= width {
-                    zero
-                } else {
-                    self.partial(b, offset + 8 * r, (width - 8 * r).min(8))
-                }
-            });
+        for (j, offset) in OFFSETS.into_iter().enumerate() {
+            let constant = if minus { MASK } else { (k >> offset) & MASK };
+            let terms = from_fn::<_, 4, _>(|r| self.partial(b, offset + 8 * r));
             let row = b.add_gate(
                 LimbGate,
                 vec![F::from_canonical_u64(constant), F::from_bool(minus)],
@@ -199,11 +195,13 @@ impl Mix {
             {
                 b.connect(t, Target::wire(row, i));
             }
-            for i in 0..width {
+            for i in 0..LimbGate::BITS {
                 out.bit[offset + i] = Target::wire(row, 8 + i);
             }
-            out.limb[j] = Target::wire(row, if width == 16 { 37 } else { 32 });
-            carry = Target::wire(row, 33);
+            out.limb[j] = Target::wire(row, LimbGate::WORD);
+            // Propagate the whole three-bit carry to the high limb. Discard
+            // only the final carry above bit 63, as required by SHA-384.
+            carry = Target::wire(row, LimbGate::CARRY);
         }
         out
     }
@@ -291,6 +289,20 @@ impl Source {
         );
         Self { inner, pads, coins }
     }
+    pub(super) fn bind_context(&self, b: &mut B, active: BoolTarget, public: &[Target]) {
+        assert_eq!(public.len(), P + 28);
+        let mut fs = RcFs::new(b);
+        for &x in gap::shift::DOMAIN {
+            fs.observe_element(b.constant(F::from_canonical_u8(x)));
+        }
+        fs.observe_elements(public);
+        fs.observe_elements(&self.inner);
+        for &v in self.pads.iter().chain(&self.coins) {
+            let x = fs.get_challenge(b);
+            let value = b.mul(active.target, x);
+            b.connect(value, v);
+        }
+    }
     pub(super) fn assign(
         &self,
         pw: &mut PartialWitness<F>,
@@ -303,6 +315,51 @@ impl Source {
         pw.set_target_arr(&self.coins, coins)?;
         Ok(())
     }
+}
+
+#[test]
+fn full_word_carry_borrow_and_wrap() -> Result<()> {
+    let mut b = route_builder();
+    let zero = Word::fixed(&mut b, 0);
+    let one = Word::fixed(&mut b, 1);
+    let half = Word::fixed(&mut b, u64::from(u32::MAX));
+    let full = Word::fixed(&mut b, u64::MAX);
+    let top = Word::fixed(&mut b, 1u64 << 32);
+    let before = b.num_gates();
+    let cases = [
+        (Mix::Feed.sum(&mut b, half, one, zero, 0), 1u64 << 32),
+        (Mix::Feed.sum(&mut b, full, one, zero, 0), 0),
+        (
+            Mix::Majority(zero, zero, zero).sum(&mut b, top, zero, one, 0),
+            u64::from(u32::MAX),
+        ),
+        (
+            Mix::Majority(zero, zero, zero).sum(&mut b, zero, zero, one, 0),
+            u64::MAX,
+        ),
+        // Both sigma outputs and all four addends are all ones. The
+        // low-limb sum carries five across the 32-bit boundary.
+        (
+            Mix::Choose(full, full, full).sum(&mut b, full, full, full, u64::MAX),
+            u64::MAX - 5,
+        ),
+    ];
+    ensure!(b.num_gates() - before == 2 * 2 + 3 * (8 + 2));
+    let data = b.build::<Config>();
+    let w = generate_partial_witness::<F, Config, 2>(
+        PartialWitness::new(),
+        &data.prover_only,
+        &data.common,
+    )?;
+    for (word, expected) in cases {
+        for (i, bit) in word.bit.into_iter().enumerate() {
+            ensure!(w.get_target(bit) == F::from_bool((expected >> i) & 1 != 0));
+        }
+        for (limb, offset) in word.limb.into_iter().zip([0, 32]) {
+            ensure!(w.get_target(limb) == F::from_canonical_u32((expected >> offset) as u32));
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -334,6 +391,25 @@ fn source_bytes_match_native() -> Result<()> {
         Ok(())
     };
     check(true, inner, pads, coins, want)?;
+    let full = [F::from_canonical_u64((1 << 48) - 1); 8];
+    let edges = [
+        F::ZERO,
+        F::ONE,
+        F::from_canonical_u32(u32::MAX),
+        F::from_canonical_u64(1 << 32),
+        F::from_canonical_u64((1 << 32) + 1),
+        F::from_canonical_u64(0xFFFF_FFFE_FFFF_FFFF),
+        F::NEG_ONE,
+        F::TWO,
+    ];
+    let offsets = from_fn(|i| edges[i % edges.len()]);
+    check(
+        true,
+        full,
+        edges,
+        offsets,
+        gap::source(full, &edges, &offsets),
+    )?;
     for j in 0..29 {
         let mut changed = coins;
         changed[j] += F::ONE;
@@ -357,6 +433,41 @@ fn source_bytes_match_native() -> Result<()> {
         let mut d = want;
         d[j] = F::from_canonical_u64(d[j].to_canonical_u64() ^ 1);
         ensure!(check(true, inner, pads, coins, d).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn source_shift_context_matches_enabled_and_disabled_slots() -> Result<()> {
+    let mut b = route_builder();
+    let flag = b.add_virtual_bool_target_safe();
+    let p = b.add_virtual_target_arr::<{ P + 28 }>();
+    let h = b.add_virtual_target_arr();
+    let source = Source::build(&mut b, flag, h);
+    source.bind_context(&mut b, flag, &p);
+    let data = b.build::<Config>();
+    let public = from_fn::<_, { P + 28 }, _>(|i| F::from_canonical_usize(i + 7));
+    let expected = gap::shift::Public::derive(&public, [F::TWO; 8]);
+    let run = |active: bool, context: &[F; P + 28]| -> Result<()> {
+        let mut pw = PartialWitness::new();
+        pw.set_bool_target(flag, active)?;
+        pw.set_target_arr(&p, context)?;
+        if active {
+            pw.set_target_arr(&h, &expected.digest())?;
+            source.assign(&mut pw, &expected.inner, &expected.pads, &expected.coins)?;
+        } else {
+            pw.set_target_arr(&h, &[F::ZERO; 8])?;
+            source.assign(&mut pw, &[F::ZERO; 8], &[F::ZERO; 8], &[F::ZERO; 29])?;
+        }
+        generate_partial_witness::<F, Config, 2>(pw, &data.prover_only, &data.common)?;
+        Ok(())
+    };
+    run(true, &public)?;
+    run(false, &public)?;
+    for i in [0, P - 1, P, P + 13, P + 27] {
+        let mut changed = public;
+        changed[i] += F::ONE;
+        ensure!(run(true, &changed).is_err());
     }
     Ok(())
 }

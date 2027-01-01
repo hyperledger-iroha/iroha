@@ -548,8 +548,13 @@ class Network:
         return child.stdout + child.stderr
 
     def balance(self, release: Release, account: str) -> str:
-        output = json.loads(self.iroha(release, self.citizen_client(0), "ledger", "asset", "get", "--definition",
-                                       self.citizens()["citizenship_asset_id"], "--account", account))
+        """The payer has no grant to read another citizen's account. Query as its owner."""
+        roster = self.citizens()
+        clients = [row["client_config_file"] for row in roster["citizens"] if row["account_id"] == account]
+        require(len(clients) == 1, "expected one citizen client for the balance owner")
+        client = self.root / CITIZENS / clients[0]
+        output = json.loads(self.iroha(release, client, "ledger", "asset", "get", "--definition",
+                                       roster["citizenship_asset_id"], "--account", account))
         found = re.findall(r'"(?:value|quantity|amount)": ?"?([0-9.]+)', json.dumps(output))
         require(len(found) == 1, "the asset reply holds no single balance")
         return found[0]

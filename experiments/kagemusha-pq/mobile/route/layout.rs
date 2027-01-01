@@ -48,6 +48,7 @@ struct Slot {
     value: X,
     source: source::Source,
     boundary: Vec<Target>,
+    translated: gap::orbit::Rows,
 }
 impl Slot {
     fn build(b: &mut B, kinds: &[GateRef<F, 2>], active: BoolTarget, public: [Target; P]) -> Self {
@@ -85,6 +86,7 @@ impl Slot {
         let mut public = vars.public.to_vec();
         public.extend(incoming.into_iter().flatten().flat_map(|x| x.0));
         let source = source::Source::build(b, active, vars.digest);
+        source.bind_context(b, active, &public);
         let (boundary, residues) = gap::narrow::layout(
             b,
             &public,
@@ -138,6 +140,7 @@ impl Slot {
             value,
             source,
             boundary,
+            translated: residues,
         }
     }
     fn public(&self) -> Vec<Target> {
@@ -180,8 +183,9 @@ impl Slot {
     fn assign(&self, pw: &mut PartialWitness<F>, s: &Read<'_>) -> Result<()> {
         pw.set_bool_target(self.active, s.capture.is_some())?;
         if let Some(c) = s.capture {
+            let shifts = &c.gap.shifts;
             self.source
-                .assign(pw, &c.gap.inner, &c.gap.pads, &c.gap.coins)?;
+                .assign(pw, &shifts.inner, &shifts.pads, &shifts.coins)?;
             self.vars.assign(pw, c, &s.point)?;
             let regs = c.gap.registers();
             pw.set_target_arr(&self.boundary[..8], &regs[..8])?;
@@ -237,6 +241,17 @@ impl Slot {
                 .chain([(&self.value, &s.point.value)])
             {
                 ensure!(w.get_extension_target(t) == x, "parent projection mismatch");
+            }
+            for (t, x) in self
+                .translated
+                .iter()
+                .flatten()
+                .zip(c.gap.translated.0.iter().flatten())
+            {
+                ensure!(
+                    w.get_extension_target(*t) == *x,
+                    "shift reconstruction mismatch"
+                );
             }
             let values = c.gap.registers();
             ensure!(
@@ -300,18 +315,20 @@ impl Shape {
         let mut outputs = [b.zero_extension(); 2];
         let mut draws = [[b.zero_extension(); 6]; 2];
         let mut all_messages = Vec::with_capacity(2 * MSG);
+        let mut common = RcFs::new(&mut b);
+        for &x in TAG {
+            common.observe_element(b.constant(F::from_canonical_u8(x)));
+        }
+        common.observe_elements(&child);
+        for slot in &slots {
+            slot.observe(&mut common);
+        }
+        let state = common.compact(&mut b);
         for index in 0..2 {
             let batch_start = b.num_gates();
-            let mut fs = RcFs::new(&mut b);
-            for &x in TAG {
-                fs.observe_element(b.constant(F::from_canonical_u8(x)));
-            }
+            let mut fs = RcFs::from_state(state);
             fs.observe_element(b.constant(F::from_canonical_usize(index)));
-            fs.observe_elements(&child);
             fs.observe_elements(&salt[index]);
-            for slot in &slots {
-                slot.observe(&mut fs);
-            }
             let one = b.one_extension();
             let mut guard = one;
             let mut y = b.zero_extension();
@@ -512,12 +529,21 @@ impl Circuit {
         })
     }
 
+    pub(super) fn restore(&self, expected: &[F], bytes: &[u8]) -> Result<Routed> {
+        let d = gap::public_reader::restore(&self.plan, expected, bytes, |x| self.table.read(x))?;
+        eprintln!(
+            "parent_restored bytes={} supplied_private_words=0 source_opening=false",
+            bytes.len()
+        );
+        Routed::new(&d.public, &d.tape, d.target, &d.messages, d.frame)
+    }
+
     pub(super) fn run(
         &self,
         child: &[F],
         parents: [Option<&Routed>; 2],
         assign: impl Fn(&Inputs, &mut PartialWitness<F>, &[F], &[F]) -> Result<()>,
-    ) -> Result<Routed> {
+    ) -> Result<Vec<u8>> {
         let clock = Instant::now();
         ensure!(child.len() == P && (parents[1].is_none() || parents[0].is_some()));
         let [left, right] = parents;
@@ -579,7 +605,7 @@ impl Circuit {
         assign: impl Fn(&Inputs, &mut PartialWitness<F>, &[F], &[F]) -> Result<()>,
         clock: Instant,
         elapsed: u128,
-    ) -> Result<Routed> {
+    ) -> Result<Vec<u8>> {
         let mut pw = PartialWitness::new();
         assign(
             &self.inputs,
@@ -617,19 +643,21 @@ impl Circuit {
                     .eq(batches.iter().flat_map(|b| b.carry).flat_map(|x| x.0)),
             "child carry"
         );
-        let secret = Secret::new(
+        let mut secret = Secret::new(
             self.plan
                 .private
                 .iter()
                 .map(|&t| w.try_get_target(t).unwrap_or(F::ZERO)),
         )?;
         drop(w);
+        secret.context = Some(Box::new(p.as_slice().try_into()?));
         let tape = self.plan.prove(&p, &secret)?;
         let q = self.plan.query(&p, &tape)?;
         q.check_private(&tape, &secret)?;
         let (messages, claim) = point::audit(child, &tape, &q, &secret)?;
-        let gap = gap::narrow::Private::audit(&p, &tape, &secret, &claim, self.occupied)?;
-        gap::public_reader::replay_route(
+        let gap = gap::narrow::Frame::audit(&p, &tape, &secret, &claim, self.occupied)?;
+        drop(secret);
+        let bytes_out = gap::public_reader::replay_route(
             &self.plan,
             &p,
             &tape,
@@ -638,14 +666,14 @@ impl Circuit {
             self.occupied,
             |x| self.table.read(x),
         )?;
-        drop(secret);
+        drop(gap);
         let proof = data.prove(pw)?;
         ensure!(proof.public_inputs == p);
         let bytes = proof.to_bytes().len();
         data.verify(proof)?;
         let active = slots.iter().filter(|s| s.capture.is_some()).count();
         eprintln!(
-            "quartic_circuit parents={active} private_equations={} image_equations={} recovered_coefficients={} supplied_coefficients=0 source_opening=false",
+            "quartic_circuit parents={active} private_equations={} image_equations={} translated_coefficients={} supplied_coefficients=0 sender_masks=0 source_opening=false",
             3 * active,
             3 * active,
             12 * active
@@ -655,7 +683,7 @@ impl Circuit {
             clock.elapsed().as_millis(),
             2 * active
         );
-        Routed::new(&p, &tape, q.target, &messages, gap)
+        Ok(bytes_out)
     }
 }
 

@@ -25,11 +25,15 @@ cargo test --release --locked --offline --lib wallet::tests::routed_round_trip_a
 cargo test --release --locked --offline --lib wallet::tests::proved_payment_rejects_changed_ancestors_and_settlement_forks -- --test-threads=1 --nocapture
 ```
 
-The routing tests run in the test executable. They borrow a
-monetary assignment only after the original wallet verifies it. A
-thread-local test history matches the complete original proof bytes
-and all 155 public words. No additional transcript goes to the recipient.
-The experiment leaves the ordinary wallet verifier and signature format unchanged.
+The routing tests run in the test executable. They borrow a monetary
+assignment only after the original wallet verifies it. The [routing
+history](route.rs) keeps pairs of original FRI proof bytes and canonical
+diagnostic frames. The former select one frame unambiguously. For each
+active parent the [reader](routing_wire.rs) checks all 155 expected words,
+evaluates the two public wiring queries and rebuilds the transcript
+before requiring an exact re-encoding. Reconstruction uses zero private
+words from the sender. No diagnostic is part of an authorized payment.
+The wallet verifier and signature format are unchanged.
 
 ## Rebuilding the same relation
 
@@ -84,22 +88,41 @@ conjugacy classes, with G(t) nonzero.
 t G(t) X(t) − U(t) − t^(n+1) V(t) = t^n y − L(t) − t^(n+1) R(t)
 ```
 
-The outer SHA-384 input begins with the seven bytes `KP/RM/1`. It
-continues with eight 48-bit limbs of the hiding source seal, eight
-pad words and 29 fresh words for the masked remainders. Encode every
-word as a canonical little-endian u64. With the 17 padding and length
-bytes this fills exactly three blocks. The [circuit](source.rs) uses
-[two custom gates](sha_gates.rs) and the same pads in all three
-equations. Each slot costs 7,829 gates for this check, including input
-and output constraints. The inner seal covers the SHA-384 digest of
-the salted strided encoding. The late commitment
-hides another SHA-384 digest. That digest covers
-`KP/ROUTE/MASKED-UV/1`, a fresh 32-byte salt, n as a little-endian u64,
-then U followed by V in canonical extension coordinates.
+The [sender](shift.rs) requires that X vanish throughout the 64-word
+block starting at B = n − 128. This follows from the public scatter
+and leaves the independent mask block at n − 64 untouched. The sealed
+table Y equals X except for the following replacement at B.
 
-The challenge transcript under `KP/ROUTE/TILED-IMAGE/1` absorbs all 183
-public words, the early digest, r, y, the late digest and the 28-word
-public seed in that order.
+| Relative positions | Content |
+|---|---|
+| 0–28 | Private offsets A |
+| 29–31 | Zero |
+| 32–35 | Coefficients of L |
+| 36–39 | Coefficients of R |
+| 40–63 | Zero |
+
+The input to the hiding construction below is SHA-384 of
+`KP/ROUTE/PANEL/1`, the fresh 32-byte salt, n as a little-endian u64
+and Y in canonical little-endian u64 words. The sender hashes by
+concatenating slices and verifies the result by absolute index.
+Neither method modifies X. The multilinear point and split product
+continue to use X with this entire block zero.
+
+The frame carries the 48-byte source seal. Absorb `KP/ROUTE/SHIFT/1`
+one byte per field element, all 183 restored public words and the
+eight seal limbs. Read eight public pad words ℓ and r′ followed by
+29 public offsets D. These deterministic shifts supply no entropy.
+The [circuit](source.rs) derives the same words, gating inactive
+outputs to zero. The SHA-384 wrapper over `KP/RM/1`, the seal limbs,
+ℓ, r′ and D uses exactly three blocks. Each slot spends 7,085 gates
+on this wrapper with input and output checks. The shifts let the
+recipient reproduce its input without opening the private preimage.
+
+The late seal hides the SHA-384 digest of `KP/ROUTE/MASKED-UV/1`, a
+fresh 32-byte salt, n as a little-endian u64, then U followed by V in
+canonical extension coordinates. The challenge transcript under
+`KP/ROUTE/BOUND-STACK/1` absorbs all 183 public words, the early
+wrapper, r, y, the late seal and the 28-word public seed in that order.
 For each point the circuit derives 20 repeated squares starting with t,
 two multipliers, eight pad weights, the public target and the adjusted
 target. The route study uses bounded sampling of canonical field words
@@ -122,17 +145,17 @@ C[i] = M[i] + A[i] + Σ_{0≤j<13} s[i+j] B[j]
 seal = SHA384("KP/HM/C/1" || role || Y || s || C)
 ```
 
-The source seal is private inside the existing wrapper. The product
-seal occupies the same 48-byte field as before. The prover reconstructs
-the two commitment preimages independently, multiplying by columns
+The two 48-byte seals occupy separate fields in the diagnostic.
+The prover reconstructs the two commitment preimages independently,
+multiplying by columns
 instead of rows. The 41 words per commitment never travel to the reader.
-The augmented source table uses domain `KP/TERMINAL/FRESH18/1` before
-`KP/TERMINAL/ENCODED/1`, the 32-byte salt, the u64 length and the
-canonical coefficients.
 
-For a fixed commitment preimage, opening Y to the same A and B fixes
-M given s and C. Ordinary binding requires collision resistance of the
-domain-separated hashes, including the hashes of the full vectors.
+Within the hiding construction A, B and Y denote local random words
+and a hash. These are distinct from the private offsets, block address
+and combined table above. Fixing the commitment preimage, including
+the same A and B, fixes M given s and C. Ordinary binding requires
+collision resistance of the domain-separated hashes of both complete
+vectors and the commitment preimages.
 The [finite counting argument](formal/README.md#hiding-the-digests)
 treats Y as an arbitrary 384-bit function of A and B. It bounds the
 statistical effect of each digest on its seal for fresh independent
@@ -157,21 +180,24 @@ and V separately, from highest coefficient to lowest, modulo
 M(T) = (T − u)(T − v)((T − a)² − ω b²).
 ```
 
-Each remainder is a cubic over E. In each active slot the circuit
-checks the displayed equation at u, v and τ with the same three
-remainders and the same pads. The quartic equation uses two quadratic
-coordinates. An inactive slot forces all twelve remainder coefficients
-to zero. [The slot](inverse.rs) reconstructs the private coefficients
-from the masked packet, the pads and the offset coins. It takes no
-additional private remainder words. The host uses the raw cubics only
-for correspondence checks during construction. It clears their owning
-arrays on drop. This does not guarantee erasure of temporary copies.
+Each remainder is a cubic over E. The [slot](inverse.rs) reconstructs
+the translated triple below from the packet and public shifts. It
+checks the same equation at u, v and τ, with ℓ and r′ taking the roles
+of the private pads. The quartic equation uses two quadratic coordinates.
+An inactive slot forces all twelve translated coefficients to zero.
+The host checks correspondence to the original cubics during construction
+and clears their owning arrays on drop. This does not guarantee erasure
+of temporary copies.
 
-The projection mixes under `KP/PUBLIC-TILED/1` include a block of 256
-base words per active slot. The eight late digest limbs and the original
-128 words are followed by λ, twenty powers, τ^(n+1), τG(τ) and τ^n y,
-in four base coordinates each. The 24 public packet words come last.
-Inactive outputs are zero. The pads and adjusted targets stay private.
+The public query fingerprint under `KP/ROUTE/PUBLIC-STACK/1` checks
+the computation in the separate reader. The projection mixes include
+a block of 268 base words per active slot. The eight late seal limbs
+and the original 128 words are followed by λ, twenty powers, τ^(n+1),
+τG(τ) and τ^n y, in four base coordinates each. The first scalar ρ, corrected
+target and public weight evaluation take twelve more base words.
+The second scalar σ is internal to the calculation. The 24 public packet
+words come last. Inactive outputs are zero. The adjusted targets are
+public functions of the frame and statement.
 
 [An independent contraction](verify.rs) checks the same equation on
 the conceptual table [L − U, R − V, X, 0] with 22 monomial axes.
@@ -191,8 +217,9 @@ Together the host checks all nine individual evaluations.
 
 [The packet](image.rs) uses arithmetic in E[T]/M for a fixed query.
 Use the same letters X, U, V for the three private remainders. Put
-a = T G(T) and c = T^(n+1) in this algebra. Split the 29 fresh base
-words committed in the source wrapper into A[16] and B[13].
+a = T G(T) and c = T^(n+1) in this algebra. Use W = A + D for the
+sum of private and public offsets. Here A names the 29 offset words
+independently of the randomness used inside each seal.
 Reconstruct s from the first two rounds of the public tape. For
 0 ≤ i < 28 use round ⌊i/14⌋, coefficient ⌊i/2⌋ mod 7, limb i mod 2.
 This skips the two forced zeros. Both slots connect directly to those
@@ -201,7 +228,7 @@ and λ. The [count](formal/README.md#masked-packet) requires a separate
 argument about the joint distribution of the two seals and this prefix.
 
 ```text
-d[i] = A[i] + Σ_{j=0}^{12} B[j] s[i+j]   (0 ≤ i < 16)
+d[i] = W[i] + Σ_{j=0}^{12} W[16+j] s[i+j]   (0 ≤ i < 16)
 Zx = X + dx
 Zv = V − R + dv
 Zu = U − L + a dx − c dv
@@ -216,25 +243,33 @@ does not use y. Substitution gives the exact identity
 a Zx − Zu − c Zv − Tⁿ y = a X − (U − L) − c (V − R) − Tⁿ y.
 ```
 
-The independent reader checks the left side at u, v and τ using
-the original exponents. Each active parent also checks the private
-right side and the two free translations using 208 multiply-adds.
-A cubic over E is determined by these points since the conjugate of
-τ supplies the fourth root. Hence the third translation follows.
-The inactive slot sets every packet word and private coin to zero.
+The reader checks the left side at u, v and τ. Write dx(A), dv(A)
+for translations with W = A alone. The receiver inverts only the
+public shift. It obtains
 
-For recovery, form the free translations by columns and evaluate
-a dx − c dv at the three sites using the existing query multipliers.
-Let ℓ be the line through the two endpoint values and put
-g(T) = (T − u)(T − v). Subtract ℓ(τ) from the tower value and divide
+```text
+X′ = X + dx(A)
+V′ = V − R + dv(A) + r′
+U′ = U − L + a dx(A) − c dv(A) + ℓ.
+```
+
+The residual a X′ − (U′ − ℓ) − c(V′ − r′) − Tⁿ y equals the original
+residual for any cubics. Both slots check the translated equation and
+the forward packet equation at all three points. The two free
+translations use 208 multiply-adds. The conjugate of τ supplies the
+fourth root, so the third translation is unique. The inactive slot
+uses zero public shifts and a zero packet.
+
+For reconstruction form dx(D), dv(D) by columns and evaluate
+a dx(D) − c dv(D) at the three sites using the query multipliers.
+Let h be the line through the two endpoint values and put
+g(T) = (T − u)(T − v). Subtract h(τ) from the tower value and divide
 by g(τ) using its conjugate. Write the result as k₀ + k₁τ by dividing
 its high limb by b and correcting the constant. The translation is
-ℓ + g(k₀ + k₁T). This uses checked inverses for v − u, the norm of
-g(τ) and b. Remove the translations and restore L and R. Separate
-forward checks still compute the offsets by rows and evaluate all six
-equations. In addition to the parent transcript, an active slot still
-requires eight private 48-bit limbs, eight pad words and 29 offset
-words. A recipient cannot obtain these from the packet.
+h + g(k₀ + k₁T). This uses checked inverses for v − u, the norm of
+g(τ) and b. Remove the public translations and restore ℓ and r′.
+Separate forward checks compute the offsets by rows. The original
+private X, U, V, L, R and A are absent from parent restoration.
 
 This verifies a relation between cubics. The public equations alone
 do not certify the translations or correspondence to X, U and V under
@@ -247,8 +282,8 @@ to a specified public view. No packet can authorize a transfer.
 ## Computing all three remainders from the early source
 
 The [source view](support.rs) takes the number of private classes from
-the fixed layout. It checks the omitted suffix for zero. Its 485,439
-base words comprise 484,983 private classes, 346 outer masks, 92 labels
+the fixed layout. It checks the omitted suffix for zero. Its 458,919
+base words comprise 458,463 private classes, 346 outer masks, 92 labels
 and 18 free words. Occupancy never depends on the values in a witness.
 The two ordinary anchor words land at physical positions 983,778 and
 983,779. Each label with anchor k contributes its own weight minus the
@@ -316,14 +351,16 @@ z let α and β denote its two powers. The three right vectors are zʲ,
 with left vectors α z^(id) + β h[id](z). The fourth left vector is pᵢ.
 Its right vector is qⱼ + Σ_z β h_low[j](z). This rank bound applies
 to one combination over K on the physical matrix. The source map
-transposes these weights onto 485,439 compact coordinates, including
+transposes these weights onto 458,919 compact coordinates, including
 each subtraction at an anchor.
 
 For coefficient k of dx and dv the low-limb weights are Σ_z α zᵏ
 and Σ_z β zᵏ respectively. Multiply each by ω for its high limb.
-In order these give the 16 weights cᵢ on A. Append the 13 weights
-Σᵢ cᵢ s[i+j] on B. This gives one public linear functional over
-485,468 base words for each ρ. The graph checks the source
+These give the first 16 weights cᵢ on A. Append the 13 weights
+Σᵢ cᵢ s[i+j] on its tail. Subtract the dot product of these 29
+weights with D from the target derived from the packet. The result
+uses the private A alone. This gives one public linear functional over
+458,948 base words for each ρ. The graph checks the source
 width by itself. The scalar test checks the combined width against
 2¹⁹ after adding the offset coordinates. The two four-column tables
 and 29 offset weights take 263,072 bytes per scalar, excluding scratch.
@@ -332,12 +369,103 @@ polynomial has degree at most six, so agreement for the same source
 at all seven scalars determines every term. The public equations then
 fix Zu. No security is assigned to the deterministic scalars.
 
-The child reader rebuilds the maps, tables, offset weights and targets
-from its own fixed layout and the frame. It compares their fingerprint
-through the test harness. Only the prover computes the seven dot
-products. A public opening would still have to prove their values for
-one committed source and its committed offsets and enforce the product
-and degree constraints. The fingerprint carries no evidence of these.
+## One weighted claim on both sealed inputs
+
+[The functional](functional.rs) reads eight additional base words from
+the challenger after the quartic draw. A fresh challenger observes
+`KP/ROUTE/STACK/1` one byte per field word, those eight words, the 29
+public shifts D and all 24 packet words. Each slot squeezes two quartic
+scalars ρ and σ and then 22 quartic coordinates b, low bit first.
+The coordinates test the evaluation of public weights. They cannot
+serve as challenges for later messages that have yet to be absorbed.
+
+Use the previous α and β at each z in (u, v, τ). Let a = z G(z)
+and c = z^(n+1). The early query uses X and the high quotient H
+computed from X. The late query additionally checks U and V from
+the second seal. For each z add the following to the early residual,
+where dx and dv include both A and D.
+
+```text
+σ α [(U−L)(z) + a dx(z) − c dv(z) − Zu(z)]
++ σ β [(V−R)(z) + dv(z) − Zv(z)].
+```
+
+The coefficients on dx and dv become α + σ α a and
+β + σ(β − α c). Use these in the same 16 head weights and 13 tail
+weights to obtain a new vector d. The circuit constrains two
+independent evaluations of the adjusted right hand side.
+
+```text
+T = y + Σ_z [α Zx(z) + σ α Zu(z) + (1+σ) β Zv(z)] − ⟨d,D⟩
+  = y + Σ_z [α X′(z) + σ α (U′−ℓ)(z) + (1+σ) β (V′−r′)(z)].
+```
+
+The first expression uses the packet and the transposed offset map.
+The second evaluates the reconstructed cubics by Horner's rule,
+subtracting both public pads. The same private A, L and R must be
+used throughout. Define Jⱼ = σ Σ_z α zʲ. Replace the original physical
+weights w on X at B through B + 63 as follows to get W.
+
+| Relative positions | Weight |
+|---|---|
+| 0–28 | d |
+| 29–31 | Zero |
+| 32–35 | −J₀ through −J₃ |
+| 36–39 | −ρ J₀ through −ρ J₃ |
+| 40–63 | Zero |
+
+The required private equation is now
+
+```text
+⟨[W, 0, J, ρJ], [Y, 0, U, V]⟩ = T.
+```
+
+The sender streams all 3n data positions. A zero block supplies padding
+to 2²² positions. No zero-weight location enforces its own contents.
+The original compact and physical early checks, all seven deterministic
+scalars and independent full product checks remain in place. All private
+checks are local to the sender.
+
+## Computing the 22-coordinate public weight
+
+For j < 20 write tⱼ = bⱼ. With p = (1−t₆) ∏_{i=7}^{19} tᵢ and t*
+obtained by fixing that prefix, the panel contributes one correction.
+Here C is the 64-entry weight block in the table above.
+
+```text
+Yweight = MLE(w,t) + p (MLE(C,t₀…t₅) − MLE(w,t*))
+Uweight = σ Σ_z α ∏_{i=0}^{19} (1 + tᵢ (z^(2^i) − 1))
+weight  = (1−b₂₁)(1−b₂₀) Yweight + b₂₁ (1+(ρ−1)b₂₀) Uweight
+```
+
+The native reader contracts the early rank-four tables and a rank-three
+table for both late vectors. The latter takes 98,304 bytes in addition
+to the early arrays. The sender also checks the dense defining sum.
+Each parent uses a high-bit-first scan with state g and three lanes.
+For each site z, initialize its lane to α and let g start at one.
+Precompute Jᵢ(z) = z^(2^i) − 1 and
+Cᵢ(z) = β (1−rᵢ) ∏_{j<i} (rⱼ + (1−rⱼ) z^(2^j)).
+Use the incoming g for all three lanes at bit i.
+
+```text
+lane ← (1 + tᵢ Jᵢ(z)) lane + tᵢ g Cᵢ(z)
+g    ← ((1−tᵢ)(1−rᵢ) + tᵢ rᵢ) g
+```
+
+After bit 6, subtract p times the fixed prefix state from the actual
+prefix state. The last six steps are linear in that state, so they run
+once. Add g and the lanes, then add the selected panel. The three late
+products use the same powers without the prefix subtraction. No inverse
+or nonzero condition on ρ, σ or b is needed.
+
+Both routing batches absorb ρ, T and the combined public weight.
+Inactive slots absorb zeros. These values add no transmitted bytes.
+The [reader](routing_wire.rs) rebuilds the calculation from the public
+statement, fixed table and diagnostic bytes. A recipient still needs
+a hiding proof of the private equation under the two actual seals,
+including field, layout and degree restrictions. The scalar test is
+conditional on those bindings. The [formal notes](formal/README.md#from-a-sealed-table-to-a-weighted-claim)
+explain its scope.
 
 ## One linear equation per parent
 
@@ -353,8 +481,8 @@ a zʲ,  −zʲ,  −c zʲ,  zʲ,  c zʲ.
 The target is zⁿ y. The first three vectors have n entries each and
 the last two have four each. A native pass over 3n + 8 coefficients uses
 two 1,024-entry power tables. In each active parent the circuit evaluates
-the same expression on the cubics by Horner's rule, sharing L − U and
-R − V across points. It checks four quadratic coordinates separately
+the same expression on the translated cubics by Horner's rule, sharing
+ℓ − U′ and r′ − V′ across points. It checks four quadratic coordinates separately
 and keeps the parents separate. No batching randomness or new field
 assumption is needed for the identity. No opening is serialized.
 
@@ -363,10 +491,11 @@ the two sealed inputs. Recomputing these SHA-384 digests in each parent
 with [the current compression circuit](source.rs) would need 65,537
 source blocks and 262,145 product blocks per parent. Each block has
 64 expansion sums, 160 round sums and eight feed-forward sums. A regular
-sum takes eight sigma gates and three limb gates. A feed-forward sum takes
-three limb gates. At 2,488 gates per block, compression alone would
-require 1,630,545,632 gates across the two slots. This count applies to
-direct expansion with these gates only.
+sum takes eight sigma gates and two limb gates. A feed-forward sum takes
+two limb gates. At 2,256 gates per block, compression alone would
+require 1,478,501,184 gates across the two slots. This count applies to
+direct expansion of the vectors with these gates only. Including both
+five-block seal computations per slot raises the total to 1,478,546,304, excluding input packing and public wrappers.
 
 ## Joint masking at fixed points
 
@@ -425,10 +554,11 @@ At fixed accepted challenges and δ, the 18-word block leaves 16 free
 base coordinates for X and V at the three points. With fixed cubics
 these determine U. With all eight cubic words independently uniform
 and the earlier eight-column guard, all 24 coordinates are jointly
-uniform for fixed challenges. The actual outer wrapper depends on the
-cubics. The [conditional model](formal/README.md#individual-evaluations)
-keeps those cubics fixed when handling the wrapper. No individual
-response is sent. These statements exclude any future opening proof.
+uniform for fixed challenges. The private source preimage includes the
+cubics. After replacing its seal, the outer wrapper and shifts are
+deterministic public functions. The [conditional model](formal/README.md#individual-evaluations)
+keeps the cubics fixed. No individual response is sent. These
+statements exclude any future opening proof.
 
 ## Routing equation
 
@@ -444,7 +574,10 @@ guard checks.
 Each batch samples 54 weights per parent. The first 38 mix the projections,
 one mixes the known contribution, 13 mix selectors and constants, and
 two mix the inherited D evaluations. Both batches cover both inherited
-values from each parent. They use distinct indices and fresh salts.
+values from each parent. The two batches share a sponge state after
+`KP/ROUTE/PAIR-STACK/1`, the 155 child words and two 992-word slot
+transcripts. The 2,160 words fill exactly 270 rate-eight blocks.
+Each branch then absorbs its own index and eight fresh salt words.
 All claimed components are fixed before the mixes. Each digit has a
 forward polynomial for D and a reversed polynomial for its weights.
 The middle product coefficient is the incoming claim. [The terminal
@@ -486,7 +619,7 @@ key or individual reads.
 | **Total inlined** | **3,744** |
 
 The diagnostic adds the 1,240-byte statement and 52 bytes of framing.
-It occupies 5,036 bytes. Its layout is `TiledImageRequestV1` with
+It occupies 5,036 bytes. Its layout is `PanelQueryRequestV1` with
 the compact Norito flags and an exact 4,984-byte body. The 29-head
 standalone model uses 4,622 bytes before the packet and 4,814 after,
 leaving 306 of the original 498 bytes for authentication. This model
@@ -506,18 +639,19 @@ with both private opening verifiers present.
 
 Only the test relation routes 49 of the 53 wires. Each sigma gate
 checks 48 inputs, two flags, exclusivity and the sum of two bytes.
-The next gate combines three nine-bit results at shifts 0, 8 and 16.
+A limb gate combines four nine-bit results at shifts 0, 8, 16 and 24.
+It checks 32 output bits and the three carry bits, both packed values,
+the subtraction flag and the full sum. Two such gates cover a word.
 The auxiliary builder uses a separate domain and four arity-eight
 folds. Its 22 queries expose 1,606 terms for the blinding calculation,
 which reserves 4,828 rows. It retains the same expansion rate,
 grinding and zero-knowledge policy. The wallet suite stays unchanged.
 
-
-The three-leg test uses 26,025 pre-finalization gates and 27,392 aligned
+The three-leg test uses 25,185 pre-finalization gates and 26,368 aligned
 rows in the reduction. Alignment repeats constraints only in the public
 plan. The builder adds no-op rows, blinding and padding separately and
 checks an exact final degree of 32,768. The stable plan has ten gate
-families, 484,983 private classes before zero padding and 1,315,205
+families, 458,463 private classes before zero padding and 1,300,169
 nonzero routing entries. The 183 public words include both complete
 carries. The auxiliary FRI proof takes 139,064 bytes and stays local.
 Neither the unused rows nor the auxiliary proof count as an opening.
@@ -527,10 +661,15 @@ including three Receives. It checks 21 changes per batch per Receive.
 The routing timer includes these negative checks. Each Receive
 uses two distinct active parents. The log field `private_tensor_reads`
 counts the four original reads. The `quartic_circuit` line counts all
-six private and six public equations and 24 recovered coefficients
+six translated and six packet equations and 24 translated coefficients
 across both slots. At each step the reader tests changes to 24 packet
 words and 28 prefix words, including a noncanonical encoding of each.
+Eight changes to the source seal are checked against a full replay.
 The prover changes each of 29 offset words independently.
+The `panel_query` line compares a full private contraction, a compact
+contraction and the dense public evaluation to the reader's calculation.
+The `joint_query` line checks the combined private sum and full public
+interpolation. These timers overlap. The `panel_slot` lines count the additional public arithmetic per slot.
 The `middle_fold`, `tiled_input` and `compact_scalar` lines check
 the private input by three methods. The `joint_form` line reports
 the eight base coordinates for the full linear check. These are private

@@ -14,17 +14,23 @@ const MAX: usize = SIZE + 80;
 const _: () = assert!(SIZE == 4984 && TRANSCRIPT + 64 + PACKET == 3744);
 
 #[derive(NoritoSchema, NoritoSerialize, NoritoDeserialize)]
-#[norito_schema(name = "iroha::kagemusha_pq::TiledImageRequestV1")]
+#[norito_schema(name = "iroha::kagemusha_pq::PanelQueryRequestV1")]
 struct Request {
     version: u8,
     body: Vec<u8>,
 }
 
-fn encode_query(p: &[F], t: &Tape, m: &point::Messages, gap: &narrow::Private) -> Result<Vec<u8>> {
+fn encode_query(p: &[F], t: &Tape, m: &point::Messages, gap: &narrow::Frame) -> Result<Vec<u8>> {
     let b = &gap.query;
     ensure!(p.len() == P + 28);
     let _guard = WireLayoutGuard::enter(WireLayout::Compact);
-    let v = encode(&p[..P], t, m, &b.seal)?;
+    ensure!(
+        t.digest == gap.shifts.digest() && gap.shifts == shift::Public::derive(p, gap.shifts.inner)
+    );
+    // The inner seal takes the same six-byte limbs as the old digest.
+    let mut carried = t.clone();
+    carried.digest = gap.shifts.inner;
+    let v = encode(&p[..P], &carried, m, &b.seal)?;
     let PublicRequest { mut body, version } = norito::decode_canonical_with_limits(
         &v,
         DecodeLimits::new(BODY, MAX_BYTES, MAX_BYTES, 4 * MAX_BYTES, 8),
@@ -84,16 +90,25 @@ fn decode(bytes: &[u8]) -> Result<(Parsed, [[E; 6]; 2], Image)> {
     Ok((parse(&common)?, x, Image { rows }))
 }
 
-fn derive_query(
+pub(in crate::recursive::whole) struct Decoded {
+    pub(in crate::recursive::whole) public: Vec<F>,
+    pub(in crate::recursive::whole) tape: Tape,
+    pub(in crate::recursive::whole) messages: point::Messages,
+    pub(in crate::recursive::whole) frame: narrow::Frame,
+    pub(in crate::recursive::whole) target: E,
+    statement: Statement,
+}
+
+pub(in crate::recursive::whole) fn restore(
     plan: &Plan,
     child: &[F],
     bytes: &[u8],
     read: impl Fn([E; 6]) -> E,
-) -> Result<(Vec<F>, Statement, narrow::Query, orbit::image::Cubics)> {
+) -> Result<Decoded> {
     let (
         Parsed {
             public,
-            tape,
+            mut tape,
             messages,
             split,
         },
@@ -106,6 +121,8 @@ fn derive_query(
     for half in x {
         p.extend(half.into_iter().chain([read(half)]).flat_map(|c| c.0));
     }
+    let shifts = shift::Public::derive(&p, tape.digest);
+    tape.digest = shifts.digest();
     let q = plan.query(&p, &tape)?;
     let v = point::reduce(&public, &tape, &q, &messages)?;
     let s = Statement {
@@ -115,8 +132,19 @@ fn derive_query(
         y: v.value,
     };
     let query = narrow::Query::derive(&p, &s, split, narrow::prefix(&tape.rounds))?;
-    query.verify_image(&s, &image.rows)?;
-    Ok((p, s, query, image.rows))
+    let frame = narrow::Frame::restore(&s, query, image.rows, shifts)?;
+    ensure!(
+        encode_query(&p, &tape, &messages, &frame)? == bytes,
+        "canonical parent restoration"
+    );
+    Ok(Decoded {
+        public: p,
+        tape,
+        messages,
+        frame,
+        target: q.target,
+        statement: s,
+    })
 }
 
 pub(in crate::recursive::whole) fn replay_route(
@@ -124,15 +152,32 @@ pub(in crate::recursive::whole) fn replay_route(
     p: &[F],
     t: &Tape,
     m: &point::Messages,
-    gap: &narrow::Private,
+    gap: &narrow::Frame,
     occupied: usize,
     read: impl Fn([E; 6]) -> E,
-) -> Result<()> {
+) -> Result<Vec<u8>> {
     let b = &gap.query;
     let bytes = encode_query(p, t, m, gap)?;
-    let (restored, s, boundary, image) = derive_query(plan, &p[..P], &bytes, read)?;
-    ensure!(p == restored && &boundary == b && image == gap.image);
-    process(&p[..P], &bytes, &b.trace(p, &s, &image, occupied)?)?;
+    let rebuilt = restore(plan, &p[..P], &bytes, &read)?;
+    let s = rebuilt.statement;
+    let image = rebuilt.frame.image;
+    ensure!(
+        p == rebuilt.public
+            && &rebuilt.frame.query == b
+            && image == gap.image
+            && rebuilt.frame.functional == gap.functional
+            && rebuilt.frame.shifts == gap.shifts
+            && rebuilt.frame.translated.0 == gap.translated.0
+            && t.digest == rebuilt.tape.digest
+            && t.rounds == rebuilt.tape.rounds
+            && t.wires == rebuilt.tape.wires
+            && m.0 == rebuilt.messages.0
+    );
+    process(
+        &p[..P],
+        &bytes,
+        &b.trace(p, &s, &image, occupied, &gap.shifts)?,
+    )?;
     let mut wrong = [F::ZERO; P];
     wrong.copy_from_slice(&p[..P]);
     wrong[P - 1] += F::ONE;
@@ -167,6 +212,17 @@ pub(in crate::recursive::whole) fn replay_route(
     malformed.body.copy_from_slice(&good);
     malformed.body[TIGHT..TIGHT + 8].fill(255);
     ensure!(decode(&to_bytes_bounded(&malformed, MAX)?).is_err());
+    // Restore the original public input and both carries for each
+    // altered inner seal, including the derived outer digest and tape.
+    for j in 0..8 {
+        malformed.body.copy_from_slice(&good);
+        malformed.body[P * 8 + 6 * j] ^= 1;
+        let changed = to_bytes_bounded(&malformed, MAX)?;
+        ensure!(
+            restore(plan, &p[..P], &changed, &read).is_err(),
+            "shifted seal accepted"
+        );
+    }
     // Parse a fresh frame for each prefix change. Hold the remaining
     // query inputs fixed to isolate the dependency on each seed word.
     for j in 0..28 {
@@ -212,7 +268,11 @@ pub(in crate::recursive::whole) fn replay_route(
         "route_replay request={} body={SIZE} inline=3744 carry=192 omitted=128 reconstructed=32 reads=2 authentication_pending=true",
         bytes.len()
     );
-    Ok(())
+    eprintln!(
+        "shifted_frame bytes={} changed_seals=8 source_words_sent=0 private_masks_sent=0 public_opening=false",
+        bytes.len()
+    );
+    Ok(bytes)
 }
 
 // This runs only in the test executable. An independent process reconstructs
@@ -250,8 +310,14 @@ pub(in crate::recursive::whole) fn replay_public(
     bytes: &[u8],
     read: impl Fn([E; 6]) -> E,
 ) -> Result<String> {
-    let (p, s, b, image) = derive_query(plan, public, bytes, read)?;
-    b.trace(&p, &s, &image, occupied)
+    let d = restore(plan, public, bytes, read)?;
+    d.frame.query.trace(
+        &d.public,
+        &d.statement,
+        &d.frame.image,
+        occupied,
+        &d.frame.shifts,
+    )
 }
 
 fn process(public: &[F], bytes: &[u8], expected: &str) -> Result<()> {
