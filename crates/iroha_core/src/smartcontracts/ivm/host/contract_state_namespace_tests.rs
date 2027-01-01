@@ -754,6 +754,43 @@ fn a_contract_spelling_an_activation_receipt_never_reaches_it() {
     }
 }
 
+/// An application poll keeps its board and ballots under one native prefix of the contract
+/// namespace. A raw program cannot name such a row, a deployed contract that spells it stays
+/// under its own address digest, and a retained write to it needs the authorization of the
+/// contract that owns the row, which none can be: the prefix is no address digest.
+#[test]
+fn no_contract_reaches_an_application_poll_row() {
+    let id = "07".repeat(32);
+    for text in [
+        format!("sc/application_poll_v1/{id}"),
+        format!("sc/application_poll_v1/{id}/{id}"),
+    ] {
+        let row: StatePath = text.parse().unwrap();
+        assert!(matches!(
+            CoreHost::new(fixture_account("alice")).scoped_durable_state_path(&row),
+            Err(ivm::VMError::Trap(VmTrap::PermissionDenied))
+        ));
+        assert!(CoreHost::ensure_contract_state_read_allowed(&row).is_err());
+        assert!(CoreHost::ensure_contract_state_write_allowed(&row).is_err());
+        assert!(HostExecutionArtifacts::durable_path_requires_authorization(
+            &row
+        ));
+        let scoped = custody_namespace_scoped_host()
+            .scoped_durable_state_path(&row)
+            .unwrap()
+            .expect("a contract's keys are always scoped");
+        let scoped: &str = scoped.as_ref();
+        let owner = scoped
+            .strip_prefix("sc/")
+            .and_then(|suffix| suffix.strip_suffix(&format!("/{text}")))
+            .expect("the contract's own segment precedes the spelled row");
+        assert!(
+            owner.len() == 64 && owner.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "{scoped}"
+        );
+    }
+}
+
 #[test]
 fn parliament_citizen_restrictions_reject_artifacts_and_generic_writes() {
     for suffix in ["", "/slashed_until_ms/00", "/suspended_until_ms/00"] {
