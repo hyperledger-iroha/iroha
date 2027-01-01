@@ -2,57 +2,6 @@
 
 use super::*;
 
-/// Deterministic ML-DSA-65 half for the isolated paired consensus candidate.
-/// Borrows the original key owner. No key path, live role or suite is selected.
-struct MlDsaSigner<'a> {
-    public: iroha_sumeragi::pq::PqPublicKey,
-    private: &'a PrivateKey,
-}
-
-impl<'a> MlDsaSigner<'a> {
-    /// Borrow a dedicated ML-DSA-65 consensus key.
-    ///
-    /// # Errors
-    /// Refuses other key kinds and malformed or non-65 public keys.
-    fn new(pair: &'a KeyPair) -> Result<Self, SigningError> {
-        let (algorithm, payload) = pair
-            .public_key()
-            .try_to_bytes()
-            .map_err(|_| SigningError::InvalidInput)?;
-        if algorithm != Algorithm::MlDsa
-            || payload.len() != iroha_crypto::mldsa_consensus::PUBLIC_KEY_LEN
-        {
-            return Err(SigningError::InvalidInput);
-        }
-        let public = iroha_sumeragi::pq::PqPublicKey::new(payload.to_vec())
-            .map_err(|_| SigningError::InvalidInput)?;
-        Ok(Self {
-            public,
-            private: pair.private_key(),
-        })
-    }
-}
-
-impl iroha_sumeragi::pq::PqSigner for MlDsaSigner<'_> {
-    fn pq_public_key(&self) -> &iroha_sumeragi::pq::PqPublicKey {
-        &self.public
-    }
-
-    fn pq_sign(&self, preimage: &[u8]) -> Result<iroha_sumeragi::pq::PqSignature, SigningError> {
-        use consensus::ConsensusContext;
-        // The original RS16 table keeps one BLS signature per row.
-        if matches!(
-            ConsensusContext::of_preimage(preimage),
-            None | Some(ConsensusContext::AvailabilityRow)
-        ) {
-            return Err(SigningError::InvalidInput);
-        }
-        iroha_crypto::mldsa_consensus::sign(self.private, preimage)
-            .map(iroha_sumeragi::pq::PqSignature)
-            .map_err(|_| SigningError::Refused)
-    }
-}
-
 #[test]
 fn paired_first_signatures_verify_real_manifest_proposal_and_prepare() {
     use iroha_sumeragi::{
@@ -241,13 +190,42 @@ fn paired_commit_qc_agrees_after_wire_and_parent_record_roundtrips() {
                 .map(|key| key.pq_public_key().clone())
                 .collect::<Vec<_>>();
             let sender = HybridVerifier::new(&crypto, &I, 7, &config, suite, keys.clone()).unwrap();
+            let prepares = (config.committee.f()..config.committee.n())
+                .map(|seat| {
+                    let prepare = vote(VoteKind::Prepare, 3, &bls[seat], &config.committee);
+                    let sig = pq[seat].pq_sign(&prepare.preimage()).unwrap();
+                    (prepare, sig)
+                })
+                .collect::<Vec<_>>();
+            let refs = prepares.iter().map(|(v, s)| (v, s)).collect::<Vec<_>>();
+            let (lock, lock_list) = sender.form_qc(&refs).unwrap();
             // Submit exactly q shares in reverse seat order, skipping the first f seats.
             let signed = (config.committee.f()..config.committee.n())
                 .rev()
                 .map(|seat| {
+                    use iroha_sumeragi::pq::HybridSigner;
+                    let signer = HybridSigner::new(&sender, &bls[seat], &pq[seat]).unwrap();
                     let vote = vote(VoteKind::Commit, 3, &bls[seat], &config.committee);
-                    let signature = pq[seat].pq_sign(&vote.preimage()).unwrap();
-                    (vote, signature)
+                    let mut saved =
+                        SafetyRecord::fresh(I, EPOCH, bls[seat].public_key().clone(), 7, None);
+                    assert!(signer.pair_commit(&saved, &lock_list, &vote).is_err());
+                    saved.lock = Some(lock.clone());
+                    assert!(
+                        signer
+                            .pair_commit(&saved, &PqSignatures::default(), &vote)
+                            .is_err()
+                    );
+                    let sig = signer.pair_commit(&saved, &lock_list, &vote).unwrap();
+                    assert_eq!(sig, signer.pair_commit(&saved, &lock_list, &vote).unwrap());
+                    let mut wrong = vote.clone();
+                    wrong.result.0[0] ^= 1;
+                    assert!(signer.pair_commit(&saved, &lock_list, &wrong).is_err());
+                    saved.timeout = Some(iroha_sumeragi::safety::RecordedTimeout {
+                        view: 3,
+                        high_pqc: Some(lock.clone()),
+                    });
+                    assert!(signer.pair_commit(&saved, &lock_list, &vote).is_err());
+                    (vote, sig)
                 })
                 .collect::<Vec<_>>();
             let votes = signed

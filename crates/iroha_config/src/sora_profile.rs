@@ -215,8 +215,8 @@ mod tests {
             assert_eq!(config.sumeragi.role, expected);
             assert_eq!(config.kura.fastpq_artifacts, taira::FASTPQ_ARTIFACT_POLICY);
             assert_eq!(
-                config.zk.fastpq.proof_sidecar_max_bytes,
-                taira::FASTPQ_PROOF_SIDECAR_MAX_BYTES
+                config.zk.fastpq.proof_sidecar_max_bytes.get(),
+                taira::FASTPQ_PROOF_SIDECAR_MAX_BYTES.get()
             );
         }
     }

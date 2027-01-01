@@ -39,10 +39,11 @@ pub use beacon::{
 };
 mod genesis;
 pub use genesis::{
-    AuthenticatedGenesis, AuthenticatedSignedGenesisV1, GenesisReadError,
+    AuthenticatedGenesis, AuthenticatedSignedGenesisV1, GenesisReadError, GenesisXmssRosterV1,
     MAX_SIGNED_GENESIS_BYTES_V1, OriginalGenesisRead, OriginalGenesisReadError,
-    SignedGenesisPinsV1, authenticate_signed_genesis_v1, authenticated_genesis,
-    pq_beacon_parameter_v1, signed_genesis_consensus_metadata,
+    SignedGenesisPinsV1, XMSS_PARAMETER_ID_V1, authenticate_signed_genesis_v1,
+    authenticated_genesis, decode_xmss_parameter_v1, pq_beacon_parameter_v1,
+    signed_genesis_consensus_metadata, xmss_parameter_v1,
 };
 mod genesis_dataspace;
 pub use genesis_dataspace::{

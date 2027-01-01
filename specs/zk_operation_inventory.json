@@ -8623,6 +8623,10 @@
     {"id": "application.explorer_blocks_by_identifier_get", "reason": "Explorer block lookup; `identifier` is a block id."},
     {"id": "application.soracles_defi_attestations_latest_get", "reason": "Oracle attestations; signatures."},
     {
+     "id": "sumeragi.xmss_proof.read",
+     "reason": "Read-only delivery of one existing auxiliary proof for a range of committed votes. The handler reads the local finality archive. It cannot produce a proof, admit a transaction or decide consensus validity."
+    },
+    {
      "id": "validation_fee.policy.current_proof",
      "reason": "Inclusion proof of the current validation-fee policy in certified State; a read of State, not a proof admission."
     },

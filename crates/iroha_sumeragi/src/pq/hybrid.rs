@@ -3,10 +3,8 @@
 //! the epoch context before any peer-supplied certificate can use this verifier.
 
 mod paired_proposal;
-#[cfg(any(test, feature = "sim"))]
 mod signing;
 pub use paired_proposal::{HybridProposalAuthority, HybridProposalEvidence};
-#[cfg(any(test, feature = "sim"))]
 pub use signing::HybridSigner;
 
 use std::{cell::OnceCell, collections::BTreeMap};

@@ -1088,12 +1088,32 @@ mod tests {
         for route in [
             sumeragi::BRIDGE_FINALITY,
             sumeragi::BRIDGE_FINALITY_INTERVAL,
+            sumeragi::XMSS_PROOF,
             sumeragi::BRIDGE_FINALITY_ATTESTATION,
             sumeragi::BRIDGE_FINALITY_ATTESTATION_LATEST,
             sumeragi::BRIDGE_FINALITY_BUNDLE,
         ] {
             assert_eq!(route.feature_gate(), FeatureGate::Always);
         }
+    }
+    #[test]
+    fn xmss_archive_is_an_always_mounted_public_interval_read() {
+        let proof = sumeragi::XMSS_PROOF;
+        assert_eq!(proof.stable_route_id(), "sumeragi.xmss_proof.read");
+        assert_eq!(proof.path(), "/v1/sumeragi/xmss/{first}/{last}");
+        assert_eq!(proof.method(), HttpMethod::Get);
+        assert_eq!(proof.surface(), ApiSurface::Public);
+        assert_eq!(proof.effect(), RouteEffect::ReadOnly);
+        assert_eq!(proof.admission(), AdmissionPolicy::Public);
+        assert_eq!(proof.authentication(), AuthenticationPolicy::ToriiDefault);
+        assert_eq!(proof.projections(), RouteProjections::ALL);
+        let mounted = RouteCatalog::new(CATALOGED_ROUTES)
+            .project(CatalogProjection::Mounted, EnabledFeatures::none());
+        assert!(
+            mounted.windows(2).any(|pair| {
+                *pair[0] == sumeragi::BRIDGE_FINALITY_INTERVAL && *pair[1] == proof
+            })
+        );
     }
     #[test]
     fn latest_finality_attestation_shares_the_public_height_contract() {

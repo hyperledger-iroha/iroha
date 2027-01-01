@@ -17389,6 +17389,40 @@
         }
       },
       {
+        "path": "crates/iroha_data_model/src/sumeragi_finality/genesis/xmss.rs",
+        "reason": "The founding XMSS roster stores one 40-byte key for each of at most 31 validator seats. This fixed genesis layout follows committee geometry and grants no additional proof budget to transactions or blocks.",
+        "symbols": [
+          "WIDTH",
+          "MAX_SEATS"
+        ],
+        "exprs": {
+          "WIDTH": "40",
+          "MAX_SEATS": "31"
+        }
+      },
+      {
+        "path": "crates/iroha_core/src/sumeragi/finality/xmss/validator.rs",
+        "reason": "The local XMSS issuer reads one bounded custody record when opening a key. This size applies to the validator’s private file and does not govern ledger admission.",
+        "symbols": [
+          "RECORD_LIMIT"
+        ],
+        "exprs": {
+          "RECORD_LIMIT": "16 * 1024"
+        }
+      },
+      {
+        "path": "crates/iroha_core/src/sumeragi/finality/xmss.rs",
+        "reason": "An auxiliary FASTPQ-XMSS archive read spans at most 256 committed heights and returns at most 1 MiB of previously published bytes. The producer checks both limits against the receiver. These limits govern local proof delivery after finality and cannot change a committed result.",
+        "symbols": [
+          "MAX_PROOF_BYTES",
+          "MAX_BATCH"
+        ],
+        "exprs": {
+          "MAX_PROOF_BYTES": "1 << 20",
+          "MAX_BATCH": "256"
+        }
+      },
+      {
         "reason": "The validator's PQ signer stores one private signing record. The publisher bounds its provisioned transition plan and the incoming batch for one step. The collector limits canonical ML-DSA vote frames on encode and decode. These limits can refuse local signing or publication after native execution without changing transaction or block validity.",
         "files": [
           {
@@ -36963,6 +36997,42 @@
               "path": "crates/iroha_data_model/src/sumeragi_finality/pq.rs",
               "sites": {
                 "chain.len() <= 1024": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The signed genesis roster has at least four seats. Two hexadecimal digits encode each byte of the fixed-width key for each seat.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/sumeragi_finality/genesis/xmss.rs",
+              "sites": {
+                "(4..=MAX_SEATS).contains(&keys.len())": 1,
+                "raw.len() > 2 * WIDTH * MAX_SEATS": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Creation and restoration of the local XMSS issuer enforce the same supported tree depth.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/sumeragi/finality/xmss/validator.rs",
+              "sites": {
+                "(2..=32).contains(&record.depth)": 1,
+                "(2..=32).contains(&depth)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Archived XMSS witnesses start after genesis and end at the last supported height. MAX_BATCH separately limits the number of heights read.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/sumeragi/finality/xmss.rs",
+              "sites": {
+                "first >= 2": 1,
+                "last <= 1u64 << 31": 1
               }
             }
           ]

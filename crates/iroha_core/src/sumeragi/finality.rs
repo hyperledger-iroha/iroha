@@ -9,6 +9,7 @@ mod interval;
 mod interval_budget;
 pub mod pq;
 mod profile;
+pub mod xmss;
 pub use profile::native_finality_frame_budget_bytes;
 mod proof_destination;
 mod retained;

@@ -193,6 +193,12 @@ isi "iroha.set_parameter" / "Custom" where
     "crates/iroha_core/src/governance/parliament_anonymous/schedule/latency.rs::pub(crate) fn preserve_sccp_service(",
     "crates/iroha_core/src/governance/parliament_anonymous/schedule/latency.rs::fn check_continuity(",
     "crates/iroha_core/src/state/validator_committee.rs::pub(crate) fn voting_upgrade(",
+    "crates/iroha_data_model/src/block/header.rs::pub const fn is_genesis(",
+    "crates/iroha_data_model/src/sumeragi_finality/genesis/xmss.rs::pub const XMSS_PARAMETER_ID_V1:",
+    "crates/iroha_data_model/src/sumeragi_finality/genesis/xmss.rs::const WIDTH:",
+    "crates/iroha_data_model/src/sumeragi_finality/genesis/xmss.rs::const MAX_SEATS:",
+    "crates/iroha_data_model/src/sumeragi_finality/genesis/xmss.rs::fn validate(",
+    "crates/iroha_data_model/src/sumeragi_finality/genesis/xmss.rs::pub fn decode_xmss_parameter_v1(",
     "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::pub fn from_custom_parameter(",
     "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::fn validate(&self)",
     "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::pub fn validate_publication(",
@@ -203,7 +209,8 @@ isi "iroha.set_parameter" / "Custom" where
   effects := [setCustom_within]
   authority := [setCustom_authority]
   invariant := [custom_sound, setCustom_handshake, setCustom_npos, setCustom_reserved, setCustom_operator_once,
-    setCustom_fees_preserve_identity, setCustom_pq_genesis, setCustom_voting_order, setCustom_service,
+    setCustom_fees_preserve_identity, setCustom_xmss_genesis, setCustom_pq_genesis,
+    setCustom_voting_order, setCustom_service,
     setCustom_policy, setCustom_policies_readable, setCustom_staking_custody]
 
 end Iroha.Isi.Runtime.Parameters

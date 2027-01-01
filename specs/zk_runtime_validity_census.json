@@ -7769,6 +7769,7 @@
    "telemetry": {"class": "observability", "reason": "Metrics, tracing, profiling or operator alerts; no validation result depends on it."},
    "test-network-parliament-signers": {"class": "availability_gate", "entry": "feature.test_network_hooks", "cfg_sites": 2},
    "test-network-private-settlement-evidence": {"class": "availability_gate", "entry": "feature.test_network_hooks", "cfg_sites": 0},
+   "xmss-finality": {"class": "service_surface", "reason": "Enables local production of auxiliary XMSS proofs after finality. Archive reads and consensus validation remain available in every build."},
    "zk-ipa-native": {"class": "validity_gate", "entry": "feature.zk_halo2_family", "cfg_sites": 1},
    "zk-preverify": {"class": "validity_gate", "entry": "feature.zk_halo2_family", "cfg_sites": 20},
    "zk-proof-tags": {"class": "validity_gate", "entry": "feature.zk_halo2_family", "cfg_sites": 0},
@@ -7936,7 +7937,8 @@
    "telemetry": {"class": "observability", "reason": "Metrics, tracing, profiling or operator alerts; no validation result depends on it."},
    "test-network-disposable-broker": {"class": "availability_gate", "entry": "feature.test_network_hooks", "cfg_sites": 6},
    "test-network-parliament-signers": {"class": "availability_gate", "entry": "feature.test_network_hooks", "cfg_sites": 4},
-   "test-network-private-settlement-route-control": {"class": "availability_gate", "entry": "feature.test_network_hooks", "cfg_sites": 0}
+   "test-network-private-settlement-route-control": {"class": "availability_gate", "entry": "feature.test_network_hooks", "cfg_sites": 0},
+   "xmss-finality": {"class": "service_surface", "reason": "Forwards the optional auxiliary proof producer to iroha_core. The validator still applies the same committed rules."}
   },
   "ivm": {
    "beep": {"class": "observability", "reason": "Metrics, tracing, profiling or operator alerts; no validation result depends on it."},

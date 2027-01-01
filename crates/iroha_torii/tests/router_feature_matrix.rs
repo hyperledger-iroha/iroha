@@ -185,6 +185,40 @@ async fn router_builds_under_current_features() {
         StatusCode::NOT_FOUND,
         "the extensionless OpenAPI compatibility alias must remain absent"
     );
+    // The public archive is mounted even without telemetry. This chain only has genesis.
+    for (method, path, status) in [
+        ("GET", "/v1/sumeragi/xmss/1/2", StatusCode::BAD_REQUEST),
+        ("GET", "/v1/sumeragi/xmss/2/258", StatusCode::BAD_REQUEST),
+        ("GET", "/v1/sumeragi/xmss/2/257", StatusCode::NOT_FOUND),
+        (
+            "POST",
+            "/v1/sumeragi/xmss/2/2",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(Uri::from_static(path))
+                    .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                        [127, 0, 0, 1],
+                        12345,
+                    ))))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{method} {path}");
+        if status == StatusCode::NOT_FOUND {
+            assert_eq!(
+                response.headers()["x-iroha-reject-code"],
+                "xmss_proof_unavailable"
+            );
+        }
+    }
     // These operator reads are present regardless of telemetry features.
     let evidence_list = app
         .clone()

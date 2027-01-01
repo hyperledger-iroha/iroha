@@ -147466,6 +147466,174 @@
         "x-iroha-tool-effect": "operator"
       }
     },
+    "/v1/sumeragi/xmss/{first}/{last}": {
+      "get": {
+        "description": "Select an inclusive range of 1 to 256 committed heights with 2 <= first <= last <= 2147483648. The node returns a precomputed proof for this exact range. A read never starts proof generation. Clients must reconstruct the statement from authenticated finality data and verify the proof independently.",
+        "operationId": "sumeragiXmssProof",
+        "parameters": [
+          {
+            "description": "First block height, inclusive. Genesis has no proof.",
+            "in": "path",
+            "name": "first",
+            "required": true,
+            "schema": {
+              "format": "uint64",
+              "maximum": 2147483648,
+              "minimum": 2,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Last block height, inclusive. At most 255 greater than first.",
+            "in": "path",
+            "name": "last",
+            "required": true,
+            "schema": {
+              "format": "uint64",
+              "maximum": 2147483648,
+              "minimum": 2,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "format": "binary",
+                  "maxLength": 1048576,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The complete stored proof for the requested interval.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Responses must not be stored.",
+                "required": true,
+                "schema": {
+                  "const": "no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of ErrorEnvelope.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The height selectors do not form a valid interval of at most 256 commits."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of ErrorEnvelope.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The configured Torii API token policy rejected the request."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of ErrorEnvelope.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "No completed proof is available for this exact interval on the local node.",
+            "headers": {
+              "x-iroha-reject-code": {
+                "description": "The requested proof is unavailable.",
+                "schema": {
+                  "const": "xmss_proof_unavailable",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of ErrorEnvelope.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The node refused rate, query or proof egress admission."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              },
+              "application/x-norito": {
+                "schema": {
+                  "description": "Canonical Norito encoding of ErrorEnvelope.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The archive reader failed."
+          }
+        },
+        "security": [
+          {},
+          {
+            "IrohaApiToken": []
+          }
+        ],
+        "summary": "Read an archived FASTPQ-XMSS proof for an interval of committed votes.",
+        "tags": [
+          "Sumeragi"
+        ],
+        "x-iroha-route-auth": {
+          "admission": "public",
+          "authentication": "torii_default",
+          "schemaVersion": 1,
+          "stableRouteId": "sumeragi.xmss_proof.read"
+        },
+        "x-iroha-tool-effect": "read"
+      }
+    },
     "/v1/taikai/streams/{transaction}/fragments": {
       "get": {
         "description": "Return the signed evidence of published fragments in DA order as a canonical Norito `TaikaiFragmentPageV1`. The viewer must verify the publisher signature and every commitment. An empty page keeps the `next` position until the publisher adds a fragment.",

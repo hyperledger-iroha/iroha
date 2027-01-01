@@ -229,8 +229,8 @@ ROUTE_MACRO_DEFINITION_SHA256 = {
 }
 ROUTE_POLICY_DECLARATIONS_SHA256 = "a2218dcf585187b9204d7ae96730ad979c0534892bc549ab5d1966830fc39238"
 ROUTE_POLICY_NAMES = ('canonical_account_delete', 'canonical_account_get', 'canonical_account_proof_get', 'canonical_account_post', 'canonical_account_proof_post', 'canonical_signature_delete', 'canonical_signature_get', 'optional_canonical_signature_get', 'canonical_signature_post', 'canonical_signed_post', 'layered_canonical_account_post', 'layered_canonical_signature_get', 'layered_canonical_signature_post', 'layered_canonical_signed_post', 'layered_public_get', 'limited_canonical_account_get', 'limited_canonical_account_post', 'limited_canonical_signature_post', 'limited_optional_canonical_signature_post', 'limited_canonical_signed_post', 'limited_hardened_canonical_signature_get', 'limited_operator_get', 'limited_operator_post', 'limited_protocol_handshake_get', 'limited_protocol_handshake_post', 'limited_public_get', 'limited_unauthenticated_get', 'limited_public_post', 'limited_unauthenticated_post', 'private_root_owner_get', 'onboarding_get', 'onboarding_post', 'operator_credential_post', 'operator_delete', 'operator_get', 'operator_post', 'protocol_handshake_post', 'public_get', 'public_post', 'unauthenticated_any', 'unauthenticated_get')
-ROUTE_ROW_COUNT = 664
-ROUTE_TUPLE_SHA256 = "a795089a2eba2e6a667b317237ca47b32c35fb7ebb67f60156d173269c85df30"
+ROUTE_ROW_COUNT = 665
+ROUTE_TUPLE_SHA256 = "01942175a19dab19b052183e163be3fbfbadadab03bcf5e90f9447358edfd011"
 SUBSCRIPTION_QUERY_MOUNTS = (
     ("mount_subscription_plans_query", "SUBSCRIPTIONS_PLANS_QUERY_POST", "handler_subscription_plans_query"),
     ("mount_subscriptions_query", "SUBSCRIPTIONS_QUERY_POST", "handler_subscriptions_query"),
@@ -1166,6 +1166,13 @@ class ToriiWrapperMacroInventoryTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.source = SOURCE_PATH.read_text(encoding="utf-8")
         validate_source(cls.source)
+
+    def test_xmss_proof_is_a_public_read(self) -> None:
+        descriptor = "route_catalog::sumeragi::XMSS_PROOF"
+        rows = [row for row in _route_table_rows(self.source) if row[2] == descriptor]
+        self.assertEqual(rows, [
+            ("always", "GET", descriptor, "xmss_finality::proof", "none", "public"),
+        ])
 
     def test_sccp_token_registration_is_a_public_read(self) -> None:
         descriptor = "route_catalog::sccp::TOKEN"

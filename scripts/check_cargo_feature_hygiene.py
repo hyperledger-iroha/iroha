@@ -518,6 +518,7 @@ EXPLICIT_OPT_IN_FEATURES: dict[str, tuple[str, ...]] = {
  "state-commitment-prototypes",
  "test-network-parliament-signers",
  "test-network-private-settlement-evidence",
+ "xmss-finality",
  "zk-proof-tags",
  "zk-tests"),
     "iroha_core_zk": (
@@ -550,7 +551,8 @@ EXPLICIT_OPT_IN_FEATURES: dict[str, tuple[str, ...]] = {
  "telegram-alerts",
  "test-network-disposable-broker",
  "test-network-parliament-signers",
- "test-network-private-settlement-route-control"),
+ "test-network-private-settlement-route-control",
+ "xmss-finality"),
     "iroha_cli_lib": ("cli_integration_harness",),
     "iroha": (
         "kaigi-soranet",
@@ -671,6 +673,7 @@ EXISTING_OPT_IN_TO_OPT_IN_FORWARDS: tuple[tuple[str, str, str], ...] = (
     ("irohad_lib", "telegram-alerts", "iroha_telemetry/telegram"),
     ("irohad_lib", "test-network-parliament-signers", "iroha_core/test-network-parliament-signers"),
     ("irohad_lib", "test-network-private-settlement-route-control", "iroha_torii/test-network-private-settlement-route-control"),
+    ("irohad_lib", "xmss-finality", "iroha_core/xmss-finality"),
 )
 
 # Recorded when the rule was introduced; each forwards from a feature outside

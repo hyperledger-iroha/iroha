@@ -101,30 +101,54 @@ fn real_proof_binds_ordered_commits_and_roster() {
     assert!(!batch.verify(&proof));
 }
 
-/// Offline cross-implementation test. The only secret keys here are disposable
-/// deterministic test data, generated separately for each distinct corpus.
+// A private, disposable test corpus seed is generated before signing genesis.
+// Never use one run's seed for two different histories.
+#[cfg(feature = "prover")]
+fn poll_keys() -> Vec<lean_xmss::LeanXmssExpandedSecretKey> {
+    let run = std::env::var("XMSS_TEST_RUN").expect("missing test corpus seed");
+    assert!(run.len() == 64 && run.bytes().all(|b| b.is_ascii_hexdigit()));
+    (0..4)
+        .map(|seat| {
+            let mut seed = [0; 32];
+            primitives::hash::shake256(&[b"public-poll-test/", &[seat], run.as_bytes()], &mut seed);
+            lean_xmss::LeanXmssExpandedSecretKey::pruned(&seed, 4).unwrap()
+        })
+        .collect()
+}
+
+#[cfg(feature = "prover")]
+#[test]
+#[ignore = "requires a private poll fixture directory"]
+fn register_export() {
+    parallel::set_num_threads(1);
+    let dir = std::path::PathBuf::from(std::env::var_os("XMSS_TEST_OUTPUT").unwrap());
+    let keys: Vec<_> = poll_keys()
+        .iter()
+        .map(|sk| sk.public_key().to_bytes())
+        .collect();
+    std::fs::write(dir.join("poll-keys.bin"), keys.as_flattened()).unwrap();
+}
+
 #[cfg(feature = "prover")]
 #[test]
 #[ignore = "requires a native poll fixture export"]
 fn replay_export() {
-    use lean_xmss::{LeanXmssExpandedSecretKey as Secret, sign};
+    use lean_xmss::sign;
     let path = std::env::var_os("XMSS_TEST_COMMITS").expect("missing poll fixture");
     let dir = std::path::PathBuf::from(std::env::var_os("XMSS_TEST_OUTPUT").unwrap());
     let data = std::fs::read(path).unwrap();
     let (rows, tail) = data.as_chunks::<{ COMMIT_BYTES + 5 }>();
     assert!(tail.is_empty() && rows.len() == 4);
     parallel::set_num_threads(1);
-    let private: Vec<_> = (0..4)
-        .map(|seat| {
-            let mut seed = [0; 32];
-            primitives::hash::shake256(&[b"public-poll-test/", &[seat], &data], &mut seed);
-            Secret::pruned(&seed, 4).unwrap()
-        })
-        .collect();
+    let private = poll_keys();
     let keys: Vec<_> = private
         .iter()
         .map(|sk| sk.public_key().to_bytes())
         .collect();
+    assert_eq!(
+        std::fs::read(dir.join("poll-keys.bin")).unwrap(),
+        keys.as_flattened()
+    );
     let mut b = Batch::new(&keys).unwrap();
     for row in rows {
         assert_eq!(row[0], 4);
@@ -140,6 +164,5 @@ fn replay_export() {
         .collect();
     let proof = b.prove(&sigs).unwrap();
     assert!(b.verify(&proof));
-    std::fs::write(dir.join("poll-keys.bin"), keys.as_flattened()).unwrap();
     std::fs::write(dir.join("poll-proof.bin"), proof).unwrap();
 }
