@@ -57,6 +57,11 @@ pub(super) struct OtherDomains {
 pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     OtherDomains {
         usage: Use::Name,
+        reason: "Local directory names for the XMSS issuer, published proof archive and collected validator shares.",
+        literals: &[r"xmss-issuer-v1", r"xmss-public-v1", r"xmss-shares-v1"],
+    },
+    OtherDomains {
+        usage: Use::Name,
         reason: "Native application poll storage prefix for one board and its public ballot records.",
         literals: &[r"sc/application_poll_v1/"],
     },

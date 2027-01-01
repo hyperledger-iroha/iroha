@@ -257,6 +257,7 @@
             "crates/iroha_core/src/fastpq/axt_issuance.rs",
             "crates/iroha_core/src/fastpq/axt_issuance/tests.rs",
             "crates/iroha_core/src/fastpq/lane.rs",
+            "crates/iroha_core/src/fastpq/lane/durable.rs",
             "crates/iroha_core/src/fastpq/lane/producer.rs",
             "crates/iroha_core/src/fastpq/lane/source.rs",
             "crates/iroha_core/src/fastpq/mod.rs",

@@ -55,7 +55,7 @@ structure RegistryCall where
 
 def RegistryCall.model (r : RegistryCall) : Name :=
   match r.kind, r.value with
-  | .account, some _ => ``Retail.exec | .account, none => ``Account.remove
+  | .account, some _ => ``Poll.exec | .account, none => ``Account.remove
   | .trigger, some _ => ``Trigger.Set.run | .trigger, none => ``Trigger.Remove.run
   | .domain, some _ => ``Objects.SetDomain.run | .domain, none => ``Objects.RemoveDomain.run
   | .definition, some _ => ``Objects.SetAssetDefinition.run
