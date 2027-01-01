@@ -11,7 +11,7 @@ use crate::query::projection_checkpoint::{
     QUERY_PROJECTION_CHECKPOINT_MAX_SHARDS,
     QUERY_PROJECTION_CHECKPOINT_MAX_TOTAL_ASSET_DEFINITION_ID_BYTES, QueryProjectionCheckpoint,
 };
-use norito::{DecodeLimits, decode_from_bytes_with_limits, to_bytes};
+use norito::{DecodeLimits, decode_from_bytes_with_limits};
 use std::{
     fs,
     io::Write,
@@ -380,7 +380,8 @@ impl QueryProjectionCheckpointJournal {
             version: Self::JOURNAL_VERSION,
             checkpoint: self.checkpoint.clone(),
         };
-        let bytes = to_bytes(&payload).map_err(QueryProjectionCheckpointJournalError::Encode)?;
+        let bytes = norito::encode_canonical(&payload)
+            .map_err(QueryProjectionCheckpointJournalError::Encode)?;
         if bytes.len() > QUERY_PROJECTION_CHECKPOINT_JOURNAL_MAX_BYTES {
             return Err(QueryProjectionCheckpointJournalError::ResourceLimit {
                 path: self.path.clone(),
@@ -504,6 +505,7 @@ mod tests {
         block::BlockHeader,
         da::types::{BlobDigest, StorageTicketId},
     };
+    use norito::to_bytes;
     fn sample_hash(byte: u8) -> HashOf<BlockHeader> {
         HashOf::from_untyped_unchecked(Hash::new([byte; Hash::LENGTH]))
     }
@@ -560,6 +562,31 @@ mod tests {
             norito::encode_canonical(&persisted).expect("declared journal owner frame")
         );
         let loaded = QueryProjectionCheckpointJournal::load(path).expect("reload journal");
+        assert_eq!(loaded.snapshot(), journal.snapshot());
+    }
+    #[test]
+    fn projection_checkpoint_journal_ignores_ambient_layout() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = QueryProjectionCheckpointJournal::journal_path(dir.path());
+        let mut journal = QueryProjectionCheckpointJournal::new(path.clone());
+        journal.set_latest(Some(sample_checkpoint()));
+        let persisted = PersistedQueryProjectionCheckpoint {
+            version: QueryProjectionCheckpointJournal::JOURNAL_VERSION,
+            checkpoint: journal.snapshot(),
+        };
+        let canonical = norito::encode_canonical(&persisted).expect("canonical checkpoint");
+        let alternate_flags =
+            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
+        {
+            let _ambient = norito::core::DecodeFlagsGuard::enter(alternate_flags);
+            assert_ne!(
+                to_bytes(&persisted).expect("alternate checkpoint"),
+                canonical
+            );
+            journal.persist().expect("persist checkpoint");
+        }
+        assert_eq!(fs::read(&path).expect("persisted checkpoint"), canonical);
+        let loaded = QueryProjectionCheckpointJournal::load(path).expect("reload checkpoint");
         assert_eq!(loaded.snapshot(), journal.snapshot());
     }
     #[test]

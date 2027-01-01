@@ -129,6 +129,11 @@ fn bench_adaptive_encode(c: &mut Criterion) {
     let mut group = c.benchmark_group("adaptive_u64_str_bool");
     let n = 1024;
     group.throughput(criterion::Throughput::Elements(n as u64));
+    let shared = "x".repeat(8192);
+    let repeated = vec![(7, shared.as_str(), true); n];
+    group.bench_function("repeated_borrowed_name", |b| {
+        b.iter(|| ncb::encode_ncb_u64_str_bool(std::hint::black_box(&repeated)))
+    });
     for (case, wide_ids) in [
         ("short_status", true),
         ("half_distinct", true),
@@ -211,6 +216,43 @@ fn bench_four_column_byte_rows(c: &mut Criterion) {
         group.bench_function(BenchmarkId::new("ncb", case), |b| {
             b.iter(|| ncb::encode_ncb_u64_bytes_u32_bool(black_box(&rows)))
         });
+    }
+    group.finish();
+}
+
+#[cfg(feature = "bench-internal")]
+fn bench_integer_rows(c: &mut Criterion) {
+    use std::hint::black_box;
+
+    let mut group = c.benchmark_group("integer_rows");
+    for n in [64usize, 4096, 65536] {
+        group.throughput(criterion::Throughput::Elements(n as u64));
+        for (case, step) in [("short", 1u32), ("wide", 3000)] {
+            let rows: Vec<_> = (0..n as u32)
+                .map(|i| (u64::from(i) * u64::from(step), i * step, i % 3 == 0))
+                .collect();
+            if step == 1 {
+                let body = norito::aos::encode_rows_u64_u32_bool(&rows);
+                group.bench_function(BenchmarkId::new("aos", n), |b| {
+                    b.iter(|| norito::aos::decode_rows_u64_u32_bool(black_box(&body)).unwrap())
+                });
+            }
+            for (layout, ids, values) in [
+                ("fixed", false, false),
+                ("ids", true, false),
+                ("values", false, true),
+                ("both", true, true),
+            ] {
+                if step != 1 && !ids && !values {
+                    continue;
+                }
+                let mut tagged = vec![ncb::ADAPTIVE_TAG_NCB];
+                tagged.extend(ncb::encode_ncb_u64_u32_bool(&rows, ids, values));
+                group.bench_function(BenchmarkId::new(format!("{case}_{layout}"), n), |b| {
+                    b.iter(|| ncb::decode_rows_u64_u32_bool_adaptive(black_box(&tagged)).unwrap())
+                });
+            }
+        }
     }
     group.finish();
 }
@@ -475,6 +517,7 @@ criterion_group!(
     benches,
     bench_encode,
     bench_decode,
+    bench_integer_rows,
     bench_adaptive_encode,
     bench_aos_string_rows,
     bench_four_column_byte_rows

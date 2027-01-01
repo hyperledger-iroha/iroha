@@ -154,6 +154,7 @@ def submit(
     signed_transaction: Any = SIGNED_TRANSACTION,
     headers: Any = None,
     timeout: Any = transaction_submission.TRANSACTION_SUBMISSION_TIMEOUT_SECONDS_V1,
+    **options: Any,
 ) -> Any:
     return transaction_submission.submit_transaction_once_v1(
         session=session,
@@ -164,6 +165,7 @@ def submit(
         verify_receipt=callbacks.verify,
         headers=headers,
         timeout=timeout,
+        **options,
     )
 
 
@@ -398,6 +400,29 @@ def test_cleartext_loopback_forbids_explicit_proxy_before_authentication() -> No
     assert transport.calls == []
 
 
+@pytest.mark.parametrize("source", ["request", "session"])
+def test_cleartext_loopback_token_needs_the_local_option(source: str) -> None:
+    session, transport = stock_submission(Response())
+    callbacks = NativeCallbacks()
+    headers = {"Authorization": "Bearer secret"} if source == "request" else None
+    if source == "session":
+        session.headers["X-API-Token"] = "secret"
+
+    with pytest.raises(ValueError, match="refuses to send credentials over http"):
+        submit(session, callbacks, base_url="http://127.0.0.1:8080", headers=headers)
+    assert callbacks.authenticate_calls == []
+    assert transport.calls == []
+
+    submit(
+        session,
+        callbacks,
+        base_url="http://127.0.0.1:8080",
+        headers=headers,
+        allow_local_http=True,
+    )
+    assert len(transport.calls) == 1
+
+
 def test_explicit_auth_and_session_defaults_are_preserved_with_tuple_timeout() -> None:
     session, transport = stock_submission(Response())
     callbacks = NativeCallbacks()
@@ -437,6 +462,7 @@ def test_explicit_auth_and_session_defaults_are_preserved_with_tuple_timeout() -
         (400, "PRTRY:SCCP_EVIDENCE_REJECTED"),
         (400, "PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION"),
         (400, "PRTRY:PROVED_EXECUTION_UNAVAILABLE"),
+        (400, "PRTRY:ADDRESS_BOUND_EXECUTION_REQUIRED"),
         (400, "PRTRY:RUNTIME_REJECTED"),
         (400, None),
         (403, "PRTRY:UNREGISTERED_AUTHORITY"),

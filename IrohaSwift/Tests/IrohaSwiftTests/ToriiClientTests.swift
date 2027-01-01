@@ -714,14 +714,14 @@ final class ToriiClientTests: XCTestCase {
     ) throws -> String {
         let keypair = try Keypair(privateKeyBytes: Data(repeating: 1, count: 32))
         let address = try AccountAddress.fromAccount(publicKey: keypair.publicKey, algorithm: "ed25519")
-        let i105 = try address.toI105(networkPrefix: chainDiscriminant)
+        let i105 = address.toI105(networkPrefix: chainDiscriminant)
         return i105
     }
 
     private func noncanonicalOwnerLiteral(domain: String = "wonderland") throws -> String {
         let keypair = try Keypair(privateKeyBytes: Data(repeating: 2, count: 32))
         let address = try AccountAddress.fromAccount(publicKey: keypair.publicKey, algorithm: "ed25519")
-        let canonicalHex = try address.canonicalHex()
+        let canonicalHex = address.canonicalHex()
         return canonicalHex
     }
 
@@ -8195,7 +8195,7 @@ final class ToriiClientTests: XCTestCase {
     func testCanonicalMintDestinationStaysCanonical() throws {
         let publicKey = try validEd25519PublicKey(seed: 0x44)
         let address = try AccountAddress.fromAccount(publicKey: publicKey, algorithm: "ed25519")
-        let accountId = try address.toI105(networkPrefix: 0x02F1)
+        let accountId = address.toI105(networkPrefix: 0x02F1)
         let literal = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#\(accountId)"
         XCTAssertEqual(try CanonicalNorito.canonicalAssetIdLiteral(literal), literal)
         XCTAssertEqual(CanonicalNorito.assetDefinitionIdFromLiteral(literal), "62Fk4FPcMuLvW5QjDGNF2a4jAmjM")
@@ -8215,7 +8215,7 @@ final class ToriiClientTests: XCTestCase {
     func testDecodeAccountIdReadsNoritoStringField() throws {
         let publicKey = try validEd25519PublicKey(seed: 0x33)
         let address = try AccountAddress.fromAccount(publicKey: publicKey, algorithm: "ed25519")
-        let accountId = try address.toI105(networkPrefix: 0x02F1)
+        let accountId = address.toI105(networkPrefix: 0x02F1)
         let encodedLength = withUnsafeBytes(of: UInt64(accountId.utf8.count).littleEndian) { Data($0) }
         let encoded = encodedLength + Data(accountId.utf8)
         XCTAssertEqual(try CanonicalNorito.decodeAccountId(encoded), accountId)
@@ -9546,6 +9546,27 @@ final class ToriiClientTests: XCTestCase {
     }
 
     @available(iOS 15.0, macOS 12.0, *)
+    func testGetSubscriptionIsSignedOnlyWithCanonicalAuth() async throws {
+        var accounts: [String?] = []
+        StubURLProtocol.handler = { request in
+            let account = request.value(forHTTPHeaderField: "X-Iroha-Account")
+            XCTAssertEqual(account == nil, request.value(forHTTPHeaderField: "X-Iroha-Signature") == nil)
+            accounts.append(account)
+            let response = HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: [:])!
+            return (response, Data())
+        }
+        let anonymous = makeClient(includeCanonicalReadAuth: false)
+        _ = try await anonymous.getSubscription(subscriptionId: "sub-1$subscriptions")
+        _ = try await anonymous.getSubscription(subscriptionId: "sub-1$subscriptions",
+                                                canonicalAuth: canonicalReadAuth)
+        _ = try await makeClient().getSubscription(subscriptionId: "sub-1$subscriptions")
+        XCTAssertEqual(accounts.count, 3)
+        XCTAssertNil(accounts[0])
+        XCTAssertNotNil(accounts[1])
+        XCTAssertEqual(accounts[1], accounts[2])
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
     func testGetSubscriptionReturnsNilFor404() async throws {
         StubURLProtocol.handler = { request in
             XCTAssertEqual(request.url?.path, "/v1/subscriptions/sub-404$subscriptions")
@@ -9699,6 +9720,43 @@ final class ToriiClientTests: XCTestCase {
         XCTAssertEqual(policy.pendingTransition?.effectiveHeight, 2048)
         XCTAssertEqual(policy.pendingTransition?.conversionWindow, 200)
         XCTAssertEqual(policy.pendingTransition?.windowOpenHeight, 1848)
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testGetConfidentialAssetPolicyIsSignedOnlyWithCanonicalAuth() async throws {
+        let assetDefinitionId = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM"
+        let payload = """
+        {
+          "asset":"\(assetDefinitionId)",
+          "block_height":42,
+          "current_mode":"TransparentOnly",
+          "effective_mode":"TransparentOnly",
+          "vk_set_hash":null,
+          "poseidon_params_id":null,
+          "pedersen_params_id":null,
+          "pending_transition":null
+        }
+        """.data(using: .utf8)!
+        var accounts: [String?] = []
+        StubURLProtocol.handler = { request in
+            let account = request.value(forHTTPHeaderField: "X-Iroha-Account")
+            XCTAssertEqual(account == nil, request.value(forHTTPHeaderField: "X-Iroha-Signature") == nil)
+            accounts.append(account)
+            let response = HTTPURLResponse(url: request.url!,
+                                           statusCode: 200,
+                                           httpVersion: nil,
+                                           headerFields: ["Content-Type": "application/json"])!
+            return (response, payload)
+        }
+        let anonymous = makeClient(includeCanonicalReadAuth: false)
+        _ = try await anonymous.getConfidentialAssetPolicy(assetDefinitionId: assetDefinitionId)
+        _ = try await anonymous.getConfidentialAssetPolicy(assetDefinitionId: assetDefinitionId,
+                                                           canonicalAuth: canonicalReadAuth)
+        _ = try await makeClient().getConfidentialAssetPolicy(assetDefinitionId: assetDefinitionId)
+        XCTAssertEqual(accounts.count, 3)
+        XCTAssertNil(accounts[0])
+        XCTAssertNotNil(accounts[1])
+        XCTAssertEqual(accounts[1], accounts[2])
     }
 
     func testGetConfidentialAssetPolicyCompletion() {

@@ -32,58 +32,11 @@ def test_repository_feature_hygiene() -> None:
     assert FEATURE_HYGIENE.check_repository(ROOT) == []
 
 
-def test_offline_adoption_tools_are_classified_and_have_no_default_features() -> None:
-    package = "iroha_adoption_import"
-    owner = _guarded_document(package)
-    features = FEATURE_HYGIENE.cargo_visible_features(owner)
-    assert not FEATURE_HYGIENE.local_default_feature_closure(features)
-    assert FEATURE_HYGIENE.EXPLICIT_OPT_IN_FEATURES.get(package) == (
-        "adoption-tools", "cut-run", "native-successor", "seat-sign",
-    )
-    assert FEATURE_HYGIENE.CONTEXTUAL_SHIPPING_FEATURES[package] == ()
-    assert FEATURE_HYGIENE.EXPECTED_FEATURES[package] == features
-    assert _guarded_errors(package, owner) == []
-    owner["features"]["default"] = ["cut-run"]
-    assert any(
-        "explicit opt-in feature `cut-run` is reachable from `default`" in error
-        for error in _guarded_errors(package, owner)
-    )
-
-
-@pytest.mark.parametrize("feature", ("adoption-tools", "native-successor", "seat-sign"))
-def test_cut_cannot_be_selected_through_another_adoption_tool(feature: str) -> None:
-    package = "iroha_adoption_import"
-    owner = _guarded_document(package)
-    owner["features"][feature].append("cut-run")
-    assert any(
-        f"feature `{feature}` must be" in error for error in _guarded_errors(package, owner)
-    )
-
-
-def test_taira_cut_is_only_forwarded_by_the_non_default_offline_tool() -> None:
-    core = _guarded_document("iroha_core")
-    assert "taira-cut" in FEATURE_HYGIENE.EXPLICIT_OPT_IN_FEATURES["iroha_core"]
-    assert core["features"]["taira-cut"] == []
-    owner = _guarded_document("iroha_adoption_import")
-    assert not owner["package"]["publish"]
-    assert "iroha_core/taira-cut" in owner["features"]["cut-run"]
-    assert [
-        (package, feature)
-        for package, feature, target in FEATURE_HYGIENE.EXISTING_OPT_IN_TO_OPT_IN_FORWARDS
-        if target == "iroha_core/taira-cut"
-    ] == [("iroha_adoption_import", "cut-run")]
-    core["features"]["default"].append("taira-cut")
-    assert any(
-        "explicit opt-in feature `taira-cut` is reachable from `default`" in error
-        for error in _guarded_errors("iroha_core", core)
-    )
-
-
 def test_core_test_library_owns_model_fixtures_only_through_its_test_opt_in() -> None:
     core = _guarded_document("iroha_core")
     features = FEATURE_HYGIENE.cargo_visible_features(core)
     closure = FEATURE_HYGIENE.local_default_feature_closure(features)
-    assert closure.isdisjoint({"iroha-core-tests", "taira-cut"})
+    assert "iroha-core-tests" not in closure
     assert "test-fixtures" not in core["dependencies"]["iroha_data_model"]["features"]
     assert "test-fixtures" in core["dev-dependencies"]["iroha_data_model"]["features"]
     assert [
@@ -181,25 +134,10 @@ def test_model_base_scratch_allocation_probe_is_test_only() -> None:
     assert manifest["dev-dependencies"]["iroha_allocation"]["workspace"] is True
 
 
-def test_claim_services_use_base_codec_without_production_key_generation() -> None:
-    for package in ("iroha_adoption_import", "iroha_claim_issuer"):
-        codec = _guarded_document(package)["dependencies"]["norito"]
-        assert codec["default-features"] is False
-        assert codec["features"] == ["base-codec"]
-    manifest = _guarded_document("iroha_adoption_import")
-    assert "norito" not in manifest["dev-dependencies"]
-    assert "rand" not in manifest["dependencies"]["iroha_crypto"].get("features", [])
-    assert "iroha_crypto" not in manifest["dev-dependencies"]
-
-
-def test_adoption_tools_only_link_core_for_the_native_successor() -> None:
-    manifest = _guarded_document("iroha_adoption_import")
-    assert manifest["features"]["adoption-tools"] == []
-    for package in ("iroha_core", "iroha_core_privacy"):
-        dependency = manifest["dependencies"][package]
-        assert dependency["optional"] is True
-        assert dependency.get("default-features") is False
-        assert f"dep:{package}" in manifest["features"]["native-successor"]
+def test_claim_issuer_uses_the_base_codec() -> None:
+    codec = _guarded_document("iroha_claim_issuer")["dependencies"]["norito"]
+    assert codec["default-features"] is False
+    assert codec["features"] == ["base-codec"]
 
 
 def _guarded_errors(package: str, document: dict) -> list[str]:

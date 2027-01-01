@@ -596,7 +596,7 @@ final class MusubiInstructionsV1Tests: XCTestCase {
                 algorithm: "ed25519"
             )
         }.sorted { $0.idBytes < $1.idBytes }
-        let owners = try ids.map { try $0.toI105(networkPrefix: 753) }
+        let owners = ids.map { $0.toI105(networkPrefix: 753) }
 
         let sorted = try RecoverMusubiPackageV1(
             decision: decision,

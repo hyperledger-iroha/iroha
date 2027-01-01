@@ -6806,7 +6806,7 @@ pub struct ProofApi {
     pub burst: Option<NonZeroU32>,
     /// Maximum accepted proof request payload size.
     pub max_body_bytes: Bytes,
-    /// Maximum proof-bearing request bodies buffered concurrently before handler admission.
+    /// Maximum authenticated proof-bearing requests in work at once.
     pub body_max_inflight: NonZeroUsize,
     /// Absolute deadline for reading one admitted proof-bearing request body.
     pub body_read_timeout: Duration,
@@ -7983,7 +7983,7 @@ impl_default!(TransactionIngress => {
 /// stamp and proof decide whether the queue keeps it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AnonymousBallotIngress {
-    /// Maximum number of concurrent ingress jobs (body read, decode, admission, proof).
+    /// Maximum number of concurrent ingress jobs (decode, admission, proof).
     pub max_concurrent_compute_jobs: NonZeroUsize,
     /// Largest accepted submission body in bytes.
     pub max_body_bytes: NonZeroUsize,

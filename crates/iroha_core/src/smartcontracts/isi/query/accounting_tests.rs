@@ -24,6 +24,45 @@ fn domains() -> Vec<Domain> {
 }
 
 #[test]
+fn query_charges_match_canonical_rows_and_responses_inside_another_layout() {
+    use norito::core::{DecodeFlagsGuard, default_encode_flags, header_flags};
+
+    let row = domains().remove(0);
+    let bare = norito::codec::Encode::encode(&row);
+    let response = QueryResponse::Singular(SingularQueryOutputBox::Domain(row.clone()));
+    let frame = norito::encode_canonical(&response).unwrap();
+    let bare_len = u64::try_from(bare.len()).unwrap();
+    let frame_len = u64::try_from(frame.len()).unwrap();
+
+    let _ambient = DecodeFlagsGuard::enter(default_encode_flags() ^ header_flags::COMPACT_LEN);
+    let alternate = norito::to_bytes(&response).unwrap();
+    assert_ne!(alternate.len(), frame.len());
+    assert_eq!(bounded_bare_encoded_len(&row, bare_len), Ok(bare_len));
+    assert_eq!(
+        bounded_framed_encoded_len(&response, frame_len),
+        Ok(frame_len)
+    );
+    assert_eq!(
+        bounded_bare_encoded_len(&row, bare_len - 1),
+        Err(Error::GasBudgetExceeded)
+    );
+    assert_eq!(
+        bounded_framed_encoded_len(&response, frame_len - 1),
+        Err(Error::GasBudgetExceeded)
+    );
+    let mut stats = QueryExecutionStats::default();
+    let budget = Some(QueryExecutionBudget::from_weighted_limit(
+        bare_len + frame_len,
+        0,
+        1,
+    ));
+    stats.record_item(&row, budget).unwrap();
+    stats.record_response(&response, budget).unwrap();
+    assert_eq!(stats.processed_bytes(), bare_len + frame_len);
+    assert_eq!(norito::to_bytes(&response).unwrap(), alternate);
+}
+
+#[test]
 fn sorted_paths_charge_each_source_once_and_retain_exact_key_byte_costs() {
     let values = domains();
     let key: Name = "rank".parse().unwrap();
@@ -112,6 +151,122 @@ fn bounded_offset_charges_skipped_rows_and_the_probe_once() {
         run(exact_units - 1),
         Err(Error::GasBudgetExceeded)
     ));
+}
+
+#[test]
+fn bounded_sort_omits_counts_on_every_page_and_preserves_has_more() {
+    use crate::query::store::LiveQueryStore;
+
+    let limits = QueryLimits::new(2).with_count_mode(QueryCountMode::Bounded);
+    // Exercise the heap, the materialized fallback and a single-page limit.
+    for (offset, limit, more) in [
+        (1, 3, true),
+        (STREAMING_SORTED_PREFIX_LIMIT, 3, true),
+        (1, 2, false),
+    ] {
+        let mut rows = domains();
+        rows.resize(offset + 3, rows[0].clone());
+        let params = QueryParams {
+            pagination: Pagination::new(NonZeroU64::new(limit), offset as u64),
+            fetch_size: FetchSize::new(NonZeroU64::new(2)),
+            sorting: Sorting::by_metadata_key("rank".parse().unwrap()),
+        };
+        let selector = SelectorTuple::<Domain>::default();
+        let (page, stats) = apply_query_postprocessing_ephemeral_with_budget(
+            rows.clone().into_iter(),
+            selector.clone(),
+            &params,
+            limits,
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats.processed_items(), rows.len() as u64);
+        assert_eq!(page.remaining_items, None);
+        assert_eq!(page.has_more, more);
+        assert!(page.continue_cursor.is_none());
+
+        let store = LiveQueryStore::start_test();
+        let first = handle_iter_start_stored(
+            rows.into_iter(),
+            selector,
+            &params,
+            limits,
+            &store,
+            &ALICE_ID,
+            None,
+        )
+        .unwrap();
+        assert_eq!(first.batch, page.batch);
+        assert_eq!(first.remaining_items, None);
+        assert_eq!(first.has_more, more);
+        assert_eq!(first.continue_cursor.is_some(), more);
+        if let Some(cursor) = first.continue_cursor {
+            let last = store.handle_iter_continue(cursor, &ALICE_ID).unwrap();
+            assert_eq!(last.batch.len(), 1);
+            assert_eq!(last.remaining_items, None);
+            assert!(!last.has_more);
+            assert!(last.continue_cursor.is_none());
+        }
+    }
+}
+
+#[test]
+fn sorted_window_preserves_count_mode_across_the_deferred_page() {
+    use crate::query::store::LiveQueryStore;
+
+    let params = QueryParams {
+        pagination: Pagination::new(NonZeroU64::new(3), 1),
+        fetch_size: FetchSize::new(NonZeroU64::new(2)),
+        sorting: Sorting::by_metadata_key("rank".parse().unwrap()),
+    };
+    for (mode, first_count, last_count) in [
+        (QueryCountMode::Exact, Some(1), Some(0)),
+        (QueryCountMode::Bounded, None, None),
+    ] {
+        let prepared = prepare_ordinary_stored_sorted_start(
+            domains().into_iter(),
+            SelectorTuple::<Domain>::default(),
+            &params,
+            QueryLimits::new(2).with_count_mode(mode),
+        )
+        .unwrap();
+        let store = LiveQueryStore::start_test();
+        let first = store
+            .handle_iter_start_prepared(prepared, &ALICE_ID, None)
+            .unwrap();
+        assert_eq!(first.remaining_items, first_count);
+        assert!(first.has_more);
+        let last = store
+            .handle_iter_continue(first.continue_cursor.unwrap(), &ALICE_ID)
+            .unwrap();
+        assert_eq!(last.remaining_items, last_count);
+        assert!(!last.has_more);
+    }
+}
+
+#[test]
+fn exact_unsorted_offset_preserves_preflight_work() {
+    let initial = QueryExecutionStats {
+        processed_items: 5,
+        processed_bytes: 13,
+    };
+    let params = QueryParams {
+        pagination: Pagination::new(NonZeroU64::new(2), 1),
+        fetch_size: FetchSize::new(NonZeroU64::new(1)),
+        ..QueryParams::default()
+    };
+    let (page, stats) = apply_query_postprocessing_ephemeral_with_budget_from_stats(
+        domains().into_iter(),
+        SelectorTuple::<Domain>::default(),
+        &params,
+        QueryLimits::new(1),
+        None,
+        initial,
+    )
+    .unwrap();
+    assert_eq!(page.remaining_items, Some(1));
+    assert_eq!(stats.processed_items(), 8);
+    assert_eq!(stats.processed_bytes(), 13);
 }
 
 #[test]

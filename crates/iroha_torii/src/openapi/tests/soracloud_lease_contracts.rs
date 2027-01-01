@@ -438,6 +438,7 @@ fn soracloud_status_schemas_match_the_serialized_types() {
             "services",
             "service_errors",
             "recent_audit_events",
+            "sensitive_fields_hidden",
         ],
         &[],
     );

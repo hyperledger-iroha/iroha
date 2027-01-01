@@ -62,6 +62,19 @@ impl ProducerBudget {
         self.owner_limit_refused
             .load(std::sync::atomic::Ordering::Relaxed)
     }
+    /// Refuse all further source, output and graph backing, and count the bytes that a finished
+    /// response still needs: its live backing and the whole response-control corridor, from
+    /// which its last frames allocate their wrappers.
+    pub(crate) fn close_production(&self) -> usize {
+        let backing = [&self.cold_frames, &self.finality_graphs]
+            .into_iter()
+            .map(|budget| {
+                budget.set_limit_bytes(0);
+                budget.reserved_bytes()
+            })
+            .fold(0_usize, usize::saturating_add);
+        backing.saturating_add(self.envelope.candidate_encoded_bytes)
+    }
     /// Derive corridors from an already admitted envelope, never a configured or response cap.
     pub(crate) fn from_admitted(
         envelope: QueryFanoutMemoryEnvelope,
@@ -413,7 +426,7 @@ impl HistoryProducerOwner {
     /// Wait in the query admission queue for one fresh owner of a live stream's block read.
     ///
     /// A stream is polled after its request's own owner ended. Many streams wake for the same
-    /// block, so refusing instead of waiting would end most of them whenever a block commits.
+    /// block, so they queue like requests. A refused stream asks again; it does not end.
     #[cfg(feature = "app_api")]
     pub(crate) async fn stream_read(app: &crate::SharedAppState) -> Result<Self, Error> {
         Self::authentication_read_waiting(app, None)
@@ -454,6 +467,14 @@ impl HistoryProducerOwner {
     /// The final body remains inside the existing response corridor.
     pub(crate) fn response_bytes(&self) -> usize {
         self.budget.envelope.final_body_bytes
+    }
+
+    /// Name the query credit that the bytes of `response` own, so that it is charged to the
+    /// client that reads them. The token grants no further read.
+    pub(crate) fn name_unread_credit(&self, response: &mut axum::response::Response) {
+        response
+            .extensions_mut()
+            .insert(self._reservation.delivery_token());
     }
 
     /// Refuse a read that outgrew this owner's own limits, and record that the owner refused it.

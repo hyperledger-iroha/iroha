@@ -557,23 +557,28 @@ fn installation(
     world: &WorldBlock<'_>,
     direction: Direction,
 ) -> Result<Vec<Installation>, String> {
-    if direction != Direction::Capture
-        && world.runtime_selection.get_before_block() != world.runtime_selection.get()
-    {
+    let current = world.runtime_selection.get();
+    let changed =
+        direction != Direction::Capture && world.runtime_selection.get_before_block() != current;
+    if changed {
         crate::runtime::ironwood::validate_cutover(
             world.runtime_selection.get_before_block(),
-            world.runtime_selection.get(),
+            current,
             &crate::runtime::change_set::PublishedDefinitions(&world.runtime_definitions),
         )?;
     }
-    let successor = installed_slots(index, world.runtime_selection.get())?;
-    let parent = match direction {
-        Direction::Capture => successor.clone(),
-        _ => installed_slots(index, world.runtime_selection.get_before_block())?,
-    };
+    let successor = installed_slots(index, current)?;
+    // Identical selections resolve to the same slots in the immutable catalog. Preserve
+    // the second selection encoding wherever it can consume a budget or fail on depth.
+    let parent =
+        if direction == Direction::Capture || (!changed && norito::core::unmetered_encode_root()) {
+            &successor
+        } else {
+            &installed_slots(index, world.runtime_selection.get_before_block())?
+        };
     Ok(successor
         .iter()
-        .zip(&parent)
+        .zip(parent)
         .map(|(successor, parent)| match (*parent, *successor) {
             (false, false) => Installation::Absent,
             (false, true) => Installation::Fresh,

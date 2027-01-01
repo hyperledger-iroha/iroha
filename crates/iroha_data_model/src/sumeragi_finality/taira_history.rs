@@ -18,8 +18,6 @@ mod origin;
 mod sccp;
 mod source_anchor;
 pub use source_anchor::{TairaHeaderCursorV1, TairaSourceAnchorV1};
-#[cfg(any(test, all(feature = "test-fixtures", feature = "transparent_api")))]
-mod test_before_archived;
 #[cfg(test)]
 mod tests;
 
@@ -171,18 +169,6 @@ impl TairaHistoryV1 {
         self.advance_archive(proof).map(drop)
     }
 
-    /// Verify an archive decision and return the commitments needed for
-    /// checkpoint comparison. This is not a transaction inclusion receipt.
-    ///
-    /// # Errors
-    /// Rejects any invalid historical edge without advancing the tip.
-    pub fn advance_with_commitment(
-        &mut self,
-        proof: &SumeragiFinalityProof,
-    ) -> Result<ExecutionResultCommitment, FinalityReadError> {
-        Ok(self.advance_archive(proof)?.certified_result.into_parts().1)
-    }
-
     fn advance_archive(
         &mut self,
         proof: &SumeragiFinalityProof,
@@ -226,7 +212,6 @@ impl TairaHistoryV1 {
 // decoder or borrowed from an independently supplied block.
 pub(super) struct ArchivedEdge {
     header: CoreHeader,
-    certificate: CommitCertificate,
     certified_result: CertifiedResultV1,
 }
 
@@ -234,11 +219,6 @@ pub(super) fn advance(
     native: &mut SumeragiFinalityVerifier,
     proof: &SumeragiFinalityProof,
 ) -> Result<ArchivedEdge, FinalityReadError> {
-    // A test can name the committee that it signed A with. No release contains this.
-    #[cfg(any(test, all(feature = "test-fixtures", feature = "transparent_api")))]
-    if let Some(named) = test_before_archived::advance(native, proof) {
-        return named;
-    }
     let height = proof.height();
     need(
         matches!(&native.genesis, GenesisOrigin::TairaArchive(_))
@@ -266,7 +246,6 @@ pub(super) fn advance(
     native.retain_recent_decisions(3);
     Ok(ArchivedEdge {
         header,
-        certificate: wire.certificate,
         certified_result: checked.certified_result,
     })
 }

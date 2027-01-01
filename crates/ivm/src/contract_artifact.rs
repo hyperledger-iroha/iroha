@@ -205,14 +205,7 @@ impl PreparedContract {
             header_len: verified.header_len,
             code_offset: verified.code_offset,
             code_hash: verified.code_hash,
-            contract_interface: {
-                let exclusively_owned = verified
-                    .contract_interface
-                    .entrypoints
-                    .iter()
-                    .all(|entry| entry.triggers.is_empty());
-                crate::prepared::shared_metadata(verified.contract_interface, exclusively_owned)
-            },
+            contract_interface: crate::prepared::shared_metadata(verified.contract_interface),
             literal_table,
             prepared_program,
             control_flow,

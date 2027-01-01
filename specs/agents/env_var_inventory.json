@@ -1,7 +1,7 @@
 {
   "command": "python3 scripts/inventory_env_toggles.py --json specs/agents/env_var_inventory.json --md specs/agents/env_var_inventory.md",
-  "total_refs": 1528,
-  "unique_vars": 428,
+  "total_refs": 1482,
+  "unique_vars": 421,
   "variables": {
     "ACCOUNT_QR_PROOF_CLASSES": {
       "counts": {
@@ -159,14 +159,9 @@
     },
     "CARGO": {
       "counts": {
-        "test": 6
+        "test": 5
       },
       "paths": [
-        {
-          "context": "let output = Command::new(env!(\"CARGO\"))",
-          "path": "crates/iroha_adoption_import/tests/no_dependents.rs",
-          "scope": "test"
-        },
         {
           "context": "let selected = std::env::var(\"CARGO\").unwrap();",
           "path": "crates/iroha_release_bundle/src/bin/iroha_release_bundle/policy/cargo_image_tests.rs",
@@ -469,23 +464,6 @@
         {
           "context": "let tool = Command::new(env!(\"CARGO_BIN_EXE_soranet_vpn_settlement\"))",
           "path": "tools/soranet-relay/tests/vpn_end_to_end/network.rs",
-          "scope": "test"
-        }
-      ]
-    },
-    "CARGO_BIN_EXE_taira": {
-      "counts": {
-        "test": 2
-      },
-      "paths": [
-        {
-          "context": "check_diagnostics(env!(\"CARGO_BIN_EXE_taira-seat-sign\"));",
-          "path": "crates/iroha_adoption_import/tests/taira_diagnostics.rs",
-          "scope": "test"
-        },
-        {
-          "context": "check_diagnostics(env!(\"CARGO_BIN_EXE_taira-cut-run\"));",
-          "path": "crates/iroha_adoption_import/tests/taira_diagnostics.rs",
           "scope": "test"
         }
       ]
@@ -857,8 +835,8 @@
         "bench": 3,
         "build": 4,
         "example": 4,
-        "prod": 60,
-        "test": 687,
+        "prod": 56,
+        "test": 660,
         "tool": 9
       },
       "paths": [
@@ -1140,161 +1118,6 @@
         {
           "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
           "path": "crates/iroha/tests/sm_signing.rs",
-          "scope": "test"
-        },
-        {
-          "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../iroha_config/tests/fixtures/base.toml\");",
-          "path": "crates/iroha_adoption_import/src/bin/taira-cut-run/network.rs",
-          "scope": "test"
-        },
-        {
-          "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../fixtures/sumeragi/taira-adoption\");",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history.rs",
-          "scope": "test"
-        },
-        {
-          "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../fixtures/sumeragi/taira-adoption\");",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history.rs",
-          "scope": "test"
-        },
-        {
-          "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../fixtures/sumeragi/taira-adoption\");",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history.rs",
-          "scope": "test"
-        },
-        {
-          "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../fixtures/sumeragi/taira-adoption\");",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/commission/consent/tests.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/commission/lists.rs",
-          "scope": "prod"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native.rs",
-          "scope": "prod"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/archive/tests.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/archive/tests.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/archive/tests.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/contracts/carry/tests.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/convert/tests.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/convert/tests.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/identities/tests.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/parliament/tests.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/parliament/tests.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/policy/staking.rs",
-          "scope": "prod"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/policy/staking.rs",
-          "scope": "prod"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/sccp/tests.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/sccp/tests.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/state_rows/paths/tests.rs",
-          "scope": "test"
-        },
-        {
-          "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../fixtures/sumeragi/taira-adoption\");",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/readback.rs",
-          "scope": "test"
-        },
-        {
-          "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../fixtures/sumeragi/taira-adoption\");",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/receipts.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let file = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-snapshot.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_adoption_import/src/sora2_claim/tests.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let path = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(format!(",
-          "path": "crates/iroha_adoption_import/src/taira_parliament/publication.rs",
-          "scope": "test"
-        },
-        {
-          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
-          "path": "crates/iroha_adoption_import/src/tests.rs",
-          "scope": "test"
-        },
-        {
-          "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../fixtures/account/rekey_vectors.json\");",
-          "path": "crates/iroha_adoption_import/tests/account_rekey_vectors.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let manifest = Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../Cargo.toml\");",
-          "path": "crates/iroha_adoption_import/tests/no_dependents.rs",
           "scope": "test"
         },
         {
@@ -2070,11 +1893,6 @@
         {
           "context": "let mut dir = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"));",
           "path": "crates/iroha_core/src/streaming.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let workspace = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "path": "crates/iroha_core/src/sumeragi/node/taira_cut_refusal_tests.rs",
           "scope": "test"
         },
         {
@@ -3894,6 +3712,11 @@
         },
         {
           "context": "env!(\"CARGO_MANIFEST_DIR\"),",
+          "path": "crates/ivm_abi/src/axt.rs",
+          "scope": "test"
+        },
+        {
+          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
           "path": "crates/ivm_artifact_admission/src/lib.rs",
           "scope": "test"
         },
@@ -4701,14 +4524,9 @@
     },
     "CARGO_PKG_NAME": {
       "counts": {
-        "test": 2
+        "test": 1
       },
       "paths": [
-        {
-          "context": "const PACKAGE: &str = env!(\"CARGO_PKG_NAME\");",
-          "path": "crates/iroha_adoption_import/tests/no_dependents.rs",
-          "scope": "test"
-        },
         {
           "context": "let crate_name = env::var(\"CARGO_PKG_NAME\").unwrap_or_else(|_| \"norito_derive\".to_owned());",
           "path": "crates/norito_derive/tests/ui.rs",
@@ -9424,18 +9242,6 @@
         }
       ]
     },
-    "SAFETY_RECORD_DIR": {
-      "counts": {
-        "test": 1
-      },
-      "paths": [
-        {
-          "context": "let dir = std::env::var_os(\"SAFETY_RECORD_DIR\").expect(\"SAFETY_RECORD_DIR\");",
-          "path": "crates/iroha_sumeragi/src/safety.rs",
-          "scope": "test"
-        }
-      ]
-    },
     "SCCP_LIVE_CAPTURE_DIR": {
       "counts": {
         "test": 1
@@ -9987,64 +9793,6 @@
         }
       ]
     },
-    "TAIRA_ADDRESS_TABLE": {
-      "counts": {
-        "test": 2
-      },
-      "paths": [
-        {
-          "context": "let ids = std::env::var(\"TAIRA_ADDRESS_TABLE\").expect(\"set TAIRA_ADDRESS_TABLE\");",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/asset_state/row_tests.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let table = std::env::var(\"TAIRA_ADDRESS_TABLE\").expect(\"set TAIRA_ADDRESS_TABLE\");",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/multisig_archive/rule_tests.rs",
-          "scope": "test"
-        }
-      ]
-    },
-    "TAIRA_CUT_HEIGHT": {
-      "counts": {
-        "test": 1
-      },
-      "paths": [
-        {
-          "context": "let height: u64 = std::env::var(\"TAIRA_CUT_HEIGHT\").unwrap().parse().unwrap();",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/parliament/tests.rs",
-          "scope": "test"
-        }
-      ]
-    },
-    "TAIRA_CUT_SNAPSHOT": {
-      "counts": {
-        "test": 2
-      },
-      "paths": [
-        {
-          "context": "let folder = std::env::var(\"TAIRA_CUT_SNAPSHOT\").expect(\"set TAIRA_CUT_SNAPSHOT\");",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/parliament/tests.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let folder = std::env::var(\"TAIRA_CUT_SNAPSHOT\").expect(\"set TAIRA_CUT_SNAPSHOT\");",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/triggers/report/tests.rs",
-          "scope": "test"
-        }
-      ]
-    },
-    "TAIRA_CUT_WRITE": {
-      "counts": {
-        "test": 1
-      },
-      "paths": [
-        {
-          "context": "if let Some(path) = env::var_os(\"TAIRA_CUT_WRITE\") {",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/convert/tests.rs",
-          "scope": "test"
-        }
-      ]
-    },
     "TAIRA_PARLIAMENT_CAMPAIGN_PROFILE": {
       "counts": {
         "test": 2
@@ -10142,33 +9890,6 @@
         {
           "context": "let path = std::env::var(\"TAIRA_REAL_SELECTION\").expect(\"set TAIRA_REAL_SELECTION\");",
           "path": "crates/iroha_core/src/runtime/taira_migration/tests.rs",
-          "scope": "test"
-        }
-      ]
-    },
-    "TAIRA_REAL_STATE": {
-      "counts": {
-        "test": 4
-      },
-      "paths": [
-        {
-          "context": "let folder = std::env::var(\"TAIRA_REAL_STATE\").expect(\"set TAIRA_REAL_STATE\");",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/commission/archived/tests.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let folder = std::env::var(\"TAIRA_REAL_STATE\").expect(\"set TAIRA_REAL_STATE\");",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/commission/multisig_table/registry.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let folder = std::env::var(\"TAIRA_REAL_STATE\").expect(\"set TAIRA_REAL_STATE\");",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/commission/multisig_table/tests.rs",
-          "scope": "test"
-        },
-        {
-          "context": "let folder = std::env::var(\"TAIRA_REAL_STATE\").expect(\"set TAIRA_REAL_STATE\");",
-          "path": "crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/offline_money/tests.rs",
           "scope": "test"
         }
       ]

@@ -1,5 +1,7 @@
 //! Network actor admission, retry, transport, and custody regressions.
 
+#[path = "inbound_slot_tests.rs"]
+mod inbound_slot_tests;
 #[path = "../../../iroha_test_network/src/network_requirement.rs"]
 mod network_requirement;
 use super::handle_update_tests::handle_with_network_receivers;
@@ -3255,7 +3257,17 @@ fn replace_test_authenticated_source_geometry(
     }
 }
 fn reserve_test_incoming<T: Pload>(network: &mut NetworkBase<T, Aes256Gcm>, conn_id: ConnectionId) {
-    assert!(network.reserve_incoming_pending(conn_id));
+    let source = test_inbound_source();
+    assert!(network.reserve_incoming_pending(
+        conn_id,
+        PendingInbound {
+            source,
+            holder: Holder::Stranger(oneshot::channel().0)
+        }
+    ));
+}
+fn test_inbound_source() -> InboundSource {
+    InboundSource::new(IpAddr::from([127, 0, 0, 1]))
 }
 #[allow(clippy::too_many_lines)]
 fn bare_network() -> Option<NetworkBase<DummyMsg, Aes256Gcm>> {
@@ -3587,8 +3599,10 @@ pub(super) fn network_fixture_with_listener<T: Pload + message::ClassifyTopic>(
             happy_eyeballs_stagger: Duration::from_millis(10),
             addr_ipv6_first: false,
             last_active: HashMap::new(),
-            incoming_pending: HashSet::new(),
-            incoming_active: HashSet::new(),
+            incoming_pending: HashMap::new(),
+            incoming_active: HashMap::new(),
+            proven_sources: ProvenSources::default(),
+            observer_eviction_not_before: tokio::time::Instant::now(),
             terminating_connections: HashSet::new(),
             protocol_rejected_connections: HashSet::new(),
             max_incoming: None,
@@ -3682,6 +3696,7 @@ async fn safety_flood_cannot_starve_service_work_or_shutdown() {
         .send(ServiceMessage::InboundAsk {
             conn_id: 900,
             remote_addr: "127.0.0.1:39000".parse().expect("valid loopback address"),
+            evict: oneshot::channel().0,
             reply: reply_tx,
         })
         .await
@@ -3783,6 +3798,7 @@ fn service_messages_are_pre_drained_ahead_of_saturated_high_queue() {
         .try_send(ServiceMessage::InboundAsk {
             conn_id,
             remote_addr: "127.0.0.1:12345".parse().expect("valid test address"),
+            evict: oneshot::channel().0,
             reply: reply_sender,
         })
         .expect("service fixture must fit its queue");
@@ -3792,7 +3808,7 @@ fn service_messages_are_pre_drained_ahead_of_saturated_high_queue() {
             .try_recv()
             .expect("admission reply must be produced before bulk work")
     );
-    assert!(network.incoming_pending.contains(&conn_id));
+    assert!(network.incoming_pending.contains_key(&conn_id));
     assert_eq!(
         network.network_message_high_receiver.len(),
         NETWORK_HIGH_ACTOR_DRAIN_SATURATED,
@@ -3815,7 +3831,7 @@ fn authenticated_rejection_releases_pending_connection_capacity() {
         conn_id,
     });
     assert!(
-        !network.incoming_pending.contains(&conn_id),
+        !network.incoming_pending.contains_key(&conn_id),
         "an authenticated connection rejected before activation must not leak its pending slot"
     );
     assert!(
@@ -4109,10 +4125,11 @@ fn cancelled_inbound_ask_reply_rolls_back_the_reserved_slot() {
     network.handle_service_message(ServiceMessage::InboundAsk {
         conn_id,
         remote_addr: "127.0.0.1:12731".parse().expect("remote address"),
+        evict: oneshot::channel().0,
         reply,
     });
     assert!(
-        !network.incoming_pending.contains(&conn_id),
+        !network.incoming_pending.contains_key(&conn_id),
         "a requester cancelled at the admission boundary must not leak capacity"
     );
 }
@@ -4120,11 +4137,13 @@ fn cancelled_inbound_ask_reply_rolls_back_the_reserved_slot() {
 fn stale_inbound_cancellation_is_idempotent_and_never_deaccounts_active_state() {
     let_test_network!(network);
     let active_conn_id = 732;
-    network.incoming_active.insert(active_conn_id);
+    network
+        .incoming_active
+        .insert(active_conn_id, test_inbound_source());
     network.handle_service_message(ServiceMessage::InboundCancelled(active_conn_id));
     network.handle_service_message(ServiceMessage::InboundCancelled(active_conn_id));
-    assert!(network.incoming_active.contains(&active_conn_id));
-    assert!(!network.incoming_pending.contains(&active_conn_id));
+    assert!(network.incoming_active.contains_key(&active_conn_id));
+    assert!(!network.incoming_pending.contains_key(&active_conn_id));
 }
 #[tokio::test(flavor = "current_thread")]
 async fn inbound_cancellation_retries_after_bounded_service_backpressure() {
@@ -4164,6 +4183,7 @@ fn unauthenticated_cap_churn_cannot_displace_a_live_peer() {
             remote_addr: format!("127.0.0.1:{}", 12800 + offset)
                 .parse()
                 .expect("remote address"),
+            evict: oneshot::channel().0,
             reply,
         });
         assert!(!receiver.try_recv().expect("admission response"));
@@ -4216,10 +4236,11 @@ fn disconnected_connection_keeps_its_slot_until_matching_termination() {
     network.handle_service_message(ServiceMessage::InboundAsk {
         conn_id: new_conn_id,
         remote_addr: "127.0.0.1:12075".parse().expect("remote address"),
+        evict: oneshot::channel().0,
         reply: rejected_tx,
     });
     assert!(!rejected_rx.try_recv().expect("admission response"));
-    assert!(!network.incoming_pending.contains(&new_conn_id));
+    assert!(!network.incoming_pending.contains_key(&new_conn_id));
     network.peer_terminated(Terminated {
         peer: Some(old_peer.clone()),
         conn_id: old_conn_id,
@@ -4235,10 +4256,11 @@ fn disconnected_connection_keeps_its_slot_until_matching_termination() {
     network.handle_service_message(ServiceMessage::InboundAsk {
         conn_id: new_conn_id,
         remote_addr: "127.0.0.1:12075".parse().expect("remote address"),
+        evict: oneshot::channel().0,
         reply: accepted_tx,
     });
     assert!(accepted_rx.try_recv().expect("admission response"));
-    assert!(network.incoming_pending.contains(&new_conn_id));
+    assert!(network.incoming_pending.contains_key(&new_conn_id));
 }
 #[test]
 fn replacement_connection_tracks_predecessor_until_termination() {
@@ -4262,7 +4284,9 @@ fn replacement_connection_tracks_predecessor_until_termination() {
         old_handle,
     );
     network.peer_reputations.record_connected(peer.id());
-    network.incoming_active.insert(old_conn_id);
+    network
+        .incoming_active
+        .insert(old_conn_id, test_inbound_source());
     network.outbound_connections.insert(old_conn_id);
     reserve_test_incoming(&mut network, new_conn_id);
     let semantic_origin = random_peer_id();
@@ -4394,8 +4418,8 @@ fn replacement_connection_tracks_predecessor_until_termination() {
         1,
         "replacement must exchange, rather than accumulate, one live-connection score"
     );
-    assert!(!network.incoming_active.contains(&old_conn_id));
-    assert!(network.incoming_active.contains(&new_conn_id));
+    assert!(!network.incoming_active.contains_key(&old_conn_id));
+    assert!(network.incoming_active.contains_key(&new_conn_id));
     assert!(network.exceeds_caps());
     network
         .low_buckets
@@ -4776,8 +4800,8 @@ fn rejected_authenticated_connection_is_cancelled_and_remains_cap_accounted() {
         mut peer_message_receiver
     );
     assert!(network.peers.is_empty());
-    assert!(!network.incoming_pending.contains(&conn_id));
-    assert!(!network.incoming_active.contains(&conn_id));
+    assert!(!network.incoming_pending.contains_key(&conn_id));
+    assert!(!network.incoming_active.contains_key(&conn_id));
     assert!(network.terminating_connections.contains(&conn_id));
     assert!(network.exceeds_caps());
     assert!(receivers.termination_requested());
@@ -4932,8 +4956,8 @@ fn failed_authenticated_handoff_never_installs_a_zombie_peer() {
         },
     );
     assert!(!network.peers.contains_key(peer.id()));
-    assert!(!network.incoming_pending.contains(&conn_id));
-    assert!(!network.incoming_active.contains(&conn_id));
+    assert!(!network.incoming_pending.contains_key(&conn_id));
+    assert!(!network.incoming_active.contains_key(&conn_id));
     assert!(network.terminating_connections.contains(&conn_id));
     assert!(receivers.termination_requested());
     assert_eq!(network.peer_reputations.score(peer.id()), 0);
@@ -5988,10 +6012,11 @@ fn configured_hub_reserves_single_slot_before_candidate_discovery() {
     network.handle_service_message(ServiceMessage::InboundAsk {
         conn_id,
         remote_addr: "127.0.0.1:45689".parse().expect("remote address"),
+        evict: oneshot::channel().0,
         reply,
     });
     assert!(!response.try_recv().expect("admission response"));
-    assert!(!network.incoming_pending.contains(&conn_id));
+    assert!(!network.incoming_pending.contains_key(&conn_id));
 
     let ordinary = test_peer(socket_addr!(127.0.0.1:45690));
     network.current_topology.insert(ordinary.id().clone());
@@ -6509,6 +6534,138 @@ fn deferred_queue_ttl_and_cap_drop_oldest_deterministically() {
         expired_after_ttl, 1,
         "expired entries should be dropped on flush"
     );
+}
+#[test]
+fn deferred_queue_restore_reinstates_out_of_order_expiry_after_an_intervening_scan() {
+    let_deferred_queue_clock!(peer, start);
+    let other = random_peer_id();
+    let ttl = Duration::from_millis(5);
+    let mut queue = DeferredPeerFrameQueue::<DummyMsg>::new(8, usize::MAX, ttl);
+    let frame = |target| dummy_relay_frame(peer.clone(), target);
+    assert!(defer_frame!(queue, peer, frame(&peer), Other, Some(1), start, 4).enqueued);
+    assert!(defer_frame!(queue, peer, frame(&peer), Other, Some(2), start).enqueued);
+    assert_eq!(queue.oldest_expirable, Some(start));
+    assert!(defer_frame!(queue, other, frame(&other), Other, Some(3), start).enqueued);
+    let (taken, expired) = queue.take_peer(&peer, start + ttl);
+    assert_eq!(expired, 0, "the exact nonzero TTL boundary is live");
+    assert_eq!(taken.len(), 2);
+    let after = start + ttl + Duration::from_nanos(1);
+    let next = defer_frame!(queue, other, frame(&other), Other, Some(4), after);
+    assert_eq!(next.expired, 1);
+    assert_eq!(queue.oldest_expirable, Some(after));
+    queue.restore_peer(peer.clone(), taken);
+    let progress = defer_frame!(queue, other, frame(&other), BlockSync, Some(5), after);
+    assert_eq!(progress.expired, 1, "the second restored frame was older");
+    assert_eq!(queue.by_peer[&peer].len(), 1);
+    assert_eq!(queue.by_peer[&peer][0].bound_connection_id, Some(1));
+    assert_eq!(
+        queue.oldest_expirable,
+        Some(start + Duration::from_millis(4))
+    );
+    let safety = defer_frame!(
+        queue,
+        other,
+        frame(&other),
+        ConsensusSafety,
+        None,
+        after + ttl
+    );
+    assert_eq!(safety.expired, 1);
+    assert_eq!(queue.oldest_expirable, Some(after));
+}
+#[test]
+fn deferred_queue_enqueue_matches_full_expiry_scan() {
+    use message::Topic::*;
+
+    let_deferred_queue_clock!(origin, start);
+    let peers = [random_peer_id(), random_peer_id(), random_peer_id()];
+    let frame = |peer: &PeerId| dummy_relay_frame(origin.clone(), peer);
+    let bytes = crate::frame_queue_charge(crate::peer::data_message_wire_len(&frame(&peers[0])))
+        .expect("test frame charge");
+    let topics = [
+        Other,
+        TxGossip,
+        Consensus,
+        Other,
+        ConsensusSafety,
+        BlockSync,
+        Other,
+    ];
+    for ttl in [Duration::ZERO, Duration::from_millis(5), Duration::MAX] {
+        let make_queue = || {
+            DeferredPeerFrameQueue::<DummyMsg>::new_with_total(
+                5,
+                bytes * 5,
+                bytes * 10,
+                bytes * 3,
+                crate::frame_queue_charge(0).unwrap(),
+                ttl,
+            )
+            .unwrap()
+        };
+        let mut queue = make_queue();
+        let mut reference = make_queue();
+        for i in 0..84 {
+            let peer = &peers[i % peers.len()];
+            let topic = topics[i % topics.len()];
+            let binding = Some(u64::try_from(i).unwrap());
+            let millis = i / 8 * 12 + [0, 5, 3, 6, 4, 7, 10, 12][i % 8];
+            let now = start + Duration::from_millis(u64::try_from(millis).unwrap());
+            for q in [&mut queue, &mut reference] {
+                if i % 11 == 0 {
+                    q.remove_peer(peer);
+                }
+                // A failed flush may leave metadata even if the peer has no frames.
+                q.schedule_retry(peer);
+                q.note_served(peer, ConsensusSafety);
+            }
+            // Apply the original expiry rule to every entry before admission.
+            let mut expired = 0;
+            for map in [&mut reference.by_peer, &mut reference.safety_by_peer] {
+                map.retain(|_, entries| {
+                    let before = entries.len();
+                    entries.retain(|entry| {
+                        entry.is_progress()
+                            || (!ttl.is_zero()
+                                && now.saturating_duration_since(entry.enqueued_at) <= ttl)
+                    });
+                    expired += before - entries.len();
+                    !entries.is_empty()
+                });
+            }
+            reference.retain_live_scheduling_metadata();
+            let mut expected = reference.enqueue(peer.clone(), frame(peer), topic, binding, now);
+            assert_eq!(expected.expired, 0);
+            expected.expired = expired;
+            let actual = queue.enqueue(peer.clone(), frame(peer), topic, binding, now);
+            assert_eq!(actual, expected, "step {i}, TTL {ttl:?}");
+            assert_eq!(queue.retry_peers, reference.retry_peers);
+            assert_eq!(queue.retry_members, reference.retry_members);
+            assert_eq!(queue.safety_burst_by_peer, reference.safety_burst_by_peer);
+            assert_eq!(
+                queue.aggregate_budget.retained_total(),
+                reference.aggregate_budget.retained_total()
+            );
+            assert_eq!(
+                queue.aggregate_budget.retained_ordinary(),
+                reference.aggregate_budget.retained_ordinary()
+            );
+            for peer in &peers {
+                for (actual, expected) in [
+                    (&queue.by_peer, &reference.by_peer),
+                    (&queue.safety_by_peer, &reference.safety_by_peer),
+                ] {
+                    let ids = |entries: &VecDeque<DeferredPeerFrame<DummyMsg>>| {
+                        entries
+                            .iter()
+                            .map(|entry| entry.sequence)
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(actual.get(peer).map(ids), expected.get(peer).map(ids));
+                }
+            }
+        }
+    }
 }
 #[test]
 fn deferred_progress_survives_ttl_but_explicit_peer_removal_cancels_it() {
@@ -9879,7 +10036,7 @@ fn flush_deferred_frames_closed_session_restores_remaining_unbound() {
     let (handle, receivers) = test_wire_peer_handle::<DummyMsg>(4);
     drop(receivers);
     insert_dummy_ref_peer(&mut network, peer_id.clone(), peer_addr, 88, handle);
-    network.incoming_active.insert(88);
+    network.incoming_active.insert(88, test_inbound_source());
     network
         .last_active
         .insert(peer_id.clone(), tokio::time::Instant::now());
@@ -9910,7 +10067,7 @@ fn flush_deferred_frames_closed_session_restores_remaining_unbound() {
         "closed peer handle should remove the peer"
     );
     assert!(
-        !network.incoming_active.contains(&88),
+        !network.incoming_active.contains_key(&88),
         "closed peer handle should clear incoming activity"
     );
     assert!(

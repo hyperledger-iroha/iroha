@@ -7561,7 +7561,11 @@ fn validate_soracloud_revision(value: &Value, context: &str) -> Result<(), Strin
     soracloud_status_string(object, "signed_by", context)?;
     Ok(())
 }
-fn validate_soracloud_audit_event(value: &Value, context: &str) -> Result<(), String> {
+fn validate_soracloud_audit_event(
+    value: &Value,
+    context: &str,
+    sensitive_fields_hidden: bool,
+) -> Result<(), String> {
     const FIELDS: &[&str] = &[
         "sequence",
         "action",
@@ -7623,7 +7627,12 @@ fn validate_soracloud_audit_event(value: &Value, context: &str) -> Result<(), St
     .map_err(|error| {
         format!("{context} is not exact authoritative audit-event V1 JSON: {error}")
     })?;
-    event
+    let mut checked = event.clone();
+    if sensitive_fields_hidden {
+        iroha_torii_shared::soracloud_status::stand_in_for_hidden_audit_fields(&mut checked)
+            .map_err(|field| format!("{context}.{field} must be hidden in this status"))?;
+    }
+    checked
         .validate()
         .map_err(|error| format!("{context} violates audit-event V1 invariants: {error}"))?;
 
@@ -7789,6 +7798,7 @@ fn validate_soracloud_control_plane(value: &Value) -> Result<(), String> {
         "services",
         "service_errors",
         "recent_audit_events",
+        "sensitive_fields_hidden",
     ];
     let context = "/v1/soracloud/status.control_plane";
     let object = exact_soracloud_status_object(value, context, FIELDS)?;
@@ -7816,8 +7826,22 @@ fn validate_soracloud_control_plane(value: &Value) -> Result<(), String> {
     {
         return Err(format!("{context}.service_count does not match services"));
     }
+    let sensitive_fields_hidden =
+        soracloud_status_field(object, "sensitive_fields_hidden", context)?
+            .as_bool()
+            .ok_or_else(|| format!("{context}.sensitive_fields_hidden must be a boolean"))?;
     for (index, service) in services.iter().enumerate() {
         validate_soracloud_service(service, index)?;
+        if sensitive_fields_hidden
+            && service
+                .pointer("/latest_revision/required_secret_names")
+                .and_then(Value::as_array)
+                .is_some_and(|names| !names.is_empty())
+        {
+            return Err(format!(
+                "{context}.services[{index}].latest_revision.required_secret_names must be hidden in this status"
+            ));
+        }
     }
     json::from_value::<Vec<iroha_torii_shared::soracloud_status::ControlPlaneServiceError>>(
         soracloud_status_field(object, "service_errors", context)?.clone(),
@@ -7834,7 +7858,11 @@ fn validate_soracloud_control_plane(value: &Value) -> Result<(), String> {
         ));
     }
     for (index, event) in audit_events.iter().enumerate() {
-        validate_soracloud_audit_event(event, &format!("{context}.recent_audit_events[{index}]"))?;
+        validate_soracloud_audit_event(
+            event,
+            &format!("{context}.recent_audit_events[{index}]"),
+            sensitive_fields_hidden,
+        )?;
     }
     Ok(())
 }
@@ -11715,6 +11743,7 @@ mod tests {
                     }
                 }],
                 "service_errors": [],
+                "sensitive_fields_hidden": false,
                 "recent_audit_events": [{
                     "sequence": revision_count,
                     "action": { "action": action, "value": null },
@@ -12305,6 +12334,41 @@ mod tests {
         }
     }
     #[test]
+    fn doctor_soracloud_status_accepts_absent_fields_only_when_the_status_hides_them() {
+        let version = inrou_canary_artifact_version(0x36);
+        let mut secret_change = exact_inrou_status(&version, "Deploy", 1);
+        *secret_change
+            .pointer_mut("/control_plane/recent_audit_events/0/action")
+            .expect("status fixture has an audit action") =
+            norito::json!({"action": "SecretMutation", "value": null});
+        validate_soracloud_status(Some(&secret_change))
+            .expect_err("a complete status names the changed secret");
+
+        *secret_change
+            .pointer_mut("/control_plane/sensitive_fields_hidden")
+            .expect("status fixture tells whether it hides fields") = Value::from(true);
+        validate_soracloud_status(Some(&secret_change)).expect("the changed secret is hidden");
+
+        for (path, leaked) in [
+            (
+                "/control_plane/recent_audit_events/0/state_key",
+                norito::json!("/state/health/patient-1"),
+            ),
+            (
+                "/control_plane/services/0/latest_revision/required_secret_names",
+                norito::json!(["db/password"]),
+            ),
+        ] {
+            let mut inconsistent = secret_change.clone();
+            *inconsistent
+                .pointer_mut(path)
+                .unwrap_or_else(|| panic!("status fixture has {path}")) = leaked;
+            let error = validate_soracloud_status(Some(&inconsistent))
+                .expect_err("a status that hides fields may not carry one");
+            assert!(error.contains("must be hidden"), "{path}: {error}");
+        }
+    }
+    #[test]
     fn doctor_soracloud_status_accepts_only_current_audit_event_v1() {
         let version = inrou_canary_artifact_version(0x35);
         let canonical = exact_inrou_status(&version, "Deploy", 1);
@@ -12642,6 +12706,7 @@ mod tests {
             ("/runtime_manager", "snapshot"),
             ("/runtime_manager/snapshot", "services"),
             ("/control_plane", "recent_audit_events"),
+            ("/control_plane", "sensitive_fields_hidden"),
             ("/control_plane/services/0", "service_lease"),
             (
                 "/control_plane/services/0/service_lease",

@@ -244,9 +244,9 @@ fn native_iso_journal_restoration_never_grants_settlement_authority() {
     let (runtime, _reference) = payment_runtime_with_bic_reference(config.clone());
     let (payload, context, intent) = native_journal_fixture();
     assert!(runtime.check_and_record_message("native-original"));
-    assert!(runtime.update_message_context("native-original", context));
+    assert!(runtime.update_message_context(&originator_message("native-original"), context));
     let attempt = "17".repeat(32);
-    assert!(runtime.bind_transaction_hash("native-original", &attempt));
+    assert!(runtime.bind_transaction_hash(&originator_message("native-original"), &attempt));
     assert!(
         !runtime.mark_transaction_applied(&attempt, SystemTime::now()),
         "scalar carrier success cannot bypass the native business join"
@@ -266,7 +266,9 @@ fn native_iso_journal_restoration_never_grants_settlement_authority() {
             false,
         )
         .unwrap();
-    let status = runtime.message_status("native-original").unwrap();
+    let status = runtime
+        .message_status(&originator_message("native-original"))
+        .unwrap();
     assert_eq!(status.pacs002_code(), "ACSC");
     assert_eq!(status.transaction_hash(), Some(attempt.as_str()));
     assert_ne!(effect.transaction_hash, attempt);
@@ -277,7 +279,7 @@ fn native_iso_journal_restoration_never_grants_settlement_authority() {
     let path = store
         .path()
         .join("messages")
-        .join(message_filename("native-original"));
+        .join(message_filename(&originator_message("native-original")));
     let before = fs::read(&path).unwrap();
     runtime
         .publish_native_payment_projection(
@@ -301,7 +303,9 @@ fn native_iso_journal_restoration_never_grants_settlement_authority() {
     assert_eq!(fs::read(&path).unwrap(), before);
     drop(runtime);
     let (restored, _reference) = payment_runtime_with_bic_reference(config);
-    let status = restored.message_status("native-original").unwrap();
+    let status = restored
+        .message_status(&originator_message("native-original"))
+        .unwrap();
     assert_eq!(status.pacs002_code(), "PDNG");
     assert!(status.settled_at().is_none());
     assert_eq!(
@@ -325,7 +329,7 @@ fn native_iso_journal_restoration_never_grants_settlement_authority() {
         .unwrap();
     assert_eq!(
         restored
-            .message_status("native-original")
+            .message_status(&originator_message("native-original"))
             .unwrap()
             .pacs002_code(),
         "ACSC"
@@ -337,14 +341,16 @@ fn native_iso_journal_refuses_changed_intent_and_disappearing_conflict() {
     let (runtime, _reference) = payment_runtime_with_bic_reference(sample_config());
     let (_, context, _) = native_journal_fixture();
     assert!(runtime.check_and_record_message("native-conflict"));
-    assert!(runtime.update_message_context("native-conflict", context.clone()));
-    assert!(!runtime.update_message_context("native-conflict", context));
+    assert!(
+        runtime.update_message_context(&originator_message("native-conflict"), context.clone())
+    );
+    assert!(!runtime.update_message_context(&originator_message("native-conflict"), context));
     let request = runtime.native_payment_requests().unwrap().remove(0);
     runtime
         .publish_native_payment_projection(&request, None, None, true)
         .unwrap();
     let before = runtime
-        .message_status("native-conflict")
+        .message_status(&originator_message("native-conflict"))
         .unwrap()
         .native_payment_json();
     assert!(
@@ -354,7 +360,7 @@ fn native_iso_journal_refuses_changed_intent_and_disappearing_conflict() {
     );
     assert_eq!(
         runtime
-            .message_status("native-conflict")
+            .message_status(&originator_message("native-conflict"))
             .unwrap()
             .native_payment_json(),
         before
@@ -362,7 +368,7 @@ fn native_iso_journal_refuses_changed_intent_and_disappearing_conflict() {
     let value = native_payment_value(
         runtime
             .records
-            .get("native-conflict")
+            .get(&originator_message("native-conflict"))
             .unwrap()
             .context
             .native_payment

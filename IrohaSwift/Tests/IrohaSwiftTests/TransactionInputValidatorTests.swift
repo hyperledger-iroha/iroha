@@ -10,7 +10,7 @@ final class TransactionInputValidatorTests: XCTestCase {
 
     private func i105(seed: UInt8 = 1) throws -> String {
         let address = try AccountAddress.fromAccount(publicKey: validEd25519PublicKey(seed: seed), algorithm: "ed25519")
-        return try address.toI105(networkPrefix: AccountId.defaultNetworkPrefix)
+        return address.toI105(networkPrefix: AccountId.defaultNetworkPrefix)
     }
 
     func testValidateCarriesExactNetworkId() throws {
@@ -282,7 +282,7 @@ final class TransactionInputValidatorTests: XCTestCase {
         let address = try AccountAddress.fromAccount(
             publicKey: validEd25519PublicKey(seed: 0xAD), algorithm: "ed25519"
         )
-        let i105 = try address.toI105(networkPrefix: AccountId.defaultNetworkPrefix)
+        let i105 = address.toI105(networkPrefix: AccountId.defaultNetworkPrefix)
         let ids = try TransactionInputValidator.validate(networkId: TestNetworkIds.canonical,
                                                          authorityId: i105)
         XCTAssertEqual(ids.authorityId, i105)
@@ -339,10 +339,10 @@ final class TransactionInputValidatorTests: XCTestCase {
         let address = try AccountAddress.fromAccount(
             publicKey: validEd25519PublicKey(seed: 0xB3), algorithm: "ed25519"
         )
-        let taira = try address.toI105(
+        let taira = address.toI105(
             networkPrefix: TairaTestnetProfile.i105Discriminant
         )
-        let defaultNetwork = try address.toI105(
+        let defaultNetwork = address.toI105(
             networkPrefix: AccountId.defaultNetworkPrefix
         )
 

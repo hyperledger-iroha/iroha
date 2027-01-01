@@ -6,11 +6,12 @@ use crate::{
     smartcontracts::isi::sccp::self_claim::bundled_tests::{Fixture, fixture},
     tx::AcceptedTransaction,
 };
-use iroha_crypto::{Algorithm, KeyPair};
+use iroha_crypto::{Algorithm, HashOf, KeyPair};
 use iroha_data_model::{
     account::{Account, AccountId},
     isi::{InstructionBox, Register},
 };
+use iroha_model_base::peer::PeerId;
 use iroha_primitives::time::TimeSource;
 use iroha_sccp::v1::payload::SccpTransferPayloadV1;
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -19,7 +20,10 @@ const ALICE: SubmissionOrigin =
     SubmissionOrigin::Client(IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)));
 const BOB: SubmissionOrigin =
     SubmissionOrigin::Client(IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 2)));
-const PEER: SubmissionOrigin = SubmissionOrigin::Peer([7; 32]);
+fn peer(seed: u8) -> SubmissionOrigin {
+    let key = KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519);
+    SubmissionOrigin::Peer(HashOf::new(&PeerId::new(key.public_key().clone())))
+}
 
 /// A queue that tracks two sources with a burst of three updates and two more each second.
 fn queue_at(time: &TimeSource) -> Queue {
@@ -51,7 +55,6 @@ fn updates(count: u32) -> SccpVerifierWorkV1 {
 fn attempt(queue: &Queue, origin: SubmissionOrigin, count: u32, now: Instant) -> bool {
     let mut charge = ProofCharge::new(origin);
     let result = queue.charge_sccp_proof(&mut charge, &updates(count), now);
-    assert_eq!(result.is_err(), charge.is_refused());
     result.is_ok()
 }
 
@@ -136,11 +139,8 @@ fn a_started_attempt_is_never_refused_half_way() {
 
 #[test]
 fn sources_are_told_apart_and_bounded() {
-    let ip = |text: &str| SubmissionOrigin::client(Some(text.parse().unwrap()));
-    assert_eq!(
-        SubmissionOrigin::client(None),
-        SubmissionOrigin::Unattributed
-    );
+    let ip = |text: &str| SubmissionSource::client(text.parse().unwrap()).0;
+    assert_eq!(SubmissionSource::default().0, SubmissionOrigin::Remote);
     // One IPv6 subscriber holds a /64; an IPv4 address is one source in either notation.
     assert_eq!(
         ip("2001:db8:1:2::1").source(),
@@ -152,21 +152,17 @@ fn sources_are_told_apart_and_bounded() {
     );
     assert_eq!(ip("::ffff:192.0.2.1").source(), ALICE);
     assert_ne!(ALICE.source(), BOB.source());
-    let peer = |seed| {
-        let key = KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519);
-        SubmissionOrigin::peer(&PeerId::from(key.public_key().clone()))
-    };
     assert_eq!(peer(1), peer(1));
     assert_ne!(peer(1), peer(2));
 
     let queue = queue();
     let now = Instant::now();
-    for origin in [ALICE, BOB, ALICE, PEER] {
+    for origin in [ALICE, BOB, ALICE, peer(7)] {
         assert!(attempt(&queue, origin, 0, now));
     }
     assert_eq!(credit(&queue, BOB), None, "the least recently used source");
     assert_eq!(credit(&queue, ALICE), Some(2_900));
-    assert_eq!(credit(&queue, PEER), Some(2_950));
+    assert_eq!(credit(&queue, peer(7)), Some(2_950));
 }
 
 #[test]
@@ -186,6 +182,22 @@ fn a_refund_returns_exactly_what_the_attempt_took() {
     assert_eq!(credit(&queue, ALICE), Some(3_000 - 1_050));
     queue.refund_sccp_proof(&charge, now + Duration::from_secs(3_600));
     assert_eq!(credit(&queue, ALICE), Some(3_000), "never above the burst");
+}
+
+#[test]
+fn a_refund_for_an_unused_frame_keeps_earlier_verification_charged() {
+    let queue = queue();
+    let now = Instant::now();
+    let mut charge = ProofCharge::new(ALICE);
+    for checks in [1, 4] {
+        queue
+            .charge_sccp_proof(&mut charge, &updates(checks), now)
+            .unwrap();
+    }
+    queue.refund_unused_sccp_frame(&mut charge, now);
+    queue.refund_unused_sccp_frame(&mut charge, now);
+    assert_eq!(credit(&queue, ALICE), Some(3_000 - 1_050));
+    assert_eq!(charge.charged, 1_050);
 }
 
 #[test]
@@ -238,22 +250,24 @@ fn the_queue_paces_native_proofs_by_who_submits_them() {
     assert!(attempt(&queue, ALICE, 512, later));
 
     let refused = queue
-        .push_from(ALICE, advance(0x61), state, None)
+        .push_submission_with_state(advance(0x61), state, None, SubmissionSource(ALICE))
         .unwrap_err();
     assert!(matches!(refused.err, Error::Full), "{:?}", refused.err);
     queue
-        .push_from(BOB, advance(0x61), state, None)
+        .push_submission_with_state(advance(0x61), state, None, SubmissionSource(BOB))
         .expect("the same bytes from a source with credit");
     let after_bob = credit(&queue, BOB).unwrap();
     assert!(after_bob < 3_000, "{after_bob}");
     // A transaction without fee-exempt proofs is not paced.
     let log = iroha_data_model::isi::Log::new(iroha_logger::Level::INFO, "paid".to_owned());
     let ordinary = accepted(&fixture, &time, &fixture.key, vec![log.into()]);
-    if let Err(refused) = queue.push_from(ALICE, ordinary, state, None) {
+    if let Err(refused) =
+        queue.push_submission_with_state(ordinary, state, None, SubmissionSource(ALICE))
+    {
         assert!(!matches!(refused.err, Error::Full), "{:?}", refused.err);
     }
     // This node's own keeper passes when no other source can.
-    assert!(attempt(&queue, SubmissionOrigin::Unattributed, 512, later));
+    assert!(attempt(&queue, SubmissionOrigin::Remote, 512, later));
     assert!(matches!(
         queue
             .push_with_lane_with_state(advance(0x62), state)
@@ -277,7 +291,7 @@ fn a_node_paces_the_clients_whose_proofs_it_only_passes_on() {
     let advance = || fixture.advance.clone().into();
     let exempt = accepted(&fixture, &time, &fixture.key, vec![advance()]);
     queue
-        .charge_forwarded_proofs(ALICE, &exempt, state)
+        .charge_forwarded_proofs(SubmissionSource(ALICE), &exempt, state)
         .expect("a source with credit");
     // The receiver takes one update from this node, so the client pays for four.
     let left = credit(&queue, ALICE).unwrap();
@@ -292,18 +306,20 @@ fn a_node_paces_the_clients_whose_proofs_it_only_passes_on() {
     };
     for paid in [vec![log()], vec![log(), advance()]] {
         let paid = accepted(&fixture, &time, &fixture.key, paid);
-        queue.charge_forwarded_proofs(BOB, &paid, state).unwrap();
+        queue
+            .charge_forwarded_proofs(SubmissionSource(BOB), &paid, state)
+            .unwrap();
         assert_eq!(credit(&queue, BOB), None);
     }
     // Its last work lies ahead of the wall clock, so nothing refills meanwhile.
     let later = Instant::now() + Duration::from_secs(3_600);
     assert!(attempt(&queue, ALICE, 512, later));
     assert!(matches!(
-        queue.charge_forwarded_proofs(ALICE, &exempt, state),
+        queue.charge_forwarded_proofs(SubmissionSource(ALICE), &exempt, state),
         Err(Error::Full)
     ));
     queue
-        .charge_forwarded_proofs(BOB, &exempt, state)
+        .charge_forwarded_proofs(SubmissionSource(BOB), &exempt, state)
         .expect("another source is not affected");
 }
 
@@ -324,10 +340,10 @@ fn a_peer_is_not_charged_for_the_genuine_claims_it_passes_on() {
         accepted(&fixture, &time, &fixture.key, bundle)
     };
     let genuine = claim(fixture.submit.clone().into());
-    for (origin, charged) in [(PEER, false), (ALICE, true)] {
+    for (origin, charged) in [(peer(7), false), (ALICE, true)] {
         let queue = queue_at(&time);
         queue
-            .push_from(origin, genuine.clone(), state, None)
+            .push_submission_with_state(genuine.clone(), state, None, SubmissionSource(origin))
             .expect("a genuine claim");
         assert_eq!(credit(&queue, origin).unwrap() < 3_000, charged);
     }
@@ -338,9 +354,14 @@ fn a_peer_is_not_charged_for_the_genuine_claims_it_passes_on() {
     other_payload.payload = payload.encode().unwrap();
     let queue = queue_at(&time);
     queue
-        .push_from(PEER, claim(other_payload.into()), state, None)
+        .push_submission_with_state(
+            claim(other_payload.into()),
+            state,
+            None,
+            SubmissionSource(peer(7)),
+        )
         .expect_err("the event does not bind this payload");
-    assert!(credit(&queue, PEER).unwrap() < 3_000);
+    assert!(credit(&queue, peer(7)).unwrap() < 3_000);
     let keeper = KeyPair::from_seed(vec![0x63; 32], Algorithm::Ed25519);
     let advance = accepted(
         &fixture,
@@ -349,8 +370,10 @@ fn a_peer_is_not_charged_for_the_genuine_claims_it_passes_on() {
         vec![fixture.advance.clone().into()],
     );
     let queue = queue_at(&time);
-    queue.push_from(PEER, advance, state, None).unwrap();
-    assert!(credit(&queue, PEER).unwrap() < 3_000);
+    queue
+        .push_submission_with_state(advance, state, None, SubmissionSource(peer(7)))
+        .unwrap();
+    assert!(credit(&queue, peer(7)).unwrap() < 3_000);
 }
 
 /// A wallet that retries through another node makes two copies of one claim, and each node
@@ -384,10 +407,20 @@ fn another_copy_of_a_pending_claim_costs_no_proof_check() {
     for (key, instructions) in [(&fixture.key, claim), (&keeper, advance)] {
         let queue = queue_at(&time);
         queue
-            .push_from(ALICE, copy(key, instructions.clone(), 0), state, None)
+            .push_submission_with_state(
+                copy(key, instructions.clone(), 0),
+                state,
+                None,
+                SubmissionSource(ALICE),
+            )
             .expect("the first copy");
         let refused = queue
-            .push_from(PEER, copy(key, instructions, 1), state, None)
+            .push_submission_with_state(
+                copy(key, instructions, 1),
+                state,
+                None,
+                SubmissionSource(peer(7)),
+            )
             .unwrap_err();
         assert!(
             matches!(
@@ -397,7 +430,7 @@ fn another_copy_of_a_pending_claim_costs_no_proof_check() {
             "{:?}",
             refused.err
         );
-        assert_eq!(credit(&queue, PEER), None, "nothing was checked");
+        assert_eq!(credit(&queue, peer(7)), None, "nothing was checked");
         assert_eq!(queue.active_len(), 1);
     }
 }

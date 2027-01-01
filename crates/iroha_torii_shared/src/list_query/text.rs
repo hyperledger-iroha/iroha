@@ -1021,7 +1021,8 @@ fn write_expr(expr: &FilterExpr, parent: Parent, f: &mut fmt::Formatter<'_>) -> 
 }
 
 impl fmt::Display for FilterExpr {
-    /// Canonical text form; `FilterExpr::parse` reads it back to the same tree.
+    /// Canonical text form for scalar literals. Object and array literals
+    /// render for diagnostics only and require the JSON form for transport.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write_expr(self, Parent::Root, f)
     }

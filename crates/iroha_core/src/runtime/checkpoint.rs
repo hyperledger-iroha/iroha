@@ -394,25 +394,23 @@ pub enum RecordAttestationError {
     Signature(String),
 }
 
-/// The adoption record this node's own store states (§13): the upgrade checkpoint the node was
-/// `configured` to adopt the foundation at, with the certified World roots around it and the
-/// committee of its height from `history`, the baseline this release founds a root on, and no
-/// authorizing governance record.
-///
-/// Every validator of a network derives the same record from its own store, so none signs a
-/// field another party supplied, and the statements a ratification collects agree only if the
-/// stores do.
+/// Derive the anchor of the original Taira network from the checkpoint it was `configured` to
+/// adopt at and the first certified successor, which commits the imported State root. No other
+/// network adopted the foundation over a predecessor's history. A validator never substitutes
+/// an authorization or selection supplied in a request.
 ///
 /// # Errors
-/// The node was not configured to adopt at a checkpoint, or its history does not certify the
-/// block at that height, the roots around it or its committee.
+/// This is another network, no checkpoint is configured, or certified history disagrees with it.
 pub fn adoption_record(
     history: &impl History,
     network: &NetworkId,
     configured: Option<&UpgradeCheckpointV1>,
 ) -> Result<AdoptionRecordV1, RecordAttestationError> {
+    if *network.as_bytes() != iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1 {
+        return Err(RecordAttestationError::NotAdopted);
+    }
     let configured = configured.ok_or(RecordAttestationError::NotAdopted)?;
-    let differs = |reason| RecordAttestationError::History(reason);
+    let differs = RecordAttestationError::History;
     let block_hash: &[u8; 32] = configured.block_hash.as_ref();
     if history.block_hash(configured.height) != Some(*block_hash) {
         return Err(differs("another block at the adoption height"));
@@ -443,18 +441,10 @@ pub fn adoption_record(
     })
 }
 
-/// Sign this node's statement of the adoption `record` (§13), after checking every field of it
-/// against the node's own store.
-///
-/// The record names this network and the upgrade checkpoint the node was `configured` to adopt
-/// the foundation at, with no authorizing governance record, because node configuration
-/// authorized that adoption. `history` certifies the block at that height, the World root the
-/// predecessor certified after it, the root the first foundation block executed on, and the
-/// committee of the adoption height. Its selection is the baseline this release founds a root
-/// on. The node signs only while its key is a member of the current `committee`.
+/// Sign only the exact record the validator derives locally with [`adoption_record`].
 ///
 /// # Errors
-/// The first check that fails; the node then signs nothing.
+/// The signer is outside the current committee, the record differs, or signing fails.
 pub fn attest_anchor(
     history: &impl History,
     network: &NetworkId,
@@ -470,42 +460,15 @@ pub fn attest_anchor(
     if record.network != *network {
         return Err(RecordAttestationError::Network);
     }
-    let adopted = configured.is_some_and(|checkpoint| {
-        let block_hash: &[u8; 32] = checkpoint.block_hash.as_ref();
-        checkpoint.height == record.height && *block_hash == record.block_hash
-    });
-    if !adopted || record.authorization != [0; 32] {
+    let expected = adoption_record(history, network, configured)?;
+    if record.height != expected.height
+        || record.block_hash != expected.block_hash
+        || record.authorization != expected.authorization
+    {
         return Err(RecordAttestationError::NotAdopted);
     }
-    let differs = |reason| RecordAttestationError::History(reason);
-    if history.block_hash(record.height) != Some(record.block_hash) {
-        return Err(differs("another block at the adoption height"));
-    }
-    if history.world_root(record.height) != Some(record.predecessor_world_root) {
-        return Err(differs(
-            "another certified World root at the adoption height",
-        ));
-    }
-    let successor = record
-        .height
-        .checked_add(1)
-        .ok_or_else(|| differs("no block follows the adoption height"))?;
-    if history.parent_world_root(successor) != Some(record.imported_state_root) {
-        return Err(differs(
-            "another certified parent World root of the first foundation block",
-        ));
-    }
-    let adopting = history
-        .committee(record.height)
-        .ok_or_else(|| differs("no certified committee at the adoption height"))?;
-    if committee_digest(&adopting).ok() != Some(record.committee) {
-        return Err(differs("another committee at the adoption height"));
-    }
-    let founded = super::release_catalog()
-        .map_err(|error| RecordAttestationError::Signature(error.to_string()))?
-        .baseline_id;
-    if record.selection != founded {
-        return Err(differs("another founded selection"));
+    if *record != expected {
+        return Err(RecordAttestationError::History("another adoption record"));
     }
     RuntimeAdoptionAnchorV1::statement(record, validator)
         .map_err(|error| RecordAttestationError::Signature(error.to_string()))?

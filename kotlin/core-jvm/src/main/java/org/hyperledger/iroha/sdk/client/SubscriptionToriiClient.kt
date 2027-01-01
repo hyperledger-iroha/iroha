@@ -22,6 +22,8 @@ class SubscriptionToriiClient private constructor(builder: Builder) : AutoClosea
     private val executor: HttpTransportExecutor = HttpTransportScope.create(builder.executor)
     private val baseUri: URI = builder.baseUri
     private val allowLocalDevelopmentHttp: Boolean = builder.allowLocalDevelopmentHttp
+    private val localSigningContext: LocalSigningContext? = builder.localSigningContext
+    private val canonicalAuth: ToriiCanonicalRequestAuth? = builder.canonicalAuth
     private val timeout: Duration? = builder.timeout
     private val defaultHeaders: Map<String, String> = Collections.unmodifiableMap(LinkedHashMap(builder.defaultHeaders))
     private val observers: List<ClientObserver> = builder.observers.toList()
@@ -34,10 +36,18 @@ class SubscriptionToriiClient private constructor(builder: Builder) : AutoClosea
         return unsupportedServerSideSigning("/v1/subscriptions")
     }
 
-    fun getSubscription(subscriptionId: String): CompletableFuture<SubscriptionRecord?> {
+    /**
+     * Read one subscription, signed when [canonicalAuth] or the client-wide canonical auth is
+     * configured. An unsigned read sees public data spaces only.
+     */
+    @JvmOverloads
+    fun getSubscription(
+        subscriptionId: String,
+        canonicalAuth: ToriiCanonicalRequestAuth? = null,
+    ): CompletableFuture<SubscriptionRecord?> {
         val normalizedId = requireNonBlank(subscriptionId, "subscription_id")
         val path = "$SUBSCRIPTIONS_PATH/${urlEncode(normalizedId)}"
-        val request = buildGetRequest(path, emptyMap())
+        val request = buildGetRequest(path, emptyMap(), canonicalAuth ?: this.canonicalAuth)
         notifyRequest(request)
         return executeHttpRequestAllowingNotFound(request, SubscriptionJsonParser::parseSubscriptionRecord)
     }
@@ -62,9 +72,20 @@ class SubscriptionToriiClient private constructor(builder: Builder) : AutoClosea
         return executeHttpRequest(transport, SubscriptionJsonParser::parseActionResponse)
     }
 
-    private fun buildGetRequest(path: String, query: Map<String, String>): TransportRequest {
+    private fun buildGetRequest(
+        path: String,
+        query: Map<String, String>,
+        canonicalAuth: ToriiCanonicalRequestAuth?,
+    ): TransportRequest {
         val target = appendQuery(resolvePath(path), query)
-        val headers = mergeHeaders()
+        val headers = LinkedHashMap(mergeHeaders())
+        if (canonicalAuth != null) {
+            requireCanonicalHeadersUnset(headers)
+            val context = checkNotNull(localSigningContext) {
+                "localSigningContext must be configured before signing a subscription request"
+            }
+            headers.putAll(canonicalAuth.headers(context.networkId(), "GET", target, null))
+        }
         TransportSecurity.requireHttpRequestAllowed(
             "SubscriptionToriiClient",
             baseUri,
@@ -99,6 +120,12 @@ class SubscriptionToriiClient private constructor(builder: Builder) : AutoClosea
         val headers = LinkedHashMap(defaultHeaders)
         ensureHeader(headers, "Accept", "application/json")
         return headers
+    }
+
+    private fun requireCanonicalHeadersUnset(headers: Map<String, String>) {
+        require(headers.keys.none { candidate ->
+            CANONICAL_AUTH_HEADERS.any { it.equals(candidate, ignoreCase = true) }
+        }) { "canonical request headers must be supplied only through canonicalAuth" }
     }
 
     private fun ensureHeader(headers: MutableMap<String, String>, name: String, value: String) {
@@ -171,6 +198,8 @@ class SubscriptionToriiClient private constructor(builder: Builder) : AutoClosea
         internal var executor: HttpTransportExecutor? = null
         internal var baseUri: URI = URI.create("http://localhost:8080")
         internal var allowLocalDevelopmentHttp: Boolean = false
+        internal var localSigningContext: LocalSigningContext? = null
+        internal var canonicalAuth: ToriiCanonicalRequestAuth? = null
         internal var timeout: Duration? = Duration.ofSeconds(15)
         internal val defaultHeaders = LinkedHashMap<String, String>()
         internal val observers = ArrayList<ClientObserver>()
@@ -185,6 +214,16 @@ class SubscriptionToriiClient private constructor(builder: Builder) : AutoClosea
         fun setAllowLocalDevelopmentHttp(allow: Boolean): Builder = apply {
             this.allowLocalDevelopmentHttp = allow
         }
+        /** Bind signed reads to one exact network. */
+        fun localSigningContext(localSigningContext: LocalSigningContext): Builder {
+            this.localSigningContext = localSigningContext
+            return this
+        }
+        /** Sign reads for this account by default; a signature only widens visibility. */
+        fun canonicalAuth(canonicalAuth: ToriiCanonicalRequestAuth): Builder {
+            this.canonicalAuth = canonicalAuth
+            return this
+        }
         fun timeout(timeout: Duration?): Builder { this.timeout = timeout; return this }
         fun addHeader(name: String, value: String): Builder { defaultHeaders[name] = value; return this }
         fun defaultHeaders(headers: Map<String, String>?): Builder { defaultHeaders.clear(); headers?.forEach { (key, value) -> defaultHeaders[key] = value }; return this }
@@ -196,6 +235,13 @@ class SubscriptionToriiClient private constructor(builder: Builder) : AutoClosea
     companion object {
         private const val PLANS_PATH = "/v1/subscriptions/plans"
         private const val SUBSCRIPTIONS_PATH = "/v1/subscriptions"
+        private val CANONICAL_AUTH_HEADERS = setOf(
+            CanonicalRequestSigner.HEADER_ACCOUNT,
+            CanonicalRequestSigner.HEADER_SIGNATURE,
+            CanonicalRequestSigner.HEADER_TIMESTAMP_MS,
+            CanonicalRequestSigner.HEADER_NONCE,
+            CanonicalRequestSigner.HEADER_PUBLIC_KEY,
+        )
 
         @JvmStatic fun builder(): Builder = Builder()
 

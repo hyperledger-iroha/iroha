@@ -214,35 +214,6 @@ impl TairaRoot {
     }
 }
 
-#[cfg(feature = "taira-cut")]
-impl TairaRoot {
-    /// The root of a private copy that was opened at the cut, before a boundary exists.
-    ///
-    /// Only [`super::taira_cut::cut_root`] calls this, with the audited decision of such a copy.
-    /// `first` is the first current decision that the same copy executed, or A itself while no
-    /// such block exists.
-    pub(super) fn at_cut(
-        origin: &TairaOriginV1,
-        anchor: Arc<TairaSourceAnchorV1>,
-        first: (HashOf<IrohaHeader>, Hash32),
-    ) -> Result<Self, ChainReadError> {
-        if anchor.genesis_hash() != origin.header().hash()
-            || anchor.network_id() != origin.initial_epoch().network_id
-            || anchor.core_header().instance != origin.instance()
-        {
-            return Err(ChainReadError::ForeignGenesis);
-        }
-        Ok(Self {
-            #[cfg(any(test, feature = "iroha-core-tests"))]
-            fixture: fixture::electorate(anchor.block_hash()),
-            anchor,
-            instance: origin.instance(),
-            first_block: first.0,
-            first_result: first.1,
-        })
-    }
-}
-
 /// Bind the audited archive to the same hash cut and physical frames that a reader will use.
 ///
 /// `hash_at` is the reader's own zero-based journal. The two archived frames are compared to the

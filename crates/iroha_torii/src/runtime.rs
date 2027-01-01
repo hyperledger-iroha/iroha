@@ -2365,7 +2365,7 @@ mod tests {
                 1_714_000_444,
                 Vec::new(),
             ),
-        ));
+        )).expect("persist projection checkpoint");
         let resp = handle_node_capabilities(std::sync::Arc::new(state))
             .await
             .expect("ok");
@@ -2433,7 +2433,7 @@ mod tests {
                     blob_hash: iroha_data_model::da::types::BlobDigest::new([0x33; 32]),
                 }],
             ),
-        ));
+        )).expect("persist projection checkpoint");
         let resp = handle_node_query_projection_checkpoint(std::sync::Arc::new(state))
             .await
             .expect("checkpoint response");

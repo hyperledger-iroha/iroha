@@ -364,7 +364,8 @@ class NativeInventoryTests(unittest.TestCase):
                  'f40_disjoint_restart_requires_room_for_the_exact_prepare_body',
                  'f40_disjoint_pair_retains_custody_until_a_third_store_reopens_in_view',
                  'f40_full_disjoint_stores_recover_when_the_third_original_signer_returns',
-                 'f40_disjoint_full_stores_recover_with_fresh_capacity_on_one_quorum')),
+                 'f40_disjoint_full_stores_recover_with_fresh_capacity_on_one_quorum',
+                 'f40_disjoint_full_stores_progress_without_new_capacity')),
             'native borrowed paid AMX proof custody': (
                 ('sumeragi/amx/native/tests.rs', 'sumeragi/amx/native/tests/paid_borrowed_custody.rs', 'paid_borrowed_custody', 'sumeragi::amx::native::tests::paid_borrowed_custody'),
                 ('native_amx_persisted_paid_borrowed_prepared_proof_clone_retains_original_graph_and_lifetime', 'native_amx_original_begin_instruction_refusal_preserves_same_pool_and_last_owner_ledger', 'native_amx_paid_owned_queue_and_payload_clones_retain_original_proof_graph_and_last_owner_charge')),

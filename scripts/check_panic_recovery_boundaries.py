@@ -10,6 +10,7 @@ import re
 import stat
 import subprocess
 import sys
+from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
 
@@ -312,7 +313,27 @@ BOUNDARY_IDENTIFIERS = {
     # every callback must be reviewed like an explicit spawn site.
     "upgrade_task": frozenset({"on_upgrade"}),
 }
-RAW_STRING_PREFIX = re.compile(r"(?:br|rb|r)(?P<hashes>#{0,255})\"")
+# One lexeme at a position; the alternatives are tried in this order. An unnamed
+# match is a complete token. The checker lexes about 54 MB of source, so the
+# common cases must not run Python code for each character.
+RUST_LEXEME = re.compile(
+    r'''
+      (?P<blank>\s+|//[^\n]*\n?)
+    | (?P<block_comment>/\*)
+    | (?P<raw_string>(?:br|rb|r)(?P<hashes>\#{0,255})")
+      # A string runs to its closing quote, or to the end of the source.
+    | [bc]?"(?:[^"\\]+|\\.)*(?:"|\\?\Z)
+      # A lifetime such as `'a` is an identifier marker, while a character
+      # literal has a closing quote on its line. Only the literal is one token.
+    | b?'(?:\\[^\n](?:[^'\\\n]|\\[^\n])*|[^\\])'
+    | [A-Za-z_]\w*
+      # Only a letter begins an identifier; the lexer asks `str.isalpha`.
+    | (?P<non_ascii>[^\x00-\x7f])
+    | ::|=>|->|\.\.=|\.\.\.|\.\.|.
+    ''',
+    re.VERBOSE | re.DOTALL,
+)
+BLOCK_COMMENT_EDGE = re.compile(r"/\*|\*/")
 
 
 class RustToken(NamedTuple):
@@ -330,100 +351,32 @@ def _rust_tokens(source: str) -> list[RustToken]:
     cursor = 0
     length = len(source)
     while cursor < length:
-        char = source[cursor]
-        if char.isspace():
-            cursor += 1
+        found = RUST_LEXEME.match(source, cursor)
+        end = found.end()
+        kind = found.lastgroup
+        if kind == "blank":
+            cursor = end
             continue
-        if source.startswith("//", cursor):
-            newline = source.find("\n", cursor + 2)
-            cursor = length if newline < 0 else newline + 1
-            continue
-        if source.startswith("/*", cursor):
+        if kind == "block_comment":
+            # Block comments nest, which one expression cannot describe.
             depth = 1
-            end = cursor + 2
-            while end < length and depth:
-                if source.startswith("/*", end):
-                    depth += 1
-                    end += 2
-                elif source.startswith("*/", end):
-                    depth -= 1
-                    end += 2
-                else:
-                    end += 1
-            cursor = end
-            continue
-
-        raw = RAW_STRING_PREFIX.match(source, cursor)
-        if raw is not None:
-            delimiter = '"' + raw.group("hashes")
-            end = source.find(delimiter, raw.end())
-            end = length if end < 0 else end + len(delimiter)
-            tokens.append(RustToken(source[cursor:end], cursor, end))
-            cursor = end
-            continue
-
-        literal_prefix = 1 if char in {"b", "c"} and cursor + 1 < length else 0
-        quote_at = cursor + literal_prefix
-        if quote_at < length and source[quote_at] == '"':
-            end = quote_at + 1
-            escaped = False
-            while end < length:
-                current = source[end]
-                end += 1
-                if escaped:
-                    escaped = False
-                elif current == "\\":
-                    escaped = True
-                elif current == '"':
+            while depth:
+                edge = BLOCK_COMMENT_EDGE.search(source, end)
+                if edge is None:
+                    end = length
                     break
-            tokens.append(RustToken(source[cursor:end], cursor, end))
+                depth += 1 if edge.group() == "/*" else -1
+                end = edge.end()
             cursor = end
             continue
-
-        # A lifetime such as `'a` is an identifier marker, while a character
-        # literal has a closing quote. Preserve either as a single token.
-        if char == "'" or (char == "b" and cursor + 1 < length and source[cursor + 1] == "'"):
-            quote_at = cursor if char == "'" else cursor + 1
-            end = quote_at + 1
-            closed = False
-            if end < length and source[end] == "\\":
-                escaped = False
-                while end < length and source[end] != "\n":
-                    current = source[end]
-                    end += 1
-                    if escaped:
-                        escaped = False
-                    elif current == "\\":
-                        escaped = True
-                    elif current == "'":
-                        closed = True
-                        break
-            elif end + 1 < length and source[end + 1] == "'":
-                end += 2
-                closed = True
-            if closed:
-                tokens.append(RustToken(source[cursor:end], cursor, end))
-                cursor = end
-                continue
-
-        if char == "_" or char.isalpha():
-            end = cursor + 1
+        if kind == "raw_string":
+            delimiter = '"' + found.group("hashes")
+            end = source.find(delimiter, end)
+            end = length if end < 0 else end + len(delimiter)
+        elif kind == "non_ascii" and source[cursor].isalpha():
             while end < length and (source[end] == "_" or source[end].isalnum()):
                 end += 1
-            tokens.append(RustToken(source[cursor:end], cursor, end))
-            cursor = end
-            continue
-
-        matched = next(
-            (
-                punctuation
-                for punctuation in ("::", "=>", "->", "..=", "...", "..")
-                if source.startswith(punctuation, cursor)
-            ),
-            char,
-        )
-        end = cursor + len(matched)
-        tokens.append(RustToken(matched, cursor, end))
+        tokens.append(RustToken(source[cursor:end], cursor, end))
         cursor = end
     return tokens
 
@@ -779,26 +732,68 @@ def _bare_std_thread_lines(source: str) -> list[int]:
     return sorted(set(failures))
 
 
-def _source_inventory(path: Path, root: Path) -> tuple[str, dict[str, int]]:
-    """Fingerprint one complete source file and summarize boundary spellings."""
+class SourceReference(NamedTuple):
+    """One ``include!`` or ``#[path]`` site, or one ``mod child;`` declaration."""
 
-    payload = _stable_read_bytes(path)
-    source = payload.decode("utf-8")
+    kind: str
+    line: int
+    # The static path literal, the child module's name, or ``None`` when the
+    # site names no static path.
+    name: str | None
+    inline_modules: tuple[str, ...]
+
+
+class SourceFacts(NamedTuple):
+    """What the checks need from one Rust source; each field depends on its text alone."""
+
+    boundary_spellings: dict[tuple[str, str], int]
+    boundary_aliases: dict[str, str]
+    boundary_item_references: list[tuple[int, str, str]]
+    path_references: list[SourceReference]
+    child_modules: list[SourceReference]
+
+
+@lru_cache(maxsize=None)
+def _source_facts(source: str) -> SourceFacts:
+    """Lex one source text once for every check and for the final recheck.
+
+    The guard reads each file from disk again whenever it needs it. Only the
+    result for identical text is reused, so a changed file is always lexed.
+    """
+
     tokens = _rust_tokens(source)
     identifier_kind = {
         identifier: kind
         for kind, identifiers in BOUNDARY_IDENTIFIERS.items()
         for identifier in identifiers
     }
-    counts = {kind: 0 for kind in BOUNDARY_IDENTIFIERS}
-    spelling_counts: dict[tuple[str, str], int] = {}
+    spellings: dict[tuple[str, str], int] = {}
     for token in tokens:
         kind = identifier_kind.get(token.text)
-        if kind is None:
-            continue
-        counts[kind] += 1
-        key = (kind, token.text)
-        spelling_counts[key] = spelling_counts.get(key, 0) + 1
+        if kind is not None:
+            key = (kind, token.text)
+            spellings[key] = spellings.get(key, 0) + 1
+    path_references, child_modules = _source_reference_sites(source, tokens)
+    return SourceFacts(
+        spellings,
+        _boundary_aliases(tokens),
+        [
+            (source.count("\n", 0, tokens[index].start) + 1, kind, identifier)
+            for index, kind, identifier in _boundary_function_item_references(tokens)
+        ],
+        path_references,
+        child_modules,
+    )
+
+
+def _source_inventory(path: Path, root: Path) -> tuple[str, dict[str, int]]:
+    """Fingerprint one complete source file and summarize boundary spellings."""
+
+    payload = _stable_read_bytes(path)
+    spelling_counts = _source_facts(payload.decode("utf-8")).boundary_spellings
+    counts = {kind: 0 for kind in BOUNDARY_IDENTIFIERS}
+    for (kind, _), count in spelling_counts.items():
+        counts[kind] += count
     relative = path.relative_to(root).as_posix()
     rendered_sites = ",".join(
         f"{kind}:{identifier}={count}"
@@ -1108,7 +1103,7 @@ def _cargo_target_source_paths(
 ) -> tuple[list[Path], list[str]]:
     """Resolve Cargo targets even when Git ignore rules hide their sources."""
 
-    audited_roots = tuple((root / relative).resolve() for relative in AUDITED_SOURCE_PATHS)
+    audited_roots = _resolved_audited_roots(root)
     sources: list[Path] = []
     failures: list[str] = []
     if audited_files is None:
@@ -1151,40 +1146,35 @@ def _inline_module_contexts(tokens: list[RustToken]) -> list[tuple[str, ...]]:
             inline_openings[index + 2] = name
 
     contexts: list[tuple[str, ...]] = []
-    stack: list[tuple[int, str]] = []
+    current: tuple[str, ...] = ()
+    opened_at: list[int] = []
     depth = 0
     for index, token in enumerate(tokens):
-        contexts.append(tuple(name for _, name in stack))
+        contexts.append(current)
         if token.text == "{":
             depth += 1
             if index in inline_openings:
-                stack.append((depth, inline_openings[index]))
+                opened_at.append(depth)
+                current = (*current, inline_openings[index])
         elif token.text == "}":
-            while stack and stack[-1][0] == depth:
-                stack.pop()
+            while opened_at and opened_at[-1] == depth:
+                opened_at.pop()
+                current = current[:-1]
             depth = max(0, depth - 1)
     return contexts
 
 
-def _rust_textual_source_references(
-    path: Path,
-    root: Path,
-    *,
-    cargo_target_roots: set[Path] | None = None,
-) -> tuple[list[Path], list[str]]:
-    """Resolve literal includes plus explicit and conventional Rust modules."""
+def _source_reference_sites(
+    source: str, tokens: list[RustToken]
+) -> tuple[list[SourceReference], list[SourceReference]]:
+    """Find each source-path site and each out-of-line module in one source text."""
 
-    if cargo_target_roots is None:
-        cargo_target_roots = set()
-    module_directories = _rust_module_directories(
-        path, cargo_target_root=path.resolve() in cargo_target_roots
-    )
-    source = path.read_text(encoding="utf-8")
-    tokens = _rust_tokens(source)
     contexts = _inline_module_contexts(tokens)
-    # (kind, source token, literal, module-relative base)
-    references: list[tuple[str, RustToken, str | None, Path]] = []
+    path_references: list[SourceReference] = []
     path_overrides: set[int] = set()
+
+    def line(token: RustToken) -> int:
+        return source.count("\n", 0, token.start) + 1
 
     for index, token in enumerate(tokens):
         if (
@@ -1206,13 +1196,13 @@ def _rust_textual_source_references(
                     and tokens[close_at].text == closing
                 ):
                     literal = candidate_literal
-            references.append(("include!", token, literal, path.parent))
+            path_references.append(SourceReference("include!", line(token), literal, ()))
 
         if token.text != "#" or index + 1 >= len(tokens) or tokens[index + 1].text != "[":
             continue
         end = _attribute_end(tokens, index)
         if end is None:
-            references.append(("#[path]", token, None, path.parent))
+            path_references.append(SourceReference("#[path]", line(token), None, ()))
             continue
         literal = None
         path_token = token
@@ -1240,63 +1230,89 @@ def _rust_textual_source_references(
                     cursor += 1
         if cursor < len(tokens) and tokens[cursor].text == "mod":
             path_overrides.add(cursor)
-        # Explicit #[path] values are relative to the containing source file;
-        # each enclosing inline module contributes one directory component.
-        # Unlike an ordinary `mod child;`, an out-of-line module's own stem is
-        # not inserted into this base.
-        module_bases = [path.parent.joinpath(*contexts[index])]
-        if literal:
-            existing_bases = [
-                base
-                for base in module_bases
-                if (base / literal).exists() or (base / literal).is_symlink()
-            ]
-        else:
-            existing_bases = []
-        for module_base in existing_bases or module_bases[:1]:
-            references.append(("#[path]", path_token, literal, module_base))
+        path_references.append(
+            SourceReference("#[path]", line(path_token), literal, contexts[index])
+        )
 
+    child_modules: list[SourceReference] = []
     for index, token in enumerate(tokens):
         if token.text != "mod" or index in path_overrides or index + 2 >= len(tokens):
             continue
         name = tokens[index + 1].text
-        if not (name[0].isalpha() or name[0] == "_") or tokens[index + 2].text != ";":
-            continue
+        if (name[0].isalpha() or name[0] == "_") and tokens[index + 2].text == ";":
+            child_modules.append(
+                SourceReference("mod", line(token), name, contexts[index])
+            )
+    return path_references, child_modules
+
+
+def _resolved_audited_roots(root: Path) -> tuple[Path, ...]:
+    """Every audited source path with its symbolic links followed."""
+
+    return tuple((root / relative).resolve() for relative in AUDITED_SOURCE_PATHS)
+
+
+def _rust_textual_source_references(
+    path: Path,
+    root: Path,
+    *,
+    cargo_target_roots: set[Path] | None = None,
+    audited_roots: tuple[Path, ...] | None = None,
+) -> tuple[list[Path], list[str]]:
+    """Resolve literal includes plus explicit and conventional Rust modules.
+
+    A caller that walks many sources passes ``audited_roots`` once for the walk.
+    """
+
+    if cargo_target_roots is None:
+        cargo_target_roots = set()
+    if audited_roots is None:
+        audited_roots = _resolved_audited_roots(root)
+    module_directories = _rust_module_directories(
+        path, cargo_target_root=path.resolve() in cargo_target_roots
+    )
+    facts = _source_facts(path.read_text(encoding="utf-8"))
+    relative_source = path.relative_to(root).as_posix()
+    # (kind, line, literal, module-relative base). Explicit #[path] values are
+    # relative to the containing source file; each enclosing inline module
+    # contributes one directory component. Unlike an ordinary `mod child;`, an
+    # out-of-line module's own stem is not inserted into this base.
+    references: list[tuple[str, int, str | None, Path]] = [
+        (site.kind, site.line, site.name, path.parent.joinpath(*site.inline_modules))
+        for site in facts.path_references
+    ]
+
+    for site in facts.child_modules:
         existing: list[Path] = []
         for module_directory in module_directories:
-            module_base = module_directory.joinpath(*contexts[index])
+            module_base = module_directory.joinpath(*site.inline_modules)
             candidates = (
-                module_base / f"{name}.rs",
-                module_base / name / "mod.rs",
+                module_base / f"{site.name}.rs",
+                module_base / site.name / "mod.rs",
             )
             context_existing = [
                 candidate for candidate in candidates if candidate.is_file()
             ]
             if len(context_existing) > 1:
-                relative_source = path.relative_to(root).as_posix()
-                line = source.count("\n", 0, token.start) + 1
                 rendered = ", ".join(
                     candidate.relative_to(root).as_posix()
                     for candidate in context_existing
                 )
                 return [], [
-                    f"{relative_source}:{line}: mod {name} has ambiguous source files: {rendered}"
+                    f"{relative_source}:{site.line}: mod {site.name} has ambiguous source files: {rendered}"
                 ]
             existing.extend(context_existing)
         existing = sorted(set(existing))
         if existing:
             for candidate in existing:
-                references.append(("mod", token, candidate.name, candidate.parent))
+                references.append(("mod", site.line, candidate.name, candidate.parent))
         else:
-            module_base = module_directories[0].joinpath(*contexts[index])
-            references.append(("mod", token, None, module_base))
+            module_base = module_directories[0].joinpath(*site.inline_modules)
+            references.append(("mod", site.line, None, module_base))
 
-    audited_roots = tuple((root / relative).resolve() for relative in AUDITED_SOURCE_PATHS)
     resolved: list[Path] = []
     failures: list[str] = []
-    relative_source = path.relative_to(root).as_posix()
-    for kind, token, literal, base in references:
-        line = source.count("\n", 0, token.start) + 1
+    for kind, line, literal, base in references:
         if literal is None or not literal or "\0" in literal:
             failures.append(
                 f"{relative_source}:{line}: {kind} must name one static local source file"
@@ -1329,6 +1345,7 @@ def torii_rust_source_closure(
 
     cargo_sources, cargo_failures = _cargo_target_source_paths(root, audited_files)
     cargo_target_roots = {path.resolve() for path in cargo_sources}
+    audited_roots = _resolved_audited_roots(root)
     pending.extend(cargo_sources)
 
     sources: dict[Path, Path] = {}
@@ -1341,7 +1358,10 @@ def torii_rust_source_closure(
         sources[canonical] = path
         try:
             references, reference_failures = _rust_textual_source_references(
-                path, root, cargo_target_roots=cargo_target_roots
+                path,
+                root,
+                cargo_target_roots=cargo_target_roots,
+                audited_roots=audited_roots,
             )
         except UnicodeDecodeError:
             failures.append(
@@ -1405,18 +1425,15 @@ def torii_boundary_alias_failures(
     if source_paths is None:
         source_paths, _ = torii_rust_source_closure(root)
     for path in source_paths:
-        source = path.read_text(encoding="utf-8")
-        tokens = _rust_tokens(source)
-        aliases = _boundary_aliases(tokens)
-        for alias, kind in sorted(aliases.items()):
+        facts = _source_facts(path.read_text(encoding="utf-8"))
+        for alias, kind in sorted(facts.boundary_aliases.items()):
             relative = path.relative_to(root).as_posix()
             failures.append(
                 f"{relative}: {kind} boundary alias {alias!r} is forbidden; "
                 "use the audited spelling so cross-module calls remain visible"
             )
-        for index, kind, identifier in _boundary_function_item_references(tokens):
+        for line, kind, identifier in facts.boundary_item_references:
             relative = path.relative_to(root).as_posix()
-            line = source.count("\n", 0, tokens[index].start) + 1
             failures.append(
                 f"{relative}:{line}: {kind} boundary function item {identifier!r} "
                 "is forbidden outside a direct audited call"
@@ -1492,7 +1509,7 @@ def torii_source_path_failures(
                     "must not be group- or world-writable"
                 )
 
-    audited_roots = tuple((root / relative).resolve() for relative in AUDITED_SOURCE_PATHS)
+    audited_roots = _resolved_audited_roots(root)
     audited_files = {path.resolve() for path in audited_paths}
     if git_entries is not None:
         for source_path in source_paths:

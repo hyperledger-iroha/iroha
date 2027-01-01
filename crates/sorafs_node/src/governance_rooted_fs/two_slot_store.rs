@@ -971,7 +971,15 @@ impl RootedDirectory {
         &self,
         config: TwoSlotStoreConfigV1,
     ) -> io::Result<TwoSlotSnapshotV1> {
-        load_existing_two_slot_store_v1(self, config)
+        read_existing_two_slot_store_v1(self, config, TwoSlotStoreV1::load)
+    }
+    /// Return the generation and record digest an initialized store has committed, without
+    /// reading its payload. See [`TwoSlotStoreV1::committed_identity`].
+    pub(super) fn existing_two_slot_store_identity_v1(
+        &self,
+        config: TwoSlotStoreConfigV1,
+    ) -> io::Result<(u64, [u8; 32])> {
+        read_existing_two_slot_store_v1(self, config, TwoSlotStoreV1::committed_identity)
     }
     #[cfg(test)]
     fn open_or_create_two_slot_store_v1_with_init_hook<Hook>(
@@ -2530,6 +2538,44 @@ fn read_two_slot_record_stable(
         "governance two-slot record did not stabilize during bounded read",
     ))
 }
+/// Read the generation and record digest named by one commit trailer.
+///
+/// An unwritten or interrupted slot has a zero trailer and yields `None`.
+fn read_two_slot_trailer_identity(
+    store: &TwoSlotStoreV1,
+    slot_id: usize,
+) -> io::Result<Option<(u64, [u8; 32])>> {
+    let slot = store.slots.get(slot_id).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "governance two-slot id is invalid",
+        )
+    })?;
+    let region = read_exact_file_region(
+        &slot.handle,
+        store.layout.trailer_offset,
+        store.layout.commit_trailer_region_bytes,
+    )?;
+    if region.iter().all(|byte| *byte == 0) {
+        return Ok(None);
+    }
+    let region: TwoSlotCommitTrailerRegionV1 =
+        decode_two_slot_value(&region, "governance two-slot commit trailer")?;
+    let trailer = region.trailer;
+    if region.reserved != [0; TWO_SLOT_COMMIT_TRAILER_RESERVED_BYTES_V1]
+        || trailer.format_version != TWO_SLOT_FORMAT_VERSION_V1
+        || trailer.binding_digest != store.binding_digest
+        || usize::from(trailer.slot_id) != slot_id
+        || trailer.generation == 0
+        || trailer.commit_marker != TWO_SLOT_COMMIT_MARKER_V1
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "governance two-slot commit trailer is malformed",
+        ));
+    }
+    Ok(Some((trailer.generation, trailer.record_digest)))
+}
 fn select_two_slot_record_unlocked(store: &TwoSlotStoreV1) -> io::Result<TwoSlotCommittedRecordV1> {
     verify_two_slot_headers(store)?;
     let left = read_two_slot_record_stable(store, 0)?;
@@ -2976,6 +3022,30 @@ impl TwoSlotStoreV1 {
             (Err(error), _) => Err(TwoSlotTryErrorV1::Io(error)),
             (Ok(_), Err(error)) => Err(TwoSlotTryErrorV1::Io(error)),
         }
+    }
+    /// Return the generation and record digest named by the newest commit trailer.
+    ///
+    /// No payload is read or verified. The result only tells whether a snapshot which
+    /// [`Self::load`] already verified is still the committed one.
+    pub(super) fn committed_identity(&self) -> io::Result<(u64, [u8; 32])> {
+        self.with_exclusive_lock(|store| {
+            let left = read_two_slot_trailer_identity(store, 0)?;
+            let right = read_two_slot_trailer_identity(store, 1)?;
+            if let (Some((left, _)), Some((right, _))) = (left, right)
+                && left == right
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "governance two-slot records have an ambiguous equal generation",
+                ));
+            }
+            left.max(right).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "governance two-slot store has no committed record",
+                )
+            })
+        })
     }
     /// Load the highest complete record after strict pair and lineage checks.
     pub(super) fn load(&self) -> io::Result<TwoSlotSnapshotV1> {
@@ -3943,19 +4013,13 @@ fn open_valid_two_slot_canonical(
         Err(error) => Err(error),
     }
 }
-fn load_existing_two_slot_store_v1(
+/// Open an initialized store through a read-only root and run one `read` on it. The init lock
+/// and the root must still be the opened ones afterwards.
+fn read_existing_two_slot_store_v1<Output>(
     root: &RootedDirectory,
     config: TwoSlotStoreConfigV1,
-) -> io::Result<TwoSlotSnapshotV1> {
-    let store = open_existing_read_only_two_slot_store_v1(root, config)?;
-    let snapshot = store.load()?;
-    root.verify()?;
-    Ok(snapshot)
-}
-fn open_existing_read_only_two_slot_store_v1(
-    root: &RootedDirectory,
-    config: TwoSlotStoreConfigV1,
-) -> io::Result<TwoSlotStoreV1> {
+    read: impl FnOnce(&TwoSlotStoreV1) -> io::Result<Output>,
+) -> io::Result<Output> {
     if root.writable {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -3980,7 +4044,7 @@ fn open_existing_read_only_two_slot_store_v1(
     root.verify_file_binding(&init_lock_name, &init_lock, init_lock_identity, 0, true)?;
     let directory = root.open_directory(OsStr::new(&config.store_name))?;
     let store = open_existing_two_slot_store(directory, config, init_lock_identity)?;
-    let _ = store.load()?;
+    let output = read(&store)?;
     root.verify_file_binding(&init_lock_name, &init_lock, init_lock_identity, 0, true)?;
     #[cfg(windows)]
     if platform::private_storage_acl_snapshot(&init_lock, &init_lock_path)? != init_lock_acl {
@@ -3990,7 +4054,7 @@ fn open_existing_read_only_two_slot_store_v1(
         ));
     }
     root.verify()?;
-    Ok(store)
+    Ok(output)
 }
 fn open_or_create_two_slot_store_v1_once<Hook>(
     root: &RootedDirectory,

@@ -250,7 +250,7 @@ fn publish_iso_native_outcomes(
             ))
         })?;
     runtime
-        .resolve_native_payment_return_reports(&request.message_id)
+        .resolve_native_payment_return_reports(&request.key)
         .map_err(|error| {
             pipeline_status_projection_error(format!(
                 "ISO native return report could not be durably resolved: {error:?}"

@@ -72,6 +72,39 @@ struct IsoCurrencyBinding {
     asset_definition: String,
     max_amount: Quantity,
 }
+/// Identity of one admitted ISO message.
+///
+/// A sender chooses its own message ids, so an id is unique only together with the
+/// participant that sent it. One participant can never use up the ids of another.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct IsoMessageKey {
+    sender: String,
+    message_id: String,
+}
+impl IsoMessageKey {
+    /// Name the message `message_id` sent by the participant `sender`.
+    pub(crate) fn new(sender: &str, message_id: &str) -> Self {
+        Self {
+            sender: sender.to_owned(),
+            message_id: message_id.to_owned(),
+        }
+    }
+    /// Identity of an admitted record, whose sender is the participant that submitted it.
+    fn of_record(message_id: &str, parties: &IsoRecordParties) -> Self {
+        Self::new(&parties.admitting_participant_id, message_id)
+    }
+    /// Digest that names the durable files of this message. The length prefix keeps
+    /// different sender and id pairs from sharing one encoding.
+    fn digest(&self) -> String {
+        let Self { sender, message_id } = self;
+        sha256_hex(format!("{}:{sender}{message_id}", sender.len()).as_bytes())
+    }
+}
+impl core::fmt::Display for IsoMessageKey {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(formatter, "{} from {}", self.message_id, self.sender)
+    }
+}
 /// Runtime bridge configuration derived from Torii settings.
 #[derive(Clone)]
 pub struct Iso20022BridgeRuntime {
@@ -96,15 +129,16 @@ pub struct Iso20022BridgeRuntime {
     audit_export_dir: Option<PathBuf>,
     dedupe_ttl: Duration,
     state_lock: Arc<ReentrantMutex<()>>,
-    records: DashMap<String, IsoMessageRecordV2>,
-    tx_hash_index: DashMap<String, String>,
+    records: DashMap<IsoMessageKey, IsoMessageRecordV2>,
+    tx_hash_index: DashMap<String, IsoMessageKey>,
     // Derived bounded index; authoritative links remain in the lifecycle journal records.
-    pending_return_originals: DashMap<String, usize>,
+    pending_return_originals: DashMap<IsoMessageKey, usize>,
     projection_dirty: Arc<tokio::sync::Notify>,
-    payload_hash_index: DashMap<String, String>,
-    business_message_id_index: DashMap<String, String>,
-    uetr_index: DashMap<String, String>,
-    replay_tombstones: DashMap<String, IsoReplayTombstone>,
+    payload_hash_index: DashMap<String, IsoMessageKey>,
+    // Business message ids are chosen by the sender too, so each sender has its own.
+    business_message_id_index: DashMap<(String, String), IsoMessageKey>,
+    uetr_index: DashMap<String, IsoMessageKey>,
+    replay_tombstones: DashMap<IsoMessageKey, IsoReplayTombstone>,
     durable_store_usage: Arc<Mutex<IsoDurableStoreUsage>>,
     lifecycle_persistence_healthy: Arc<AtomicBool>,
     audit_persistence_healthy: Arc<AtomicBool>,
@@ -145,7 +179,7 @@ impl PartialEq for IsoRecordIncarnation {
 impl Eq for IsoRecordIncarnation {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct IsoLifecycleOriginalBinding {
-    message_id: String,
+    key: IsoMessageKey,
     incarnation: IsoRecordIncarnation,
     transaction_hash: Option<String>,
 }
@@ -199,7 +233,7 @@ impl IsoLifecycleAuthorization {
         let original = self
             .original
             .as_ref()
-            .filter(|binding| binding.message_id == referenced_id)
+            .filter(|binding| binding.key.message_id == referenced_id)
             .ok_or(MsgError::ValidationFailed)?;
         Ok(original.transaction_hash.as_deref())
     }
@@ -222,6 +256,14 @@ pub enum IsoAdmissionError {
     PersistenceUnavailable,
     /// The authenticated operator is not authorized for this participant operation.
     NotAuthorized,
+}
+/// Reason an ISO message cannot be read by its message id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IsoMessageLookupError {
+    /// No message with this id is visible to the caller.
+    Unknown,
+    /// Several participants sent the caller a message with this id.
+    SeveralSenders,
 }
 /// Detached signature covering one exact outbound ISO XML document.
 pub struct SignedIsoDocument {
@@ -931,11 +973,11 @@ const ISO_STATUS_HISTORY_MAX_ENCODED_BYTES_V1: usize = 256 * 1024;
 static ISO_RECORD_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 const ISO_CHANGE_REASON_MAX_ENTRIES_V1: usize = 64;
 const ISO_CHANGE_REASON_MAX_ENCODED_BYTES_V1: usize = 16 * 1024;
-const ISO_PERSISTED_AUDIT_INDEX_VERSION: u64 = 3;
+const ISO_PERSISTED_AUDIT_INDEX_VERSION: u64 = 4;
 const ISO_PERSISTED_AUDIT_INDEX_MAX_BYTES: u64 = 32 * 1024 * 1024;
 const ISO_PERSISTED_AUDIT_DIR: &str = "audit";
 const ISO_PERSISTED_REPLAY_TOMBSTONE_DIR: &str = "replay_tombstones";
-const ISO_PERSISTED_REPLAY_TOMBSTONE_VERSION: u64 = 2;
+const ISO_PERSISTED_REPLAY_TOMBSTONE_VERSION: u64 = 3;
 const ISO_PERSISTED_REPLAY_TOMBSTONE_DIGEST_FIELD: &str = "tombstone_sha256";
 const ISO_PERSISTED_LIFECYCLE_OPERATION_DIR: &str = "lifecycle_operations";
 const ISO_PERSISTED_LIFECYCLE_OPERATION_ID: &str = "pending-lifecycle-operation-v1";
@@ -1002,13 +1044,13 @@ impl core::fmt::Display for IsoLifecycleApplyError {
 }
 #[derive(Clone, Debug)]
 struct IsoPreparedRecordMutation {
-    message_id: String,
+    key: IsoMessageKey,
     previous: IsoMessageRecordV2,
     candidate: IsoMessageRecordV2,
 }
 #[derive(Clone, Debug)]
 struct IsoLifecycleJournalMutation {
-    message_id: String,
+    key: IsoMessageKey,
     previous_record_sha256: String,
     after_record: JsonValue,
 }
@@ -1048,6 +1090,7 @@ enum IsoDurableStoreUsageError {
 }
 #[derive(Debug)]
 struct IsoDurableStoreUsage {
+    // Both maps are keyed by durable file name.
     message_bytes: HashMap<String, u64>,
     tombstone_bytes: HashMap<String, u64>,
     bytes: u64,
@@ -1089,16 +1132,16 @@ impl IsoDurableStoreUsage {
         let mut tombstones = u64::try_from(self.tombstone_bytes.len())
             .map_err(|_| IsoDurableStoreUsageError::Accounting)?;
         let mut total = self.bytes;
-        for (index, &(kind, message_id, bytes)) in replacements.iter().enumerate() {
+        for (index, &(kind, file_name, bytes)) in replacements.iter().enumerate() {
             if bytes > ISO_PERSISTED_RECORD_MAX_BYTES {
                 return Err(IsoDurableStoreUsageError::EntryBytes);
             }
             let previous = replacements[..index]
                 .iter()
                 .rev()
-                .find(|&&(prior_kind, prior_id, _)| (prior_kind, prior_id) == (kind, message_id))
+                .find(|&&(prior_kind, prior_id, _)| (prior_kind, prior_id) == (kind, file_name))
                 .map(|&(_, _, size)| size)
-                .or_else(|| self.entries(kind).get(message_id).copied());
+                .or_else(|| self.entries(kind).get(file_name).copied());
             let directory_entries = match kind {
                 IsoDurableRecordKind::Message => &mut messages,
                 IsoDurableRecordKind::ReplayTombstone => &mut tombstones,
@@ -1129,47 +1172,47 @@ impl IsoDurableStoreUsage {
     fn record_replacement(
         &mut self,
         kind: IsoDurableRecordKind,
-        message_id: &str,
+        file_name: &str,
         bytes: u64,
     ) -> Result<(), IsoDurableStoreUsageError> {
-        let next_bytes = self.replacement_total_bytes(&[(kind, message_id, bytes)])?;
-        self.commit_replacement(kind, message_id, bytes, next_bytes);
+        let next_bytes = self.replacement_total_bytes(&[(kind, file_name, bytes)])?;
+        self.commit_replacement(kind, file_name, bytes, next_bytes);
         Ok(())
     }
     fn commit_replacement(
         &mut self,
         kind: IsoDurableRecordKind,
-        message_id: &str,
+        file_name: &str,
         bytes: u64,
         next_bytes: u64,
     ) {
-        self.entries_mut(kind).insert(message_id.to_owned(), bytes);
+        self.entries_mut(kind).insert(file_name.to_owned(), bytes);
         self.bytes = next_bytes;
     }
     fn record_existing(
         &mut self,
         kind: IsoDurableRecordKind,
-        message_id: &str,
+        file_name: &str,
         bytes: u64,
     ) -> Result<(), IsoDurableStoreUsageError> {
-        if self.entries(kind).contains_key(message_id) {
+        if self.entries(kind).contains_key(file_name) {
             return Err(IsoDurableStoreUsageError::DuplicateEntry);
         }
-        self.record_replacement(kind, message_id, bytes)
+        self.record_replacement(kind, file_name, bytes)
     }
     fn remove(
         &mut self,
         kind: IsoDurableRecordKind,
-        message_id: &str,
+        file_name: &str,
     ) -> Result<(), IsoDurableStoreUsageError> {
-        let Some(bytes) = self.entries(kind).get(message_id).copied() else {
+        let Some(bytes) = self.entries(kind).get(file_name).copied() else {
             return Ok(());
         };
         let next_bytes = self
             .bytes
             .checked_sub(bytes)
             .ok_or(IsoDurableStoreUsageError::Accounting)?;
-        self.entries_mut(kind).remove(message_id);
+        self.entries_mut(kind).remove(file_name);
         self.bytes = next_bytes;
         Ok(())
     }
@@ -2317,15 +2360,15 @@ impl Iso20022BridgeRuntime {
             .participants_by_key
             .get(operator_key)
             .ok_or(IsoAdmissionError::NotAuthorized)?;
-        let referenced_id = canonical_lifecycle_referenced_message_id(message_type, parsed)
-            .map_err(|_| IsoAdmissionError::NotAuthorized)?
+        let referenced = self
+            .referenced_message_key(message_type, parsed)?
             .ok_or(IsoAdmissionError::NotAuthorized)?;
         let _state_guard = self.state_lock.lock();
         let original = self
             .records
-            .get(&referenced_id)
+            .get(&referenced)
             .ok_or(IsoAdmissionError::NotAuthorized)?;
-        if !self.record_is_live_at(&referenced_id, &original, SystemTime::now()) {
+        if !self.record_is_live_at(&referenced, &original, SystemTime::now()) {
             return Err(IsoAdmissionError::NotAuthorized);
         }
         if original.parties.pinned_profile_id != profile.id
@@ -2365,7 +2408,7 @@ impl Iso20022BridgeRuntime {
         }
         let mut parties = original.parties.clone();
         let original_binding = IsoLifecycleOriginalBinding {
-            message_id: referenced_id,
+            key: referenced,
             incarnation: original.incarnation.clone(),
             transaction_hash: original.transaction_hash.clone(),
         };
@@ -2377,23 +2420,76 @@ impl Iso20022BridgeRuntime {
             original: Some(original_binding),
         })
     }
+    /// Find the message that a lifecycle message refers to by id.
+    ///
+    /// A cancellation names a message of its own sender. Every other lifecycle message goes
+    /// back to the participant that sent the original, so `AppHdr/To` names that sender.
+    fn referenced_message_key(
+        &self,
+        message_type: &str,
+        parsed: &ParsedMessage,
+    ) -> Result<Option<IsoMessageKey>, IsoAdmissionError> {
+        let Some(message_id) = canonical_lifecycle_referenced_message_id(message_type, parsed)
+            .map_err(|_| IsoAdmissionError::NotAuthorized)?
+        else {
+            return Ok(None);
+        };
+        let party = if message_type == "camt.056" {
+            AppHeaderParty::From
+        } else {
+            AppHeaderParty::To
+        };
+        let financial_id = app_header_financial_identifier(parsed, party)?
+            .ok_or(IsoAdmissionError::NotAuthorized)?;
+        let sender = self
+            .participants_by_financial_id
+            .get(&financial_id)
+            .ok_or(IsoAdmissionError::NotAuthorized)?;
+        Ok(Some(IsoMessageKey::new(sender, &message_id)))
+    }
     /// Authorize and snapshot one rich ISO record while holding the runtime state lock.
+    ///
+    /// Without a `sender`, the caller's own message comes first. After that the id must
+    /// belong to exactly one message that the caller may read.
     pub(crate) fn authorized_message_status(
         &self,
         operator_key: &PublicKey,
+        sender: Option<&str>,
         message_id: &str,
-    ) -> Option<IsoMessageStatus> {
+    ) -> Result<IsoMessageStatus, IsoMessageLookupError> {
         let _state_guard = self.state_lock.lock();
-        let record = self.records.get(message_id)?;
-        let authorized = self.audit_admin_keys.contains(operator_key)
-            || self
-                .participants_by_key
-                .get(operator_key)
-                .is_some_and(|participant| {
-                    record.parties.originator_participant_id == participant.id
-                        || record.parties.counterparty_participant_id == participant.id
+        let audit_admin = self.audit_admin_keys.contains(operator_key);
+        let caller = self
+            .participants_by_key
+            .get(operator_key)
+            .map(|participant| participant.id.as_str());
+        let read = |sender: &str| {
+            let key = IsoMessageKey::new(sender, message_id);
+            let record = self.records.get(&key)?;
+            let authorized = audit_admin
+                || caller.is_some_and(|caller| {
+                    record.parties.originator_participant_id == caller
+                        || record.parties.counterparty_participant_id == caller
                 });
-        authorized.then(|| Self::status_snapshot(message_id, &record))
+            authorized.then(|| Self::status_snapshot(&key, &record))
+        };
+        if let Some(sender) = sender {
+            return read(sender).ok_or(IsoMessageLookupError::Unknown);
+        }
+        if let Some(status) = caller.and_then(read) {
+            return Ok(status);
+        }
+        let senders = self
+            .participants_by_key
+            .values()
+            .map(|participant| participant.id.as_str())
+            .collect::<BTreeSet<_>>();
+        let mut readable = senders.into_iter().filter_map(read);
+        let status = readable.next().ok_or(IsoMessageLookupError::Unknown)?;
+        if readable.next().is_some() {
+            return Err(IsoMessageLookupError::SeveralSenders);
+        }
+        Ok(status)
     }
     /// Return a party-scoped audit manifest, or the complete manifest for an audit admin.
     pub(crate) fn audit_index_for(&self, operator_key: &PublicKey) -> Option<JsonValue> {
@@ -2497,8 +2593,11 @@ impl Iso20022BridgeRuntime {
         Self::validate_amount_minor_units(message_profile, parsed)?;
         if message_type == "pacs.004" {
             let (amount, currency) = reported_return_amount(parsed)?;
-            let original = lifecycle_referenced_message_id(message_type, parsed)?
-                .and_then(|id| self.records.get(id));
+            let original = self
+                .referenced_message_key(message_type, parsed)
+                .ok()
+                .flatten()
+                .and_then(|key| self.records.get(&key));
             let original_type = original.as_ref().and_then(|r| r.metadata.message_type());
             validate_return_precision(profile, original_type, &currency, amount)?;
         }
@@ -2554,12 +2653,14 @@ impl Iso20022BridgeRuntime {
             .is_ok()
     }
     /// Durably admit an authenticated inbound message before signing or lifecycle processing.
+    ///
+    /// Returns the identity that every later step uses: the message id under its sender.
     pub(crate) fn admit_authenticated_inbound(
         &self,
         message_id: &str,
         metadata: &IsoMessageMetadata,
         parties: IsoRecordParties,
-    ) -> Result<(), IsoAdmissionError> {
+    ) -> Result<IsoMessageKey, IsoAdmissionError> {
         self.admit_inbound(message_id, metadata, parties, true)
     }
     fn admit_inbound(
@@ -2568,16 +2669,17 @@ impl Iso20022BridgeRuntime {
         metadata: &IsoMessageMetadata,
         parties: IsoRecordParties,
         require_persistence: bool,
-    ) -> Result<(), IsoAdmissionError> {
+    ) -> Result<IsoMessageKey, IsoAdmissionError> {
         let _state_guard = self.state_lock.lock();
+        let key = IsoMessageKey::of_record(message_id, &parties);
         if !self.lifecycle_mutations_available() {
             return Err(IsoAdmissionError::PersistenceUnavailable);
         }
         let now = Instant::now();
         self.prune_expired();
-        if self.records.contains_key(message_id)
-            || self.replay_tombstones.contains_key(message_id)
-            || self.metadata_conflicts(message_id, metadata)
+        if self.records.contains_key(&key)
+            || self.replay_tombstones.contains_key(&key)
+            || self.metadata_conflicts(&key, metadata)
         {
             return Err(IsoAdmissionError::Duplicate);
         }
@@ -2622,20 +2724,19 @@ impl Iso20022BridgeRuntime {
             business_message_id: metadata.business_message_id.clone(),
             uetr: metadata.uetr.clone(),
         };
-        if self.store_dir.is_some() && !self.persist_replay_tombstone(message_id, &tombstone) {
+        if self.store_dir.is_some() && !self.persist_replay_tombstone(&key, &tombstone) {
             return Err(IsoAdmissionError::PersistenceUnavailable);
         }
-        self.insert_tombstone_indexes(message_id, &tombstone);
-        self.replay_tombstones
-            .insert(message_id.to_owned(), tombstone);
-        self.records.insert(message_id.to_owned(), record);
-        if !self.persist_message(message_id) {
+        self.insert_tombstone_indexes(&key, &tombstone);
+        self.replay_tombstones.insert(key.clone(), tombstone);
+        self.records.insert(key.clone(), record);
+        if !self.persist_message(&key) {
             // The durable replay tombstone intentionally remains. Once an external
             // identity has reached admission, a detail-write failure must not reopen it.
-            self.records.remove(message_id);
+            self.records.remove(&key);
             return Err(IsoAdmissionError::PersistenceUnavailable);
         }
-        Ok(())
+        Ok(key)
     }
     #[cfg(test)]
     fn compatibility_test_parties(&self, metadata: &IsoMessageMetadata) -> IsoRecordParties {
@@ -2644,7 +2745,8 @@ impl Iso20022BridgeRuntime {
             .iter()
             .map(|(key, participant)| (participant.id.as_str(), key, participant))
             .collect::<Vec<_>>();
-        configured.sort_by(|left, right| left.0.cmp(right.0).then_with(|| left.1.cmp(right.1)));
+        // Reverse order lets `originator-bank` of the sample configs send to `counterparty-bank`.
+        configured.sort_by(|left, right| right.0.cmp(left.0).then_with(|| left.1.cmp(right.1)));
         let (_, operator_key, participant) = configured
             .iter()
             .copied()
@@ -2705,29 +2807,33 @@ impl Iso20022BridgeRuntime {
         }
     }
     /// Remove an identity only after its replay TTL elapsed.
-    fn remove_expired_message_locked(&self, message_id: &str, now: SystemTime) {
-        if let Some(record) = self.records.get(message_id)
-            && (self.record_retention_protected(message_id, &record)
+    fn remove_expired_message_locked(&self, key: &IsoMessageKey, now: SystemTime) {
+        if let Some(record) = self.records.get(key)
+            && (self.record_retention_protected(key, &record)
                 || now.duration_since(record.replay_expires_at).is_err())
         {
             return;
         }
-        if let Some((_, record)) = self.records.remove(message_id) {
-            self.remove_record_indexes(message_id, &record);
+        if let Some((_, record)) = self.records.remove(key) {
+            self.remove_record_indexes(key, &record);
         }
-        self.remove_persisted_message(message_id);
+        self.remove_persisted_message(key);
     }
     /// Record supplementary ledger/account context attached to an admitted message.
     ///
     /// Returns `false` if the reservation no longer exists or the updated record
     /// cannot be persisted. Missing reservations are never recreated because
     /// doing so would detach the message from its semantic idempotency indexes.
-    pub fn update_message_context(&self, message_id: &str, context: IsoMessageContext) -> bool {
+    pub fn update_message_context(&self, key: &IsoMessageKey, context: IsoMessageContext) -> bool {
         let _state_guard = self.state_lock.lock();
-        self.update_message_context_locked(message_id, context)
+        self.update_message_context_locked(key, context)
     }
-    fn update_message_context_locked(&self, message_id: &str, context: IsoMessageContext) -> bool {
-        let Some(previous) = self.records.get(message_id).map(|record| record.clone()) else {
+    fn update_message_context_locked(
+        &self,
+        key: &IsoMessageKey,
+        context: IsoMessageContext,
+    ) -> bool {
+        let Some(previous) = self.records.get(key).map(|record| record.clone()) else {
             return false;
         };
         // The monetary intent and its independently recovered projections are immutable here.
@@ -2739,16 +2845,16 @@ impl Iso20022BridgeRuntime {
         candidate.last_seen = Instant::now();
         candidate.updated_at = SystemTime::now();
         candidate.context = context;
-        self.commit_record_candidate(message_id, Some(&previous), candidate)
+        self.commit_record_candidate(key, Some(&previous), candidate)
     }
     /// Mark the provided message as queued for ledger execution.
     ///
     /// Returns `false` when the exact history is exhausted; the record and its
     /// persisted form then remain unchanged.
-    pub fn mark_queued(&self, message_id: &str) -> bool {
+    pub fn mark_queued(&self, key: &IsoMessageKey) -> bool {
         let _state_guard = self.state_lock.lock();
         let now = Instant::now();
-        let previous = self.records.get(message_id).map(|record| record.clone());
+        let previous = self.records.get(key).map(|record| record.clone());
         let mut candidate = previous
             .clone()
             .unwrap_or_else(|| IsoMessageRecordV2::pending(now));
@@ -2762,13 +2868,13 @@ impl Iso20022BridgeRuntime {
                 record.set_queued();
             })
             .map(|_| candidate);
-        self.finish_status_transition(message_id, previous.as_ref(), transition)
+        self.finish_status_transition(key, previous.as_ref(), transition)
     }
     /// Bind the exact signed transaction identity before queue admission begins.
     ///
     /// This reservation lets an indeterminate queue result remain reconcilable
     /// without reopening the ISO message identifier for a replacement transfer.
-    pub fn bind_transaction_hash(&self, message_id: &str, transaction_hash: &str) -> bool {
+    pub fn bind_transaction_hash(&self, key: &IsoMessageKey, transaction_hash: &str) -> bool {
         let _state_guard = self.state_lock.lock();
         if self.store_dir.is_none() {
             return false;
@@ -2776,11 +2882,11 @@ impl Iso20022BridgeRuntime {
         if self
             .tx_hash_index
             .get(transaction_hash)
-            .is_some_and(|owner| owner.as_str() != message_id)
+            .is_some_and(|owner| owner.value() != key)
         {
             return false;
         }
-        let Some(previous) = self.records.get(message_id).map(|record| record.clone()) else {
+        let Some(previous) = self.records.get(key).map(|record| record.clone()) else {
             return false;
         };
         if (previous.state != IsoMessageState::Pending
@@ -2809,17 +2915,17 @@ impl Iso20022BridgeRuntime {
                 record.rejection_reason_code = None;
             })
             .map(|_| candidate);
-        self.finish_status_transition(message_id, Some(&previous), transition)
+        self.finish_status_transition(key, Some(&previous), transition)
     }
     /// Flag a message as pending due to screening/manual hold with an optional ISO reason code.
     ///
     /// Returns `false` without changing or persisting the record when the exact
     /// append-only status history has reached a V1 capacity bound.
     #[cfg(test)]
-    pub fn mark_hold(&self, message_id: &str, reason_code: Option<&str>) -> bool {
+    pub fn mark_hold(&self, key: &IsoMessageKey, reason_code: Option<&str>) -> bool {
         let _state_guard = self.state_lock.lock();
         let now = Instant::now();
-        let previous = self.records.get(message_id).map(|record| record.clone());
+        let previous = self.records.get(key).map(|record| record.clone());
         let mut candidate = previous
             .clone()
             .unwrap_or_else(|| IsoMessageRecordV2::pending(now));
@@ -2837,13 +2943,13 @@ impl Iso20022BridgeRuntime {
                 record.set_hold_reason(reason_code);
             })
             .map(|_| candidate);
-        self.finish_status_transition(message_id, previous.as_ref(), transition)
+        self.finish_status_transition(key, previous.as_ref(), transition)
     }
     /// Append a change-reason code for the message (deduplicated).
     ///
     /// Returns `false` when the exact history is exhausted.
     #[cfg(test)]
-    pub fn add_change_reason_code(&self, message_id: &str, code: &str) -> bool {
+    pub fn add_change_reason_code(&self, key: &IsoMessageKey, code: &str) -> bool {
         let _state_guard = self.state_lock.lock();
         let now = Instant::now();
         let code_encoded_bytes = json_string_encoded_len(code).unwrap_or(usize::MAX);
@@ -2852,13 +2958,13 @@ impl Iso20022BridgeRuntime {
             .is_none_or(|bytes| bytes > ISO_CHANGE_REASON_MAX_ENCODED_BYTES_V1)
         {
             Self::report_status_history_limit(
-                message_id,
+                key,
                 IsoStatusHistoryLimitError::ChangeReasonEncodedBytes,
             );
             return false;
         }
         let code = code.to_owned();
-        let previous = self.records.get(message_id).map(|record| record.clone());
+        let previous = self.records.get(key).map(|record| record.clone());
         let mut candidate = previous
             .clone()
             .unwrap_or_else(|| IsoMessageRecordV2::pending(now));
@@ -2869,24 +2975,24 @@ impl Iso20022BridgeRuntime {
                 record.add_change_reason_code(code);
             })
             .map(|_| candidate);
-        self.finish_status_transition(message_id, previous.as_ref(), transition)
+        self.finish_status_transition(key, previous.as_ref(), transition)
     }
     /// Mark a fixture message as settled without a canonical chain observation.
     ///
     /// Returns `false` when the exact history is exhausted.
     #[cfg(test)]
-    fn mark_settled(&self, message_id: &str, settled_at: SystemTime) -> bool {
-        self.mark_settled_with_canonical_hash(message_id, settled_at, None)
+    fn mark_settled(&self, key: &IsoMessageKey, settled_at: SystemTime) -> bool {
+        self.mark_settled_with_canonical_hash(key, settled_at, None)
     }
     fn mark_settled_with_canonical_hash(
         &self,
-        message_id: &str,
+        key: &IsoMessageKey,
         settled_at: SystemTime,
         canonical_hash: Option<&str>,
     ) -> bool {
         let _state_guard = self.state_lock.lock();
         let now = Instant::now();
-        let previous = self.records.get(message_id).map(|record| record.clone());
+        let previous = self.records.get(key).map(|record| record.clone());
         if previous
             .as_ref()
             .is_some_and(|record| record.context.native_payment.is_some())
@@ -2923,16 +3029,15 @@ impl Iso20022BridgeRuntime {
                 record.rejection_reason_code = None;
             })
             .map(|_| candidate);
-        self.finish_status_transition(message_id, previous.as_ref(), transition)
+        self.finish_status_transition(key, previous.as_ref(), transition)
     }
     /// Mark the transaction identified by `tx_hash` as applied and fully settled.
     ///
     /// Returns `false` when no message is indexed or its exact history is exhausted.
     pub fn mark_transaction_applied(&self, tx_hash: &str, settled_at: SystemTime) -> bool {
         let _state_guard = self.state_lock.lock();
-        if let Some(message_id) = self.tx_hash_index.get(tx_hash).map(|entry| entry.clone()) {
-            let applied =
-                self.mark_settled_with_canonical_hash(&message_id, settled_at, Some(tx_hash));
+        if let Some(key) = self.tx_hash_index.get(tx_hash).map(|entry| entry.clone()) {
+            let applied = self.mark_settled_with_canonical_hash(&key, settled_at, Some(tx_hash));
             return applied;
         }
         false
@@ -2946,7 +3051,7 @@ impl Iso20022BridgeRuntime {
         reason: Option<iroha_data_model::block::execution_output::TransactionRejectionRef<'_>>,
     ) -> bool {
         let _state_guard = self.state_lock.lock();
-        if let Some(message_id) = self.tx_hash_index.get(tx_hash).map(|entry| entry.clone()) {
+        if let Some(key) = self.tx_hash_index.get(tx_hash).map(|entry| entry.clone()) {
             let (detail, reason_code) = reason.map(Self::rejection_reason_metadata).map_or_else(
                 || {
                     (
@@ -2956,7 +3061,7 @@ impl Iso20022BridgeRuntime {
                 },
                 |(code, detail)| (Some(detail), Some(code)),
             );
-            let rejected = self.mark_rejected(&message_id, detail, reason_code.as_deref());
+            let rejected = self.mark_rejected(&key, detail, reason_code.as_deref());
             return rejected;
         }
         false
@@ -2966,9 +3071,9 @@ impl Iso20022BridgeRuntime {
     /// Returns `false` when no message is indexed or its exact history is exhausted.
     pub fn mark_transaction_expired(&self, tx_hash: &str) -> bool {
         let _state_guard = self.state_lock.lock();
-        if let Some(message_id) = self.tx_hash_index.get(tx_hash).map(|entry| entry.clone()) {
+        if let Some(key) = self.tx_hash_index.get(tx_hash).map(|entry| entry.clone()) {
             let expired = self.mark_rejected(
-                &message_id,
+                &key,
                 Some("transaction expired before admission".to_owned()),
                 Some("ED07"),
             );
@@ -3000,10 +3105,10 @@ impl Iso20022BridgeRuntime {
     }
     /// Return whether `tx_hash` still names a durable, nonterminal queued record.
     pub(crate) fn has_queued_transaction_hash(&self, tx_hash: &str) -> bool {
-        let Some(message_id) = self.tx_hash_index.get(tx_hash).map(|entry| entry.clone()) else {
+        let Some(key) = self.tx_hash_index.get(tx_hash).map(|entry| entry.clone()) else {
             return false;
         };
-        self.records.get(&message_id).is_some_and(|record| {
+        self.records.get(&key).is_some_and(|record| {
             record.ledger_tx_queued
                 && !record.is_terminal()
                 && record.transaction_hash.as_deref() == Some(tx_hash)
@@ -3083,26 +3188,26 @@ impl Iso20022BridgeRuntime {
     ///
     /// Capacity exhaustion is logged and returns the unchanged exact snapshot;
     /// the record, transaction index, and persisted form are not advanced.
-    pub fn mark_accepted(&self, message_id: &str, transaction_hash: &str) -> IsoMessageStatus {
+    pub fn mark_accepted(&self, key: &IsoMessageKey, transaction_hash: &str) -> IsoMessageStatus {
         let _state_guard = self.state_lock.lock();
-        match self.try_mark_accepted(message_id, transaction_hash) {
+        match self.try_mark_accepted(key, transaction_hash) {
             Ok(status) => status,
             Err(error) => {
-                Self::report_status_history_limit(message_id, error);
-                self.message_status(message_id).unwrap_or_else(|| {
+                Self::report_status_history_limit(key, error);
+                self.message_status(key).unwrap_or_else(|| {
                     let pending = IsoMessageRecordV2::pending(Instant::now());
-                    Self::status_snapshot(message_id, &pending)
+                    Self::status_snapshot(key, &pending)
                 })
             }
         }
     }
     fn try_mark_accepted(
         &self,
-        message_id: &str,
+        key: &IsoMessageKey,
         transaction_hash: &str,
     ) -> Result<IsoMessageStatus, IsoStatusHistoryLimitError> {
         let now = Instant::now();
-        let previous = self.records.get(message_id).map(|record| record.clone());
+        let previous = self.records.get(key).map(|record| record.clone());
         if let Some(existing) = previous.as_ref()
             && (existing.state != IsoMessageState::Pending
                 || existing
@@ -3112,9 +3217,9 @@ impl Iso20022BridgeRuntime {
                 || self
                     .tx_hash_index
                     .get(transaction_hash)
-                    .is_some_and(|owner| owner.as_str() != message_id))
+                    .is_some_and(|owner| owner.value() != key))
         {
-            return Ok(Self::status_snapshot(message_id, existing));
+            return Ok(Self::status_snapshot(key, existing));
         }
         let tx_hash = transaction_hash.to_owned();
         let mut candidate = previous
@@ -3134,8 +3239,8 @@ impl Iso20022BridgeRuntime {
                 record.rejection_reason_code = None;
             })?;
         }
-        let status = Self::status_snapshot(message_id, &candidate);
-        if !self.commit_record_candidate(message_id, previous.as_ref(), candidate) {
+        let status = Self::status_snapshot(key, &candidate);
+        if !self.commit_record_candidate(key, previous.as_ref(), candidate) {
             return Err(IsoStatusHistoryLimitError::Persistence);
         }
         Ok(status)
@@ -3143,14 +3248,14 @@ impl Iso20022BridgeRuntime {
     /// Prepare a lifecycle after-image, including a pending report, without publishing either side.
     fn prepare_lifecycle_record(
         &self,
-        message_id: &str,
+        key: &IsoMessageKey,
         context: Option<IsoMessageContext>,
         detail: Option<String>,
     ) -> Result<IsoPreparedRecordMutation, IsoStatusHistoryLimitError> {
         let now = Instant::now();
         let previous = self
             .records
-            .get(message_id)
+            .get(key)
             .map(|record| record.clone())
             .ok_or(IsoStatusHistoryLimitError::MissingReservation)?;
         let mut candidate = previous.clone();
@@ -3177,7 +3282,7 @@ impl Iso20022BridgeRuntime {
             record.rejection_reason_code = None;
         })?;
         Ok(IsoPreparedRecordMutation {
-            message_id: message_id.to_owned(),
+            key: key.clone(),
             previous,
             candidate,
         })
@@ -3188,14 +3293,14 @@ impl Iso20022BridgeRuntime {
     /// rejection is then applied or persisted.
     pub fn mark_rejected(
         &self,
-        message_id: &str,
+        key: &IsoMessageKey,
         reason: Option<String>,
         reason_code: Option<&str>,
     ) -> bool {
         let _state_guard = self.state_lock.lock();
         let now = Instant::now();
         let reason_code = reason_code.map(std::borrow::ToOwned::to_owned);
-        let previous = self.records.get(message_id).map(|record| record.clone());
+        let previous = self.records.get(key).map(|record| record.clone());
         if previous
             .as_ref()
             .is_some_and(IsoMessageRecordV2::is_settled)
@@ -3214,10 +3319,10 @@ impl Iso20022BridgeRuntime {
             Some(record) => record,
             None => match IsoMessageRecordV2::rejected(now, reason, reason_code) {
                 Ok(record) => {
-                    return self.commit_record_candidate(message_id, None, record);
+                    return self.commit_record_candidate(key, None, record);
                 }
                 Err(error) => {
-                    Self::report_status_history_limit(message_id, error);
+                    Self::report_status_history_limit(key, error);
                     return false;
                 }
             },
@@ -3237,39 +3342,39 @@ impl Iso20022BridgeRuntime {
                 record.rejection_reason_code = reason_code;
             })
             .map(|_| candidate);
-        self.finish_status_transition(message_id, previous.as_ref(), transition)
+        self.finish_status_transition(key, previous.as_ref(), transition)
     }
     /// Retrieve the current status of a processed ISO 20022 message.
-    pub fn message_status(&self, message_id: &str) -> Option<IsoMessageStatus> {
+    pub fn message_status(&self, key: &IsoMessageKey) -> Option<IsoMessageStatus> {
         self.records
-            .get(message_id)
-            .map(|record| Self::status_snapshot(message_id, &record))
+            .get(key)
+            .map(|record| Self::status_snapshot(key, &record))
     }
     fn finish_status_transition(
         &self,
-        message_id: &str,
+        key: &IsoMessageKey,
         previous: Option<&IsoMessageRecordV2>,
         transition: Result<IsoMessageRecordV2, IsoStatusHistoryLimitError>,
     ) -> bool {
         match transition {
-            Ok(candidate) => self.commit_record_candidate(message_id, previous, candidate),
+            Ok(candidate) => self.commit_record_candidate(key, previous, candidate),
             Err(error) => {
-                Self::report_status_history_limit(message_id, error);
+                Self::report_status_history_limit(key, error);
                 false
             }
         }
     }
-    fn report_status_history_limit(message_id: &str, error: IsoStatusHistoryLimitError) {
+    fn report_status_history_limit(key: &IsoMessageKey, error: IsoStatusHistoryLimitError) {
         if error == IsoStatusHistoryLimitError::Persistence {
             iroha_logger::error!(
-                message_id_sha256 = %sha256_hex(message_id.as_bytes()),
+                message_key_sha256 = %key.digest(),
                 "ISO status transition rejected because its candidate record was not durable"
             );
             return;
         }
         iroha_logger::error!(
             ?error,
-            message_id_sha256 = %sha256_hex(message_id.as_bytes()),
+            message_key_sha256 = %key.digest(),
             max_entries = ISO_STATUS_HISTORY_MAX_ENTRIES_V1,
             max_encoded_bytes = ISO_STATUS_HISTORY_MAX_ENCODED_BYTES_V1,
             max_change_reason_entries = ISO_CHANGE_REASON_MAX_ENTRIES_V1,
@@ -3277,9 +3382,9 @@ impl Iso20022BridgeRuntime {
             "ISO status transition rejected before record or persistence mutation"
         );
     }
-    fn status_snapshot(message_id: &str, record: &IsoMessageRecordV2) -> IsoMessageStatus {
+    fn status_snapshot(key: &IsoMessageKey, record: &IsoMessageRecordV2) -> IsoMessageStatus {
         let mut status = IsoMessageStatus {
-            message_id: message_id.to_owned(),
+            message_id: key.message_id.clone(),
             state: record.state,
             transaction_hash: record.transaction_hash.clone(),
             detail: record.detail.clone(),
@@ -3380,11 +3485,11 @@ impl Iso20022BridgeRuntime {
     #[cfg(test)]
     pub(crate) fn apply_inbound_lifecycle_message(
         &self,
-        message_id: &str,
+        key: &IsoMessageKey,
         message_type: &str,
         parsed: &ParsedMessage,
     ) -> Result<IsoLifecycleOutcome, MsgError> {
-        self.apply_inbound_lifecycle_message_with_status(message_id, message_type, parsed)
+        self.apply_inbound_lifecycle_message_with_status(key, message_type, parsed)
             .map(|(outcome, _)| outcome)
     }
     /// Apply a lifecycle message and return its response snapshot atomically.
@@ -3394,7 +3499,7 @@ impl Iso20022BridgeRuntime {
     #[cfg(test)]
     pub(crate) fn apply_inbound_lifecycle_message_with_status(
         &self,
-        message_id: &str,
+        key: &IsoMessageKey,
         message_type: &str,
         parsed: &ParsedMessage,
     ) -> Result<(IsoLifecycleOutcome, IsoMessageStatus), MsgError> {
@@ -3403,7 +3508,7 @@ impl Iso20022BridgeRuntime {
             .settlement_transaction_hash(message_type, parsed)?
             .map(ToOwned::to_owned);
         self.apply_inbound_lifecycle_message_with_evidence(
-            message_id,
+            key,
             message_type,
             parsed,
             &authorization,
@@ -3422,7 +3527,7 @@ impl Iso20022BridgeRuntime {
     /// Apply a lifecycle message requiring caller-authenticated successful execution of the exact transaction.
     pub(crate) fn apply_inbound_lifecycle_message_with_evidence(
         &self,
-        message_id: &str,
+        key: &IsoMessageKey,
         message_type: &str,
         parsed: &ParsedMessage,
         authorization: &IsoLifecycleAuthorization,
@@ -3435,18 +3540,18 @@ impl Iso20022BridgeRuntime {
         let reason_code = lifecycle_reason_code(parsed).map(ToOwned::to_owned);
         let detail = lifecycle_detail(message_type, parsed, status_code.as_deref());
         let reference_time = SystemTime::now();
-        let referenced_message_known = if let Some(original_id) = referenced_message_id.as_deref() {
+        let original_key = if let Some(original_id) = referenced_message_id.as_deref() {
             let binding = authorization
                 .original
                 .as_ref()
-                .filter(|binding| binding.message_id == original_id)
+                .filter(|binding| binding.key.message_id == original_id)
                 .ok_or(MsgError::ValidationFailed)?;
             let original = self
                 .records
-                .get(original_id)
+                .get(&binding.key)
                 .ok_or(MsgError::ValidationFailed)?;
             if original.incarnation != binding.incarnation
-                || !self.record_is_live_at(original_id, &original, reference_time)
+                || !self.record_is_live_at(&binding.key, &original, reference_time)
             {
                 return Err(MsgError::ValidationFailed.into());
             }
@@ -3466,26 +3571,23 @@ impl Iso20022BridgeRuntime {
                     return Err(MsgError::ValidationFailed.into());
                 }
             }
-            true
+            Some(&binding.key)
         } else {
             if authorization.original.is_some() {
                 return Err(MsgError::ValidationFailed.into());
             }
-            false
+            None
         };
-        let (action, original_mutation) = if let Some(original_id) = referenced_message_id
-            .as_deref()
-            .filter(|_| referenced_message_known)
-        {
+        let (action, original_mutation) = if let Some(original_key) = original_key {
             self.prepare_lifecycle_update(
-                (message_id, original_id),
+                (key, original_key),
                 message_type,
                 status_code.as_deref(),
                 reason_code.as_deref(),
                 detail,
                 applied_transaction.map(|outcome| outcome.settled_at),
             )
-            .map_err(|error| Self::lifecycle_apply_error(original_id, error))?
+            .map_err(|error| Self::lifecycle_apply_error(original_key, error))?
         } else {
             ("recorded", None)
         };
@@ -3496,7 +3598,7 @@ impl Iso20022BridgeRuntime {
                 .ok_or(MsgError::ValidationFailed)?;
             let original = self
                 .records
-                .get(&binding.message_id)
+                .get(&binding.key)
                 .ok_or(MsgError::ValidationFailed)?;
             Some(reported_return_context(
                 self,
@@ -3510,20 +3612,20 @@ impl Iso20022BridgeRuntime {
         };
         let lifecycle_mutation = self
             .prepare_lifecycle_record(
-                message_id,
+                key,
                 context,
                 Some(format!(
                     "recorded inbound ISO 20022 {message_type} lifecycle message"
                 )),
             )
-            .map_err(|error| Self::lifecycle_apply_error(message_id, error))?;
-        let status = Self::status_snapshot(message_id, &lifecycle_mutation.candidate);
+            .map_err(|error| Self::lifecycle_apply_error(key, error))?;
+        let status = Self::status_snapshot(key, &lifecycle_mutation.candidate);
         self.commit_lifecycle_operation(original_mutation, lifecycle_mutation)
-            .map_err(|error| Self::lifecycle_apply_error(message_id, error))?;
+            .map_err(|error| Self::lifecycle_apply_error(key, error))?;
         Ok((
             IsoLifecycleOutcome {
                 referenced_message_id,
-                referenced_message_known,
+                referenced_message_known: original_key.is_some(),
                 lifecycle_status_code: status_code,
                 lifecycle_reason_code: reason_code,
                 action,
@@ -3532,10 +3634,10 @@ impl Iso20022BridgeRuntime {
         ))
     }
     fn lifecycle_apply_error(
-        message_id: &str,
+        key: &IsoMessageKey,
         error: IsoStatusHistoryLimitError,
     ) -> IsoLifecycleApplyError {
-        Self::report_status_history_limit(message_id, error);
+        Self::report_status_history_limit(key, error);
         if error == IsoStatusHistoryLimitError::Persistence {
             IsoLifecycleApplyError::PersistenceUnavailable
         } else {
@@ -3557,9 +3659,10 @@ impl Iso20022BridgeRuntime {
         };
         let original = self
             .records
-            .get(&message_id)
+            .iter()
+            .find(|entry| entry.key().message_id == message_id)
             .ok_or(MsgError::ValidationFailed)?;
-        if !self.record_is_live_at(&message_id, &original, SystemTime::now()) {
+        if !self.record_is_live_at(original.key(), &original, SystemTime::now()) {
             return Err(MsgError::ValidationFailed);
         }
         let mut parties = original.parties.clone();
@@ -3569,25 +3672,25 @@ impl Iso20022BridgeRuntime {
         Ok(IsoLifecycleAuthorization {
             parties,
             original: Some(IsoLifecycleOriginalBinding {
-                message_id,
+                key: original.key().clone(),
                 incarnation: original.incarnation.clone(),
                 transaction_hash: original.transaction_hash.clone(),
             }),
         })
     }
     #[cfg(test)]
-    fn lifecycle_reference_is_live_at(&self, message_id: &str, now: SystemTime) -> bool {
+    fn lifecycle_reference_is_live_at(&self, key: &IsoMessageKey, now: SystemTime) -> bool {
         self.records
-            .get(message_id)
-            .is_some_and(|record| self.record_is_live_at(message_id, &record, now))
+            .get(key)
+            .is_some_and(|record| self.record_is_live_at(key, &record, now))
     }
     fn record_is_live_at(
         &self,
-        message_id: &str,
+        key: &IsoMessageKey,
         record: &IsoMessageRecordV2,
         now: SystemTime,
     ) -> bool {
-        if self.record_retention_protected(message_id, record) {
+        if self.record_retention_protected(key, record) {
             return true;
         }
         if self.store_dir.is_some() {
@@ -3945,7 +4048,7 @@ impl Iso20022BridgeRuntime {
 impl Iso20022BridgeRuntime {
     fn prepare_lifecycle_update(
         &self,
-        (lifecycle_message_id, original_id): (&str, &str),
+        (lifecycle_key, original_key): (&IsoMessageKey, &IsoMessageKey),
         message_type: &str,
         status_code: Option<&str>,
         reason_code: Option<&str>,
@@ -3954,7 +4057,7 @@ impl Iso20022BridgeRuntime {
     ) -> Result<(&'static str, Option<IsoPreparedRecordMutation>), IsoStatusHistoryLimitError> {
         let Some(lifecycle_metadata) = self
             .records
-            .get(lifecycle_message_id)
+            .get(lifecycle_key)
             .map(|record| record.metadata.clone())
         else {
             return Ok(("ignored_profile_mismatch", None));
@@ -3965,7 +4068,7 @@ impl Iso20022BridgeRuntime {
             original_state,
             original_queued,
             settled,
-        )) = self.records.get(original_id).map(|record| {
+        )) = self.records.get(original_key).map(|record| {
             (
                 record.metadata.message_type().map(ToOwned::to_owned),
                 record.metadata.clone(),
@@ -4005,7 +4108,7 @@ impl Iso20022BridgeRuntime {
         }
         if message_type == "camt.056" {
             let reason_code = reason_code.or(Some("CANC")).map(ToOwned::to_owned);
-            let mutation = self.prepare_transition_existing(original_id, |record| {
+            let mutation = self.prepare_transition_existing(original_key, |record| {
                 record.last_seen = Instant::now();
                 record.updated_at = SystemTime::now();
                 record.rejection_reason_code = None;
@@ -4028,7 +4131,7 @@ impl Iso20022BridgeRuntime {
             .as_deref()
         {
             Some("ACSC" | "ACCP" | "SETT" | "SETTLED") => {
-                let mutation = self.prepare_transition_existing(original_id, |record| {
+                let mutation = self.prepare_transition_existing(original_key, |record| {
                     let now = SystemTime::now();
                     record.last_seen = Instant::now();
                     record.updated_at = now;
@@ -4044,7 +4147,7 @@ impl Iso20022BridgeRuntime {
                 let detail =
                     Some(detail.unwrap_or_else(|| "ISO 20022 lifecycle rejection".to_owned()));
                 let reason_code = reason_code.or(Some("RJCT")).map(ToOwned::to_owned);
-                let mutation = self.prepare_transition_existing(original_id, |record| {
+                let mutation = self.prepare_transition_existing(original_key, |record| {
                     record.last_seen = Instant::now();
                     record.updated_at = SystemTime::now();
                     record.state = IsoMessageState::Rejected;
@@ -4058,7 +4161,7 @@ impl Iso20022BridgeRuntime {
             }
             Some("PDNG" | "PEND" | "PENF") => {
                 let reason_code = reason_code.or(status_code).map(ToOwned::to_owned);
-                let mutation = self.prepare_transition_existing(original_id, |record| {
+                let mutation = self.prepare_transition_existing(original_key, |record| {
                     record.last_seen = Instant::now();
                     record.updated_at = SystemTime::now();
                     record.state = IsoMessageState::Pending;
@@ -4069,7 +4172,7 @@ impl Iso20022BridgeRuntime {
                 Ok(("marked_pending", Some(mutation)))
             }
             Some("PART") => {
-                let mutation = self.prepare_transition_existing(original_id, |record| {
+                let mutation = self.prepare_transition_existing(original_key, |record| {
                     record.last_seen = Instant::now();
                     record.updated_at = SystemTime::now();
                     record.add_change_reason_code("PARTIAL_SETTLEMENT".to_owned());
@@ -4077,7 +4180,7 @@ impl Iso20022BridgeRuntime {
                 Ok(("marked_partial", Some(mutation)))
             }
             Some("ACSP" | "ACTC") => {
-                let mutation = self.prepare_transition_existing(original_id, |record| {
+                let mutation = self.prepare_transition_existing(original_key, |record| {
                     record.last_seen = Instant::now();
                     record.updated_at = SystemTime::now();
                     record.set_queued();
@@ -4086,7 +4189,7 @@ impl Iso20022BridgeRuntime {
             }
             Some(other) => {
                 let other = other.to_owned();
-                let mutation = self.prepare_transition_existing(original_id, |record| {
+                let mutation = self.prepare_transition_existing(original_key, |record| {
                     record.last_seen = Instant::now();
                     record.updated_at = SystemTime::now();
                     record.add_change_reason_code(other);
@@ -4095,7 +4198,7 @@ impl Iso20022BridgeRuntime {
             }
             None => {
                 let message_type = message_type.to_owned();
-                let mutation = self.prepare_transition_existing(original_id, |record| {
+                let mutation = self.prepare_transition_existing(original_key, |record| {
                     record.last_seen = Instant::now();
                     record.updated_at = SystemTime::now();
                     record.add_change_reason_code(message_type);
@@ -4107,15 +4210,15 @@ impl Iso20022BridgeRuntime {
     #[cfg(test)]
     fn apply_lifecycle_update(
         &self,
-        lifecycle_message_id: &str,
-        original_id: &str,
+        lifecycle_key: &IsoMessageKey,
+        original_key: &IsoMessageKey,
         message_type: &str,
         status_code: Option<&str>,
         reason_code: Option<&str>,
         detail: Option<String>,
     ) -> Result<&'static str, IsoStatusHistoryLimitError> {
         let (action, mutation) = self.prepare_lifecycle_update(
-            (lifecycle_message_id, original_id),
+            (lifecycle_key, original_key),
             message_type,
             status_code,
             reason_code,
@@ -4124,7 +4227,7 @@ impl Iso20022BridgeRuntime {
         )?;
         if let Some(mutation) = mutation
             && !self.commit_record_candidate(
-                &mutation.message_id,
+                &mutation.key,
                 Some(&mutation.previous),
                 mutation.candidate,
             )
@@ -4135,18 +4238,18 @@ impl Iso20022BridgeRuntime {
     }
     fn prepare_transition_existing(
         &self,
-        message_id: &str,
+        key: &IsoMessageKey,
         update: impl FnOnce(&mut IsoMessageRecordV2),
     ) -> Result<IsoPreparedRecordMutation, IsoStatusHistoryLimitError> {
         let previous = self
             .records
-            .get(message_id)
+            .get(key)
             .map(|record| record.clone())
             .ok_or(IsoStatusHistoryLimitError::MissingReservation)?;
         let mut candidate = previous.clone();
         candidate.try_transition(update)?;
         Ok(IsoPreparedRecordMutation {
-            message_id: message_id.to_owned(),
+            key: key.clone(),
             previous,
             candidate,
         })
@@ -4154,15 +4257,15 @@ impl Iso20022BridgeRuntime {
     #[cfg(test)]
     fn try_transition_existing(
         &self,
-        message_id: &str,
+        key: &IsoMessageKey,
         update: impl FnOnce(&mut IsoMessageRecordV2),
     ) -> Result<bool, IsoStatusHistoryLimitError> {
-        let mutation = match self.prepare_transition_existing(message_id, update) {
+        let mutation = match self.prepare_transition_existing(key, update) {
             Ok(mutation) => mutation,
             Err(IsoStatusHistoryLimitError::MissingReservation) => return Ok(false),
             Err(error) => return Err(error),
         };
-        if !self.commit_record_candidate(message_id, Some(&mutation.previous), mutation.candidate) {
+        if !self.commit_record_candidate(key, Some(&mutation.previous), mutation.candidate) {
             return Err(IsoStatusHistoryLimitError::Persistence);
         }
         Ok(true)
@@ -4183,50 +4286,49 @@ impl Iso20022BridgeRuntime {
                 .then(|| entry.key().clone())
             })
             .collect::<Vec<_>>();
-        for message_id in expired {
-            self.remove_expired_message_locked(&message_id, wall_now);
+        for key in expired {
+            self.remove_expired_message_locked(&key, wall_now);
         }
     }
-    fn metadata_conflicts(&self, message_id: &str, metadata: &IsoMessageMetadata) -> bool {
+    fn metadata_conflicts(&self, key: &IsoMessageKey, metadata: &IsoMessageMetadata) -> bool {
         metadata
             .payload_hash()
             .and_then(|hash| self.payload_hash_index.get(hash))
-            .is_some_and(|existing| existing.as_str() != message_id)
+            .is_some_and(|existing| existing.value() != key)
             || metadata
                 .business_message_id()
                 .and_then(normalise_business_message_id)
                 .and_then(|id| {
                     self.business_message_id_index
-                        .get(&id)
+                        .get(&(key.sender.clone(), id))
                         .map(|existing| existing.value().clone())
                 })
-                .is_some_and(|existing| existing.as_str() != message_id)
+                .is_some_and(|existing| existing != *key)
             || metadata
                 .uetr()
                 .and_then(|uetr| self.uetr_index.get(&normalise_uetr(uetr)))
-                .is_some_and(|existing| existing.as_str() != message_id)
+                .is_some_and(|existing| existing.value() != key)
     }
-    fn insert_metadata_indexes(&self, message_id: &str, metadata: &IsoMessageMetadata) {
+    fn insert_metadata_indexes(&self, key: &IsoMessageKey, metadata: &IsoMessageMetadata) {
         if let Some(payload_hash) = metadata.payload_hash() {
             self.payload_hash_index
-                .insert(payload_hash.to_owned(), message_id.to_owned());
+                .insert(payload_hash.to_owned(), key.clone());
         }
         if let Some(business_message_id) = metadata
             .business_message_id()
             .and_then(normalise_business_message_id)
         {
             self.business_message_id_index
-                .insert(business_message_id, message_id.to_owned());
+                .insert((key.sender.clone(), business_message_id), key.clone());
         }
         if let Some(uetr) = metadata.uetr() {
-            self.uetr_index
-                .insert(normalise_uetr(uetr), message_id.to_owned());
+            self.uetr_index.insert(normalise_uetr(uetr), key.clone());
         }
     }
-    fn insert_tombstone_indexes(&self, message_id: &str, tombstone: &IsoReplayTombstone) {
+    fn insert_tombstone_indexes(&self, key: &IsoMessageKey, tombstone: &IsoReplayTombstone) {
         if let Some(payload_hash) = tombstone.payload_hash.as_deref() {
             self.payload_hash_index
-                .insert(payload_hash.to_owned(), message_id.to_owned());
+                .insert(payload_hash.to_owned(), key.clone());
         }
         if let Some(business_message_id) = tombstone
             .business_message_id
@@ -4234,17 +4336,16 @@ impl Iso20022BridgeRuntime {
             .and_then(normalise_business_message_id)
         {
             self.business_message_id_index
-                .insert(business_message_id, message_id.to_owned());
+                .insert((key.sender.clone(), business_message_id), key.clone());
         }
         if let Some(uetr) = tombstone.uetr.as_deref() {
-            self.uetr_index
-                .insert(normalise_uetr(uetr), message_id.to_owned());
+            self.uetr_index.insert(normalise_uetr(uetr), key.clone());
         }
     }
-    fn remove_tombstone_indexes(&self, message_id: &str, tombstone: &IsoReplayTombstone) {
+    fn remove_tombstone_indexes(&self, key: &IsoMessageKey, tombstone: &IsoReplayTombstone) {
         if let Some(payload_hash) = tombstone.payload_hash.as_deref() {
             self.payload_hash_index
-                .remove_if(payload_hash, |_, owner| owner == message_id);
+                .remove_if(payload_hash, |_, owner| owner == key);
         }
         if let Some(business_message_id) = tombstone
             .business_message_id
@@ -4252,22 +4353,23 @@ impl Iso20022BridgeRuntime {
             .and_then(normalise_business_message_id)
         {
             self.business_message_id_index
-                .remove_if(&business_message_id, |_, owner| owner == message_id);
+                .remove_if(&(key.sender.clone(), business_message_id), |_, owner| {
+                    owner == key
+                });
         }
         if let Some(uetr) = tombstone.uetr.as_deref() {
             self.uetr_index
-                .remove_if(&normalise_uetr(uetr), |_, owner| owner == message_id);
+                .remove_if(&normalise_uetr(uetr), |_, owner| owner == key);
         }
     }
-    fn remove_record_indexes(&self, message_id: &str, record: &IsoMessageRecordV2) {
+    fn remove_record_indexes(&self, key: &IsoMessageKey, record: &IsoMessageRecordV2) {
         self.update_pending_return_index(Some(record), None);
         if let Some(hash) = record.transaction_hash.as_deref() {
-            self.tx_hash_index
-                .remove_if(hash, |_, owner| owner == message_id);
+            self.tx_hash_index.remove_if(hash, |_, owner| owner == key);
         }
         if let Some(payload_hash) = record.metadata.payload_hash() {
             self.payload_hash_index
-                .remove_if(payload_hash, |_, owner| owner == message_id);
+                .remove_if(payload_hash, |_, owner| owner == key);
         }
         if let Some(business_message_id) = record
             .metadata
@@ -4275,18 +4377,20 @@ impl Iso20022BridgeRuntime {
             .and_then(normalise_business_message_id)
         {
             self.business_message_id_index
-                .remove_if(&business_message_id, |_, owner| owner == message_id);
+                .remove_if(&(key.sender.clone(), business_message_id), |_, owner| {
+                    owner == key
+                });
         }
         if let Some(uetr) = record.metadata.uetr() {
             self.uetr_index
-                .remove_if(&normalise_uetr(uetr), |_, owner| owner == message_id);
+                .remove_if(&normalise_uetr(uetr), |_, owner| owner == key);
         }
         self.payload_hash_index
-            .retain(|_, existing_message| existing_message != message_id);
+            .retain(|_, existing_message| existing_message != key);
         self.business_message_id_index
-            .retain(|_, existing_message| existing_message != message_id);
+            .retain(|_, existing_message| existing_message != key);
         self.uetr_index
-            .retain(|_, existing_message| existing_message != message_id);
+            .retain(|_, existing_message| existing_message != key);
     }
     fn recover_pending_lifecycle_operation(&self, store_dir: &Path) -> eyre::Result<()> {
         let operations_dir = store_dir.join(ISO_PERSISTED_LIFECYCLE_OPERATION_DIR);
@@ -4386,7 +4490,7 @@ impl Iso20022BridgeRuntime {
         &self,
         store_dir: &Path,
         scan_budget: &mut IsoStartupScanBudget,
-    ) -> eyre::Result<Vec<(PathBuf, String)>> {
+    ) -> eyre::Result<Vec<(PathBuf, IsoMessageKey)>> {
         let tombstones_dir = store_dir.join(ISO_PERSISTED_REPLAY_TOMBSTONE_DIR);
         match fs::symlink_metadata(&tombstones_dir) {
             Ok(metadata) if !metadata.file_type().is_dir() => {
@@ -4445,7 +4549,7 @@ impl Iso20022BridgeRuntime {
                     "incompatible ISO bridge replay tombstone schema version {version}; expected V{ISO_PERSISTED_REPLAY_TOMBSTONE_VERSION}; regenerate the first-release ISO store"
                 );
             }
-            let (message_id, tombstone) = replay_tombstone_from_value(&value).ok_or_else(|| {
+            let (key, tombstone) = replay_tombstone_from_value(&value).ok_or_else(|| {
                 eyre::eyre!(
                     "ISO replay tombstone `{}` is invalid or corrupt for schema V{}; regenerate the first-release ISO store",
                     path.display(),
@@ -4453,7 +4557,7 @@ impl Iso20022BridgeRuntime {
                 )
             })?;
             if path.file_name().and_then(|name| name.to_str())
-                != Some(message_filename(&message_id).as_str())
+                != Some(message_filename(&key).as_str())
             {
                 eyre::bail!(
                     "ISO replay tombstone `{}` does not match its embedded message identity; regenerate the first-release ISO store",
@@ -4462,24 +4566,23 @@ impl Iso20022BridgeRuntime {
             }
             self.record_existing_durable_entry(
                 IsoDurableRecordKind::ReplayTombstone,
-                &message_id,
+                &key,
                 bytes,
                 &path,
             )?;
             if now.duration_since(tombstone.expires_at).is_ok() {
-                expired_paths.push((path, message_id));
+                expired_paths.push((path, key));
                 continue;
             }
             let metadata = replay_tombstone_metadata(&tombstone);
-            if self.metadata_conflicts(&message_id, &metadata)
-                || self.replay_tombstones.contains_key(&message_id)
+            if self.metadata_conflicts(&key, &metadata) || self.replay_tombstones.contains_key(&key)
             {
                 eyre::bail!(
                     "ISO bridge replay tombstone store contains conflicting immutable identities; regenerate the first-release ISO store"
                 );
             }
-            self.insert_tombstone_indexes(&message_id, &tombstone);
-            self.replay_tombstones.insert(message_id, tombstone);
+            self.insert_tombstone_indexes(&key, &tombstone);
+            self.replay_tombstones.insert(key, tombstone);
         }
         Ok(expired_paths)
     }
@@ -4582,14 +4685,14 @@ impl Iso20022BridgeRuntime {
                         "incompatible ISO bridge store record schema version {version}; expected V{ISO_PERSISTED_RECORD_VERSION}; regenerate the first-release ISO store"
                     );
                 }
-                let (message_id, record) = persisted_record_from_value(&value).ok_or_else(|| {
+                let (key, record) = persisted_record_from_value(&value).ok_or_else(|| {
                     eyre::eyre!(
                         "ISO bridge message record `{}` is invalid or corrupt for schema V{}; regenerate the first-release ISO store",
                         path.display(),
                         ISO_PERSISTED_RECORD_VERSION
                     )
                 })?;
-                let expected_filename = message_filename(&message_id);
+                let expected_filename = message_filename(&key);
                 if path.file_name().and_then(|name| name.to_str())
                     != Some(expected_filename.as_str())
                 {
@@ -4600,16 +4703,16 @@ impl Iso20022BridgeRuntime {
                 }
                 self.record_existing_durable_entry(
                     IsoDurableRecordKind::Message,
-                    &message_id,
+                    &key,
                     bytes,
                     &path,
                 )?;
                 if persisted_records
-                    .insert(message_id.clone(), (path, record))
+                    .insert(key.clone(), (path, record))
                     .is_some()
                 {
                     eyre::bail!(
-                        "ISO bridge V3 store contains duplicate embedded message identity `{message_id}`; regenerate the first-release ISO store"
+                        "ISO bridge V3 store contains duplicate embedded message identity `{key}`; regenerate the first-release ISO store"
                     );
                 }
             }
@@ -4618,7 +4721,7 @@ impl Iso20022BridgeRuntime {
         let mut business_message_id_owners = BTreeMap::new();
         let mut uetr_owners = BTreeMap::new();
         let mut transaction_hash_owners = BTreeMap::new();
-        for (message_id, (_, record)) in &persisted_records {
+        for (key, (_, record)) in &persisted_records {
             if !self.record_parties_are_configured(record) {
                 eyre::bail!(
                     "ISO bridge V3 store record references participants or a full profile policy absent from the current configuration"
@@ -4626,73 +4729,70 @@ impl Iso20022BridgeRuntime {
             }
             let replay_live = now.duration_since(record.replay_expires_at).is_err();
             if replay_live {
-                let Some(tombstone) = self.replay_tombstones.get(message_id) else {
+                let Some(tombstone) = self.replay_tombstones.get(key) else {
                     eyre::bail!(
-                        "ISO bridge V3 store record `{message_id}` is missing its durable replay tombstone"
+                        "ISO bridge V3 store record `{key}` is missing its durable replay tombstone"
                     );
                 };
                 if !record_matches_replay_tombstone(record, tombstone.value()) {
                     eyre::bail!(
-                        "ISO bridge V3 store record `{message_id}` conflicts with its durable replay tombstone"
+                        "ISO bridge V3 store record `{key}` conflicts with its durable replay tombstone"
                     );
                 }
-                if self.metadata_conflicts(message_id, &record.metadata)
+                if self.metadata_conflicts(key, &record.metadata)
                     || insert_unique_persisted_identity(
                         &mut payload_hash_owners,
                         record.metadata.payload_hash().map(str::to_owned),
-                        message_id,
+                        key,
                     )
                     || insert_unique_persisted_identity(
                         &mut business_message_id_owners,
                         record
                             .metadata
                             .business_message_id()
-                            .and_then(normalise_business_message_id),
-                        message_id,
+                            .and_then(normalise_business_message_id)
+                            .map(|id| (key.sender.clone(), id)),
+                        key,
                     )
                     || insert_unique_persisted_identity(
                         &mut uetr_owners,
                         record.metadata.uetr().map(normalise_uetr),
-                        message_id,
+                        key,
                     )
                 {
                     eyre::bail!(
-                        "ISO bridge V3 store contains conflicting immutable replay identities for record `{message_id}`; regenerate the first-release ISO store"
+                        "ISO bridge V3 store contains conflicting immutable replay identities for record `{key}`; regenerate the first-release ISO store"
                     );
                 }
             }
             if insert_unique_persisted_identity(
                 &mut transaction_hash_owners,
                 record.transaction_hash.clone(),
-                message_id,
+                key,
             ) {
                 eyre::bail!(
-                    "ISO bridge V3 store contains conflicting transaction identities for record `{message_id}`; regenerate the first-release ISO store"
+                    "ISO bridge V3 store contains conflicting transaction identities for record `{key}`; regenerate the first-release ISO store"
                 );
             }
         }
         // Reconstruct original pinning before retention considers any terminal source record.
-        for (message_id, (_, record)) in &persisted_records {
+        for (key, (_, record)) in &persisted_records {
             if let Some(original_id) = pending_return_original(record) {
-                let Some((_, original)) = persisted_records.get(original_id) else {
-                    eyre::bail!(
-                        "ISO pending return `{message_id}` is missing its original payment"
-                    );
+                let Some((_, original)) = persisted_records.get(&original_id) else {
+                    eyre::bail!("ISO pending return `{key}` is missing its original payment");
                 };
                 let Some(report) = record.context.reported_return.as_ref() else {
                     continue;
                 };
                 if !return_original_binding_matches(report, &record.parties, original) {
-                    eyre::bail!(
-                        "ISO pending return `{message_id}` conflicts with its original payment"
-                    );
+                    eyre::bail!("ISO pending return `{key}` conflicts with its original payment");
                 }
                 self.update_pending_return_index(None, Some(record));
             }
         }
         let mut retained = BTreeMap::new();
-        for (message_id, (path, record)) in persisted_records {
-            if !self.record_retention_protected(&message_id, &record)
+        for (key, (path, record)) in persisted_records {
+            if !self.record_retention_protected(&key, &record)
                 && !self.store_retention.is_zero()
                 && now
                     .duration_since(record.updated_at)
@@ -4705,29 +4805,25 @@ impl Iso20022BridgeRuntime {
                         business_message_id: record.metadata.business_message_id.clone(),
                         uetr: record.metadata.uetr.clone(),
                     };
-                    if let Some(existing) = self.replay_tombstones.get(&message_id) {
+                    if let Some(existing) = self.replay_tombstones.get(&key) {
                         if !record_matches_replay_tombstone(&record, existing.value()) {
                             eyre::bail!(
-                                "ISO bridge V3 store record `{message_id}` conflicts with its durable replay tombstone"
+                                "ISO bridge V3 store record `{key}` conflicts with its durable replay tombstone"
                             );
                         }
                     } else {
-                        if !self.persist_replay_tombstone(&message_id, &tombstone) {
+                        if !self.persist_replay_tombstone(&key, &tombstone) {
                             retained.insert(
-                                (system_time_to_ms(record.updated_at), message_id),
+                                (system_time_to_ms(record.updated_at), key),
                                 (path, record),
                             );
                             continue;
                         }
-                        self.insert_tombstone_indexes(&message_id, &tombstone);
-                        self.replay_tombstones.insert(message_id.clone(), tombstone);
+                        self.insert_tombstone_indexes(&key, &tombstone);
+                        self.replay_tombstones.insert(key.clone(), tombstone);
                     }
                 }
-                if !self.remove_durable_identity_file(
-                    IsoDurableRecordKind::Message,
-                    &message_id,
-                    &path,
-                ) {
+                if !self.remove_durable_identity_file(IsoDurableRecordKind::Message, &key, &path) {
                     eyre::bail!(
                         "failed to durably remove expired ISO bridge V3 message record `{}`",
                         path.display()
@@ -4735,30 +4831,26 @@ impl Iso20022BridgeRuntime {
                 }
                 continue;
             }
-            retained.insert(
-                (system_time_to_ms(record.updated_at), message_id),
-                (path, record),
-            );
+            retained.insert((system_time_to_ms(record.updated_at), key), (path, record));
         }
         // Rich details and replay tombstones are independent. The configured identity
         // capacity may be temporarily exceeded after an operator lowers the limit; in
         // that case all existing unexpired identities remain protected and new ingress
         // receives a retryable capacity rejection.
-        for ((_, message_id), (_, record)) in retained {
+        for ((_, key), (_, record)) in retained {
             let replay_live = now.duration_since(record.replay_expires_at).is_err();
             if replay_live {
-                self.insert_metadata_indexes(&message_id, &record.metadata);
+                self.insert_metadata_indexes(&key, &record.metadata);
             }
             if let Some(tx_hash) = record.transaction_hash.as_deref() {
-                self.tx_hash_index
-                    .insert(tx_hash.to_owned(), message_id.clone());
+                self.tx_hash_index.insert(tx_hash.to_owned(), key.clone());
             }
-            self.records.insert(message_id, record);
+            self.records.insert(key, record);
         }
-        for (path, message_id) in expired_tombstone_paths {
+        for (path, key) in expired_tombstone_paths {
             if !self.remove_durable_identity_file(
                 IsoDurableRecordKind::ReplayTombstone,
-                &message_id,
+                &key,
                 &path,
             ) {
                 eyre::bail!(
@@ -4826,7 +4918,7 @@ impl Iso20022BridgeRuntime {
         }
     }
     fn preflight_lifecycle_journal(&self, journal: &IsoLifecycleJournal) -> bool {
-        let mut replacements = Vec::with_capacity(2);
+        let mut after_images = Vec::with_capacity(2);
         for mutation in journal
             .original
             .iter()
@@ -4848,12 +4940,12 @@ impl Iso20022BridgeRuntime {
             {
                 continue;
             }
-            replacements.push((
-                IsoDurableRecordKind::Message,
-                mutation.message_id.as_str(),
-                bytes,
-            ));
+            after_images.push((message_filename(&mutation.key), bytes));
         }
+        let replacements = after_images
+            .iter()
+            .map(|(file_name, bytes)| (IsoDurableRecordKind::Message, file_name.as_str(), *bytes))
+            .collect::<Vec<_>>();
         self.durable_store_usage
             .lock()
             .replacement_total_bytes(&replacements)
@@ -4919,7 +5011,7 @@ impl Iso20022BridgeRuntime {
                 messages_dir.display()
             ));
         }
-        let path = messages_dir.join(message_filename(&mutation.message_id));
+        let path = messages_dir.join(message_filename(&mutation.key));
         let current_text = read_persisted_record_bounded(&path).ok_or_else(|| {
             format!(
                 "ISO lifecycle recovery preimage `{}` is absent, unsafe, or unreadable",
@@ -4933,15 +5025,14 @@ impl Iso20022BridgeRuntime {
                     path.display()
                 )
             })?;
-        let (current_message_id, _) =
-            persisted_record_from_value(&current_value).ok_or_else(|| {
-                format!(
-                    "ISO lifecycle recovery preimage `{}` is invalid for record schema V{}",
-                    path.display(),
-                    ISO_PERSISTED_RECORD_VERSION
-                )
-            })?;
-        if current_message_id != mutation.message_id {
+        let (current_key, _) = persisted_record_from_value(&current_value).ok_or_else(|| {
+            format!(
+                "ISO lifecycle recovery preimage `{}` is invalid for record schema V{}",
+                path.display(),
+                ISO_PERSISTED_RECORD_VERSION
+            )
+        })?;
+        if current_key != mutation.key {
             return Err(format!(
                 "ISO lifecycle recovery preimage `{}` has a conflicting embedded identity",
                 path.display()
@@ -4967,7 +5058,7 @@ impl Iso20022BridgeRuntime {
                     .lock()
                     .record_replacement(
                         IsoDurableRecordKind::Message,
-                        &mutation.message_id,
+                        &message_filename(&mutation.key),
                         bytes,
                     )
                     .map_err(|error| {
@@ -4981,13 +5072,13 @@ impl Iso20022BridgeRuntime {
         if current_digest != mutation.previous_record_sha256 {
             return Err(format!(
                 "ISO lifecycle recovery preimage for `{}` conflicts with both the journal preimage and after-image",
-                sha256_hex(mutation.message_id.as_bytes())
+                mutation.key.digest()
             ));
         }
         let persisted = if track_usage {
             self.persist_durable_identity_json(
                 IsoDurableRecordKind::Message,
-                &mutation.message_id,
+                &mutation.key,
                 &path,
                 after_json.as_bytes(),
             )
@@ -4997,14 +5088,14 @@ impl Iso20022BridgeRuntime {
         if !persisted {
             return Err(format!(
                 "failed to materialize committed ISO lifecycle after-image for `{}`",
-                sha256_hex(mutation.message_id.as_bytes())
+                mutation.key.digest()
             ));
         }
         Ok(())
     }
     fn publish_record_candidate(
         &self,
-        message_id: &str,
+        key: &IsoMessageKey,
         previous: Option<&IsoMessageRecordV2>,
         candidate: IsoMessageRecordV2,
     ) {
@@ -5014,21 +5105,21 @@ impl Iso20022BridgeRuntime {
             && let Some(previous_hash) = previous_hash
         {
             self.tx_hash_index
-                .remove_if(previous_hash, |_, owner| owner == message_id);
+                .remove_if(previous_hash, |_, owner| owner == key);
         }
         if let Some(candidate_hash) = candidate_hash {
             self.tx_hash_index
-                .insert(candidate_hash.to_owned(), message_id.to_owned());
+                .insert(candidate_hash.to_owned(), key.clone());
         }
         self.update_pending_return_index(previous, Some(&candidate));
         let projection_work = pending_return_original(&candidate).is_some()
-            || self.pending_return_originals.contains_key(message_id)
+            || self.pending_return_originals.contains_key(key)
             || candidate
                 .context
                 .native_payment
                 .as_ref()
                 .is_some_and(|payment| payment.unresolved(candidate.transaction_hash.is_some()));
-        self.records.insert(message_id.to_owned(), candidate);
+        self.records.insert(key.clone(), candidate);
         if projection_work {
             // Publication follows durable journal/record commitment. Coalescing is safe because
             // reconciliation derives all unresolved work from the retained records.
@@ -5043,13 +5134,13 @@ impl Iso20022BridgeRuntime {
         if self.store_dir.is_none() {
             if let Some(original) = original {
                 self.publish_record_candidate(
-                    &original.message_id,
+                    &original.key,
                     Some(&original.previous),
                     original.candidate,
                 );
             }
             self.publish_record_candidate(
-                &lifecycle.message_id,
+                &lifecycle.key,
                 Some(&lifecycle.previous),
                 lifecycle.candidate,
             );
@@ -5072,13 +5163,13 @@ impl Iso20022BridgeRuntime {
         // `state_lock`; bounded recovery can now roll them forward after any crash.
         if let Some(original) = original {
             self.publish_record_candidate(
-                &original.message_id,
+                &original.key,
                 Some(&original.previous),
                 original.candidate,
             );
         }
         self.publish_record_candidate(
-            &lifecycle.message_id,
+            &lifecycle.key,
             Some(&lifecycle.previous),
             lifecycle.candidate,
         );
@@ -5093,7 +5184,7 @@ impl Iso20022BridgeRuntime {
         if let Err(error) = materialized {
             iroha_logger::error!(
                 %error,
-                lifecycle_message_id_sha256 = %sha256_hex(journal.lifecycle.message_id.as_bytes()),
+                lifecycle_message_key_sha256 = %journal.lifecycle.key.digest(),
                 "committed ISO lifecycle operation remains journal-backed pending recovery"
             );
             self.persist_audit_index();
@@ -5107,7 +5198,7 @@ impl Iso20022BridgeRuntime {
         if let Err(error) = remove_lifecycle_journal_file(&journal_path) {
             iroha_logger::error!(
                 ?error,
-                lifecycle_message_id_sha256 = %sha256_hex(journal.lifecycle.message_id.as_bytes()),
+                lifecycle_message_key_sha256 = %journal.lifecycle.key.digest(),
                 "materialized ISO lifecycle operation remains journaled until restart"
             );
             self.persist_audit_index();
@@ -5121,13 +5212,13 @@ impl Iso20022BridgeRuntime {
     fn record_existing_durable_entry(
         &self,
         kind: IsoDurableRecordKind,
-        message_id: &str,
+        key: &IsoMessageKey,
         bytes: u64,
         path: &Path,
     ) -> eyre::Result<()> {
         self.durable_store_usage
             .lock()
-            .record_existing(kind, message_id, bytes)
+            .record_existing(kind, &message_filename(key), bytes)
             .map_err(|error| {
                 eyre::eyre!(
                     "ISO bridge {} record `{}` violates the V1 durable-store count or aggregate-byte invariant ({error:?}); regenerate the first-release ISO store",
@@ -5139,21 +5230,22 @@ impl Iso20022BridgeRuntime {
     fn persist_durable_identity_json(
         &self,
         kind: IsoDurableRecordKind,
-        message_id: &str,
+        key: &IsoMessageKey,
         path: &Path,
         bytes: &[u8],
     ) -> bool {
         let Ok(byte_count) = u64::try_from(bytes.len()) else {
             return false;
         };
+        let file_name = message_filename(key);
         let mut usage = self.durable_store_usage.lock();
-        let next_bytes = match usage.replacement_total_bytes(&[(kind, message_id, byte_count)]) {
+        let next_bytes = match usage.replacement_total_bytes(&[(kind, &file_name, byte_count)]) {
             Ok(next_bytes) => next_bytes,
             Err(error) => {
                 iroha_logger::error!(
                     ?error,
                     record_kind = kind.label(),
-                    message_id_sha256 = %sha256_hex(message_id.as_bytes()),
+                    message_key_sha256 = %key.digest(),
                     max_entries = ISO_PERSISTED_STARTUP_MAX_ENTRIES_V1,
                     max_bytes = ISO_PERSISTED_STARTUP_MAX_BYTES_V1,
                     "refused an ISO durable write that would exceed the V1 restart budget"
@@ -5169,37 +5261,32 @@ impl Iso20022BridgeRuntime {
                 // `rename` may have succeeded before a directory-sync error was reported.
                 // Keep the in-process budget conservative and coherent with the visible file
                 // even though the caller must still treat durability as unconfirmed.
-                usage.commit_replacement(kind, message_id, byte_count, next_bytes);
+                usage.commit_replacement(kind, &file_name, byte_count, next_bytes);
             }
             iroha_logger::error!(
                 ?error,
                 candidate_is_visible,
                 record_kind = kind.label(),
-                message_id_sha256 = %sha256_hex(message_id.as_bytes()),
+                message_key_sha256 = %key.digest(),
                 "failed to persist ISO record atomically"
             );
             return false;
         }
-        usage.commit_replacement(kind, message_id, byte_count, next_bytes);
+        usage.commit_replacement(kind, &file_name, byte_count, next_bytes);
         true
     }
     fn remove_durable_identity_file(
         &self,
         kind: IsoDurableRecordKind,
-        message_id: &str,
+        key: &IsoMessageKey,
         path: &Path,
     ) -> bool {
-        self.remove_durable_identity_file_with_directory_sync(
-            kind,
-            message_id,
-            path,
-            sync_iso_directory,
-        )
+        self.remove_durable_identity_file_with_directory_sync(kind, key, path, sync_iso_directory)
     }
     fn remove_durable_identity_file_with_directory_sync(
         &self,
         kind: IsoDurableRecordKind,
-        message_id: &str,
+        key: &IsoMessageKey,
         path: &Path,
         sync_directory: impl FnOnce(&Path) -> std::io::Result<()>,
     ) -> bool {
@@ -5211,7 +5298,7 @@ impl Iso20022BridgeRuntime {
                 iroha_logger::error!(
                     ?error,
                     record_kind = kind.label(),
-                    message_id_sha256 = %sha256_hex(message_id.as_bytes()),
+                    message_key_sha256 = %key.digest(),
                     "failed to remove an ISO durable identity record"
                 );
                 return false;
@@ -5220,7 +5307,7 @@ impl Iso20022BridgeRuntime {
         let Some(parent) = path.parent() else {
             iroha_logger::error!(
                 record_kind = kind.label(),
-                message_id_sha256 = %sha256_hex(message_id.as_bytes()),
+                message_key_sha256 = %key.digest(),
                 "refused to release ISO durable-store accounting for a path without a containing directory"
             );
             return false;
@@ -5233,23 +5320,23 @@ impl Iso20022BridgeRuntime {
                 ?error,
                 unlink_succeeded,
                 record_kind = kind.label(),
-                message_id_sha256 = %sha256_hex(message_id.as_bytes()),
+                message_key_sha256 = %key.digest(),
                 "ISO durable identity unlink is visible but not durable; retained in-memory state and accounting"
             );
             return false;
         }
-        Self::finish_durable_usage_removal(&mut usage, kind, message_id)
+        Self::finish_durable_usage_removal(&mut usage, kind, key)
     }
     fn finish_durable_usage_removal(
         usage: &mut IsoDurableStoreUsage,
         kind: IsoDurableRecordKind,
-        message_id: &str,
+        key: &IsoMessageKey,
     ) -> bool {
-        if let Err(error) = usage.remove(kind, message_id) {
+        if let Err(error) = usage.remove(kind, &message_filename(key)) {
             iroha_logger::error!(
                 ?error,
                 record_kind = kind.label(),
-                message_id_sha256 = %sha256_hex(message_id.as_bytes()),
+                message_key_sha256 = %key.digest(),
                 "ISO durable-store accounting failed after file removal"
             );
             return false;
@@ -5258,21 +5345,21 @@ impl Iso20022BridgeRuntime {
     }
     fn commit_record_candidate(
         &self,
-        message_id: &str,
+        key: &IsoMessageKey,
         previous: Option<&IsoMessageRecordV2>,
         candidate: IsoMessageRecordV2,
     ) -> bool {
         if !self.lifecycle_mutations_available() {
             return false;
         }
-        if !self.persist_record_candidate(message_id, &candidate) {
+        if !self.persist_record_candidate(key, &candidate) {
             return false;
         }
-        self.publish_record_candidate(message_id, previous, candidate);
+        self.publish_record_candidate(key, previous, candidate);
         self.compact_persisted_records();
         true
     }
-    fn persist_record_candidate(&self, message_id: &str, record: &IsoMessageRecordV2) -> bool {
+    fn persist_record_candidate(&self, key: &IsoMessageKey, record: &IsoMessageRecordV2) -> bool {
         let Some(store_dir) = self.store_dir.as_deref() else {
             return true;
         };
@@ -5280,13 +5367,13 @@ impl Iso20022BridgeRuntime {
         if !is_real_directory(&messages_dir) {
             return false;
         }
-        let Some(json) = persisted_record_json(message_id, record) else {
+        let Some(json) = persisted_record_json(key, record) else {
             return false;
         };
-        let path = messages_dir.join(message_filename(message_id));
+        let path = messages_dir.join(message_filename(key));
         if !persisted_json_fits_record_cap(&json) {
             iroha_logger::error!(
-                message_id_sha256 = %sha256_hex(message_id.as_bytes()),
+                message_key_sha256 = %key.digest(),
                 max_bytes = ISO_PERSISTED_RECORD_MAX_BYTES,
                 "refused to replace an ISO record with an oversized candidate"
             );
@@ -5294,22 +5381,22 @@ impl Iso20022BridgeRuntime {
         }
         self.persist_durable_identity_json(
             IsoDurableRecordKind::Message,
-            message_id,
+            key,
             &path,
             json.as_bytes(),
         )
     }
-    fn persist_message(&self, message_id: &str) -> bool {
-        let Some(record) = self.records.get(message_id).map(|entry| entry.clone()) else {
+    fn persist_message(&self, key: &IsoMessageKey) -> bool {
+        let Some(record) = self.records.get(key).map(|entry| entry.clone()) else {
             return false;
         };
-        if !self.persist_record_candidate(message_id, &record) {
+        if !self.persist_record_candidate(key, &record) {
             return false;
         }
         self.compact_persisted_records();
         true
     }
-    fn remove_persisted_message(&self, message_id: &str) {
+    fn remove_persisted_message(&self, key: &IsoMessageKey) {
         let Some(store_dir) = self.store_dir.as_deref() else {
             return;
         };
@@ -5318,11 +5405,15 @@ impl Iso20022BridgeRuntime {
             self.persist_audit_index();
             return;
         }
-        let path = messages_dir.join(message_filename(message_id));
-        self.remove_durable_identity_file(IsoDurableRecordKind::Message, message_id, &path);
+        let path = messages_dir.join(message_filename(key));
+        self.remove_durable_identity_file(IsoDurableRecordKind::Message, key, &path);
         self.persist_audit_index();
     }
-    fn persist_replay_tombstone(&self, message_id: &str, tombstone: &IsoReplayTombstone) -> bool {
+    fn persist_replay_tombstone(
+        &self,
+        key: &IsoMessageKey,
+        tombstone: &IsoReplayTombstone,
+    ) -> bool {
         let Some(store_dir) = self.store_dir.as_deref() else {
             return false;
         };
@@ -5330,22 +5421,21 @@ impl Iso20022BridgeRuntime {
         if !is_real_directory(&tombstones_dir) {
             return false;
         }
-        let Ok(json) = norito::json::to_string(&replay_tombstone_value(message_id, tombstone))
-        else {
+        let Ok(json) = norito::json::to_string(&replay_tombstone_value(key, tombstone)) else {
             return false;
         };
         if !persisted_json_fits_record_cap(&json) {
             return false;
         }
-        let path = tombstones_dir.join(message_filename(message_id));
+        let path = tombstones_dir.join(message_filename(key));
         self.persist_durable_identity_json(
             IsoDurableRecordKind::ReplayTombstone,
-            message_id,
+            key,
             &path,
             json.as_bytes(),
         )
     }
-    fn remove_persisted_replay_tombstone(&self, message_id: &str) -> bool {
+    fn remove_persisted_replay_tombstone(&self, key: &IsoMessageKey) -> bool {
         let Some(store_dir) = self.store_dir.as_deref() else {
             return true;
         };
@@ -5355,8 +5445,8 @@ impl Iso20022BridgeRuntime {
         }
         self.remove_durable_identity_file(
             IsoDurableRecordKind::ReplayTombstone,
-            message_id,
-            &tombstones_dir.join(message_filename(message_id)),
+            key,
+            &tombstones_dir.join(message_filename(key)),
         )
     }
     fn persist_audit_index(&self) -> bool {
@@ -5455,23 +5545,23 @@ impl Iso20022BridgeRuntime {
         let now = SystemTime::now();
         self.prune_expired_tombstones(now);
         if !self.store_retention.is_zero() {
-            while let Some(message_id) = self.oldest_expired_record_message_id(now) {
-                if !self.remove_record_for_retention(&message_id, store_dir, now) {
+            while let Some(key) = self.oldest_expired_record(now) {
+                if !self.remove_record_for_retention(&key, store_dir, now) {
                     break;
                 }
             }
         }
         while self.records.len() > self.store_max_records {
-            let Some(message_id) = self.oldest_replay_expired_record_message_id(now) else {
+            let Some(key) = self.oldest_replay_expired_record(now) else {
                 break;
             };
-            if !self.remove_record_for_retention(&message_id, store_dir, now) {
+            if !self.remove_record_for_retention(&key, store_dir, now) {
                 break;
             }
         }
         self.persist_audit_index()
     }
-    fn oldest_expired_record_message_id(&self, now: SystemTime) -> Option<String> {
+    fn oldest_expired_record(&self, now: SystemTime) -> Option<IsoMessageKey> {
         self.records
             .iter()
             .filter(|entry| {
@@ -5487,7 +5577,7 @@ impl Iso20022BridgeRuntime {
             })
             .map(|entry| entry.key().clone())
     }
-    fn oldest_replay_expired_record_message_id(&self, now: SystemTime) -> Option<String> {
+    fn oldest_replay_expired_record(&self, now: SystemTime) -> Option<IsoMessageKey> {
         self.records
             .iter()
             .filter(|entry| {
@@ -5503,11 +5593,11 @@ impl Iso20022BridgeRuntime {
     }
     fn remove_record_for_retention(
         &self,
-        message_id: &str,
+        key: &IsoMessageKey,
         store_dir: &Path,
         now: SystemTime,
     ) -> bool {
-        let Some(record) = self.records.get(message_id).map(|record| record.clone()) else {
+        let Some(record) = self.records.get(key).map(|record| record.clone()) else {
             return true;
         };
         let replay_live = now.duration_since(record.replay_expires_at).is_err();
@@ -5518,36 +5608,33 @@ impl Iso20022BridgeRuntime {
                 business_message_id: record.metadata.business_message_id.clone(),
                 uetr: record.metadata.uetr.clone(),
             };
-            if let Some(existing) = self.replay_tombstones.get(message_id) {
+            if let Some(existing) = self.replay_tombstones.get(key) {
                 if !record_matches_replay_tombstone(&record, existing.value()) {
                     return false;
                 }
             } else {
-                if !self.persist_replay_tombstone(message_id, &tombstone) {
+                if !self.persist_replay_tombstone(key, &tombstone) {
                     return false;
                 }
-                self.insert_tombstone_indexes(message_id, &tombstone);
-                self.replay_tombstones
-                    .insert(message_id.to_owned(), tombstone);
+                self.insert_tombstone_indexes(key, &tombstone);
+                self.replay_tombstones.insert(key.clone(), tombstone);
             }
         }
         let messages_dir = store_dir.join("messages");
         if is_real_directory(&messages_dir) {
-            let path = messages_dir.join(message_filename(message_id));
-            if !self.remove_durable_identity_file(IsoDurableRecordKind::Message, message_id, &path)
-            {
+            let path = messages_dir.join(message_filename(key));
+            if !self.remove_durable_identity_file(IsoDurableRecordKind::Message, key, &path) {
                 return false;
             }
         }
         if replay_live {
             if let Some(hash) = record.transaction_hash.as_deref() {
-                self.tx_hash_index
-                    .remove_if(hash, |_, owner| owner == message_id);
+                self.tx_hash_index.remove_if(hash, |_, owner| owner == key);
             }
         } else {
-            self.remove_record_indexes(message_id, &record);
+            self.remove_record_indexes(key, &record);
         }
-        self.records.remove(message_id);
+        self.records.remove(key);
         true
     }
     fn prune_expired_tombstones(&self, now: SystemTime) {
@@ -5560,12 +5647,12 @@ impl Iso20022BridgeRuntime {
                     .then(|| entry.key().clone())
             })
             .collect::<Vec<_>>();
-        for message_id in expired {
-            if !self.remove_persisted_replay_tombstone(&message_id) {
+        for key in expired {
+            if !self.remove_persisted_replay_tombstone(&key) {
                 continue;
             }
-            if let Some((_, tombstone)) = self.replay_tombstones.remove(&message_id) {
-                self.remove_tombstone_indexes(&message_id, &tombstone);
+            if let Some((_, tombstone)) = self.replay_tombstones.remove(&key) {
+                self.remove_tombstone_indexes(&key, &tombstone);
             }
         }
     }
@@ -5856,14 +5943,14 @@ impl Iso20022BridgeRuntime {
         }
     }
 }
-fn persisted_record_value(message_id: &str, record: &IsoMessageRecordV2) -> JsonValue {
+fn persisted_record_value(key: &IsoMessageKey, record: &IsoMessageRecordV2) -> JsonValue {
     with_persisted_digest(
-        persisted_record_body_value(message_id, record),
+        persisted_record_body_value(key, record),
         ISO_PERSISTED_RECORD_DIGEST_FIELD,
     )
 }
-fn persisted_record_json(message_id: &str, record: &IsoMessageRecordV2) -> Option<String> {
-    norito::json::to_string(&persisted_record_value(message_id, record)).ok()
+fn persisted_record_json(key: &IsoMessageKey, record: &IsoMessageRecordV2) -> Option<String> {
+    norito::json::to_string(&persisted_record_value(key, record)).ok()
 }
 fn persisted_record_sha256(value: &JsonValue) -> Option<&str> {
     value
@@ -5873,20 +5960,20 @@ fn persisted_record_sha256(value: &JsonValue) -> Option<&str> {
         .filter(|value| is_canonical_sha256_hex(value))
 }
 fn lifecycle_journal_mutation(mutation: &IsoPreparedRecordMutation) -> IsoLifecycleJournalMutation {
-    let previous = persisted_record_value(&mutation.message_id, &mutation.previous);
+    let previous = persisted_record_value(&mutation.key, &mutation.previous);
     IsoLifecycleJournalMutation {
-        message_id: mutation.message_id.clone(),
+        key: mutation.key.clone(),
         previous_record_sha256: persisted_record_sha256(&previous)
             .expect("persisted ISO record values always carry a canonical digest")
             .to_owned(),
-        after_record: persisted_record_value(&mutation.message_id, &mutation.candidate),
+        after_record: persisted_record_value(&mutation.key, &mutation.candidate),
     }
 }
 fn lifecycle_journal_mutation_value(mutation: &IsoLifecycleJournalMutation) -> JsonValue {
     let mut value = norito::json::Map::new();
     value.insert(
         "message_id".to_owned(),
-        JsonValue::from(mutation.message_id.as_str()),
+        JsonValue::from(mutation.key.message_id.as_str()),
     );
     value.insert(
         "previous_record_sha256".to_owned(),
@@ -5943,12 +6030,12 @@ fn lifecycle_journal_mutation_from_value(value: &JsonValue) -> Option<IsoLifecyc
         return None;
     }
     let after_record = object.get("after_record")?.clone();
-    let (after_message_id, _) = persisted_record_from_value(&after_record)?;
-    if after_message_id != message_id {
+    let (key, _) = persisted_record_from_value(&after_record)?;
+    if key.message_id != message_id {
         return None;
     }
     Some(IsoLifecycleJournalMutation {
-        message_id,
+        key,
         previous_record_sha256,
         after_record,
     })
@@ -5969,7 +6056,7 @@ fn lifecycle_journal_from_value(value: &JsonValue) -> Option<IsoLifecycleJournal
     let lifecycle = lifecycle_journal_mutation_from_value(object.get("lifecycle")?)?;
     if original
         .as_ref()
-        .is_some_and(|mutation| mutation.message_id == lifecycle.message_id)
+        .is_some_and(|mutation| mutation.key == lifecycle.key)
     {
         return None;
     }
@@ -5986,13 +6073,20 @@ fn replay_tombstone_metadata(tombstone: &IsoReplayTombstone) -> IsoMessageMetada
         ..IsoMessageMetadata::default()
     }
 }
-fn replay_tombstone_value(message_id: &str, tombstone: &IsoReplayTombstone) -> JsonValue {
+fn replay_tombstone_value(key: &IsoMessageKey, tombstone: &IsoReplayTombstone) -> JsonValue {
     let mut map = norito::json::Map::new();
     map.insert(
         "version".to_owned(),
         JsonValue::from(ISO_PERSISTED_REPLAY_TOMBSTONE_VERSION),
     );
-    map.insert("message_id".to_owned(), JsonValue::from(message_id));
+    map.insert(
+        "admitting_participant_id".to_owned(),
+        JsonValue::from(key.sender.as_str()),
+    );
+    map.insert(
+        "message_id".to_owned(),
+        JsonValue::from(key.message_id.as_str()),
+    );
     map.insert(
         "expires_at_ms".to_owned(),
         JsonValue::from(system_time_to_ms(tombstone.expires_at)),
@@ -6010,6 +6104,7 @@ fn replay_tombstone_value(message_id: &str, tombstone: &IsoReplayTombstone) -> J
 }
 const REPLAY_TOMBSTONE_REQUIRED_KEYS: &[&str] = &[
     "version",
+    "admitting_participant_id",
     "message_id",
     "expires_at_ms",
     "payload_hash",
@@ -6017,7 +6112,7 @@ const REPLAY_TOMBSTONE_REQUIRED_KEYS: &[&str] = &[
     "uetr",
     ISO_PERSISTED_REPLAY_TOMBSTONE_DIGEST_FIELD,
 ];
-fn replay_tombstone_from_value(value: &JsonValue) -> Option<(String, IsoReplayTombstone)> {
+fn replay_tombstone_from_value(value: &JsonValue) -> Option<(IsoMessageKey, IsoReplayTombstone)> {
     let object = value.as_object()?;
     if !json_object_has_exact_keys(object, REPLAY_TOMBSTONE_REQUIRED_KEYS)
         || object.get("version")?.as_u64()? != ISO_PERSISTED_REPLAY_TOMBSTONE_VERSION
@@ -6026,7 +6121,10 @@ fn replay_tombstone_from_value(value: &JsonValue) -> Option<(String, IsoReplayTo
         return None;
     }
     Some((
-        required_clean_string(object, "message_id")?,
+        IsoMessageKey {
+            sender: required_clean_string(object, "admitting_participant_id")?,
+            message_id: required_clean_string(object, "message_id")?,
+        },
         IsoReplayTombstone {
             expires_at: system_time_from_ms(object.get("expires_at_ms")?.as_u64()?)?,
             payload_hash: required_nullable_string(object, "payload_hash").ok()?,
@@ -6044,17 +6142,17 @@ fn record_matches_replay_tombstone(
         && record.metadata.business_message_id == tombstone.business_message_id
         && record.metadata.uetr == tombstone.uetr
 }
-fn insert_unique_persisted_identity(
-    owners: &mut BTreeMap<String, String>,
-    identity: Option<String>,
-    message_id: &str,
+fn insert_unique_persisted_identity<I: Ord>(
+    owners: &mut BTreeMap<I, IsoMessageKey>,
+    identity: Option<I>,
+    key: &IsoMessageKey,
 ) -> bool {
     let Some(identity) = identity else {
         return false;
     };
     owners
-        .insert(identity, message_id.to_owned())
-        .is_some_and(|owner| owner != message_id)
+        .insert(identity, key.clone())
+        .is_some_and(|owner| owner != *key)
 }
 fn persisted_json_fits_record_cap(json: &str) -> bool {
     persisted_json_fits_cap(json, ISO_PERSISTED_RECORD_MAX_BYTES)
@@ -6062,13 +6160,19 @@ fn persisted_json_fits_record_cap(json: &str) -> bool {
 fn persisted_json_fits_cap(json: &str, max_bytes: u64) -> bool {
     u64::try_from(json.len()).is_ok_and(|len| len <= max_bytes)
 }
-fn persisted_record_body_value(message_id: &str, record: &IsoMessageRecordV2) -> norito::json::Map {
+fn persisted_record_body_value(
+    key: &IsoMessageKey,
+    record: &IsoMessageRecordV2,
+) -> norito::json::Map {
     let mut root = norito::json::Map::new();
     root.insert(
         "version".to_owned(),
         JsonValue::from(ISO_PERSISTED_RECORD_VERSION),
     );
-    root.insert("message_id".to_owned(), JsonValue::from(message_id));
+    root.insert(
+        "message_id".to_owned(),
+        JsonValue::from(key.message_id.as_str()),
+    );
     root.insert("state".to_owned(), JsonValue::from(record.state.label()));
     root.insert(
         "updated_at_ms".to_owned(),
@@ -6247,6 +6351,7 @@ const PERSISTED_AUDIT_INDEX_REQUIRED_KEYS: &[&str] = &[
     ISO_PERSISTED_AUDIT_INDEX_DIGEST_FIELD,
 ];
 const PERSISTED_AUDIT_INDEX_ENTRY_REQUIRED_KEYS: &[&str] = &[
+    "admitting_participant_id",
     "message_id",
     "filename",
     ISO_PERSISTED_RECORD_DIGEST_FIELD,
@@ -6324,7 +6429,7 @@ pub fn verify_iso_native_payment(input: impl std::io::Read) -> bool {
         .is_ok_and(|value| matches!(native_payment_from_value(&value), Ok(Some(_))))
 }
 
-fn persisted_record_from_value(value: &JsonValue) -> Option<(String, IsoMessageRecordV2)> {
+fn persisted_record_from_value(value: &JsonValue) -> Option<(IsoMessageKey, IsoMessageRecordV2)> {
     let obj = value.as_object()?;
     if !json_object_has_exact_keys(obj, PERSISTED_RECORD_REQUIRED_KEYS) {
         return None;
@@ -6362,17 +6467,18 @@ fn persisted_record_from_value(value: &JsonValue) -> Option<(String, IsoMessageR
     let rejection_reason_code = required_nullable_string(obj, "rejection_reason_code").ok()?;
     let context = context_from_value(obj.get("context")?)?;
     let metadata = metadata_from_value(obj.get("metadata")?)?;
+    let parties = parties_from_value(obj.get("parties")?)?;
+    let key = IsoMessageKey::of_record(&message_id, &parties);
     if context.reported_return.as_ref().is_some_and(|report| {
         metadata.message_type() != Some("pacs.004")
             || state != report.disposition.state()
             || ledger_tx_queued
             || transaction_hash.is_some()
             || settled_at.is_some()
-            || report.original_message_id == message_id
+            || return_original_key(&parties, report) == key
     }) {
         return None;
     }
-    let parties = parties_from_value(obj.get("parties")?)?;
     let replay_expires_at = obj
         .get("replay_expires_at_ms")
         .and_then(JsonValue::as_u64)
@@ -6408,7 +6514,7 @@ fn persisted_record_from_value(value: &JsonValue) -> Option<(String, IsoMessageR
         parties,
         replay_expires_at,
     };
-    Some((message_id, record))
+    Some((key, record))
 }
 fn persisted_audit_index_value(records: Vec<JsonValue>) -> JsonValue {
     let mut root = norito::json::Map::new();
@@ -6424,10 +6530,10 @@ fn persisted_audit_index_value(records: Vec<JsonValue>) -> JsonValue {
     with_persisted_digest(root, ISO_PERSISTED_AUDIT_INDEX_DIGEST_FIELD)
 }
 fn persisted_audit_index_entry_value(
-    message_id: &str,
+    key: &IsoMessageKey,
     record: &IsoMessageRecordV2,
 ) -> Option<JsonValue> {
-    let body = JsonValue::Object(persisted_record_body_value(message_id, record));
+    let body = JsonValue::Object(persisted_record_body_value(key, record));
     let body_json = norito::json::to_string(&body).ok()?;
     // In a nonempty compact object the digest adds a comma, four quotes, a colon,
     // the ASCII field name and 64 hex digits, regardless of the field's sorted position.
@@ -6438,10 +6544,17 @@ fn persisted_audit_index_entry_value(
     }
     let record_sha256 = sha256_hex(body_json.as_bytes());
     let mut entry = norito::json::Map::new();
-    entry.insert("message_id".to_owned(), JsonValue::from(message_id));
+    entry.insert(
+        "admitting_participant_id".to_owned(),
+        JsonValue::from(key.sender.as_str()),
+    );
+    entry.insert(
+        "message_id".to_owned(),
+        JsonValue::from(key.message_id.as_str()),
+    );
     entry.insert(
         "filename".to_owned(),
-        JsonValue::from(message_filename(message_id).as_str()),
+        JsonValue::from(message_filename(key).as_str()),
     );
     entry.insert(
         ISO_PERSISTED_RECORD_DIGEST_FIELD.to_owned(),
@@ -6493,6 +6606,12 @@ fn persisted_audit_index_entry_value(
 fn persisted_audit_index_digest_matches(obj: &norito::json::Map) -> bool {
     persisted_json_digest_matches(obj, ISO_PERSISTED_AUDIT_INDEX_DIGEST_FIELD)
 }
+fn audit_index_entry_key(entry: &norito::json::Map) -> Option<IsoMessageKey> {
+    Some(IsoMessageKey {
+        sender: required_clean_string(entry, "admitting_participant_id")?,
+        message_id: required_clean_string(entry, "message_id")?,
+    })
+}
 fn persisted_audit_index_entry_is_valid(value: &JsonValue) -> bool {
     let Some(object) = value.as_object() else {
         return false;
@@ -6500,10 +6619,10 @@ fn persisted_audit_index_entry_is_valid(value: &JsonValue) -> bool {
     if !json_object_has_exact_keys(object, PERSISTED_AUDIT_INDEX_ENTRY_REQUIRED_KEYS) {
         return false;
     }
-    let Some(message_id) = required_clean_string(object, "message_id") else {
+    let Some(key) = audit_index_entry_key(object) else {
         return false;
     };
-    let expected_filename = message_filename(&message_id);
+    let expected_filename = message_filename(&key);
     if required_clean_string(object, "filename").as_deref() != Some(expected_filename.as_str())
         || object
             .get(ISO_PERSISTED_RECORD_DIGEST_FIELD)
@@ -6604,20 +6723,19 @@ fn load_persisted_audit_index(path: &Path) -> eyre::Result<()> {
     let records = object.get("records").and_then(JsonValue::as_array);
     let record_count = object.get("record_count").and_then(JsonValue::as_u64);
     let records_are_current = records.is_some_and(|records| {
-        let mut previous_message_id = None;
+        let mut previous = None;
         records.iter().all(|record| {
             if !persisted_audit_index_entry_is_valid(record) {
                 return false;
             }
-            let message_id = record
+            let key = record
                 .as_object()
-                .and_then(|object| object.get("message_id"))
-                .and_then(JsonValue::as_str)
-                .expect("validated audit entries carry a message id");
-            if previous_message_id.is_some_and(|previous| previous >= message_id) {
+                .and_then(audit_index_entry_key)
+                .expect("validated audit entries carry a message identity");
+            if previous.as_ref().is_some_and(|previous| previous >= &key) {
                 return false;
             }
-            previous_message_id = Some(message_id);
+            previous = Some(key);
             true
         })
     });
@@ -7329,13 +7447,21 @@ impl IsoReturnReportDisposition {
     }
 }
 
-fn pending_return_original(record: &IsoMessageRecordV2) -> Option<&str> {
+/// Identity of the payment a return report refers to. Its sender is the originator that both
+/// records retain, while the report itself was sent by the counterparty.
+fn return_original_key(parties: &IsoRecordParties, report: &IsoReportedReturn) -> IsoMessageKey {
+    IsoMessageKey::new(
+        &parties.originator_participant_id,
+        &report.original_message_id,
+    )
+}
+fn pending_return_original(record: &IsoMessageRecordV2) -> Option<IsoMessageKey> {
     record
         .context
         .reported_return
         .as_ref()
         .filter(|report| report.disposition == IsoReturnReportDisposition::PendingOriginal)
-        .map(|report| report.original_message_id.as_str())
+        .map(|report| return_original_key(&record.parties, report))
 }
 
 fn return_parties_match(report: &IsoRecordParties, original: &IsoRecordParties) -> bool {
@@ -7444,8 +7570,8 @@ impl Iso20022BridgeRuntime {
         )
     }
 
-    fn record_retention_protected(&self, message_id: &str, record: &IsoMessageRecordV2) -> bool {
-        record.retention_protected() || self.pending_return_originals.contains_key(message_id)
+    fn record_retention_protected(&self, key: &IsoMessageKey, record: &IsoMessageRecordV2) -> bool {
+        record.retention_protected() || self.pending_return_originals.contains_key(key)
     }
 
     fn update_pending_return_index(
@@ -7460,7 +7586,7 @@ impl Iso20022BridgeRuntime {
         }
         if let Some(original) = previous
             && let dashmap::mapref::entry::Entry::Occupied(mut count) =
-                self.pending_return_originals.entry(original.to_owned())
+                self.pending_return_originals.entry(original)
         {
             if *count.get() == 1 {
                 count.remove();
@@ -7469,15 +7595,12 @@ impl Iso20022BridgeRuntime {
             }
         }
         if let Some(original) = next {
-            *self
-                .pending_return_originals
-                .entry(original.to_owned())
-                .or_default() += 1;
+            *self.pending_return_originals.entry(original).or_default() += 1;
         }
     }
 
     /// Group bounded pending report identities by their original carrier, even after terminal projection.
-    pub(crate) fn pending_return_transactions(&self) -> BTreeMap<String, Vec<String>> {
+    pub(crate) fn pending_return_transactions(&self) -> BTreeMap<String, Vec<IsoMessageKey>> {
         let _state_guard = self.state_lock.lock();
         let pending = self
             .records
@@ -7487,25 +7610,25 @@ impl Iso20022BridgeRuntime {
                 (report.disposition == IsoReturnReportDisposition::PendingOriginal).then(|| {
                     (
                         entry.key().clone(),
-                        report.original_message_id.clone(),
+                        return_original_key(&entry.parties, report),
                         report.original_transaction_hash.clone(),
                     )
                 })
             })
             .collect::<Vec<_>>();
-        let mut transactions = BTreeMap::<String, Vec<String>>::new();
-        for (report_id, original_id, retained_hash) in pending {
+        let mut transactions = BTreeMap::<String, Vec<IsoMessageKey>>::new();
+        for (report_key, original_key, retained_hash) in pending {
             if self
                 .records
-                .get(&original_id)
+                .get(&original_key)
                 .is_some_and(|original| original.context.native_payment.is_some())
             {
                 continue;
             }
             let hash =
-                retained_hash.or_else(|| self.records.get(&original_id)?.transaction_hash.clone());
+                retained_hash.or_else(|| self.records.get(&original_key)?.transaction_hash.clone());
             if let Some(hash) = hash {
-                transactions.entry(hash).or_default().push(report_id);
+                transactions.entry(hash).or_default().push(report_key);
             }
         }
         for reports in transactions.values_mut() {
@@ -7519,12 +7642,12 @@ impl Iso20022BridgeRuntime {
     pub(crate) fn resolve_pending_return_reports(
         &self,
         transaction_hash: &str,
-        report_ids: &[String],
+        report_keys: &[IsoMessageKey],
         applied: bool,
     ) -> Result<(), IsoStatusHistoryLimitError> {
         let _state_guard = self.state_lock.lock();
-        for id in report_ids {
-            let Some(previous) = self.records.get(id).map(|entry| entry.clone()) else {
+        for key in report_keys {
+            let Some(previous) = self.records.get(key).map(|entry| entry.clone()) else {
                 continue;
             };
             let Some(report) =
@@ -7536,7 +7659,7 @@ impl Iso20022BridgeRuntime {
             };
             let original = self
                 .records
-                .get(&report.original_message_id)
+                .get(&return_original_key(&previous.parties, report))
                 .ok_or(IsoStatusHistoryLimitError::MissingReservation)?;
             if report
                 .original_transaction_hash
@@ -7566,14 +7689,14 @@ impl Iso20022BridgeRuntime {
             if resolved_report.original_transaction_hash.is_none() {
                 resolved_report.original_transaction_hash = Some(transaction_hash.to_owned());
             }
-            self.commit_resolved_return_report(id, previous, resolved_report, disposition)?;
+            self.commit_resolved_return_report(key, previous, resolved_report, disposition)?;
         }
         Ok(())
     }
 
     fn commit_resolved_return_report(
         &self,
-        id: &str,
+        key: &IsoMessageKey,
         previous: IsoMessageRecordV2,
         mut resolved_report: IsoReportedReturn,
         disposition: IsoReturnReportDisposition,
@@ -7606,7 +7729,7 @@ impl Iso20022BridgeRuntime {
         self.commit_lifecycle_operation(
             None,
             IsoPreparedRecordMutation {
-                message_id: id.to_owned(),
+                key: key.clone(),
                 previous,
                 candidate,
             },
@@ -7619,17 +7742,17 @@ impl Iso20022BridgeRuntime {
         &self,
     ) -> Result<(), IsoStatusHistoryLimitError> {
         let _state_guard = self.state_lock.lock();
-        let mut ids = self
+        let mut keys = self
             .records
             .iter()
             .filter(|entry| pending_return_original(entry).is_some())
             .map(|entry| entry.key().clone())
             .collect::<Vec<_>>();
-        ids.sort_unstable();
-        for id in ids {
+        keys.sort_unstable();
+        for key in keys {
             let previous = self
                 .records
-                .get(&id)
+                .get(&key)
                 .map(|entry| entry.clone())
                 .ok_or(IsoStatusHistoryLimitError::MissingReservation)?;
             let report = previous
@@ -7639,7 +7762,7 @@ impl Iso20022BridgeRuntime {
                 .ok_or(IsoStatusHistoryLimitError::MissingReservation)?;
             let original = self
                 .records
-                .get(&report.original_message_id)
+                .get(&return_original_key(&previous.parties, report))
                 .ok_or(IsoStatusHistoryLimitError::MissingReservation)?;
             if report.original_transaction_hash.is_some()
                 || original.context.native_payment.is_some()
@@ -7660,7 +7783,7 @@ impl Iso20022BridgeRuntime {
                 };
             let report = report.clone();
             drop(original);
-            self.commit_resolved_return_report(&id, previous, report, disposition)?;
+            self.commit_resolved_return_report(&key, previous, report, disposition)?;
         }
         Ok(())
     }
@@ -7812,7 +7935,7 @@ fn reported_return_context(
         } else {
             IsoReturnReportDisposition::PendingOriginal
         },
-        original_message_id: binding.message_id.clone(),
+        original_message_id: binding.key.message_id.clone(),
         original_payload_hash: original.metadata.payload_hash().map(ToOwned::to_owned),
         original_transaction_hash: original_business_hash(original).map(ToOwned::to_owned),
         amount: amount.to_string(),
@@ -8129,11 +8252,14 @@ fn history_from_value(value: &JsonValue) -> Option<IsoStatusHistoryEntry> {
 fn string_or_null(value: Option<&str>) -> JsonValue {
     value.map_or(JsonValue::Null, JsonValue::from)
 }
-fn message_filename(message_id: &str) -> String {
-    format!("{}.json", sha256_hex(message_id.as_bytes()))
+fn message_filename(key: &IsoMessageKey) -> String {
+    format!("{}.json", key.digest())
 }
 fn lifecycle_journal_filename() -> String {
-    message_filename(ISO_PERSISTED_LIFECYCLE_OPERATION_ID)
+    format!(
+        "{}.json",
+        sha256_hex(ISO_PERSISTED_LIFECYCLE_OPERATION_ID.as_bytes())
+    )
 }
 fn lifecycle_journal_path(store_dir: &Path) -> PathBuf {
     store_dir

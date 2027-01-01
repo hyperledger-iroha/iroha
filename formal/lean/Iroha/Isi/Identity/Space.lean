@@ -144,7 +144,8 @@ def bind (s : State) (u : Nat) : State :=
     let ds := boundSpaces t
     refreshScope { s with
       bindings := if ds.isEmpty then s.bindings.del u else s.bindings.put u (a, ds) } a
-  | _, _ => { s with bindings := s.bindings.del u }
+  | some a, none => refreshScope { s with bindings := s.bindings.del u } a
+  | none, _ => { s with bindings := s.bindings.del u }
 
 /-- Binding records of one data space: (activation epoch, UAID, hash). -/
 def candidates (s : State) (d : Nat) : List (Nat × Nat × Nat) :=
@@ -224,11 +225,14 @@ def bindRow (s : State) (u : Nat) : Option (AccountId × List Nat) :=
 
 theorem bind_get (s : State) (u v : Nat) :
     (bind s u).bindings.get v = if u = v then bindRow s u else s.bindings.get v := by
-  unfold bind bindRow
-  split
-  · rename_i a t h1 h2
-    simp only [refreshScope]
-    split <;> simp
-  · simp
+  cases h₁ : s.uaidAccount u <;> cases h₂ : s.manifests.get u <;>
+    simp [bind, bindRow, h₁, h₂, refreshScope]
+  split <;> simp
+
+theorem scope_without_manifest (s : State) (a : AccountId) (u : Nat)
+    (owner : s.uaidAccount u = some a) (absent : s.manifests.get u = none) :
+    (bind s u).scopes a = deriveScope (bind s u) a ∧ (bind s u).bindings.get u = none := by
+  rw [bind_get]
+  simp [bind, bindRow, owner, absent, refreshScope, deriveScope]
 
 end Iroha.Isi.Identity.Space

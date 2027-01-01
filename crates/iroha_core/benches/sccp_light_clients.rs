@@ -54,7 +54,7 @@ fn client(
 fn ethereum(c: &mut Criterion) {
     let clients = |updates: u64, next_committee: bool| -> Vec<_> {
         // More committees than are kept parsed, so that a full round never finds one.
-        (1..=6)
+        (1..=18)
             .map(|seed| {
                 let chain = SyntheticBeaconChainV1::new([seed; 32]);
                 let slot = (PERIOD + updates) * 8_192;

@@ -2,7 +2,7 @@
 
 _Last refreshed via `python3 scripts/inventory_env_toggles.py --json specs/agents/env_var_inventory.json --md specs/agents/env_var_inventory.md`_
 
-Total references: **1528** · Unique variables: **428**
+Total references: **1482** · Unique variables: **421**
 
 ## ACCOUNT_QR_PROOF_CLASSES (test: 1)
 
@@ -54,9 +54,8 @@ Total references: **1528** · Unique variables: **428**
 
 - test: crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection/tests/boi_tests.rs — `let key = hex::decode(std::env::var("BOI_OFFLINE_TRUST_HEX").expect("trust hex")).unwrap();`
 
-## CARGO (test: 6)
+## CARGO (test: 5)
 
-- test: crates/iroha_adoption_import/tests/no_dependents.rs — `let output = Command::new(env!("CARGO"))`
 - test: crates/iroha_release_bundle/src/bin/iroha_release_bundle/policy/cargo_image_tests.rs — `let selected = std::env::var("CARGO").unwrap();`
 - test: crates/iroha_release_bundle/src/bin/iroha_release_bundle/policy/cargo_image_tests.rs — `let cargo = std::env::var("CARGO").unwrap();`
 - test: crates/iroha_test_network/src/lib.rs — `let running_under_cargo = std::env::var_os("CARGO").is_some();`
@@ -137,11 +136,6 @@ Total references: **1528** · Unique variables: **428**
 ## CARGO_BIN_EXE_soranet_vpn_settlement (test: 1)
 
 - test: tools/soranet-relay/tests/vpn_end_to_end/network.rs — `let tool = Command::new(env!("CARGO_BIN_EXE_soranet_vpn_settlement"))`
-
-## CARGO_BIN_EXE_taira (test: 2)
-
-- test: crates/iroha_adoption_import/tests/taira_diagnostics.rs — `check_diagnostics(env!("CARGO_BIN_EXE_taira-seat-sign"));`
-- test: crates/iroha_adoption_import/tests/taira_diagnostics.rs — `check_diagnostics(env!("CARGO_BIN_EXE_taira-cut-run"));`
 
 ## CARGO_BUILD_JOBS (test: 2)
 
@@ -237,7 +231,7 @@ Total references: **1528** · Unique variables: **428**
 
 - test: integration_tests/tests/nexus/atomic_private_settlement_real_process_harness.rs — `&& std::env::var("CARGO_INCREMENTAL").ok().as_deref() == Some("0")`
 
-## CARGO_MANIFEST_DIR (bench: 3, build: 4, example: 4, prod: 60, test: 687, tool: 9)
+## CARGO_MANIFEST_DIR (bench: 3, build: 4, example: 4, prod: 56, test: 660, tool: 9)
 
 - prod: crates/build-support/src/lib.rs — `let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").ok()?);`
 - prod: crates/connect_norito_bridge/src/bin/swift_parity_regen.rs — `Path::new(env!("CARGO_MANIFEST_DIR"))`
@@ -295,37 +289,6 @@ Total references: **1528** · Unique variables: **428**
 - test: crates/iroha/src/client/workflow_ledger_tests.rs — `let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha/src/sm.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha/tests/sm_signing.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
-- test: crates/iroha_adoption_import/src/bin/taira-cut-run/network.rs — `Path::new(env!("CARGO_MANIFEST_DIR")).join("../iroha_config/tests/fixtures/base.toml");`
-- test: crates/iroha_adoption_import/src/bin/taira-verify-history.rs — `Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sumeragi/taira-adoption");`
-- test: crates/iroha_adoption_import/src/bin/taira-verify-history.rs — `Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sumeragi/taira-adoption");`
-- test: crates/iroha_adoption_import/src/bin/taira-verify-history.rs — `Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sumeragi/taira-adoption");`
-- test: crates/iroha_adoption_import/src/bin/taira-verify-history.rs — `Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sumeragi/taira-adoption");`
-- test: crates/iroha_adoption_import/src/bin/taira-verify-history/migration/commission/consent/tests.rs — `env!("CARGO_MANIFEST_DIR"),`
-- prod: crates/iroha_adoption_import/src/bin/taira-verify-history/migration/commission/lists.rs — `env!("CARGO_MANIFEST_DIR"),`
-- prod: crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native.rs — `env!("CARGO_MANIFEST_DIR"),`
-- test: crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native.rs — `env!("CARGO_MANIFEST_DIR"),`
-- test: crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/archive/tests.rs — `env!("CARGO_MANIFEST_DIR"),`
-- test: crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/archive/tests.rs — `env!("CARGO_MANIFEST_DIR"),`
-- test: crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/archive/tests.rs — `env!("CARGO_MANIFEST_DIR"),`
-- test: crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/contracts/carry/tests.rs — `env!("CARGO_MANIFEST_DIR"),`
-- test: crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/convert/tests.rs — `env!("CARGO_MANIFEST_DIR"),`
-- test: crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/convert/tests.rs — `env!("CARGO_MANIFEST_DIR"),`
-- test: crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/identities/tests.rs — `env!("CARGO_MANIFEST_DIR"),`
-- test: crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/parliament/tests.rs — `env!("CARGO_MANIFEST_DIR"),`
-- test: crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/parliament/tests.rs — `env!("CARGO_MANIFEST_DIR"),`
-- prod: crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/policy/staking.rs — `env!("CARGO_MANIFEST_DIR"),`
-- prod: crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/policy/staking.rs — `env!("CARGO_MANIFEST_DIR"),`
-- test: crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/sccp/tests.rs — `env!("CARGO_MANIFEST_DIR"),`
-- test: crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/sccp/tests.rs — `env!("CARGO_MANIFEST_DIR"),`
-- test: crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/state_rows/paths/tests.rs — `env!("CARGO_MANIFEST_DIR"),`
-- test: crates/iroha_adoption_import/src/bin/taira-verify-history/readback.rs — `Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sumeragi/taira-adoption");`
-- test: crates/iroha_adoption_import/src/bin/taira-verify-history/receipts.rs — `Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sumeragi/taira-adoption");`
-- test: crates/iroha_adoption_import/src/bin/taira-verify-snapshot.rs — `let file = Path::new(env!("CARGO_MANIFEST_DIR"))`
-- test: crates/iroha_adoption_import/src/sora2_claim/tests.rs — `env!("CARGO_MANIFEST_DIR"),`
-- test: crates/iroha_adoption_import/src/taira_parliament/publication.rs — `let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(`
-- test: crates/iroha_adoption_import/src/tests.rs — `env!("CARGO_MANIFEST_DIR"),`
-- test: crates/iroha_adoption_import/tests/account_rekey_vectors.rs — `Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/account/rekey_vectors.json");`
-- test: crates/iroha_adoption_import/tests/no_dependents.rs — `let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");`
 - test: crates/iroha_cli/bins/tests/cli_smoke.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_cli/bins/tests/cli_smoke.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_cli/bins/tests/sorafs_validate_cli.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
@@ -481,7 +444,6 @@ Total references: **1528** · Unique variables: **428**
 - test: crates/iroha_core/src/state/state_table_inventory_tests.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")`
 - test: crates/iroha_core/src/state/world_state_snapshot_tests.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: crates/iroha_core/src/streaming.rs — `let mut dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));`
-- test: crates/iroha_core/src/sumeragi/node/taira_cut_refusal_tests.rs — `let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_core/src/sumeragi/node/tests/history_cutover_tests.rs — `Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_core/src/sumeragi/node/tests/history_cutover_tests/observer.rs — `let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_core/src/sumeragi/node/tests/p2p_owner_tests.rs — `let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))`
@@ -845,6 +807,7 @@ Total references: **1528** · Unique variables: **428**
 - test: crates/ivm/tests/tlv_examples.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: crates/ivm_abi/src/axt.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: crates/ivm_abi/src/axt.rs — `env!("CARGO_MANIFEST_DIR"),`
+- test: crates/ivm_abi/src/axt.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: crates/ivm_artifact_admission/src/lib.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: crates/ivm_artifact_admission/src/policy/nominal_abort_tests.rs — `let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");`
 - prod: crates/kotodama_lang/src/compiler/compact_emission/native_pairs.rs — `let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");`
@@ -1007,9 +970,8 @@ Total references: **1528** · Unique variables: **428**
 - test: xtask/tests/streaming_bundle_check.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: xtask/tests/streaming_entropy_bench.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 
-## CARGO_PKG_NAME (test: 2)
+## CARGO_PKG_NAME (test: 1)
 
-- test: crates/iroha_adoption_import/tests/no_dependents.rs — `const PACKAGE: &str = env!("CARGO_PKG_NAME");`
 - test: crates/norito_derive/tests/ui.rs — `let crate_name = env::var("CARGO_PKG_NAME").unwrap_or_else(|_| "norito_derive".to_owned());`
 
 ## CARGO_PKG_VERSION (prod: 21, test: 6, tool: 2)
@@ -2423,10 +2385,6 @@ Total references: **1528** · Unique variables: **428**
 - test: crates/iroha_core/src/privacy_release_evidence/tests.rs — `std::env::var("RUST_MIN_STACK").as_deref(),`
 - test: crates/norito/src/json_cleanup_stack_tests.rs — `std::env::var_os("RUST_MIN_STACK").is_none(),`
 
-## SAFETY_RECORD_DIR (test: 1)
-
-- test: crates/iroha_sumeragi/src/safety.rs — `let dir = std::env::var_os("SAFETY_RECORD_DIR").expect("SAFETY_RECORD_DIR");`
-
 ## SCCP_LIVE_CAPTURE_DIR (test: 1)
 
 - test: crates/iroha_sccp_rpc/tests/live_mainnet.rs — `if let Some(directory) = std::env::var_os("SCCP_LIVE_CAPTURE_DIR") {`
@@ -2604,24 +2562,6 @@ Total references: **1528** · Unique variables: **428**
 - prod: crates/irohad/src/soracloud_runtime.rs — `if let Some(system_root) = std::env::var_os("SystemRoot") {`
 - tool: tools/soranet-relay/src/runtime/qualification/observe.rs — `let shell = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("Windows root"))`
 
-## TAIRA_ADDRESS_TABLE (test: 2)
-
-- test: crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/asset_state/row_tests.rs — `let ids = std::env::var("TAIRA_ADDRESS_TABLE").expect("set TAIRA_ADDRESS_TABLE");`
-- test: crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/multisig_archive/rule_tests.rs — `let table = std::env::var("TAIRA_ADDRESS_TABLE").expect("set TAIRA_ADDRESS_TABLE");`
-
-## TAIRA_CUT_HEIGHT (test: 1)
-
-- test: crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/parliament/tests.rs — `let height: u64 = std::env::var("TAIRA_CUT_HEIGHT").unwrap().parse().unwrap();`
-
-## TAIRA_CUT_SNAPSHOT (test: 2)
-
-- test: crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/parliament/tests.rs — `let folder = std::env::var("TAIRA_CUT_SNAPSHOT").expect("set TAIRA_CUT_SNAPSHOT");`
-- test: crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/triggers/report/tests.rs — `let folder = std::env::var("TAIRA_CUT_SNAPSHOT").expect("set TAIRA_CUT_SNAPSHOT");`
-
-## TAIRA_CUT_WRITE (test: 1)
-
-- test: crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/convert/tests.rs — `if let Some(path) = env::var_os("TAIRA_CUT_WRITE") {`
-
 ## TAIRA_PARLIAMENT_CAMPAIGN_PROFILE (test: 2)
 
 - test: integration_tests/tests/taira_keyed_state_campaign/parliament.rs — `match std::env::var("TAIRA_PARLIAMENT_CAMPAIGN_PROFILE").as_deref() {`
@@ -2654,13 +2594,6 @@ Total references: **1528** · Unique variables: **428**
 ## TAIRA_REAL_SELECTION (test: 1)
 
 - test: crates/iroha_core/src/runtime/taira_migration/tests.rs — `let path = std::env::var("TAIRA_REAL_SELECTION").expect("set TAIRA_REAL_SELECTION");`
-
-## TAIRA_REAL_STATE (test: 4)
-
-- test: crates/iroha_adoption_import/src/bin/taira-verify-history/migration/commission/archived/tests.rs — `let folder = std::env::var("TAIRA_REAL_STATE").expect("set TAIRA_REAL_STATE");`
-- test: crates/iroha_adoption_import/src/bin/taira-verify-history/migration/commission/multisig_table/registry.rs — `let folder = std::env::var("TAIRA_REAL_STATE").expect("set TAIRA_REAL_STATE");`
-- test: crates/iroha_adoption_import/src/bin/taira-verify-history/migration/commission/multisig_table/tests.rs — `let folder = std::env::var("TAIRA_REAL_STATE").expect("set TAIRA_REAL_STATE");`
-- test: crates/iroha_adoption_import/src/bin/taira-verify-history/migration/producer/native/offline_money/tests.rs — `let folder = std::env::var("TAIRA_REAL_STATE").expect("set TAIRA_REAL_STATE");`
 
 ## TAIRA_TESTNET_BEACON_FIXTURE_DIR (test: 1)
 

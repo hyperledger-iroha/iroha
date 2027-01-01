@@ -538,7 +538,7 @@ fn every_inbound_shape_and_authority_is_classified_quoted_counted_and_executed_a
             "{name}: exemption on success"
         );
         // Queue admission.
-        let classified = admission::classify(world, &view, 3, &transaction, &mut |_| Ok(()));
+        let classified = admission::classify(world, &view, 3, &transaction);
         match expected {
             Expected::Ordinary => {
                 assert_eq!(classified.unwrap(), None, "{name}: admitted as ordinary");
@@ -709,7 +709,7 @@ fn a_relayer_proof_is_charged_once_and_owes_no_self_claim_fee() {
     );
     let view = parent.state.view();
     assert_eq!(
-        admission::classify(view.world(), &view, 3, &transaction, &mut |_| Ok(())).unwrap(),
+        admission::classify(view.world(), &view, 3, &transaction).unwrap(),
         None,
         "a relayer proof is admitted as an ordinary transaction"
     );

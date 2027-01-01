@@ -18,27 +18,25 @@ fn cut() -> SourceCut {
     }
 }
 
-fn scope() -> Scope {
-    Scope::new(cut(), [7; 32], [8; 32]).unwrap()
-}
-
-/// The receipt of a rehearsal, which nobody signed: for a cut that a release accepts and for the
-/// runtime that `world` selects. Its committee is the real one, but only as four public keys.
-pub(crate) fn unsigned_receipt(world: &impl WorldReadOnly) -> (SourceCut, Vec<u8>) {
-    let receipt = unsigned_request(world).unsigned_receipt_for_tests();
-    (cut(), receipt.unwrap())
-}
-
-fn unsigned_request(world: &impl WorldReadOnly) -> Request {
-    let statement = Statement {
-        scope: Scope::new(cut(), world.runtime_selection().id().unwrap().0, [8; 32]).unwrap(),
-        committee: original_committee(),
-        runtime_release: [1; 32],
-        package_sha256: [2; 32],
-        qualification: [3; 32],
+/// The scope of a change to `successor` right after `cut`, if this release admits it.
+fn scope_of(cut: SourceCut, successor: [u8; 32], draft_sha256: [u8; 32]) -> Option<Scope> {
+    let scope = Scope {
+        genesis: TAIRA_NETWORK_ID_V1,
+        source_height: cut.height,
+        source_block: cut.block,
+        source_snapshot_sha256: cut.snapshot_sha256,
+        closed_journal_sha256: pin(JOURNAL),
+        first_height: cut.height.checked_add(1)?,
+        predecessor: pin(PREDECESSOR),
+        successor,
+        services: pin(SERVICES),
+        draft_sha256,
     };
-    statement.check().unwrap();
-    Request(statement)
+    scope.check().is_ok().then_some(scope)
+}
+
+fn scope() -> Scope {
+    scope_of(cut(), [7; 32], [8; 32]).unwrap()
 }
 
 /// The public electorate of the original network, in the pinned finalizing order.
@@ -95,8 +93,7 @@ fn fixture() -> (Statement, [KeyPair; 4]) {
 #[test]
 fn every_detached_signature_covers_the_complete_scoped_message() {
     let (statement, keys) = fixture();
-    let request = Request(statement.clone());
-    let message = request.signing_bytes().unwrap();
+    let message = statement.bytes().unwrap();
     let body = norito::encode_canonical(&statement).unwrap();
     assert_eq!(message.strip_prefix(DOMAIN), Some(body.as_slice()));
     let sign = |bytes: &[u8]| {
@@ -144,21 +141,21 @@ fn every_detached_signature_covers_the_complete_scoped_message() {
     // A complete synthetic signature set cannot grant real deployment authority.
     let receipt = norito::encode_canonical(&Certificate {
         statement,
-        signatures: signatures.clone(),
+        signatures,
     })
     .unwrap();
-    assert!(request.assemble(signatures).is_err());
-    assert!(request.verify_stored(&receipt).is_err());
-    assert!(request.verify_stored(&[]).is_err());
-    assert!(request.verify_stored(&vec![0; LIMIT + 1]).is_err());
-    assert!(
-        request
-            .verify_stored(&receipt[..receipt.len() - 1])
-            .is_err()
-    );
-    let mut trailing = receipt;
+    let mut trailing = receipt.clone();
     trailing.push(0);
-    assert!(request.verify_stored(&trailing).is_err());
+    for (bytes, reason) in [
+        (&receipt[..], "roster or evidence"),
+        (&[], "length"),
+        (&vec![0; LIMIT + 1], "length"),
+        (&receipt[..receipt.len() - 1], ""),
+        (&trailing, ""),
+    ] {
+        let text = Certificate::read(bytes).err().unwrap();
+        assert!(text.contains(reason), "{text}");
+    }
 }
 
 fn unrelated() -> ChangeSetV1 {
@@ -177,26 +174,13 @@ fn unrelated() -> ChangeSetV1 {
 }
 
 #[test]
-fn identities_alone_do_not_approve_a_draft_or_an_old_receipt() {
+fn identities_alone_do_not_approve_an_old_receipt() {
     let (statement, _) = fixture();
-    let mut draft = unrelated();
-    let refused = |draft: &ChangeSetV1| {
-        for committee in [&statement.committee, &original_committee()] {
-            assert!(Request::for_cut(draft, committee, cut(), [1; 32], [2; 32], [3; 32]).is_err());
-        }
-    };
-    refused(&draft);
-    draft.qualification = [4; 32];
-    refused(&draft);
-    draft.qualification = [0; 32];
-    draft.effective_height = REFERENCE_HEIGHT;
-    draft.successor = SelectionId(pin(REFERENCE_SUCCESSOR));
-    refused(&draft);
     assert!(repair::verify(&[], &statement.committee).is_err());
     assert!(repair::verify(&vec![0; 61_839], &statement.committee).is_err());
     let proof = Retained {
-        successor: draft.successor,
-        predecessor: draft.predecessor,
+        successor: SelectionId(pin(REFERENCE_SUCCESSOR)),
+        predecessor: SelectionId(pin(PREDECESSOR)),
         repaired: SelectionId(pin(REPAIRED)),
         foundation: SelectionId(pin(REPAIR_PARENT)),
     };
@@ -258,7 +242,7 @@ fn a_signed_cut_is_free_only_where_the_release_cannot_know_it() {
     };
     let valid = statement(scope());
     valid.check().unwrap();
-    assert_eq!(Request(valid.clone()).source(), cut());
+    assert_eq!(valid.scope.cut(), cut());
     let edits: &[fn(&mut Scope)] = &[
         |s| s.genesis[0] ^= 1,
         |s| s.closed_journal_sha256[0] ^= 1,
@@ -289,13 +273,13 @@ fn a_signed_cut_is_free_only_where_the_release_cannot_know_it() {
         height: EARLIEST,
         ..cut()
     };
-    assert!(Scope::new(reference, [7; 32], [8; 32]).is_err());
-    assert!(Scope::new(reference, pin(REFERENCE_SUCCESSOR), pin(REFERENCE_DRAFT)).is_ok());
+    assert!(scope_of(reference, [7; 32], [8; 32]).is_none());
+    assert!(scope_of(reference, pin(REFERENCE_SUCCESSOR), pin(REFERENCE_DRAFT)).is_some());
     let overflow = SourceCut {
         height: u64::MAX,
         ..cut()
     };
-    assert!(Scope::new(overflow, [7; 32], [8; 32]).is_err());
+    assert!(scope_of(overflow, [7; 32], [8; 32]).is_none());
     let mut reordered = valid.clone();
     reordered.committee.swap(0, 1);
     assert!(reordered.check().is_err());
@@ -311,33 +295,7 @@ fn a_signed_cut_is_free_only_where_the_release_cannot_know_it() {
     }
 }
 
-#[test]
-fn only_the_height_and_its_successor_may_differ_from_the_reviewed_change() {
-    let draft = unrelated();
-    let expected = reference_digest(&draft).unwrap();
-    let mut later = draft.clone();
-    later.effective_height += 25;
-    later.successor = SelectionId([9; 32]);
-    assert_eq!(reference_digest(&later).unwrap(), expected);
-    assert_ne!(draft_digest(&later).unwrap(), draft_digest(&draft).unwrap());
-    let edits: &[fn(&mut ChangeSetV1)] = &[
-        |d| d.predecessor.0[0] ^= 1,
-        |d| d.transitions.clear(),
-        |d| d.qualification = [1; 32],
-        |d| {
-            d.transitions
-                .push(SelectionTransitionV1::SetKernel(DefinitionId([1; 32])));
-        },
-    ];
-    for edit in edits {
-        let mut changed = draft.clone();
-        edit(&mut changed);
-        assert_ne!(reference_digest(&changed).unwrap(), expected);
-    }
-}
-
-/// The converted State at the source height is the first one that carries the receipt. Before
-/// this rule the reader refused the same receipt below the first new block.
+/// The State at the source height is the first one that carries the receipt.
 ///
 /// The reader enters `explain` after the four real signatures. A World without the closed
 /// journal is refused there too, but only by the check that follows the height rule. So the
@@ -410,48 +368,6 @@ fn the_scope_admits_taira_from_the_source_height_on() {
 }
 
 #[test]
-fn a_receipt_for_another_cut_does_not_name_this_source() {
-    let scope = scope();
-    scope.names(&cut()).unwrap();
-    let edits: &[fn(&mut SourceCut)] = &[
-        |cut| cut.height += 1,
-        |cut| cut.height -= 1,
-        |cut| cut.block[0] ^= 1,
-        |cut| cut.snapshot_sha256[0] ^= 1,
-    ];
-    for edit in edits {
-        let mut other = cut();
-        edit(&mut other);
-        let refusal = scope.names(&other).unwrap_err();
-        assert!(refusal.contains("another predecessor cut"), "{refusal}");
-    }
-}
-
-#[test]
-fn a_world_with_another_runtime_than_the_approved_one_is_refused() {
-    let scope = scope();
-    scope.selects(SelectionId([7; 32])).unwrap();
-    for other in [pin(PREDECESSOR), [8; 32]] {
-        let refusal = scope.selects(SelectionId(other)).unwrap_err();
-        assert!(refusal.contains("another runtime"), "{refusal}");
-    }
-}
-
-#[test]
-fn a_converted_world_needs_its_receipt() {
-    use crate::state::World;
-    let mut world = World::new();
-    // `verify_restored` accepts a World without a receipt, because the activation lineage
-    // refuses it later. The conversion has no such second reader before the first block.
-    verify_restored(&world.view(), &Kura::blank_kura_for_testing()).unwrap();
-    let refusal = verify_source(&world.view(), &cut()).unwrap_err();
-    assert!(refusal.contains("has no Taira runtime"), "{refusal}");
-    let path: StatePath = CERTIFICATE_PATH.parse().unwrap();
-    *world.smart_contract_state_mut_for_testing() = [(path, vec![0])].into_iter().collect();
-    assert!(verify_source(&world.view(), &cut()).is_err());
-}
-
-#[test]
 fn a_restored_receipt_needs_the_archive_it_names() {
     use crate::state::World;
     let kura = Kura::blank_kura_for_testing();
@@ -472,97 +388,6 @@ fn a_restored_receipt_needs_the_archive_it_names() {
         assert!(verify_restored(&world.view(), &kura).is_err());
     }
     assert!(kura.verify_taira_runtime_source(&cut()).is_err());
-}
-
-/// A rehearsal runs before the four validators sign. Only its own two readers accept a receipt
-/// without signatures. Every reader of a release refuses the same bytes, and names the
-/// signatures as the reason.
-#[test]
-fn every_reader_of_a_release_refuses_a_receipt_that_nobody_signed() {
-    use crate::state::World;
-    let catalog = crate::runtime::release_catalog().unwrap();
-    let taira = network(TAIRA_NETWORK_ID_V1);
-    let mut world = World::new();
-    let request = unsigned_request(&world.view());
-    let (cut, raw) = unsigned_receipt(&world.view());
-    let path: StatePath = CERTIFICATE_PATH.parse().unwrap();
-    *world.smart_contract_state_mut_for_testing() = [(path, raw.clone())].into_iter().collect();
-    let view = world.view();
-    let source = cut.height;
-
-    let refusals = [
-        request.verify_stored(&raw).unwrap_err(),
-        verify_source(&view, &cut).unwrap_err(),
-        verify_restored(&view, &Kura::blank_kura_for_testing()).unwrap_err(),
-        read(&view, taira, source, catalog).err().unwrap(),
-        super::super::committed_policy(&view, taira, source).unwrap_err(),
-    ];
-    for text in refusals {
-        assert!(text.contains("invalid or misplaced"), "{text}");
-    }
-    verify_source_with_unsigned_receipt_for_tests(&view, &cut).unwrap();
-    // The other reader goes on to the closed journal, which this World does not have.
-    let text = read_with_unsigned_receipt_for_tests(&view, taira, source, catalog);
-    let text = text.err().unwrap();
-    assert!(text.contains("journal changed"), "{text}");
-}
-
-/// Without the signatures everything else in the receipt is still compared.
-#[test]
-fn a_receipt_that_nobody_signed_still_needs_everything_else() {
-    use crate::state::World;
-    let catalog = crate::runtime::release_catalog().unwrap();
-    let taira = network(TAIRA_NETWORK_ID_V1);
-    let mut world = World::new();
-    let (cut, raw) = unsigned_receipt(&world.view());
-    let request = unsigned_request(&world.view());
-    let path: StatePath = CERTIFICATE_PATH.parse().unwrap();
-    let mut refusal = |raw: Option<Vec<u8>>, cut: &SourceCut| {
-        let rows = raw.map(|raw| (path.clone(), raw));
-        *world.smart_contract_state_mut_for_testing() = rows.into_iter().collect();
-        verify_source_with_unsigned_receipt_for_tests(&world.view(), cut).err()
-    };
-    assert_eq!(refusal(Some(raw.clone()), &cut), None);
-    let text = refusal(None, &cut).unwrap();
-    assert!(text.contains("has no Taira runtime"), "{text}");
-    let mut other = cut;
-    other.snapshot_sha256[0] ^= 1;
-    let text = refusal(Some(raw.clone()), &other).unwrap();
-    assert!(text.contains("another predecessor cut"), "{text}");
-    // The canonical form.
-    let mut longer = raw.clone();
-    longer.push(0);
-    for raw in [Vec::new(), vec![1; LIMIT + 1], raw[1..].to_vec(), longer] {
-        assert!(refusal(Some(raw), &cut).is_some());
-    }
-    // The fixed committee, the fixed parts of the scope, the evidence and the selected runtime.
-    let edits: [(fn(&mut Statement), &str); 5] = [
-        (|s| s.committee.swap(0, 1), "roster or evidence"),
-        (
-            |s| s.committee = fixture().0.committee,
-            "roster or evidence",
-        ),
-        (|s| s.scope.services[0] ^= 1, "migration scope"),
-        (|s| s.qualification = [0; 32], "roster or evidence"),
-        (|s| s.scope.successor[0] ^= 1, "another runtime"),
-    ];
-    for (edit, reason) in edits {
-        let mut statement = request.0.clone();
-        edit(&mut statement);
-        let raw = Request(statement).unsigned_receipt_for_tests().unwrap();
-        let text = refusal(Some(raw), &cut).unwrap();
-        assert!(text.contains(reason), "{text}");
-    }
-    // The reader of the lineage keeps the height and the network.
-    assert_eq!(refusal(Some(raw), &cut), None);
-    let mut foreign = TAIRA_NETWORK_ID_V1;
-    foreign[0] ^= 1;
-    for (network, height) in [(taira, cut.height - 1), (network(foreign), cut.height)] {
-        let view = world.view();
-        let text = read_with_unsigned_receipt_for_tests(&view, network, height, catalog);
-        let text = text.err().unwrap();
-        assert!(text.contains("foreign or premature"), "{text}");
-    }
 }
 
 /// Both compiled profiles retain the same trigger lifecycle. Only the reviewed successor

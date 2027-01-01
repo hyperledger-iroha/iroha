@@ -111,19 +111,19 @@ async fn restricted_recipient_is_checked_before_frame_accounting() {
     // and lazy decoding, even when the semantic cache stays empty.
     gossiper.self_peer_id = outsiders[0].peer.clone();
     gossiper
-        .admit_transaction_gossip(&message, SubmissionOrigin::Unattributed, &mut observed)
+        .admit_transaction_gossip(&message, None, &mut observed)
         .unwrap();
     assert!(observed.is_empty());
     gossiper.self_peer_id = member;
     message.plane = GossipPlane::Public;
     gossiper
-        .admit_transaction_gossip(&message, SubmissionOrigin::Unattributed, &mut observed)
+        .admit_transaction_gossip(&message, None, &mut observed)
         .unwrap();
     assert!(observed.is_empty());
     assert_eq!(gossiper.queue.queued_len(), 0);
     message.plane = GossipPlane::Restricted;
     gossiper
-        .admit_transaction_gossip(&message, SubmissionOrigin::Unattributed, &mut observed)
+        .admit_transaction_gossip(&message, None, &mut observed)
         .unwrap();
     assert_eq!(observed, [(Hash::new(frame.as_slice()), frame.len())]);
     assert_eq!(gossiper.queue.queued_len(), 1);

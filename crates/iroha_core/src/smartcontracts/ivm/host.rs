@@ -904,6 +904,7 @@ pub struct CoreHostImpl<'run, 'tx, QS> {
     execution_class: HostExecutionClass,
     local_debug_artifacts: bool,
     current_contract_runtime_context: Option<ContractRuntimeExecutionContext>,
+    durable_state_scope: std::sync::OnceLock<String>,
     current_entrypoint_authorization: Option<ContractEntrypointAuthorizationSnapshot>,
     nested_contract_call_depth: usize,
     // Fixed V1 call-stack capacity; identity checks include every active ancestor.
@@ -2420,24 +2421,118 @@ mod durable_state_merge_tests {
             .expect("scan maximum StateMap path");
         assert_eq!(total, 1);
     }
-    #[test]
-    fn scoped_path_and_scan_reject_physical_length_overflow_before_state_access() {
+    fn scoped_context(nonce: u64) -> ContractRuntimeExecutionContext {
         let contract = ContractAddress::derive(
             &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
                 .parse()
                 .expect("canonical test network id"),
             &ALICE_ID,
-            703,
+            nonce,
             DataSpaceId::UNIVERSAL,
         )
-        .expect("derive scoped-boundary contract");
-        let mut host = CoreHost::new(ALICE_ID.clone());
-        host.set_contract_runtime_context(Some(ContractRuntimeExecutionContext {
+        .expect("derive test contract");
+        ContractRuntimeExecutionContext {
             contract_subject: contract.subject_id(),
             contract_address: contract,
             contract_alias: None,
             entrypoint: "boundary".to_owned(),
-        }));
+        }
+    }
+
+    fn expected_scope(context: &ContractRuntimeExecutionContext) -> String {
+        let digest =
+            hex::encode(Hash::new(context.contract_address.to_string().as_bytes()).as_ref());
+        format!("sc/{digest}/")
+    }
+
+    #[test]
+    fn durable_state_scope_tracks_rebinding_and_raw_access() {
+        let mut host = CoreHost::new(ALICE_ID.clone()).with_access_logging();
+        let path = state_path("ActiveBin");
+        for nonce in [701, 702, 701] {
+            let context = scoped_context(nonce);
+            let prefix = expected_scope(&context);
+            let physical = state_path(&format!("{prefix}ActiveBin"));
+            host.set_contract_runtime_context(Some(context));
+            assert!(host.durable_state_scope.get().is_none());
+            assert_eq!(
+                host.scoped_durable_state_path(&path).unwrap(),
+                Some(physical.clone())
+            );
+            assert_eq!(host.durable_state_scope.get(), Some(&prefix));
+            host.log_state_read_key(path.as_ref());
+            assert!(
+                host.state_access_log
+                    .durable_read_paths
+                    .contains(physical.as_ref())
+            );
+        }
+        assert_eq!(host.state_access_log.durable_read_paths.len(), 2);
+        host.set_generic_execution();
+        assert!(host.durable_state_scope.get().is_none());
+        assert!(host.durable_state_scope_prefix().is_none());
+        assert!(host.scoped_durable_state_path(&path).unwrap().is_none());
+        host.log_state_read_key(path.as_ref());
+        assert!(
+            host.state_access_log
+                .durable_read_paths
+                .contains("ActiveBin")
+        );
+        for reserved in ["sc", "sc/other/key", "lc", "lc/other"] {
+            assert!(matches!(
+                host.scoped_durable_state_path(&state_path(reserved)),
+                Err(ivm::VMError::Trap(VmTrap::PermissionDenied))
+            ));
+        }
+    }
+
+    #[test]
+    fn durable_state_scope_restores_caller_on_every_child_outcome() {
+        let caller = scoped_context(701);
+        let callee = scoped_context(702);
+        let parent_prefix = expected_scope(&caller);
+        let child_prefix = expected_scope(&callee);
+        for outcome in [
+            NestedContractCallOutcome::Rollback,
+            NestedContractCallOutcome::RollbackPreservingReads,
+            NestedContractCallOutcome::Commit,
+        ] {
+            let mut host = CoreHost::new(ALICE_ID.clone()).with_access_logging();
+            host.set_contract_runtime_context(Some(caller.clone()));
+            host.log_state_read_key("ActiveBin");
+            let snapshot = host.snapshot_nested_contract_call();
+            // Match handle_call_contract, which installs the child without the root setter.
+            host.current_contract_runtime_context = Some(callee.clone());
+            assert!(host.durable_state_scope.get().is_none());
+            assert_eq!(
+                host.durable_state_scope_prefix(),
+                Some(child_prefix.as_str())
+            );
+            host.log_state_read_key("ActiveBin");
+            host.finish_nested_contract_call(snapshot, outcome).unwrap();
+            assert_eq!(host.durable_state_scope.get(), Some(&parent_prefix));
+            assert_eq!(
+                host.durable_state_scope_prefix(),
+                Some(parent_prefix.as_str())
+            );
+            assert_eq!(
+                host.state_access_log
+                    .durable_read_paths
+                    .contains(&format!("{child_prefix}ActiveBin")),
+                !matches!(outcome, NestedContractCallOutcome::Rollback)
+            );
+            assert!(
+                host.state_access_log
+                    .durable_read_paths
+                    .contains(&format!("{parent_prefix}ActiveBin"))
+            );
+        }
+    }
+
+    #[test]
+    fn scoped_path_and_scan_reject_physical_length_overflow_before_state_access() {
+        let mut host = CoreHost::new(ALICE_ID.clone());
+        host.set_contract_runtime_context(Some(scoped_context(703)));
         let scope_len = host
             .durable_state_scope_prefix()
             .expect("contract context has a scope")
@@ -3376,6 +3471,7 @@ struct NestedContractCallHostSnapshot {
     execution_class: HostExecutionClass,
     local_debug_artifacts: bool,
     current_contract_runtime_context: Option<ContractRuntimeExecutionContext>,
+    durable_state_scope: std::sync::OnceLock<String>,
     current_entrypoint_authorization: Option<ContractEntrypointAuthorizationSnapshot>,
     args: Option<iroha_primitives::json::Json>,
     entrypoint_argument_record: Option<ivm::PreparedArgumentRecord>,
@@ -4060,6 +4156,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             },
             local_debug_artifacts: false,
             current_contract_runtime_context: None,
+            durable_state_scope: std::sync::OnceLock::new(),
             current_entrypoint_authorization: None,
             attachment_custody: None,
             nested_contract_call_depth: 0,
@@ -4207,6 +4304,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             execution_class: HostExecutionClass::Generic,
             local_debug_artifacts: false,
             current_contract_runtime_context: None,
+            durable_state_scope: std::sync::OnceLock::new(),
             current_entrypoint_authorization: None,
             attachment_custody: None,
             nested_contract_call_depth: 0,
@@ -4298,6 +4396,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             execution_class: HostExecutionClass::Generic,
             local_debug_artifacts: false,
             current_contract_runtime_context: None,
+            durable_state_scope: std::sync::OnceLock::new(),
             current_entrypoint_authorization: None,
             attachment_custody: None,
             nested_contract_call_depth: 0,
@@ -4423,6 +4522,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             HostExecutionClass::Generic
         };
         self.current_contract_runtime_context = contract_runtime_context;
+        self.durable_state_scope = std::sync::OnceLock::new();
         self.current_entrypoint_authorization = None;
     }
     /// Bind this host to an admitted contract-less program.
@@ -4500,13 +4600,12 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         contract_subject: AccountId,
         authorization: ContractEntrypointAuthorizationSnapshot,
     ) {
-        self.execution_class = HostExecutionClass::Contract;
-        self.current_contract_runtime_context = Some(ContractRuntimeExecutionContext {
+        self.set_contract_runtime_context(Some(ContractRuntimeExecutionContext {
             contract_address: authorization.contract_address.clone(),
             contract_subject,
             contract_alias: authorization.contract_alias.clone(),
             entrypoint: authorization.entrypoint.clone(),
-        });
+        }));
         self.current_entrypoint_authorization = Some(authorization);
     }
     /// Reference-harness binding of a deployed runtime context without a ledger lookup.
@@ -4556,9 +4655,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             .collect()
     }
     fn clear_contract_runtime_binding(&mut self) {
-        self.execution_class = HostExecutionClass::Generic;
-        self.current_contract_runtime_context = None;
-        self.current_entrypoint_authorization = None;
+        self.set_contract_runtime_context(None);
     }
     fn verified_deployed_contract_runtime_identity(
         state: &impl StateReadOnly,
@@ -6729,14 +6826,15 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         }
         Ok(())
     }
-    fn durable_state_scope_prefix(&self) -> Option<String> {
+    fn durable_state_scope_prefix(&self) -> Option<&str> {
         let context = self.current_contract_runtime_context.as_ref()?;
-        // Durable state belongs to one deployed contract instance. Alias bindings
-        // can move across redeploys, so the immutable contract address is the
-        // stable namespace key.
-        let scope_id = context.contract_address.to_string();
-        let digest = hex::encode(Hash::new(scope_id.as_bytes()).as_ref());
-        Some(format!("sc/{digest}/"))
+        // Alias bindings can move. Derive from the immutable address on the first
+        // durable access in this frame, shared by lookup and access logging.
+        Some(self.durable_state_scope.get_or_init(|| {
+            let address = context.contract_address.as_str();
+            let digest = hex::encode(Hash::new(address.as_bytes()).as_ref());
+            format!("sc/{digest}/")
+        }))
     }
     fn state_key_matches_prefix(key: &str, prefix: &str) -> bool {
         key == prefix
@@ -6950,17 +7048,16 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         vm: &mut dyn ivm::host::SyscallContext,
     ) -> Result<u64, ivm::VMError> {
         let scope = self.durable_state_scope_prefix();
-        let request =
-            ivm::state_scan::StateScanRequest::decode(vm, scope.as_deref().unwrap_or("local"))?;
+        let request = ivm::state_scan::StateScanRequest::decode(vm, scope.unwrap_or("local"))?;
         Self::ensure_contract_state_read_allowed(request.map())?;
         if scope.is_none() {
             self.ensure_raw_durable_state_path_allowed(request.map())?;
         }
         let map = request.map().clone();
-        let prefix = format!("{}{}/", scope.as_deref().unwrap_or(""), map.as_ref());
+        let prefix = format!("{}{}/", scope.unwrap_or(""), map.as_ref());
         let after = request
             .after()
-            .map(|key| format!("{}{}", scope.as_deref().unwrap_or(""), key.as_ref()));
+            .map(|key| format!("{}{}", scope.unwrap_or(""), key.as_ref()));
         prefix
             .trim_end_matches('/')
             .parse::<StatePath>()
@@ -6983,7 +7080,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
                 )
             },
             &mut |key, present| {
-                let relative = Self::relative_durable_state_key(key, scope.as_deref())?;
+                let relative = Self::relative_durable_state_key(key, scope)?;
                 page.examine(vm, relative, key.as_ref().len(), present)
             },
         )?;
@@ -7002,7 +7099,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         if scope_prefix.is_none() {
             self.ensure_raw_durable_state_path_allowed(prefix)?;
         }
-        let physical_prefix = scope_prefix.as_ref().map_or_else(
+        let physical_prefix = scope_prefix.map_or_else(
             || prefix_str.to_owned(),
             |scope| format!("{scope}{prefix_str}"),
         );
@@ -7014,7 +7111,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         let mut total = 0_u64;
         let mut scan_work_gas = u64::try_from(path_len).unwrap_or(u64::MAX);
         let mut emit = |key: &StatePath, present: bool| -> Result<(), ivm::VMError> {
-            let relative = Self::relative_durable_state_key(key, scope_prefix.as_deref())?;
+            let relative = Self::relative_durable_state_key(key, scope_prefix)?;
             ivm::host::validate_state_path_text(relative)?;
             if Self::contract_state_namespace_access(relative)
                 == ContractStateNamespaceAccess::OpaqueSystem
@@ -7995,6 +8092,8 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             execution_class: self.execution_class,
             local_debug_artifacts: self.local_debug_artifacts,
             current_contract_runtime_context: self.current_contract_runtime_context.clone(),
+            // The child installs its own context directly after this checkpoint.
+            durable_state_scope: mem::take(&mut self.durable_state_scope),
             current_entrypoint_authorization: self.current_entrypoint_authorization.clone(),
             args: self.args.take(),
             entrypoint_argument_record: self.entrypoint_argument_record.take(),
@@ -8028,6 +8127,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             execution_class,
             local_debug_artifacts,
             current_contract_runtime_context,
+            durable_state_scope,
             current_entrypoint_authorization,
             args,
             entrypoint_argument_record,
@@ -8065,6 +8165,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         self.execution_class = execution_class;
         self.local_debug_artifacts |= local_debug_artifacts;
         self.current_contract_runtime_context = current_contract_runtime_context;
+        self.durable_state_scope = durable_state_scope;
         self.current_entrypoint_authorization = current_entrypoint_authorization;
         self.args = args;
         self.entrypoint_argument_record = entrypoint_argument_record;

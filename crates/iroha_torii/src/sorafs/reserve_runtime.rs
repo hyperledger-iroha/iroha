@@ -1615,7 +1615,6 @@ async fn submit_sorafs_reserve_transaction(
     } else {
         let response = crate::execute_torii_transaction_via_proxy(
             state,
-            iroha_core::queue::SubmissionOrigin::Unattributed,
             accepted,
             routing_plan,
             true,

@@ -2720,7 +2720,8 @@ verify the deployment before the vote (§4.14.4).
     proof-carrying advances from its public RPC endpoints
     with the same `iroha_sccp_rpc` builders that wallets use (§8) and submits
     them as exempt `KeeperAdvance` transactions. Admission keeps at most one
-    pending exempt advance per `(authority, network)`, and the proposer
+    pending exempt advance per `(authority, network)` and never rate-limits
+    the node's own keeper (§4.19), and the proposer
     includes at most one exempt advance per network per block. It steps each
     advance to `max_advance_bytes` and drops, with a warning, an advance that
     still does not fit. Its submissions are verified like anyone's, so a lying
@@ -4544,40 +4545,54 @@ keeper advance per authority and network, and one self-claim per authority and
 per `message_id` (§4.12.4). Every SCCP instruction routes to the universal
 data space.
 
-**Ingress pacing.** Admission verifies an exempt advance or self-claim before
-it queues it, and a refused one pays nothing. Each node MUST therefore bound the
-source-proof work that one submission source can cause at its own ingress:
+**Light-client ingress.** Admission verifies an exempt keeper advance or
+self-claim before queueing it. A refused submission pays nothing. A sender
+can create authorities, so pending limits alone cannot bound verification
+work. Each node checks pending limits before checking any frame. A duplicate
+that would exceed a pending limit costs no verification allowance. The node
+also refuses an exempt advance that claims no progress over the stored head
+before checking signatures. A BSC step that only learns a skipped validator
+set below the finalized head does not count as progress. Paid advances and
+`Backfill`s are unaffected.
 
-- An exempt advance whose own frame claims no progress over the stored head is
-  refused before any signature check. The full check would refuse it as well: an
-  exempt advance must move the head. The one exception is a BSC step that only
-  learns a skipped validator set below the finalized head. No later block needs
-  that set, so the step is not progress and pays its fee. Paid advances and
-  `Backfill`s are not affected.
-- Every other exempt frame is charged to its source before it is checked. A
-  source is an API client address (an IPv6 `/64`), an authenticated peer, or
-  the one shared allowance of submissions without either. A node that forwards
-  or gossips the requests of others is the source its neighbour charges, so a
-  node charges its own source, a client or a peer, for the exempt proofs of a
-  transaction that it forwards to another node without queueing it. It charges
-  four times their work, so that one source cannot use up the allowance that all
-  of them share at the next node. A source with credit left may start one
-  transaction of any size, whose whole work is then subtracted, below zero if
-  need be, so a catch-up claim is never refused half-way. `[queue.sccp_proofs]` sets the refill rate, the burst and
-  how many sources are remembered; the least recently used one is forgotten
-  first.
-- A source without credit gets the retryable answer of a full queue, before its
-  proof is checked. Work that a local refusal interrupted is refunded, and so
-  is the work of a peer whose self-claim was genuine.
-- The pending limits of an exempt advance or self-claim are checked before its
-  proofs. Another copy of one that is already queued costs neither a proof check
-  nor any allowance.
+The node accounts separately for gossip signed by each registered producer
+(even when relayed through a hub), for Torii submissions forwarded by each
+registered peer, and for clients. A client is one IPv4 address or IPv6 /64
+as resolved by `torii.transport.trusted_proxy_cidrs`. Unattributed submissions,
+including gossip from unregistered peers, share one additional client identity.
 
-Pacing is queue policy of one node. It never decides whether a proof, a
-transaction or a block is valid. It does not apply to a transaction that pays
-the ordinary fee or to the node's own keeper (§4.13.4). The bound holds per
-source: a sender with many addresses gets as many allowances, and the class
-quotas and block gas still bound what any of them can put into a block.
+Two limits apply before verification starts.
+
+1. A shared token bucket has the rate and burst of §4.9 (8 per second, burst
+   32), separate from the one for forgery evidence. An Ethereum update, a BSC
+   attestation or up to 1 024 Ed25519 checks cost one token, with a minimum of
+   one token per frame. A source may start a submission while it owes fewer
+   than 8 tokens. Time repays all sources in equal parts. All clients together
+   get one such share, divided equally among clients with outstanding debt.
+   Each client must owe less than 8 tokens to start, and the clients together
+   must owe less than 32, counting each outstanding client debt as at least 1
+   and at most 8 tokens for this last check. This bounds the number of clients
+   with outstanding debt at 32 plus claims still being verified. No number of
+   clients can exhaust a registered peer's share.
+2. Each source must have positive credit under `[queue.sccp_proofs]`, which
+   sets the refill rate, burst and number of recent sources retained. The
+   least recently used source is forgotten first. A frame costs 50 thousandths
+   of an update, plus 1 000 per Ethereum update, 100 per BSC attestation,
+   one per Ed25519 check and one per complete 4 KiB of frame data. A node
+   forwarding a submission without queueing it charges its source four times
+   this cost. The next node charges the forwarding peer for its verification.
+
+Once a submission starts, each frame is charged before verification even if
+that takes the source over its limits. A catch-up claim can thus finish. If
+the verifier cannot reserve its result rows before doing any key or signature
+checks, both limits refund that frame. Later memory refusals leave the charge
+in place. When the queue accepts a self-claim from a registered gossip
+producer it refunds that producer's configured per-source credit. The shared
+bucket still counts the verification.
+
+A rate refusal is local and temporary (`429` at Torii). The same bytes can be
+admitted later. Neither limit applies to the node's own keeper (§4.13.4), a
+transaction paying the ordinary fee, block execution or block validation.
 
 **Gas.** Gas prices an SCCP proof by its length, whether or not the transaction
 is exempt. Beside the base cost of the instruction, a frame costs 250 000 plus 1

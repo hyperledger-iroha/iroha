@@ -57,6 +57,16 @@ pub(super) struct OtherDomains {
 pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     OtherDomains {
         usage: Use::Name,
+        reason: "Native application poll storage prefix for one board and its public ballot records.",
+        literals: &[r"sc/application_poll_v1/"],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "Application poll session and ballot scope identifiers bind a single descriptor and its sealed public roster.",
+        literals: &[r"iroha.app.poll.v1", r"uranai.taira.sealed.v1"],
+    },
+    OtherDomains {
+        usage: Use::Name,
         reason: "The SCCP foundation recipes name the light client modules that they select.",
         literals: &[
             r"iroha.sccp.light_client.solana-mainnet.v1",
@@ -70,8 +80,9 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Name,
-        reason: "Native module names for the NPoS election, Inrou watermark and staking commission additions.",
+        reason: "Native module names for the NPoS election, Inrou watermark, application poll and staking commission additions.",
         literals: &[
+            r"iroha.governance.application_polls.v1",
             r"iroha.npos.election.v1",
             r"iroha.soracloud.inrou_watermarks.v1",
             r"iroha.staking.commission.v1",

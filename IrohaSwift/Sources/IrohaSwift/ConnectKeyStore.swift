@@ -33,18 +33,25 @@ public enum ConnectKeyStoreError: Error, LocalizedError {
 public struct ConnectKeyStore {
     public struct Configuration: Sendable {
         public let appGroup: String?
+        /// Ask for the user's presence (biometrics or the device passcode) whenever a stored key is read.
+        /// `generateOrLoad` then waits for the system prompt, so call it off the main thread, and an
+        /// app that uses Face ID needs `NSFaceIDUsageDescription`.
         public let requireBiometrics: Bool
         public let requireDeviceLock: Bool
         public let preferKeychain: Bool
+        /// Text of the system prompt shown with `requireBiometrics`.
+        public let authenticationReason: String
 
         public init(appGroup: String? = nil,
                     requireBiometrics: Bool = false,
                     requireDeviceLock: Bool = true,
-                    preferKeychain: Bool = true) {
+                    preferKeychain: Bool = true,
+                    authenticationReason: String = "Unlock your Iroha Connect key") {
             self.appGroup = appGroup
             self.requireBiometrics = requireBiometrics
             self.requireDeviceLock = requireDeviceLock
             self.preferKeychain = preferKeychain
+            self.authenticationReason = authenticationReason
         }
 
         public static var `default`: Configuration { Configuration() }
@@ -117,6 +124,15 @@ public struct ConnectKeyStore {
         return trimmed
     }
 
+    /// Authentication context for reading a stored key. A key stored with user presence can only be
+    /// read through the system prompt; every other read stays silent.
+    static func keychainReadContext(for configuration: Configuration) -> LAContext {
+        let context = LAContext()
+        context.interactionNotAllowed = !configuration.requireBiometrics
+        context.localizedReason = configuration.authenticationReason
+        return context
+    }
+
     private static func buildAttestation(publicKey: Data) throws -> Attestation {
         let digest = Data(SHA256.hash(data: publicKey))
         let now = Date()
@@ -179,18 +195,19 @@ private struct HybridBacking: Backing {
 
 private struct KeychainBacking: Backing {
     private let service = "org.hyperledger.iroha.connect-keystore"
+    private let configuration: ConnectKeyStore.Configuration
     private let accessGroup: String?
     private let accessControl: SecAccessControl?
 
     init?(configuration: ConnectKeyStore.Configuration) {
+        self.configuration = configuration
         accessGroup = configuration.appGroup
         accessControl = KeychainBacking.buildAccessControl(requireBiometrics: configuration.requireBiometrics,
                                                            requireDeviceLock: configuration.requireDeviceLock)
     }
 
     func load(label: String, rawLabel: String) throws -> ConnectKeyStore.StoredKey? {
-        let context = LAContext()
-        context.interactionNotAllowed = true
+        let context = ConnectKeyStore.keychainReadContext(for: configuration)
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrAccount as String: label,
@@ -234,11 +251,11 @@ private struct KeychainBacking: Backing {
             kSecValueData as String: data,
             kSecUseAuthenticationContext as String: context,
         ]
-        if let accessControl {
-            attributes[kSecAttrAccessControl as String] = accessControl
-        } else {
-            attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        // Without the configured protection the key must not be stored at all.
+        guard let accessControl else {
+            throw ConnectKeyStoreError.keychainFailure(errSecParam)
         }
+        attributes[kSecAttrAccessControl as String] = accessControl
         if let accessGroup {
             attributes[kSecAttrAccessGroup as String] = accessGroup
         }
@@ -268,7 +285,10 @@ private struct KeychainBacking: Backing {
             kSecAttrAccount as String: label,
             kSecAttrService as String: service,
         ]
-        SecItemDelete(query as CFDictionary)
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw ConnectKeyStoreError.keychainFailure(status)
+        }
     }
 
     private static func buildAccessControl(requireBiometrics: Bool, requireDeviceLock: Bool) -> SecAccessControl? {
@@ -418,10 +438,9 @@ private struct IntegrityKeyProvider {
 
     private func loadFromFile() throws -> Data? {
         let path = baseDirectory.appendingPathComponent(keyFilename, isDirectory: false)
-        guard FileManager.default.fileExists(atPath: path.path) else {
+        guard let data = try readOwnerOnlyFile(at: path) else {
             return nil
         }
-        let data = try Data(contentsOf: path)
         guard data.count == 32 else {
             throw ConnectKeyStoreError.corrupt("integrity key file malformed")
         }
@@ -431,16 +450,7 @@ private struct IntegrityKeyProvider {
     private func storeInFile(data: Data) throws {
         let path = baseDirectory.appendingPathComponent(keyFilename, isDirectory: false)
         try FileManager.default.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
-        #if os(iOS)
-        let options: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
-        #else
-        let options: Data.WritingOptions = [.atomic]
-        #endif
-        try data.write(to: path, options: options)
-        #if os(iOS)
-        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
-                                              ofItemAtPath: path.path)
-        #endif
+        try writeOwnerOnlyFile(data, to: path)
     }
 }
 
@@ -506,10 +516,9 @@ private struct FileBacking: Backing {
     func load(label: String, rawLabel _: String) throws -> ConnectKeyStore.StoredKey? {
         try queue.sync {
             let url = try canonicalPath(for: label)
-            guard FileManager.default.fileExists(atPath: url.path) else {
+            guard let data = try readOwnerOnlyFile(at: url) else {
                 return nil
             }
-            let data = try Data(contentsOf: url)
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
 
@@ -531,15 +540,17 @@ private struct FileBacking: Backing {
             try FileManager.default.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
             let envelope = try envelopeForSave(stored: stored, label: label)
             let encoded = try encoder().encode(envelope)
-            try writeProtected(data: encoded, to: url)
+            try writeOwnerOnlyFile(encoded, to: url)
         }
     }
 
     func delete(label: String, rawLabel _: String) throws {
         try queue.sync {
             let url = try canonicalPath(for: label)
-            if FileManager.default.fileExists(atPath: url.path) {
+            do {
                 try FileManager.default.removeItem(at: url)
+            } catch let error as CocoaError where error.code == .fileNoSuchFile {
+                return
             }
         }
     }
@@ -662,17 +673,64 @@ private struct FileBacking: Backing {
         encoder.dateEncodingStrategy = .iso8601
         return encoder
     }
+}
 
-    private func writeProtected(data: Data, to url: URL) throws {
-        #if os(iOS)
-        let options: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
-        #else
-        let options: Data.WritingOptions = [.atomic]
-        #endif
-        try data.write(to: url, options: options)
+/// Reads a key file, or returns `nil` when there is none.
+/// A file that other local users can access becomes owner-only before its content is read. The mode
+/// and the content belong to one open file, so a swapped path cannot separate them, and a symbolic
+/// link is refused instead of followed.
+func readOwnerOnlyFile(at url: URL) throws -> Data? {
+    let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    guard descriptor >= 0 else {
+        switch errno {
+        case ENOENT:
+            return nil
+        case ELOOP:
+            throw ConnectKeyStoreError.corrupt("\(url.lastPathComponent) is a symbolic link")
+        default:
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+    let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+    var status = stat()
+    guard fstat(descriptor, &status) == 0 else {
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+    guard status.st_mode & S_IFMT == S_IFREG else {
+        throw ConnectKeyStoreError.corrupt("\(url.lastPathComponent) is not a regular file")
+    }
+    if status.st_mode & 0o077 != 0 {
+        guard fchmod(descriptor, 0o600) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+    defer { try? handle.close() }
+    return try handle.readToEnd() ?? Data()
+}
+
+/// Replaces `url` in one step with a file only the current user can read.
+/// `Data.write` would create it with the process umask, readable by every local user.
+private func writeOwnerOnlyFile(_ data: Data, to url: URL) throws {
+    let temporary = url.deletingLastPathComponent()
+        .appendingPathComponent(".\(UUID().uuidString).tmp", isDirectory: false)
+    let descriptor = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+    guard descriptor >= 0 else {
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+    let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+    do {
         #if os(iOS)
         try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
-                                              ofItemAtPath: url.path)
+                                              ofItemAtPath: temporary.path)
         #endif
+        try handle.write(contentsOf: data)
+        try handle.synchronize()
+        try handle.close()
+        guard rename(temporary.path, url.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    } catch {
+        try? FileManager.default.removeItem(at: temporary)
+        throw error
     }
 }

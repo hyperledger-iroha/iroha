@@ -1798,32 +1798,6 @@ impl KuraSeed {
             configured_nexus,
         )
     }
-    /// Decode a snapshot against another certified history than the journal of a node.
-    ///
-    /// Only the offline run at the end of the original Taira archive has one. The decoded
-    /// State has no keyed version, so no block executes on it until the caller publishes one.
-    #[cfg(feature = "taira-cut")]
-    pub(in crate::state) fn into_state_with_history(
-        self,
-        input: &str,
-        configured_nexus: &iroha_config::parameters::actual::Nexus,
-        allow_durable_recovery: bool,
-        history: &impl SnapshotHistory,
-    ) -> Result<Box<State>, StateRestoreError> {
-        let map = SnapshotJsonMap::parse_admitted(
-            input,
-            "state",
-            STATE_SNAPSHOT_FIELDS,
-            &self.execution_budget,
-        )?;
-        self.restore_snapshot(
-            map,
-            allow_durable_recovery,
-            Some(configured_nexus),
-            history,
-            taira_source_build::build_source_state,
-        )
-    }
     fn into_state_from_snapshot_map(
         self,
         map: SnapshotJsonMap<'_>,
@@ -2062,10 +2036,7 @@ type StateBuilder = fn(BuildStateInputs, bool, bool) -> Result<Box<State>, Merge
 
 /// The certified history that a decoded snapshot is checked against.
 ///
-/// A node has exactly one: its own journal ([`NodeHistory`]). The offline run that makes the
-/// first two blocks after the original Taira archive opens the converted State at the last
-/// archived height, where no certified successor exists yet. Its history is in
-/// `state::taira_successor::source`. Every other check of a restored State is the same for both.
+/// A node has exactly one: its own journal ([`NodeHistory`]).
 pub(in crate::state) trait SnapshotHistory {
     /// The last height whose block body is kept only as an archived original.
     fn last_archived(&self, kura: &Kura) -> Option<u64>;
@@ -2537,12 +2508,6 @@ impl DecodedServices {
         })
     }
 }
-
-#[path = "taira_successor/cold/reader.rs"]
-pub(super) mod taira_cold;
-#[cfg(feature = "taira-cut")]
-#[path = "taira_successor/source_build.rs"]
-mod taira_source_build;
 
 /// Exercise exact durable Fast boundary admission without constructing native State.
 #[cfg(test)]

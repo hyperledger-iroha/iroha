@@ -18,6 +18,7 @@ from .orderbook_submission import (
     snapshot_one_shot_transport,
     validate_fixed_request_headers,
 )
+from .transport_security import headers_carry_credentials, require_credential_transport
 
 TRANSACTION_SUBMISSION_ROUTE_V1 = "/v1/pipeline/transactions"
 TRANSACTION_SUBMISSION_TIMEOUT_SECONDS_V1 = 30.0
@@ -60,6 +61,7 @@ _DEFINITIVE_REJECTION_CODES_V1: Mapping[int, frozenset[str]] = {
             "PRTRY:SCCP_EVIDENCE_REJECTED",
             "PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION",
             "PRTRY:PROVED_EXECUTION_UNAVAILABLE",
+            "PRTRY:ADDRESS_BOUND_EXECUTION_REQUIRED",
             "PRTRY:RUNTIME_REJECTED",
         }
     ),
@@ -624,6 +626,7 @@ def submit_transaction_once_v1(
     headers: Optional[Mapping[str, str]] = None,
     timeout: float = TRANSACTION_SUBMISSION_TIMEOUT_SECONDS_V1,
     decode_error_envelope: Optional[_ErrorEnvelopeDecoder] = None,
+    allow_local_http: bool = False,
 ) -> _VerifiedReceipt:
     """Authenticate, dispatch once, and return only native-verified receipt evidence.
 
@@ -638,6 +641,9 @@ def submit_transaction_once_v1(
     :data:`TRANSACTION_SUBMISSION_ERROR_ENVELOPE_MAX_BYTES_V1` bytes; its
     ``(code, message, details)`` populates the raised error instead of the lossy preview.
     It never changes whether the outcome is definitive or ambiguous.
+
+    A cleartext loopback submission that carries a token header also needs
+    ``allow_local_http=True``.
     """
 
     body, timeout_seconds = _validate_submission_inputs(
@@ -668,6 +674,10 @@ def submit_transaction_once_v1(
         context=context,
         allow_default_json_accept=True,
     )
+    if headers_carry_credentials((*transport_state["headers"], *request_headers)):
+        require_credential_transport(
+            canonical_base_url, context, allow_local_http=allow_local_http
+        )
     canonical_hash = _authenticate_signed_transaction(
         body,
         expected_receipt_signer,

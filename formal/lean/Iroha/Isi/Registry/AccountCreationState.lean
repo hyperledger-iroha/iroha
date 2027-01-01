@@ -179,9 +179,9 @@ def rebuildMemberships (s : Rekey.Directory.State) (u : Nat) : Rekey.Directory.S
   let bindings := if let some a := owner then (rows.getD []).filterMap fun (d,m) =>
       if m.active && m.hash != 1 then some (d,[a]) else none else []
   let b := {s.bindings with uaidSpaces := put s.bindings.uaidSpaces u bindings}
-  let b := match owner,rows with
-    | some a, some _ => refresh b a (s.accounts a)
-    | _,_ => b
+  let b := match owner with
+    | some a => refresh b a (s.accounts a)
+    | none => b
   let keys := if bindings.isEmpty then s.boundKeys.erase u else ListSet.insert s.boundKeys u
   return {s with bindings := b, boundKeys := keys}
 

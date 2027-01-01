@@ -12,6 +12,7 @@ use crate::{
     state::{StateReadOnly, WorldReadOnly},
     sumeragi::certified_chain::{CertifiedBlock, CertifiedChain, CommittedBlock, committed_block},
 };
+use iroha_data_model::isi::sorafs::InitializeSorafsProviderAdmissionV1;
 use iroha_data_model::sorafs::{
     capacity::ProviderId,
     provider_admission::{
@@ -19,11 +20,17 @@ use iroha_data_model::sorafs::{
         governance::{PROVIDER_ADMISSION_MAX_REVISIONS_V1, decode_frame_detailed},
     },
 };
-use iroha_data_model::transaction::signed::{EncodeRefusal, SignedTransaction};
+use iroha_data_model::transaction::{
+    Executable, TransactionEntrypoint,
+    signed::{EncodeRefusal, SignedTransaction},
+};
 use mv::storage::StorageReadOnly;
 use sorafs_manifest::{
     AdmissionRecord, ProviderAdmissionCouncilPolicy, ProviderAdmissionEnvelopeV1,
-    provider_admission::{ProviderAdmissionEnvelopeError, ProviderAdmissionValidationError},
+    provider_admission::{
+        ProviderAdmissionEnvelopeError, ProviderAdmissionGenesisMaterialV1,
+        ProviderAdmissionValidationError,
+    },
 };
 
 /// The result of an unsuccessful native provider lookup. Neither case grants authority.
@@ -587,6 +594,9 @@ pub fn with_finalized_provider_admission_records<T>(
         }
         let expiry_time_secs = admission_time_secs.max(ledger_ms / 1_000);
         let mut genesis = GenesisRead::at_start(view, start);
+        // This scan owns the only active allowance, so one authenticated genesis
+        // serves the council and every candidate.
+        genesis.reuse_when_metered = matches!(start, AdmissionHistoryStart::VerifiedCheckpoint);
         authenticate_current_head(&mut genesis)?;
         let policy = read_policy(view.world())?.ok_or(invalid)?;
         if policy.network_id != *view.network_id().as_bytes() {
@@ -780,25 +790,54 @@ pub fn read_finalized_admission_council_v1(
 }
 
 /// Authenticate the actual successful direct initializer in this State's exact signed genesis.
-/// A single synchronous admission lookup may use the same H1 execution receipt for
-/// both signed heads. Neither the source view nor the receipt leaves this lookup.
+/// A single synchronous admission lookup or candidate scan may use the same H1 execution
+/// receipt for all signed heads. Neither the source view nor the receipt leaves it.
 struct GenesisRead<'a, V> {
     view: &'a V,
-    block: Option<CommittedBlock>,
+    signed: Option<SignedGenesis>,
     read: fn(&V) -> Result<CommittedBlock, Error>,
+    /// Keep the receipt although a decode allowance is active. Only the reader that
+    /// installed that allowance may set this.
+    reuse_when_metered: bool,
+}
+
+/// One H1 execution receipt and the initializer last authenticated from it.
+struct SignedGenesis {
+    committed: CommittedBlock,
+    initializer: Option<AuthenticatedInitializer>,
+}
+
+struct AuthenticatedInitializer {
+    origin: GenesisAdmissionOriginV1,
+    /// Position among the instructions of the original transaction.
+    instruction: usize,
+    policy: ProviderAdmissionCouncilPolicyV1,
+    /// Provider materials decoded so far, in their original order.
+    materials: Vec<ProviderAdmissionGenesisMaterialV1>,
+}
+
+impl SignedGenesis {
+    fn new(committed: CommittedBlock) -> Self {
+        Self {
+            committed,
+            initializer: None,
+        }
+    }
 }
 
 #[cfg(test)]
 std::thread_local! {
     pub(crate) static ORIGINAL_GENESIS_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static GENESIS_MATERIAL_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl<'a, V: StateReadOnly> GenesisRead<'a, V> {
     fn new(view: &'a V) -> Self {
         Self {
             view,
-            block: None,
+            signed: None,
             read: |view| committed_block(view, 1).map_err(|_| Error::Deferred),
+            reuse_when_metered: false,
         }
     }
 
@@ -819,10 +858,7 @@ impl<'a, V: StateReadOnly> GenesisRead<'a, V> {
         &mut self,
         subject: Option<ProviderId>,
         head: &AdmissionHistoryRecordV1,
-    ) -> Result<
-        Option<sorafs_manifest::provider_admission::ProviderAdmissionGenesisMaterialV1>,
-        Error,
-    > {
+    ) -> Result<Option<ProviderAdmissionGenesisMaterialV1>, Error> {
         let invalid = Error::Rejected;
         let origin = head.genesis_origin.as_ref().ok_or(invalid)?;
         if head.height != 1 || head.revision != 1 || head.predecessor.is_some() || head.revoked {
@@ -833,36 +869,31 @@ impl<'a, V: StateReadOnly> GenesisRead<'a, V> {
         let read = || {
             #[cfg(test)]
             ORIGINAL_GENESIS_READS.with(|count| count.set(count.get() + 1));
-            (self.read)(self.view)
+            (self.read)(self.view).map(SignedGenesis::new)
         };
-        let fresh;
-        let committed = if norito::core::decode_limits_active() {
+        let mut fresh;
+        let signed = if norito::core::decode_limits_active() && !self.reuse_when_metered {
             fresh = read()?;
-            &fresh
+            &mut fresh
         } else {
-            match &mut self.block {
-                Some(block) => block,
+            match &mut self.signed {
+                Some(signed) => signed,
                 missing => missing.insert(read()?),
             }
         };
-        authenticate_genesis_record(self.view, committed, subject, head, origin)
+        authenticate_genesis_record(self.view, signed, subject, head, origin)
     }
 }
 
 fn authenticate_genesis_record(
     view: &impl StateReadOnly,
-    committed: &CommittedBlock,
+    signed: &mut SignedGenesis,
     subject: Option<ProviderId>,
     head: &AdmissionHistoryRecordV1,
     origin: &GenesisAdmissionOriginV1,
-) -> Result<Option<sorafs_manifest::provider_admission::ProviderAdmissionGenesisMaterialV1>, Error>
-{
-    use iroha_data_model::{
-        isi::sorafs::InitializeSorafsProviderAdmissionV1,
-        transaction::{Executable, TransactionEntrypoint},
-    };
+) -> Result<Option<ProviderAdmissionGenesisMaterialV1>, Error> {
     let invalid = Error::Rejected;
-    let genesis = committed.block();
+    let genesis = signed.committed.block();
     let hash = genesis.header().try_hash().map_err(encoding_error)?;
     if hash.as_ref() != view.network_id().as_bytes()
         || head.network_id != *view.network_id().as_bytes()
@@ -871,6 +902,78 @@ fn authenticate_genesis_record(
     {
         return Err(invalid);
     }
+    if signed
+        .initializer
+        .as_ref()
+        .is_none_or(|known| known.origin != *origin)
+    {
+        let authenticated = authenticate_genesis_initializer(view, &signed.committed, origin)?;
+        signed.initializer = Some(authenticated);
+    }
+    let known = signed.initializer.as_mut().ok_or(invalid)?;
+    let Some(provider) = subject else {
+        if head.owner.is_some() || head.material != encode(&known.policy)? {
+            return Err(invalid);
+        }
+        return Ok(None);
+    };
+    let initializer = genesis
+        .network_entrypoint_at(origin.entrypoint_index as usize)
+        .and_then(|entry| initializer_at(entry, known.instruction))
+        .ok_or(invalid)?;
+    let mut selected = None;
+    for (index, entry) in initializer.providers.iter().enumerate() {
+        // Decode in the original order, so the first refusal does not depend on reuse.
+        if index == known.materials.len() {
+            #[cfg(test)]
+            GENESIS_MATERIAL_DECODES.with(|count| count.set(count.get() + 1));
+            known.materials.push(decode_frame(&entry.material)?);
+        }
+        let material = &known.materials[index];
+        if material.proposal.provider_id != *provider.as_bytes() {
+            continue;
+        }
+        if selected.is_some() || head.owner.as_ref() != Some(&entry.owner) {
+            return Err(invalid);
+        }
+        let projection = material
+            .project(
+                known.policy.network_id,
+                known.policy.policy_id,
+                known.policy.canonical_digest().map_err(policy_error)?,
+            )
+            .map_err(envelope_error)?;
+        if head.material != encode(&projection)? {
+            return Err(invalid);
+        }
+        selected = Some(index);
+    }
+    let selected = selected.ok_or(invalid)?;
+    Ok(Some(known.materials[selected].clone()))
+}
+
+fn initializer_at(
+    entry: &TransactionEntrypoint,
+    instruction: usize,
+) -> Option<&InitializeSorafsProviderAdmissionV1> {
+    let TransactionEntrypoint::External(signed) = entry else {
+        return None;
+    };
+    let Executable::Instructions(instructions) = signed.instructions() else {
+        return None;
+    };
+    instructions.get(instruction)?.as_any().downcast_ref()
+}
+
+/// Authenticate the original transaction, its successful execution and its one
+/// initializer. The result depends only on the network, the receipt and `origin`.
+fn authenticate_genesis_initializer(
+    view: &impl StateReadOnly,
+    committed: &CommittedBlock,
+    origin: &GenesisAdmissionOriginV1,
+) -> Result<AuthenticatedInitializer, Error> {
+    let invalid = Error::Rejected;
+    let genesis = committed.block();
     let entry = genesis
         .network_entrypoint_at(origin.entrypoint_index as usize)
         .ok_or(invalid)?;
@@ -901,7 +1004,7 @@ fn authenticate_genesis_record(
         return Err(invalid);
     };
     let mut matched = None;
-    for instruction in instructions {
+    for (index, instruction) in instructions.iter().enumerate() {
         let Some(initializer) = instruction
             .as_any()
             .downcast_ref::<InitializeSorafsProviderAdmissionV1>()
@@ -915,43 +1018,20 @@ fn authenticate_genesis_record(
             if matched.is_some() {
                 return Err(invalid);
             }
-            matched = Some(initializer);
+            matched = Some((index, initializer));
         }
     }
-    let initializer = matched.ok_or(invalid)?;
+    let (instruction, initializer) = matched.ok_or(invalid)?;
     let policy = initializer
         .council
         .bind(*view.network_id().as_bytes())
         .map_err(|_| invalid)?;
-    let Some(provider) = subject else {
-        if head.owner.is_some() || head.material != encode(&policy)? {
-            return Err(invalid);
-        }
-        return Ok(None);
-    };
-    let mut selected = None;
-    for entry in &initializer.providers {
-        let material: sorafs_manifest::provider_admission::ProviderAdmissionGenesisMaterialV1 =
-            decode_frame(&entry.material)?;
-        if material.proposal.provider_id != *provider.as_bytes() {
-            continue;
-        }
-        if selected.is_some() || head.owner.as_ref() != Some(&entry.owner) {
-            return Err(invalid);
-        }
-        let projection = material
-            .project(
-                policy.network_id,
-                policy.policy_id,
-                policy.canonical_digest().map_err(policy_error)?,
-            )
-            .map_err(envelope_error)?;
-        if head.material != encode(&projection)? {
-            return Err(invalid);
-        }
-        selected = Some(material);
-    }
-    selected.map(Some).ok_or(invalid)
+    Ok(AuthenticatedInitializer {
+        origin: *origin,
+        instruction,
+        policy,
+        materials: Vec::new(),
+    })
 }
 
 #[cfg(test)]

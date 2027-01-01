@@ -990,7 +990,7 @@ mod tests {
         encoded[..4].copy_from_slice(&10_u32.to_le_bytes());
         assert!(
             <GovernanceLifecycleItemV1 as Decode>::decode(&mut encoded.as_slice()).is_err(),
-            "a native receipt must never accept a new G3 tag"
+            "a native receipt must reject an unassigned lifecycle tag"
         );
     }
 

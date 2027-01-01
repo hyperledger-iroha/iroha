@@ -88,6 +88,10 @@ below.
 Each control appears at most once. A `GET` with any other parameter, or a
 body with any other member, is rejected with `invalid_query`, listing the
 accepted names. `select` and `aggregate` are mutually exclusive.
+In a `GET` projection, every comma separates fields after URL decoding.
+Use the `POST` array to select a single path containing a comma, such as
+`"select": ["metadata.city,label"]`. SDKs report `invalid_select` if asked
+to encode that path as a `GET` parameter.
 
 **Order and scan cost.** Domains, accounts, asset definitions, NFTs, RWA lots,
 repo agreements, subscription plans, subscriptions and the holders of one asset
@@ -106,6 +110,9 @@ Aggregates and `include_total` scan the complete candidate set, including
 entries before the cursor, with a limit of 1,048,576 storage entries per request
 (`query_scan_limit_exceeded` beyond that).
 Rows with equal sort values are ordered by their identity.
+For permissions with the same name, numerically equal payloads such as
+`9`, `"9"` and `"9.0"` identify distinct rows. The canonical JSON spelling
+breaks these ties in both the page order and the cursor.
 
 **Memory admission.** `torii.query_fanout_max_retained_bytes` bounds aggregate
 query memory (default 512,000,000 bytes); one quarter funds independent
@@ -131,8 +138,10 @@ returned HTTP body. Compiled plans, decoded cursors and the next cursor share
 the scratch phase with runtime ordering and projection; cursor JSON, its frame
 and base64 output are charged for their actual overlap. Every read, with or
 without a body, waits within the finite query admission queue
-(`torii.query_queue_timeout_ms`) when every complete owner is occupied; a body
-stays unread until its read owns a working set. For routed reads this is one
+(`torii.query_queue_timeout_ms`) when every complete owner is occupied. The
+complete body is collected first and holds retention credit only for the bytes
+that have arrived, so a stalled upload never occupies a working set. For routed
+reads this is one
 absolute deadline across body admission, authentication, publication waits,
 execution and every owner tier. Zero selects fail-fast capacity admission.
 Each retry verifies canonical credentials again, retaining only a fixed-size
@@ -335,6 +344,15 @@ response and cursor limits. Account-role cursors bind the canonical account as w
 as the filter and ordering. Role rows preserve stored permissions; the separate
 account-permissions collection returns their effective union with direct grants.
 
+Subscriptions are visible with the data space of their NFT's domain, and plans with the home of
+their asset definition, as for NFTs and asset definitions. A visible subscription whose plan
+definition is not visible has a null `plan`.
+
+Bonds are visible with the home of their asset definition, and bond entitlements also need the
+account of the holder to be visible, as for asset holders. A repo agreement is visible with the
+asset definitions and the balance scopes of both of its legs; a signed party also sees its own
+agreements in the data spaces where it sees its own balances (`specs/finance/repo_ops.md`).
+
 Subscription status is a lower-case string (`active`, `paused`, `past_due`,
 `canceled`, `suspended`). Manifest status is `Pending`, `Active`, `Expired` or
 `Revoked`; use an ordinary filter such as `status != "Active"` for inactive
@@ -513,6 +531,25 @@ a rejected output retaining emissions is invalid.
   visibility of that committed input's route legs. Block-approved and Time
   callbacks use their public source event and the emitting contract's scope.
 
+Contract rollups build a node-local index of authenticated emissions. A cold
+read works down from a captured tip under the request's existing history
+limits. On temporary exhaustion it can return HTTP 429. The node retains
+progress through complete blocks only. One background worker can continue
+the walk in separately admitted pages. If the worker stalls, later requests
+can resume it. No reader receives a partial index. A later tip extends the
+completed prefix. A changed chain anchor, readable boundary or State
+invalidates the corresponding cached data.
+
+The index retains at most `torii.app_api_max_fetch_size` emissions. A rollup
+that needs more returns HTTP 413 with `history_read_exceeds_request_budget`
+and field `retained contract events`. It discloses only the first count above
+the limit. Ordinary event pages can still use their bounded carrier walk.
+
+A page of native events can reuse an exact, complete index without initiating
+a build. The cursor and height bounds still apply. Cached records retain
+authenticated source scopes, never the decision to allow a particular reader.
+Each read checks current permissions and revalidates the committed prefix.
+
 ### Trigger completions
 
 `GET /v1/triggers/completed` lists the trigger completions persisted in committed execution
@@ -591,9 +628,11 @@ committed block once into a local index, so a page costs the same at any chain l
 
 ## Aggregates
 
-`POST` only. Grouping happens after filtering; `having` filters grouped rows
-and may reference group fields and metric aliases; `sort` may reference the
-same names.
+`POST` only. Grouping happens after filtering. When present, `group_by`
+must be an array of field paths. Omit it or pass `[]` to group all matching
+rows together.
+`having` filters grouped rows and may reference group fields and metric
+aliases. `sort` may reference the same names.
 
 ```json
 {"filter": "quantity > 0",
@@ -608,7 +647,10 @@ Functions: `count` (no field), `sum`, `min`, `max`, `avg` (numeric fields),
 `distinct_count` (scalar fields). An aggregate has at most 8 `group_by`
 fields and 16 metrics, and unknown members are rejected. A metric alias
 must not name the first segment of a group field (such as `metadata` beside
-`metadata.tier`). Values that compare equal group together, so `5` and `"5"`
+`metadata.tier`). A grouping field cannot also be the parent of another
+grouping field. For example, `["metadata.tier", "metadata.tier.rank"]` returns
+`invalid_aggregate` because writing `rank` would replace a scalar `tier`.
+Values that compare equal group together, so `5` and `"5"`
 in a metadata field are one group.
 
 ## Event streams

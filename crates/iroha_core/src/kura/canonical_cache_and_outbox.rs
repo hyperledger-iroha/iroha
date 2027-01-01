@@ -230,12 +230,12 @@ impl EntrypointHeights {
     }
 }
 
-/// What a candidate plan took from one locator-index entry while the index was locked.
+/// What a candidate plan took from the locator index while it was locked.
 #[derive(Debug, PartialEq, Eq)]
 enum IndexedCandidates {
     /// The candidates that the entry also holds. The entry was asked for membership only.
     Narrowed(BTreeSet<NonZeroUsize>),
-    /// A copy of the entry, for the caller to intersect after it releases the index lock.
+    /// Heights still to intersect after releasing the index lock.
     Copied(BTreeSet<NonZeroUsize>),
 }
 
@@ -264,6 +264,90 @@ impl IndexedCandidates {
                 )
             }
             (_, entry) => Self::Copied(entry.cloned().unwrap_or_default()),
+        }
+    }
+
+    /// Read a validated inclusive range. The inventory records each distinct
+    /// indexed timestamp at a height, so a range between inputs cannot match by mistake.
+    fn read_timestamp_range(
+        candidates: Option<&BTreeSet<NonZeroUsize>>,
+        index: &TransactionEntrypointIndex,
+        bounds: (Bound<u64>, Bound<u64>),
+    ) -> Self {
+        const MEMBERSHIPS_PER_PROBE: usize = 16;
+        // A single bucket already has sorted, unique heights. Keep the timestamp
+        // probe threshold so a selective query need not copy a widely shared bucket.
+        if let (Bound::Included(lower), Bound::Included(upper)) = bounds
+            && lower == upper
+        {
+            let bucket = index.heights_by_timestamp_ms.get(&lower);
+            if let (Some(selected), Some(heights)) = (candidates, bucket)
+                && selected.len() <= heights.len() / MEMBERSHIPS_PER_PROBE
+            {
+                return Self::Narrowed(selected.intersection(heights).copied().collect());
+            }
+            return Self::Copied(bucket.cloned().unwrap_or_default());
+        }
+
+        // A wider range has no cheap length. Count memberships by bucket only
+        // up to the cost of probing a selective set.
+        let range = index.heights_by_timestamp_ms.range(bounds);
+        if let Some(candidates) = candidates
+            && candidates.len() <= index.inventories_by_height.len() / MEMBERSHIPS_PER_PROBE
+        {
+            let mut remaining = candidates.len() * MEMBERSHIPS_PER_PROBE;
+            if remaining == 0
+                || range.clone().any(|(_, heights)| {
+                    remaining = remaining.saturating_sub(heights.len());
+                    remaining == 0
+                })
+            {
+                return Self::Narrowed(
+                    candidates
+                        .iter()
+                        .copied()
+                        .filter(|height| {
+                            // Archived heights have no searchable inventory.
+                            index
+                                .inventories_by_height
+                                .get(height)
+                                .is_some_and(|inventory| {
+                                    inventory.timestamps_ms.range(bounds).next().is_some()
+                                })
+                        })
+                        .collect(),
+                );
+            }
+        }
+        Self::Copied(
+            range
+                .flat_map(|(_, heights)| heights.iter().copied())
+                .collect(),
+        )
+    }
+
+    /// Combining entries before intersection is valid even if only some were
+    /// probed, since a probe discards only heights outside the original candidates.
+    fn into_heights(self) -> BTreeSet<NonZeroUsize> {
+        match self {
+            Self::Narrowed(heights) | Self::Copied(heights) => heights,
+        }
+    }
+
+    /// Publish only after all index checks, intersecting the smaller side off lock.
+    fn intersect(self, candidates: &mut Option<BTreeSet<NonZeroUsize>>) {
+        match self {
+            Self::Narrowed(narrowed) => *candidates = Some(narrowed),
+            Self::Copied(mut copy) => {
+                if let Some(selected) = candidates {
+                    if selected.len() <= copy.len() {
+                        selected.retain(|height| copy.contains(height));
+                        return;
+                    }
+                    copy.retain(|height| selected.contains(height));
+                }
+                *candidates = Some(copy);
+            }
         }
     }
 }

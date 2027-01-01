@@ -136,7 +136,8 @@ fn entrypoint_merkle_bottom_up_matches_incremental_root_shapes() {
     fn bottom_up_root(
         leaves: Vec<HashOf<TransactionEntrypoint>>,
     ) -> Option<HashOf<MerkleTree<TransactionEntrypoint>>> {
-        let tree = MerkleTree::from_typed_leaves_parallel(leaves);
+        let tree = MerkleTree::try_from_indexed_leaves(leaves.len(), |index| Some(leaves[index]))
+            .expect("the tree fits");
         tree.root()
     }
     for count in [1_usize, 2, 3, 4, 5, 8] {

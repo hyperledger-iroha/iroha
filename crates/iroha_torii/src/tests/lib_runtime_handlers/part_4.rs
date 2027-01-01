@@ -1194,7 +1194,7 @@ async fn node_query_projection_checkpoint_handler_returns_persisted_payload() {
                     blob_hash: iroha_data_model::da::types::BlobDigest::new([0x33; 32]),
                 }],
             ),
-        ));
+        )).expect("persist projection checkpoint");
     let response = super::handler_node_query_projection_checkpoint(
         State(app),
         HeaderMap::new(),

@@ -97,7 +97,7 @@ enum ToriiPreparedAccountProtocolV1 {
     do {
       let prefix = try AccountAddress.inspectI105NetworkPrefix(value).chainDiscriminant
       let address = try AccountAddress.parseEncoded(value, expectedPrefix: prefix)
-      guard try address.toI105(chainDiscriminant: prefix) == value else {
+      guard address.toI105(chainDiscriminant: prefix) == value else {
         throw ToriiClientError.invalidPayload(
           "\(field) must use its exact canonical I105 spelling."
         )

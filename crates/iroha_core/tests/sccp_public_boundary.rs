@@ -230,7 +230,7 @@ fn a_network_without_sccp_is_unchanged() {
             .into(),
     ]);
     assert_eq!(
-        admission::classify(world, &view, 2, &transaction, &mut |_| Ok(())).unwrap(),
+        admission::classify(world, &view, 2, &transaction).unwrap(),
         None
     );
     assert!(!admission::allows_unregistered_authority(

@@ -1,13 +1,14 @@
 //! Exact bounded ingress-state controls; native source tests below use real certificates.
 
 use super::*;
+use crate::queue::pairing_bucket::BURST_NS;
 use crate::smartcontracts::isi::sccp::store;
 use crate::state::sccp_forgery_custody::OffenceKey;
 use iroha_primitives::time::TimeSource;
 use mv::storage::StorageReadOnly;
 use std::{alloc::Layout, sync::Arc, time::Duration};
 
-const REMOTE: SubmissionOrigin = SubmissionOrigin::Unattributed;
+const REMOTE: SubmissionOrigin = SubmissionOrigin::Remote;
 
 fn triple(index: u64) -> IngressKey {
     let mut message = [0; 32];
@@ -52,7 +53,7 @@ fn exact_burst_and_fractional_refill_are_eight_pairings_per_second() {
     state
         .observe(triple(33), now + Duration::from_nanos(TOKEN_NS))
         .unwrap();
-    assert_eq!(state.credit_ns, 0);
+    assert_eq!(state.pairings.free_ns(), 0);
     for index in 34..42 {
         state
             .observe(
@@ -92,7 +93,7 @@ fn backward_clock_never_refills_or_rewinds_the_bucket() {
         state.observe(triple(32), earlier),
         Err(ForgeryIngressError::RateLimited)
     ));
-    assert_eq!(state.last_refill, now);
+    assert_eq!(state.pairings.last_refill, now);
     assert!(matches!(
         state.observe(triple(33), now + Duration::from_nanos(TOKEN_NS - 1)),
         Err(ForgeryIngressError::RateLimited)
@@ -139,12 +140,16 @@ fn lru_touches_repeats_before_eviction() {
     }
     assert_eq!(state.seen.as_slice().len(), CACHE_CAPACITY);
     let full = at(CACHE_CAPACITY as u64);
-    let credit = state.credit_ns;
+    let credit = state.pairings.free_ns();
     assert!(matches!(
         state.observe(triple(0), full),
         Err(ForgeryIngressError::Seen)
     ));
-    assert_eq!(state.credit_ns, credit, "a repeat consumes no token");
+    assert_eq!(
+        state.pairings.free_ns(),
+        credit,
+        "a repeat consumes no token"
+    );
     state.observe(triple(CACHE_CAPACITY as u64), full).unwrap();
     assert!(matches!(
         state.observe(triple(0), full),
@@ -230,7 +235,13 @@ fn concurrent_shared_queue_observations_cannot_double_spend_a_token_or_triple() 
     });
     assert_eq!(wins, 1);
     assert_eq!(
-        queue.forgery_ingress.lock().as_ref().unwrap().credit_ns,
+        queue
+            .forgery_ingress
+            .lock()
+            .as_ref()
+            .unwrap()
+            .pairings
+            .free_ns(),
         BURST_NS - TOKEN_NS
     );
 }
@@ -382,8 +393,7 @@ fn plain_world_classify_cannot_bypass_original_native_queue_owner() {
             view.world(),
             &view,
             chain.height() + 1,
-            &transaction,
-            &mut |_| Ok(()),
+            &transaction
         )
         .is_err()
     );
@@ -625,7 +635,7 @@ fn drained_pairing_bucket_refuses_remote_evidence_but_admits_the_local_keeper() 
     // Neither keeper submission took a token or entered the remote repeat cache.
     let ingress = queue.forgery_ingress.lock();
     let ingress = ingress.as_ref().unwrap();
-    assert_eq!(ingress.credit_ns, 0);
+    assert_eq!(ingress.pairings.free_ns(), 0);
     assert_eq!(ingress.seen.as_slice().len(), 32);
 }
 
@@ -753,7 +763,13 @@ fn queued_evidence_refuses_every_signature_of_its_triple_before_a_token() {
     queue
         .push_with_lane_with_state(accepted_evidence(state, &time, &evidence, ttl, 1), state)
         .expect("the genuine certificate is admitted");
-    let credit = queue.forgery_ingress.lock().as_ref().unwrap().credit_ns;
+    let credit = queue
+        .forgery_ingress
+        .lock()
+        .as_ref()
+        .unwrap()
+        .pairings
+        .free_ns();
     // The queued claim of (g, m, signers) refuses an exact repeat and a different signature
     // alike: neither could join the queue, so neither may take a token or enter the cache.
     // The keeper deduplicates too: a pairing would have refused its zero signature instead.
@@ -781,7 +797,13 @@ fn queued_evidence_refuses_every_signature_of_its_triple_before_a_token() {
     assert_eq!(queue.active_len(), 1);
     assert_eq!(cached_keys(&queue), []);
     assert_eq!(
-        queue.forgery_ingress.lock().as_ref().unwrap().credit_ns,
+        queue
+            .forgery_ingress
+            .lock()
+            .as_ref()
+            .unwrap()
+            .pairings
+            .free_ns(),
         credit,
         "a refusal by the queued claim takes no pairing token"
     );

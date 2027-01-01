@@ -275,9 +275,10 @@ and checking any supplied manifest.
    Signature verification, normalization, chunking, RS16 generation, manifest
    construction, and PDP construction run on blocking workers behind
    `torii.da_ingest.max_concurrent_compute_jobs` (default `1`). The owned
-   semaphore permit remains inside the physical worker, so cancelling an HTTP
-   request cannot admit replacement work while its detached computation is
-   still running. Up to `torii.da_ingest.max_queued_compute_jobs` (default
+   permit and the producer's place stay with the physical worker until it
+   finishes, even when the client cancels. A resumed upload keeps its place
+   and its separate memory reservation through the ingest of the restored
+   payload. Up to `torii.da_ingest.max_queued_compute_jobs` (default
    `16`) requests wait for a permit, so decoded payloads cannot accumulate
    without a bound. The accounts that wait are served in turn. If the queue is
    full, the last request of the account with the most requests receives `503`,
@@ -724,6 +725,11 @@ limit on the number of tickets. The ledger keeps one small file per ticket, grou
 deadline, so its cost does not grow with the spool. Filesystem allocation overhead is
 additional. Each manifest spool needs capacity for this budget alongside multipart staging,
 receipts and other services sharing its filesystem.
+
+For ordinary DA the ledger tracks retained bytes by producer. A producer can use
+any free space for its first ticket. Each further ticket must leave at least one
+free byte for every three bytes that producer holds after admission. A refusal
+returns HTTP 507. Paid media uses the stream and account budgets above.
 
 Identical retries reuse the original charge, including after restart. A full budget refuses
 new custody with HTTP 507 and names the setting that applies. For a paid Taikai request,

@@ -1,19 +1,15 @@
 //! Proposed, single-use Taira runtime migration authorization.
 //!
-//! This is a read-only verifier. No instruction can install this receipt. The offline
-//! conversion of the predecessor's last State installs it, together with the runtime that it
-//! approves, before the first block of this release exists. That State, at the source height,
-//! is the first one that may carry it. Ratification, conversion and certification of both
-//! successors remain separate. The certificate neither schedules a change nor attests support
-//! for one.
+//! This is a read-only verifier. No instruction can install this receipt, and this release
+//! contains no program that makes one. The State at the source height is the first one that may
+//! carry it. The certificate neither schedules a change nor attests support for one.
 //!
 //! The release fixes the original network, runtime, committee, closed journal and the
 //! reviewed content of the change. The final predecessor cut is not known when a release
 //! is built, so its height, block and snapshot are signed by all four pinned validators.
 //! [`verify_restored`] compares those signed values with the commissioned archive and
 //! with the durable block of the same Kura. A receipt alone never selects a cut. That
-//! comparison needs the certified successor, so a node still cannot start from the source
-//! height. Only the offline run that makes the first block opens that State.
+//! comparison needs the certified successor, so a node cannot start from the source height.
 
 #[path = "taira_migration/repair.rs"]
 mod repair;
@@ -107,23 +103,6 @@ pub struct SourceCut {
 }
 
 impl Scope {
-    fn new(cut: SourceCut, successor: [u8; 32], draft_sha256: [u8; 32]) -> Result<Self, String> {
-        let scope = Self {
-            genesis: TAIRA_NETWORK_ID_V1,
-            source_height: cut.height,
-            source_block: cut.block,
-            source_snapshot_sha256: cut.snapshot_sha256,
-            closed_journal_sha256: pin(JOURNAL),
-            first_height: cut.height.checked_add(1).ok_or("Taira cut overflow")?,
-            predecessor: pin(PREDECESSOR),
-            successor,
-            services: pin(SERVICES),
-            draft_sha256,
-        };
-        scope.check()?;
-        Ok(scope)
-    }
-
     fn check(&self) -> Result<(), String> {
         let reference = self.first_height == REFERENCE_HEIGHT;
         if self.genesis != TAIRA_NETWORK_ID_V1
@@ -157,44 +136,11 @@ impl Scope {
         }
     }
 
-    /// Whether a World of `network` after block `height` may carry this receipt. The conversion
-    /// installs the receipt and the runtime at the source height itself, so that a State under
-    /// the predecessor's runtime never has to execute the first block of this release.
+    /// Whether a World of `network` after block `height` may carry this receipt. The State at the
+    /// source height already carries it together with the runtime that it approves.
     fn admits(&self, network: NetworkId, height: u64) -> bool {
         network.as_bytes() == &TAIRA_NETWORK_ID_V1 && height >= self.source_height
     }
-
-    /// Refuse a receipt that was signed for another predecessor cut.
-    #[cfg(any(test, feature = "taira-cut"))]
-    fn names(&self, cut: &SourceCut) -> Result<(), String> {
-        if self.cut() != *cut {
-            return Err("Taira runtime migration receipt names another predecessor cut".into());
-        }
-        Ok(())
-    }
-
-    /// Refuse a World that runs another runtime than the approved one.
-    #[cfg(any(test, feature = "taira-cut"))]
-    fn selects(&self, selected: SelectionId) -> Result<(), String> {
-        if selected.0 != self.successor {
-            return Err("Taira runtime migration receipt approves another runtime".into());
-        }
-        Ok(())
-    }
-}
-
-fn draft_digest(draft: &ChangeSetV1) -> Result<[u8; 32], String> {
-    norito::encode_canonical(draft)
-        .map(|bytes| Sha256::digest(bytes).into())
-        .map_err(|error| error.to_string())
-}
-
-// The digest of the same change at the reviewed reference height.
-fn reference_digest(draft: &ChangeSetV1) -> Result<[u8; 32], String> {
-    let mut reference = draft.clone();
-    reference.effective_height = REFERENCE_HEIGHT;
-    reference.successor = SelectionId(pin(REFERENCE_SUCCESSOR));
-    draft_digest(&reference)
 }
 
 #[derive(Clone, PartialEq, Eq, norito::Encode, norito::Decode, norito::NoritoSchema)]
@@ -254,13 +200,6 @@ impl Certificate {
     }
 
     fn read(bytes: &[u8]) -> Result<Self, String> {
-        let receipt = Self::before_signatures(bytes)?;
-        receipt.signatures()?;
-        Ok(receipt)
-    }
-
-    /// Every check of [`Self::read`] that comes before the four signatures.
-    fn before_signatures(bytes: &[u8]) -> Result<Self, String> {
         if bytes.is_empty() || bytes.len() > LIMIT {
             return Err("invalid Taira runtime migration receipt length".into());
         }
@@ -273,116 +212,8 @@ impl Certificate {
             return Err("noncanonical Taira runtime migration receipt".into());
         }
         receipt.statement.check()?;
+        receipt.signatures()?;
         Ok(receipt)
-    }
-}
-
-/// One unsigned, independently reproducible request. Preparing it neither
-/// qualifies the release nor grants authority to use it.
-pub struct Request(Statement);
-
-impl Request {
-    /// Bind the exact reviewed, still-unqualified change to this validator's own
-    /// authenticated cut, separately reviewed qualification evidence, the runtime
-    /// release and the complete release package.
-    ///
-    /// # Errors
-    /// Refuses any other change, a change that does not begin right after the cut,
-    /// another committee or signing order, and absent evidence.
-    pub fn for_cut(
-        draft: &ChangeSetV1,
-        committee: &[PublicKey],
-        cut: SourceCut,
-        runtime_release: [u8; 32],
-        package_sha256: [u8; 32],
-        qualification: [u8; 32],
-    ) -> Result<Self, String> {
-        let mut profiles = draft.transitions.iter().filter_map(|step| match step {
-            SelectionTransitionV1::SetServicesProfile(id) => Some(id.0),
-            _ => None,
-        });
-        if draft.network.as_bytes() != &TAIRA_NETWORK_ID_V1
-            || draft.root != RootScopeV1::Universal
-            || cut.height.checked_add(1) != Some(draft.effective_height)
-            || draft.qualification != [0; 32]
-            || draft.predecessor.0 != pin(PREDECESSOR)
-            || draft.publish.len() != 7
-            || profiles.next() != Some(pin(SERVICES))
-            || profiles.next().is_some()
-            || reference_digest(draft)? != pin(REFERENCE_DRAFT)
-        {
-            return Err("unreviewed Taira runtime migration draft".into());
-        }
-        let roster: &[PublicKey; 4] = committee
-            .try_into()
-            .map_err(|_| "expected four Taira seats")?;
-        let statement = Statement {
-            scope: Scope::new(cut, draft.successor.0, draft_digest(draft)?)?,
-            committee: (*roster).clone(),
-            runtime_release,
-            package_sha256,
-            qualification,
-        };
-        statement.check()?;
-        Ok(Self(statement))
-    }
-
-    /// The predecessor cut named by the signed statement.
-    #[must_use]
-    pub fn source(&self) -> SourceCut {
-        self.0.scope.cut()
-    }
-
-    /// Canonical, domain-separated bytes for independent approval by every seat.
-    ///
-    /// # Errors
-    /// Fails if the canonical signing message cannot be encoded.
-    pub fn signing_bytes(&self) -> Result<Vec<u8>, String> {
-        self.0.bytes()
-    }
-
-    /// Assemble four detached approvals in the original finalizing order.
-    ///
-    /// # Errors
-    /// Rejects an invalid approval or any change on canonical readback.
-    pub fn assemble(&self, signatures: [Signature; 4]) -> Result<Vec<u8>, String> {
-        let certificate = Certificate {
-            statement: self.0.clone(),
-            signatures,
-        };
-        let bytes = norito::encode_canonical(&certificate).map_err(|e| e.to_string())?;
-        self.verify_stored(&bytes)?;
-        Ok(bytes)
-    }
-
-    /// Verify the complete stored receipt against this independently prepared request.
-    ///
-    /// # Errors
-    /// Rejects malformed, unsigned, foreign or differently qualified receipts.
-    pub fn verify_stored(&self, bytes: &[u8]) -> Result<(), String> {
-        if Certificate::read(bytes)?.statement != self.0 {
-            return Err("Taira migration receipt differs from reviewed request".into());
-        }
-        Ok(())
-    }
-
-    /// The bytes of a receipt for this request that nobody signed. A fixed text stands in the
-    /// place of the four signatures, so every ordinary reader refuses it.
-    ///
-    /// A rehearsal of the conversion needs a receipt before the four validators approve one.
-    ///
-    /// # Errors
-    /// Fails if the receipt cannot be encoded.
-    ///
-    /// TODO: delete with the feature `taira-cut` after the adoption.
-    #[cfg(any(test, feature = "iroha-core-tests"))]
-    pub fn unsigned_receipt_for_tests(&self) -> Result<Vec<u8>, String> {
-        let nobody = Signature::from_bytes(b"test: no validator signed this receipt");
-        norito::encode_canonical(&Certificate {
-            statement: self.0.clone(),
-            signatures: std::array::from_fn(|_| nobody.clone()),
-        })
-        .map_err(|error| error.to_string())
     }
 }
 
@@ -497,20 +328,13 @@ fn check_profiles(
 }
 
 fn stored(world: &impl WorldReadOnly) -> Result<Option<Certificate>, String> {
-    stored_by(world, Certificate::read)
-}
-
-fn stored_by(
-    world: &impl WorldReadOnly,
-    read: fn(&[u8]) -> Result<Certificate, String>,
-) -> Result<Option<Certificate>, String> {
     let path: StatePath = CERTIFICATE_PATH
         .parse()
         .expect("fixed Taira migration path");
     world
         .smart_contract_state()
         .get(&path)
-        .map(|raw| read(raw))
+        .map(|raw| Certificate::read(raw))
         .transpose()
 }
 
@@ -533,53 +357,6 @@ pub(crate) fn verify_restored(world: &impl WorldReadOnly, kura: &Kura) -> Result
     kura.verify_taira_runtime_source(&receipt.statement.scope.cut())
 }
 
-/// Match the receipt of a converted World with the cut that the caller authenticated itself.
-///
-/// The offline run opens the converted State at the source height, where no certified successor
-/// and no commissioned archive exist yet, so [`verify_restored`] cannot answer there. The caller
-/// must have read `cut` from the original archive and from the predecessor's own snapshot.
-/// Unlike a restored World, a converted World without a receipt is refused.
-///
-/// # Errors
-/// Refuses an absent or invalid receipt, one that was signed for another cut, and a World that
-/// has not selected the approved runtime.
-#[cfg(any(test, feature = "taira-cut"))]
-pub(crate) fn verify_source(world: &impl WorldReadOnly, cut: &SourceCut) -> Result<(), String> {
-    names_source(stored(world)?, world, cut)
-}
-
-/// [`verify_source`] for a World whose receipt nobody signed. Everything except the four
-/// signatures is checked by the same code.
-///
-/// # Errors
-/// Refuses everything that [`verify_source`] refuses, except for missing signatures.
-///
-/// TODO: delete with the feature `taira-cut` after the adoption.
-#[cfg(any(test, all(feature = "taira-cut", feature = "iroha-core-tests")))]
-pub(crate) fn verify_source_with_unsigned_receipt_for_tests(
-    world: &impl WorldReadOnly,
-    cut: &SourceCut,
-) -> Result<(), String> {
-    names_source(
-        stored_by(world, Certificate::before_signatures)?,
-        world,
-        cut,
-    )
-}
-
-/// The checks of [`verify_source`] after the receipt was read.
-#[cfg(any(test, feature = "taira-cut"))]
-fn names_source(
-    receipt: Option<Certificate>,
-    world: &impl WorldReadOnly,
-    cut: &SourceCut,
-) -> Result<(), String> {
-    let receipt = receipt.ok_or("the converted State has no Taira runtime migration receipt")?;
-    let scope = &receipt.statement.scope;
-    scope.names(cut)?;
-    scope.selects(world.runtime_selection().id().map_err(|e| e.to_string())?)
-}
-
 /// Only inspect an already authenticated World. [`verify_restored`] separately
 /// matches its signed source with the archive when a State is restored.
 pub(super) fn read(
@@ -589,22 +366,6 @@ pub(super) fn read(
     catalog: &super::ReleaseCatalog,
 ) -> Result<Option<Retained>, String> {
     stored(world)?
-        .map(|receipt| explain(&receipt.statement, world, network, height, catalog))
-        .transpose()
-}
-
-/// [`read`] for a World whose receipt nobody signed. Everything except the four signatures is
-/// checked by the same code.
-///
-/// TODO: delete with the feature `taira-cut` after the adoption.
-#[cfg(any(test, all(feature = "taira-cut", feature = "iroha-core-tests")))]
-pub(super) fn read_with_unsigned_receipt_for_tests(
-    world: &impl WorldReadOnly,
-    network: NetworkId,
-    height: u64,
-    catalog: &super::ReleaseCatalog,
-) -> Result<Option<Retained>, String> {
-    stored_by(world, Certificate::before_signatures)?
         .map(|receipt| explain(&receipt.statement, world, network, height, catalog))
         .transpose()
 }

@@ -23,7 +23,7 @@ final class I105NumericSentinelTests: XCTestCase {
         let canonical = try AccountIdVectors.load().positive("V7").id
         let address = try AccountAddress.fromCanonicalBytes(canonical)
         for discriminant in Self.discriminants {
-            let literal = try address.toI105(networkPrefix: discriminant)
+            let literal = address.toI105(networkPrefix: discriminant)
             let sentinel = "n\(discriminant)"
             XCTAssertTrue(literal.hasPrefix(sentinel))
             let first = literal[literal.index(literal.startIndex, offsetBy: sentinel.count)]
@@ -67,8 +67,8 @@ final class I105NumericSentinelTests: XCTestCase {
         )
         let account = try hex(Self.twoReadingIdHex)
         let decoded = try AccountAddress.fromI105(Self.twoReadingLiteral)
-        XCTAssertEqual(try decoded.canonicalBytes(), account)
-        XCTAssertEqual(try decoded.toI105(networkPrefix: 41), Self.twoReadingLiteral)
+        XCTAssertEqual(decoded.canonicalBytes(), account)
+        XCTAssertEqual(decoded.toI105(networkPrefix: 41), Self.twoReadingLiteral)
         let inspected = try AccountAddress.inspectI105NetworkPrefix(Self.twoReadingLiteral)
         XCTAssertEqual(inspected.chainDiscriminant, 41)
         XCTAssertEqual(inspected.sentinel, "n41")
@@ -80,7 +80,7 @@ final class I105NumericSentinelTests: XCTestCase {
             "NoritoBridge not available"
         )
         let address = try AccountAddress.fromAccount(publicKey: try vectorPublicKey("V2"), algorithm: "secp256k1")
-        let payload = String(try address.toI105(networkPrefix: 5).dropFirst(2))
+        let payload = String(address.toI105(networkPrefix: 5).dropFirst(2))
         for sentinel in ["n05", "n0", "n753", "n369", "n65536", "n123456", "x"] {
             let literal = sentinel + payload
             XCTAssertThrowsError(try AccountAddress.fromI105(literal), literal)

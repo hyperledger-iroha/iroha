@@ -921,6 +921,23 @@ mod tests {
         assert_eq!(lifecycle_implementation(&both), Some(owners.lifecycle));
         assert!(lifecycle_binding_owners(&other).is_some());
         assert_eq!(lifecycle_implementation(&other), None);
+        let polled = activate(&both, additions::APPLICATION_POLLS.module);
+        let poll_owner = lifecycle_binding_owners(&polled)
+            .unwrap()
+            .application_polls
+            .unwrap();
+        assert_eq!(lifecycle_implementation(&polled), Some(owners.lifecycle));
+        let mut crossed = polled.clone();
+        crossed
+            .bindings
+            .iter_mut()
+            .find(|b| b.implementation == poll_owner)
+            .unwrap()
+            .interface = owners.lifecycle;
+        assert_eq!(lifecycle_implementation(&crossed), None);
+        let mut missing = polled.clone();
+        missing.bindings.retain(|b| b.implementation != poll_owner);
+        assert_eq!(lifecycle_implementation(&missing), None);
         for owner in [
             owners.restricted_read.unwrap(),
             owners.citizen_referenda.unwrap(),

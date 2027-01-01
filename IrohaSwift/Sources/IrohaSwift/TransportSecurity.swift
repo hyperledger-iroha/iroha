@@ -1,5 +1,19 @@
 import Foundation
 
+/// Refuses every redirect. `URLSession` drops only `Authorization` on a redirect to another
+/// host: it forwards the other credential headers there and resends a 307 or 308 body.
+final class ToriiRejectRedirectTaskDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    static let shared = ToriiRejectRedirectTaskDelegate()
+
+    func urlSession(_ session: URLSession,
+                    task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
 enum IrohaTransportSecurity {
     private static let credentialHeaders: Set<String> = [
         "authorization",
@@ -10,7 +24,13 @@ enum IrohaTransportSecurity {
         "x-iroha-signature",
         "x-iroha-timestamp-ms",
         "x-iroha-nonce",
-        "x-iroha-public-key"
+        "x-iroha-public-key",
+        "x-iroha-witness",
+        "x-iroha-onboarding-token",
+        "x-iroha-operator-public-key",
+        "x-iroha-operator-timestamp-ms",
+        "x-iroha-operator-nonce",
+        "x-iroha-operator-signature"
     ]
     private static let sensitiveBodyFields: [String] = [
         "\"private_key\"",

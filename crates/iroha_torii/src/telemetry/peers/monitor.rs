@@ -1799,12 +1799,11 @@ mod tests {
             None,
             &shutdown,
         );
-        let (held, config) =
-            tokio::time::timeout(PEER_REQUEST_TIMEOUT * 4 + Duration::from_secs(10), async {
-                tokio::join!(silent_peer, fetch)
-            })
-            .await
-            .expect("a silent peer must not park the configuration poll");
+        let (held, config) = tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
+            tokio::join!(silent_peer, fetch)
+        })
+        .await
+        .expect("a silent peer must not park the configuration poll");
         assert_eq!(held.len(), 2);
         assert!(
             config.is_none(),

@@ -983,61 +983,6 @@ Original Taira replay needs its commissioned history and foundation
 checkpoint. A missing archive or an unreadable snapshot cannot establish
 incompatibility. The command leaves the services running in those cases.
 
-### Offline handoff for the original network
-
-Continuing the original ledger across the [account ID cutover](../../status.md#deployment-state)
-requires a governed transition. [Check the archived decisions](stock_replay.md#check-the-original-taira-archive)
-and verify the [handoff](sumeragi_pq_archive.md#offline-monetary-migration-check)
-separately. These checks cannot issue signatures, change services or authorize
-the first two current-format decisions.
-
-Run `python3 scripts/taira_update.py handoff --help` to list the offline commands.
-Use absolute paths and the same independently pinned native verifier throughout.
-Copy a hard-linked Cargo binary into a private directory as a regular single-link
-file and verify its approved digest. Each command takes `--verifier`,
-`--verifier-sha256`, `--archive`, `--height`, `--block`, `--result` and
-`--receipts`. Use the phase's `--help` for the additional inputs.
-
-The validators sign choices before the run and facts after it. "The run" is the one
-execution of `taira-cut-run` that makes the first two new blocks, A+1 and A+2. The table
-gives the order. `handoff` covers only the steps with a phase in the second column. For all
-other steps use the commands in [Certify the native transition](sumeragi_pq_archive.md#certify-the-native-transition).
-
-| Step | `handoff` phase | Result |
-| --- | --- | --- |
-| 1. Reproduce the source inventory | `stage` | `$LOCAL/target-history.norito` |
-| 2. Reconstruct the NPoS schedule before A+1 | `consensus` | `$LOCAL/pre-execution-npos.norito` |
-| 3. Operation 1, the one-time runtime | none | `runtime-certificate.norito` |
-| 4. Operation 3, the consent of contract authors | none | `author-release-consents.norito` |
-| 5. Convert the State at A | none | `source.snapshot`, `converted.snapshot`, `source.world` |
-| 6. Operation 2, all choices about the change | none | `authorization.norito`, `release.norito` |
-| 7. The run | none | `run-facts.norito`, `target.snapshot`, `target.world`, `target.context` |
-| 8. Operation 4, the facts of the run | `prepare`, `assemble`, `verify` | `taira-migration-certificate.norito` |
-
-1. Before the choices, run `stage` and `consensus` on each validator with fresh output paths
-   under its own private `$LOCAL`, with the file names in the table. Preserve the original
-   foundation at 5,527. Every later command compares both files with the archive.
-2. After the run, `commission-facts` writes the request that the four validators sign, and
-   `taira-migration-evidence.norito`. Pass this file as `--evidence` and its independently
-   compared SHA-256 as `--evidence-sha256`.
-3. Run `prepare` independently on each validator, with the hash and result of A+1 and of A+2
-   from its own run. Pass `--target-history "$LOCAL/target-history.norito"`. The verifier
-   takes every other input from the folder of that file: the signed choices, the facts of
-   the run, both States at A and the State at A+1. It refuses to write a statement without
-   the signed choices or without the facts, but it says so only after it has read the
-   archive and both States at A. The output must equal `migration-request.bin`, byte for
-   byte.
-4. Once the authorized signing process has produced four signatures over
-   identical statements, pass them to `assemble` in the source finalizing committee's order.
-5. Run `verify` on each validator against its own originals. Retain the local results.
-   `handoff` does not write the boundary file `taira-encoding.norito`. The command
-   `boundary` in [Certify the migration](sumeragi_pq_archive.md#certify-the-migration) does.
-
-`prepare`, `assemble` and `verify` belong to operation 4. They need the
-`taira-verify-history` of the release package, because another build does not check the
-offline money against the signed choices and refuses them. Take the value for
-`--verifier-sha256` from the signed release descriptor.
-
 ### Lower-level updater and recovery
 
 Set `APPROVED_SIGNER_FINGERPRINT` to the independently approved key fingerprint

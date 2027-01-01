@@ -1228,7 +1228,13 @@ impl Root {
             .map(actual::GenesisSigningContext::new)
     }
     fn parse_with_files(self, files: &ConfigFiles<'_>) -> Result<actual::Root, ParseError> {
-        self.parse_with_genesis(files, Genesis::parse_with_file_source)
+        let root = self.parse_with_genesis(files, Genesis::parse_with_file_source)?;
+        // Only a runtime configuration names its network, so this rule is checked here.
+        root.snapshot
+            .upgrade_checkpoint
+            .checkpoint_for(&NetworkId::from_genesis_hash(root.genesis.expected_hash))
+            .map_err(|message| Report::new(ParseError::InvalidSnapshotConfig).attach(message))?;
+        Ok(root)
     }
     fn parse_with_genesis<G>(
         self,
@@ -8363,7 +8369,7 @@ impl Confidential {
 }
 /// Norito streaming control-plane configuration.
 /// User-level configuration container for `Streaming`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Streaming {
     /// Hex-encoded Kyber public key used to encapsulate session material for viewers.
     pub kyber_public_key: Option<WithOrigin<String>>,
@@ -8385,6 +8391,26 @@ pub struct Streaming {
     pub sync: Option<WithOrigin<StreamingSync>>,
     /// Optional codec overrides (CABAC gating, trellis scopes, rANS tables).
     pub codec: Option<WithOrigin<StreamingCodec>>,
+}
+impl core::fmt::Debug for Streaming {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("Streaming")
+            .field("kyber_public_key", &self.kyber_public_key)
+            .field(
+                "kyber_secret_key",
+                &RedactedConfigSecret::present(self.kyber_secret_key.is_some()),
+            )
+            .field("kyber_suite", &self.kyber_suite)
+            .field("identity_public_key", &self.identity_public_key)
+            .field("identity_private_key", &self.identity_private_key)
+            .field("identity_private_key_file", &self.identity_private_key_file)
+            .field("session_store_dir", &self.session_store_dir)
+            .field("feature_bits", &self.feature_bits)
+            .field("sync", &self.sync)
+            .field("codec", &self.codec)
+            .finish()
+    }
 }
 impl ReadConfigTrait for Streaming {
     fn read(reader: &mut ConfigReader) -> FinalWrap<Self>
@@ -11911,6 +11937,26 @@ fn telemetry_integrity_debug_redacts_signing_key() {
 }
 #[cfg(test)]
 #[test]
+fn streaming_debug_redacts_the_kyber_secret_key() {
+    let secret = "5a".repeat(32);
+    let config = Streaming {
+        kyber_public_key: None,
+        kyber_secret_key: Some(WithOrigin::inline(secret.clone())),
+        kyber_suite: None,
+        identity_public_key: None,
+        identity_private_key: None,
+        identity_private_key_file: None,
+        session_store_dir: WithOrigin::inline(PathBuf::from("streaming")),
+        feature_bits: WithOrigin::inline(0),
+        sync: None,
+        codec: None,
+    };
+    let debug = format!("{config:?}");
+    assert!(!debug.contains(&secret));
+    assert!(debug.contains("[REDACTED; 1 configured]"));
+}
+#[cfg(test)]
+#[test]
 fn telemetry_signing_key_rejects_wrong_length() {
     let err = parse_telemetry_signing_key("deadbeef").expect_err("reject short key");
     assert!(err.contains("must be 32 bytes"));
@@ -12082,12 +12128,13 @@ pub struct Snapshot {
     #[config(nested)]
     pub upgrade_checkpoint: SnapshotUpgradeCheckpoint,
 }
-/// Last block a running network's predecessor release executed before the network adopted the
-/// live-upgrade foundation there (`specs/live_runtime_upgrades.md` §13).
+/// Last block the original Taira network's predecessor release executed before the network
+/// adopted the live-upgrade foundation there (`specs/live_runtime_upgrades.md` §13). No other
+/// network has one.
 ///
 /// Blocks at or below the checkpoint are the predecessor's history: this release never
-/// re-executes or replays them, and restores a snapshot of its own above the checkpoint. The
-/// node refuses to start when the block it stores at `height` has another hash.
+/// re-executes or replays them, and it restores only a snapshot above them. Startup refuses
+/// any mismatch between the stored block at `height` and this hash.
 #[derive(Debug, Clone, Default, ReadConfig)]
 pub struct SnapshotUpgradeCheckpoint {
     /// Height of the last block the predecessor release executed.
@@ -12130,6 +12177,28 @@ impl SnapshotUpgradeCheckpoint {
             height,
             block_hash: bytes,
         }))
+    }
+    /// The configured checkpoint of `network`.
+    ///
+    /// Only the original Taira network adopted the foundation over a predecessor's history.
+    /// Every other network starts from its own genesis and has no checkpoint.
+    ///
+    /// # Errors
+    /// [`Self::checkpoint`] fails, or another network configures a checkpoint.
+    pub fn checkpoint_for(
+        &self,
+        network: &NetworkId,
+    ) -> core::result::Result<Option<UpgradeCheckpoint>, String> {
+        let checkpoint = self.checkpoint()?;
+        if checkpoint.is_some()
+            && *network.as_bytes() != iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1
+        {
+            return Err(
+                "snapshot.upgrade_checkpoint must be absent: only the original Taira network has one"
+                    .to_owned(),
+            );
+        }
+        Ok(checkpoint)
     }
 }
 #[cfg(test)]
@@ -13549,7 +13618,7 @@ pub struct Torii {
     /// Maximum proof request payload size (bytes).
     #[config(default = "defaults::torii::PROOF_MAX_BODY_BYTES")]
     pub proof_max_body_bytes: Bytes,
-    /// Maximum proof-bearing request bodies buffered concurrently before handler admission.
+    /// Maximum authenticated proof-bearing requests in work at once.
     #[config(default = "defaults::torii::PROOF_BODY_MAX_INFLIGHT")]
     pub proof_body_max_inflight: NonZeroUsize,
     /// Absolute deadline for reading one admitted proof-bearing request body (milliseconds).
@@ -19148,7 +19217,7 @@ pub struct IsoCurrencyMinorUnit {
 /// User-level bounds of Torii's isolated anonymous-ballot ingress.
 #[derive(Debug, ReadConfig, Clone, Copy)]
 pub struct AnonymousBallotIngress {
-    /// Maximum number of concurrent ingress jobs (body read, decode, admission, proof).
+    /// Maximum number of concurrent ingress jobs (decode, admission, proof).
     #[config(default = "defaults::torii::ANONYMOUS_BALLOT_INGRESS_MAX_CONCURRENT_COMPUTE_JOBS")]
     pub max_concurrent_compute_jobs: NonZeroUsize,
     /// Largest accepted submission body in bytes; at most one canonical envelope frame.

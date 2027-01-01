@@ -29,7 +29,7 @@ pub struct Subscriptions<'a> {
     client: &'a Client,
 }
 
-/// Unsigned subscription drafts authorized by one immutable account context.
+/// Signed subscription reads and unsigned drafts under one immutable account context.
 #[derive(Clone, Copy, Debug)]
 pub struct AccountSubscriptions<'a> {
     account: &'a AccountClient,
@@ -44,7 +44,7 @@ impl Client {
 }
 
 impl AccountClient {
-    /// Access unsigned subscription preparation under this account's authority.
+    /// Access signed subscription reads and unsigned preparation under this account's authority.
     #[must_use]
     pub const fn subscriptions(&self) -> AccountSubscriptions<'_> {
         AccountSubscriptions { account: self }
@@ -117,31 +117,65 @@ fn subscription_url(
     Ok(url)
 }
 
+async fn read_subscription(
+    client: &Client,
+    sign: bool,
+    subscription_id: &NftId,
+) -> Result<SubscriptionGetResponse> {
+    const OP: &str = "subscriptions.get";
+    let url = subscription_url(client, OP, subscription_id, None)?;
+    let builder = if sign {
+        client
+            .account_signed_request(HttpMethod::GET, url, Vec::new())
+            .map_err(|error| Error::RequestSigning {
+                operation: OP,
+                details: error.to_string(),
+            })?
+    } else {
+        client.request_without_canonical_account_auth(HttpMethod::GET, url)
+    };
+    let response: SubscriptionGetResponse = dispatch(client, OP, builder).await?;
+    validation::require(
+        response.subscription_id == *subscription_id,
+        OP,
+        "subscription_id",
+    )?;
+    Ok(response)
+}
+
 impl Subscriptions<'_> {
-    /// Read exactly one subscription NFT.
+    /// Read exactly one subscription NFT as a public, unsigned request.
+    ///
+    /// Public reads see public data spaces only: a subscription in a restricted data space
+    /// is answered as if it did not exist. [`AccountSubscriptions::get`] signs the request
+    /// to widen visibility.
     ///
     /// # Errors
     /// Returns structured request, transport, timeout, HTTP, decoding or identity failures.
     pub async fn get(&self, subscription_id: &NftId) -> Result<SubscriptionGetResponse> {
-        const OP: &str = "subscriptions.get";
-        let url = subscription_url(self.client, OP, subscription_id, None)?;
-        let response: SubscriptionGetResponse = dispatch(
-            self.client,
-            OP,
-            self.client
-                .request_without_canonical_account_auth(HttpMethod::GET, url),
-        )
-        .await?;
-        validation::require(
-            response.subscription_id == *subscription_id,
-            OP,
-            "subscription_id",
-        )?;
-        Ok(response)
+        read_subscription(self.client, false, subscription_id).await
     }
 }
 
 impl AccountSubscriptions<'_> {
+    /// Read exactly one subscription NFT with this account's canonical request signature.
+    ///
+    /// The signature only widens visibility into restricted data spaces the account may
+    /// read. As with [`AccountClient::list_page`], a multisignature member context cannot
+    /// produce the account's direct signature, so its reads are public and unsigned.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Subscriptions::get`], and [`Error::RequestSigning`] when the
+    /// canonical request signature cannot be produced.
+    pub async fn get(&self, subscription_id: &NftId) -> Result<SubscriptionGetResponse> {
+        read_subscription(
+            self.account.client(),
+            self.account.signs_reads(),
+            subscription_id,
+        )
+        .await
+    }
+
     async fn post<T: JsonSerialize + Sync, R: JsonDeserialize>(
         &self,
         operation: &'static str,

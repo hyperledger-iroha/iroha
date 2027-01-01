@@ -79,8 +79,8 @@ def test_check_passes(gate, reducer_mir, monkeypatch):
     # A template authored at another view would be proposed.
     (AUTHORED, "_48 = Ne(move _49, move _50)", "_48 = Eq(move _49, move _50)", "(i.originView == i.view)"),
     # The own proposal would replace a held proposal.
-    (SEND, "_144 = std::option::Option::<machine::Held>::is_none(move _145)",
-     "_144 = std::option::Option::<machine::Held>::is_some(move _145)", "if Option.isSome i.held then"),
+    (SEND, "_144 = std::option::Option::<Held>::is_none(move _145)",
+     "_144 = std::option::Option::<Held>::is_some(move _145)", "if Option.isSome i.held then"),
     # A record of another view would be re-sent.
     (RESEND_MATCH, "_3 = Eq(move _4, move _5)", "_3 = Ne(move _4, move _5)", "(r.view != i.view)"),
 ])

@@ -2718,11 +2718,16 @@ struct AppState {
     /// One complete peer-originated proxy request. A local quorum collector must
     /// not occupy the only slot needed to answer another peer's collector.
     torii_proxy_receiver_memory_inflight: Arc<tokio::sync::Semaphore>,
-    /// Limits concurrent signed-query body reads independently of fanout work.
+    /// Credit for peer-originated proxy bodies in transit, which must not hold that slot.
+    torii_proxy_receiver_body_inflight: ByteWeightedMemoryPool,
+    /// Limits concurrent signed-query decoding independently of fanout work.
     query_ingress_inflight: Arc<tokio::sync::Semaphore>,
     /// Byte-weighted capacity shared by complete fanout and ordinary-query work.
     query_fanout_inflight: ByteWeightedMemoryPool,
-    /// Independent credit for exact routed-read bodies retained while execution owners grow.
+    /// What each client address holds of `query_fanout_inflight` in responses it has not read.
+    query_delivery_shares: shares::Shares,
+    /// Credit for request bodies from their first byte until execution releases them, charged
+    /// for the bytes that arrived and independent of execution owners.
     app_routed_read_body_inflight: ByteWeightedMemoryPool,
     /// App-local authenticated history nodes, retained independently of request leases.
     sccp_history:
@@ -3778,7 +3783,7 @@ fn reconcile_iso_bridge_transactions(
                 BackgroundHistoryRefusal::Budget => {
                     iroha_logger::error!(
                         ?error,
-                        message_id = %request.message_id,
+                        message = %request.key,
                         "ISO native payment needs a history read this node's budget cannot serve; it stays unresolved"
                     );
                 }
@@ -4480,11 +4485,12 @@ impl AppState {
         Some(snapshot)
     }
     #[cfg(feature = "app_api")]
-    fn provider_supports_chunk_range(&self, provider_id: &[u8; 32]) -> Option<bool> {
+    async fn provider_supports_chunk_range(&self, provider_id: &[u8; 32]) -> Option<bool> {
         self.provider_supports_capability(provider_id, CapabilityType::ChunkRangeFetch)
+            .await
     }
     #[cfg(feature = "app_api")]
-    fn provider_supports_capability(
+    async fn provider_supports_capability(
         &self,
         provider_id: &[u8; 32],
         capability: CapabilityType,
@@ -4495,7 +4501,8 @@ impl AppState {
             return Some(*override_entry);
         }
         let cache = self.sorafs_cache.as_ref()?;
-        let guard = cache.try_read().ok()?;
+        // `None` refuses the request, so wait for a writer: it says nothing about the provider.
+        let guard = cache.read().await;
         let record = guard.record_by_provider(provider_id)?;
         let supported = record.known_capabilities().contains(&capability);
         Some(supported)
@@ -4702,6 +4709,41 @@ fn normalize_remote_addr(
     req.headers_mut().insert(header, client.literal.clone());
     Ok(Some(client))
 }
+/// One client address may hold this part of the query memory in responses it has not read.
+const QUERY_DELIVERY_SHARE_DIVISOR: u64 = 2;
+fn query_delivery_shares(pool: &ByteWeightedMemoryPool) -> shares::Shares {
+    shares::Shares::new(pool.capacity_bytes() / QUERY_DELIVERY_SHARE_DIVISOR)
+}
+/// Charge query memory in a response to the client that reads it.
+///
+/// A response keeps its complete query memory until its last byte has left. Without a share, one
+/// client that opens a few reads and does not read the responses keeps the whole pool, and every
+/// other read and query is refused.
+async fn charge_query_delivery(
+    State(app): State<SharedAppState>,
+    req: axum::http::Request<Body>,
+    next: Next,
+) -> Response {
+    let client = shares::client_key(limits::effective_remote_ip(req.headers(), None));
+    let response = next.run(req).await;
+    let extensions = response.extensions();
+    let admitted = extensions
+        .get::<QueryFanoutMemoryReservation>()
+        .is_none_or(|memory| memory.charge_reader(&app, &client))
+        && extensions
+            .get::<UnreadQueryMemory>()
+            .is_none_or(|memory| memory.charge_reader(&app, &client));
+    if admitted {
+        response
+    } else {
+        drop(response);
+        torii_proxy_error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "query_capacity_exceeded",
+            "this client has too many query responses that it has not read",
+        )
+    }
+}
 const REQUEST_ID_HEADER: &str = "x-request-id";
 const MAX_REQUEST_ID_LENGTH: usize = 128;
 #[derive(Clone, Debug)]
@@ -4780,16 +4822,18 @@ async fn enforce_preauth(
             return Ok(response);
         }
     };
+    let remote_ip = client.as_ref().map(|client| client.ip);
+    // The same address pays for the free verification work of what the request submits.
+    let serve = |req| ordinary_transaction_ingress::submitted_by(remote_ip, next.run(req));
     // MCP subrequests are in-process work admitted by the outer connection's
     // pre-auth guard. Counting them again lets one valid tool batch exhaust and
     // ban its own client/NAT address. This extension cannot cross an HTTP
     // listener boundary, so external callers cannot forge the bypass.
     if req.extensions().get::<mcp::InternalMcpDispatch>().is_some() {
-        return Ok(next.run(req).await);
+        return Ok(serve(req).await);
     }
     let scheme = ConnScheme::from_request(&req);
     let opens_stream = request_opens_stream(&req);
-    let remote_ip = client.as_ref().map(|client| client.ip);
     match app.acquire_preauth(client, scheme, opens_stream).await {
         Ok(guard) => {
             if matches!(scheme, ConnScheme::Ws) && !request_has_canonical_websocket_handshake(&req)
@@ -4815,12 +4859,12 @@ async fn enforce_preauth(
             // Only a matched WebSocket handler can move its permit into an
             // upgrade task. HTTP and SSE bodies can own it directly.
             if scheme != ConnScheme::Ws {
-                let response = next.run(req).await;
+                let response = serve(req).await;
                 return Ok(hold_preauth_guard_in_response_body(response, guard));
             }
             let handoff = PreAuthGuardHandoff::new(guard);
             req.extensions_mut().insert(handoff.clone());
-            let response = next.run(req).await;
+            let response = serve(req).await;
             Ok(match handoff.take() {
                 Some(guard) => hold_preauth_guard_in_response_body(response, guard),
                 None => response,
@@ -8128,21 +8172,34 @@ async fn check_proof_access(
     if limits::allow_cost_conditionally(&app.proof_rate_limiter, &key, cost, enforce_rate).await {
         return Ok(());
     }
+    Err(proof_rate_limited(app, hint, std::time::Duration::ZERO))
+}
+/// Record and describe the refusal of a proof request whose caller has used up its rate. The
+/// caller is told to wait for the configured time, or for `refill` if that is longer.
+fn proof_rate_limited(app: &AppState, hint: &'static str, refill: std::time::Duration) -> Error {
     app.telemetry
         .with_metrics(|tel| tel.inc_torii_proof_throttle(hint));
     app.telemetry.with_metrics(|tel| {
         tel.observe_torii_proof_request(hint, "rate_limited", 0, std::time::Duration::from_secs(0))
     });
-    let retry_after_secs = app.proof_limits.retry_after.as_secs().max(1);
+    let refill_secs = refill
+        .as_secs()
+        .saturating_add(u64::from(refill.subsec_nanos() > 0));
+    let retry_after_secs = app
+        .proof_limits
+        .retry_after
+        .as_secs()
+        .max(refill_secs)
+        .max(1);
     iroha_logger::warn!(
         %hint,
         %retry_after_secs,
         "proof endpoint throttled request"
     );
-    Err(Error::ProofRateLimited {
+    Error::ProofRateLimited {
         endpoint: hint,
         retry_after_secs,
-    })
+    }
 }
 // The proof API rate configuration is expressed in requests per minute with a
 // request burst. Body bytes are bounded separately by `max_body_bytes`.
@@ -8343,6 +8400,32 @@ impl UnverifiedBody {
     fn into_reserved(self) -> Bytes {
         drop(self.reservation);
         self.bytes
+    }
+    /// Take the body with its reservation, which ends when the last reader drops the bytes.
+    #[cfg(feature = "app_api")]
+    fn into_retained(self) -> Bytes {
+        match self.reservation {
+            Some(reservation) if !self.bytes.is_empty() => {
+                Bytes::from_owner(RetainedUnverifiedBody {
+                    bytes: self.bytes,
+                    _reservation: reservation,
+                })
+            }
+            _ => self.bytes,
+        }
+    }
+}
+/// The owner of a body that is still charged as unverified.
+#[cfg(feature = "app_api")]
+struct RetainedUnverifiedBody {
+    bytes: Bytes,
+    // Declared last: the bytes are freed before their credit returns.
+    _reservation: UnverifiedBodyReservation,
+}
+#[cfg(feature = "app_api")]
+impl AsRef<[u8]> for RetainedUnverifiedBody {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
     }
 }
 /// Why an unverified body has no complete contents.
@@ -10334,6 +10417,7 @@ async fn handler_contracts_rollups_swaps_fills_get(
         app.telemetry.clone(),
     )
     .await
+    .inspect_err(|error| routing::resume_event_index(&app, error))
     .map(IntoResponse::into_response)
 }
 #[cfg(feature = "app_api")]
@@ -10380,6 +10464,7 @@ async fn handler_contracts_rollups_swaps_candles_get(
         app.telemetry.clone(),
     )
     .await
+    .inspect_err(|error| routing::resume_event_index(&app, error))
     .map(IntoResponse::into_response)
 }
 #[cfg(feature = "app_api")]
@@ -10426,6 +10511,7 @@ async fn handler_contracts_rollups_uranai_markets_history_get(
         app.telemetry.clone(),
     )
     .await
+    .inspect_err(|error| routing::resume_event_index(&app, error))
     .map(IntoResponse::into_response)
 }
 #[cfg(feature = "app_api")]
@@ -10472,6 +10558,7 @@ async fn handler_contracts_rollups_trader_activity_get(
         app.telemetry.clone(),
     )
     .await
+    .inspect_err(|error| routing::resume_event_index(&app, error))
     .map(IntoResponse::into_response)
 }
 #[cfg(feature = "app_api")]
@@ -10517,6 +10604,7 @@ async fn handler_contracts_rollups_trader_account_get(
         app.telemetry.clone(),
     )
     .await
+    .inspect_err(|error| routing::resume_event_index(&app, error))
     .map(IntoResponse::into_response)
 }
 #[cfg(feature = "app_api")]
@@ -11352,11 +11440,15 @@ async fn handler_space_directory_manifest_revoke(
 #[axum::debug_handler]
 async fn handler_repo_agreements(
     State(app): State<SharedAppState>,
+    method: axum::http::Method,
     uri: axum::http::Uri,
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
 ) -> Result<Response, Error> {
     let remote_ip = remote.ip();
+    let caller =
+        torii_one_shot_caller_from_headers(&app, &headers, &method, &uri, "v1/repo/agreements")
+            .await?;
     if !limits::is_allowed_by_cidr(&headers, Some(remote_ip), &app.api_rate_limit_bypass_nets) {
         let enforce =
             app.fee_policy.is_enabled() || app.queue.active_len() >= app.high_load_tx_threshold;
@@ -11370,10 +11462,11 @@ async fn handler_repo_agreements(
         .await?;
     }
     let query = list_query_from_query_string(uri.query())?;
-    execute_direct_collection_read(
+    execute_scoped_direct_collection_read(
         &app,
         routing::collection_sources::CollectionTarget::RepoAgreements,
         query,
+        torii_repo_agreement_read_visibility(app.as_ref(), caller.caller()),
     )
     .await
 }
@@ -11381,6 +11474,7 @@ async fn handler_repo_agreements(
 #[axum::debug_handler]
 async fn handler_repo_agreements_query(
     State(app): State<SharedAppState>,
+    Extension(verified): Extension<crate::app_auth::VerifiedCanonicalRequest>,
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     crate::JsonOnly(body): crate::JsonOnly<norito::json::Value>,
@@ -11399,10 +11493,11 @@ async fn handler_repo_agreements_query(
         .await?;
     }
     let query = list_query_from_json(body)?;
-    execute_direct_collection_read(
+    execute_scoped_direct_collection_read(
         &app,
         routing::collection_sources::CollectionTarget::RepoAgreements,
         query,
+        torii_repo_agreement_read_visibility(app.as_ref(), Some(&verified.account)),
     )
     .await
 }
@@ -12830,20 +12925,30 @@ async fn handler_asset_holders_query(
 #[cfg(feature = "app_api")]
 async fn handler_confidential_asset_transitions(
     State(app): State<SharedAppState>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     AxPath(def_id): AxPath<String>,
 ) -> Result<impl IntoResponse, Error> {
     let remote_ip = remote.ip();
-    if limits::is_allowed_by_cidr(&headers, Some(remote_ip), &app.api_rate_limit_bypass_nets) {
-        return routing::handle_v1_confidential_asset_transitions(
-            app.state.clone(),
-            AxPath(def_id.clone()),
-        )
-        .await;
+    let caller = torii_one_shot_caller_from_headers(
+        &app,
+        &headers,
+        &method,
+        &uri,
+        "v1/confidential/assets/{definition_id}/transitions",
+    )
+    .await?;
+    if !limits::is_allowed_by_cidr(&headers, Some(remote_ip), &app.api_rate_limit_bypass_nets) {
+        check_access(&app, &headers, Some(remote_ip), &def_id).await?;
     }
-    check_access(&app, &headers, Some(remote_ip), &def_id).await?;
-    routing::handle_v1_confidential_asset_transitions(app.state.clone(), AxPath(def_id)).await
+    routing::handle_v1_confidential_asset_transitions(
+        app.state.clone(),
+        caller.dataspace_visibility(app.as_ref()),
+        AxPath(def_id),
+    )
+    .await
 }
 #[cfg(feature = "app_api")]
 async fn handler_domains_list(
@@ -13043,10 +13148,14 @@ async fn handler_subscription_plans_create(
 #[cfg(feature = "app_api")]
 async fn handler_subscriptions_list(
     State(app): State<SharedAppState>,
+    method: axum::http::Method,
     uri: axum::http::Uri,
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
 ) -> Result<Response, Error> {
+    let caller =
+        torii_one_shot_caller_from_headers(&app, &headers, &method, &uri, "v1/subscriptions")
+            .await?;
     if !limits::is_allowed_by_cidr(&headers, Some(remote.ip()), &app.api_rate_limit_bypass_nets) {
         let enforce =
             app.fee_policy.is_enabled() || app.queue.active_len() >= app.high_load_tx_threshold;
@@ -13059,10 +13168,11 @@ async fn handler_subscriptions_list(
         )
         .await?;
     }
-    execute_direct_collection_read(
+    execute_scoped_direct_collection_read(
         &app,
         routing::collection_sources::CollectionTarget::Subscriptions,
         list_query_from_query_string(uri.query())?,
+        caller.dataspace_visibility(app.as_ref()),
     )
     .await
 }
@@ -13070,6 +13180,7 @@ async fn handler_subscriptions_list(
 #[cfg(feature = "app_api")]
 async fn handler_subscriptions_query(
     State(app): State<SharedAppState>,
+    Extension(caller): Extension<ToriiAccountReadVisibility>,
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     crate::JsonOnly(body): crate::JsonOnly<norito::json::Value>,
@@ -13084,10 +13195,11 @@ async fn handler_subscriptions_query(
         )
         .await?;
     }
-    execute_direct_collection_read(
+    execute_scoped_direct_collection_read(
         &app,
         routing::collection_sources::CollectionTarget::Subscriptions,
         list_query_from_json(body)?,
+        caller.dataspace_visibility(app.as_ref()),
     )
     .await
 }
@@ -13123,25 +13235,39 @@ async fn handler_subscriptions_create(
 async fn handler_subscription_get(
     State(app): State<SharedAppState>,
     headers: axum::http::HeaderMap,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     AxPath(subscription_raw): AxPath<String>,
 ) -> Result<impl IntoResponse, Error> {
     let remote_ip = remote.ip();
-    let subscription_id = parse_nft_id(&subscription_raw)?;
-    if limits::is_allowed_by_cidr(&headers, Some(remote_ip), &app.api_rate_limit_bypass_nets) {
-        return routing::handle_v1_subscription_get(app.state.clone(), subscription_id).await;
-    }
-    let enforce =
-        app.fee_policy.is_enabled() || app.queue.active_len() >= app.high_load_tx_threshold;
-    check_access_enforced(
+    let caller = torii_one_shot_caller_from_headers(
         &app,
         &headers,
-        Some(remote_ip),
+        &method,
+        &uri,
         "v1/subscriptions/{subscription_id}",
-        enforce,
     )
     .await?;
-    routing::handle_v1_subscription_get(app.state.clone(), subscription_id).await
+    let subscription_id = parse_nft_id(&subscription_raw)?;
+    if !limits::is_allowed_by_cidr(&headers, Some(remote_ip), &app.api_rate_limit_bypass_nets) {
+        let enforce =
+            app.fee_policy.is_enabled() || app.queue.active_len() >= app.high_load_tx_threshold;
+        check_access_enforced(
+            &app,
+            &headers,
+            Some(remote_ip),
+            "v1/subscriptions/{subscription_id}",
+            enforce,
+        )
+        .await?;
+    }
+    routing::handle_v1_subscription_get(
+        app.state.clone(),
+        caller.dataspace_visibility(app.as_ref()),
+        subscription_id,
+    )
+    .await
 }
 macro_rules! subscription_action_handlers {
     ($(($handler:ident, $routing_handler:ident, $access_context:literal)),+ $(,)?) => {
@@ -13440,7 +13566,7 @@ fn torii_proxy_peer_is_registered(
         .chain(topologies.into_iter().flatten())
         .any(|listed| listed == peer_id)
 }
-#[cfg(feature = "connect")]
+#[cfg(any(feature = "connect", feature = "app_api"))]
 fn torii_proxy_authenticated_peer_is_trusted(app: &AppState, peer_id: &PeerId) -> bool {
     app.local_peer_id.as_ref() == Some(peer_id)
         || torii_proxy_peer_is_registered(
@@ -13533,25 +13659,40 @@ async fn handler_nft_offer_capabilities(
     .await?;
     Ok(nft_market::capabilities(&app))
 }
-/// Bounded public discovery of native NFT sale offers.
+/// Bounded discovery of the native NFT sale offers this reader may see.
 async fn handler_nft_offer_list(
     State(app): State<SharedAppState>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     NoritoQuery(params): NoritoQuery<nft_market::NftOfferListParams>,
 ) -> Result<Response, Error> {
+    let caller =
+        torii_one_shot_caller_from_headers(&app, &headers, &method, &uri, "v1/nft-offers").await?;
     check_access(&app, &headers, Some(remote.ip()), "v1/nft-offers").await?;
-    Ok(nft_market::list(&app, &(params)))
+    // Passing over hidden offers can read many keys, so the scan owns a query worker.
+    let admission = acquire_query_admission(app.as_ref(), false).await?;
+    let visibility = caller.dataspace_visibility(app.as_ref());
+    routing::run_admitted_blocking(admission, "NFT offer worker failed", move || {
+        nft_market::list(&app, &params, &visibility)
+    })
+    .await
 }
 /// Exact immutable seller terms and retained terminal decision.
 async fn handler_nft_offer_get(
     State(app): State<SharedAppState>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<Response, Error> {
+    let caller =
+        torii_one_shot_caller_from_headers(&app, &headers, &method, &uri, "v1/nft-offers/by-id")
+            .await?;
     check_access(&app, &headers, Some(remote.ip()), "v1/nft-offers/by-id").await?;
-    nft_market::get(&app, &id)
+    nft_market::get(&app, &id, &caller.dataspace_visibility(app.as_ref()))
 }
 /// Public native game session profile and proof qualification.
 async fn handler_game_capabilities(
@@ -14402,13 +14543,14 @@ async fn handler_zk_verify_batch(
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     body: axum::body::Bytes,
 ) -> Result<Response, Error> {
+    const HINT: &str = "v1/zk/verify-batch";
     let remote_ip = remote.ip();
-    enforce_proof_body_limit(&app, body.len(), "v1/zk/verify-batch")?;
+    enforce_proof_body_limit(&app, body.len(), HINT)?;
     check_proof_access(
         &app,
         &headers,
         Some(remote_ip),
-        "v1/zk/verify-batch",
+        HINT,
         PROOF_REQUEST_RATE_COST,
         true,
     )
@@ -14430,7 +14572,19 @@ async fn handler_zk_verify_batch(
         enforce_transcript_label_ascii: diagnostic.enforce_transcript_label_ascii,
     };
     let admission = acquire_query_admission(app.as_ref(), true).await?;
-    routing::handle_v1_zk_verify_batch_admitted(format, body, limits, admission).await
+    // The number of proofs and their sizes are known only once the worker has decoded them.
+    let key = rate_limit_key(
+        &headers,
+        Some(remote_ip),
+        HINT,
+        app.authenticated_api_token_principal(&headers),
+    );
+    let charge = move |cost: u64| {
+        app.proof_rate_limiter
+            .pay_rest_of_cost_capped_to_burst(&key, cost, PROOF_REQUEST_RATE_COST)
+            .map_err(|refill| proof_rate_limited(&app, HINT, refill))
+    };
+    routing::handle_v1_zk_verify_batch_admitted(format, body, limits, charge, admission).await
 }
 #[cfg(test)]
 mod exact_proof_circuit_id_tests {
@@ -15433,15 +15587,21 @@ fn resolve_torii_route_for_dataspace_id(
     app: &AppState,
     dataspace_id: iroha_model_base::topology::DataSpaceId,
 ) -> Result<RoutingDecision, queue::RoutingResolveError> {
-    let state_view = app.state.view();
+    resolve_torii_route_for_dataspace_id_in(&app.state.view(), dataspace_id, |lane_id| {
+        torii_lane_active_for_routing(app, lane_id)
+    })
+}
+fn resolve_torii_route_for_dataspace_id_in(
+    state_view: &iroha_core::state::StateView<'_>,
+    dataspace_id: DataSpaceId,
+    lane_active: impl Fn(LaneId) -> bool,
+) -> Result<RoutingDecision, queue::RoutingResolveError> {
     let nexus = state_view.nexus();
     let lane_id = nexus
         .lane_catalog
         .lanes()
         .iter()
-        .filter(|lane| {
-            lane.dataspace_id == dataspace_id && torii_lane_active_for_routing(app, lane.id)
-        })
+        .filter(|lane| lane.dataspace_id == dataspace_id && lane_active(lane.id))
         .map(|lane| lane.id)
         .min()
         .ok_or(queue::RoutingResolveError::NoLaneForDataspace { dataspace_id })?;
@@ -15536,7 +15696,7 @@ fn resolve_torii_target_account_routes(
             // Fresh private-dataspace accounts can be queryable on another authoritative peer
             // before the local world view can derive their account scope. Do not collapse those
             // reads to GLOBAL only; fan out across every configured dataspace route instead.
-            torii_all_dataspace_routes(app)
+            torii_all_dataspace_routes_in(&state_view)
                 .into_iter()
                 .map(|route| route.dataspace_id)
                 .collect()
@@ -15552,8 +15712,25 @@ fn resolve_torii_target_account_routes(
                 .collect()
         },
     );
-    dataspaces.extend(torii_public_dataspace_ids(app));
-    torii_routes_for_dataspaces(app, dataspaces)
+    dataspaces.extend(torii_public_dataspace_ids_in(&state_view));
+    // Without a cached header State derives lane authority from consensus-key
+    // activation heights. That can differ from the view height at bootstrap.
+    let use_view_height = match app.state.latest_block_header_fast() {
+        Some(header) => usize::try_from(header.height().get()) == Ok(state_view.height()),
+        None => state_view.height() == 0 && world.consensus_keys().is_empty(),
+    };
+    let lane_active = |lane_id| {
+        if use_view_height {
+            state_view.is_lane_active_for_authority(lane_id)
+        } else {
+            torii_lane_active_for_routing(app, lane_id)
+        }
+    };
+    // The set already supplies unique data spaces in route order.
+    dataspaces
+        .into_iter()
+        .map(|id| resolve_torii_route_for_dataspace_id_in(&state_view, id, lane_active))
+        .collect()
 }
 #[expect(
     clippy::result_large_err,
@@ -16489,6 +16666,20 @@ async fn torii_one_shot_caller_from_headers(
     torii_visibility_account_from_headers(app, headers, method, uri, &[], endpoint).await
 }
 
+/// Routes outside the application API are served in every build. A build without it verifies no
+/// request signature, so every caller gets the public view there.
+#[cfg(not(feature = "app_api"))]
+#[allow(clippy::unused_async)]
+async fn torii_one_shot_caller_from_headers(
+    _app: &SharedAppState,
+    _headers: &HeaderMap,
+    _method: &Method,
+    _uri: &Uri,
+    _endpoint: &'static str,
+) -> Result<ToriiAccountReadVisibility, Error> {
+    Ok(ToriiAccountReadVisibility::None)
+}
+
 #[cfg(feature = "app_api")]
 async fn torii_dataspace_context_from_headers(
     app: &SharedAppState,
@@ -16636,6 +16827,32 @@ fn torii_dataspace_read_visibility_in(
         .collect();
     routing::DataspaceReadVisibility::new(visible_dataspaces, can_read_all)
         .with_alias_resolver(caller.cloned())
+}
+
+/// Visibility of a repo agreement read. A signed party also reads its own agreements where the
+/// account-assets read shows it its own balances, for example in a restricted data space that it
+/// joined with an alias only. On a private root nothing replaces that root's revocable grant.
+#[cfg(feature = "app_api")]
+fn torii_repo_agreement_read_visibility(
+    app: &AppState,
+    caller: Option<&AccountId>,
+) -> routing::DataspaceReadVisibility {
+    let visibility = torii_dataspace_read_visibility(app, caller);
+    let Some(caller) = caller else {
+        return visibility;
+    };
+    let root = iroha_core::sumeragi::lanes::routing::committed_root_scope(&app.state.world_view());
+    if root != Some(iroha_data_model::block::consensus::SumeragiRootScope::Global) {
+        return visibility;
+    }
+    match torii_account_assets_read_routes(app, caller, Some(caller)) {
+        Ok(routes) => visibility.with_own_agreements(
+            routes.iter().map(|route| route.dataspace_id).collect(),
+            caller.clone(),
+        ),
+        // The balances have no route now either. Every other visible agreement stays readable.
+        Err(_) => visibility,
+    }
 }
 #[cfg(feature = "app_api")]
 #[expect(
@@ -20918,16 +21135,16 @@ fn normalize_proxied_transaction_submission_response(
 }
 mod ordinary_transaction_ingress;
 
-/// Charge `origin` for the fee-exempt proofs of a transaction that this node passes on. The
-/// receiver charges this node for them, not the client or the peer behind it.
+/// Charge the submitting client or forwarding peer for fee-exempt proofs before relaying
+/// the transaction. The receiving node charges this node as the immediate forwarder.
 #[cfg(feature = "connect")]
 fn charge_forwarded_proofs(
     app: &SharedAppState,
-    origin: iroha_core::queue::SubmissionOrigin,
+    source: iroha_core::queue::SubmissionSource,
     transaction: &iroha_core::tx::AcceptedTransaction<'_>,
 ) -> Result<(), Error> {
     app.queue
-        .charge_forwarded_proofs(origin, transaction, app.state.as_ref())
+        .charge_forwarded_proofs(source, transaction, app.state.as_ref())
         .map_err(|error| Error::PushIntoQueue {
             source: Box::new(error),
             backpressure: current_torii_backpressure(app.as_ref()),
@@ -20937,7 +21154,6 @@ fn charge_forwarded_proofs(
 #[cfg(feature = "connect")]
 async fn execute_torii_transaction_via_proxy(
     app: &SharedAppState,
-    origin: iroha_core::queue::SubmissionOrigin,
     accepted_transaction: iroha_core::tx::AcceptedTransaction<'static>,
     routing_plan: RoutingPlan,
     minimal_response: bool,
@@ -20947,7 +21163,6 @@ async fn execute_torii_transaction_via_proxy(
     if should_execute_route_locally(app, route) {
         return ordinary_transaction_ingress::submit(
             app.clone(),
-            origin,
             accepted_transaction,
             routing_plan,
             minimal_response,
@@ -20955,7 +21170,8 @@ async fn execute_torii_transaction_via_proxy(
         )
         .await;
     }
-    if let Err(refused) = charge_forwarded_proofs(app, origin, &accepted_transaction) {
+    let source = ordinary_transaction_ingress::submission_source();
+    if let Err(refused) = charge_forwarded_proofs(app, source, &accepted_transaction) {
         return refused.into_response();
     }
     let transaction = accepted_transaction.entrypoint().clone();
@@ -23039,13 +23255,12 @@ async fn execute_incoming_torii_proxy_request_with_admission_inner(
                 );
             }
             let route = plan.coordinator_route();
-            // This node knows only the peer that forwarded the request.
-            let origin = immediate_sender_peer_id.as_ref().map_or(
-                iroha_core::queue::SubmissionOrigin::Unattributed,
-                iroha_core::queue::SubmissionOrigin::peer,
-            );
             if !should_execute_route_locally(app, route) {
-                if let Err(refused) = charge_forwarded_proofs(app, origin, &accepted) {
+                let source = ordinary_transaction_ingress::forwarded_submission_source(
+                    app,
+                    immediate_sender_peer_id.as_ref(),
+                );
+                if let Err(refused) = charge_forwarded_proofs(app, source, &accepted) {
                     return refused.into_response();
                 }
                 let forwarded =
@@ -23062,13 +23277,11 @@ async fn execute_incoming_torii_proxy_request_with_admission_inner(
                 };
                 return forward_incoming_torii_proxy_request(app, sender, route, forwarded).await;
             }
-            ordinary_transaction_ingress::submit(
-                app.clone(),
-                origin,
+            ordinary_transaction_ingress::submit_forwarded(
+                app,
+                immediate_sender_peer_id.as_ref(),
                 accepted,
                 plan,
-                true,
-                ResponseFormat::Json,
             )
             .await
         }
@@ -24602,6 +24815,7 @@ async fn handler_soracloud_status(
     State(app): State<SharedAppState>,
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    axum::Extension(caller): axum::Extension<crate::app_auth::VerifiedCanonicalRequest>,
     accept: Option<utils::extractors::ExtractAccept>,
 ) -> Result<Response, Error> {
     let remote_ip = remote.ip();
@@ -24679,12 +24893,13 @@ async fn handler_soracloud_status(
         json_entry("high_load", &(high_load)),
         json_entry("runtime", &(runtime_pressure)),
     ]);
-    let control_plane = soracloud::control_plane_snapshot(&app, None, 10).map_err(|source| {
-        Error::SerializationFailure {
-            context: "Soracloud control-plane economic projection",
-            source: Box::new(source),
-        }
-    })?;
+    let control_plane =
+        soracloud::control_plane_snapshot_for_caller(&app, &caller, 10).map_err(|source| {
+            Error::SerializationFailure {
+                context: "Soracloud control-plane economic projection",
+                source: Box::new(source),
+            }
+        })?;
     let hosted_http_topology = soracloud_hosted_http_topology_section(&control_plane);
     let payload = json_object(vec![
         json_entry("schema_version", &(1_u16)),
@@ -25347,11 +25562,13 @@ async fn handler_explorer_transactions_stream(
     let remote_ip = remote.ip();
     let visibility =
         stream_control::ExplorerReadContext::from_headers(&app, &headers, &method, &uri)?;
+    let client = shares::client_key(limits::effective_remote_ip(&headers, Some(remote_ip)));
     if limits::is_allowed_by_cidr(&headers, Some(remote_ip), &app.api_rate_limit_bypass_nets) {
         return Ok(routing::handle_v1_explorer_transactions_stream(
             app.state.clone(),
             visibility,
             app.clone(),
+            client,
         )
         .into_response());
     }
@@ -25367,10 +25584,13 @@ async fn handler_explorer_transactions_stream(
             iroha_data_model::query::error::QueryExecutionFail::CapacityLimit,
         )));
     }
-    Ok(
-        routing::handle_v1_explorer_transactions_stream(app.state.clone(), visibility, app.clone())
-            .into_response(),
+    Ok(routing::handle_v1_explorer_transactions_stream(
+        app.state.clone(),
+        visibility,
+        app.clone(),
+        client,
     )
+    .into_response())
 }
 #[cfg(feature = "app_api")]
 async fn handler_explorer_blocks_stream(
@@ -25383,11 +25603,13 @@ async fn handler_explorer_blocks_stream(
     let remote_ip = remote.ip();
     let visibility =
         stream_control::ExplorerReadContext::from_headers(&app, &headers, &method, &uri)?;
+    let client = shares::client_key(limits::effective_remote_ip(&headers, Some(remote_ip)));
     if limits::is_allowed_by_cidr(&headers, Some(remote_ip), &app.api_rate_limit_bypass_nets) {
         return Ok(routing::handle_v1_explorer_blocks_stream(
             app.state.clone(),
             visibility,
             app.clone(),
+            client,
         )
         .into_response());
     }
@@ -25403,10 +25625,13 @@ async fn handler_explorer_blocks_stream(
             iroha_data_model::query::error::QueryExecutionFail::CapacityLimit,
         )));
     }
-    Ok(
-        routing::handle_v1_explorer_blocks_stream(app.state.clone(), visibility, app.clone())
-            .into_response(),
+    Ok(routing::handle_v1_explorer_blocks_stream(
+        app.state.clone(),
+        visibility,
+        app.clone(),
+        client,
     )
+    .into_response())
 }
 #[cfg(feature = "app_api")]
 async fn handler_explorer_instructions_stream(
@@ -25419,11 +25644,13 @@ async fn handler_explorer_instructions_stream(
     let remote_ip = remote.ip();
     let visibility =
         stream_control::ExplorerReadContext::from_headers(&app, &headers, &method, &uri)?;
+    let client = shares::client_key(limits::effective_remote_ip(&headers, Some(remote_ip)));
     if limits::is_allowed_by_cidr(&headers, Some(remote_ip), &app.api_rate_limit_bypass_nets) {
         return Ok(routing::handle_v1_explorer_instructions_stream(
             app.state.clone(),
             visibility,
             app.clone(),
+            client,
         )
         .into_response());
     }
@@ -25439,10 +25666,13 @@ async fn handler_explorer_instructions_stream(
             iroha_data_model::query::error::QueryExecutionFail::CapacityLimit,
         )));
     }
-    Ok(
-        routing::handle_v1_explorer_instructions_stream(app.state.clone(), visibility, app.clone())
-            .into_response(),
+    Ok(routing::handle_v1_explorer_instructions_stream(
+        app.state.clone(),
+        visibility,
+        app.clone(),
+        client,
     )
+    .into_response())
 }
 #[cfg(feature = "app_api")]
 fn is_expected_ws_disconnect(error: &eyre::Report) -> bool {
@@ -26535,6 +26765,7 @@ async fn finite_finality_response(
         grant
     };
     history_producer::HistoryProducerOwner::validate_finality_inheritance(&admission)?;
+    let inherited = admission.fanout_memory.is_some();
     let (admission, foreground, notice_headers) =
         if matches!(selection, finality_interval::Selection::Single(_))
             && admission.fanout_memory.is_none()
@@ -26576,6 +26807,12 @@ async fn finite_finality_response(
     }
     #[cfg(not(feature = "telemetry"))]
     let _ = principal;
+    let memory = admission.fanout_memory.clone().filter(|_| !inherited);
+    let reduced_credit = memory.as_ref().is_some_and(|memory| {
+        memory
+            .admitted_envelope(&app)
+            .is_ok_and(|envelope| envelope.working_set_bytes < app.finality_working_set_bytes)
+    });
     let prepared = finality_interval::prepare_for_request(
         notice_headers,
         Arc::clone(&app.state),
@@ -26583,11 +26820,13 @@ async fn finite_finality_response(
         format,
         admission,
         app.torii_proxy_max_response_bytes,
+        reduced_credit,
         deadline,
     )
-    .await?;
-    // Preparation has completed. The response continues to own its original
-    // egress reservation. A notice cannot free it or authorize another read.
+    .await?
+    .release_working_set(&app, memory);
+    // Preparation has completed. The response continues to own the credit of its
+    // bytes. A notice cannot free it or authorize another read.
     drop(foreground);
     enforce_proof_egress(
         app.as_ref(),
@@ -28438,7 +28677,7 @@ macro_rules! iso_payment_submission_handlers {
                     .map_err(|err| Error::Query(map_iso_error(err)))?;
                 let msg_id = Iso20022BridgeRuntime::payment_message_id($message_type, &parsed)
                     .map_err(|err| Error::Query(map_iso_error(err)))?;
-                runtime
+                let message = runtime
                     .admit_authenticated_inbound(&msg_id, &metadata, parties)
                     .map_err(map_iso_admission_error)?;
                 let now_ms = routing::asset_alias_observation_time_ms(app.state.as_ref());
@@ -28454,14 +28693,14 @@ macro_rules! iso_payment_submission_handlers {
                     ) {
                         Ok(result) => result,
                         Err(err) => {
-                            runtime.mark_rejected(&msg_id, Some(err.to_string()), None);
+                            runtime.mark_rejected(&message, Some(err.to_string()), None);
                             return Err(Error::Query(map_iso_error(err)));
                         }
                     }
                 };
-                if !runtime.update_message_context(&msg_id, context.clone()) {
+                if !runtime.update_message_context(&message, context.clone()) {
                     runtime.mark_rejected(
-                        &msg_id,
+                        &message,
                         Some("failed to retain admitted ISO message context".to_owned()),
                         Some("PRTRY:DURABILITY_FAILURE"),
                     );
@@ -28475,29 +28714,29 @@ macro_rules! iso_payment_submission_handlers {
                 let witness = match runtime.authority_witness() {
                     Ok(witness) => witness,
                     Err(err) => {
-                        runtime.mark_rejected(&msg_id, Some(err.to_string()), None);
+                        runtime.mark_rejected(&message, Some(err.to_string()), None);
                         return Err(Error::Query(map_iso_error(err)));
                     }
                 };
                 transaction_payload.fee_payment = match quote_internal_fee_payment(&app, &transaction_payload, &witness) {
                     Ok(intent) => intent,
                     Err(err) => {
-                        runtime.mark_rejected(&msg_id, Some(err.to_string()), None);
+                        runtime.mark_rejected(&message, Some(err.to_string()), None);
                         return Err(err);
                     }
                 };
                 let transaction = match runtime.sign_transaction_payload(transaction_payload) {
                     Ok(transaction) => transaction,
                     Err(err) => {
-                        runtime.mark_rejected(&msg_id, Some(err.to_string()), None);
+                        runtime.mark_rejected(&message, Some(err.to_string()), None);
                         return Err(Error::Query(map_iso_error(err)));
                     }
                 };
                 let tx_hash = transaction.hash();
                 let tx_hash_str = format!("{}", tx_hash);
-                if !runtime.bind_transaction_hash(&msg_id, &tx_hash_str) {
+                if !runtime.bind_transaction_hash(&message, &tx_hash_str) {
                     runtime.mark_rejected(
-                        &msg_id,
+                        &message,
                         Some("failed to reserve signed ISO transaction identity".to_owned()),
                         Some("PRTRY:DURABILITY_FAILURE"),
                     );
@@ -28518,11 +28757,11 @@ macro_rules! iso_payment_submission_handlers {
                         }
                         _ => (err.to_string(), None),
                     };
-                    runtime.mark_rejected(&msg_id, Some(detail), reason_code);
+                    runtime.mark_rejected(&message, Some(detail), reason_code);
                     return Err(err);
                 }
-                runtime.mark_queued(&msg_id);
-                let status_snapshot = runtime.mark_accepted(&msg_id, &tx_hash_str);
+                runtime.mark_queued(&message);
+                let status_snapshot = runtime.mark_accepted(&message, &tx_hash_str);
                 let mut payload = norito::json::native::Map::new();
                 payload.insert(
                     "message_id".into(),
@@ -28746,7 +28985,7 @@ async fn handler_iso_lifecycle_submit(
         }
     };
     // A failed authenticated carrier read must leave this lifecycle identity retryable.
-    runtime
+    let message = runtime
         .admit_authenticated_inbound(
             &msg_id,
             &metadata,
@@ -28754,14 +28993,14 @@ async fn handler_iso_lifecycle_submit(
         )
         .map_err(map_iso_admission_error)?;
     let (outcome, status_snapshot) = match runtime.apply_inbound_lifecycle_message_with_evidence(
-        &msg_id,
+        &message,
         message_type,
         &parsed,
         &lifecycle_authorization,
         applied_transaction,
     ) {
         Ok(result) => result,
-        Err(error) => return Err(map_iso_lifecycle_apply_error(&runtime, &msg_id, error)),
+        Err(error) => return Err(map_iso_lifecycle_apply_error(&runtime, &message, error)),
     };
     let mut payload = norito::json::native::Map::new();
     payload.insert(
@@ -28812,12 +29051,12 @@ async fn handler_iso_lifecycle_submit(
 }
 fn map_iso_lifecycle_apply_error(
     runtime: &Iso20022BridgeRuntime,
-    message_id: &str,
+    message: &iso20022_bridge::IsoMessageKey,
     error: IsoLifecycleApplyError,
 ) -> Error {
     match error {
         IsoLifecycleApplyError::Validation(error) => {
-            runtime.mark_rejected(message_id, Some(error.to_string()), None);
+            runtime.mark_rejected(message, Some(error.to_string()), None);
             Error::Query(map_iso_error(error))
         }
         IsoLifecycleApplyError::PersistenceUnavailable => Error::AppServiceUnavailable {
@@ -28896,6 +29135,7 @@ async fn handler_iso_status(
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     axum::extract::Path(msg_id): axum::extract::Path<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Result<(StatusCode, JsonBody<norito::json::native::Value>), Error> {
     check_access(&app, &headers, Some(remote.ip()), "v1/iso20022/messages").await?;
     let runtime = match &app.iso_bridge {
@@ -28906,13 +29146,7 @@ async fn handler_iso_status(
             ));
         }
     };
-    let status = runtime
-        .authorized_message_status(&authenticated_operator.0, &msg_id)
-        .ok_or_else(|| {
-            Error::Query(iroha_data_model::ValidationFail::NotPermitted(
-                "unknown ISO 20022 message identifier".into(),
-            ))
-        })?;
+    let status = read_iso_message(&runtime, &authenticated_operator.0, &query, &msg_id)?;
     let updated_ms = status
         .updated_at()
         .duration_since(std::time::UNIX_EPOCH)
@@ -29119,12 +29353,14 @@ async fn handler_iso_pacs002(
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     axum::extract::Path(msg_id): axum::extract::Path<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, Error> {
     let (runtime, status) = iso_status_for_outbox(
         &app,
         &authenticated_operator.0,
         &headers,
         remote.ip(),
+        &query,
         &msg_id,
         "v1/iso20022/messages/pacs002",
     )
@@ -29140,12 +29376,14 @@ async fn handler_iso_pacs004(
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     axum::extract::Path(msg_id): axum::extract::Path<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, Error> {
     let (runtime, status) = iso_status_for_outbox(
         &app,
         &authenticated_operator.0,
         &headers,
         remote.ip(),
+        &query,
         &msg_id,
         "v1/iso20022/messages/pacs004",
     )
@@ -29160,12 +29398,14 @@ async fn handler_iso_camt029(
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     axum::extract::Path(msg_id): axum::extract::Path<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, Error> {
     let (runtime, status) = iso_status_for_outbox(
         &app,
         &authenticated_operator.0,
         &headers,
         remote.ip(),
+        &query,
         &msg_id,
         "v1/iso20022/messages/camt029",
     )
@@ -29180,12 +29420,14 @@ async fn handler_iso_sese024(
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     axum::extract::Path(msg_id): axum::extract::Path<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, Error> {
     let (runtime, status) = iso_status_for_outbox(
         &app,
         &authenticated_operator.0,
         &headers,
         remote.ip(),
+        &query,
         &msg_id,
         "v1/iso20022/messages/sese024",
     )
@@ -29200,23 +29442,50 @@ async fn handler_iso_sese025(
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     axum::extract::Path(msg_id): axum::extract::Path<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, Error> {
     let (runtime, status) = iso_status_for_outbox(
         &app,
         &authenticated_operator.0,
         &headers,
         remote.ip(),
+        &query,
         &msg_id,
         "v1/iso20022/messages/sese025",
     )
     .await?;
     signed_iso_xml_response(&runtime, iso_sese025_xml(&status)?)
 }
+/// Read one ISO message for its caller. Two senders may use the same message id, so the
+/// signed `sender` query parameter names the participant whose message is meant.
+fn read_iso_message(
+    runtime: &Iso20022BridgeRuntime,
+    authenticated_operator: &iroha_crypto::PublicKey,
+    query: &HashMap<String, String>,
+    msg_id: &str,
+) -> Result<IsoMessageStatus, Error> {
+    use iso20022_bridge::IsoMessageLookupError;
+    let sender = query.get("sender").map(String::as_str);
+    runtime
+        .authorized_message_status(authenticated_operator, sender, msg_id)
+        .map_err(|error| {
+            Error::Query(iroha_data_model::ValidationFail::NotPermitted(
+                match error {
+                    IsoMessageLookupError::Unknown => "unknown ISO 20022 message identifier",
+                    IsoMessageLookupError::SeveralSenders => {
+                        "several participants sent a message with this identifier; name one with the `sender` query parameter"
+                    }
+                }
+                .into(),
+            ))
+        })
+}
 async fn iso_status_for_outbox(
     app: &SharedAppState,
     authenticated_operator: &iroha_crypto::PublicKey,
     headers: &axum::http::HeaderMap,
     remote_ip: std::net::IpAddr,
+    query: &HashMap<String, String>,
     msg_id: &str,
     access_context: &'static str,
 ) -> Result<(Arc<Iso20022BridgeRuntime>, IsoMessageStatus), Error> {
@@ -29229,13 +29498,7 @@ async fn iso_status_for_outbox(
             ));
         }
     };
-    let status = runtime
-        .authorized_message_status(authenticated_operator, msg_id)
-        .ok_or_else(|| {
-            Error::Query(iroha_data_model::ValidationFail::NotPermitted(
-                "unknown ISO 20022 message identifier".into(),
-            ))
-        })?;
+    let status = read_iso_message(&runtime, authenticated_operator, query, msg_id)?;
     Ok((runtime, status))
 }
 fn signed_iso_xml_response(
@@ -30090,8 +30353,9 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, Error> + Send + 'static,
 {
+    let source = ordinary_transaction_ingress::submission_source();
     let worker = crate::panic_recovery::spawn_blocking_recoverable(move || {
-        let result = work();
+        let result = ordinary_transaction_ingress::with_submission_source(source, work);
         // The physical worker owns capacity. Dropping or timing out the HTTP
         // future detaches the blocking task, but cannot admit replacement work
         // until this closure has actually stopped.
@@ -30156,7 +30420,7 @@ async fn admit_signed_transaction_for_ingress(
     let state = app.state.clone();
     let telemetry = app.telemetry.clone();
     let worker_app = app.clone();
-    let (mut prepared, compute_permit) = run_transaction_ingress_compute_job(
+    let (prepared, compute_permit) = run_transaction_ingress_compute_job(
         compute_permit,
         "transaction_admission_worker_failed",
         move || {
@@ -30202,7 +30466,6 @@ async fn admit_signed_transaction_for_ingress(
     )
     .await?;
     drop(compute_permit);
-    prepared.origin = client_submission_origin(&headers);
     submit_prepared_transaction_ingress(
         &app,
         prepared,
@@ -30212,17 +30475,8 @@ async fn admit_signed_transaction_for_ingress(
     .await
 }
 
-/// The origin of a transaction that a client submitted with `headers`.
-fn client_submission_origin(
-    headers: &axum::http::HeaderMap,
-) -> iroha_core::queue::SubmissionOrigin {
-    iroha_core::queue::SubmissionOrigin::client(limits::effective_remote_ip(headers, None))
-}
-
 /// Exact accepted transaction and its resolved route, shared by single and batch ingress.
 struct PreparedFreshTransactionIngress {
-    /// Who submitted the transaction, as far as this node can tell.
-    origin: iroha_core::queue::SubmissionOrigin,
     transaction: iroha_core::tx::AcceptedTransaction<'static>,
     routing_plan: RoutingPlan,
     /// Established against an immutable original State history cut in the physical worker.
@@ -30273,7 +30527,6 @@ fn finish_fresh_transaction_preflight(
         )?;
     }
     Ok(PreparedFreshTransactionIngress {
-        origin: iroha_core::queue::SubmissionOrigin::Unattributed,
         transaction,
         routing_plan,
         committed_replay,
@@ -30288,7 +30541,6 @@ async fn submit_prepared_transaction_ingress(
     format: ResponseFormat,
 ) -> Result<Response, Error> {
     let PreparedFreshTransactionIngress {
-        origin,
         transaction,
         routing_plan,
         committed_replay,
@@ -30324,7 +30576,6 @@ async fn submit_prepared_transaction_ingress(
     #[cfg(feature = "connect")]
     let response = execute_torii_transaction_via_proxy(
         app,
-        origin,
         transaction,
         routing_plan,
         minimal_response,
@@ -30334,7 +30585,6 @@ async fn submit_prepared_transaction_ingress(
     #[cfg(not(feature = "connect"))]
     let response = ordinary_transaction_ingress::submit(
         app.clone(),
-        origin,
         transaction,
         routing_plan,
         minimal_response,
@@ -30374,7 +30624,6 @@ fn submit_prepared_transaction_in_admission(
     prepared: PreparedFreshTransactionIngress,
 ) -> SharedTransactionDispatch {
     let PreparedFreshTransactionIngress {
-        origin,
         transaction,
         routing_plan,
         committed_replay,
@@ -30410,7 +30659,6 @@ fn submit_prepared_transaction_in_admission(
     {
         return SharedTransactionDispatch::Remote(
             PreparedFreshTransactionIngress {
-                origin,
                 transaction,
                 routing_plan,
                 committed_replay,
@@ -30418,13 +30666,8 @@ fn submit_prepared_transaction_in_admission(
             reservation,
         );
     }
-    let result = ordinary_transaction_ingress::admit_in_admission(
-        app,
-        admission,
-        origin,
-        transaction,
-        routing_plan,
-    );
+    let result =
+        ordinary_transaction_ingress::admit_in_admission(app, admission, transaction, routing_plan);
     SharedTransactionDispatch::Complete(BatchEntryStatus::local(result), Some(reservation))
 }
 async fn handler_post_transaction_entrypoint(
@@ -30458,7 +30701,7 @@ async fn handler_post_transaction_entrypoint(
     let state = app.state.clone();
     let telemetry = app.telemetry.clone();
     let worker_app = app.clone();
-    let (mut prepared, compute_permit) = run_transaction_ingress_compute_job(
+    let (prepared, compute_permit) = run_transaction_ingress_compute_job(
         compute_permit,
         "transaction_entrypoint_admission_worker_failed",
         move || {
@@ -30468,7 +30711,6 @@ async fn handler_post_transaction_entrypoint(
     )
     .await?;
     drop(compute_permit);
-    prepared.origin = client_submission_origin(&headers);
     submit_prepared_transaction_ingress(
         &app,
         prepared,
@@ -30492,6 +30734,67 @@ fn anonymous_family_projection_response(bytes: Vec<u8>) -> Response {
         HeaderValue::from_static("no-store"),
     );
     response
+}
+
+/// Return a complete, height-bound poll. There is no lookup by voter or nullifier.
+#[cfg(feature = "app_api")]
+async fn handler_gov_application_poll_read(
+    State(app): State<SharedAppState>,
+    headers: axum::http::HeaderMap,
+    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    AxPath(session): AxPath<String>,
+) -> Result<Response, Error> {
+    use iroha_core::state::StateReadOnly as _;
+    check_access(
+        &app,
+        &headers,
+        Some(remote.ip()),
+        "v1/gov/anonymous-ballots/polls/{session}",
+    )
+    .await?;
+    let mut id = [0; 32];
+    if session.len() != 64
+        || session.bytes().any(|b| b.is_ascii_uppercase())
+        || hex::decode_to_slice(&session, &mut id).is_err()
+    {
+        return Err(crate::routing::conversion_error(
+            "expected a 32-byte lowercase hexadecimal poll session".to_owned(),
+        ));
+    }
+    let unavailable = || {
+        Error::Query(iroha_data_model::ValidationFail::InternalError(
+            "application poll state unavailable".into(),
+        ))
+    };
+    let permit = Arc::clone(&app.anonymous_ballot_ingress_inflight)
+        .try_acquire_owned()
+        .map_err(|_| Error::ProofRateLimited {
+            endpoint: "gov/anonymous-ballots/polls",
+            retry_after_secs: 1,
+        })?;
+    let worker = panic_recovery::spawn_blocking_recoverable(move || {
+        let _permit = permit;
+        let view = app.state.query_view();
+        let now = view
+            .authenticated_query_ledger_time_ms()
+            .ok_or_else(unavailable)?;
+        let value = iroha_core::governance::application_poll::project(
+            view.world(),
+            id,
+            now,
+            view.height() as u64,
+        )
+        .map_err(|_| unavailable())?;
+        let mut response = JsonBody(value).into_response();
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+        Ok(response)
+    });
+    panic_recovery::join_recoverable(worker)
+        .await
+        .map_err(|_| unavailable())?
 }
 
 /// GET `/v1/gov/anonymous-ballots/boards/{scope}` — the public board of one ballot scope
@@ -30564,6 +30867,10 @@ fn anonymous_ballot_rejection_code(reason: &str) -> &'static str {
         .unwrap_or("anonymous_ballot_not_admitted")
 }
 
+/// How long a complete ballot waits for a permit.
+#[cfg(feature = "app_api")]
+const ANONYMOUS_BALLOT_PERMIT_WAIT: Duration = Duration::from_secs(1);
+
 /// What the ingress worker made of one submitted body.
 #[cfg(feature = "app_api")]
 enum AnonymousBallotIngressOutcome {
@@ -30598,8 +30905,9 @@ fn anonymous_ballot_refusal(
 /// envelope (`specs/parliament_private_ballot_design.md` sections 3.6 and 6).
 ///
 /// The route is account- and session-free. It reads no token, account, cookie or caller
-/// address; its permits and its one global rate are its own, taken before any body byte is
-/// buffered, and no ordinary transaction permit is spent. The ballot's admission stamp and
+/// address; its permits and its one global rate are its own, and no ordinary transaction permit
+/// is spent. A throttled submission is refused before a body byte is buffered, and a permit is
+/// taken for a complete body only. The ballot's admission stamp and
 /// membership proof alone decide whether the queue keeps it. The answer never reveals a
 /// ballot's status: an admitted ballot, a pending nullifier and a committed nullifier are the
 /// same empty `202`, which acknowledges handling and not finalized acceptance. Acceptance is
@@ -30624,11 +30932,9 @@ async fn handler_gov_anonymous_ballot_submit(
     {
         return Err(throttled());
     }
-    let permit = app
-        .anonymous_ballot_ingress_inflight
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| throttled())?;
+    if app.anonymous_ballot_ingress_inflight.available_permits() == 0 {
+        return Err(throttled());
+    }
     let norito = request
         .headers()
         .get(axum::http::header::CONTENT_TYPE)
@@ -30643,18 +30949,45 @@ async fn handler_gov_anonymous_ballot_submit(
             "an anonymous ballot is one application/x-norito canonical envelope frame",
         ));
     }
+    // An incomplete upload owns no permit. There are few of them, so a few clients that open a
+    // submission and send nothing would otherwise keep every voter out. The bytes are charged
+    // as they arrive to the pool for unverified bodies. This route reads no caller address, so
+    // all ballots together use the one share of requests without an address.
+    //
     // The body limit is the route's own. A body that cannot be read within it is refused
     // the same way: an interrupted request has no reader left to tell apart.
-    let Ok(body) =
-        axum::body::to_bytes(request.into_body(), app.anonymous_ballot_max_body_bytes).await
-    else {
-        return Ok(anonymous_ballot_refusal(
-            format,
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "anonymous_ballot_oversize",
-            "the body exceeds one canonical anonymous-ballot envelope frame",
-        ));
+    let body = match read_unverified_body(
+        &app,
+        &HeaderMap::new(),
+        request.into_body(),
+        app.anonymous_ballot_max_body_bytes,
+        DEFAULT_ROUTE_TIMEOUT,
+    )
+    .await
+    {
+        Ok(body) => body.into_retained(),
+        Err(UnverifiedBodyError::Capacity) => return Err(throttled()),
+        Err(UnverifiedBodyError::Read(_)) => {
+            return Ok(anonymous_ballot_refusal(
+                format,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "anonymous_ballot_oversize",
+                "the body exceeds one canonical anonymous-ballot envelope frame",
+            ));
+        }
     };
+    // Other ballots may have come first. They only compute now, so wait for them instead of
+    // asking the voter to upload again.
+    let permit = tokio::time::timeout(
+        ANONYMOUS_BALLOT_PERMIT_WAIT,
+        app.anonymous_ballot_ingress_inflight
+            .clone()
+            .acquire_owned(),
+    )
+    .await
+    .ok()
+    .and_then(core::result::Result::ok)
+    .ok_or_else(throttled)?;
     let worker_app = app.clone();
     let (outcome, permit) = run_transaction_ingress_compute_job(
         permit,
@@ -31028,6 +31361,49 @@ fn precheck_transaction_batch_ed25519(
 include!("lib_pipeline_handlers.rs");
 include!("lib_lifecycle_witness.rs");
 include!("lib_iso_native_payment.rs");
+/// Take the complete body out of a signed-query request before it owns decode memory.
+///
+/// The read ends at the ordinary body deadline or at the end of the longest interval in which
+/// the signed request can still be admissible, whichever comes first.
+async fn collect_signed_query_body(
+    state: &SharedAppState,
+    request: &mut axum::extract::Request,
+) -> Result<axum::body::Bytes, Response> {
+    let body_limit = state.query_ingress_envelope.body_bytes;
+    let refuse = |response: Response| {
+        if response.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            torii_proxy_error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request_payload_too_large",
+                format!("The request body exceeds its admitted {body_limit}-byte memory limit."),
+            )
+        } else {
+            response
+        }
+    };
+    let declared =
+        preflight_app_routed_read_content_length(request.headers(), body_limit).map_err(refuse)?;
+    let memory = acquire_app_routed_read_body_memory(state, declared.unwrap_or(body_limit)).await?;
+    let body = std::mem::replace(request.body_mut(), Body::empty());
+    let body_read_timeout = state
+        .signed_query_admission
+        .body_read_timeout()
+        .min(state.app_api_routed_read_body_read_timeout);
+    let admitted = tokio::time::timeout(
+        body_read_timeout,
+        collect_app_routed_read_body(body, body_limit, declared, memory),
+    )
+    .await
+    .map_err(|_| {
+        torii_proxy_error_response(
+            StatusCode::REQUEST_TIMEOUT,
+            "request_timeout",
+            "The signed-query body did not complete before its deadline.",
+        )
+    })?
+    .map_err(refuse)?;
+    Ok(admitted.bytes)
+}
 struct AdmittedSignedQuery {
     query: SignedQuery,
     query_bytes: Vec<u8>,
@@ -31058,11 +31434,15 @@ impl axum::extract::FromRequest<SharedAppState> for AdmittedSignedQuery {
         // the body; duplicate Norito/JSON declarations must not select the
         // first header and bypass the matching decode budget.
         crate::utils::typed_request_content_format(request.headers())?;
+        // There are only a few ingress slots, and the client decides how slowly its
+        // body arrives. Collect the body first, charged to the retention pool for the
+        // bytes received, so that a stalled upload never holds a slot.
+        let request_bytes = collect_signed_query_body(state, &mut request).await?;
+        *request.body_mut() = Body::from(request_bytes);
         let (ingress_permit, ingress_envelope) = {
-            // Body reads use a distinct, complete ingress reservation. A slow
-            // client therefore cannot consume the fanout execution slot, and
-            // the raw body, decoded heap, and canonical transient remain
-            // charged to the configured aggregate query-memory pool.
+            // The decoded heap and the canonical transient use a distinct, complete
+            // ingress reservation, so decoding cannot consume the fanout execution
+            // slot and stays charged to the configured aggregate query-memory pool.
             let permit = acquire_query_ingress_memory(state).await?;
             let provisional_fanout = QueryFanoutMemoryEnvelope::for_body_admission(
                 state.query_fanout_working_set_bytes,
@@ -31080,24 +31460,11 @@ impl axum::extract::FromRequest<SharedAppState> for AdmittedSignedQuery {
                 });
             (permit, envelope)
         };
-        let body_read_timeout = state.signed_query_admission.body_read_timeout();
-        let query = match tokio::time::timeout(
-            body_read_timeout,
-            <crate::utils::extractors::JsonOrNoritoVersioned<SignedQuery> as axum::extract::FromRequest<
-                SharedAppState,
-            >>::from_request(request, state),
-        )
-        .await
-        {
-            Ok(result) => result?.0,
-            Err(_) => {
-                return Err(torii_proxy_error_response(
-                    StatusCode::REQUEST_TIMEOUT,
-                    "request_timeout",
-                    "signed-query body polling exceeded the complete configured signature-validity window",
-                ));
-            }
-        };
+        let query = <crate::utils::extractors::JsonOrNoritoVersioned<SignedQuery> as axum::extract::FromRequest<
+            SharedAppState,
+        >>::from_request(request, state)
+        .await?
+        .0;
         let query_bytes = encode_signed_query_versioned_bounded(
             &query,
             state.query_ingress_envelope.canonical_encoded_bytes,
@@ -34137,39 +34504,39 @@ pub(crate) fn quote_internal_fee_payment_from_parts(
     })
 }
 #[cfg(feature = "app_api")]
-/// Retain the fee quote's exact bytes before polling its body, independently of execution
-/// credit. A queued authentication never pins uncharged request bodies or the credit that
-/// another queued request needs to execute. All phases spend the original query deadline.
+/// Charge the fee quote's body for the bytes that arrive, like every other body whose signature
+/// is still unchecked. One client address may hold one of the largest bodies, and no quote
+/// touches the memory that routed reads and signed queries share. All phases spend the original
+/// query deadline.
 async fn enforce_fee_quote_body_admission(
     State(app): State<SharedAppState>,
     request: Request<Body>,
     next: Next,
 ) -> Response {
     let serve = async {
-        let body_limit = app.transaction_max_content_len.min(
-            usize::try_from(app.app_routed_read_body_inflight.capacity_bytes())
-                .unwrap_or(usize::MAX),
-        );
-        let declared = match preflight_app_routed_read_content_length(request.headers(), body_limit)
+        let (parts, body) = request.into_parts();
+        let body_limit = app.transaction_max_content_len;
+        if let Err(response) = preflight_app_routed_read_content_length(&parts.headers, body_limit)
         {
-            Ok(declared) => declared,
-            Err(response) => return response,
+            return response;
+        }
+        let unverified = match read_unverified_body(
+            &app,
+            &parts.headers,
+            body,
+            body_limit,
+            app.app_api_routed_read_body_read_timeout,
+        )
+        .await
+        {
+            Ok(unverified) => unverified,
+            Err(error) => {
+                return unverified_body_error_response(&error, utils::current_response_format());
+            }
         };
-        let memory =
-            match acquire_app_routed_read_body_memory(&app, declared.unwrap_or(body_limit)).await {
-                Ok(memory) => memory,
-                Err(response) => return response,
-            };
-        let (parts, unread_body) = request.into_parts();
-        let admitted =
-            match collect_app_routed_read_body(unread_body, body_limit, declared, memory).await {
-                Ok(admitted) => admitted,
-                Err(response) => return response,
-            };
-        // The single replacement frame shares the exact owner-backed allocation. Its
-        // retention credit follows Bytes through extraction and every authentication wait.
-        next.run(Request::from_parts(parts, Body::from(admitted.bytes)))
-            .await
+        // The credit follows the bytes through extraction and every authentication wait.
+        let body = Body::from(unverified.into_retained());
+        next.run(Request::from_parts(parts, body)).await
     };
     if app.query_queue_timeout.is_zero() {
         return serve.await;
@@ -35365,7 +35732,7 @@ fn parse_bond_id(raw: &str) -> Result<iroha_data_model::bond::BondId, Error> {
     iroha_data_model::asset::AssetDefinitionId::parse_address_literal(raw.trim())
         .map_err(|err| identifier_conversion_error(format!("invalid bond identifier: {err}")))
 }
-/// Apply the public read-route admission used by the collection routes.
+/// Apply the read-route admission used by the collection routes.
 #[cfg(feature = "app_api")]
 async fn check_bond_read_access(
     app: &SharedAppState,
@@ -35388,46 +35755,79 @@ async fn check_bond_read_access(
 #[axum::debug_handler]
 async fn handler_bonds(
     State(app): State<SharedAppState>,
+    method: axum::http::Method,
     uri: axum::http::Uri,
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
 ) -> Result<Response, Error> {
+    let caller =
+        torii_one_shot_caller_from_headers(&app, &headers, &method, &uri, "v1/bonds").await?;
     check_bond_read_access(&app, &headers, remote.ip(), "v1/bonds").await?;
     let query = list_query_from_query_string(uri.query())?;
-    execute_direct_collection_read(
+    execute_scoped_direct_collection_read(
         &app,
         routing::collection_sources::CollectionTarget::Bonds,
         query,
+        caller.dataspace_visibility(app.as_ref()),
     )
     .await
 }
-/// Return the authoritative record of one native bond, or 404 when it is not registered.
+/// Read one bond record as this reader sees it: a bond in a data space the reader may not read
+/// is absent, exactly like one that was never registered.
+#[cfg(feature = "app_api")]
+fn visible_bond(
+    app: &AppState,
+    visibility: &routing::DataspaceReadVisibility,
+    bond: &iroha_data_model::bond::BondId,
+) -> Option<iroha_data_model::bond::BondRecord> {
+    let world = app.state.world_view();
+    world
+        .bonds()
+        .get(bond)
+        .filter(|_| visibility.allows_asset_definition(&world, bond))
+        .cloned()
+}
+/// Return the authoritative record of one native bond, or 404 when this reader sees no such bond.
 #[cfg(feature = "app_api")]
 async fn handler_bond_get(
     State(app): State<SharedAppState>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     AxPath(bond_literal): AxPath<String>,
 ) -> Result<AxResponse, Error> {
+    let caller =
+        torii_one_shot_caller_from_headers(&app, &headers, &method, &uri, "v1/bonds/{bond_id}")
+            .await?;
     check_bond_read_access(&app, &headers, remote.ip(), "v1/bonds/{bond_id}").await?;
     let bond = parse_bond_id(&bond_literal)?;
-    let world = app.state.world_view();
-    let Some(record) = world.bonds().get(&bond).cloned() else {
+    let visibility = caller.dataspace_visibility(app.as_ref());
+    let Some(record) = visible_bond(&app, &visibility, &bond) else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
     json_ok(&record)
 }
 /// Page the record-date entitlements of one bond with the collection query language,
-/// in cash-flow then holder order; 404 when the bond is not registered.
+/// in cash-flow then holder order; 404 when this reader sees no such bond.
 #[cfg(feature = "app_api")]
 #[axum::debug_handler]
 async fn handler_bond_entitlements(
     State(app): State<SharedAppState>,
+    method: axum::http::Method,
     uri: axum::http::Uri,
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     AxPath(bond_literal): AxPath<String>,
 ) -> Result<Response, Error> {
+    let caller = torii_one_shot_caller_from_headers(
+        &app,
+        &headers,
+        &method,
+        &uri,
+        "v1/bonds/{bond_id}/entitlements",
+    )
+    .await?;
     check_bond_read_access(
         &app,
         &headers,
@@ -35436,14 +35836,16 @@ async fn handler_bond_entitlements(
     )
     .await?;
     let bond = parse_bond_id(&bond_literal)?;
-    if app.state.world_view().bonds().get(&bond).is_none() {
+    let visibility = caller.dataspace_visibility(app.as_ref());
+    if visible_bond(&app, &visibility, &bond).is_none() {
         return Ok(StatusCode::NOT_FOUND.into_response());
     }
     let query = list_query_from_query_string(uri.query())?;
-    execute_direct_collection_read(
+    execute_scoped_direct_collection_read(
         &app,
         routing::collection_sources::CollectionTarget::BondEntitlements(bond.to_string()),
         query,
+        visibility,
     )
     .await
 }
@@ -38712,7 +39114,6 @@ define_catalog_route_policies! {
         catalog_get($handler)
             .authenticated_in_handler(HandlerAuthentication::CanonicalAccountSignature)
     };
-    #[cfg(feature = "app_api")]
     optional_canonical_signature_get ($handler:path) => {
         catalog_get($handler)
             .authenticated_in_handler(HandlerAuthentication::OptionalCanonicalAccountSignature)
@@ -39448,8 +39849,8 @@ impl Torii {
             NEXUS_VALIDATOR_COMMITTEE_GET => public_get(handler_validator_committee_status);
             NEXUS_STAKING_PREPARATION_POST => limited_public_post(handler_staking_preparation, iroha_data_model::nexus::PUBLIC_LANE_PREPARATION_REQUEST_MAX_BYTES);
             NFT_OFFER_CAPABILITIES => public_get(handler_nft_offer_capabilities);
-            NFT_OFFER_LIST => public_get(handler_nft_offer_list);
-            NFT_OFFER_GET => public_get(handler_nft_offer_get);
+            NFT_OFFER_LIST => optional_canonical_signature_get(handler_nft_offer_list);
+            NFT_OFFER_GET => optional_canonical_signature_get(handler_nft_offer_get);
             GAME_CAPABILITIES => public_get(handler_game_capabilities);
             GAME_SESSION_LIST => public_get(handler_game_list);
             GAME_SESSION_GET => public_get(handler_game_get);
@@ -40212,10 +40613,10 @@ impl Torii {
             RAM_LFE_PROGRAM_POLICIES_GET => public_get(handler_ram_lfe_program_policies);
             IDENTIFIER_POLICIES_GET => public_get(handler_identifier_policies);
             IDENTIFIERS_RECEIPTS_BY_RECEIPT_HASH_GET => public_get(handler_identifier_receipt_lookup);
-            REPO_AGREEMENTS_GET => public_get(handler_repo_agreements);
-            BONDS_GET => public_get(handler_bonds);
-            BONDS_BY_BOND_ID_GET => public_get(handler_bond_get);
-            BONDS_BY_BOND_ID_ENTITLEMENTS_GET => public_get(handler_bond_entitlements);
+            REPO_AGREEMENTS_GET => optional_canonical_signature_get(handler_repo_agreements);
+            BONDS_GET => optional_canonical_signature_get(handler_bonds);
+            BONDS_BY_BOND_ID_GET => optional_canonical_signature_get(handler_bond_get);
+            BONDS_BY_BOND_ID_ENTITLEMENTS_GET => optional_canonical_signature_get(handler_bond_entitlements);
         );
         mount_repo_agreements_query(builder, app_state.clone(), transaction_max_content_len);
         #[cfg(feature = "push")]
@@ -40382,7 +40783,7 @@ impl Torii {
         mount_asset_definitions_query(builder, app_state.clone(), transaction_max_content_len);
         mount_catalog_route_rows!(
             builder, application_api;
-            CONFIDENTIAL_ASSETS_BY_DEFINITION_ID_TRANSITIONS_GET => public_get(handler_confidential_asset_transitions);
+            CONFIDENTIAL_ASSETS_BY_DEFINITION_ID_TRANSITIONS_GET => optional_canonical_signature_get(handler_confidential_asset_transitions);
             NFTS_GET => optional_canonical_signature_get(handler_nfts_list);
         );
         mount_nfts_query(builder, app_state.clone(), transaction_max_content_len);
@@ -40393,10 +40794,10 @@ impl Torii {
         mount_rwas_query(builder, app_state.clone(), transaction_max_content_len);
         mount_catalog_route_rows!(
             builder, application_api;
-            SUBSCRIPTIONS_PLANS_GET => public_get(handler_subscription_plans_list);
-            SUBSCRIPTIONS_PLANS_QUERY_POST => limited_public_post(handler_subscription_plans_query, transaction_max_content_len);
-            SUBSCRIPTIONS_QUERY_POST => limited_public_post(handler_subscriptions_query, transaction_max_content_len);
+            SUBSCRIPTIONS_PLANS_GET => optional_canonical_signature_get(handler_subscription_plans_list);
         );
+        mount_subscription_plans_query(builder, app_state.clone(), transaction_max_content_len);
+        mount_subscriptions_query(builder, app_state.clone(), transaction_max_content_len);
         macro_rules! mount_subscription_mutation {
             ($route:ident, $handler:path) => {
                 builder.route(
@@ -40413,12 +40814,12 @@ impl Torii {
         mount_subscription_mutation!(SUBSCRIPTIONS_PLANS_POST, handler_subscription_plans_create);
         mount_catalog_route_rows!(
             builder, application_api;
-            SUBSCRIPTIONS_GET => public_get(handler_subscriptions_list);
+            SUBSCRIPTIONS_GET => optional_canonical_signature_get(handler_subscriptions_list);
         );
         mount_subscription_mutation!(SUBSCRIPTIONS_POST, handler_subscriptions_create);
         mount_catalog_route_rows!(
             builder, application_api;
-            SUBSCRIPTIONS_BY_SUBSCRIPTION_ID_GET => public_get(handler_subscription_get);
+            SUBSCRIPTIONS_BY_SUBSCRIPTION_ID_GET => optional_canonical_signature_get(handler_subscription_get);
         );
         mount_subscription_mutation!(
             SUBSCRIPTIONS_BY_SUBSCRIPTION_ID_PAUSE_POST,
@@ -40828,6 +41229,7 @@ impl Torii {
                 GOV_ANONYMOUS_PARLIAMENT_TRANSITION_DRAFT => canonical_account_post(gov::anonymous_drafts::transition, app_state, runtime_governance_body_limit);
                 GOV_ANONYMOUS_PARLIAMENT_CREDENTIAL_DRAFT => canonical_account_post(gov::anonymous_drafts::credential, app_state, runtime_governance_body_limit);
                 GOV_ANONYMOUS_BALLOT_SUBMIT => limited_unauthenticated_post(handler_gov_anonymous_ballot_submit, anonymous_ballot_body_limit);
+                GOV_ANONYMOUS_BALLOT_POLL_READ => public_get(handler_gov_application_poll_read);
                 GOV_ANONYMOUS_BALLOT_BOARD_READ => public_get(handler_gov_anonymous_ballot_board_read);
                 GOV_ANONYMOUS_BALLOT_ATTEMPT_READ => public_get(handler_gov_anonymous_parliament_attempt_read);
                 VALIDATION_FEE_CURRENT_POLICY_PROOF => canonical_account_post(validation_fee_api::handler_current_policy_proof, app_state, runtime_governance_body_limit);
@@ -43346,7 +43748,8 @@ ingress,
         );
         let largest_unverified_body = self
             .transaction_max_content_len
-            .max(self.soracloud_mutation_max_body_bytes);
+            .max(self.soracloud_mutation_max_body_bytes)
+            .max(self.anonymous_ballot_ingress.max_body_bytes.get());
         let unverified_body_shares =
             shares::Shares::new(u64::try_from(largest_unverified_body).unwrap_or(u64::MAX));
         let unverified_body_memory = largest_unverified_body
@@ -43446,6 +43849,15 @@ ingress,
         // receivers makes all peers reject each other and prevents a quorum.
         let torii_proxy_memory_inflight = Arc::new(tokio::sync::Semaphore::new(1));
         let torii_proxy_receiver_memory_inflight = Arc::new(tokio::sync::Semaphore::new(1));
+        let torii_proxy_receiver_body_inflight = ByteWeightedMemoryPool::new(
+            torii_proxy_http_ingress_envelope.body_bytes,
+        )
+        .ok_or_else(|| {
+            ToriiBuildError::invalid_configuration(
+                "max_content_len",
+                "internal proxy body pool does not fit weighted semaphore geometry",
+            )
+        })?;
         let query_ingress_slots =
             validate_semaphore_permits("query.ingress_slots", query_memory.ingress_slots.get())?;
         let query_ingress_inflight = Arc::new(tokio::sync::Semaphore::new(query_ingress_slots));
@@ -43456,6 +43868,7 @@ ingress,
                     "query memory pool does not fit weighted semaphore geometry",
                 )
             })?;
+        let query_delivery_shares = query_delivery_shares(&query_fanout_inflight);
         let query_fanout_working_set_bytes = query_memory.fanout_working_set_bytes.min(
             usize::try_from(query_fanout_inflight.capacity_bytes()).map_err(|_| {
                 ToriiBuildError::invalid_configuration(
@@ -43579,8 +43992,10 @@ ingress,
             torii_proxy_http_ingress_envelope,
             torii_proxy_memory_inflight,
             torii_proxy_receiver_memory_inflight,
+            torii_proxy_receiver_body_inflight,
             query_ingress_inflight,
             query_fanout_inflight,
+            query_delivery_shares,
             app_routed_read_body_inflight: ByteWeightedMemoryPool::new(
                 query_memory.routed_read_body_pool_bytes,
             )
@@ -44083,6 +44498,11 @@ ingress,
             // that primary rejection without first exercising header grammar or
             // representation parsing.
             .layer(axum::middleware::from_fn(negotiate_request_media))
+            // The normalized address names the client that reads the response.
+            .layer(axum::middleware::from_fn_with_state(
+                app_state.clone(),
+                charge_query_delivery,
+            ))
             // App admission stays inside authentication but outside body extractors.
             .layer(axum::middleware::from_fn_with_state(
                 app_state.clone(),

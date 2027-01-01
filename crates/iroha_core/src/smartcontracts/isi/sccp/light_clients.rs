@@ -20,7 +20,7 @@ mod recovery;
 
 use super::{
     Error,
-    admission::{SccpAdmissionKeysV1, SccpAdmissionRejectV1, SccpAdmissionStepV1},
+    admission::{SccpAdmissionKeysV1, SccpAdmissionRejectV1},
     store,
 };
 use crate::runtime::catalog::sccp as verifier;
@@ -1046,8 +1046,7 @@ pub fn keeper_advance_eligible(instruction: &AdvanceSccpLightClientV1) -> bool {
 ///
 /// An eligible advance must verify and move the head against committed state, verified under
 /// the light-client profiles active at `next_block_height`. One whose own contents are no
-/// newer than the head could not pass, so it is refused before any signature check, and so is
-/// one that `gate` refuses.
+/// newer than the head could not pass, so it is refused before any signature check.
 ///
 /// # Errors
 ///
@@ -1064,7 +1063,29 @@ pub fn preverify_keeper_advance(
     next_block_height: u64,
     instruction: &AdvanceSccpLightClientV1,
     authority: &AccountId,
-    gate: &mut super::admission::SccpProofGateV1<'_>,
+) -> Result<SccpAdmissionKeysV1, SccpAdmissionRejectV1> {
+    preverify_keeper_advance_from(
+        world,
+        view,
+        next_block_height,
+        instruction,
+        authority,
+        &mut super::admission::Unlimited,
+    )
+}
+
+/// [`preverify_keeper_advance`] for a submission whose verification `ingress` limits.
+///
+/// # Errors
+///
+/// As [`preverify_keeper_advance`], and what `ingress` refuses.
+pub(crate) fn preverify_keeper_advance_from(
+    world: &(impl WorldReadOnly + ?Sized),
+    view: &(impl super::admission::SccpAdmissionView + ?Sized),
+    next_block_height: u64,
+    instruction: &AdvanceSccpLightClientV1,
+    authority: &AccountId,
+    ingress: &mut dyn super::admission::LightClientIngress,
 ) -> Result<SccpAdmissionKeysV1, SccpAdmissionRejectV1> {
     const NO_PROGRESS: &str = "the advance does not move the head";
     let network = instruction.network;
@@ -1076,6 +1097,8 @@ pub fn preverify_keeper_advance(
     {
         return Err(SccpAdmissionRejectV1::new("stale expected state hash"));
     }
+    let keys = keeper_advance_keys(authority, network);
+    ingress.claim(&keys)?;
     let profiles = admission_profiles(world, next_block_height)?;
     let limits = view.sccp_verifier_limits();
     let budget = view.sccp_execution_budget();
@@ -1094,9 +1117,7 @@ pub fn preverify_keeper_advance(
     if !prepared.claims_progress(&profiles, &current.head) {
         return Err(SccpAdmissionRejectV1::new(NO_PROGRESS));
     }
-    let keys = keeper_advance_keys(authority, network);
-    gate(SccpAdmissionStepV1::Keys(&keys))?;
-    gate(SccpAdmissionStepV1::Work(&work))?;
+    ingress.verify(&work)?;
     let delta = prepared
         .verify_advance(
             &profiles,
@@ -1104,7 +1125,7 @@ pub fn preverify_keeper_advance(
             network,
             view.committed_time_ms(),
         )
-        .map_err(SccpAdmissionRejectV1::from_attempt)?;
+        .map_err(|error| super::admission::verification_refused(error, ingress))?;
     if iroha_sccp::light_client::state::admitted::SccpLcDeltaReadV1::head(&delta).is_none() {
         return Err(SccpAdmissionRejectV1::new(NO_PROGRESS));
     }
@@ -1340,7 +1361,6 @@ mod tests {
             1,
             &SampleInstructions::advance(),
             &authority(1),
-            &mut |_| Ok(()),
         )
         .expect_err("not installed");
         assert!(reject.reason.contains("not installed"), "{reject}");
@@ -1457,6 +1477,18 @@ mod tests {
 
     #[test]
     fn eligible_keeper_advances_are_preverified_whatever_their_authority() {
+        struct NoProofWork;
+        impl crate::smartcontracts::isi::sccp::admission::LightClientIngress for NoProofWork {
+            fn claim(&mut self, _: &SccpAdmissionKeysV1) -> Result<(), SccpAdmissionRejectV1> {
+                Ok(())
+            }
+            fn verify(&mut self, _: &lc::SccpVerifierWorkV1) -> Result<(), SccpAdmissionRejectV1> {
+                unreachable!("a cheap refusal takes no proof allowance")
+            }
+            fn unused(&mut self) {
+                unreachable!("no proof work was charged")
+            }
+        }
         // An unregistered authority's eligible advance is pre-verified like a registered one's:
         // a stale guard, and an advance that proves nothing, are rejected at admission.
         let state = blank_state();
@@ -1469,19 +1501,24 @@ mod tests {
         for unregistered in [authority(7), authority(8)] {
             let mut stale_advance = advance.clone();
             stale_advance.expected_state_hash = Some([0xee; 32]);
-            let reject = preverify_keeper_advance(
+            let reject = preverify_keeper_advance_from(
                 &*stx.world,
                 &stx,
                 3,
                 &stale_advance,
                 &unregistered,
-                &mut |_| unreachable!("a cheap refusal takes no proof allowance"),
+                &mut NoProofWork,
             )
             .expect_err("stale guard");
             assert!(reject.reason.contains("stale"), "{reject}");
-            preverify_keeper_advance(&*stx.world, &stx, 3, &advance, &unregistered, &mut |_| {
-                unreachable!("an advance that claims nothing is not verified")
-            })
+            preverify_keeper_advance_from(
+                &*stx.world,
+                &stx,
+                3,
+                &advance,
+                &unregistered,
+                &mut NoProofWork,
+            )
             .expect_err("an advance that proves nothing is rejected at admission");
         }
     }

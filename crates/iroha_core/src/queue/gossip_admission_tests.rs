@@ -65,12 +65,10 @@ fn gossip_admission_routes_once_in_one_view_and_retains_the_original_frame() {
     let tx = accepted_tx_by_someone(&fixture.time_source);
     let hash = tx.hash_as_entrypoint();
     let frame = tx.entrypoint_bytes();
-    let admitted = fixture.queue.admit_gossip_with_state(
-        tx,
-        &fixture.state,
-        &single_default_plan(),
-        SubmissionOrigin::Unattributed,
-    );
+    let admitted =
+        fixture
+            .queue
+            .admit_gossip_with_state(tx, &fixture.state, &single_default_plan(), None);
     assert!(
         matches!(&admitted, GossipAdmission::Pushed(Ok(route))
             if *route == RoutingDecision::new(LaneId::SINGLE, DataSpaceId::UNIVERSAL)),
@@ -122,12 +120,9 @@ fn gossip_admission_refuses_an_advertised_plan_that_differs_from_the_local_plan(
     let tx = accepted_tx_by_someone(&fixture.time_source);
     let hash = tx.hash_as_entrypoint();
     let advertised = RoutingPlan::single(RoutingDecision::new(LaneId::new(9), DataSpaceId::new(9)));
-    let admitted = fixture.queue.admit_gossip_with_state(
-        tx,
-        &fixture.state,
-        &advertised,
-        SubmissionOrigin::Unattributed,
-    );
+    let admitted = fixture
+        .queue
+        .admit_gossip_with_state(tx, &fixture.state, &advertised, None);
     assert!(
         matches!(&admitted, GossipAdmission::PlanMismatch(local) if *local == single_default_plan()),
         "{admitted:?}"
@@ -164,12 +159,7 @@ fn gossip_admission_reports_an_unresolved_local_route_without_admission() {
     queue.install_test_router_metadata_for_nexus(&state.nexus_snapshot());
     let tx = accepted_tx_by_someone(&time_source);
     let hash = tx.hash_as_entrypoint();
-    match queue.admit_gossip_with_state(
-        tx,
-        &state,
-        &single_default_plan(),
-        SubmissionOrigin::Unattributed,
-    ) {
+    match queue.admit_gossip_with_state(tx, &state, &single_default_plan(), None) {
         GossipAdmission::Unrouted(error) => {
             crate::queue::router::assert_completed_routing_error_eq(
                 &error,
@@ -215,12 +205,7 @@ fn gossip_admission_rederives_a_state_free_plan_like_the_routed_push() {
         }),
     );
     let tx = accepted_tx_by_someone(&time_source);
-    let admitted = queue.admit_gossip_with_state(
-        tx,
-        &state,
-        &single_default_plan(),
-        SubmissionOrigin::Unattributed,
-    );
+    let admitted = queue.admit_gossip_with_state(tx, &state, &single_default_plan(), None);
     assert!(
         matches!(&admitted, GossipAdmission::Pushed(Ok(_))),
         "{admitted:?}"
@@ -250,7 +235,7 @@ fn fenced_push_rederives_a_view_plan_from_a_replaced_router() {
             retired: &mut retired,
             reads: &mut AdmissionReads::default(),
         },
-        SubmissionOrigin::Unattributed,
+        SubmissionOrigin::Remote,
         TeuBacklogPublication::AfterAdmission,
     );
     assert!(admitted.is_ok(), "{admitted:?}");
@@ -372,12 +357,7 @@ fn gossip_admission_leaves_teu_backlog_gauges_to_the_batch_publication() {
             .map_or(0, |status| status.committed)
     };
     let tx = accepted_tx_by_someone(&time_source);
-    let admitted = queue.admit_gossip_with_state(
-        tx,
-        &state,
-        &single_default_plan(),
-        SubmissionOrigin::Unattributed,
-    );
+    let admitted = queue.admit_gossip_with_state(tx, &state, &single_default_plan(), None);
     assert!(
         matches!(&admitted, GossipAdmission::Pushed(Ok(_))),
         "{admitted:?}"

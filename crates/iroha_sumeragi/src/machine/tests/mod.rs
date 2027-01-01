@@ -19,7 +19,6 @@ mod review;
 mod revision4;
 mod safety;
 mod signing;
-mod takeover;
 
 use std::collections::{BTreeMap, VecDeque};
 

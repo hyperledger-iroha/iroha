@@ -93,12 +93,13 @@ isi "iroha.unregister" / "Nft" where
     "crates/iroha_core/src/smartcontracts/isi/nft_custody.rs::pub(crate) fn ensure_nft_unreserved(",
     "crates/iroha_core/src/smartcontracts/isi/nft.rs::pub(crate) fn remove_nft_associated_permissions(",
     "crates/iroha_core/src/smartcontracts/isi/nft.rs::fn is_permission_nft_associated(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn remove_matching_permissions(",
     "crates/iroha_core/src/state.rs::pub(crate) fn remove_nft_entry(",
     "crates/iroha_core/src/state.rs::pub(crate) fn untrack_nft_owner(",
-    "crates/iroha_core/src/state.rs::pub(crate) fn accounts_with_role(",
     "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for_account(",
     "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for<'a, I>(",
-    "crates/iroha_core/src/state.rs::fn mark_dirty(&mut self, account:"]
+    "crates/iroha_core/src/state.rs::fn mark_dirty(&mut self, account:",
+    "crates/iroha_core/src/state.rs::fn mark_accounts_dirty<'a, I>("]
   model := unregister
   characterization := [unregister_ok]
   effects := [unregister_within]

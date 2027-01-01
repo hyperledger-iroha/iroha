@@ -4,9 +4,10 @@
 //! indexes. All fallible reads and calculations produce one compare-and-swap delta before the
 //! caller may change authoritative World state. Request times never choose quota window clocks.
 //!
+//! Torii sends validated requests through the daemon's native gateway provider. Admission
+//! checks the first indexed expiry and reads quota counters by provider and token identity.
 //! The governed native instruction applies these deltas atomically to protected World rows.
 //! Challenged opaque readback authenticates exact native history and current serving eligibility.
-//! TODO: wire this owner into the production daemon gateway provider and capture boundary.
 //! A successful native mutation is not proof of finalized or currently eligible serving.
 
 pub(crate) mod check;

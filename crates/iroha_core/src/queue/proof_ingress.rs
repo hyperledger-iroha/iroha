@@ -3,8 +3,9 @@
 //!
 //! An exempt transaction is verified before it is queued and pays nothing, whether it passes
 //! or fails. Anyone may sign one, so without a bound a single sender could keep every verifier
-//! busy. The bound is per source: one shared allowance would let that same sender use up what
-//! honest claims need.
+//! busy. This node prices proof bytes and verification work against each source's configured
+//! allowance. The shared light-client budget also limits the total work clients can start,
+//! even when the set of clients outgrows this table.
 //!
 //! This is back-pressure of this node alone. It never decides whether a proof, a transaction or
 //! a block is valid, and it does not apply to a transaction that pays the ordinary fee, nor to
@@ -21,45 +22,16 @@ use std::{
 };
 
 use iroha_config::parameters::actual::QueueSccpProofs;
-use iroha_model_base::peer::PeerId;
 use iroha_sccp::light_client::SccpVerifierWorkV1;
 
-use super::{Error, Queue, state_view_height_for_routing};
+use super::{Error, Queue, SubmissionOrigin, SubmissionSource, state_view_height_for_routing};
 use crate::{
     smartcontracts::isi::sccp::{admission::SccpAdmissionRejectV1, fees, hold, verifier_budget},
     state::State,
     tx::AcceptedTransaction,
 };
 
-/// Who submits a transaction to this node's queue. Only the SCCP ingress limits read it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SubmissionOrigin {
-    /// A source this node cannot tell apart. All of them share one allowance.
-    Unattributed,
-    /// An API client at this address.
-    Client(IpAddr),
-    /// The authenticated peer that gossiped or forwarded the transaction ([`Self::peer`]).
-    Peer([u8; 32]),
-    /// This node's own SCCP keeper (`Queue::push_local_keeper_with_state`). Its bounded watch
-    /// paces it and it verifies what it submits first, so neither the forgery repeat cache and
-    /// pairing bucket nor the proof allowance applies. Every other check stays.
-    LocalKeeper,
-}
-
 impl SubmissionOrigin {
-    /// The origin of a transaction that the authenticated `peer` handed to this node.
-    #[must_use]
-    pub fn peer(peer: &PeerId) -> Self {
-        let (_, key) = peer.public_key().to_bytes();
-        Self::Peer(iroha_crypto::sha256(key))
-    }
-
-    /// The origin of a request from the client at `address`, if it is known.
-    #[must_use]
-    pub fn client(address: Option<IpAddr>) -> Self {
-        address.map_or(Self::Unattributed, Self::Client)
-    }
-
     /// The origin that shares this one's allowance. One IPv6 subscriber holds a whole `/64`.
     fn source(self) -> Self {
         let Self::Client(address) = self else {
@@ -165,7 +137,8 @@ pub(super) struct ProofCharge {
     /// How many times the work is charged.
     times: i64,
     charged: i64,
-    refused: bool,
+    /// The last frame alone, for a verifier that ran out of local memory before starting.
+    last_frame: i64,
 }
 
 impl ProofCharge {
@@ -175,18 +148,13 @@ impl ProofCharge {
             origin,
             times: 1,
             charged: 0,
-            refused: false,
+            last_frame: 0,
         }
     }
 
     /// Who submits the transaction.
     pub(super) const fn origin(&self) -> SubmissionOrigin {
         self.origin
-    }
-
-    /// Whether the source had no credit when the attempt began its first check.
-    pub(super) const fn is_refused(&self) -> bool {
-        self.refused
     }
 }
 
@@ -212,18 +180,18 @@ impl Queue {
         let mut sources = self.sccp_proof_ingress.lock();
         let allowance = sources.allowance(&self.sccp_proof_bounds, charge.origin.source(), now);
         if charge.charged == 0 && allowance.credit <= 0 {
-            charge.refused = true;
             return Err(SccpAdmissionRejectV1::new(
                 "this source has used up its fee-exempt proof checks for now",
             ));
         }
         let cost = cost(work).saturating_mul(charge.times);
+        charge.last_frame = cost;
         allowance.credit = allowance.credit.saturating_sub(cost);
         charge.charged = charge.charged.saturating_add(cost);
         Ok(())
     }
 
-    /// Charge `origin`, a client or another node, for the fee-exempt proofs of a transaction
+    /// Charge `source`, a client or another node, for the fee-exempt proofs of a transaction
     /// that this node hands to another one instead of its own queue.
     ///
     /// The receiver charges this node for the work and cannot tell its sources apart. Each of
@@ -236,7 +204,7 @@ impl Queue {
     /// later. Returns the original error if the committed time cannot be read.
     pub fn charge_forwarded_proofs(
         &self,
-        origin: SubmissionOrigin,
+        source: SubmissionSource,
         transaction: &AcceptedTransaction<'_>,
         state: &State,
     ) -> Result<(), Error> {
@@ -256,7 +224,7 @@ impl Queue {
         }
         let mut charge = ProofCharge {
             times: FORWARDED,
-            ..ProofCharge::new(origin)
+            ..ProofCharge::new(source.0)
         };
         let now = Instant::now();
         works
@@ -264,13 +232,24 @@ impl Queue {
             .map_err(|_| Error::Full)
     }
 
-    /// Return the work of an attempt that its source is not to blame for.
+    /// Refund only the last frame if its verifier never started.
+    pub(super) fn refund_unused_sccp_frame(&self, charge: &mut ProofCharge, now: Instant) {
+        let unused = core::mem::take(&mut charge.last_frame);
+        charge.charged = charge.charged.saturating_sub(unused);
+        self.refund_sccp_work(charge.origin, unused, now);
+    }
+
+    /// Return the work of a genuine self-claim to the peer that delivered it.
     pub(super) fn refund_sccp_proof(&self, charge: &ProofCharge, now: Instant) {
-        if charge.charged != 0 {
+        self.refund_sccp_work(charge.origin, charge.charged, now);
+    }
+
+    fn refund_sccp_work(&self, origin: SubmissionOrigin, amount: i64, now: Instant) {
+        if amount != 0 {
             let full = ProofIngress::full(&self.sccp_proof_bounds);
             let mut sources = self.sccp_proof_ingress.lock();
-            let allowance = sources.allowance(&self.sccp_proof_bounds, charge.origin.source(), now);
-            allowance.credit = allowance.credit.saturating_add(charge.charged).min(full);
+            let allowance = sources.allowance(&self.sccp_proof_bounds, origin.source(), now);
+            allowance.credit = allowance.credit.saturating_add(amount).min(full);
         }
     }
 }

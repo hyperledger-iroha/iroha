@@ -498,13 +498,15 @@ async fn serve(
     if let Some(response) = admit_memory(&app, selection, &mut admission)? {
         return Ok(response);
     }
+    let mut memory = admission.fanout_memory.clone().filter(|_| !inherited);
     let (mut prepared, refused) =
         produce(&app, selection, deadline, &headers, format, admission).await?;
     if refused && !inherited && selection.needs_exact_block() {
         // The ordinary grant cannot hold the frame of a large block. Read it once more under
-        // the grant of the native finality routes, which holds any legal block. The first
-        // grant is already released: the larger one can fill the whole pool.
+        // the grant of the native finality routes, which holds any legal block. Release the
+        // first grant before retrying because the larger one can fill the whole pool.
         drop(prepared);
+        drop(memory);
         let queue_deadline = tokio::time::Instant::now()
             + crate::query_admission_remaining(&app)
                 .min(deadline.saturating_duration_since(Instant::now()));
@@ -514,8 +516,10 @@ async fn serve(
                 Ok(admission) => admission,
                 Err(response) => return Ok(response),
             };
+        memory = admission.fanout_memory.clone();
         (prepared, _) = produce(&app, selection, deadline, &headers, format, admission).await?;
     }
+    let prepared = prepared.release_working_set(&app, memory);
     crate::enforce_proof_egress(
         app.as_ref(),
         &headers,
@@ -528,7 +532,8 @@ async fn serve(
     Ok(prepared.response)
 }
 
-/// Read and encode one selection under `admission`, which is released before this returns.
+/// Read and encode one selection, releasing the worker permit before returning.
+/// The caller retains its memory reservation until retry or delivery.
 /// The flag says that a limit of that grant refused the read. It also marks the grant itself,
 /// so that the routed-read middleware serves its own routes again with the next larger one.
 async fn produce(

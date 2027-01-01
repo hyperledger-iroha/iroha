@@ -6490,7 +6490,7 @@
         {
           "stage": "vm",
           "path": "crates/ivm/src/memory.rs",
-          "contains": "let start = (Memory::INPUT_START + offset) as usize;"
+          "contains": "let start = (Memory::INPUT_START + offset) as usize; let end = start + bytes.len();"
         }
       ],
       "tests": [
@@ -17055,6 +17055,16 @@
     ],
     "excluded": [
       {
+        "path": "crates/iroha_core/src/smartcontracts/isi/account.rs",
+        "reason": "Account queries probe the domain index for individual IDs when either set is small. Larger inputs use set intersection over the same index. Both plans admit the same predicates and return the same accounts.",
+        "symbols": [
+          "MAX_PROBE_FANOUT"
+        ],
+        "exprs": {
+          "MAX_PROBE_FANOUT": "8"
+        }
+      },
+      {
         "path": "crates/iroha_core/src/gossiper.rs",
         "reason": "The frame byte quantum and maximum resend windows pace repeated delivery to each peer. The gossip worker retains eligible transactions across turns.",
         "symbols": [
@@ -22822,16 +22832,6 @@
         ]
       },
       {
-        "path": "crates/iroha_config/src/parameters/defaults.rs",
-        "reason": "Matched by name only: the offline safety-record conversion (crates/iroha_core/src/sumeragi/records/before_exclusion.rs) compares file sizes with iroha_sumeragi::safety::MAX_RECORD_BYTES, which has its own entry, and the import scan also reaches the public constant of that name in the node configuration defaults. That one is the largest canonical ILS1 record of the Bootle/Lantern issuer. parameters/user.rs uses it only while parsing a node configuration, to size the issuer's local store. It bounds no safety record, transaction or block.",
-        "symbols": [
-          "MAX_RECORD_BYTES"
-        ],
-        "exprs": {
-          "MAX_RECORD_BYTES": "3_310"
-        }
-      },
-      {
         "path": "crates/iroha_parliament_ballot_proof/src/proving.rs",
         "reason": "The import scan reaches the ballot proof pad under the same name as the RAM-LFE backend pad. This declaration fixes the local ballot record layout and grants no additional attachment space.",
         "symbols": [
@@ -26398,7 +26398,7 @@
         ]
       },
       {
-        "reason": "Node-local work sizing compared by name: the parallel and GPU thresholds of digest finalization and the number of accelerator digests it recomputes on the CPU before accepting a batch (a mismatch only sends that node back to its CPU result), the candidate window of a history checkpoint, a peer cache, the partition count of query projections, a staging retry count, the top-holder count of a rendered list, and the scan and eviction batch sizes of the webhook queue and the prover report store. They size how one node does its own work or renders one response; no peer decides anything on them. Also the block quantum in which the telemetry status journal is classified and the five simultaneous representations of one signed-query body by which Torii divides an ingress memory slot. So are the manifest-chunk digit selection, grow and shrink thresholds and writer threads of a tiered State snapshot, the heights one background archive-finality audit slice verifies, the records and bytes one finalized provider-ingest retention compaction prunes, and the worker split of portable finality page verification. Likewise the payment count, word width and process-wide allocation budget of the optional transfer-digest preparation (a refused allocation or a longer payment hashes inline), the shortest unmerged tail of a quantity archive map, and the records per generation and shard of the node-local Ed25519 signature-evidence cache (a miss verifies in full), and the parts of a block that a proposer leaves to unmetered work and to light-client keepers when it selects source-chain verification (specs/sccp.md section 4.19; validators accept a block that ignores them). Likewise the size ratio above which a transaction-history lookup asks a locator-index entry for membership of its candidates instead of copying the entry: the heights found are the same either way.",
+        "reason": "Node-local work sizing compared by name: the parallel and GPU thresholds of digest finalization and the number of accelerator digests it recomputes on the CPU before accepting a batch (a mismatch only sends that node back to its CPU result), the candidate window of a history checkpoint, a peer cache, the partition count of query projections, a staging retry count, the top-holder count of a rendered list, and the scan and eviction batch sizes of the webhook queue and the prover report store. They size how one node does its own work or renders one response; no peer decides anything on them. Also the block quantum in which the telemetry status journal is classified and the five simultaneous representations of one signed-query body by which Torii divides an ingress memory slot. So are the manifest-chunk digit selection, grow and shrink thresholds and writer threads of a tiered State snapshot, the heights one background archive-finality audit slice verifies, the records and bytes one finalized provider-ingest retention compaction prunes, and the worker split of portable finality page verification. Likewise the payment count, word width and process-wide allocation budget of the optional transfer-digest preparation (a refused allocation or a longer payment hashes inline), the shortest unmerged tail of a quantity archive map, and the records per generation and shard of the node-local Ed25519 signature-evidence cache (a miss verifies in full). Kura uses PROBE_COST for a single locator entry and MEMBERSHIPS_PER_PROBE for a timestamp range to decide when to probe candidate heights. Probing and collecting the matching heights yield the same intersection. Neither ratio limits the results or changes metering.",
         "files": [
           {
             "path": "crates/iroha_core/src/sumeragi/payload/gas_budget.rs",
@@ -26587,10 +26587,12 @@
           {
             "path": "crates/iroha_core/src/kura/canonical_cache_and_outbox.rs",
             "symbols": [
-              "PROBE_COST"
+              "PROBE_COST",
+              "MEMBERSHIPS_PER_PROBE"
             ],
             "exprs": {
-              "PROBE_COST": "256"
+              "PROBE_COST": "256",
+              "MEMBERSHIPS_PER_PROBE": "16"
             }
           }
         ]
@@ -29661,16 +29663,36 @@
       },
       {
         "path": "crates/iroha_core/src/queue/forgery_ingress.rs",
-        "reason": "Local SCCP evidence ingress denial-of-service controls: a charged LRU of 4096 exact forgery triples and an 8-per-second token bucket with burst 32. They refuse/restrict a local queue attempt before pairing; they neither certify an offence nor alter block execution validity. These product-specific ingress controls do not replace generic transaction, proof or allocation bounds.",
+        "reason": "Local SCCP evidence ingress denial-of-service control: a charged LRU of 4096 exact forgery triples. It refuses/restricts a local queue attempt before pairing; it neither certifies an offence nor alters block execution validity. This product-specific ingress control does not replace generic transaction, proof or allocation bounds.",
         "symbols": [
-          "CACHE_CAPACITY",
-          "TOKEN_NS",
-          "BURST_NS"
+          "CACHE_CAPACITY"
         ],
         "exprs": {
-          "CACHE_CAPACITY": "4_096",
+          "CACHE_CAPACITY": "4_096"
+        }
+      },
+      {
+        "path": "crates/iroha_core/src/queue/pairing_bucket.rs",
+        "reason": "Local SCCP ingress denial-of-service controls: an 8-per-second token bucket with burst 32, used once for forgery evidence and once for the light-client frames of keeper advances and self-claims, where a source starts nothing while it owes a quarter of the burst, and all Torii clients together start nothing while their debts, each counted as at least one token and at most a quarter of the burst, sum to the burst. They refuse/restrict a local queue attempt before its signature checks; they neither certify evidence nor alter block execution validity. These product-specific ingress controls do not replace generic transaction, proof or allocation bounds.",
+        "symbols": [
+          "TOKEN_NS",
+          "BURST_NS",
+          "SOURCE_SHARE_NS"
+        ],
+        "exprs": {
           "TOKEN_NS": "125_000_000",
-          "BURST_NS": "32 * TOKEN_NS"
+          "BURST_NS": "32 * TOKEN_NS",
+          "SOURCE_SHARE_NS": "BURST_NS / 4"
+        }
+      },
+      {
+        "path": "crates/iroha_core/src/queue/light_client_ingress.rs",
+        "reason": "Cost scale of the local SCCP light-client ingress bucket: one token pays for up to 1024 Ed25519 checks, the most validators that sign one TON block. It only weighs a local queue attempt before verification; the zk.sccp verifier limits still bound the work itself, and block execution validity does not depend on it.",
+        "symbols": [
+          "ED25519_CHECKS_PER_TOKEN"
+        ],
+        "exprs": {
+          "ED25519_CHECKS_PER_TOKEN": "1_024"
         }
       },
       {
@@ -30030,6 +30052,16 @@
         ],
         "exprs": {
           "MULTISIG_EXECUTE_TRIGGER_DISPLAY_MAX_ARGS_BYTES": "64 * 1024"
+        }
+      },
+      {
+        "reason": "Rate units of Torii's diagnostic proof-batch route: one for each started 256 elements of the domain of every proof. It only sets what a request takes from its client's token bucket; the batch, envelope and domain ceilings are listed elsewhere, and no block, wire or gas result depends on it.",
+        "path": "crates/iroha_torii/src/routing.rs",
+        "symbols": [
+          "ELEMENTS_PER_UNIT"
+        ],
+        "exprs": {
+          "ELEMENTS_PER_UNIT": "256"
         }
       },
       {
@@ -31365,58 +31397,6 @@
             "exprs": {
               "TAIRA_SNAPSHOT_BOUND": "if usize::BITS > 32 { 4 << 30 } else { usize::MAX }"
             }
-          },
-          {
-            "path": "crates/iroha_core/src/state/taira_successor/cold/rows.rs",
-            "symbols": [
-              "LIMIT"
-            ],
-            "exprs": {
-              "LIMIT": "crate::snapshot::TAIRA_SNAPSHOT_BOUND"
-            }
-          },
-          {
-            "path": "crates/iroha_core/src/state/taira_successor/encoding.rs",
-            "symbols": [
-              "LIMIT"
-            ],
-            "exprs": {
-              "LIMIT": "crate::snapshot::TAIRA_SNAPSHOT_BOUND"
-            }
-          },
-          {
-            "path": "crates/iroha_core/src/state/taira_successor/npos.rs",
-            "symbols": [
-              "MAX_REGISTRY_FIELD"
-            ],
-            "exprs": {
-              "MAX_REGISTRY_FIELD": "1 << 20"
-            }
-          },
-          {
-            "path": "crates/iroha_core/src/state/taira_successor.rs",
-            "symbols": [
-              "MAX_COMPONENT",
-              "MAX_TRANSACTIONS"
-            ],
-            "exprs": {
-              "MAX_COMPONENT": "crate::snapshot::TAIRA_SNAPSHOT_BOUND",
-              "MAX_TRANSACTIONS": "1 << 24"
-            }
-          }
-        ]
-      },
-      {
-        "reason": "RESERVES names the public lane stake reserves column used in offline Taira restoration. Its value is a field name.",
-        "files": [
-          {
-            "path": "crates/iroha_core/src/state/taira_successor/npos.rs",
-            "symbols": [
-              "RESERVES"
-            ],
-            "exprs": {
-              "RESERVES": "\"public_lane_stake_reserves\""
-            }
           }
         ]
       },
@@ -31430,20 +31410,6 @@
             ],
             "exprs": {
               "MAX_TEST_CHILD_LAUNCHES": "8"
-            }
-          }
-        ]
-      },
-      {
-        "reason": "CAPACITY_OWNER names the metadata entry that holds the owner account of a stored SoraFS capacity declaration. The offline Taira restoration finds and rewrites that one entry when the owner receives a new account identifier. Its value is a metadata key.",
-        "files": [
-          {
-            "path": "crates/iroha_core/src/state/taira_successor/encoding.rs",
-            "symbols": [
-              "CAPACITY_OWNER"
-            ],
-            "exprs": {
-              "CAPACITY_OWNER": "\"sorafs.owner_account_id\""
             }
           }
         ]
@@ -31598,16 +31564,6 @@
         ]
       },
       {
-        "reason": "The safety record handover checks the public key length in a local predecessor record. This check only governs which stored record the validator may read for its key and instance.",
-        "path": "crates/iroha_sumeragi/src/safety/predecessor.rs",
-        "symbols": [
-          "MAX_KEY_BYTES"
-        ],
-        "exprs": {
-          "MAX_KEY_BYTES": "128"
-        }
-      },
-      {
         "reason": "The synthetic Taira finality fixture starts from the archived block at height 31. This test height selects the sample boundary and sets no resource budget.",
         "path": "crates/iroha_data_model/src/sumeragi_finality/test_fixtures/taira_cut.rs",
         "symbols": [
@@ -31615,30 +31571,6 @@
         ],
         "exprs": {
           "LAST_ARCHIVED": "31"
-        }
-      },
-      {
-        "reason": "Offline installation checks the existing encoding boundary file of a stopped Taira store before publishing the cut. The ceiling applies only to that local file.",
-        "path": "crates/iroha_core/src/kura/taira_append.rs",
-        "symbols": [
-          "ENCODING_PINS_MAX_BYTES"
-        ],
-        "exprs": {
-          "ENCODING_PINS_MAX_BYTES": "1024"
-        }
-      },
-      {
-        "reason": "The Taira lane inventory reads one archived finality proof at a time and checks native contexts and stored lane frames under local memory limits. A refusal stops the archive check without changing the limits for current proposals or proof verification.",
-        "path": "crates/iroha_core/src/sumeragi/lanes/original/table.rs",
-        "symbols": [
-          "PROOF_LIMIT",
-          "CONTEXT_LIMIT",
-          "READ_BUDGET"
-        ],
-        "exprs": {
-          "PROOF_LIMIT": "MAX_FINALITY_BLOCK_BYTES + 1024 * 1024",
-          "CONTEXT_LIMIT": "NonZeroUsize::new(64 * 1024 * 1024).unwrap()",
-          "READ_BUDGET": "512 * 1024 * 1024"
         }
       },
       {
@@ -31806,6 +31738,16 @@
         }
       },
       {
+        "path": "crates/iroha_core/src/governance/application_poll.rs",
+        "reason": "An application poll holds up to 100 seats. This caps enrollment and the stored roster. For a ballot in this scope, Core charges the envelope plus 12,864 context bytes (128 bytes per possible seat plus 64 bytes) against the committed per-block budget in proof.anonymous_ballot_verifier_budget.",
+        "symbols": [
+          "LIMIT"
+        ],
+        "exprs": {
+          "LIMIT": "100"
+        }
+      },
+      {
         "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance.rs",
         "reason": "Producer finance encodes and restores each economic State row in a bounded 4 MiB frame. The ceiling covers individual records such as a loan book or civic case. Transaction admission, block size and proof verification have separate budgets.",
         "symbols": [
@@ -31816,7 +31758,7 @@
         }
       },
       {
-        "reason": "How Torii divides its node-local tables among their users, so that one user cannot fill a table and thereby refuse everybody else: one owner holds at most an eighth of the nonces in a replay cache, but always at least 256 while the cache has room, and one client address holds a part of the pending operator challenges. The whole capacity of each table is listed or excluded separately. A refused caller can try again later or on another node, and no transaction, proof or block is judged by a share.",
+        "reason": "How Torii divides its node-local tables among their users, so that one user cannot fill a table and thereby refuse everybody else: one owner holds at most an eighth of the nonces in a replay cache, but always at least 256 while the cache has room, and one client address holds a part of the pending operator challenges. After the first ticket, an ordinary DA producer can reserve up to three times the bytes left free in the local source ledger. The whole capacity of each table is listed or excluded separately. A refused caller can try again later or on another node, and no transaction, proof or block is judged by a share.",
         "files": [
           {
             "path": "crates/iroha_torii/src/bounded_replay_cache.rs",
@@ -31836,6 +31778,15 @@
             ],
             "exprs": {
               "CLIENT_SHARE_DIVISOR": "16"
+            }
+          },
+          {
+            "path": "crates/iroha_torii/src/da/source_quota.rs",
+            "symbols": [
+              "SHARE_OF_FREE"
+            ],
+            "exprs": {
+              "SHARE_OF_FREE": "3"
             }
           }
         ]
@@ -31912,28 +31863,6 @@
         }
       },
       {
-        "path": "crates/iroha_sccp/src/solana/record.rs",
-        "reason": "Fixed layout of the Solana program's event records: HEAD is the shared magic, route and time, BURN adds the message id, and MAX_RECORD_BYTES is that head plus the longest transfer payload, whose limit MAX_PAYLOAD_BYTES is listed separately. Every other record has one exact length. These widths describe accounts written on another chain; proof bytes and verifier work keep their own admission limits.",
-        "symbols": [
-          "HEAD",
-          "BURN",
-          "MAX_RECORD_BYTES"
-        ],
-        "exprs": {
-          "HEAD": "8 + 32 + 8",
-          "BURN": "HEAD + 32",
-          "MAX_RECORD_BYTES": "BURN + crate::v1::constants::MAX_PAYLOAD_BYTES"
-        },
-        "term_of": {
-          "HEAD": [
-            "crates/iroha_sccp/src/solana/record.rs: BURN"
-          ],
-          "BURN": [
-            "crates/iroha_sccp/src/solana/record.rs: MAX_RECORD_BYTES"
-          ]
-        }
-      },
-      {
         "path": "crates/iroha_torii/src/sccp/solana.rs",
         "reason": "A node remembers its last 256 complete Solana attestations of the current generation, so that repeated requests ask no other validator. Dropping an older one costs a new collection; it decides neither transaction admission nor block validity.",
         "symbols": [
@@ -31954,6 +31883,16 @@
           "MAX_REQUEST_BYTES": "1024",
           "MAX_SHARE_BYTES": "4 * 1024"
         }
+      },
+      {
+        "path": "crates/iroha_torii/src/torii_app_routed_read_http.rs",
+        "reason": "First step of the node-local retention credit of one application request body. It decides how much of the existing body pool a request owns before its first byte arrives; the endpoint's body limit and the pool's size are unchanged and have their own owners.",
+        "symbols": [
+          "APP_ROUTED_READ_BODY_INITIAL_CREDIT_BYTES"
+        ],
+        "exprs": {
+          "APP_ROUTED_READ_BODY_INITIAL_CREDIT_BYTES": "8 * 1024"
+        }
       }
     ],
     "literals": {
@@ -31961,6 +31900,28 @@
       "minimum": 2,
       "why": "A comparison with 0 or 1 tests presence, emptiness, sign or a single item. It is not a size, count or work bound and is not scanned.",
       "groups": [
+        {
+          "reason": "Torii backs off for up to five consecutive busy responses while building a local contract event index. This schedules background reads and has no effect on transaction or proof admission.",
+          "files": [
+            {
+              "path": "crates/iroha_torii/src/routing/contract_event_index.rs",
+              "sites": {
+                "busy < 5": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Torii sorts larger numeric and case-sensitive string membership lists for binary search. Smaller lists use linear search. The threshold selects a lookup algorithm without changing admission, result order or the query charge.",
+          "files": [
+            {
+              "path": "crates/iroha_torii/src/collections/engine.rs",
+              "sites": {
+                "len >= 32": 1
+              }
+            }
+          ]
+        },
         {
           "reason": "An identifier claim must have an original lease of at most two minutes. Restoration checks the interval between verification and expiry independently of work and payload budgets.",
           "files": [
@@ -33980,12 +33941,6 @@
             },
             {
               "path": "crates/iroha_torii/src/game.rs",
-              "sites": {
-                ".take(129)": 1
-              }
-            },
-            {
-              "path": "crates/iroha_torii/src/nft_market.rs",
               "sites": {
                 ".take(129)": 1
               }
@@ -37141,33 +37096,9 @@
               }
             },
             {
-              "path": "crates/iroha_core/src/state/taira_successor/cold/reader.rs",
-              "sites": {
-                "height < 2": 1
-              }
-            },
-            {
-              "path": "crates/iroha_core/src/state/taira_successor.rs",
-              "sites": {
-                "through < 2": 1
-              }
-            },
-            {
               "path": "crates/iroha_core/src/sumeragi/certified_chain/state_certificate.rs",
               "sites": {
                 "count < 2": 1
-              }
-            },
-            {
-              "path": "crates/iroha_core/src/kura/taira_append.rs",
-              "sites": {
-                "checkpoint.height < 2": 1
-              }
-            },
-            {
-              "path": "crates/iroha_core/src/sumeragi/node/taira_cut.rs",
-              "sites": {
-                "height > self.archived.height() + 2": 1
               }
             }
           ]
@@ -37179,17 +37110,6 @@
               "path": "crates/iroha_core/src/smartcontracts/isi/sorafs/reliability.rs",
               "sites": {
                 "u64::from_str_radix(deadline, 16).map_err(|_| invalid())? >= now": 1
-              }
-            }
-          ]
-        },
-        {
-          "reason": "The offline Taira restoration maps the name of a rejected World field to a diagnostic category. These comparisons decide whether that category replaces the general one and select the store label printed with it. The refusal is already decided, and they bound no size, count or work.",
-          "files": [
-            {
-              "path": "crates/iroha_core/src/state/taira_successor/cold.rs",
-              "sites": {
-                "category >= 279": 2
               }
             }
           ]
@@ -37535,6 +37455,19 @@
           ]
         },
         {
+          "reason": "Core decodes at most 128 KiB for one stored application poll. Both scope lookup and the casting window require at least three enrolled seats. These rules constrain the poll record and participation. The ballot envelope and per-block verifier budget retain their separate limits.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/governance/application_poll.rs",
+              "sites": {
+                "bytes.len() > 128 * 1024": 1,
+                "self.seats.len() >= 3": 1,
+                "poll.seats.len() >= 3": 1
+              }
+            }
+          ]
+        },
+        {
           "reason": "One producer-finance order admits up to sixteen customer advances, one to sixteen milestones and two to eight independent providers. These counts constrain the terms of that order and set no transaction envelope or proof budget.",
           "files": [
             {
@@ -37571,7 +37504,7 @@
           ]
         },
         {
-          "reason": "The producer finance book admits draw periods at offsets 0 through 255 and tracks at most 1,024 producers and 1,024 distinct credit clusters. These are capacities of an individual economic State record. The enclosing transaction and any proof retain their separate limits.",
+          "reason": "The producer finance book admits draw periods at offsets 0 through 255 and tracks at most 1,024 distinct credit clusters and 1,024 producers with exposure. These are capacities of an individual economic State record. The enclosing transaction and any proof retain their separate limits.",
           "files": [
             {
               "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs",

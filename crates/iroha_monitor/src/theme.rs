@@ -31,7 +31,8 @@ pub enum ThemePlayback {
         all(target_os = "linux", feature = "linux-builtin-synth")
     ))]
     Ensemble(maudio::device::Device<f32>),
-    Midi(Child),
+    /// An external player and the built-in score it reads, if it plays that one.
+    Midi(Child, Option<etenraku::DemoMidiFile>),
 }
 #[derive(Default)]
 pub struct ThemeOptions {
@@ -61,17 +62,20 @@ impl ThemeOptions {
     }
     fn start_audio(&self, start: impl FnOnce() -> Result<ThemePlayback>) -> Result<ThemePlayback> {
         if let Some(player) = &self.midi_player {
-            let path = match &self.midi_file {
-                Some(path) => path.clone(),
-                None => etenraku::write_demo_midi_file().wrap_err("write theme midi")?,
+            let mut command = tokio::process::Command::new(player);
+            let score = if let Some(path) = &self.midi_file {
+                command.arg(path);
+                None
+            } else {
+                let score = etenraku::write_demo_midi_file().wrap_err("write theme midi")?;
+                command.arg(score.path());
+                Some(score)
             };
-            Ok(ThemePlayback::Midi(
-                tokio::process::Command::new(player)
-                    .arg(path)
-                    .kill_on_drop(true)
-                    .spawn()
-                    .wrap_err("spawn midi player")?,
-            ))
+            let child = command
+                .kill_on_drop(true)
+                .spawn()
+                .wrap_err("spawn midi player")?;
+            Ok(ThemePlayback::Midi(child, score))
         } else {
             // Keep monitoring usable without a device. The footer offers a retry.
             Ok(start().unwrap_or(ThemePlayback::Unavailable))
@@ -95,7 +99,7 @@ impl ThemePlayback {
                     MusicStatus::Off
                 }
             }
-            Self::Midi(child) => match child.try_wait() {
+            Self::Midi(child, _) => match child.try_wait() {
                 Ok(None) => MusicStatus::On,
                 Ok(Some(_)) => MusicStatus::Off,
                 Err(_) => MusicStatus::Unavailable,
@@ -142,7 +146,7 @@ impl ThemePlayback {
             Self::Ensemble(mut device) => {
                 let _ = device.device_stop();
             }
-            Self::Midi(mut child) => {
+            Self::Midi(mut child, _score) => {
                 let _ = child.kill().await;
             }
         }

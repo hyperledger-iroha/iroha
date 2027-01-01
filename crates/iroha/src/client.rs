@@ -3192,6 +3192,52 @@ mod parliament_draft_response_validation_tests {
     }
 
     #[test]
+    fn attempt_draft_request_refuses_an_economic_motion() {
+        use iroha_data_model::governance::economics::{
+            MandateV1,
+            authority::{
+                EconomicActionV1, EconomicFindingsV1, EconomicMotionV1, EconomicProposalV1,
+                EconomicStageV1,
+            },
+            read_frame,
+        };
+
+        let bytes = include_bytes!("../../../fixtures/governance/parliament_funded_v1.nrt");
+        let mandate: MandateV1 = read_frame(bytes).expect("read funded mandate fixture");
+        let proposer = mandate.manager.clone();
+        let mut request = attempt_request();
+        assert!(validate_parliament_attempt_draft_request(&request).is_ok());
+
+        request.proposal = ProposalKind::EconomicMandate(Box::new(EconomicProposalV1 {
+            stage: EconomicStageV1::FirstAssembly,
+            motion: EconomicMotionV1 {
+                recusals: EconomicProposalV1::required_recusals(&proposer, &mandate, None)
+                    .expect("derive fixture recusals"),
+                proposer,
+                root: mandate.root,
+                facility: mandate.facility,
+                action: EconomicActionV1::Grant,
+                mandate: bytes.to_vec(),
+                findings: EconomicFindingsV1 {
+                    rules: [1; 32],
+                    agenda: [2; 32],
+                    interests: [3; 32],
+                    review: [4; 32],
+                    coordination: [5; 32],
+                    coverage_and_loss: [6; 32],
+                    custody_and_markets: [7; 32],
+                    conflicts_and_appeals: [8; 32],
+                },
+                constitution: None,
+                required_upgrade: None,
+            },
+        }));
+        let error = validate_parliament_attempt_draft_request(&request)
+            .expect_err("an economic motion needs its dedicated signed operation");
+        assert!(error.to_string().contains("CreateEconomicAttempt"));
+    }
+
+    #[test]
     fn transition_draft_response_is_bound_to_exact_digest_and_instruction() {
         let request = ParliamentTransitionDraftRequestV1 {
             version: PARLIAMENT_API_VERSION_V1,

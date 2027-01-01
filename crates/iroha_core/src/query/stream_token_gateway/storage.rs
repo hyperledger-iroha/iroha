@@ -527,12 +527,23 @@ pub struct WorldGatewayRows<'a, W: WorldReadOnly> {
 impl<'a, W: WorldReadOnly> WorldGatewayRows<'a, W> {
     /// Bind lazy typed reads to independently selected network and gateway identities.
     pub(crate) fn new(world: &'a W, network: &NetworkId, gateway: [u8; 32]) -> Result<Self, Error> {
-        read_current(world, network, gateway)?.ok_or(Error::Unavailable)?;
-        Ok(Self {
+        Self::load_current(world, network, gateway).map(|(rows, _)| rows)
+    }
+
+    /// Return the policy and head verified while binding the reader to this exact World.
+    /// A different view or a later publication still needs its own validation.
+    pub(crate) fn load_current(
+        world: &'a W,
+        network: &NetworkId,
+        gateway: [u8; 32],
+    ) -> Result<(Self, GatewayCurrentV1), Error> {
+        let current = read_current(world, network, gateway)?.ok_or(Error::Unavailable)?;
+        let rows = Self {
             world,
             network: *network,
             gateway,
-        })
+        };
+        Ok((rows, current))
     }
 }
 

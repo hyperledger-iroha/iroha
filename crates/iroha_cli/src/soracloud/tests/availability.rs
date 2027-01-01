@@ -530,6 +530,7 @@ fn app_preseed_counts_all_inrou_slots_in_one_roster() {
 
 #[test]
 fn deploy_rechecks_eligibility_before_pinning_and_before_submission() {
+    let token = token_file("token");
     let (dir, _) = service_fixture("inrou_availability_before_pins", InitTemplate::HttpService);
     let bundle_file = prepare_http_service_bundle(&dir, "deploy");
     let key = soracloud_fixture_key_pair(0x20);
@@ -571,8 +572,7 @@ fn deploy_rechecks_eligibility_before_pinning_and_before_submission() {
             receipt_out: None,
             inrou_host_receipts: Vec::new(),
             torii_url: Some(server.base_url.clone()),
-            api_token: Some("token".to_owned()),
-            api_token_file: None,
+            api_token_file: Some(token.path.clone()),
             timeout_secs: 5,
         }
         .run(MutationMode::Deploy, &authority, &key)

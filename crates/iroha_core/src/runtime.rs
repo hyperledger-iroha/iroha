@@ -33,7 +33,6 @@ pub(crate) mod native_game_capture;
 pub(crate) mod obligations;
 mod parliament_candidate_activation;
 pub(crate) mod restricted_dataspace_read;
-pub mod retired_host_profile;
 pub(crate) mod retirement;
 pub mod soracloud_service_permission;
 pub(crate) mod sorafs_authority;
@@ -60,6 +59,7 @@ pub use catalog::citizen_referenda::{
 };
 pub use catalog::kaigi_sessions::kaigi_sessions_enabled;
 pub(crate) use catalog::private_settlement_padding::private_settlement_padding_enabled;
+pub use catalog::single_rebind::application_polls_enabled;
 pub(crate) use catalog::single_rebind::{
     commission_only_registration, inrou_watermarks_enabled, nomination_weighted_election,
 };
@@ -158,6 +158,7 @@ pub fn activate_additions_for_testing(
         || through == catalog::additions::KAIGI_SESSIONS.module
         || through == catalog::additions::NPOS_ELECTION.module
         || through == catalog::additions::INROU_WATERMARKS.module
+        || through == catalog::additions::APPLICATION_POLLS.module
         || through == catalog::additions::STAKING_COMMISSION.module
         || through == catalog::additions::PRIVATE_SPONSORSHIP.module
         || through == catalog::additions::PRIVATE_FEE_CUSTODY.module
@@ -195,6 +196,7 @@ pub fn activate_additions_for_testing(
                 || addition.module == catalog::additions::KAIGI_SESSIONS.module
                 || addition.module == catalog::additions::NPOS_ELECTION.module
                 || addition.module == catalog::additions::INROU_WATERMARKS.module
+                || addition.module == catalog::additions::APPLICATION_POLLS.module
                 || addition.module == catalog::additions::STAKING_COMMISSION.module
                 || addition.module == catalog::additions::PRIVATE_SPONSORSHIP.module
                 || addition.module == catalog::additions::PRIVATE_FEE_CUSTODY.module

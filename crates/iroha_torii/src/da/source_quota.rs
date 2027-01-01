@@ -22,6 +22,9 @@ const TOTALS: &str = "totals.norito";
 const LIVE: &str = "live";
 const EVIDENCE: &str = "evidence";
 const STREAMS: &str = "streams";
+const PRODUCERS: &str = "producers";
+/// After its first ticket an ordinary producer may hold three times what it leaves free.
+const SHARE_OF_FREE: u64 = 3;
 const ROOT_LOCK: &str = "source-quota.lock";
 const QUOTA: &str = "source-quota";
 const ROW_BYTES: usize = 1024;
@@ -66,6 +69,7 @@ pub(in crate::da) struct Fragment {
 )]
 #[norito_schema(name = "iroha_torii::da::source::Reservation")]
 pub(in crate::da) struct Reservation {
+    owner: [u8; 32],
     pub(in crate::da) ticket: [u8; 32],
     manifest: [u8; 32],
     pub(in crate::da) lane: u32,
@@ -80,7 +84,7 @@ pub(in crate::da) struct Reservation {
 }
 
 /// A ledger change whose totals are durable but whose other files may not be.
-/// Stream charges are absolute, so completing or undoing a step twice is exact.
+/// Stream and producer charges are absolute, so completing or undoing a step twice is exact.
 #[derive(
     Clone,
     Debug,
@@ -90,9 +94,9 @@ pub(in crate::da) struct Reservation {
 )]
 #[norito_schema(name = "iroha_torii::da::source::Step")]
 enum Step {
-    /// The row and the stream charge before this admission.
+    /// The row and its charge before this admission.
     Admit(Reservation, u64),
-    /// The row and the stream charge without its shards.
+    /// The row and its charge without its shards.
     Retire(Reservation, u64),
     /// Rows of one stream and its charge without their evidence.
     Forget(Vec<Reservation>, u64),
@@ -158,6 +162,7 @@ fn stream_transaction(manifest: &DaManifestV1) -> io::Result<Option<[u8; 32]>> {
 pub(super) struct Source<'a> {
     pub(super) manifest: &'a DaManifestV1,
     pub(super) digest: [u8; 32],
+    pub(super) owner: [u8; 32],
     /// The frozen server assignment time.
     pub(super) assigned: u64,
     pub(super) sequence: u64,
@@ -170,6 +175,7 @@ impl Reservation {
         let &Source {
             manifest,
             digest,
+            owner,
             assigned,
             sequence,
             sidecar_bytes,
@@ -220,6 +226,7 @@ impl Reservation {
             charge += extent(chunk.length);
         }
         Ok(Self {
+            owner,
             ticket: *manifest.storage_ticket.as_bytes(),
             manifest: digest,
             lane: manifest.lane_id.as_u32(),
@@ -243,6 +250,14 @@ impl Reservation {
             return Err(invalid("invalid DA source reservation"));
         }
         Ok(())
+    }
+
+    /// Paid tickets belong to the opening's budget. Ordinary DA uses the producer's budget.
+    fn charge_path(&self) -> (&'static str, String) {
+        match self.fragment {
+            Some(fragment) => (STREAMS, charge_name(&fragment.transaction)),
+            None => (PRODUCERS, charge_name(&self.owner)),
+        }
     }
 
     fn span(&self) -> String {
@@ -400,7 +415,7 @@ impl Ledger {
             Some(Step::Admit(row, before)) => {
                 if self.row(&row)?.is_none() {
                     self.totals.remove(row.charge, row.fragment.is_some())?;
-                    self.set_stream_charge(&row, before)?;
+                    self.set_scope_charge(&row, before)?;
                 }
                 Ok(())
             }
@@ -446,20 +461,19 @@ impl Ledger {
         read_row(&self.control, wanted)
     }
 
-    fn stream_charge(&self, row: &Reservation) -> io::Result<u64> {
-        let (Some(fragment), Some(streams)) =
-            (row.fragment, self.control.open_child_optional(STREAMS)?)
-        else {
+    fn scope_charge(&self, row: &Reservation) -> io::Result<u64> {
+        let (directory, name) = row.charge_path();
+        let Some(charges) = self.control.open_child_optional(directory)? else {
             return Ok(0);
         };
-        streams
-            .read_optional(stream_name(&fragment.transaction), ROW_BYTES)?
+        charges
+            .read_optional(name, ROW_BYTES)?
             .map_or(Ok(0), |bytes| decode(&bytes, ROW_BYTES))
     }
 
     /// The charge of the stream of `row` together with that of `others`.
     fn account_charge(&self, row: &Reservation, others: &[[u8; 32]]) -> io::Result<u64> {
-        let mut charge = self.stream_charge(row)?;
+        let mut charge = self.scope_charge(row)?;
         if others.is_empty() {
             return Ok(charge);
         }
@@ -467,7 +481,7 @@ impl Ledger {
             return Ok(charge);
         };
         // An account can have many openings without media, so read only streams that have some.
-        let others: BTreeSet<String> = others.iter().map(stream_name).collect();
+        let others: BTreeSet<String> = others.iter().map(charge_name).collect();
         for name in streams.entries(MAX_ENTRIES)? {
             if name.to_str().is_some_and(|name| others.contains(name)) {
                 let other: u64 = decode(&streams.read(&name, ROW_BYTES)?, ROW_BYTES)?;
@@ -477,30 +491,20 @@ impl Ledger {
         Ok(charge)
     }
 
-    fn set_stream_charge(&self, row: &Reservation, charge: u64) -> io::Result<()> {
-        let Some(fragment) = row.fragment else {
-            return Ok(());
-        };
-        let streams = self.control.ensure_child(STREAMS)?;
+    fn set_scope_charge(&self, row: &Reservation, charge: u64) -> io::Result<()> {
+        let (directory, name) = row.charge_path();
+        let charges = self.control.ensure_child(directory)?;
         if charge == 0 {
-            return streams
-                .remove_private(stream_name(&fragment.transaction))
-                .map(drop);
+            return charges.remove_private(name).map(drop);
         }
-        write(
-            &self.control,
-            &streams,
-            &stream_name(&fragment.transaction),
-            &charge,
-            ROW_BYTES,
-        )
+        write(&self.control, &charges, &name, &charge, ROW_BYTES)
     }
 
     fn admit(&mut self, row: &Reservation) -> io::Result<()> {
-        let before = self.stream_charge(row)?;
+        let before = self.scope_charge(row)?;
         self.totals.add(row)?;
         self.save(Some(Step::Admit(row.clone(), before)))?;
-        self.set_stream_charge(row, before.saturating_add(row.charge))?;
+        self.set_scope_charge(row, before.saturating_add(row.charge))?;
         let span = self.control.ensure_child(LIVE)?.ensure_child(row.span())?;
         write(&self.control, &span, &row.row_name(), row, ROW_BYTES)
     }
@@ -513,14 +517,14 @@ impl Ledger {
         self.totals
             .remove(row.charge - row.evidence, row.fragment.is_some())?;
         let after = self
-            .stream_charge(row)?
+            .scope_charge(row)?
             .saturating_sub(row.charge - row.evidence);
         self.save(Some(Step::Retire(row.clone(), after)))?;
         self.finish_retire(row, after)
     }
 
     fn finish_retire(&self, row: &Reservation, after: u64) -> io::Result<()> {
-        self.set_stream_charge(row, after)?;
+        self.set_scope_charge(row, after)?;
         if let Some(fragment) = row.fragment {
             let stream = self
                 .control
@@ -557,7 +561,7 @@ impl Ledger {
             .ok_or_else(|| invalid("DA evidence charge overflow"))?;
         self.totals.remove(evidence, true)?;
         let after = match rows.first() {
-            Some(row) => self.stream_charge(row)?.saturating_sub(evidence),
+            Some(row) => self.scope_charge(row)?.saturating_sub(evidence),
             None => return Ok(()),
         };
         self.save(Some(Step::Forget(rows.clone(), after)))?;
@@ -566,7 +570,7 @@ impl Ledger {
 
     fn finish_forget(&self, rows: &[Reservation], after: u64) -> io::Result<()> {
         if let Some(row) = rows.first() {
-            self.set_stream_charge(row, after)?;
+            self.set_scope_charge(row, after)?;
         }
         let Some(evidence) = self.control.open_child_optional(EVIDENCE)? else {
             return Ok(());
@@ -709,8 +713,8 @@ impl Ledger {
     }
 }
 
-fn stream_name(transaction: &[u8; 32]) -> String {
-    format!("{}.norito", hex::encode(transaction))
+fn charge_name(key: &[u8; 32]) -> String {
+    format!("{}.norito", hex::encode(key))
 }
 
 fn evidence_name(sequence: u64, ticket: &[u8; 32]) -> String {
@@ -946,7 +950,19 @@ pub(super) fn reserve(
                 "source_storage_budget_bytes",
             ));
         }
-        let used = ledger.stream_charge(&wanted)?;
+        let used = ledger.scope_charge(&wanted)?;
+        // The total check above includes temporary staging. Only retained bytes count
+        // against the producer, and a first ticket may use whatever space remains.
+        let free = budget.total - ledger.totals.charge - wanted.charge;
+        if wanted.fragment.is_none()
+            && used > 0
+            && used.saturating_add(wanted.charge) > free.saturating_mul(SHARE_OF_FREE)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "DA producer holds its share of the retained source budget",
+            ));
+        }
         if wanted.fragment.is_some() && wanted.charge > budget.stream.saturating_sub(used) {
             return Err(full(
                 "this stream",
@@ -1106,6 +1122,7 @@ pub(in crate::da) fn kept(
     let wanted = Reservation::new(&Source {
         manifest,
         digest: [0; 32],
+        owner: [0; 32],
         assigned,
         sequence: 0,
         sidecar_bytes: 0,
@@ -1234,6 +1251,7 @@ pub(super) fn verify_lease(
     let mut nominal = Reservation::new(&Source {
         manifest,
         digest: *digest,
+        owner: [0; 32],
         assigned,
         sequence: 0,
         sidecar_bytes: 0,
@@ -1245,6 +1263,8 @@ pub(super) fn verify_lease(
     }
     let row =
         read_row(&control, &nominal)?.ok_or_else(|| invalid("missing DA source reservation"))?;
+    // Reading a lease does not charge a producer. The manifest omits the owner.
+    nominal.owner = row.owner;
     // The manifest names neither the DA sequence nor the size of the signed
     // metadata. The caller checks both against the signed receipt and scope.
     if let (Some(own), Some(stored)) = (&mut nominal.fragment, row.fragment)

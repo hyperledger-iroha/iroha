@@ -75,7 +75,7 @@ def _aggregate_payload() -> Dict[str, Any]:
 
 def test_connect_aggregate_rejects_missing_context_before_dispatch() -> None:
     session = RecordingSession()
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     with pytest.raises(ValueError, match="ToriiOperatorSigningContext"):
         client.get_connect_status()
@@ -88,7 +88,7 @@ def test_connect_aggregate_signs_exact_target_once_and_parses_payload() -> None:
     session.queue(StubResponse(payload=_aggregate_payload()))
     captured: List[bytes] = []
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         operator_signing_context=_operator_context(captured),
     )
@@ -111,7 +111,7 @@ def test_connect_aggregate_signs_exact_target_once_and_parses_payload() -> None:
     target = "/v1/connect/status/aggregate"
     assert len(session.calls) == 1
     call = session.calls[0]
-    assert call["url"] == f"http://node.test{target}"
+    assert call["url"] == f"https://node.test{target}"
     assert call["params"] == {}
     assert call["data"] is None
     assert call["allow_redirects"] is False

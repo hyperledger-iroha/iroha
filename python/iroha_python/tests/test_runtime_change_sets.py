@@ -90,7 +90,7 @@ def _drafted(payload_hex: str) -> Dict[str, Any]:
 
 def _client(session: RecordingSession) -> ToriiClient:
     return ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         chain_discriminant=753,
         operator_signing_context=OPERATOR_CONTEXT,
@@ -104,7 +104,7 @@ def _operator_signed(call: Dict[str, Any]) -> bool:
 
 def test_runtime_upgrade_routes_are_operator_routes() -> None:
     session = RecordingSession(StubResponse(payload=_snapshot()))
-    client = ToriiClient("http://node.test", session=session, chain_discriminant=753)
+    client = ToriiClient("https://node.test", session=session, chain_discriminant=753)
 
     for call in (
         client.list_runtime_upgrades,

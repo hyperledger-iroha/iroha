@@ -9,8 +9,8 @@
 //! lowercase hex while signed bodies and paths retain I105. Protected GETs
 //! require the exact `NetworkId` and local key.
 //!
-//! For `iroha soracloud service config-set`, use `--api-token-file PATH`
-//! to keep the Torii token out of process arguments. Supply a private
+//! Local accounts can read process arguments, so every command takes the Torii
+//! token as `--api-token-file PATH` and none takes its value. Supply a private
 //! single-link file with one visible ASCII token and an optional final LF.
 use crate::{
     Run, RunContext,
@@ -475,7 +475,7 @@ fn validate_unpublished_deployment_source(bundle: &UnpublishedDeploymentBundleV1
 }
 macro_rules! define_torii_args {
     (
-        $url_doc:literal, $token_doc:literal, $timeout_doc:literal;
+        $url_doc:literal, $timeout_doc:literal;
         $(#[$meta:meta])*
         pub struct $name:ident { $($fields:tt)* }
     ) => {
@@ -486,9 +486,10 @@ macro_rules! define_torii_args {
             #[doc = $url_doc]
             #[arg(long, value_name = "URL")]
             torii_url: Option<String>,
-            #[doc = $token_doc]
-            #[arg(long, value_name = "TOKEN")]
-            api_token: Option<String>,
+            /// Read the optional `x-api-token` value from a private file of at most 65536 bytes.
+            /// Supply visible ASCII without spaces and at most one final LF.
+            #[arg(long, value_name = "PATH")]
+            api_token_file: Option<PathBuf>,
             #[doc = $timeout_doc]
             #[arg(
                 long,
@@ -2009,7 +2010,6 @@ impl AppInitArgs {
 }
 define_torii_args! {
     " Torii base URL for the canonical app-infra release mutation.",
-    " Optional API token sent as `x-api-token`. Prefer --api-token-file, because local users can read command arguments.",
     " Positive timeout for each Torii request, including artifact transfer and each pin approval wait.";
     /// Canonical app-infra mutation arguments shared by `app release` and `app upgrade`.
     pub struct AppReleaseMutationArgs {
@@ -2029,15 +2029,11 @@ define_torii_args! {
         /// Save the committed Inrou transaction and revision for `soracloud wait` in a new absolute owner-only file.
         #[arg(long, value_name = "PATH")]
         receipt_out: Option<PathBuf>,
-        /// Read x-api-token from a private file of at most 65536 bytes.
-        /// Supply visible ASCII without spaces and at most one final LF.
-        #[arg(long, value_name = "PATH", conflicts_with = "api_token")]
-        api_token_file: Option<PathBuf>,
     }
 }
 impl AppReleaseMutationArgs {
     fn uses_api_token(&self) -> bool {
-        self.api_token.is_some() || self.api_token_file.is_some()
+        self.api_token_file.is_some()
     }
     #[cfg(test)]
     fn run(
@@ -2046,11 +2042,9 @@ impl AppReleaseMutationArgs {
         authority: &AccountId,
         key_pair: &KeyPair,
     ) -> Result<AppMutationOutput> {
-        with_api_token(
-            self.api_token.as_deref(),
-            self.api_token_file.as_deref(),
-            |api_token| self.release(mode, api_token, authority, key_pair),
-        )
+        with_api_token(self.api_token_file.as_deref(), |api_token| {
+            self.release(mode, api_token, authority, key_pair)
+        })
     }
     fn release(
         &self,
@@ -2514,36 +2508,22 @@ impl AppReleaseMutationArgs {
 }
 define_torii_args! {
     " Torii base URL for authoritative Soracloud status.",
-    " Optional API token sent as `x-api-token` when querying live control-plane APIs.",
     " HTTP timeout for live control-plane status query.";
     /// Arguments for `soracloud app status`.
     pub struct AppStatusArgs {
         /// Path to a `SoracloudAppManifestV1` JSON document.
         #[arg(long, value_name = "PATH", default_value = "app_manifest.json")]
         manifest: PathBuf,
-        /// Read x-api-token from a private file of at most 65536 bytes.
-        /// Supply visible ASCII without spaces and at most one final LF.
-        #[arg(long, value_name = "PATH", conflicts_with = "api_token")]
-        api_token_file: Option<PathBuf>,
     }
 }
 impl AppStatusArgs {
-    fn run(self) -> Result<AppStatusOutput> {
-        self.run_for_release(None)
+    fn run(mut self) -> Result<AppStatusOutput> {
+        let file = self.api_token_file.take();
+        with_api_token(file.as_deref(), |api_token| self.execute(api_token, None))
     }
 
-    /// Require the exact hosted revisions of one submission. A later restart or
-    /// release cannot confirm it.
-    fn run_for_release(
-        mut self,
-        submitted: Option<&[readiness::ExpectedInrouRevision]>,
-    ) -> Result<AppStatusOutput> {
-        let (inline, file) = (self.api_token.take(), self.api_token_file.take());
-        with_api_token(inline.as_deref(), file.as_deref(), |api_token| {
-            self.execute(api_token, submitted)
-        })
-    }
-
+    /// With `submitted`, require the exact hosted revisions of one submission. A later
+    /// restart or release cannot confirm it.
     fn execute(
         self,
         api_token: Option<&str>,
@@ -3201,7 +3181,7 @@ impl PreseedNetworkArgs {
         let Some(torii_url) = self.torii_url.as_deref() else {
             return Ok(None);
         };
-        with_api_token(None, self.api_token_file.as_deref(), |api_token| {
+        with_api_token(self.api_token_file.as_deref(), |api_token| {
             let (_, status) =
                 fetch_torii_soracloud_status(torii_url, None, api_token, timeout_secs)?;
             let (_, snapshot) = decode_network_control_plane_snapshot(&status)?;
@@ -3598,11 +3578,9 @@ impl AppReleaseArgs {
         authority: &AccountId,
         key_pair: &KeyPair,
     ) -> Result<AppReleaseOutput> {
-        with_api_token(
-            self.mutation.api_token.as_deref(),
-            self.mutation.api_token_file.as_deref(),
-            |api_token| self.release(mode, api_token, authority, key_pair),
-        )
+        with_api_token(self.mutation.api_token_file.as_deref(), |api_token| {
+            self.release(mode, api_token, authority, key_pair)
+        })
     }
     fn release(
         &self,
@@ -3704,11 +3682,10 @@ impl AppReleaseArgs {
         let status_response = AppStatusArgs {
             manifest: manifest_path.clone(),
             torii_url: Some(torii_url.clone()),
-            api_token: api_token.map(str::to_owned),
             api_token_file: None,
             timeout_secs,
         }
-        .run_for_release(Some(&release_response.inrou_revisions))
+        .execute(api_token, Some(&release_response.inrou_revisions))
         .wrap_err_with(|| {
             let next = if saved_receipt {
                 "Use `soracloud wait` with the saved receipt"
@@ -4847,9 +4824,10 @@ macro_rules! define_live_mutation_args {
             #[doc = $url_doc]
             #[arg(long, value_name = "URL")]
             torii_url: Option<String>,
-            /// Optional API token sent as `x-api-token` when mutating live control-plane APIs.
-            #[arg(long, value_name = "TOKEN")]
-            api_token: Option<String>,
+            /// Read the optional `x-api-token` value from a private file of at most 65536 bytes.
+            /// Supply visible ASCII without spaces and at most one final LF.
+            #[arg(long, value_name = "PATH")]
+            api_token_file: Option<PathBuf>,
             /// HTTP timeout for live control-plane mutations.
             #[arg(long, value_name = "SECS", default_value_t = 10)]
             timeout_secs: u64,
@@ -4857,19 +4835,32 @@ macro_rules! define_live_mutation_args {
     };
 }
 macro_rules! post_live_mutation {
-    ($args:expr, $torii_url:expr, $endpoint:expr, $request:expr) => {
+    ($args:expr, $api_token:expr, $torii_url:expr, $endpoint:expr, $request:expr) => {
         post_torii_soracloud_mutation(
             $torii_url,
             $endpoint,
             $request,
-            $args.api_token.as_deref(),
+            $api_token,
             $args.timeout_secs,
         )
     };
 }
+/// Give a command the `run` that reads `--api-token-file` before any other work and hands the
+/// token to the command's `execute`.
+macro_rules! run_with_api_token {
+    ($name:ident($($argument:ident: $kind:ty),*)) => {
+        impl $name {
+            fn run(mut self, $($argument: $kind),*) -> Result<norito::json::Value> {
+                let file = self.api_token_file.take();
+                with_api_token(file.as_deref(), |api_token| {
+                    self.execute(api_token, $($argument),*)
+                })
+            }
+        }
+    };
+}
 define_torii_args! {
     " Torii base URL of the authoritative control plane.",
-    " Optional API token sent as `x-api-token`. Prefer --api-token-file, because local users can read command arguments.",
     " Positive timeout for each Torii request, including artifact transfer and each pin approval wait.";
     /// Arguments shared by every `soracloud service` deploy and upgrade command.
     pub struct ServiceReleaseArgs {
@@ -4901,15 +4892,11 @@ define_torii_args! {
         /// Save the committed Inrou transaction and revision for `soracloud wait` in a new absolute owner-only file.
         #[arg(long, value_name = "PATH")]
         receipt_out: Option<PathBuf>,
-        /// Read x-api-token from a private file of at most 65536 bytes.
-        /// Supply visible ASCII without spaces and at most one final LF.
-        #[arg(long, value_name = "PATH", conflicts_with = "api_token")]
-        api_token_file: Option<PathBuf>,
     }
 }
 impl ServiceReleaseArgs {
     fn uses_api_token(&self) -> bool {
-        self.api_token.is_some() || self.api_token_file.is_some()
+        self.api_token_file.is_some()
     }
     fn run(
         &self,
@@ -4917,11 +4904,9 @@ impl ServiceReleaseArgs {
         authority: &AccountId,
         key_pair: &KeyPair,
     ) -> Result<ServiceMutationOutput> {
-        with_api_token(
-            self.api_token.as_deref(),
-            self.api_token_file.as_deref(),
-            |api_token| self.release(mode, api_token, authority, key_pair),
-        )
+        with_api_token(self.api_token_file.as_deref(), |api_token| {
+            self.release(mode, api_token, authority, key_pair)
+        })
     }
     fn release(
         &self,
@@ -5122,12 +5107,9 @@ pub struct StatusArgs {
     /// `/v1/soracloud/status` from the authoritative control plane.
     #[arg(long, value_name = "URL")]
     torii_url: Option<String>,
-    /// Optional API token sent as `x-api-token` when querying Torii.
-    #[arg(long, value_name = "TOKEN")]
-    api_token: Option<String>,
-    /// Read x-api-token from a private file of at most 65536 bytes.
+    /// Read the optional `x-api-token` value from a private file of at most 65536 bytes.
     /// Supply visible ASCII without spaces and at most one final LF.
-    #[arg(long, value_name = "PATH", conflicts_with = "api_token")]
+    #[arg(long, value_name = "PATH")]
     api_token_file: Option<PathBuf>,
     /// HTTP timeout for Torii status requests.
     #[arg(long, value_name = "SECS", default_value_t = 10)]
@@ -5135,10 +5117,8 @@ pub struct StatusArgs {
 }
 impl StatusArgs {
     fn run(mut self) -> Result<StatusOutput> {
-        let (inline, file) = (self.api_token.take(), self.api_token_file.take());
-        with_api_token(inline.as_deref(), file.as_deref(), |api_token| {
-            self.execute(api_token)
-        })
+        let file = self.api_token_file.take();
+        with_api_token(file.as_deref(), |api_token| self.execute(api_token))
     }
 
     fn execute(self, api_token: Option<&str>) -> Result<StatusOutput> {
@@ -5186,10 +5166,6 @@ define_live_mutation_args! {
         /// Path to a JSON document used as the config value.
         #[arg(long, value_name = "PATH")]
         value_file: Option<PathBuf>,
-        /// Read x-api-token from a private file of at most 65536 bytes.
-        /// Supply visible ASCII without spaces and at most one final LF.
-        #[arg(long, value_name = "PATH", conflicts_with = "api_token")]
-        api_token_file: Option<PathBuf>,
     }
 }
 
@@ -5209,21 +5185,16 @@ fn parse_api_token(bytes: &[u8]) -> Result<&str> {
 /// A Torii error body can echo request headers, so the credential is removed from
 /// the error text. The zeroizing buffer is dropped when the command returns.
 fn with_api_token<T>(
-    inline: Option<&str>,
     path: Option<&Path>,
     run: impl FnOnce(Option<&str>) -> Result<T>,
 ) -> Result<T> {
-    match (inline, path) {
-        (Some(_), Some(_)) => Err(eyre!("--api-token and --api-token-file conflict")),
-        (None, Some(path)) => {
-            let bytes = iroha_fs::read_private(path, MAX_API_TOKEN_FILE_BYTES)
-                .map_err(|_| eyre!("failed to read private --api-token-file"))?;
-            let token = parse_api_token(&bytes)?;
-            run(Some(token)).map_err(|error| redact_api_token(error, token))
-        }
-        (Some(token), None) => run(Some(token)).map_err(|error| redact_api_token(error, token)),
-        (None, None) => run(None),
-    }
+    let Some(path) = path else {
+        return run(None);
+    };
+    let bytes = iroha_fs::read_private(path, MAX_API_TOKEN_FILE_BYTES)
+        .map_err(|_| eyre!("failed to read private --api-token-file"))?;
+    let token = parse_api_token(&bytes)?;
+    run(Some(token)).map_err(|error| redact_api_token(error, token))
 }
 
 /// Keep the original error unless its rendered chain contains the credential.
@@ -5275,23 +5246,19 @@ impl ConfigSetArgs {
             value_json,
             key_pair,
         )?;
-        let (_, payload) = with_api_token(
-            self.api_token.as_deref(),
-            self.api_token_file.as_deref(),
-            |token| {
-                post_torii_soracloud_mutation(
-                    torii_url,
-                    endpoints::CONFIG_SET,
-                    &request,
-                    token,
-                    self.timeout_secs,
-                )
-                .map_err(|error| match self.api_token_file {
-                    Some(_) => hide_config_value(&error),
-                    None => error,
-                })
-            },
-        )?;
+        let (_, payload) = with_api_token(self.api_token_file.as_deref(), |token| {
+            post_torii_soracloud_mutation(
+                torii_url,
+                endpoints::CONFIG_SET,
+                &request,
+                token,
+                self.timeout_secs,
+            )
+            .map_err(|error| match self.api_token_file {
+                Some(_) => hide_config_value(&error),
+                None => error,
+            })
+        })?;
         let mut payload = payload;
         attach_service_plan_to_output(&mut payload, service_plan)?;
         Ok(payload)
@@ -5313,20 +5280,10 @@ define_live_mutation_args! {
         /// Stable service-scoped config name.
         #[arg(long, value_name = "NAME")]
         config_name: String,
-        /// Read x-api-token from a private file of at most 65536 bytes.
-        /// Supply visible ASCII without spaces and at most one final LF.
-        #[arg(long, value_name = "PATH", conflicts_with = "api_token")]
-        api_token_file: Option<PathBuf>,
     }
 }
+run_with_api_token!(ConfigDeleteArgs(key_pair: &KeyPair));
 impl ConfigDeleteArgs {
-    fn run(mut self, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        let (inline, file) = (self.api_token.take(), self.api_token_file.take());
-        with_api_token(inline.as_deref(), file.as_deref(), |api_token| {
-            self.execute(api_token, key_pair)
-        })
-    }
-
     fn execute(self, api_token: Option<&str>, key_pair: &KeyPair) -> Result<norito::json::Value> {
         let service_plan =
             maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
@@ -5353,7 +5310,6 @@ impl ConfigDeleteArgs {
 }
 define_torii_args! {
     " Torii base URL for authoritative `service/config/status`.",
-    " Optional API token sent as `x-api-token` when querying live control-plane APIs.",
     " HTTP timeout for live control-plane queries.";
     /// Arguments for `soracloud service config-status`.
     pub struct ConfigStatusArgs {
@@ -5369,20 +5325,10 @@ define_torii_args! {
         /// Optional config name filter.
         #[arg(long, value_name = "NAME")]
         config_name: Option<String>,
-        /// Read x-api-token from a private file of at most 65536 bytes.
-        /// Supply visible ASCII without spaces and at most one final LF.
-        #[arg(long, value_name = "PATH", conflicts_with = "api_token")]
-        api_token_file: Option<PathBuf>,
     }
 }
+run_with_api_token!(ConfigStatusArgs());
 impl ConfigStatusArgs {
-    fn run(mut self) -> Result<norito::json::Value> {
-        let (inline, file) = (self.api_token.take(), self.api_token_file.take());
-        with_api_token(inline.as_deref(), file.as_deref(), |api_token| {
-            self.execute(api_token)
-        })
-    }
-
     fn execute(self, api_token: Option<&str>) -> Result<norito::json::Value> {
         let service_plan =
             maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
@@ -5424,20 +5370,10 @@ define_live_mutation_args! {
         /// Path to a `SecretEnvelopeV1` JSON document.
         #[arg(long, value_name = "PATH")]
         secret_file: PathBuf,
-        /// Read x-api-token from a private file of at most 65536 bytes.
-        /// Supply visible ASCII without spaces and at most one final LF.
-        #[arg(long, value_name = "PATH", conflicts_with = "api_token")]
-        api_token_file: Option<PathBuf>,
     }
 }
+run_with_api_token!(SecretSetArgs(key_pair: &KeyPair));
 impl SecretSetArgs {
-    fn run(mut self, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        let (inline, file) = (self.api_token.take(), self.api_token_file.take());
-        with_api_token(inline.as_deref(), file.as_deref(), |api_token| {
-            self.execute(api_token, key_pair)
-        })
-    }
-
     fn execute(self, api_token: Option<&str>, key_pair: &KeyPair) -> Result<norito::json::Value> {
         let service_plan =
             maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
@@ -5485,20 +5421,10 @@ define_live_mutation_args! {
         /// Stable service-scoped secret name.
         #[arg(long, value_name = "NAME")]
         secret_name: String,
-        /// Read x-api-token from a private file of at most 65536 bytes.
-        /// Supply visible ASCII without spaces and at most one final LF.
-        #[arg(long, value_name = "PATH", conflicts_with = "api_token")]
-        api_token_file: Option<PathBuf>,
     }
 }
+run_with_api_token!(SecretDeleteArgs(key_pair: &KeyPair));
 impl SecretDeleteArgs {
-    fn run(mut self, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        let (inline, file) = (self.api_token.take(), self.api_token_file.take());
-        with_api_token(inline.as_deref(), file.as_deref(), |api_token| {
-            self.execute(api_token, key_pair)
-        })
-    }
-
     fn execute(self, api_token: Option<&str>, key_pair: &KeyPair) -> Result<norito::json::Value> {
         let service_plan =
             maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
@@ -5525,7 +5451,6 @@ impl SecretDeleteArgs {
 }
 define_torii_args! {
     " Torii base URL for authoritative `service/secret/status`.",
-    " Optional API token sent as `x-api-token` when querying live control-plane APIs.",
     " HTTP timeout for live control-plane queries.";
     /// Arguments for `soracloud service secret-status`.
     pub struct SecretStatusArgs {
@@ -5541,20 +5466,10 @@ define_torii_args! {
         /// Optional secret name filter.
         #[arg(long, value_name = "NAME")]
         secret_name: Option<String>,
-        /// Read x-api-token from a private file of at most 65536 bytes.
-        /// Supply visible ASCII without spaces and at most one final LF.
-        #[arg(long, value_name = "PATH", conflicts_with = "api_token")]
-        api_token_file: Option<PathBuf>,
     }
 }
+run_with_api_token!(SecretStatusArgs());
 impl SecretStatusArgs {
-    fn run(mut self) -> Result<norito::json::Value> {
-        let (inline, file) = (self.api_token.take(), self.api_token_file.take());
-        with_api_token(inline.as_deref(), file.as_deref(), |api_token| {
-            self.execute(api_token)
-        })
-    }
-
     fn execute(self, api_token: Option<&str>) -> Result<norito::json::Value> {
         let service_plan =
             maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
@@ -5579,7 +5494,6 @@ impl SecretStatusArgs {
 }
 define_torii_args! {
     " Torii base URL to execute rollback against authoritative control-plane APIs.",
-    " Optional API token sent as `x-api-token` when mutating live control-plane APIs.",
     " HTTP timeout for Torii mutation requests.";
     /// Arguments for `soracloud service rollback`.
     pub struct RollbackArgs {
@@ -5598,19 +5512,13 @@ define_torii_args! {
         /// Save the committed Inrou transaction and revision for `soracloud wait` in a new absolute owner-only file.
         #[arg(long, value_name = "PATH")]
         receipt_out: Option<PathBuf>,
-        /// Read x-api-token from a private file of at most 65536 bytes.
-        /// Supply visible ASCII without spaces and at most one final LF.
-        #[arg(long, value_name = "PATH", conflicts_with = "api_token")]
-        api_token_file: Option<PathBuf>,
     }
 }
 impl RollbackArgs {
     fn run(self, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        with_api_token(
-            self.api_token.as_deref(),
-            self.api_token_file.as_deref(),
-            |api_token| self.roll_back(api_token, key_pair),
-        )
+        with_api_token(self.api_token_file.as_deref(), |api_token| {
+            self.roll_back(api_token, key_pair)
+        })
     }
     fn roll_back(
         &self,
@@ -5668,7 +5576,6 @@ impl RollbackArgs {
 }
 define_torii_args! {
     " Torii base URL to execute a deterministic IVM rollout against authoritative control-plane APIs.",
-    " Optional API token sent as `x-api-token` when mutating live control-plane APIs.",
     " HTTP timeout for Torii mutation requests.";
     /// Arguments for `soracloud service rollout` on deterministic IVM services.
     pub struct RolloutArgs {
@@ -5693,20 +5600,10 @@ define_torii_args! {
         /// Governance transaction hash linked to this rollout action.
         #[arg(long, value_name = "HASH")]
         governance_tx_hash: Hash,
-        /// Read x-api-token from a private file of at most 65536 bytes.
-        /// Supply visible ASCII without spaces and at most one final LF.
-        #[arg(long, value_name = "PATH", conflicts_with = "api_token")]
-        api_token_file: Option<PathBuf>,
     }
 }
+run_with_api_token!(RolloutArgs(key_pair: &KeyPair));
 impl RolloutArgs {
-    fn run(mut self, key_pair: &KeyPair) -> Result<norito::json::Value> {
-        let (inline, file) = (self.api_token.take(), self.api_token_file.take());
-        with_api_token(inline.as_deref(), file.as_deref(), |api_token| {
-            self.execute(api_token, key_pair)
-        })
-    }
-
     fn execute(self, api_token: Option<&str>, key_pair: &KeyPair) -> Result<norito::json::Value> {
         let service_plan = match (self.container.as_deref(), self.service.as_deref()) {
             (Some(container_manifest), Some(service_manifest)) => Some(
@@ -5784,8 +5681,14 @@ define_live_mutation_args! {
         autonomy_budget_units: u64,
     }
 }
+run_with_api_token!(AgentDeployArgs(authority: &AccountId, key_pair: &KeyPair));
 impl AgentDeployArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
+    fn execute(
+        self,
+        api_token: Option<&str>,
+        authority: &AccountId,
+        key_pair: &KeyPair,
+    ) -> Result<norito::json::Value> {
         if self.lease_blocks == 0 {
             return Err(eyre!("--lease-blocks must be greater than zero"));
         }
@@ -5803,12 +5706,18 @@ impl AgentDeployArgs {
             authority,
             key_pair,
         )?;
-        let (_, payload) = post_live_mutation!(self, torii_url, endpoints::AGENT_DEPLOY, &request)?;
+        let (_, payload) = post_live_mutation!(
+            self,
+            api_token,
+            torii_url,
+            endpoints::AGENT_DEPLOY,
+            &request
+        )?;
         report_submitted(&payload, || {
             let (_, status_payload) = fetch_torii_soracloud_agent_status(
                 torii_url,
                 Some(&apartment_name),
-                self.api_token.as_deref(),
+                api_token,
                 self.timeout_secs,
             )?;
             build_agent_mutation_output(&payload, &status_payload, &apartment_name, "Deploy")
@@ -5827,8 +5736,14 @@ define_live_mutation_args! {
         lease_blocks: u64,
     }
 }
+run_with_api_token!(AgentLeaseRenewArgs(authority: &AccountId, key_pair: &KeyPair));
 impl AgentLeaseRenewArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
+    fn execute(
+        self,
+        api_token: Option<&str>,
+        authority: &AccountId,
+        key_pair: &KeyPair,
+    ) -> Result<norito::json::Value> {
         if self.lease_blocks == 0 {
             return Err(eyre!("--lease-blocks must be greater than zero"));
         }
@@ -5839,13 +5754,18 @@ impl AgentLeaseRenewArgs {
             authority,
             key_pair,
         )?;
-        let (_, payload) =
-            post_live_mutation!(self, torii_url, endpoints::AGENT_LEASE_RENEW, &request)?;
+        let (_, payload) = post_live_mutation!(
+            self,
+            api_token,
+            torii_url,
+            endpoints::AGENT_LEASE_RENEW,
+            &request
+        )?;
         report_submitted(&payload, || {
             let (_, status_payload) = fetch_torii_soracloud_agent_status(
                 torii_url,
                 Some(&self.apartment_name),
-                self.api_token.as_deref(),
+                api_token,
                 self.timeout_secs,
             )?;
             build_agent_mutation_output(
@@ -5869,18 +5789,29 @@ define_live_mutation_args! {
         reason: String,
     }
 }
+run_with_api_token!(AgentRestartArgs(authority: &AccountId, key_pair: &KeyPair));
 impl AgentRestartArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
+    fn execute(
+        self,
+        api_token: Option<&str>,
+        authority: &AccountId,
+        key_pair: &KeyPair,
+    ) -> Result<norito::json::Value> {
         let torii_url = require_torii_url(self.torii_url.as_deref())?;
         let request =
             signed_agent_restart_request(&self.apartment_name, &self.reason, authority, key_pair)?;
-        let (_, payload) =
-            post_live_mutation!(self, torii_url, endpoints::AGENT_RESTART, &request)?;
+        let (_, payload) = post_live_mutation!(
+            self,
+            api_token,
+            torii_url,
+            endpoints::AGENT_RESTART,
+            &request
+        )?;
         report_submitted(&payload, || {
             let (_, status_payload) = fetch_torii_soracloud_agent_status(
                 torii_url,
                 Some(&self.apartment_name),
-                self.api_token.as_deref(),
+                api_token,
                 self.timeout_secs,
             )?;
             build_agent_mutation_output(&payload, &status_payload, &self.apartment_name, "Restart")
@@ -5889,7 +5820,6 @@ impl AgentRestartArgs {
 }
 define_torii_args! {
     " Torii base URL for authoritative `agent/status`.",
-    " Optional API token sent as `x-api-token` when querying live control-plane APIs.",
     " HTTP timeout for live control-plane status query.";
     /// Arguments for `iroha soracloud agent status`.
     pub struct AgentStatusArgs {
@@ -5898,13 +5828,14 @@ define_torii_args! {
         apartment_name: Option<String>,
     }
 }
+run_with_api_token!(AgentStatusArgs());
 impl AgentStatusArgs {
-    fn run(self) -> Result<norito::json::Value> {
+    fn execute(self, api_token: Option<&str>) -> Result<norito::json::Value> {
         let torii_url = require_torii_url(self.torii_url.as_deref())?;
         let (_, payload) = fetch_torii_soracloud_agent_status(
             torii_url,
             self.apartment_name.as_deref(),
-            self.api_token.as_deref(),
+            api_token,
             self.timeout_secs,
         )?;
         Ok(payload)
@@ -5928,8 +5859,14 @@ define_live_mutation_args! {
         amount: Quantity,
     }
 }
+run_with_api_token!(AgentWalletSpendArgs(authority: &AccountId, key_pair: &KeyPair));
 impl AgentWalletSpendArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
+    fn execute(
+        self,
+        api_token: Option<&str>,
+        authority: &AccountId,
+        key_pair: &KeyPair,
+    ) -> Result<norito::json::Value> {
         let torii_url = require_torii_url(self.torii_url.as_deref())?;
         let asset_definition = parse_agent_wallet_asset_definition(&self.asset_definition)
             .map_err(|error| eyre!("invalid --asset-definition: {error}"))?;
@@ -5941,13 +5878,18 @@ impl AgentWalletSpendArgs {
             authority,
             key_pair,
         )?;
-        let (_, payload) =
-            post_live_mutation!(self, torii_url, endpoints::AGENT_WALLET_SPEND, &request)?;
+        let (_, payload) = post_live_mutation!(
+            self,
+            api_token,
+            torii_url,
+            endpoints::AGENT_WALLET_SPEND,
+            &request
+        )?;
         report_submitted(&payload, || {
             let (_, status_payload) = fetch_torii_soracloud_agent_status(
                 torii_url,
                 Some(&self.apartment_name),
-                self.api_token.as_deref(),
+                api_token,
                 self.timeout_secs,
             )?;
             build_wallet_spend_output(
@@ -5971,8 +5913,14 @@ define_live_mutation_args! {
         request_id: String,
     }
 }
+run_with_api_token!(AgentWalletApproveArgs(authority: &AccountId, key_pair: &KeyPair));
 impl AgentWalletApproveArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
+    fn execute(
+        self,
+        api_token: Option<&str>,
+        authority: &AccountId,
+        key_pair: &KeyPair,
+    ) -> Result<norito::json::Value> {
         let torii_url = require_torii_url(self.torii_url.as_deref())?;
         let request = signed_agent_wallet_approve_request(
             &self.apartment_name,
@@ -5980,13 +5928,18 @@ impl AgentWalletApproveArgs {
             authority,
             key_pair,
         )?;
-        let (_, payload) =
-            post_live_mutation!(self, torii_url, endpoints::AGENT_WALLET_APPROVE, &request)?;
+        let (_, payload) = post_live_mutation!(
+            self,
+            api_token,
+            torii_url,
+            endpoints::AGENT_WALLET_APPROVE,
+            &request
+        )?;
         report_submitted(&payload, || {
             let (_, status_payload) = fetch_torii_soracloud_agent_status(
                 torii_url,
                 Some(&self.apartment_name),
-                self.api_token.as_deref(),
+                api_token,
                 self.timeout_secs,
             )?;
             build_agent_mutation_output(
@@ -6013,8 +5966,14 @@ define_live_mutation_args! {
         reason: Option<String>,
     }
 }
+run_with_api_token!(AgentPolicyRevokeArgs(authority: &AccountId, key_pair: &KeyPair));
 impl AgentPolicyRevokeArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
+    fn execute(
+        self,
+        api_token: Option<&str>,
+        authority: &AccountId,
+        key_pair: &KeyPair,
+    ) -> Result<norito::json::Value> {
         let torii_url = require_torii_url(self.torii_url.as_deref())?;
         let request = signed_agent_policy_revoke_request(
             &self.apartment_name,
@@ -6023,13 +5982,18 @@ impl AgentPolicyRevokeArgs {
             authority,
             key_pair,
         )?;
-        let (_, payload) =
-            post_live_mutation!(self, torii_url, endpoints::AGENT_POLICY_REVOKE, &request)?;
+        let (_, payload) = post_live_mutation!(
+            self,
+            api_token,
+            torii_url,
+            endpoints::AGENT_POLICY_REVOKE,
+            &request
+        )?;
         report_submitted(&payload, || {
             let (_, status_payload) = fetch_torii_soracloud_agent_status(
                 torii_url,
                 Some(&self.apartment_name),
-                self.api_token.as_deref(),
+                api_token,
                 self.timeout_secs,
             )?;
             build_agent_mutation_output(
@@ -6059,13 +6023,19 @@ define_live_mutation_args! {
         payload: String,
     }
 }
+run_with_api_token!(AgentMessageSendArgs(authority: &AccountId, key_pair: &KeyPair));
 impl AgentMessageSendArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
+    fn execute(
+        self,
+        api_token: Option<&str>,
+        authority: &AccountId,
+        key_pair: &KeyPair,
+    ) -> Result<norito::json::Value> {
         let torii_url = require_torii_url(self.torii_url.as_deref())?;
         let (_, mailbox_status_before) = fetch_torii_soracloud_agent_mailbox_status(
             torii_url,
             &self.to_apartment,
-            self.api_token.as_deref(),
+            api_token,
             self.timeout_secs,
         )?;
         let known_message_ids = mailbox_message_ids(&mailbox_status_before)?;
@@ -6077,13 +6047,18 @@ impl AgentMessageSendArgs {
             authority,
             key_pair,
         )?;
-        let (_, payload) =
-            post_live_mutation!(self, torii_url, endpoints::AGENT_MESSAGE_SEND, &request)?;
+        let (_, payload) = post_live_mutation!(
+            self,
+            api_token,
+            torii_url,
+            endpoints::AGENT_MESSAGE_SEND,
+            &request
+        )?;
         report_submitted(&payload, || {
             let (_, mailbox_status_payload) = fetch_torii_soracloud_agent_mailbox_status(
                 torii_url,
                 &self.to_apartment,
-                self.api_token.as_deref(),
+                api_token,
                 self.timeout_secs,
             )?;
             build_message_send_output(
@@ -6109,13 +6084,19 @@ define_live_mutation_args! {
         message_id: String,
     }
 }
+run_with_api_token!(AgentMessageAckArgs(authority: &AccountId, key_pair: &KeyPair));
 impl AgentMessageAckArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
+    fn execute(
+        self,
+        api_token: Option<&str>,
+        authority: &AccountId,
+        key_pair: &KeyPair,
+    ) -> Result<norito::json::Value> {
         let torii_url = require_torii_url(self.torii_url.as_deref())?;
         let (_, mailbox_status_before) = fetch_torii_soracloud_agent_mailbox_status(
             torii_url,
             &self.apartment_name,
-            self.api_token.as_deref(),
+            api_token,
             self.timeout_secs,
         )?;
         mailbox_message_by_id(&mailbox_status_before, &self.message_id)?;
@@ -6125,13 +6106,18 @@ impl AgentMessageAckArgs {
             authority,
             key_pair,
         )?;
-        let (_, payload) =
-            post_live_mutation!(self, torii_url, endpoints::AGENT_MESSAGE_ACK, &request)?;
+        let (_, payload) = post_live_mutation!(
+            self,
+            api_token,
+            torii_url,
+            endpoints::AGENT_MESSAGE_ACK,
+            &request
+        )?;
         report_submitted(&payload, || {
             let (_, mailbox_status_payload) = fetch_torii_soracloud_agent_mailbox_status(
                 torii_url,
                 &self.apartment_name,
-                self.api_token.as_deref(),
+                api_token,
                 self.timeout_secs,
             )?;
             build_message_ack_output(
@@ -6145,7 +6131,6 @@ impl AgentMessageAckArgs {
 }
 define_torii_args! {
     " Torii base URL for authoritative `agent/mailbox/status`.",
-    " Optional API token sent as `x-api-token` when querying live control-plane APIs.",
     " HTTP timeout for live control-plane status query.";
     /// Arguments for `iroha soracloud agent mailbox-status`.
     pub struct AgentMailboxStatusArgs {
@@ -6154,13 +6139,14 @@ define_torii_args! {
         apartment_name: String,
     }
 }
+run_with_api_token!(AgentMailboxStatusArgs());
 impl AgentMailboxStatusArgs {
-    fn run(self) -> Result<norito::json::Value> {
+    fn execute(self, api_token: Option<&str>) -> Result<norito::json::Value> {
         let torii_url = require_torii_url(self.torii_url.as_deref())?;
         let (_, payload) = fetch_torii_soracloud_agent_mailbox_status(
             torii_url,
             &self.apartment_name,
-            self.api_token.as_deref(),
+            api_token,
             self.timeout_secs,
         )?;
         Ok(payload)
@@ -6181,8 +6167,14 @@ define_live_mutation_args! {
         provenance_hash: Option<String>,
     }
 }
+run_with_api_token!(AgentArtifactAllowArgs(authority: &AccountId, key_pair: &KeyPair));
 impl AgentArtifactAllowArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
+    fn execute(
+        self,
+        api_token: Option<&str>,
+        authority: &AccountId,
+        key_pair: &KeyPair,
+    ) -> Result<norito::json::Value> {
         let torii_url = require_torii_url(self.torii_url.as_deref())?;
         let request = signed_agent_artifact_allow_request(
             &self.apartment_name,
@@ -6191,13 +6183,18 @@ impl AgentArtifactAllowArgs {
             authority,
             key_pair,
         )?;
-        let (_, payload) =
-            post_live_mutation!(self, torii_url, endpoints::AGENT_AUTONOMY_ALLOW, &request)?;
+        let (_, payload) = post_live_mutation!(
+            self,
+            api_token,
+            torii_url,
+            endpoints::AGENT_AUTONOMY_ALLOW,
+            &request
+        )?;
         report_submitted(&payload, || {
             let (_, status_payload) = fetch_torii_soracloud_agent_status(
                 torii_url,
                 Some(&self.apartment_name),
-                self.api_token.as_deref(),
+                api_token,
                 self.timeout_secs,
             )?;
             build_agent_mutation_output(
@@ -6211,7 +6208,6 @@ impl AgentArtifactAllowArgs {
 }
 define_torii_args! {
     " Torii base URL for authoritative `agent/autonomy/status`.",
-    " Optional API token sent as `x-api-token` when querying Torii.",
     " HTTP timeout for live control-plane query.";
     /// Arguments for `iroha soracloud agent autonomy-status`.
     pub struct AgentAutonomyStatusArgs {
@@ -6220,13 +6216,14 @@ define_torii_args! {
         apartment_name: String,
     }
 }
+run_with_api_token!(AgentAutonomyStatusArgs());
 impl AgentAutonomyStatusArgs {
-    fn run(self) -> Result<norito::json::Value> {
+    fn execute(self, api_token: Option<&str>) -> Result<norito::json::Value> {
         let torii_url = require_torii_url(self.torii_url.as_deref())?;
         let (_, payload) = fetch_torii_soracloud_agent_autonomy_status(
             torii_url,
             &self.apartment_name,
-            self.api_token.as_deref(),
+            api_token,
             self.timeout_secs,
         )?;
         Ok(payload)
@@ -6234,7 +6231,6 @@ impl AgentAutonomyStatusArgs {
 }
 define_torii_args! {
     " Torii base URL for live control-plane mutation.",
-    " Optional API token sent as `x-api-token`.",
     " HTTP timeout for live control-plane mutation.";
     /// Arguments for `iroha soracloud model training-job-start`.
     pub struct TrainingJobStartArgs {
@@ -6276,8 +6272,14 @@ define_torii_args! {
         storage_budget_bytes: u64,
     }
 }
+run_with_api_token!(TrainingJobStartArgs(authority: &AccountId, key_pair: &KeyPair));
 impl TrainingJobStartArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
+    fn execute(
+        self,
+        api_token: Option<&str>,
+        authority: &AccountId,
+        key_pair: &KeyPair,
+    ) -> Result<norito::json::Value> {
         let service_plan =
             maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
         if self.worker_group_size == 0 {
@@ -6323,8 +6325,13 @@ impl TrainingJobStartArgs {
             Some(authority),
             key_pair,
         )?;
-        let (_, payload) =
-            post_live_mutation!(self, torii_url, endpoints::TRAINING_JOB_START, &request)?;
+        let (_, payload) = post_live_mutation!(
+            self,
+            api_token,
+            torii_url,
+            endpoints::TRAINING_JOB_START,
+            &request
+        )?;
         let mut output = payload;
         attach_service_plan_to_output(&mut output, service_plan)?;
         Ok(output)
@@ -6332,7 +6339,6 @@ impl TrainingJobStartArgs {
 }
 define_torii_args! {
     " Torii base URL for live control-plane mutation.",
-    " Optional API token sent as `x-api-token`.",
     " HTTP timeout for live control-plane mutation.";
     /// Arguments for `iroha soracloud model training-job-checkpoint`.
     pub struct TrainingJobCheckpointArgs {
@@ -6359,8 +6365,14 @@ define_torii_args! {
         metrics_hash: Hash,
     }
 }
+run_with_api_token!(TrainingJobCheckpointArgs(authority: &AccountId, key_pair: &KeyPair));
 impl TrainingJobCheckpointArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
+    fn execute(
+        self,
+        api_token: Option<&str>,
+        authority: &AccountId,
+        key_pair: &KeyPair,
+    ) -> Result<norito::json::Value> {
         let service_plan =
             maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
         if self.completed_step == 0 {
@@ -6387,6 +6399,7 @@ impl TrainingJobCheckpointArgs {
         )?;
         let (_, payload) = post_live_mutation!(
             self,
+            api_token,
             torii_url,
             endpoints::TRAINING_JOB_CHECKPOINT,
             &request
@@ -6398,7 +6411,6 @@ impl TrainingJobCheckpointArgs {
 }
 define_torii_args! {
     " Torii base URL for live control-plane mutation.",
-    " Optional API token sent as `x-api-token`.",
     " HTTP timeout for live control-plane mutation.";
     /// Arguments for `iroha soracloud model training-job-retry`.
     pub struct TrainingJobRetryArgs {
@@ -6419,8 +6431,14 @@ define_torii_args! {
         reason: String,
     }
 }
+run_with_api_token!(TrainingJobRetryArgs(authority: &AccountId, key_pair: &KeyPair));
 impl TrainingJobRetryArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
+    fn execute(
+        self,
+        api_token: Option<&str>,
+        authority: &AccountId,
+        key_pair: &KeyPair,
+    ) -> Result<norito::json::Value> {
         let service_plan =
             maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
         let service_name = resolve_required_workspace_service_name(
@@ -6437,8 +6455,13 @@ impl TrainingJobRetryArgs {
             Some(authority),
             key_pair,
         )?;
-        let (_, payload) =
-            post_live_mutation!(self, torii_url, endpoints::TRAINING_JOB_RETRY, &request)?;
+        let (_, payload) = post_live_mutation!(
+            self,
+            api_token,
+            torii_url,
+            endpoints::TRAINING_JOB_RETRY,
+            &request
+        )?;
         let mut output = payload;
         attach_service_plan_to_output(&mut output, service_plan)?;
         Ok(output)
@@ -6446,7 +6469,6 @@ impl TrainingJobRetryArgs {
 }
 define_torii_args! {
     " Torii base URL for live control-plane query.",
-    " Optional API token sent as `x-api-token`.",
     " HTTP timeout for live control-plane query.";
     /// Arguments for `iroha soracloud model training-job-status`.
     pub struct TrainingJobStatusArgs {
@@ -6464,8 +6486,9 @@ define_torii_args! {
         job_id: String,
     }
 }
+run_with_api_token!(TrainingJobStatusArgs());
 impl TrainingJobStatusArgs {
-    fn run(self) -> Result<norito::json::Value> {
+    fn execute(self, api_token: Option<&str>) -> Result<norito::json::Value> {
         let service_plan =
             maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
         let service_name = resolve_required_workspace_service_name(
@@ -6479,7 +6502,7 @@ impl TrainingJobStatusArgs {
             torii_url,
             &service_name,
             &self.job_id,
-            self.api_token.as_deref(),
+            api_token,
             self.timeout_secs,
         )?;
         let mut output = payload;
@@ -6489,7 +6512,6 @@ impl TrainingJobStatusArgs {
 }
 define_torii_args! {
     " Torii base URL for live control-plane mutation.",
-    " Optional API token sent as `x-api-token`.",
     " HTTP timeout for live control-plane mutation.";
     /// Arguments for `iroha soracloud model artifact-register`.
     pub struct ModelArtifactRegisterArgs {
@@ -6525,8 +6547,14 @@ define_torii_args! {
         provenance_attestation_hash: Hash,
     }
 }
+run_with_api_token!(ModelArtifactRegisterArgs(authority: &AccountId, key_pair: &KeyPair));
 impl ModelArtifactRegisterArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
+    fn execute(
+        self,
+        api_token: Option<&str>,
+        authority: &AccountId,
+        key_pair: &KeyPair,
+    ) -> Result<norito::json::Value> {
         let service_plan =
             maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
         let service_name = resolve_required_workspace_service_name(
@@ -6550,6 +6578,7 @@ impl ModelArtifactRegisterArgs {
         )?;
         let (_, payload) = post_live_mutation!(
             self,
+            api_token,
             torii_url,
             endpoints::MODEL_ARTIFACT_REGISTER,
             &request
@@ -6561,7 +6590,6 @@ impl ModelArtifactRegisterArgs {
 }
 define_torii_args! {
     " Torii base URL for live control-plane query.",
-    " Optional API token sent as `x-api-token`.",
     " HTTP timeout for live control-plane query.";
     /// Arguments for `iroha soracloud model artifact-status`.
     pub struct ModelArtifactStatusArgs {
@@ -6579,8 +6607,9 @@ define_torii_args! {
         training_job_id: String,
     }
 }
+run_with_api_token!(ModelArtifactStatusArgs());
 impl ModelArtifactStatusArgs {
-    fn run(self) -> Result<norito::json::Value> {
+    fn execute(self, api_token: Option<&str>) -> Result<norito::json::Value> {
         let service_plan =
             maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
         let service_name = resolve_required_workspace_service_name(
@@ -6594,7 +6623,7 @@ impl ModelArtifactStatusArgs {
             torii_url,
             &service_name,
             &self.training_job_id,
-            self.api_token.as_deref(),
+            api_token,
             self.timeout_secs,
         )?;
         let mut output = payload;
@@ -6604,7 +6633,6 @@ impl ModelArtifactStatusArgs {
 }
 define_torii_args! {
     " Torii base URL for live control-plane mutation.",
-    " Optional API token sent as `x-api-token`.",
     " HTTP timeout for live control-plane mutation.";
     /// Arguments for `iroha soracloud model weight-register`.
     pub struct ModelWeightRegisterArgs {
@@ -6646,8 +6674,14 @@ define_torii_args! {
         provenance_attestation_hash: Hash,
     }
 }
+run_with_api_token!(ModelWeightRegisterArgs(authority: &AccountId, key_pair: &KeyPair));
 impl ModelWeightRegisterArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
+    fn execute(
+        self,
+        api_token: Option<&str>,
+        authority: &AccountId,
+        key_pair: &KeyPair,
+    ) -> Result<norito::json::Value> {
         let service_plan =
             maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
         let service_name = resolve_required_workspace_service_name(
@@ -6671,8 +6705,13 @@ impl ModelWeightRegisterArgs {
             Some(authority),
             key_pair,
         )?;
-        let (_, payload) =
-            post_live_mutation!(self, torii_url, endpoints::MODEL_WEIGHT_REGISTER, &request)?;
+        let (_, payload) = post_live_mutation!(
+            self,
+            api_token,
+            torii_url,
+            endpoints::MODEL_WEIGHT_REGISTER,
+            &request
+        )?;
         let mut output = payload;
         attach_service_plan_to_output(&mut output, service_plan)?;
         Ok(output)
@@ -6680,7 +6719,6 @@ impl ModelWeightRegisterArgs {
 }
 define_torii_args! {
     " Torii base URL for live control-plane mutation.",
-    " Optional API token sent as `x-api-token`.",
     " HTTP timeout for live control-plane mutation.";
     /// Arguments for `iroha soracloud model weight-promote`.
     pub struct ModelWeightPromoteArgs {
@@ -6707,8 +6745,14 @@ define_torii_args! {
         gate_report_hash: Hash,
     }
 }
+run_with_api_token!(ModelWeightPromoteArgs(authority: &AccountId, key_pair: &KeyPair));
 impl ModelWeightPromoteArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
+    fn execute(
+        self,
+        api_token: Option<&str>,
+        authority: &AccountId,
+        key_pair: &KeyPair,
+    ) -> Result<norito::json::Value> {
         let service_plan =
             maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
         let service_name = resolve_required_workspace_service_name(
@@ -6727,8 +6771,13 @@ impl ModelWeightPromoteArgs {
             Some(authority),
             key_pair,
         )?;
-        let (_, payload) =
-            post_live_mutation!(self, torii_url, endpoints::MODEL_WEIGHT_PROMOTE, &request)?;
+        let (_, payload) = post_live_mutation!(
+            self,
+            api_token,
+            torii_url,
+            endpoints::MODEL_WEIGHT_PROMOTE,
+            &request
+        )?;
         let mut output = payload;
         attach_service_plan_to_output(&mut output, service_plan)?;
         Ok(output)
@@ -6736,7 +6785,6 @@ impl ModelWeightPromoteArgs {
 }
 define_torii_args! {
     " Torii base URL for live control-plane mutation.",
-    " Optional API token sent as `x-api-token`.",
     " HTTP timeout for live control-plane mutation.";
     /// Arguments for `iroha soracloud model weight-rollback`.
     pub struct ModelWeightRollbackArgs {
@@ -6760,8 +6808,14 @@ define_torii_args! {
         reason: String,
     }
 }
+run_with_api_token!(ModelWeightRollbackArgs(authority: &AccountId, key_pair: &KeyPair));
 impl ModelWeightRollbackArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
+    fn execute(
+        self,
+        api_token: Option<&str>,
+        authority: &AccountId,
+        key_pair: &KeyPair,
+    ) -> Result<norito::json::Value> {
         let service_plan =
             maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
         let service_name = resolve_required_workspace_service_name(
@@ -6779,8 +6833,13 @@ impl ModelWeightRollbackArgs {
             Some(authority),
             key_pair,
         )?;
-        let (_, payload) =
-            post_live_mutation!(self, torii_url, endpoints::MODEL_WEIGHT_ROLLBACK, &request)?;
+        let (_, payload) = post_live_mutation!(
+            self,
+            api_token,
+            torii_url,
+            endpoints::MODEL_WEIGHT_ROLLBACK,
+            &request
+        )?;
         let mut output = payload;
         attach_service_plan_to_output(&mut output, service_plan)?;
         Ok(output)
@@ -6788,7 +6847,6 @@ impl ModelWeightRollbackArgs {
 }
 define_torii_args! {
     " Torii base URL for live control-plane query.",
-    " Optional API token sent as `x-api-token`.",
     " HTTP timeout for live control-plane query.";
     /// Arguments for `iroha soracloud model weight-status`.
     pub struct ModelWeightStatusArgs {
@@ -6806,8 +6864,9 @@ define_torii_args! {
         model_name: String,
     }
 }
+run_with_api_token!(ModelWeightStatusArgs());
 impl ModelWeightStatusArgs {
-    fn run(self) -> Result<norito::json::Value> {
+    fn execute(self, api_token: Option<&str>) -> Result<norito::json::Value> {
         let service_plan =
             maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
         let service_name = resolve_required_workspace_service_name(
@@ -6821,7 +6880,7 @@ impl ModelWeightStatusArgs {
             torii_url,
             &service_name,
             &self.model_name,
-            self.api_token.as_deref(),
+            api_token,
             self.timeout_secs,
         )?;
         let mut output = payload;
@@ -6831,7 +6890,6 @@ impl ModelWeightStatusArgs {
 }
 define_torii_args! {
     " Torii base URL for authoritative `model/upload/register`.",
-    " Optional API token sent as `x-api-token`.",
     " HTTP timeout for live control-plane mutation.";
     /// Arguments for `iroha soracloud model upload-register`.
     pub struct ModelUploadRegisterArgs {
@@ -6852,8 +6910,14 @@ define_torii_args! {
         service: Option<PathBuf>,
     }
 }
+run_with_api_token!(ModelUploadRegisterArgs(authority: &AccountId, key_pair: &KeyPair));
 impl ModelUploadRegisterArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
+    fn execute(
+        self,
+        api_token: Option<&str>,
+        authority: &AccountId,
+        key_pair: &KeyPair,
+    ) -> Result<norito::json::Value> {
         let service_plan =
             maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
         let resolved_service_name = resolve_optional_workspace_service_name(
@@ -6872,8 +6936,13 @@ impl ModelUploadRegisterArgs {
         let request =
             signed_uploaded_model_register_request(bundle, &finalize, authority, key_pair)?;
         let torii_url = require_torii_url(self.torii_url.as_deref())?;
-        let (_, payload) =
-            post_live_mutation!(self, torii_url, endpoints::MODEL_UPLOAD_REGISTER, &request)?;
+        let (_, payload) = post_live_mutation!(
+            self,
+            api_token,
+            torii_url,
+            endpoints::MODEL_UPLOAD_REGISTER,
+            &request
+        )?;
         let mut output = payload;
         attach_service_plan_to_output(&mut output, service_plan)?;
         Ok(output)
@@ -6896,7 +6965,6 @@ fn apply_uploaded_model_register_service_name_override(
 }
 define_torii_args! {
     " Torii base URL for authoritative `model/upload/status`.",
-    " Optional API token sent as `x-api-token`.",
     " HTTP timeout for live control-plane query.";
     /// Arguments for `iroha soracloud model upload-status`.
     pub struct ModelUploadStatusArgs {
@@ -6923,8 +6991,9 @@ define_torii_args! {
         bundle_root: Option<Hash>,
     }
 }
+run_with_api_token!(ModelUploadStatusArgs());
 impl ModelUploadStatusArgs {
-    fn run(self) -> Result<norito::json::Value> {
+    fn execute(self, api_token: Option<&str>) -> Result<norito::json::Value> {
         let service_plan =
             maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
         let service_name = resolve_required_workspace_service_name(
@@ -6942,7 +7011,7 @@ impl ModelUploadStatusArgs {
             self.model_id.as_deref(),
             self.model_name.as_deref(),
             self.bundle_root,
-            self.api_token.as_deref(),
+            api_token,
             self.timeout_secs,
         )?;
         let mut output = payload;
@@ -6986,8 +7055,14 @@ define_live_mutation_args! {
         base_fee: Quantity,
     }
 }
+run_with_api_token!(HfSharedLeaseJoinArgs(authority: &AccountId, key_pair: &KeyPair));
 impl HfSharedLeaseJoinArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
+    fn execute(
+        self,
+        api_token: Option<&str>,
+        authority: &AccountId,
+        key_pair: &KeyPair,
+    ) -> Result<norito::json::Value> {
         let service_plan =
             maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
         let service_name = resolve_required_workspace_service_name(
@@ -7009,8 +7084,13 @@ impl HfSharedLeaseJoinArgs {
             authority,
             key_pair,
         )?;
-        let (_, payload) =
-            post_live_mutation!(self, torii_url, endpoints::HF_LEASE_JOIN, &request)?;
+        let (_, payload) = post_live_mutation!(
+            self,
+            api_token,
+            torii_url,
+            endpoints::HF_LEASE_JOIN,
+            &request
+        )?;
         report_submitted(&payload, || {
             let account_id = authority.to_string();
             let (_, status_payload) = fetch_torii_soracloud_hf_status(
@@ -7022,7 +7102,7 @@ impl HfSharedLeaseJoinArgs {
                     lease_term_ms: self.lease_term_ms,
                 },
                 Some(account_id.as_str()),
-                self.api_token.as_deref(),
+                api_token,
                 self.timeout_secs,
             )?;
             let mut output = build_hf_mutation_output(&payload, &status_payload, "Join")?;
@@ -7033,7 +7113,6 @@ impl HfSharedLeaseJoinArgs {
 }
 define_torii_args! {
     " Torii base URL for authoritative `hf/lease/status`.",
-    " Optional API token sent as `x-api-token` when querying live control-plane APIs.",
     " HTTP timeout for live control-plane queries.";
     /// Arguments for `iroha soracloud hf status`.
     pub struct HfStatusArgs {
@@ -7060,8 +7139,9 @@ define_torii_args! {
         service: Option<PathBuf>,
     }
 }
+run_with_api_token!(HfStatusArgs());
 impl HfStatusArgs {
-    fn run(self) -> Result<norito::json::Value> {
+    fn execute(self, api_token: Option<&str>) -> Result<norito::json::Value> {
         let service_plan =
             maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
         let torii_url = require_torii_url(self.torii_url.as_deref())?;
@@ -7074,7 +7154,7 @@ impl HfStatusArgs {
                 lease_term_ms: self.lease_term_ms,
             },
             self.account_id.as_deref(),
-            self.api_token.as_deref(),
+            api_token,
             self.timeout_secs,
         )?;
         attach_service_plan_to_output(&mut payload, service_plan)?;
@@ -7111,8 +7191,14 @@ define_live_mutation_args! {
         apartment_name: Option<String>,
     }
 }
+run_with_api_token!(HfLeaseLeaveArgs(authority: &AccountId, key_pair: &KeyPair));
 impl HfLeaseLeaveArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
+    fn execute(
+        self,
+        api_token: Option<&str>,
+        authority: &AccountId,
+        key_pair: &KeyPair,
+    ) -> Result<norito::json::Value> {
         let service_plan =
             maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
         let service_name = resolve_optional_workspace_service_name(
@@ -7132,8 +7218,13 @@ impl HfLeaseLeaveArgs {
             authority,
             key_pair,
         )?;
-        let (_, payload) =
-            post_live_mutation!(self, torii_url, endpoints::HF_LEASE_LEAVE, &request)?;
+        let (_, payload) = post_live_mutation!(
+            self,
+            api_token,
+            torii_url,
+            endpoints::HF_LEASE_LEAVE,
+            &request
+        )?;
         report_submitted(&payload, || {
             let account_id = authority.to_string();
             let (_, status_payload) = fetch_torii_soracloud_hf_status(
@@ -7145,7 +7236,7 @@ impl HfLeaseLeaveArgs {
                     lease_term_ms: self.lease_term_ms,
                 },
                 Some(account_id.as_str()),
-                self.api_token.as_deref(),
+                api_token,
                 self.timeout_secs,
             )?;
             let mut output = build_hf_mutation_output(&payload, &status_payload, "LeaseLeave")?;
@@ -7190,8 +7281,14 @@ define_live_mutation_args! {
         base_fee: Quantity,
     }
 }
+run_with_api_token!(HfLeaseRenewArgs(authority: &AccountId, key_pair: &KeyPair));
 impl HfLeaseRenewArgs {
-    fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<norito::json::Value> {
+    fn execute(
+        self,
+        api_token: Option<&str>,
+        authority: &AccountId,
+        key_pair: &KeyPair,
+    ) -> Result<norito::json::Value> {
         let service_plan =
             maybe_service_local_plan(self.container.as_deref(), self.service.as_deref())?;
         let service_name = resolve_required_workspace_service_name(
@@ -7213,8 +7310,13 @@ impl HfLeaseRenewArgs {
             authority,
             key_pair,
         )?;
-        let (_, payload) =
-            post_live_mutation!(self, torii_url, endpoints::HF_LEASE_RENEW, &request)?;
+        let (_, payload) = post_live_mutation!(
+            self,
+            api_token,
+            torii_url,
+            endpoints::HF_LEASE_RENEW,
+            &request
+        )?;
         report_submitted(&payload, || {
             let account_id = authority.to_string();
             let (_, status_payload) = fetch_torii_soracloud_hf_status(
@@ -7226,7 +7328,7 @@ impl HfLeaseRenewArgs {
                     lease_term_ms: self.lease_term_ms,
                 },
                 Some(account_id.as_str()),
-                self.api_token.as_deref(),
+                api_token,
                 self.timeout_secs,
             )?;
             let mut output = build_hf_mutation_output(&payload, &status_payload, "LeaseRenew")?;
@@ -11927,6 +12029,7 @@ struct NetworkControlPlaneSnapshotV1 {
     services: Vec<ServiceStatusOutput>,
     service_errors: Vec<iroha_torii_shared::soracloud_status::ControlPlaneServiceError>,
     recent_audit_events: Vec<NetworkControlPlaneAuditEventV1>,
+    sensitive_fields_hidden: bool,
 }
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
 #[norito(deny_unknown_fields)]
@@ -11975,7 +12078,8 @@ struct NetworkControlPlaneAuditEventV1 {
     signed_by: String,
 }
 impl NetworkControlPlaneAuditEventV1 {
-    fn validate(&self) -> Result<()> {
+    /// Check the event. `hidden` tells that Torii left out the fields for Soracloud managers.
+    fn validate(&self, hidden: bool) -> Result<()> {
         let parse_exact_name = |field: &str, value: &str| -> Result<Name> {
             let name = value
                 .parse::<Name>()
@@ -12007,7 +12111,7 @@ impl NetworkControlPlaneAuditEventV1 {
                 "Soracloud control-plane audit `signed_by` must use exact canonical V1 spelling"
             ));
         }
-        SoraServiceAuditEventV1 {
+        let mut event = SoraServiceAuditEventV1 {
             schema_version: SORA_SERVICE_AUDIT_EVENT_VERSION_V1,
             sequence: self.sequence,
             // Torii's control-plane projection intentionally omits the already-committed
@@ -12045,9 +12149,16 @@ impl NetworkControlPlaneAuditEventV1 {
             service_lease_commitment: self.service_lease_commitment,
             lease_reporting_epoch_rollover: self.lease_reporting_epoch_rollover.clone(),
             signer,
+        };
+        if hidden {
+            iroha_torii_shared::soracloud_status::stand_in_for_hidden_audit_fields(&mut event)
+                .map_err(|field| {
+                    eyre!("Soracloud control-plane audit `{field}` must be hidden in this status")
+                })?;
         }
-        .validate()
-        .map_err(|error| eyre!("invalid Soracloud control-plane audit event V1: {error}"))
+        event
+            .validate()
+            .map_err(|error| eyre!("invalid Soracloud control-plane audit event V1: {error}"))
     }
 }
 
@@ -13360,6 +13471,17 @@ fn decode_network_control_plane_snapshot(
     }
     for service in &control_plane.services {
         service.validate_inrou_readiness()?;
+        if control_plane.sensitive_fields_hidden
+            && service
+                .latest_revision
+                .as_ref()
+                .is_some_and(|revision| !revision.required_secret_names.is_empty())
+        {
+            return Err(eyre!(
+                "Soracloud service `{}` must hide `required_secret_names` in this status",
+                service.service_name
+            ));
+        }
     }
     let mut previous_active_validator: Option<&AccountId> = None;
     for (index, capability) in control_plane.active_inrou_hosts.iter().enumerate() {
@@ -13394,9 +13516,11 @@ fn decode_network_control_plane_snapshot(
         .zip(encoded_audit_events)
         .enumerate()
     {
-        event.validate().wrap_err_with(|| {
-            format!("invalid Soracloud control-plane recent audit event at index {index}")
-        })?;
+        event
+            .validate(control_plane.sensitive_fields_hidden)
+            .wrap_err_with(|| {
+                format!("invalid Soracloud control-plane recent audit event at index {index}")
+            })?;
         let canonical = json::to_value(event).wrap_err_with(|| {
             format!("failed to re-encode Soracloud control-plane audit event at index {index}")
         })?;

@@ -155,7 +155,7 @@ struct Queue {
     new: Line,
     /// Whose turn it is, if somebody waits in both lines.
     new_is_next: bool,
-    /// Requests of each stream publisher that are running or waiting.
+    /// Requests of each producer that are running or waiting.
     publishers: BTreeMap<AccountId, usize>,
 }
 
@@ -258,14 +258,24 @@ impl Drop for Waiting {
 /// The place of one request in the share of its publisher.
 #[cfg(feature = "app_api")]
 pub(super) struct Place {
-    queue: Arc<parking_lot::Mutex<Queue>>,
+    limiter: DaWorkLimit,
     publisher: AccountId,
+    /// A finished upload holds this through its last physical job, even after cancellation.
+    pub(super) restored_payload: Option<Permit>,
+}
+
+#[cfg(feature = "app_api")]
+impl Place {
+    /// Wait for a compute turn without charging the publisher for another request.
+    pub(super) async fn acquire(&self, standing: Standing) -> Result<Permit, (StatusCode, String)> {
+        self.limiter.acquire(&self.publisher, standing).await
+    }
 }
 
 #[cfg(feature = "app_api")]
 impl Drop for Place {
     fn drop(&mut self) {
-        let mut queue = self.queue.lock();
+        let mut queue = self.limiter.queue.lock();
         if let Some(count) = queue.publishers.get_mut(&self.publisher) {
             *count -= 1;
             if *count == 0 {
@@ -305,8 +315,9 @@ impl DaWorkLimit {
         }
         *count += 1;
         Ok(Place {
-            queue: Arc::clone(&self.queue),
+            limiter: self.clone(),
             publisher: publisher.clone(),
+            restored_payload: None,
         })
     }
 

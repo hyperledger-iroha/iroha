@@ -208,15 +208,9 @@ impl<'a> ColumnReader<'a> {
         let (offsets, data) = self.name_data(count)?;
         let codes = if let Some(check) = dictionary {
             self.align(4)?;
-            let codes = self.array(rows, 4)?;
-            if matches!(check, CheckCodes::OnRead)
-                && codes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .any(|&code| u32::from_le_bytes(code) as usize >= count)
-            {
-                return Err(Error::LengthMismatch);
+            let codes = self.array(rows, 4)?.as_chunks::<4>().0;
+            if matches!(check, CheckCodes::OnRead) {
+                validate_dictionary_codes(codes, count)?;
             }
             Some(codes)
         } else {
@@ -248,7 +242,7 @@ impl<'a> ColumnReader<'a> {
         to_le_bytes: impl Fn(T) -> [u8; WIDTH],
     ) -> Result<Words<'a, WIDTH>, Error>
     where
-        T: Copy + Into<i128> + TryFrom<i128>,
+        T: Copy + Into<u64> + TryFrom<u64>,
     {
         self.align(WIDTH)?;
         if !delta {
@@ -258,24 +252,62 @@ impl<'a> ColumnReader<'a> {
         if count == 0 {
             return Ok(Cow::Owned(Vec::new()));
         }
-        let base = self.take(WIDTH)?.try_into().expect("fixed-width base");
-        // A delta needs at least one byte per remaining row. Reject a
-        // truncated column before reserving its expanded storage.
-        if self.bytes.len() - self.offset < count - 1 {
+        // Check for the base and at least one byte per difference before
+        // reserving an indexed view's expanded storage.
+        if self.bytes.len() - self.offset < WIDTH + (count - 1) {
             return Err(Error::LengthMismatch);
         }
         let mut values = core::try_decode_exact_vec(count)?;
-        values.push(base);
-        let mut value = from_le_bytes(base);
-        for _ in 1..count {
-            let (encoded, used) = core::decode_varint_from_slice(&self.bytes[self.offset..])?;
-            self.offset += used;
-            // i128 holds the exact sum of any unsigned base and signed delta.
-            let next = value.into() + i128::from(zigzag_decode(encoded));
-            value = T::try_from(next).map_err(|_| Error::LengthMismatch)?;
-            values.push(to_le_bytes(value));
-        }
+        self.read_deltas(count, from_le_bytes, |_, value| {
+            values.push(to_le_bytes(value))
+        })?;
         Ok(Cow::Owned(values))
+    }
+
+    // The caller has aligned the column. Views fill an index, while owned
+    // integer rows write directly to the result. Both use the same checked
+    // recurrence, including for i64::MIN and decreasing unsigned values.
+    #[inline]
+    fn read_deltas<T, const WIDTH: usize>(
+        &mut self,
+        count: usize,
+        from_le_bytes: impl Fn([u8; WIDTH]) -> T,
+        mut emit: impl FnMut(usize, T),
+    ) -> Result<(), Error>
+    where
+        T: Copy + Into<u64> + TryFrom<u64>,
+    {
+        if count == 0 {
+            return Ok(());
+        }
+        let base = self.take(WIDTH)?.try_into().expect("fixed-width base");
+        let mut value = from_le_bytes(base);
+        emit(0, value);
+        let advance = |previous: T, encoded| {
+            let next = previous.into().checked_add_signed(zigzag_decode(encoded))?;
+            T::try_from(next).ok()
+        };
+        let mut tail = &self.bytes[self.offset..];
+        // is_ascii tests exactly the continuation bits. When they are all
+        // clear each byte is a complete, shortest-form varint.
+        if let Some((steps, rest)) = tail.split_at_checked(count - 1)
+            && steps.is_ascii()
+        {
+            for (i, &byte) in steps.iter().enumerate() {
+                value = advance(value, u64::from(byte)).ok_or(Error::LengthMismatch)?;
+                emit(i + 1, value);
+            }
+            tail = rest;
+        } else {
+            for row in 1..count {
+                let (encoded, used) = core::decode_varint_from_slice(tail)?;
+                tail = &tail[used..];
+                value = advance(value, encoded).ok_or(Error::LengthMismatch)?;
+                emit(row, value);
+            }
+        }
+        self.offset = self.bytes.len() - tail.len();
+        Ok(())
     }
 }
 
@@ -302,6 +334,16 @@ fn native_ids<'a>(ids: &Words<'a, 8>) -> Option<&'a [u64]> {
 enum CheckCodes {
     OnRead,
     OnAccess,
+}
+
+fn validate_dictionary_codes(codes: &[[u8; 4]], entries: usize) -> Result<(), Error> {
+    if codes
+        .iter()
+        .any(|&code| u32::from_le_bytes(code) as usize >= entries)
+    {
+        return Err(Error::LengthMismatch);
+    }
+    Ok(())
 }
 
 #[inline]
@@ -451,22 +493,33 @@ fn plan_str(
 struct NameColumn<'a> {
     offsets: &'a [u8],
     blob: &'a str,
-    codes: Option<&'a [u8]>,
+    codes: Option<&'a [[u8; 4]]>,
 }
 
 impl<'a> NameColumn<'a> {
     // The input blob was charged when reading the view. An owned result
     // copies each occurrence, including repeated dictionary entries. Admit
     // that expansion before allocating any rows, even for a prebuilt view.
-    fn reserve_owned_bytes(&self) -> Result<(), Error> {
+    fn reserve_owned_bytes(&self, check: CheckCodes) -> Result<(), Error> {
+        let entries = self.offsets.len() / 4 - 1;
         if !core::decode_limits_active() {
+            // A four-column view defers validation to the requested row.
+            // Ownership requests every row. Reject a late invalid code
+            // before copying any repeated name, even without a budget.
+            if let (CheckCodes::OnAccess, Some(codes)) = (check, self.codes) {
+                validate_dictionary_codes(codes, entries)?;
+            }
             return Ok(());
         }
         let bytes = match self.codes {
             None => self.blob.len(),
-            Some(codes) => (0..codes.len() / 4).try_fold(0usize, |sum, row| {
-                // Four-column views defer code validation until lookup.
-                sum.checked_add(self.get(row)?.len())
+            Some(codes) => codes.iter().try_fold(0usize, |sum, &code| {
+                let entry = u32::from_le_bytes(code) as usize;
+                if entry >= entries {
+                    return Err(Error::LengthMismatch);
+                }
+                // Offsets and UTF-8 boundaries were checked on input.
+                sum.checked_add(field_range(self.offsets, entry).len())
                     .ok_or_else(|| Error::LengthMismatch)
             })?,
         };
@@ -475,13 +528,13 @@ impl<'a> NameColumn<'a> {
 
     fn entry(&self, row: usize) -> usize {
         self.codes
-            .map_or(row, |codes| read_u32_at(codes, row) as usize)
+            .map_or(row, |codes| u32::from_le_bytes(codes[row]) as usize)
     }
 
     // Four-column views defer dictionary code checks until lookup. Check
     // both the requested row and its entry before indexing either slice.
     fn get(&self, row: usize) -> Result<&'a str, Error> {
-        if self.codes.is_some_and(|codes| row >= codes.len() / 4) {
+        if self.codes.is_some_and(|codes| row >= codes.len()) {
             return Err(Error::LengthMismatch);
         }
         let entry = self.entry(row);
@@ -498,7 +551,7 @@ impl<'a> NameColumn<'a> {
 
     fn iter(&self) -> impl DoubleEndedIterator<Item = &'a str> + ExactSizeIterator {
         let count = match self.codes {
-            Some(codes) => codes.len() / 4,
+            Some(codes) => codes.len(),
             None => self.offsets.len() / 4 - 1,
         };
         (0..count).map(|row| self.name(row))
@@ -567,7 +620,7 @@ pub fn view_ncb_u64_str_bool(bytes: &[u8]) -> Result<NcbU64StrBoolView<'_>, Erro
 
 /// Copy rows from the view under the current decode allocation limits.
 pub fn materialize_ncb(view: NcbU64StrBoolView<'_>) -> Result<Vec<(u64, String, bool)>, Error> {
-    view.names.reserve_owned_bytes()?;
+    view.names.reserve_owned_bytes(CheckCodes::OnRead)?;
     materialize_rows(view.len(), |i| {
         let name = core::try_copy_string_for_decode(view.names.name(i))?;
         Ok((view.id(i), name, view.flag(i)))
@@ -1078,14 +1131,45 @@ fn plan_integer_rows(
     }))
 }
 
-pub fn view_ncb_u64_u32_bool(bytes: &[u8]) -> Result<NcbU64U32BoolView<'_>, Error> {
+// Integer blocks have exactly two columns and a trailing flag bitmap. Bound
+// both columns together before allocating either an index or owned rows.
+fn integer_block(bytes: &[u8]) -> Result<(ColumnReader<'_>, bool, bool, &[u8]), Error> {
     let (mut reader, desc) = ColumnReader::block(bytes)?;
     let (id_delta, value_delta, _) = U32_DESCRIPTORS
         .decode(desc)
         .ok_or_else(|| Error::Message("invalid NCB u64-u32 descriptor".into()))?;
+    reader.align(8)?;
+    let count = reader.rows as u64;
+    let minimum = |width: u64, delta| {
+        if delta && count != 0 {
+            width + count - 1
+        } else {
+            width * count
+        }
+    };
+    let columns = minimum(8, id_delta).next_multiple_of(4) + minimum(4, value_delta);
+    let required = columns + count.div_ceil(8);
+    let available = (bytes.len() - reader.offset) as u64;
+    if available < required || (!id_delta && !value_delta && available != required) {
+        return Err(Error::LengthMismatch);
+    }
+    // Exclude the bitmap from the varint reader. A truncated final delta
+    // cannot borrow a terminator from the first byte of flags.
+    let end = bytes.len() - reader.rows.div_ceil(8);
+    let flags = ColumnReader {
+        offset: end,
+        ..reader
+    }
+    .flags()?;
+    reader.bytes = &bytes[..end];
+    Ok((reader, id_delta, value_delta, flags))
+}
+
+pub fn view_ncb_u64_u32_bool(bytes: &[u8]) -> Result<NcbU64U32BoolView<'_>, Error> {
+    let (mut reader, id_delta, value_delta, bits) = integer_block(bytes)?;
     let ids = reader.ids(id_delta)?;
     let vals = reader.values(reader.rows, value_delta)?;
-    let bits = reader.flags()?;
+    reader.finish()?;
     Ok(NcbU64U32BoolView { ids, vals, bits })
 }
 
@@ -1106,11 +1190,43 @@ pub fn decode_rows_u64_u32_bool_adaptive(bytes: &[u8]) -> Result<Vec<(u64, u32, 
         bytes,
         "decoding adaptive u64,u32,bool rows",
         aos::decode_rows_u64_u32_bool,
-        |body| {
-            let view = view_ncb_u64_u32_bool(body)?;
-            materialize_rows(view.len(), |i| Ok((view.id(i), view.val(i), view.flag(i))))
-        },
+        decode_integer_block,
     )
+}
+
+fn decode_integer_block(bytes: &[u8]) -> Result<Vec<(u64, u32, bool)>, Error> {
+    let (mut reader, id_delta, value_delta, flags) = integer_block(bytes)?;
+    let n = reader.rows;
+    let mut rows = core::try_decode_exact_vec(n)?;
+    if id_delta {
+        reader.read_deltas(n, u64::from_le_bytes, |i, id| {
+            rows.push((id, 0, bit_at(flags, i)));
+        })?;
+        if value_delta {
+            reader.align(4)?;
+            reader.read_deltas(n, u32::from_le_bytes, |i, value| rows[i].1 = value)?;
+        } else {
+            let values = reader.values(n, false)?;
+            for (row, &value) in rows.iter_mut().zip(values.iter()) {
+                row.1 = u32::from_le_bytes(value);
+            }
+        }
+    } else {
+        let ids = reader.ids(false)?;
+        let mut push = |i: usize, value| {
+            rows.push((u64::from_le_bytes(ids[i]), value, bit_at(flags, i)));
+        };
+        if value_delta {
+            reader.read_deltas(n, u32::from_le_bytes, push)?;
+        } else {
+            let values = reader.values(n, false)?;
+            for (i, &value) in values.iter().enumerate() {
+                push(i, u32::from_le_bytes(value));
+            }
+        }
+    }
+    reader.finish()?;
+    Ok(rows)
 }
 
 // The two four-column layouts have the same ID and number columns.
@@ -1245,14 +1361,24 @@ fn build_name_dictionary<'a>(
                 .enumerate()
                 .map(|(id, &name)| (name, id as u32)),
         );
-        for name in remaining {
+        while let Some(name) = remaining.next() {
             let id = match ids.entry(name) {
                 Entry::Occupied(entry) => *entry.get(),
                 Entry::Vacant(entry) => {
                     *entry.insert(dict.insert_name(name, max_entries, plain_blob_words)?)
                 }
             };
-            dict.codes.extend_from_slice(&id.to_le_bytes());
+            let code = id.to_le_bytes();
+            dict.codes.extend_from_slice(&code);
+            // Borrowed rows can repeat the very same long slice thousands of
+            // times. Pointer equality includes the slice length. Distinct
+            // slices still use the content lookup, including equal strings.
+            while remaining
+                .next_if(|&next| std::ptr::eq(name, next))
+                .is_some()
+            {
+                dict.codes.extend_from_slice(&code);
+            }
         }
     }
     Some(dict)
@@ -1408,11 +1534,11 @@ pub fn decode_rows_u64_str_u32_bool_adaptive(
         aos::decode_rows_u64_str_u32_bool,
         |body| {
             let view = view_ncb_u64_str_u32_bool(body)?;
-            view.names.reserve_owned_bytes()?;
+            view.names.reserve_owned_bytes(CheckCodes::OnAccess)?;
             materialize_rows(view.len(), |i| {
                 Ok((
                     view.id(i),
-                    core::try_copy_string_for_decode(view.name(i)?)?,
+                    core::try_copy_string_for_decode(view.names.name(i))?,
                     view.val(i),
                     view.flag(i),
                 ))
@@ -1905,16 +2031,23 @@ pub fn decode_rows_u64_enum_bool_adaptive(
         "decoding adaptive enum rows",
         aos::decode_rows_u64_enum_bool,
         |body| {
-            let view = view_ncb_u64_enum_bool(body)?;
-            view.names.reserve_owned_bytes()?;
-            materialize_rows(view.len(), |i| {
-                let value = match view.payload(i)? {
-                    EnumBorrow::Name(name) => {
-                        RowEnumOwned::Name(core::try_copy_string_for_decode(name)?)
-                    }
-                    EnumBorrow::Code(code) => RowEnumOwned::Code(code),
+            let rows = read_enum_rows(body, |tags| {
+                let names = tags.iter().filter(|&&tag| tag == TAG_NAME).count();
+                Ok((tags, names))
+            })?;
+            rows.names.reserve_owned_bytes(CheckCodes::OnRead)?;
+            // In row order every preceding row consumed either a name or a
+            // code. Only the indexed view needs a rank lookup for each tag.
+            let mut names_seen = 0;
+            materialize_rows(rows.ids.len(), |i| {
+                let value = if rows.tags[i] == TAG_NAME {
+                    let name = rows.names.name(names_seen);
+                    names_seen += 1;
+                    RowEnumOwned::Name(core::try_copy_string_for_decode(name)?)
+                } else {
+                    RowEnumOwned::Code(u32::from_le_bytes(rows.codes[i - names_seen]))
                 };
-                Ok((view.id(i), value, view.flag(i)))
+                Ok((u64::from_le_bytes(rows.ids[i]), value, bit_at(rows.bits, i)))
             })
         },
     )
@@ -2048,7 +2181,97 @@ mod tests {
             let view = view_ncb_u64_u32_bool(&body).unwrap();
             assert_eq!((view.id(0), view.id(1)), (first, second));
             assert_eq!(view.val(1), u32::MAX);
+            assert_eq!(decode_integer_block(&body).unwrap(), rows);
         }
+    }
+
+    #[test]
+    fn integer_rows_charge_only_the_result_for_every_descriptor() {
+        for n in [0, 1, 2, 7, 8, 9, 65, 257] {
+            let rows: Vec<_> = (0..n)
+                .map(|i| {
+                    let id = (i as u64 * 19) ^ 0x407f;
+                    let value = if i % 9 == 2 { u32::MAX } else { i as u32 };
+                    (id, value, i % 3 == 1)
+                })
+                .collect();
+            for (ids, values) in [(false, false), (false, true), (true, false), (true, true)] {
+                let mut tagged = vec![ADAPTIVE_TAG_NCB];
+                tagged.extend(encode_ncb_u64_u32_bool(&rows, ids, values));
+                let decode = |budget| {
+                    let limits = core::DecodeLimits::new(n, 0, n, budget, 8);
+                    core::with_decode_limits_measured(limits, || {
+                        decode_rows_u64_u32_bool_adaptive(&tagged)
+                    })
+                };
+                let budget = n + std::mem::size_of_val(rows.as_slice());
+                let (decoded, usage) = decode(budget);
+                assert_eq!(decoded.unwrap(), rows);
+                assert_eq!(usage.total_allocated_bytes(), budget);
+                if n > 0 {
+                    let (result, usage) = decode(budget - 1);
+                    assert!(matches!(
+                        result,
+                        Err(Error::TotalAllocationExceeded { attempted, .. }) if attempted == budget as u64
+                    ));
+                    assert_eq!(usage.total_allocated_bytes(), n);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn integer_rows_and_views_reject_the_same_malformed_columns() {
+        let reject = |bytes: &[u8]| {
+            assert!(matches!(
+                decode_integer_block(bytes),
+                Err(Error::LengthMismatch)
+            ));
+            assert!(matches!(
+                view_ncb_u64_u32_bool(bytes),
+                Err(Error::LengthMismatch)
+            ));
+        };
+        let rows = [(0, 0, false), (1, 1, true)];
+        for (ids, values) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut bytes = encode_ncb_u64_u32_bool(&rows, ids, values);
+            for end in 0..bytes.len() {
+                reject(&bytes[..end]);
+            }
+            bytes.push(0);
+            reject(&bytes);
+        }
+        let mut bytes = encode_ncb_u64_u32_bool(&rows, true, true);
+        // ID base at 8, difference at 16, zero alignment padding, then
+        // the value base at 20 and difference at 24. The flags follow.
+        for (index, invalid) in [(16, 1), (17, 1), (24, 1), (24, 0x80), (25, 0x80)] {
+            let valid = std::mem::replace(&mut bytes[index], invalid);
+            reject(&bytes);
+            bytes[index] = valid;
+        }
+        bytes[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        reject(&bytes);
+        bytes[8..16].fill(0);
+        bytes[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
+        reject(&bytes);
+        bytes[20..24].fill(0);
+        // Overlong varints remain invalid even with space for a terminator.
+        bytes.splice(24..25, [0x82, 0]);
+        reject(&bytes);
+
+        // The flag bitmap is structural. Individual deltas are consumed
+        // only after admitting the result vector.
+        let tight = |input: &[u8]| {
+            core::with_decode_limits(core::DecodeLimits::new(2, 0, 2, 2, 8), || {
+                decode_integer_block(input)
+            })
+        };
+        assert!(matches!(
+            tight(&bytes),
+            Err(Error::TotalAllocationExceeded { .. })
+        ));
+        *bytes.last_mut().unwrap() |= 0x80;
+        assert!(matches!(tight(&bytes), Err(Error::LengthMismatch)));
     }
 
     #[test]
@@ -2202,6 +2425,25 @@ mod tests {
     }
 
     #[test]
+    fn dictionary_runs_preserve_codes_across_owners_lengths_and_entry_limits() {
+        let name = String::from("shared long label");
+        let other = name.clone();
+        let full = name.as_str();
+        let prefix = &name[..11];
+        let names = ["a", full, full, prefix, prefix, &other, full, "a", "a"];
+        let dict = build_name_dictionary(names.into_iter(), names.len(), 3, None).unwrap();
+        assert_eq!(dict.names, ["a", full, prefix]);
+        assert_eq!(
+            dict.codes,
+            [0u32, 1, 1, 2, 2, 1, 1, 0, 0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>()
+        );
+        assert!(build_name_dictionary(names.into_iter(), names.len(), 2, None).is_none());
+    }
+
+    #[test]
     fn three_column_dictionary_handles_repeated_names_over_u32_bytes() {
         // Four GiB of logical names, backed by a single one-MiB allocation.
         let name = "x".repeat(1 << 20);
@@ -2245,7 +2487,9 @@ mod tests {
     #[test]
     fn oversized_optional_and_enum_rows_fail_before_delta_expansion() {
         let n = MAX_CACHE_ROWS + 1;
-        let mut body = vec![0; 4 + n];
+        let mut tagged = vec![0; 1 + 4 + n];
+        tagged[0] = ADAPTIVE_ENUM_TAG_NCB;
+        let body = &mut tagged[1..];
         body[..4].copy_from_slice(&(n as u32).to_le_bytes());
         let limits = core::DecodeLimits::new(n, n, n, n, 8);
         for descriptor in [
@@ -2255,13 +2499,104 @@ mod tests {
         ] {
             body[4] = descriptor;
             let result = core::with_decode_limits(limits, || match descriptor {
-                DESC_U64_DELTA_OPTSTR_BOOL => view_ncb_u64_optstr_bool(&body).map(drop),
-                DESC_U64_DELTA_OPTU32_BOOL => view_ncb_u64_optu32_bool(&body).map(drop),
-                _ => view_ncb_u64_enum_bool(&body).map(drop),
+                DESC_U64_DELTA_OPTSTR_BOOL => view_ncb_u64_optstr_bool(body).map(drop),
+                DESC_U64_DELTA_OPTU32_BOOL => view_ncb_u64_optu32_bool(body).map(drop),
+                _ => view_ncb_u64_enum_bool(body).map(drop),
             });
             assert!(
                 matches!(result, Err(Error::UnsupportedFeature(reason)) if reason.contains("cache"))
             );
+        }
+        body[4] = ENUM_DESCRIPTORS.encode(true, false, false);
+        let result =
+            core::with_decode_limits(limits, || decode_rows_u64_enum_bool_adaptive(&tagged));
+        assert!(
+            matches!(result, Err(Error::UnsupportedFeature(reason)) if reason.contains("cache"))
+        );
+    }
+
+    #[test]
+    fn sequential_enum_rows_match_indexed_views_across_tag_words() {
+        for count in [0_u32, 1, 63, 64, 65, 130] {
+            let rows: Vec<_> = (0..count)
+                .map(|i| {
+                    let value = match i % 5 {
+                        0 | 3 => EnumBorrow::Name("雪"),
+                        1 => EnumBorrow::Name(""),
+                        _ => EnumBorrow::Code(u32::MAX - i),
+                    };
+                    (u64::from(i), value, i.is_multiple_of(3))
+                })
+                .collect();
+            for (id_delta, code_delta, dictionary) in [
+                (false, false, false),
+                (true, false, true),
+                (false, true, false),
+                (true, true, true),
+            ] {
+                let mut tagged = vec![ADAPTIVE_ENUM_TAG_NCB];
+                tagged.extend(encode_ncb_u64_enum_bool(
+                    &rows, id_delta, dictionary, code_delta,
+                ));
+                let view = view_ncb_u64_enum_bool(&tagged[1..]).unwrap();
+                let decoded = decode_rows_u64_enum_bool_adaptive(&tagged).unwrap();
+                assert_eq!(decoded.len(), rows.len());
+                for (i, &(id, payload, flag)) in rows.iter().enumerate() {
+                    assert_eq!(
+                        (view.id(i), view.payload(i).unwrap(), view.flag(i)),
+                        rows[i]
+                    );
+                    assert_eq!(decoded[i], (id, payload.into(), flag));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn enum_tags_are_validated_before_reserving_the_index_or_owned_rows() {
+        let rows = [(7, EnumBorrow::Code(1), false); 65];
+        let mut tagged = vec![ADAPTIVE_ENUM_TAG_NCB];
+        tagged.extend(encode_ncb_u64_enum_bool(&rows, false, false, false));
+        let n = rows.len();
+        let limits = |bytes| core::DecodeLimits::new(n, 32, n, bytes, 8);
+        let index = n + 2 * size_of::<TagWord>();
+        let owned = n + n * size_of::<(u64, RowEnumOwned, bool)>();
+        let view = |budget| {
+            core::with_decode_limits(limits(budget), || view_ncb_u64_enum_bool(&tagged[1..]))
+        };
+        assert!(matches!(
+            view(index - 1),
+            Err(Error::TotalAllocationExceeded { attempted, .. }) if attempted == index as u64
+        ));
+        assert_eq!(view(index).unwrap().codes_count(), n);
+        let decode = |budget| {
+            core::with_decode_limits(limits(budget), || {
+                decode_rows_u64_enum_bool_adaptive(&tagged)
+            })
+        };
+        assert!(matches!(
+            decode(owned - 1),
+            Err(Error::TotalAllocationExceeded { attempted, .. }) if attempted == owned as u64
+        ));
+        assert_eq!(decode(owned).unwrap().len(), n);
+
+        // Corrupt the last tag. Both paths must reject it before requesting
+        // any storage beyond the row count, even with no budget left.
+        let tags_start = 1 + 8 + 8 * n;
+        tagged[tags_start + n - 1] = 2;
+        for result in [
+            core::with_decode_limits(limits(n), || view_ncb_u64_enum_bool(&tagged[1..]).map(drop)),
+            core::with_decode_limits(limits(n), || {
+                decode_rows_u64_enum_bool_adaptive(&tagged).map(drop)
+            }),
+        ] {
+            assert!(matches!(
+                result,
+                Err(Error::InvalidTag {
+                    context: "validating enum tags column",
+                    tag: 2,
+                })
+            ));
         }
     }
 
@@ -2370,6 +2705,15 @@ mod tests {
         let last_code = tagged.len() - 1 - 3 * 4 - 4;
         tagged[last_code..last_code + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(matches!(decode(&tagged, 4096), Err(Error::LengthMismatch)));
+        assert!(matches!(decode(&tagged, 8), Err(Error::LengthMismatch)));
+        assert!(matches!(
+            decode_rows_u64_str_u32_bool_adaptive(&tagged),
+            Err(Error::LengthMismatch)
+        ));
+        let view = view_ncb_u64_str_u32_bool(&tagged[1..]).unwrap();
+        assert_eq!(view.name(0).unwrap(), "雪");
+        assert!(matches!(view.name(2), Err(Error::LengthMismatch)));
+        assert!(matches!(view.name(3), Err(Error::LengthMismatch)));
 
         let variants = [
             (1, EnumBorrow::Name("雪"), true),
@@ -2383,7 +2727,8 @@ mod tests {
                 decode_rows_u64_enum_bool_adaptive(&tagged)
             })
         };
-        let expanded = 13 + size_of::<TagWord>();
+        // Three rows, one dictionary entry, three blob bytes and six copied bytes.
+        let expanded = 13;
         assert!(matches!(
             decode(expanded - 1),
             Err(Error::TotalAllocationExceeded { attempted, .. }) if attempted == expanded as u64
@@ -3345,12 +3690,7 @@ struct TagsView<'a> {
 }
 
 impl<'a> TagsView<'a> {
-    fn build(tags: &'a [u8]) -> Result<Self, Error> {
-        for &tag in tags {
-            if tag != TAG_NAME && tag != TAG_CODE {
-                return Err(Error::invalid_tag("validating enum tags column", tag));
-            }
-        }
+    fn build(tags: &'a [u8]) -> Result<(Self, usize), Error> {
         let n = tags.len();
         let mut words = core::try_decode_exact_vec(n.div_ceil(64))?;
         let mut name_count = 0;
@@ -3366,11 +3706,12 @@ impl<'a> TagsView<'a> {
             name_count += names.count_ones() as usize;
         }
         telemetry::record_cache_build(n);
-        Ok(Self {
+        let index = Self {
             tags,
             words,
             name_count,
-        })
+        };
+        Ok((index, name_count))
     }
 
     #[inline]
@@ -3670,8 +4011,20 @@ fn plan_enum_columns(
     })
 }
 
-/// Parse a byte slice into an enum NCB view.
-pub fn view_ncb_u64_enum_bool(bytes: &[u8]) -> Result<NcbU64EnumBoolView<'_>, Error> {
+// Sequential readers keep the validated tags as a slice. Indexed readers
+// build their cache after tag validation and before decoding either variant.
+struct EnumRows<'a, Tags> {
+    ids: Words<'a, 8>,
+    tags: Tags,
+    names: NameColumn<'a>,
+    codes: Words<'a, 4>,
+    bits: &'a [u8],
+}
+
+fn read_enum_rows<'a, Tags>(
+    bytes: &'a [u8],
+    prepare_tags: impl FnOnce(&'a [u8]) -> Result<(Tags, usize), Error>,
+) -> Result<EnumRows<'a, Tags>, Error> {
     let (mut reader, desc) = ColumnReader::block(bytes)?;
     let (is_delta, code_delta, dictionary) = ENUM_DESCRIPTORS
         .decode(desc)
@@ -3679,11 +4032,35 @@ pub fn view_ncb_u64_enum_bool(bytes: &[u8]) -> Result<NcbU64EnumBoolView<'_>, Er
     check_cache_rows(reader.rows, "enum tag cache rows limit")?;
     let ids = reader.ids(is_delta)?;
 
-    let tags = TagsView::build(reader.take(reader.rows)?)?;
-    let names = reader.names(tags.name_count, dictionary.then_some(CheckCodes::OnRead))?;
-    let codes = reader.values(reader.rows - tags.name_count, code_delta)?;
+    let tags = reader.take(reader.rows)?;
+    for &tag in tags {
+        if tag != TAG_NAME && tag != TAG_CODE {
+            return Err(Error::invalid_tag("validating enum tags column", tag));
+        }
+    }
+    let (tags, name_count) = prepare_tags(tags)?;
+    let names = reader.names(name_count, dictionary.then_some(CheckCodes::OnRead))?;
+    let codes = reader.values(reader.rows - name_count, code_delta)?;
     let bits = reader.flags()?;
 
+    Ok(EnumRows {
+        ids,
+        tags,
+        names,
+        codes,
+        bits,
+    })
+}
+
+/// Parse a byte slice into an enum NCB view.
+pub fn view_ncb_u64_enum_bool(bytes: &[u8]) -> Result<NcbU64EnumBoolView<'_>, Error> {
+    let EnumRows {
+        ids,
+        tags,
+        names,
+        codes,
+        bits,
+    } = read_enum_rows(bytes, TagsView::build)?;
     Ok(NcbU64EnumBoolView {
         ids,
         tags,

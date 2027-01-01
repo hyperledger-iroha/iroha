@@ -84,6 +84,11 @@ static CHUNK_READ_TEST_HOOK: Mutex<Option<ChunkReadTestHook>> = Mutex::new(None)
 #[cfg(test)]
 static CHUNK_READ_TEST_SERIAL: Mutex<()> = Mutex::new(());
 #[cfg(test)]
+thread_local! {
+    /// Chunk files opened by this test thread.
+    static CHUNK_FILE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
 struct ManifestIoWriteWaitTestHook {
     manifest_id: String,
     waiting: std::sync::mpsc::Sender<()>,
@@ -916,9 +921,15 @@ impl StoredManifest {
         &self.files
     }
     /// Returns metadata for the file identified by the supplied relative path.
+    ///
+    /// Admission and restart recovery both refuse an inventory whose paths are not strictly
+    /// ordered, so the lookup is a binary search.
     #[must_use]
     pub fn file_by_path(&self, path: &[String]) -> Option<&StoredFileRecord> {
-        self.files.iter().find(|file| file.path == path)
+        self.files
+            .binary_search_by(|file| file.path.as_slice().cmp(path))
+            .ok()
+            .and_then(|index| self.files.get(index))
     }
     /// Returns metadata for the requested chunk.
     #[must_use]
@@ -3992,13 +4003,16 @@ impl StorageBackend {
                 return Ok(Vec::new());
             }
             let target = count.min(total);
-            let mut samples = Vec::new();
-            samples.try_reserve_exact(target).map_err(|_| {
+            let allocation_failed = |_| {
                 StorageError::ChunkStore(ChunkStoreError::AllocationFailed {
                     context: "PoR proof samples",
                     requested: target,
                 })
-            })?;
+            };
+            let mut schedule = Vec::new();
+            schedule
+                .try_reserve_exact(target)
+                .map_err(allocation_failed)?;
             for flat_index in PorSampleIndices::new(por_tree.leaf_count_u64(), target, seed)
                 .map_err(StorageError::ChunkStore)?
             {
@@ -4007,12 +4021,22 @@ impl StorageBackend {
                         context: "PoR sampled leaf index host width",
                     })
                 })?;
+                schedule.push((schedule.len(), leaf_index));
+            }
+            // A proof needs its whole chunk read and verified. Prove in payload order, so that
+            // samples of one chunk share that read, then return to the order of the schedule.
+            schedule.sort_unstable_by_key(|&(_, leaf_index)| leaf_index);
+            let mut payload = ManifestPayload::new(manifest);
+            let mut samples = Vec::new();
+            samples
+                .try_reserve_exact(target)
+                .map_err(allocation_failed)?;
+            for (position, leaf_index) in schedule {
                 let (chunk_idx, segment_idx, leaf_idx) = por_tree.leaf_path(leaf_index).ok_or({
                     StorageError::ChunkStore(ChunkStoreError::PorInvariant {
                         context: "canonical PoR sample leaf path",
                     })
                 })?;
-                let mut payload = ManifestPayload::new(manifest);
                 let proof = por_tree
                     .prove_leaf_with(chunk_idx, segment_idx, leaf_idx, &mut payload)
                     .map_err(StorageError::ChunkStore)?;
@@ -4021,9 +4045,10 @@ impl StorageBackend {
                         context: "canonical PoR sample proof path",
                     })
                 })?;
-                samples.push((leaf_index, proof));
+                samples.push((position, (leaf_index, proof)));
             }
-            Ok(samples)
+            samples.sort_unstable_by_key(|&(position, _)| position);
+            Ok(samples.into_iter().map(|(_, sample)| sample).collect())
         })
     }
     /// Build canonical PDP witnesses from verified random-access chunk reads.
@@ -5082,17 +5107,24 @@ impl StorageBackend {
         self.root_dir.join(GC_TRASH_DIR_NAME).join(name)
     }
 }
+/// The last chunk a sequence of reads verified, with its ordinal.
+type HeldChunk = Option<(usize, Vec<u8>)>;
+/// Random-access payload reads which verify a chunk once while consecutive reads stay in it.
 struct ManifestPayload<'a> {
     manifest: &'a StoredManifest,
+    held: HeldChunk,
 }
 impl<'a> ManifestPayload<'a> {
     fn new(manifest: &'a StoredManifest) -> Self {
-        Self { manifest }
+        Self {
+            manifest,
+            held: None,
+        }
     }
 }
 impl PayloadSource for ManifestPayload<'_> {
     fn read_exact(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), ChunkStoreError> {
-        read_into_manifest(self.manifest, offset, buf)
+        read_into_manifest_holding(self.manifest, offset, buf, &mut self.held)
     }
     fn ensure_exhausted(&mut self, expected_len: u64) -> Result<(), ChunkStoreError> {
         let actual = self.manifest.content_length;
@@ -5109,6 +5141,16 @@ fn read_into_manifest(
     manifest: &StoredManifest,
     offset: u64,
     buf: &mut [u8],
+) -> Result<(), ChunkStoreError> {
+    read_into_manifest_holding(manifest, offset, buf, &mut None)
+}
+/// Fill `buf` from verified chunks. The chunk in `held` was already read and verified by an
+/// earlier call for the same manifest; the last chunk used replaces it.
+fn read_into_manifest_holding(
+    manifest: &StoredManifest,
+    offset: u64,
+    buf: &mut [u8],
+    held: &mut HeldChunk,
 ) -> Result<(), ChunkStoreError> {
     if buf.is_empty() {
         return Ok(());
@@ -5150,7 +5192,10 @@ fn read_into_manifest(
         if bytes_to_read == 0 {
             continue;
         }
-        let verified = read_verified_chunk(chunk, chunk_index)?;
+        let verified = match held.take().filter(|(index, _)| *index == chunk_index) {
+            Some((_, bytes)) => bytes,
+            None => read_verified_chunk(chunk, chunk_index)?,
+        };
         let rel_offset = usize::try_from(read_start - chunk_start).map_err(|_| {
             ChunkStoreError::OffsetOutOfRange {
                 offset: read_start,
@@ -5172,6 +5217,7 @@ fn read_into_manifest(
                     len: u64::try_from(bytes_to_read).unwrap_or(u64::MAX),
                 })?;
         buf[cursor..output_end].copy_from_slice(&verified[rel_offset..rel_end]);
+        *held = Some((chunk_index, verified));
         cursor += bytes_to_read;
         remaining = remaining.saturating_sub(bytes_to_read);
         if remaining == 0 {
@@ -5227,6 +5273,8 @@ fn read_stable_chunk(
     if !metadata_identifies_same_file(&before_open, &opened_metadata) {
         return Ok(None);
     }
+    #[cfg(test)]
+    CHUNK_FILE_READS.with(|reads| reads.set(reads.get() + 1));
     #[cfg(test)]
     pause_chunk_read_for_test(&record.path)?;
     let mut bytes = Vec::new();
@@ -6977,6 +7025,38 @@ mod tests {
         );
     }
     #[test]
+    fn file_by_path_finds_every_stored_file_and_nothing_else() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let backend = StorageBackend::new(temp_config(&temp_dir)).expect("backend init");
+        let names = [
+            vec!["a"],
+            vec!["assets", "app.js"],
+            vec!["assets", "z", "deep.css"],
+            vec!["index.html"],
+        ];
+        let entries = names
+            .iter()
+            .map(|path| sorafs_car::FileEntry {
+                path: path.iter().map(|part| (*part).to_owned()).collect(),
+                data: path.concat().into_bytes(),
+            })
+            .collect();
+        let (plan, payload) = CarBuildPlan::from_files(entries).expect("plan");
+        let manifest = test_manifest(&payload, &plan, 0xD8);
+        let manifest_id = backend
+            .ingest_manifest(&manifest, &plan, &mut payload.as_slice())
+            .expect("ingest");
+        let stored = backend.manifest(&manifest_id).expect("stored manifest");
+        assert_eq!(stored.files().len(), names.len());
+        for file in stored.files() {
+            assert_eq!(stored.file_by_path(&file.path), Some(file));
+        }
+        for absent in [vec![], vec!["assets"], vec!["assets", "b"], vec!["zz"]] {
+            let absent = absent.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            assert_eq!(stored.file_by_path(&absent), None);
+        }
+    }
+    #[test]
     fn manifest_retirement_intent_is_exclusive_and_released() {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         let payload = b"retirement intent excludes concurrent eviction";
@@ -7221,6 +7301,48 @@ mod tests {
         let root = *stored.por_tree().expect("available payload tree").root();
         for (_idx, proof) in samples {
             assert!(proof.verify(&root));
+        }
+    }
+    #[test]
+    fn sample_por_reads_each_sampled_chunk_once() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let mut state = 0x5eed_u64;
+        let payload = (0..(3 << 20) / 8)
+            .flat_map(|_| {
+                state = sorafs_car::splitmix64(state);
+                state.to_le_bytes()
+            })
+            .collect::<Vec<_>>();
+        let (_config, backend, manifest_id) = ingest_test_payload(&temp_dir, &payload, 0xD7);
+        let stored = backend.manifest(&manifest_id).expect("stored manifest");
+        let tree = stored.por_tree_ref().expect("available payload tree");
+        let schedule = PorSampleIndices::new(tree.leaf_count_u64(), 200, 99)
+            .expect("sample schedule")
+            .map(|index| usize::try_from(index).expect("fixture index fits usize"))
+            .collect::<Vec<_>>();
+        let sampled_chunks = schedule
+            .iter()
+            .map(|&index| tree.leaf_path(index).expect("sampled leaf").0)
+            .collect::<BTreeSet<_>>();
+        assert!(
+            sampled_chunks.len() > 1 && sampled_chunks.len() < schedule.len(),
+            "the fixture samples several chunks, some of them repeatedly"
+        );
+        let before = CHUNK_FILE_READS.with(std::cell::Cell::get);
+        let samples = backend
+            .sample_por(&manifest_id, schedule.len(), 99)
+            .expect("PoR samples");
+        assert_eq!(
+            CHUNK_FILE_READS.with(std::cell::Cell::get) - before,
+            sampled_chunks.len()
+        );
+        assert_eq!(
+            samples.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+            schedule
+        );
+        for (index, proof) in &samples {
+            assert_eq!(proof.leaf_index_flat, *index as u64);
+            assert!(proof.verify(tree.root()));
         }
     }
     #[test]

@@ -47,15 +47,6 @@ impl ArchiveFixture {
         Self::stage(None)
     }
 
-    /// The archive whose last block A a test committee signed again as `last`.
-    ///
-    /// `before` is what A-1 would have certified. No real decision says it, so the readers of the
-    /// cut must have it registered for the result of `last`.
-    #[cfg(all(test, feature = "taira-cut"))]
-    pub(crate) fn resigned(last: &SumeragiFinalityProof, before: ScheduleOutcome) -> Self {
-        Self::stage(Some((last, before)))
-    }
-
     fn stage(mut resigned: Option<(&SumeragiFinalityProof, ScheduleOutcome)>) -> Self {
         let home = tempfile::tempdir().unwrap();
         let root = OwnerDirectory::open(home.path())

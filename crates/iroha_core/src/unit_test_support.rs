@@ -394,6 +394,49 @@ mod tests {
         assert!(fixtures.try_lock().is_some());
     }
 
+    #[test]
+    fn axt_fixtures_produce_one_at_a_time_and_survive_a_failed_turn() {
+        use fastpq_prover::Error;
+        use std::{
+            sync::atomic::{AtomicBool, Ordering},
+            time::Duration,
+        };
+
+        let turn = parking_lot::FairMutex::new(());
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::try_axt_fixture_proof(&turn, 64, Duration::ZERO, |_, _| {
+                panic!("a fixture fails in its turn")
+            })
+        }));
+        assert!(failed.is_err());
+
+        // Each fixture reports the permit busy if it overlaps another one, and
+        // the zero limit turns the first such report into a failure.
+        let permit = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let fixtures: Vec<_> = (0..4_u8)
+                .map(|id| {
+                    let (turn, permit) = (&turn, &permit);
+                    scope.spawn(move || {
+                        super::try_axt_fixture_proof(turn, 64, Duration::ZERO, |_, _| {
+                            assert!(turn.try_lock().is_none(), "the turn is held");
+                            if permit.swap(true, Ordering::SeqCst) {
+                                return Err(Error::ProducerBusy);
+                            }
+                            std::thread::yield_now();
+                            permit.store(false, Ordering::SeqCst);
+                            Ok(vec![id])
+                        })
+                    })
+                })
+                .collect();
+            for (id, fixture) in (0..4_u8).zip(fixtures) {
+                let proof = fixture.join().expect("fixture thread");
+                assert_eq!(proof.expect("the fixture had its turn"), [id]);
+            }
+        });
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn disposable_test_spawn_bounds_launches_and_retries_only_esrch() {

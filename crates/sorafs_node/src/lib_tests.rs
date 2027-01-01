@@ -8238,6 +8238,18 @@ fn node_handle_exposes_only_typed_governance_authority_snapshots() {
         .expect("read typed publication authority")
         .expect("published authority is present");
     assert!(!publication.canonical_bytes().is_empty());
+    assert_ne!(
+        publication.store_identity(),
+        empty_publication.store_identity()
+    );
+    let unchanged = clone_before_mirror_install
+        .governance_dag_publication_snapshot()
+        .expect("read unchanged publication authority")
+        .expect("published authority is present");
+    assert!(
+        std::ptr::eq(publication.canonical_bytes(), unchanged.canonical_bytes()),
+        "an unchanged generation is loaded once for every clone of the node"
+    );
     assert!(publication.store_identity().0 > 0);
     assert_ne!(publication.store_identity().1, [0; 32]);
     let publication_value: norito::json::Value =

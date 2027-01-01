@@ -36,13 +36,11 @@ use norito::{
     codec::{Decode, Encode},
     core as ncore,
 };
-#[cfg(test)]
-use std::net::IpAddr;
-use std::net::ToSocketAddrs;
+use std::net::{IpAddr, ToSocketAddrs};
 #[cfg(feature = "quic")]
 use std::sync::OnceLock;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque, hash_map},
     fmt::Debug,
     io,
     sync::{
@@ -294,12 +292,18 @@ fn bind_reusable_tcp_listener_addr(addr: std::net::SocketAddr) -> io::Result<Tcp
 }
 mod admission;
 mod connection_arbitration;
+mod inbound_slots;
+pub(crate) mod sampled_log;
 #[cfg(test)]
 pub(crate) use connection_arbitration::fixture as reader_arbitration_fixture;
 #[cfg(test)]
 #[path = "network/tcp_listener_bind_tests.rs"]
 mod tcp_listener_bind_tests;
 use admission::*;
+use inbound_slots::{
+    Crowding, Holder, InboundSource, PendingInbound, ProvenSources, until_evicted,
+};
+use sampled_log::warn_sampled;
 #[derive(Clone, Debug)]
 struct ValidatedAclUpdate {
     allowlist_only: bool,
@@ -470,6 +474,9 @@ static POST_OVERFLOWS_LO_OTHER: AtomicU64 = AtomicU64::new(0);
 // Jittered exponential backoff for reconnect attempts.
 const BACKOFF_INITIAL: Duration = Duration::from_millis(100);
 const BACKOFF_MAX: Duration = Duration::from_secs(5);
+/// Shortest time between two observers that lose their slots to dials of this node. A dead
+/// validator is dialed again every few seconds, and each of these dials needs a slot.
+const OBSERVER_EVICTION_INTERVAL: Duration = Duration::from_secs(30);
 const SERVICE_MESSAGE_BUDGET: usize = 32;
 const INBOUND_PEER_HIGH_BUDGET: usize = 32;
 const CONSENSUS_SAFETY_DRAIN_BUDGET: usize = 64;
@@ -1265,6 +1272,9 @@ struct DeferredPeerFrameQueue<T: Pload> {
     retry_members: HashSet<PeerId>,
     next_sequence: u128,
     ttl: Duration,
+    /// Lower bound on enqueue times of expirable frames. None means none are queued.
+    /// Taking or evicting frames may leave it early until the next due scan.
+    oldest_expirable: Option<tokio::time::Instant>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DeferredEnqueueOutcome {
@@ -1318,6 +1328,7 @@ impl<T: Pload + message::ClassifyTopic> DeferredPeerFrameQueue<T> {
             retry_members: HashSet::new(),
             next_sequence: 0,
             ttl,
+            oldest_expirable: None,
         })
     }
     fn retained_wire_bytes(entries: &VecDeque<DeferredPeerFrame<T>>) -> Option<usize> {
@@ -1332,37 +1343,51 @@ impl<T: Pload + message::ClassifyTopic> DeferredPeerFrameQueue<T> {
             total.checked_add(Self::retained_wire_bytes(entries)?)
         })
     }
+    fn record_expirable(oldest: &mut Option<tokio::time::Instant>, at: tokio::time::Instant) {
+        *oldest = Some(oldest.map_or(at, |previous| previous.min(at)));
+    }
+    fn ttl_elapsed(now: tokio::time::Instant, at: tokio::time::Instant, ttl: Duration) -> bool {
+        ttl.is_zero() || now.saturating_duration_since(at) > ttl
+    }
     fn prune_expired(
         entries: &mut VecDeque<DeferredPeerFrame<T>>,
         now: tokio::time::Instant,
         ttl: Duration,
+        oldest: &mut Option<tokio::time::Instant>,
     ) -> usize {
         let before = entries.len();
         entries.retain(|entry| {
-            entry.is_progress()
-                || (!ttl.is_zero() && now.saturating_duration_since(entry.enqueued_at) <= ttl)
+            if entry.is_progress() {
+                return true;
+            }
+            if Self::ttl_elapsed(now, entry.enqueued_at, ttl) {
+                return false;
+            }
+            Self::record_expirable(oldest, entry.enqueued_at);
+            true
         });
         before.saturating_sub(entries.len())
     }
     fn prune_all_expired(&mut self, now: tokio::time::Instant) -> usize {
         let mut dropped = 0usize;
-        self.by_peer.retain(|_, entries| {
-            dropped = dropped.saturating_add(Self::prune_expired(entries, now, self.ttl));
-            !entries.is_empty()
-        });
-        self.safety_by_peer.retain(|_, entries| {
-            dropped = dropped.saturating_add(Self::prune_expired(entries, now, self.ttl));
-            !entries.is_empty()
-        });
-        self.safety_burst_by_peer.retain(|peer_id, _| {
-            self.by_peer.contains_key(peer_id) || self.safety_by_peer.contains_key(peer_id)
-        });
-        self.retry_peers.retain(|peer_id| {
-            self.by_peer.contains_key(peer_id) || self.safety_by_peer.contains_key(peer_id)
-        });
-        self.retry_members.retain(|peer_id| {
-            self.by_peer.contains_key(peer_id) || self.safety_by_peer.contains_key(peer_id)
-        });
+        if self
+            .oldest_expirable
+            .is_some_and(|at| Self::ttl_elapsed(now, at, self.ttl))
+        {
+            self.oldest_expirable = None;
+            for queues in [&mut self.by_peer, &mut self.safety_by_peer] {
+                queues.retain(|_, entries| {
+                    dropped = dropped.saturating_add(Self::prune_expired(
+                        entries,
+                        now,
+                        self.ttl,
+                        &mut self.oldest_expirable,
+                    ));
+                    !entries.is_empty()
+                });
+            }
+        }
+        self.retain_live_scheduling_metadata();
         dropped
     }
     fn peer_retained(&self, peer_id: &PeerId) -> Option<(usize, usize, usize, usize)> {
@@ -1620,6 +1645,9 @@ impl<T: Pload + message::ClassifyTopic> DeferredPeerFrameQueue<T> {
                 .or_default()
                 .push_back(entry);
         } else {
+            if !is_progress {
+                Self::record_expirable(&mut self.oldest_expirable, now);
+            }
             self.by_peer.entry(peer_id).or_default().push_back(entry);
         }
         DeferredEnqueueOutcome {
@@ -1702,8 +1730,11 @@ impl<T: Pload + message::ClassifyTopic> DeferredPeerFrameQueue<T> {
     ) -> (VecDeque<DeferredPeerFrame<T>>, usize) {
         let mut safety = self.safety_by_peer.remove(peer_id).unwrap_or_default();
         let mut ordinary = self.by_peer.remove(peer_id).unwrap_or_default();
-        let expired = Self::prune_expired(&mut safety, now, self.ttl)
-            .saturating_add(Self::prune_expired(&mut ordinary, now, self.ttl));
+        let expired = Self::prune_expired(&mut safety, now, self.ttl, &mut None)
+            .saturating_add(Self::prune_expired(&mut ordinary, now, self.ttl, &mut None));
+        if self.by_peer.is_empty() {
+            self.oldest_expirable = None;
+        }
         if safety.is_empty() && ordinary.is_empty() {
             self.safety_burst_by_peer.remove(peer_id);
         }
@@ -1723,9 +1754,13 @@ impl<T: Pload + message::ClassifyTopic> DeferredPeerFrameQueue<T> {
         (ordered, expired)
     }
     fn restore_peer(&mut self, peer_id: PeerId, entries: VecDeque<DeferredPeerFrame<T>>) {
-        let (safety, ordinary): (VecDeque<_>, VecDeque<_>) = entries
-            .into_iter()
-            .partition(|entry| matches!(entry.topic, message::Topic::ConsensusSafety));
+        let (safety, ordinary): (VecDeque<_>, VecDeque<_>) =
+            entries.into_iter().partition(|entry| {
+                if !entry.is_progress() {
+                    Self::record_expirable(&mut self.oldest_expirable, entry.enqueued_at);
+                }
+                matches!(entry.topic, message::Topic::ConsensusSafety)
+            });
         if !safety.is_empty() {
             self.safety_by_peer.insert(peer_id.clone(), safety);
         }
@@ -8216,8 +8251,10 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc + Sync> NetworkBaseHandle<
             happy_eyeballs_stagger: config_happy_eyeballs_stagger,
             addr_ipv6_first,
             last_active: HashMap::new(),
-            incoming_pending: HashSet::new(),
-            incoming_active: HashSet::new(),
+            incoming_pending: HashMap::new(),
+            incoming_active: HashMap::new(),
+            proven_sources: ProvenSources::default(),
+            observer_eviction_not_before: tokio::time::Instant::now(),
             terminating_connections: HashSet::new(),
             protocol_rejected_connections: HashSet::new(),
             max_incoming: max_incoming.map(core::num::NonZeroUsize::get),
@@ -11071,6 +11108,87 @@ mod accept_stream_tests {
             .expect("QUIC listener must stop after shutdown");
     }
 
+    #[tokio::test]
+    async fn an_evicted_connection_closes_long_before_its_deadline() {
+        use tokio::io::AsyncReadExt as _;
+
+        let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
+            Ok(listener) => listener,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(error) => panic!("tcp bind failed: {error:?}"),
+        };
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let addr = listener.local_addr().expect("listener address");
+        let key_pair = test_node_key_pair();
+        let network_id = test_network_id("evicted-connection-test-chain");
+        let transport_key_pair = Arc::new(test_transport_key_pair());
+        let certificate = crate::peer::create_soranet_transport_certificate_v5(
+            &key_pair,
+            Arc::clone(&transport_key_pair),
+            Arc::new(test_relay_authentication_key_pair()),
+            &network_id,
+        )
+        .expect("test transport certificate");
+        let (service_tx, mut service_rx) =
+            tokio::sync::mpsc::channel::<super::ServiceMessage<super::WireMessage<Dummy>>>(8);
+        let minute = Duration::from_secs(60);
+        let _listener = start_tls_listener::<super::WireMessage<Dummy>, Aes256Gcm>(
+            addr,
+            Some(listener),
+            Arc::new(key_pair),
+            transport_key_pair,
+            certificate,
+            socket_addr!(127.0.0.1:1_337),
+            service_tx,
+            minute,
+            minute,
+            network_id,
+            None,
+            None,
+            None,
+            8,
+            OutboundFrameQueueLimits::default(),
+            OutboundPostByteBudgets::default(),
+            crate::peer::InboundFrameByteBudgets::default(),
+            TlsListenerOptions {
+                peer_capabilities: TlsPeerCapabilities {
+                    trust_gossip: true,
+                    quic_datagrams_enabled: false,
+                    quic_datagram_max_payload_bytes: 0,
+                    local_scion_supported: true,
+                },
+                tcp_nodelay: true,
+                tcp_keepalive: None,
+            },
+            59_999,
+            test_soranet_handshake_runtime(),
+            RelayRole::Disabled,
+            Arc::new(PreauthSourceGate::new(
+                iroha_config::parameters::defaults::network::PREAUTH_MAX_CONNECTIONS_PER_IP,
+            )),
+            Arc::new(Semaphore::new(1)),
+            ShutdownSignal::new(),
+        )
+        .await
+        .expect("start TLS listener");
+
+        let mut silent = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect silent client");
+        let Some(super::ServiceMessage::InboundAsk { evict, reply, .. }) = service_rx.recv().await
+        else {
+            panic!("an accepted connection asks for a slot first");
+        };
+        reply.send(true).expect("the connection waits for its slot");
+        evict.send(()).expect("the connection watches its slot");
+        let read = tokio::time::timeout(minute / 2, silent.read_u8())
+            .await
+            .expect("eviction closes the connection");
+        assert!(read.is_err());
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn tls_listener_requires_exact_p2p_alpn_and_propagates_frame_cap() {
         async fn connect_with_alpn(
@@ -11863,7 +11981,7 @@ where
                         Ok(Ok(permit)) => permit,
                         Ok(Err(_)) => break,
                         Err(_) => {
-                            iroha_logger::warn!(
+                            warn_sampled!(
                                 %remote,
                                 timeout = ?preauth_timeout,
                                 "QUIC connection exhausted its pre-authentication deadline while waiting for capacity"
@@ -11888,7 +12006,8 @@ where
             let relay_role = relay_role;
             let trust_gossip_config = trust_gossip_config;
             let transport_binding = transport_binding;
-            children.spawn(async move {
+            let (evict, evicted) = tokio::sync::oneshot::channel();
+            children.spawn(until_evicted(evicted, async move {
                 let conn_id = id_alloc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let mut reservation =
                     InboundReservationGuard::new(conn_id, service_message_sender.clone());
@@ -11896,6 +12015,7 @@ where
                 let ask = ServiceMessage::InboundAsk {
                     conn_id,
                     remote_addr: remote,
+                    evict,
                     reply: tx,
                 };
                 if !matches!(
@@ -11922,7 +12042,7 @@ where
                 let connecting = match incoming.accept() {
                     Ok(connecting) => connecting,
                     Err(e) => {
-                        iroha_logger::warn!(%e, %remote, "Failed to accept QUIC connection");
+                        warn_sampled!(%e, %remote, "Failed to accept QUIC connection");
                         return;
                     }
                 };
@@ -11932,11 +12052,11 @@ where
                 {
                     Ok(Ok(conn)) => conn,
                     Ok(Err(e)) => {
-                        iroha_logger::warn!(%e, %remote, "QUIC handshake failed");
+                        warn_sampled!(%e, %remote, "QUIC handshake failed");
                         return;
                     }
                     Err(_) => {
-                        iroha_logger::warn!(%remote, timeout=?idle_timeout, "QUIC handshake timed out");
+                        warn_sampled!(%remote, timeout=?idle_timeout, "QUIC handshake timed out");
                         return;
                     }
                 };
@@ -11954,11 +12074,11 @@ where
                 {
                     Ok(Ok((send, recv))) => (send, recv),
                     Ok(Err(e)) => {
-                        iroha_logger::warn!(%e, %remote, "Failed to accept QUIC bi-stream");
+                        warn_sampled!(%e, %remote, "Failed to accept QUIC bi-stream");
                         return;
                     }
                     Err(_) => {
-                        iroha_logger::warn!(
+                        warn_sampled!(
                             %remote,
                             timeout = ?idle_timeout,
                             "Timed out waiting for the required QUIC bi-stream"
@@ -11980,7 +12100,7 @@ where
                     }
                     Err(DeadlineElapsed::Stage) => (None, None),
                     Err(DeadlineElapsed::Absolute) => {
-                        iroha_logger::warn!(
+                        warn_sampled!(
                             %remote,
                             timeout = ?preauth_timeout,
                             "QUIC connection exhausted its pre-authentication deadline while waiting for the optional stream"
@@ -12042,7 +12162,7 @@ where
                         return;
                     }
                     crate::preauth::AuthenticationWaitOutcome::DeadlineElapsed => {
-                        iroha_logger::warn!(
+                        warn_sampled!(
                             %remote,
                             timeout = ?preauth_timeout,
                             "QUIC peer did not authenticate before its pre-authentication deadline"
@@ -12053,7 +12173,7 @@ where
                 drop(source_permit);
                 reservation.disarm();
                 peer_task.join().await;
-            });
+            }));
         }
         endpoint.close(0u32.into(), b"listener shutdown");
         children.abort_all();
@@ -12342,7 +12462,7 @@ where
                         Ok(Ok(permit)) => permit,
                         Ok(Err(_)) => break,
                         Err(_) => {
-                            iroha_logger::warn!(
+                            warn_sampled!(
                                 %remote,
                                 timeout = ?preauth_timeout,
                                 "TLS connection exhausted its pre-authentication deadline while waiting for capacity"
@@ -12371,7 +12491,8 @@ where
             let quic_datagrams_enabled = quic_datagrams_enabled;
             let quic_datagram_max_payload_bytes = quic_datagram_max_payload_bytes;
             let transport_binding = transport_binding;
-            children.spawn(async move {
+            let (evict, evicted) = tokio::sync::oneshot::channel();
+            children.spawn(until_evicted(evicted, async move {
                 let conn_id = id_alloc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let mut reservation =
                     InboundReservationGuard::new(conn_id, service_message_sender.clone());
@@ -12379,6 +12500,7 @@ where
                 let ask = ServiceMessage::InboundAsk {
                     conn_id,
                     remote_addr: remote,
+                    evict,
                     reply: tx,
                 };
                 if !matches!(
@@ -12410,7 +12532,7 @@ where
                         if tls_stream.get_ref().1.alpn_protocol()
                             != Some(crate::transport::P2P_ALPN)
                         {
-                            iroha_logger::warn!(
+                            warn_sampled!(
                                 %remote,
                                 "TLS peer did not negotiate the required raw P2P ALPN"
                             );
@@ -12470,7 +12592,7 @@ where
                                 return;
                             }
                             crate::preauth::AuthenticationWaitOutcome::DeadlineElapsed => {
-                                iroha_logger::warn!(
+                                warn_sampled!(
                                     %remote,
                                     timeout = ?preauth_timeout,
                                     "TLS peer did not authenticate before its pre-authentication deadline"
@@ -12483,17 +12605,17 @@ where
                         peer_task.join().await;
                     }
                     Ok(Err(e)) => {
-                        iroha_logger::warn!(%e, %remote, "TLS accept failed");
+                        warn_sampled!(%e, %remote, "TLS accept failed");
                     }
                     Err(_) => {
-                        iroha_logger::warn!(
+                        warn_sampled!(
                             %remote,
                             timeout = ?idle_timeout,
                             "TLS accept timed out"
                         );
                     }
                 }
-            });
+            }));
         }
         children.abort_all();
         while children.join_next().await.is_some() {}
@@ -12750,10 +12872,14 @@ struct NetworkBase<T: Pload, E: Enc> {
     addr_ipv6_first: bool,
     /// Track last-activity time per connected peer (updated on inbound peer messages)
     last_active: HashMap<PeerId, tokio::time::Instant>,
-    /// Pending incoming accepts awaiting handshake (connection ids)
-    incoming_pending: HashSet<ConnectionId>,
-    /// Active incoming connections (connection ids)
-    incoming_active: HashSet<ConnectionId>,
+    /// Accepted connections awaiting their handshake
+    incoming_pending: HashMap<ConnectionId, PendingInbound>,
+    /// Active incoming connections and where they come from
+    incoming_active: HashMap<ConnectionId, InboundSource>,
+    /// Where each topology member proved its identity last
+    proven_sources: ProvenSources,
+    /// When a dial of this node may next end an authenticated observer
+    observer_eviction_not_before: tokio::time::Instant,
     /// Proactively removed peer actors which have not reported termination yet.
     ///
     /// These remain part of total-cap accounting because their authenticated
@@ -12804,12 +12930,20 @@ struct NetworkBase<T: Pload, E: Enc> {
     _encryptor: core::marker::PhantomData<E>,
 }
 impl<T: Pload, E: Enc> NetworkBase<T, E> {
-    fn reserve_incoming_pending(&mut self, conn_id: ConnectionId) -> bool {
-        self.incoming_pending.insert(conn_id)
+    fn reserve_incoming_pending(&mut self, conn_id: ConnectionId, pending: PendingInbound) -> bool {
+        match self.incoming_pending.entry(conn_id) {
+            hash_map::Entry::Vacant(slot) => {
+                slot.insert(pending);
+                true
+            }
+            hash_map::Entry::Occupied(_) => false,
+        }
     }
 
-    fn release_incoming_pending(&mut self, conn_id: ConnectionId) -> bool {
-        self.incoming_pending.remove(&conn_id)
+    fn release_incoming_pending(&mut self, conn_id: ConnectionId) -> Option<InboundSource> {
+        self.incoming_pending
+            .remove(&conn_id)
+            .map(|pending| pending.source)
     }
 
     /// Revoke every actor-owned reply tenure and every caller-held waiter
@@ -12856,7 +12990,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
         let connection_id = candidate.connection_id;
         // Only a real listener/dial reservation can create a provisional entry.
         // Authentication supplies identity; it does not mint another connection slot.
-        let registered = self.incoming_pending.contains(&connection_id)
+        let registered = self.incoming_pending.contains_key(&connection_id)
             || self
                 .connecting_peers
                 .get(&connection_id)
@@ -12879,6 +13013,11 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 })
         {
             self.relay_trusted_peers.insert(candidate.peer.id().clone());
+        }
+        if let Some(pending) = self.incoming_pending.get_mut(&connection_id) {
+            pending.holder = Holder::Peer(candidate.peer.id().clone());
+            self.proven_sources
+                .record(candidate.peer.id(), pending.source, &self.current_topology);
         }
         self.drain_reader_releases(SERVICE_MESSAGE_BUDGET);
         let admission = self.reader_arbitration.admit(candidate);
@@ -12914,25 +13053,34 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
             ServiceMessage::InboundAsk {
                 conn_id,
                 remote_addr,
+                evict,
                 reply,
             } => {
                 let remote_ip = canonical_remote_ip(remote_addr.ip());
                 // Apply the same caps and per-IP throttle to TLS and QUIC accepts.
-                let allow = if self.exceeds_ordinary_connection_cap() {
-                    TOTAL_CAP_REJECTS.fetch_add(1, Ordering::Relaxed);
-                    iroha_logger::warn!(addr=%remote_addr, "Dropping unauthenticated connection due to total connections cap");
-                    false
-                } else if self.exceeds_incoming_cap() {
-                    INCOMING_CAP_REJECTS.fetch_add(1, Ordering::Relaxed);
-                    iroha_logger::warn!(addr=%remote_addr, "Dropping unauthenticated connection due to max_incoming cap");
-                    false
-                } else if !self.allow_ip(remote_ip) {
+                let allow = if self.allow_ip(remote_ip) {
+                    let source = InboundSource::new(remote_ip);
+                    if self.exceeds_ordinary_connection_cap() || self.exceeds_incoming_cap() {
+                        // An address that the policy refuses never gets here to displace another.
+                        self.reclaim_inbound_slot(Some(source));
+                    }
+                    if self.exceeds_ordinary_connection_cap() {
+                        TOTAL_CAP_REJECTS.fetch_add(1, Ordering::Relaxed);
+                        warn_sampled!(addr=%remote_addr, "Dropping unauthenticated connection due to total connections cap");
+                        false
+                    } else if self.exceeds_incoming_cap() {
+                        INCOMING_CAP_REJECTS.fetch_add(1, Ordering::Relaxed);
+                        warn_sampled!(addr=%remote_addr, "Dropping unauthenticated connection due to max_incoming cap");
+                        false
+                    } else {
+                        let holder = Holder::Stranger(evict);
+                        self.reserve_incoming_pending(conn_id, PendingInbound { source, holder })
+                    }
+                } else {
                     // Token-bucket rejection is counted inside `allow_ip_with_policy` exactly
                     // once; ACL rejection is policy enforcement, not throttling telemetry.
                     iroha_logger::debug!(addr=%remote_addr, "Dropping unauthenticated connection due to IP policy or accept throttle");
                     false
-                } else {
-                    self.reserve_incoming_pending(conn_id)
                 };
                 if reply.send(allow).is_err() && allow {
                     // The request future was cancelled after admission but
@@ -15509,6 +15657,14 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 self.pending_connects.push((not_before, peer));
                 continue;
             }
+            let ready = !self
+                .connecting_peers
+                .values()
+                .any(|p| (p.id(), p.address()) == (&id, &addr))
+                && self.ready_to_retry_addr(&id, &addr, now);
+            if ready && self.exceeds_outbound_connection_cap(&peer) {
+                self.reclaim_inbound_slot(None);
+            }
             if self.exceeds_outbound_connection_cap(&peer) {
                 // Outbound handshakes consume the same finite process slot as
                 // accepted inbound and established connections. Keep the due
@@ -15521,12 +15677,7 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
                 self.pending_connects.push((when, peer));
                 continue;
             }
-            if !self
-                .connecting_peers
-                .values()
-                .any(|p| (p.id(), p.address()) == (&id, &addr))
-                && self.ready_to_retry_addr(&id, &addr, now)
-            {
+            if ready {
                 if !self.connect_peer(&peer) {
                     let when = apply_connect_startup_delay(
                         now + Duration::from_millis(50),
@@ -16042,8 +16193,8 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
         self.reset_backoff_addr(peer.id(), peer.address());
         self.last_active
             .insert(peer.id().clone(), tokio::time::Instant::now());
-        if self.release_incoming_pending(connection_id) {
-            self.incoming_active.insert(connection_id);
+        if let Some(source) = self.release_incoming_pending(connection_id) {
+            self.incoming_active.insert(connection_id, source);
         }
         if configured_hub_candidate {
             let relay_hub_peer = Some(peer.id().clone());
@@ -16143,8 +16294,8 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
         let known_connection = self.outbound_connections.contains(&conn_id)
             || self.reply_route_tenures.contains_key(&conn_id)
             || self.terminating_connections.contains(&conn_id)
-            || self.incoming_pending.contains(&conn_id)
-            || self.incoming_active.contains(&conn_id)
+            || self.incoming_pending.contains_key(&conn_id)
+            || self.incoming_active.contains_key(&conn_id)
             || self.connecting_peers.contains_key(&conn_id)
             || peer.as_ref().is_some_and(|peer| {
                 self.peers
@@ -17193,6 +17344,106 @@ impl<T: Pload + message::ClassifyTopic + Sync, E: Enc> NetworkBase<T, E> {
         };
         let incoming = self.incoming_active.len() + self.incoming_pending.len();
         incoming >= max_in
+    }
+    /// Whether this node needs its connection to an authenticated peer.
+    ///
+    /// Anyone can create an identity and join a public network with it as an observer.
+    fn needs_peer(&self, peer_id: &PeerId) -> bool {
+        self.current_topology.contains(peer_id)
+            || self.requested_topology.contains(peer_id)
+            || self.peer_reputations.is_trusted(peer_id)
+            || self.is_relay_hub_dial_identity(peer_id)
+    }
+    /// Take one slot of a full connection table back for `newcomer`, or for a dial of this node
+    /// if there is none.
+    ///
+    /// A newcomer has proved nothing yet, so it never ends an authenticated session: observers
+    /// include the committee peers of data spaces. Only a dial does, and it gets that slot with a
+    /// later attempt, because an authenticated peer frees its slot only after its teardown.
+    fn reclaim_inbound_slot(&mut self, newcomer: Option<InboundSource>) {
+        let now = tokio::time::Instant::now();
+        // A stranger at the address of a topology member is most likely that member.
+        let members: Vec<_> = self
+            .current_peers_addresses
+            .iter()
+            .filter(|(peer_id, _)| self.current_topology.contains(peer_id))
+            .filter_map(|(_, address)| match address {
+                SocketAddr::Ipv4(address) => Some(IpAddr::V4(address.ip.into())),
+                SocketAddr::Ipv6(address) => Some(IpAddr::V6(address.ip.into())),
+                SocketAddr::Host(_) => None,
+            })
+            .map(InboundSource::new)
+            .collect();
+        let mut strangers = Vec::new();
+        let mut observers = Vec::new();
+        for (&id, slot) in &self.incoming_pending {
+            match &slot.holder {
+                Holder::Stranger(_) if members.iter().any(|m| m.same_network(slot.source)) => {}
+                Holder::Stranger(_) => strangers.push((id, slot.source)),
+                Holder::Peer(peer) if !self.needs_peer(peer) => observers.push((id, slot.source)),
+                Holder::Peer(_) => {}
+            }
+        }
+        let mut connected = HashMap::new();
+        for (peer_id, peer) in &self.peers {
+            if let Some(&source) = self.incoming_active.get(&peer.conn_id)
+                && !self.needs_peer(peer_id)
+            {
+                observers.push((peer.conn_id, source));
+                connected.insert(peer.conn_id, peer_id.clone());
+            }
+        }
+        // A member that its configuration names by host, or that connects from another address
+        // than the configured one, is recognized by where it was last. While it is away, one
+        // connection from there counts as its own. That is no more than the slot which it keeps
+        // once it has identified itself.
+        let absent = |peer: &PeerId| {
+            self.current_topology.contains(peer)
+                && !self.peers.contains_key(peer)
+                && !self
+                    .incoming_pending
+                    .values()
+                    .any(|slot| matches!(&slot.holder, Holder::Peer(joining) if joining == peer))
+        };
+        let expected = self.proven_sources.split_expected(absent, &mut strangers);
+        let slots = strangers.iter().chain(&expected).chain(&observers);
+        let crowding = Crowding::of(slots.map(|slot| slot.1));
+        let fullest = |slots: Vec<(ConnectionId, InboundSource)>| {
+            let yielding = slots
+                .into_iter()
+                .filter(|slot| crowding.yields(slot.1, newcomer));
+            crowding.fullest(yielding)
+        };
+        let stranger = fullest(strangers).or_else(|| {
+            // A dial of this node takes any other stranger first, but it does not wait for these.
+            if newcomer.is_none() {
+                fullest(expected)
+            } else {
+                None
+            }
+        });
+        if let Some(id) = stranger {
+            if let Some(PendingInbound {
+                holder: Holder::Stranger(evict),
+                ..
+            }) = self.incoming_pending.remove(&id)
+            {
+                let _ = evict.send(());
+            }
+        } else if newcomer.is_none()
+            && self.terminating_connections.is_empty()
+            && now >= self.observer_eviction_not_before
+            && let Some(id) = fullest(observers)
+        {
+            self.observer_eviction_not_before = now + OBSERVER_EVICTION_INTERVAL;
+            iroha_logger::debug!(conn_id = id, "Ending an observer to free its slot");
+            if let Some(peer_id) = connected.get(&id) {
+                self.disconnect_peer(peer_id);
+            } else {
+                self.reader_arbitration.cancel(id);
+                self.mark_connection_terminating(id);
+            }
+        }
     }
     /// Check and update per-IP accept throttle.
     fn allow_ip(&mut self, ip: std::net::IpAddr) -> bool {

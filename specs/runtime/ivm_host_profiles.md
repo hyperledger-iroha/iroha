@@ -23,13 +23,6 @@ host. A declared hash alone grants no permission.
 A nested call requires the same policy at both ends. A prepared cache entry for
 a different policy cannot satisfy a request, even on an identical code hash.
 
-A network may retain contracts admitted by a retired release. Their headers carry one of
-the exact stamps in [`retired_host_profile`](../../crates/iroha_core/src/runtime/retired_host_profile.rs),
-for which no policy exists, so every execution path refuses them. The stored bytes, manifest,
-binding and state stay readable. The owner of a bound contract may replace it in place with
-`ActivateContractInstance`. The replacement passes ordinary admission in full. The retired
-program is only identified by its stamp, and is never compared, verified or run.
-
 Manifest registration and instance activation recheck the current ZK trace
 ceiling even if an earlier block accepted the upload. Nested calls and deployed
 views check the ceiling and backend availability on every invocation, including

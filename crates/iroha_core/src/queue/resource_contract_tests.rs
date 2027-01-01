@@ -764,6 +764,12 @@ impl QueueAdmissionStateAccess for DeferredInclusionAccess {
     fn block_gas_limit(&self) -> u64 {
         panic!("admission continued after a deferred includable assessment")
     }
+    fn requires_address_bound_execution(
+        &mut self,
+        _transaction: &AcceptedTransaction<'_>,
+    ) -> Result<bool, crate::execution_attempt::ExecutionDeferred> {
+        Ok(false)
+    }
     fn check_includable_transaction(
         &mut self,
         _transaction: &AcceptedTransaction<'_>,
@@ -1205,6 +1211,12 @@ impl QueueAdmissionStateAccess for AbsentAuthorityAccess {
     }
     fn block_gas_limit(&self) -> u64 {
         panic!("admission continued past the absent-authority row")
+    }
+    fn requires_address_bound_execution(
+        &mut self,
+        _transaction: &AcceptedTransaction<'_>,
+    ) -> Result<bool, crate::execution_attempt::ExecutionDeferred> {
+        Ok(false)
     }
     fn check_includable_transaction(
         &mut self,

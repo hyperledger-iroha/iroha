@@ -11,7 +11,7 @@ use super::rs16::{
     build_chunk_commitments, validate_erasure_work_budget,
 };
 use super::taikai::stream::PaidStream;
-use super::work::Standing;
+use super::work::{Place, Standing};
 use super::{
     DaIngestAdmissionSnapshot, DaSpoolAction, DaSpoolActionOutput, DaSpoolBatch,
     DaSpoolBatchReport, persistence, storage_class_label, taikai, taikai::taikai_ingest,
@@ -233,8 +233,7 @@ impl CanonicalPayload<'_> {
     }
 }
 async fn run_da_ingest_compute_job<T, F>(
-    limiter: super::DaWorkLimit,
-    account: &AccountId,
+    place: Arc<Place>,
     standing: Standing,
     job: F,
 ) -> Result<T, (StatusCode, String)>
@@ -242,13 +241,12 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, (StatusCode, String)> + Send + 'static,
 {
-    let permit = limiter.acquire(account, standing).await?;
+    let permit = place.acquire(standing).await?;
     panic_recovery::join_recoverable(panic_recovery::spawn_blocking_recoverable(move || {
         let result = job();
-        // The owned permit lives in the physical worker. Dropping the request
-        // future only detaches this task; capacity is not released until the
-        // blocking computation has actually stopped.
-        drop(permit);
+        // Keep both the worker slot and the producer's share until the blocking
+        // computation has stopped, even if the HTTP task has been cancelled.
+        drop((place, permit));
         result
     }))
     .await
@@ -1322,6 +1320,23 @@ pub async fn handler_post_da_ingest(
     let format = utils::negotiate_response_format(headers.get(axum::http::header::ACCEPT))
         .map_err(ResponseError::from)?;
     reject_emergency_fast_da_service(app.as_ref(), format)?;
+    let place = app
+        .da_ingest_compute_inflight
+        .enter(&verified_principal.account)
+        .map_err(|(status, message)| {
+            ResponseError::from(build_error_response(status, &message, format))
+        })?;
+    ingest_in_place(app, verified_principal, request, Arc::new(place), format).await
+}
+
+/// Both direct and resumed ingests retain one place for the entire request.
+async fn ingest_in_place(
+    app: SharedAppState,
+    verified_principal: crate::app_auth::VerifiedCanonicalRequest,
+    request: DaIngestRequest,
+    place: Arc<Place>,
+    format: ResponseFormat,
+) -> Result<Response, ResponseError> {
     let authenticated = {
         use iroha_core::state::{StorageReadOnly as _, WorldReadOnly as _};
         let view = app.state.view();
@@ -1376,20 +1391,10 @@ pub async fn handler_post_da_ingest(
         Some(app) if !taikai::stream::is_known(&app.taikai_openings, &request) => Standing::New,
         _ => Standing::Known,
     };
-    let _place = stream_app
-        .as_ref()
-        .map(|app| app.da_ingest_compute_inflight.enter(&authenticated_owner))
-        .transpose()
-        .map_err(|(status, message)| {
-            ResponseError::from(build_error_response(status, &message, format))
-        })?;
     let compute_request = request;
     let compute_witnesses = witnesses.clone();
-    let (request, prepared, paid) = run_da_ingest_compute_job(
-        app.da_ingest_compute_inflight.clone(),
-        &authenticated_owner,
-        standing,
-        move || {
+    let (request, prepared, paid) =
+        run_da_ingest_compute_job(Arc::clone(&place), standing, move || {
             // Reading the committed block and verifying its outputs can require disk I/O.
             // Bound this work with the payload job, before any replay reservation.
             let paid = stream_app
@@ -1413,12 +1418,11 @@ pub async fn handler_post_da_ingest(
                 })?;
             }
             Ok((compute_request, prepared, paid))
-        },
-    )
-    .await
-    .map_err(|(status, message)| {
-        ResponseError::from(build_error_response(status, &message, format))
-    })?;
+        })
+        .await
+        .map_err(|(status, message)| {
+            ResponseError::from(build_error_response(status, &message, format))
+        })?;
     debug_assert_eq!(request.owner, authenticated_owner);
     let lane_epoch = LaneEpoch::new(request.lane_id, request.epoch);
     let initial_selection = {
@@ -1452,6 +1456,7 @@ pub async fn handler_post_da_ingest(
         Some(DaAssignmentReplay::Completed(ticket, fingerprint)) => {
             drop(prepared);
             return handle_duplicate_da_ingest(
+                place,
                 paid,
                 &app,
                 &telemetry,
@@ -1473,11 +1478,8 @@ pub async fn handler_post_da_ingest(
         if let Some((assignment, fingerprint, outcome, replay_reservation)) = initial_selection {
             let media_spool = app.da_ingest.manifest_store_dir.clone();
             let compute_telemetry = telemetry.clone();
-            let (request, computed) = run_da_ingest_compute_job(
-                app.da_ingest_compute_inflight.clone(),
-                &authenticated_owner,
-                Standing::Begun,
-                move || {
+            let (request, computed) =
+                run_da_ingest_compute_job(Arc::clone(&place), Standing::Begun, move || {
                     let chunking_observer = |elapsed: Duration| {
                         record_da_chunking_metrics(&compute_telemetry, elapsed);
                     };
@@ -1491,12 +1493,11 @@ pub async fn handler_post_da_ingest(
                     let recovered =
                         recovered.verify_media(&request, paid, &media_spool, &chunking_observer)?;
                     Ok((request, recovered))
-                },
-            )
-            .await
-            .map_err(|(status, message)| {
-                ResponseError::from(build_error_response(status, &message, format))
-            })?;
+                })
+                .await
+                .map_err(|(status, message)| {
+                    ResponseError::from(build_error_response(status, &message, format))
+                })?;
             (request, computed, outcome, replay_reservation, fingerprint)
         } else {
             let nexus = app.state.nexus_snapshot();
@@ -1508,11 +1509,8 @@ pub async fn handler_post_da_ingest(
             let server_assignment_signer = app.da_receipt_signer.clone();
             let media_spool = app.da_ingest.manifest_store_dir.clone();
             let compute_telemetry = telemetry.clone();
-            let (request, candidate_result) = run_da_ingest_compute_job(
-                app.da_ingest_compute_inflight.clone(),
-                &authenticated_owner,
-                Standing::Begun,
-                move || {
+            let (request, candidate_result) =
+                run_da_ingest_compute_job(Arc::clone(&place), Standing::Begun, move || {
                     let chunking_observer = |elapsed: Duration| {
                         record_da_chunking_metrics(&compute_telemetry, elapsed);
                     };
@@ -1532,12 +1530,11 @@ pub async fn handler_post_da_ingest(
                         computed.verify_media(&request, paid, &media_spool, &chunking_observer)
                     });
                     Ok((request, candidate_result))
-                },
-            )
-            .await
-            .map_err(|(status, message)| {
-                ResponseError::from(build_error_response(status, &message, format))
-            })?;
+                })
+                .await
+                .map_err(|(status, message)| {
+                    ResponseError::from(build_error_response(status, &message, format))
+                })?;
 
             let selection = {
                 let _guard = app.da_replay_lifecycle_lock.lock();
@@ -1575,6 +1572,7 @@ pub async fn handler_post_da_ingest(
                 DaAssignmentReplay::Completed(ticket, fingerprint) => {
                     drop(candidate_result);
                     return handle_duplicate_da_ingest(
+                        place,
                         paid,
                         &app,
                         &telemetry,
@@ -1603,30 +1601,25 @@ pub async fn handler_post_da_ingest(
                     } = computed;
                     let media_spool = app.da_ingest.manifest_store_dir.clone();
                     let compute_telemetry = telemetry.clone();
-                    run_da_ingest_compute_job(
-                        app.da_ingest_compute_inflight.clone(),
-                        &authenticated_owner,
-                        Standing::Begun,
-                        move || {
-                            let chunking_observer = |elapsed: Duration| {
-                                record_da_chunking_metrics(&compute_telemetry, elapsed);
-                            };
-                            let recovered = recover_da_manifest_artifacts(
-                                &request,
-                                canonical_payload.as_slice(),
-                                &chunk_store,
-                                &selected_assignment,
-                                Some(&chunking_observer),
-                            )?;
-                            let recovered = recovered.verify_media(
-                                &request,
-                                paid,
-                                &media_spool,
-                                &chunking_observer,
-                            )?;
-                            Ok((request, recovered))
-                        },
-                    )
+                    run_da_ingest_compute_job(Arc::clone(&place), Standing::Begun, move || {
+                        let chunking_observer = |elapsed: Duration| {
+                            record_da_chunking_metrics(&compute_telemetry, elapsed);
+                        };
+                        let recovered = recover_da_manifest_artifacts(
+                            &request,
+                            canonical_payload.as_slice(),
+                            &chunk_store,
+                            &selected_assignment,
+                            Some(&chunking_observer),
+                        )?;
+                        let recovered = recovered.verify_media(
+                            &request,
+                            paid,
+                            &media_spool,
+                            &chunking_observer,
+                        )?;
+                        Ok((request, recovered))
+                    })
                     .await
                     .map_err(|(status, message)| {
                         ResponseError::from(build_error_response(status, &message, format))
@@ -1636,32 +1629,26 @@ pub async fn handler_post_da_ingest(
                     let media_spool = app.da_ingest.manifest_store_dir.clone();
                     let compute_telemetry = telemetry.clone();
                     let compute_witnesses = witnesses.clone();
-                    run_da_ingest_compute_job(
-                        app.da_ingest_compute_inflight.clone(),
-                        &authenticated_owner,
-                        Standing::Begun,
-                        move || {
-                            let prepared =
-                                prepare_da_manifest_request(&request, &compute_witnesses)?;
-                            let chunking_observer = |elapsed: Duration| {
-                                record_da_chunking_metrics(&compute_telemetry, elapsed);
-                            };
-                            let recovered = recover_da_manifest_artifacts(
-                                &request,
-                                prepared.canonical_payload.as_slice(),
-                                &prepared.chunk_store,
-                                &selected_assignment,
-                                Some(&chunking_observer),
-                            )?;
-                            let recovered = recovered.verify_media(
-                                &request,
-                                paid,
-                                &media_spool,
-                                &chunking_observer,
-                            )?;
-                            Ok((request, recovered))
-                        },
-                    )
+                    run_da_ingest_compute_job(Arc::clone(&place), Standing::Begun, move || {
+                        let prepared = prepare_da_manifest_request(&request, &compute_witnesses)?;
+                        let chunking_observer = |elapsed: Duration| {
+                            record_da_chunking_metrics(&compute_telemetry, elapsed);
+                        };
+                        let recovered = recover_da_manifest_artifacts(
+                            &request,
+                            prepared.canonical_payload.as_slice(),
+                            &prepared.chunk_store,
+                            &selected_assignment,
+                            Some(&chunking_observer),
+                        )?;
+                        let recovered = recovered.verify_media(
+                            &request,
+                            paid,
+                            &media_spool,
+                            &chunking_observer,
+                        )?;
+                        Ok((request, recovered))
+                    })
                     .await
                     .map_err(|(status, message)| {
                         ResponseError::from(build_error_response(status, &message, format))
@@ -1709,6 +1696,7 @@ pub async fn handler_post_da_ingest(
                 let (ticket, fingerprint) = (manifest.storage_ticket, manifest.fingerprint);
                 drop((canonical, chunk_store, manifest));
                 return handle_duplicate_da_ingest(
+                    place,
                     paid,
                     &app,
                     &telemetry,
@@ -1748,54 +1736,49 @@ pub async fn handler_post_da_ingest(
                 pdp_commitment_bytes,
                 pdp_header_value,
                 taikai_artifacts,
-            ) = run_da_ingest_compute_job(
-                app.da_ingest_compute_inflight.clone(),
-                &authenticated_owner,
-                Standing::Begun,
-                move || {
-                    let taikai_artifacts = verified_media;
-                    let pdp_commitment = compute_pdp_commitment(
-                        &manifest.manifest_hash,
-                        &manifest.manifest,
-                        &chunk_store,
-                        queued_at_secs,
-                    )?;
-                    let pdp_commitment_bytes = encode_pdp_commitment_bytes(&pdp_commitment)?;
-                    let pdp_header_value = pdp_commitment_header_value(&pdp_commitment_bytes)?;
-                    let source_budget = super::source::Budget {
-                        account_streams: &account_streams,
-                        ..source_budget
-                    };
-                    let source_lease = super::source::retain(
-                        &source_spool,
-                        &request,
-                        &chunk_store,
-                        &canonical,
-                        (&manifest.manifest, manifest.manifest_hash.as_bytes()),
-                        (queued_at_secs, finalized_epoch, source_budget),
-                        || {
-                            if let Some(operator) = &media_operator {
-                                persist_exact_assignment(
-                                    &source_spool,
-                                    &request,
-                                    operator,
-                                    &server_assignment,
-                                )?;
-                            }
-                            Ok(())
-                        },
-                    )?;
-                    Ok((
-                        request,
-                        manifest,
-                        Arc::new(source_lease),
-                        pdp_commitment,
-                        pdp_commitment_bytes,
-                        pdp_header_value,
-                        taikai_artifacts,
-                    ))
-                },
-            )
+            ) = run_da_ingest_compute_job(Arc::clone(&place), Standing::Begun, move || {
+                let taikai_artifacts = verified_media;
+                let pdp_commitment = compute_pdp_commitment(
+                    &manifest.manifest_hash,
+                    &manifest.manifest,
+                    &chunk_store,
+                    queued_at_secs,
+                )?;
+                let pdp_commitment_bytes = encode_pdp_commitment_bytes(&pdp_commitment)?;
+                let pdp_header_value = pdp_commitment_header_value(&pdp_commitment_bytes)?;
+                let source_budget = super::source::Budget {
+                    account_streams: &account_streams,
+                    ..source_budget
+                };
+                let source_lease = super::source::retain(
+                    &source_spool,
+                    &request,
+                    &chunk_store,
+                    &canonical,
+                    (&manifest.manifest, manifest.manifest_hash.as_bytes()),
+                    (queued_at_secs, finalized_epoch, source_budget),
+                    || {
+                        if let Some(operator) = &media_operator {
+                            persist_exact_assignment(
+                                &source_spool,
+                                &request,
+                                operator,
+                                &server_assignment,
+                            )?;
+                        }
+                        Ok(())
+                    },
+                )?;
+                Ok((
+                    request,
+                    manifest,
+                    Arc::new(source_lease),
+                    pdp_commitment,
+                    pdp_commitment_bytes,
+                    pdp_header_value,
+                    taikai_artifacts,
+                ))
+            })
             .await
             .map_err(|(status, message)| {
                 if let Some(stream_label) = taikai_stream_label.as_deref() {
@@ -2701,6 +2684,7 @@ fn load_duplicate_da_artifacts_if_receipt_present(
 }
 #[allow(clippy::too_many_arguments)]
 async fn handle_duplicate_da_ingest(
+    place: Arc<Place>,
     paid: Option<PaidStream>,
     app: &SharedAppState,
     telemetry: &MaybeTelemetry,
@@ -2711,11 +2695,9 @@ async fn handle_duplicate_da_ingest(
     witnesses: DaIngestWitnessesVerified,
     format: ResponseFormat,
 ) -> Result<Response, ResponseError> {
-    let limiter = app.da_ingest_compute_inflight.clone();
     let app = Arc::clone(app);
     let telemetry = telemetry.clone();
-    let owner = request.owner.clone();
-    run_da_ingest_compute_job(limiter, &owner, Standing::Begun, move || {
+    run_da_ingest_compute_job(place, Standing::Begun, move || {
         Ok(complete_verified_da_duplicate(
             paid,
             &app,

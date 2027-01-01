@@ -1063,47 +1063,57 @@ async fn duplicate_signed_query_content_type_is_rejected_before_body_poll() {
     );
 }
 #[tokio::test]
-async fn slow_signed_query_body_does_not_occupy_fanout_execution_memory() {
+async fn slow_signed_query_bodies_occupy_neither_ingress_nor_fanout_memory() {
     let authority = routed_read_test_account(0xd9);
     let app = crate::tests_runtime_handlers::mk_native_app_state_for_tests_with_world(
         world_with_account(&authority),
     );
     let ingress_before = app.query_ingress_inflight.available_permits();
     let fanout_before = app.query_fanout_inflight.available_permits();
-    let mut request = axum::extract::Request::builder()
-        .header(axum::http::header::CONTENT_TYPE, "application/x-norito")
-        .body(Body::from_stream(futures::stream::pending::<
-            Result<Bytes, std::convert::Infallible>,
-        >()))
-        .expect("pending signed-query request");
-    request
-        .extensions_mut()
-        .insert(crate::loopback_connect_info());
-    let mut extraction = Box::pin(<AdmittedSignedQuery as axum::extract::FromRequest<
-        SharedAppState,
-    >>::from_request(request, &app));
-    tokio::select! {
-        result = &mut extraction => panic!("pending body unexpectedly completed: {}", result.is_ok()),
-        () = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+    let retention_before = app.app_routed_read_body_inflight.available_bytes();
+    // More stalled uploads than there are ingress slots.
+    let mut stalled = (0..=ingress_before)
+        .map(|_| {
+            let mut request = axum::extract::Request::builder()
+                .header(axum::http::header::CONTENT_TYPE, "application/x-norito")
+                .body(Body::from_stream(futures::stream::pending::<
+                    Result<Bytes, std::convert::Infallible>,
+                >()))
+                .expect("pending signed-query request");
+            request
+                .extensions_mut()
+                .insert(crate::loopback_connect_info());
+            Box::pin(<AdmittedSignedQuery as axum::extract::FromRequest<
+                SharedAppState,
+            >>::from_request(request, &app))
+        })
+        .collect::<Vec<_>>();
+    for extraction in &mut stalled {
+        assert!(futures::poll!(extraction.as_mut()).is_pending());
     }
     assert_eq!(
         app.query_ingress_inflight.available_permits(),
-        ingress_before - 1,
-        "the stalled body owns exactly one bounded ingress slot"
+        ingress_before,
+        "a stalled body must leave every ingress slot to complete requests"
+    );
+    assert_eq!(
+        retention_before - app.app_routed_read_body_inflight.available_bytes(),
+        (stalled.len() * APP_ROUTED_READ_BODY_INITIAL_CREDIT_BYTES) as u64,
+        "a stalled body owns only its initial retention credit"
     );
     assert_eq!(
         app.query_fanout_inflight.available_permits(),
         fanout_before,
         "a stalled body must leave the fanout execution lane available"
     );
-    drop(extraction);
+    drop(stalled);
     assert_eq!(
-        app.query_ingress_inflight.available_permits(),
-        ingress_before
+        app.app_routed_read_body_inflight.available_bytes(),
+        retention_before
     );
 }
 #[tokio::test]
-async fn stalled_signed_query_body_releases_ingress_at_signature_window() {
+async fn stalled_signed_query_body_ends_at_signature_window() {
     let authority = routed_read_test_account(0xea);
     let mut app = crate::tests_runtime_handlers::mk_native_app_state_for_tests_with_world(
         world_with_account(&authority),
@@ -1146,7 +1156,7 @@ async fn stalled_signed_query_body_releases_ingress_at_signature_window() {
     assert_eq!(
         app.query_ingress_inflight.available_permits(),
         ingress_before,
-        "timing out a stalled body must release its complete ingress slot"
+        "a stalled body never owns an ingress slot"
     );
 }
 #[tokio::test]
@@ -1337,6 +1347,188 @@ async fn query_fanout_memory_permit_lives_until_response_body_is_dropped() {
     assert_eq!(semaphore.available_permits(), 0);
     drop(response);
     assert_eq!(semaphore.available_permits(), 1);
+}
+#[tokio::test]
+async fn one_client_cannot_keep_all_query_memory_in_unread_responses() {
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+
+    async fn read(State(app): State<SharedAppState>) -> Response {
+        match try_acquire_new_query_fanout_memory(&app) {
+            Ok(memory) => hold_query_fanout_memory_in_response_body(
+                Response::new(Body::from(Bytes::from_static(b"row"))),
+                memory,
+            ),
+            Err(refused) => refused,
+        }
+    }
+    let app = mk_app_state_for_tests();
+    let router = Router::new()
+        .route("/read", axum::routing::get(read))
+        .layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            charge_query_delivery,
+        ))
+        .with_state(app.clone());
+    let read_as = |client: &'static str| {
+        let request = axum::http::Request::builder()
+            .uri("/read")
+            .header(limits::REMOTE_ADDR_HEADER, client)
+            .body(Body::empty())
+            .expect("request");
+        let router = router.clone();
+        async move { router.oneshot(request).await.expect("infallible router") }
+    };
+    let working_set =
+        u64::try_from(app.query_fanout_working_set_bytes).expect("working set fits u64");
+    let share = app.query_fanout_inflight.capacity_bytes() / QUERY_DELIVERY_SHARE_DIVISOR;
+    let mut unread = Vec::new();
+    for _ in 0..share / working_set {
+        let response = read_as("192.0.2.1").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        unread.push(response);
+    }
+    let available = app.query_fanout_inflight.available_bytes();
+    let refused = read_as("192.0.2.1").await;
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        app.query_fanout_inflight.available_bytes(),
+        available,
+        "a refused response returns its memory"
+    );
+    let other = read_as("192.0.2.2").await;
+    assert_eq!(other.status(), StatusCode::OK, "other clients are served");
+
+    // Bytes that left the body still hold the memory, as in a transport's write queue.
+    let mut body = unread.pop().expect("one unread response").into_body();
+    let queued = body
+        .frame()
+        .await
+        .expect("one frame")
+        .expect("body frame")
+        .into_data()
+        .expect("data frame");
+    drop(body);
+    assert_eq!(
+        read_as("192.0.2.1").await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    drop(queued);
+    assert_eq!(read_as("192.0.2.1").await.status(), StatusCode::OK);
+    drop(unread);
+    assert_eq!(app.query_delivery_shares.held("192.0.2.1"), 0);
+}
+#[test]
+fn finished_response_returns_credit_above_its_backing_and_controls() {
+    let working = 48 * 1024 * 1024;
+    let pool = ByteWeightedMemoryPool::new(2 * working).expect("two working sets");
+    let capacity = pool.capacity_bytes();
+    let envelope = QueryFanoutMemoryEnvelope::for_bodyless_finality(working).expect("envelope");
+    let memory = QueryFanoutMemoryReservation::from_admitted_fanout(
+        pool.try_acquire_parts([working as u64]).expect("free pool"),
+        envelope,
+        pool.generation(),
+    )
+    .expect("admitted owner");
+    let owner =
+        history_producer::HistoryProducerOwner::from_reservation(&memory).expect("a live producer");
+    let backing = owner
+        .cold_frames()
+        .try_reserve_bytes(4096)
+        .expect("live response backing");
+    assert_eq!(capacity - pool.available_bytes(), working as u64);
+
+    // Credit of another pool is never touched.
+    let other = ByteWeightedMemoryPool::new(working).expect("another pool");
+    let RetainedFanoutPermit::Query { permit } = &memory._permit else {
+        panic!("an admitted owner holds query credit");
+    };
+    permit.keep_bytes(&other, 1);
+    assert_eq!(permit.held_bytes(&other), None);
+    assert_eq!(permit.held_bytes(&pool), Some(working as u64));
+
+    let token = memory.into_delivery(&pool);
+    let kept = u64::try_from(4096 + envelope.candidate_encoded_bytes).expect("small credit");
+    assert_eq!(capacity - pool.available_bytes(), kept);
+    assert!(
+        owner.cold_frames().try_reserve_bytes(1).is_err(),
+        "nothing is produced against credit that another read may hold"
+    );
+    drop(token);
+    assert_eq!(
+        capacity - pool.available_bytes(),
+        kept,
+        "the owner of the bytes keeps their credit without the token"
+    );
+    drop(backing);
+    drop(owner);
+    assert_eq!(pool.available_bytes(), capacity);
+
+    // A demand that the pool cannot represent returns nothing.
+    assert_eq!(pool.surplus_permits(10, 0), 0);
+    assert_eq!(pool.surplus_permits(10, usize::MAX), 0);
+    assert_eq!(pool.surplus_permits(10, 4), 6);
+    assert_eq!(pool.surplus_permits(4, 10), 0);
+}
+/// Native proofs own their credit in the response bytes. Unread ones count for the client too.
+#[tokio::test]
+async fn one_client_cannot_keep_all_query_memory_in_unread_native_proofs() {
+    use tower::ServiceExt as _;
+
+    struct Proof {
+        _memory: QueryFanoutMemoryReservation,
+    }
+    impl AsRef<[u8]> for Proof {
+        fn as_ref(&self) -> &[u8] {
+            b"proof"
+        }
+    }
+    async fn read(State(app): State<SharedAppState>) -> Response {
+        let credit = acquire_query_pool_credit(&app, app.query_fanout_working_set_bytes)
+            .await
+            .expect("the pool has room for one more proof");
+        let memory = QueryFanoutMemoryReservation::new(credit);
+        let unread = memory.unread();
+        let mut response = Response::new(Body::from(Bytes::from_owner(Proof { _memory: memory })));
+        response.extensions_mut().insert(unread);
+        response
+    }
+    let app = mk_app_state_for_tests();
+    let router = Router::new()
+        .route("/proof", axum::routing::get(read))
+        .layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            charge_query_delivery,
+        ))
+        .with_state(app.clone());
+    let read_as = |client: &'static str| {
+        let request = axum::http::Request::builder()
+            .uri("/proof")
+            .header(limits::REMOTE_ADDR_HEADER, client)
+            .body(Body::empty())
+            .expect("request");
+        let router = router.clone();
+        async move { router.oneshot(request).await.expect("infallible router") }
+    };
+    let mut unread = Vec::new();
+    let refused = loop {
+        let response = read_as("192.0.2.1").await;
+        if response.status() != StatusCode::OK {
+            break response;
+        }
+        unread.push(response);
+    };
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(!unread.is_empty());
+    assert!(
+        app.query_fanout_inflight.available_bytes()
+            >= app.query_fanout_inflight.capacity_bytes() / QUERY_DELIVERY_SHARE_DIVISOR,
+        "the other half of the pool stays free"
+    );
+    assert_eq!(read_as("192.0.2.2").await.status(), StatusCode::OK);
+    drop(unread);
+    assert_eq!(app.query_delivery_shares.held("192.0.2.1"), 0);
+    assert_eq!(read_as("192.0.2.1").await.status(), StatusCode::OK);
 }
 #[cfg(feature = "connect")]
 #[tokio::test]

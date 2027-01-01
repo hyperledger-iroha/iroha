@@ -35,11 +35,11 @@ pub fn validate_retained_history(
         .validate_history_source(history.archived_at_height, source)
         .map_err(|error| error.to_string())?;
     if history.retired_policy_version != 0 {
-        let block = state
-            .latest_block()
+        let timestamp = state
+            .latest_block_creation_time()
             .map_err(|error| error.map_rejection(|error| error.to_string()))?
             .ok_or("compacted policy restoration requires the committed ledger timestamp")?;
-        let now = u64::try_from(block.header().creation_time().as_millis())
+        let now = u64::try_from(timestamp.as_millis())
             .map_err(|_| "restored fee-policy time overflow")?;
         let frontier = crate::retail_fee::oldest_unsettled_policy_month(state.world(), now)?;
         if registry

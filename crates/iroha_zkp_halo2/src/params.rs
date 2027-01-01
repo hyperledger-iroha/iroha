@@ -13,7 +13,7 @@ use crate::{
     hash::sha3_256,
     norito_types::{IpaParams, ZkCurveId},
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::sync::{LazyLock, OnceLock};
 use std::{
     any::{Any, TypeId},
@@ -150,11 +150,7 @@ where
     // caller-chosen generators. Cache lookup can therefore safely happen before
     // the deterministic derivation.
     let n = Params::<B>::validate_wire_header(w)?;
-    if let Some(existing) = PARAMS_REGISTRY.lookup::<B>(n) {
-        return Ok(existing);
-    }
-    let params = Arc::new(Params::<B>::new(n)?);
-    Ok(PARAMS_REGISTRY.insert::<B>(n, params))
+    PARAMS_REGISTRY.get_or_derive::<B>(n, || Params::new(n))
 }
 type ParamsKey = (TypeId, ZkCurveId, usize);
 type ParamsSlot = Arc<dyn Any + Send + Sync>;
@@ -165,13 +161,38 @@ struct ParamsEntry {
 struct ParamsRegistry {
     map: RwLock<HashMap<ParamsKey, ParamsEntry>>,
     clock: AtomicU64,
+    /// One derivation at a time for each `log2(n)`.
+    derivations: [Mutex<()>; u32::BITS as usize],
 }
 impl ParamsRegistry {
     fn new() -> Self {
         Self {
             map: RwLock::new(HashMap::new()),
             clock: AtomicU64::new(0),
+            derivations: [const { Mutex::new(()) }; u32::BITS as usize],
         }
+    }
+    /// Return the parameters of size `n`, derived by `derive` on first use.
+    ///
+    /// A large size takes long to derive. Callers that need it meanwhile wait for that result
+    /// instead of deriving it again. `derive` must not wait for another thread of a shared pool.
+    fn get_or_derive<B>(
+        &self,
+        n: usize,
+        derive: impl FnOnce() -> Result<Params<B>, Error>,
+    ) -> Result<Arc<Params<B>>, Error>
+    where
+        B: IpaBackend + 'static,
+    {
+        if let Some(existing) = self.lookup::<B>(n) {
+            return Ok(existing);
+        }
+        let slot = n.trailing_zeros() as usize % self.derivations.len();
+        let _derivation = self.derivations[slot].lock();
+        if let Some(existing) = self.lookup::<B>(n) {
+            return Ok(existing);
+        }
+        Ok(self.insert::<B>(n, Arc::new(derive()?)))
     }
     fn tick(&self) -> u64 {
         self.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
@@ -247,4 +268,39 @@ where
     B: IpaBackend + 'static,
 {
     PARAMS_REGISTRY.contains::<B>(n)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::pallas::PallasBackend;
+    #[test]
+    fn concurrent_first_uses_of_one_size_derive_it_once() {
+        const USERS: usize = 4;
+        let registry = ParamsRegistry::new();
+        let derivations = AtomicU64::new(0);
+        let start = std::sync::Barrier::new(USERS);
+        let params = std::thread::scope(|scope| {
+            let users: Vec<_> = (0..USERS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        registry
+                            .get_or_derive::<PallasBackend>(8, || {
+                                derivations.fetch_add(1, Ordering::Relaxed);
+                                // The other threads miss the registry while this one derives.
+                                std::thread::sleep(std::time::Duration::from_millis(50));
+                                Params::new(8)
+                            })
+                            .expect("parameters")
+                    })
+                })
+                .collect();
+            users
+                .into_iter()
+                .map(|user| user.join().expect("user thread"))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(derivations.load(Ordering::Relaxed), 1);
+        assert!(params.iter().all(|other| Arc::ptr_eq(other, &params[0])));
+    }
 }

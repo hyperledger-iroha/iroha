@@ -44,6 +44,32 @@ ambiguous transport failure, and fails before network I/O when that signer is
 unavailable. A listener API token may be sent in addition, but never replaces
 the account proof.
 
+Soracloud records no owner account for a service or an agent apartment. These
+reads therefore answer only an account that may also change the resource. Any
+other signed account receives 403 before the lookup, so the refusal does not
+tell whether the resource exists:
+
+| Read | Accounts |
+|---|---|
+| `service/config/status` | `CanManageSoracloud`, or a `config` or `release` grant for the service |
+| `service/secret/status` | `CanManageSoracloud`, or a `secret` or `release` grant for the service |
+| `agent/status`, `agent/mailbox/status`, `agent/autonomy/status`, `health/compliance/report` | `CanManageSoracloud` |
+
+`GET /v1/soracloud/status` stays open to every signed account. For an account
+without `CanManageSoracloud` it leaves out the parts that would bypass these
+reads and sets `control_plane.sensitive_fields_hidden`:
+
+- in `recent_audit_events`, `state_key` and `break_glass_reason` are null, and
+  `config_mutations` and `secret_mutations` are empty
+- in `latest_revision` of each service, `required_secret_names` is empty
+
+An event still shows its action, service, binding, policy, hashes and signer,
+and whether emergency access was used. The CLI accepts an event without these
+fields only if the status says that they are hidden.
+
+This limits the HTTP reads only. The same records are committed State, which
+every node operator holds.
+
 Only the exact service discovery and service-revision discovery objects remain
 public. Each is a single-object read with a 64 KiB encoded-JSON response cap;
 aggregate or sensitive Soracloud state is not part of the public discovery
@@ -674,9 +700,9 @@ revision can serve. [Hosted HTTP status](#hosted-http-status) describes both.
   - keep service-scoped material operations aligned with manifest workspaces
   - a write names no generation, so a concurrent write of the same entry is not
     detected. The status reports `config_generation` and `secret_generation`
-  - like every command that reads or changes a service or an app, take the Torii
-    token from `--api-token-file`. The token never appears in an error, also not
-    one given with `--api-token`
+  - like every Soracloud command that calls Torii, take the Torii token from
+    `--api-token-file` only: no option takes its value, because local accounts can
+    read process arguments. The token never appears in an error
   - with `--api-token-file` a failed `config-set` prints no detail, because the
     error could repeat the value. It still names a transaction that may commit
   - when driven by `--container` plus `--service`, attach the same local

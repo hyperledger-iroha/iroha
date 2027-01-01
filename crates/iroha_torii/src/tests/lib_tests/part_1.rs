@@ -1701,6 +1701,14 @@ fn sample_iso_bridge_config(alias: &str, account_id: &AccountId) -> actual::IsoB
         reference_data: actual::IsoReferenceData::default(),
     }
 }
+/// Name a message sent by the originator bank of [`sample_iso_bridge_config`].
+pub(crate) fn iso_originator_message(message_id: &str) -> crate::iso20022_bridge::IsoMessageKey {
+    crate::iso20022_bridge::IsoMessageKey::new("originator-bank", message_id)
+}
+/// Name a message sent by the counterparty bank of [`sample_iso_bridge_config`].
+pub(crate) fn iso_counterparty_message(message_id: &str) -> crate::iso20022_bridge::IsoMessageKey {
+    crate::iso20022_bridge::IsoMessageKey::new("counterparty-bank", message_id)
+}
 #[test]
 fn iso_lifecycle_persistence_error_is_retryable_without_rejection() {
     let app = mk_app_state_for_tests_with_iso_bridge(Some(&sample_iso_bridge_config(
@@ -1711,9 +1719,10 @@ fn iso_lifecycle_persistence_error_is_retryable_without_rejection() {
     let message_id = "handler-persistence-unavailable";
     assert!(runtime.check_and_record_message(message_id));
 
+    let message = iso_originator_message(message_id);
     let error = map_iso_lifecycle_apply_error(
         runtime,
-        message_id,
+        &message,
         IsoLifecycleApplyError::PersistenceUnavailable,
     );
     assert!(matches!(
@@ -1725,7 +1734,7 @@ fn iso_lifecycle_persistence_error_is_retryable_without_rejection() {
     ));
     assert_eq!(
         runtime
-            .message_status(message_id)
+            .message_status(&message)
             .expect("admitted lifecycle record remains retryable")
             .status_label(),
         "Pending"
@@ -1742,7 +1751,7 @@ async fn iso_audit_messages_endpoint_exports_digest_bound_manifest() {
     )));
     let runtime = app.iso_bridge.as_ref().expect("iso bridge enabled");
     assert!(runtime.check_and_record_message("handler-audit"));
-    runtime.mark_accepted("handler-audit", "handler-tx");
+    runtime.mark_accepted(&iso_originator_message("handler-audit"), "handler-tx");
     let operator = operator_signatures::AuthenticatedOperatorPublicKey(
         checked_torii_test_ed25519_keypair(0x81, "derive ISO audit reader fixture key")
             .public_key()
@@ -1802,6 +1811,100 @@ async fn iso_audit_messages_endpoint_rejects_disabled_bridge() {
         ),
         "unexpected error: {err:?}"
     );
+}
+#[tokio::test]
+async fn iso_message_reads_select_the_sender_of_a_shared_id() {
+    let store = tempfile::tempdir().expect("create ISO store");
+    let mut config = sample_iso_bridge_config("DE89370400440532013000", &ALICE_ID);
+    config.store_dir = Some(store.path().to_path_buf());
+    let other_operator =
+        checked_torii_test_ed25519_keypair(0x83, "derive other ISO operator fixture key");
+    config.participants.push(actual::IsoBridgeParticipant {
+        id: "other-bank".to_owned(),
+        operator_keys: vec![other_operator.public_key().clone()],
+        financial_identifiers: vec!["OTHRDEFF".to_owned()],
+        ..config.participants[0].clone()
+    });
+    let originator = config.participants[0].operator_keys[0].clone();
+    let receiver = config.participants[1].operator_keys[0].clone();
+    let app = mk_native_app_state_for_tests_with_iso_bridge(Some(&config));
+    let runtime = app.iso_bridge.as_ref().expect("ISO bridge enabled");
+    // Two banks send the receiver a payment with the same message id.
+    for (operator, from) in [
+        (&originator, "DEUTDEFF"),
+        (other_operator.public_key(), "OTHRDEFF"),
+    ] {
+        let payment = ivm::iso20022::parse_message(
+            "pacs.008",
+            format!(
+                "AppHdr/Fr/FIId/FinInstnId/BICFI={from}\n\
+                 AppHdr/To/FIId/FinInstnId/BICFI=MARKDEFF\n\
+                 MsgId=PAY-1\nIntrBkSttlmCcy=USD\nIntrBkSttlmAmt=10\n\
+                 IntrBkSttlmDt=2026-01-01\nDbtrAcct=GB82WEST12345698765432\n\
+                 CdtrAcct=GB33BUKB20201555555555\nDbtrAgt={from}\nCdtrAgt=MARKDEFF\n"
+            )
+            .as_bytes(),
+        )
+        .expect("payment parses");
+        let parties = runtime
+            .authorize_initial_submission(operator, runtime.default_profile(), &payment)
+            .expect("the bank sends for itself");
+        runtime
+            .admit_authenticated_inbound(
+                "PAY-1",
+                &crate::iso20022_bridge::IsoMessageMetadata::default(),
+                parties,
+            )
+            .expect("each sender has its own message ids");
+    }
+    let read = |operator: &PublicKey, sender: Option<&str>| {
+        let operator = operator_signatures::AuthenticatedOperatorPublicKey(operator.clone());
+        let query = sender
+            .map(|sender| ("sender".to_owned(), sender.to_owned()))
+            .into_iter()
+            .collect::<HashMap<_, _>>();
+        let app = Arc::clone(&app);
+        async move {
+            let read = handler_iso_status(
+                State(app),
+                Extension(operator),
+                HeaderMap::new(),
+                local_connect_info(),
+                axum::extract::Path("PAY-1".to_owned()),
+                Query(query),
+            )
+            .await;
+            match read {
+                Ok((_, JsonBody(body))) => Ok(body["admitting_participant_id"]
+                    .as_str()
+                    .expect("sender of the message")
+                    .to_owned()),
+                Err(Error::Query(iroha_data_model::ValidationFail::NotPermitted(reason))) => {
+                    Err(reason)
+                }
+                Err(error) => panic!("unexpected error: {error:?}"),
+            }
+        }
+    };
+    // The receiver has to name one of the two senders.
+    let ambiguous = read(&receiver, None).await.expect_err("two senders");
+    assert!(
+        ambiguous.contains("`sender` query parameter"),
+        "{ambiguous}"
+    );
+    for sender in ["originator-bank", "other-bank"] {
+        assert_eq!(read(&receiver, Some(sender)).await.as_deref(), Ok(sender));
+    }
+    // A sender reads its own message, and cannot read that of the other one.
+    assert_eq!(
+        read(&originator, None).await.as_deref(),
+        Ok("originator-bank")
+    );
+    assert_eq!(
+        read(&originator, Some("other-bank")).await,
+        read(&originator, Some("no-such-bank")).await
+    );
+    assert!(read(&originator, Some("other-bank")).await.is_err());
 }
 const TEST_IDENTIFIER_SECRET: [u8; 32] = [0x5c; 32];
 

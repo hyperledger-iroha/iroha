@@ -194,6 +194,7 @@ from .space_directory_client import ToriiLocalSigningContext, create_space_direc
 from .status_metrics import compute_status_metric_values as _compute_status_metric_values
 from .subscription_auth import signed_subscription_post
 from .subscription_models import SubscriptionActionResult, SubscriptionCreateResult
+from .transport_security import require_allow_local_http as _require_allow_local_http
 from .vpn_validation import (
     normalize_vpn_canonical_hex_input as _vpn_normalize_canonical_hex_input,
 )
@@ -3737,6 +3738,10 @@ class ToriiClient(
     request that does not pass its own. Use the client as a context manager (or call
     :meth:`close`) to release the HTTP session it creates; a caller-supplied
     ``session`` stays caller-owned.
+
+    Requests that carry a token, a signature or key material need an ``https`` base URL.
+    ``allow_local_http=True`` also admits plain ``http`` to a local development node
+    (``localhost``, a loopback address or a private IPv4 address).
     """
 
     def __init__(
@@ -3751,7 +3756,9 @@ class ToriiClient(
         orderbook_native_verifier: Any = None,
         orderbook_chain_discriminant: Optional[int] = None,
         private_settlement_native_verifier: Any = None,
+        allow_local_http: bool = False,
     ) -> None:
+        self._allow_local_http = _require_allow_local_http(allow_local_http)
         if operator_signing_context is not None and not isinstance(
             operator_signing_context,
             ToriiOperatorSigningContext,
@@ -4884,15 +4891,35 @@ class ToriiClient(
         )
         return SubscriptionCreateResult.from_payload(body)
 
-    def get_subscription(self, subscription_id: str) -> Optional[SubscriptionGetResponse]:
-        """Fetch a single subscription (`GET /v1/subscriptions/{subscription_id}`)."""
+    def get_subscription(
+        self,
+        subscription_id: str,
+        *,
+        canonical_auth: Optional[ToriiCanonicalRequestAuth] = None,
+    ) -> Optional[SubscriptionGetResponse]:
+        """Fetch a single subscription (`GET /v1/subscriptions/{subscription_id}`).
+
+        The request is signed with ``canonical_auth``, or with the client's
+        ``canonical_request_auth`` when only that is configured. An unsigned read
+        sees public data spaces only.
+        """
 
         normalized_id = self._require_non_empty_string(
             subscription_id,
             "subscription_id",
         )
         encoded_id = quote(normalized_id, safe="")
-        response = self._request("GET", f"/v1/subscriptions/{encoded_id}")
+        path = f"/v1/subscriptions/{encoded_id}"
+        auth = canonical_auth if canonical_auth is not None else self._canonical_request_auth
+        if auth is None:
+            response = self._request("GET", path)
+        else:
+            response = self._account_request(
+                "GET",
+                path,
+                canonical_auth=auth,
+                context="subscription",
+            )
         if response.status_code == 404:
             return None
         self._expect_status(response, {200})
@@ -6992,6 +7019,7 @@ class ToriiClient(
             timeout=self._timeout if timeout is None else timeout,
             build_headers=build_canonical_request_headers,
             build_operator_headers=build_operator_request_headers,
+            allow_local_http=self._allow_local_http,
         )
 
     @staticmethod

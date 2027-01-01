@@ -4276,37 +4276,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "iroha_adoption_import"
-version = "2.0.0-rc.2.0"
-dependencies = [
- "base64 0.23.1",
- "hex",
- "iroha_claim_issuer",
- "iroha_config",
- "iroha_config_base",
- "iroha_core",
- "iroha_core_privacy",
- "iroha_crypto",
- "iroha_data_model",
- "iroha_fs",
- "iroha_futures",
- "iroha_model_base",
- "iroha_p2p",
- "iroha_primitives",
- "iroha_sccp",
- "iroha_sumeragi",
- "ivm_abi",
- "ivm_artifact_admission",
- "norito",
- "rustix 1.1.6",
- "sha2 0.11.1",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "iroha_aigis"
 version = "2.0.0-rc.2.0"
 dependencies = [

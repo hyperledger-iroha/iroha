@@ -113,11 +113,9 @@ fn recursive_reference_matches_roots_caches_and_all_paths() {
         compare(leaves, &nodes, &fixed);
         #[cfg(feature = "rayon")]
         {
-            compare(leaves, &nodes, &pool.install(indexed));
-            let parallel = MerkleTree::from_typed_leaves_parallel(leaves.iter().copied());
+            let parallel = pool.install(indexed);
             compare(leaves, &nodes, &parallel);
-            let capacity = if count == 0 { 0 } else { width * 2 - 1 };
-            assert_eq!(parallel.nodes.capacity(), capacity);
+            assert_eq!(parallel.allocated_bytes(), cached.allocated_bytes());
         }
     }
 }

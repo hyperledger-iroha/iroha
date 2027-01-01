@@ -333,8 +333,9 @@ impl Shared {
             }
             TransactionGossiper(data) => {
                 if !self.emergency_fast {
-                    self.tx_gossiper
-                        .gossip(RetainedGossip::new(data, retention));
+                    self.tx_gossiper.gossip(
+                        RetainedGossip::new(data, retention).produced_by(peer.id().clone()),
+                    );
                 }
             }
             PeersGossiper(data) => self

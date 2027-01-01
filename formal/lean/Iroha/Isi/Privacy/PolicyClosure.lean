@@ -187,7 +187,12 @@ isi "iroha.privacy.schedule_protocol_limits_update.v1" where
     "crates/iroha_core/src/state/parameter_publication.rs::pub(crate) fn install_parameter_change(",
     "crates/iroha_core/src/pipeline_gas_policy/ingress.rs::pub(crate) fn prepare_parameter_with_cadence(",
     "crates/iroha_core/src/runtime.rs::pub(crate) fn ensure_privacy_protocol_storage_v1(",
-    "crates/iroha_data_model/src/privacy/policy.rs::impl PrivacyProtocolPolicyV1"]
+    "crates/iroha_data_model/src/privacy/policy.rs::impl PrivacyProtocolPolicyV1",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {"]
   model := exec
   characterization := [ok_iff]
   effects := [within]

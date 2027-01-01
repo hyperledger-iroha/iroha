@@ -679,3 +679,38 @@ def test_iso_compares_the_prepared_endpoint_with_encoded_message_id() -> None:
     )
     assert client.wait_for_iso_message_status(message_id, max_attempts=1).status == "Rejected"
     assert len(session.calls) == 1
+
+
+def test_iso_status_names_the_sender_of_a_shared_message_id() -> None:
+    def reply(sender: str) -> Any:
+        return response(
+            200,
+            {
+                "message_id": "PAY-1",
+                "status": "Rejected",
+                "pacs002_code": "RJCT",
+                "admitting_participant_id": sender,
+            },
+        )
+
+    session = RecordingSession(
+        [reply("other-bank"), reply("originator-bank"), reply("other-bank")]
+    )
+    client = ToriiClient(
+        "https://torii.example",
+        session=session,
+        operator_signing_context=context(),
+        chain_discriminant=753,
+    )
+    status = client.get_iso_message_status_typed("PAY-1", sender="other-bank")
+    assert status is not None
+    assert status.admitting_participant_id == "other-bank"
+    with pytest.raises(RuntimeError, match="does not match the requested sender"):
+        client.get_iso_message_status("PAY-1", sender="other-bank")
+    with pytest.raises(ValueError, match="sender"):
+        client.get_iso_message_status("PAY-1", sender=" ")
+    waited = client.wait_for_iso_message_status("PAY-1", sender="other-bank", max_attempts=1)
+    assert waited.admitting_participant_id == "other-bank"
+    assert len(session.calls) == 3
+    for call in session.calls:
+        assert "/v1/iso20022/messages/PAY-1?sender=other-bank" in repr(call)

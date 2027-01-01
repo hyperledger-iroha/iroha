@@ -58,10 +58,8 @@ fn pinned_original_verifies_signer_configuration_and_rejects_gaps() {
     *corrupt.block_wire.last_mut().unwrap() ^= 1;
     assert!(history.advance(&corrupt).is_err());
     assert_eq!(history.tip(), initial);
-    assert_eq!(
-        history.advance_with_commitment(&proof(2)).unwrap().height,
-        2
-    );
+    history.advance(&proof(2)).unwrap();
+    assert_eq!(history.tip().0, 2);
     history.advance(&proof(3)).unwrap();
     assert_eq!(history.tip().0, 3);
 }
@@ -84,8 +82,7 @@ fn source_anchor_binds_verified_archive_edge_and_finalizing_committee() {
         .unwrap();
         assert_eq!(edge, decoded);
         let anchor = history.advance_with_source_anchor(&decoded).unwrap();
-        let commitment = reference.advance_with_commitment(&edge).unwrap();
-        assert_eq!(anchor.commitment(), &commitment);
+        reference.advance(&edge).unwrap();
         assert_eq!(
             anchor.network_id(),
             NetworkId::from_genesis_hash(genesis.block_header.hash())
@@ -111,7 +108,7 @@ fn source_anchor_binds_verified_archive_edge_and_finalizing_committee() {
                 Algorithm::BlsNormal
             );
         }
-        let execution = &commitment.execution;
+        let execution = &anchor.commitment().execution;
         assert_eq!(
             anchor.parent_world_state_root(),
             execution.parent_world_state_root
@@ -127,7 +124,8 @@ fn a_test_committee_changes_only_whom_the_tip_authorizes() {
     let mut walk = TairaOriginV1::authenticate(&proof(1))
         .unwrap()
         .into_history();
-    let certified = walk.advance_with_commitment(&proof(2)).unwrap().schedule;
+    let anchor = walk.advance_with_source_anchor(&proof(2)).unwrap();
+    let certified = anchor.commitment().schedule.clone();
     let mut other = certified.clone();
     let crate::sumeragi_finality::ScheduledSlot::Ready(next) = &mut other.next else {
         panic!("height 3 is scheduled");
@@ -139,66 +137,6 @@ fn a_test_committee_changes_only_whom_the_tip_authorizes() {
     assert_eq!(replaced.tip(), walk.tip());
     let mut restored = replaced.with_test_committee_for_tests(certified);
     restored.advance(&proof(3)).unwrap();
-}
-
-/// `schedule` with another leader seed in its epoch. It is valid in itself.
-pub(super) fn reseeded(mut schedule: ScheduleOutcome) -> ScheduleOutcome {
-    schedule.current.leader_seed[0] ^= 1;
-    for slot in [&mut schedule.next, &mut schedule.after_next] {
-        let ScheduledSlot::Ready(slot) = slot else {
-            panic!("the epoch goes on");
-        };
-        slot.epoch.leader_seed[0] ^= 1;
-    }
-    schedule.validate().unwrap();
-    schedule
-}
-
-#[test]
-fn a_test_schedule_changes_only_the_schedule_of_the_source_anchor_before_the_named_block() {
-    let mut walk = TairaOriginV1::authenticate(&proof(1))
-        .unwrap()
-        .into_history();
-    let original = walk.advance_with_source_anchor(&proof(2)).unwrap();
-    let certified = &original.commitment().schedule;
-    let other = reseeded(certified.clone());
-    // No block has this result, so no other test of this process sees the entry.
-    let named = *b"a result of this test alone.....";
-    TairaHistoryV1::use_test_committee_before_archived(named, other.clone());
-    let changed = original.clone().with_test_schedule_for_tests(&named);
-    assert_eq!(changed.commitment().schedule, other);
-    // Another result, and a block that is not the one before.
-    let unnamed = original
-        .clone()
-        .with_test_schedule_for_tests(b"no test names this result.......");
-    assert_eq!(&unnamed.commitment().schedule, certified);
-    let mut later = walk.clone();
-    let later = later.advance_with_source_anchor(&proof(3)).unwrap();
-    assert_eq!(
-        later
-            .clone()
-            .with_test_schedule_for_tests(&named)
-            .commitment(),
-        later.commitment()
-    );
-    assert_ne!(
-        changed.commitment().schedule,
-        original.commitment().schedule
-    );
-    assert_eq!(
-        changed.commitment().execution,
-        original.commitment().execution
-    );
-    assert_eq!(changed.header(), original.header());
-    assert_eq!(changed.core_header(), original.core_header());
-    assert_eq!(
-        (changed.height(), changed.core_hash(), changed.result()),
-        walk.tip()
-    );
-    assert_eq!(
-        changed.archive_certificate().commit_qc(),
-        original.archive_certificate().commit_qc()
-    );
 }
 
 #[test]

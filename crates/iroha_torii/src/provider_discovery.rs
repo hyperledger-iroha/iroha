@@ -225,8 +225,10 @@ pub async fn handler(
                     .with_native_provider_admission_snapshot_v1(&tip, provider, &budget, encode)
                     .map_err(|_| unavailable())?,
             };
+            let unread = memory.unread();
             body.memory = Some(memory);
             let mut response = AxResponse::new(Body::from(Bytes::from_owner(body)));
+            response.extensions_mut().insert(unread);
             response.headers_mut().insert(
                 axum::http::header::CONTENT_TYPE,
                 HeaderValue::from_static(match format {

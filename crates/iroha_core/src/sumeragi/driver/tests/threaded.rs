@@ -265,7 +265,7 @@ fn caller_unwind_stops_and_joins_running_owner_with_retained_handle() {
     handle.transactions_available();
     wait_until(
         "executor held before unwind",
-        Duration::from_secs(5),
+        crate::unit_test_support::HANG_LIMIT,
         || fakes.exec.waiting() == 1,
     );
     let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {

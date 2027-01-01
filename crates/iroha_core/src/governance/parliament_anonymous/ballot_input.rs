@@ -182,6 +182,22 @@ pub(crate) fn execute_ballot_input(
     envelope: &CanonicalAnonymousBallotEnvelopeV1,
     input_index: u32,
 ) -> Result<BallotInputOutcomeV1, BallotInputErrorV1> {
+    let decoded = envelope.envelope().map_err(|err| match err {
+        AnonymousBallotCodecErrorV1::DecodeUnavailable(_) => {
+            BallotInputErrorV1::Unavailable(VerificationUnavailableV1::Codec(err))
+        }
+        err => BallotInputErrorV1::BlockInvalid(BlockInvalidReasonV1::Malformed {
+            reason: err.to_string(),
+        }),
+    })?;
+    if tx
+        .world
+        .parliament_anonymous_boards
+        .get(&decoded.ballot.scope)
+        .is_none()
+    {
+        return crate::governance::application_poll::execute(tx, &decoded);
+    }
     let header = tx._curr_block;
     let network_id = tx.network_id;
     let mut store = ScopeBoardV1::new(&tx.world.parliament_anonymous_boards);
@@ -384,6 +400,7 @@ impl BallotBlockBudgetV1 {
 pub(crate) fn check_block_ballot_budget<'ballots, 'board>(
     parameters: &Parameters,
     board_of: impl Fn(&BallotScopeV1) -> Option<&'board ParliamentBallotBoardRecordV1>,
+    has_poll: impl Fn(&BallotScopeV1) -> bool,
     ballots: impl IntoIterator<Item = &'ballots CanonicalAnonymousBallotEnvelopeV1>,
 ) -> Result<(), BallotBudgetErrorV1> {
     let mut budget = None;
@@ -397,7 +414,23 @@ pub(crate) fn check_block_ballot_budget<'ballots, 'board>(
             // A block without ballots never reads the committed policy.
             empty => empty.insert(BallotBlockBudgetV1::of(parameters)?),
         };
-        budget.charge(verifier_input_bytes(&board_of, envelope)?)?;
+        let bytes = match verifier_input_bytes(&board_of, envelope) {
+            Err(BallotBudgetErrorV1::UnknownScope) => {
+                let scope = envelope
+                    .envelope()
+                    .map_err(BallotBudgetErrorV1::Unavailable)?
+                    .ballot
+                    .scope;
+                if !has_poll(&scope) {
+                    return Err(BallotBudgetErrorV1::UnknownScope);
+                }
+                u64::try_from(envelope.as_bytes().len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(crate::governance::application_poll::CONTEXT_BYTES)
+            }
+            result => result?,
+        };
+        budget.charge(bytes)?;
     }
     Ok(())
 }

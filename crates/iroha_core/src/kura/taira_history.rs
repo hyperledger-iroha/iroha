@@ -44,9 +44,6 @@ pub struct TairaArchiveV1 {
     pub(super) boundary: TairaEncodingBoundaryV1,
     // Populated only by the final Strict audit, never by marker recovery.
     pub(super) audited: OnceLock<AuditedParent>,
-    // Cut source: the audited decision before A. Set only by `open_at_cut`.
-    #[cfg(feature = "taira-cut")]
-    cut_predecessor: Option<CutPredecessor>,
 }
 
 /// Certified predecessor metadata at A and fingerprints of the two physical
@@ -342,8 +339,6 @@ impl TairaArchiveV1 {
             checkpoint,
             boundary,
             audited: OnceLock::new(),
-            #[cfg(feature = "taira-cut")]
-            cut_predecessor: None,
         })
     }
 
@@ -357,10 +352,6 @@ impl TairaArchiveV1 {
         &self,
         hashes: &[HashOf<BlockHeader>],
     ) -> Result<TairaHistoryV1, String> {
-        #[cfg(feature = "taira-cut")]
-        if self.cut_predecessor.is_some() {
-            return self.start_walk_at_cut(hashes);
-        }
         self.boundary
             .check_prefix(hashes)
             .map_err(|e| e.to_string())?;
@@ -473,293 +464,6 @@ impl TairaArchiveV1 {
             .map_err(|error| proof_failure(height, error))
     }
 }
-
-// --- cut source: begin ---------------------------------------------------------------------
-// Compiled only with the feature `taira-cut`, which no node package enables. It opens a store
-// that ends at A, for the separate program that makes A+1 and A+2 (working choice 17).
-// TODO: delete this block with the feature after the adoption.
-
-/// Pins for the foundation F and the last archived block A of the original Taira network.
-///
-/// The encoding boundary names A+1, so it does not exist before the run that makes A+1. These
-/// pins alone authorize nothing: the archive walk and the strict audit must reproduce them.
-#[cfg(feature = "taira-cut")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TairaCutPinsV1 {
-    /// The original network.
-    pub network: NetworkId,
-    /// Foundation height F.
-    pub foundation_height: u64,
-    /// Ledger hash of F.
-    pub foundation_block: HashOf<BlockHeader>,
-    /// Last archived height A.
-    pub last_archived: u64,
-    /// Ledger hash of A.
-    pub archived_block: HashOf<BlockHeader>,
-    /// Certified result of A.
-    pub archived_result: [u8; 32],
-}
-
-/// The audited decision before A, with the walk that stands on it.
-///
-/// The walk can verify one more proof file of A. It keeps three decisions, no history.
-#[cfg(feature = "taira-cut")]
-struct CutPredecessor {
-    decision: Arc<TairaSourceAnchorV1>,
-    walk: TairaHistoryV1,
-}
-
-#[cfg(feature = "taira-cut")]
-impl TairaCutPinsV1 {
-    fn check(&self, chain: &str) -> Result<(), String> {
-        if self.network.as_bytes() != &TAIRA_NETWORK_ID_V1 || chain != TAIRA_CHAIN_ID_V1 {
-            return Err("the Taira cut requires the original network".into());
-        }
-        if self.foundation_height <= 1
-            || self.last_archived <= self.foundation_height
-            || self.last_archived.checked_add(2).is_none()
-            || self.foundation_block == self.archived_block
-            || self.archived_result == [0; 32]
-        {
-            return Err("invalid Taira cut pins".into());
-        }
-        Ok(())
-    }
-
-    // A boundary whose A+1 is A itself. `TairaEncodingBoundaryV1::validate` refuses that value,
-    // so every reader that needs a commissioned boundary keeps refusing this archive.
-    fn unfinished_boundary(&self) -> TairaEncodingBoundaryV1 {
-        TairaEncodingBoundaryV1 {
-            network: self.network,
-            foundation_height: self.foundation_height,
-            foundation_block: self.foundation_block,
-            last_archived: self.last_archived,
-            archived_block: self.archived_block,
-            archived_result: self.archived_result,
-            current_block: self.archived_block,
-            current_result: self.archived_result,
-        }
-    }
-}
-
-#[cfg(feature = "taira-cut")]
-impl TairaArchiveV1 {
-    /// Open the archive of a store that ends at A, before A+1 exists.
-    ///
-    /// `root` is the private `pq-finality` root with the staged proofs of 1 to A. This walks all
-    /// of them from the pinned signed genesis and retains the decision before A, whose committee
-    /// finalized A. The archive has no commission, so no node start accepts it. `budget` funds
-    /// one staged proof at a time and is refunded.
-    ///
-    /// # Errors
-    /// Another network, chain or genesis key, malformed pins, a boundary file in `root`, an
-    /// incomplete or changed export, a decision at F or A that differs from its pin, or a budget
-    /// that cannot hold one staged proof.
-    pub fn open_at_cut(
-        chain: &str,
-        authority: &PublicKey,
-        pins: &TairaCutPinsV1,
-        root: &PrivateDirectory,
-        budget: &AllocationBudget,
-    ) -> Result<Self, String> {
-        pins.check(chain)?;
-        if root
-            .read_optional(ENCODING_PINS, 1024)
-            .map_err(|error| error.to_string())?
-            .is_some()
-        {
-            return Err("the Taira cut accepts only pins for F and A, \
-                        but this archive already names a first current block"
-                .into());
-        }
-        let directory = root
-            .open_child("taira-history")
-            .map_err(|error| error.to_string())?;
-        if directory
-            .read_optional("INCOMPLETE", 1)
-            .map_err(|error| error.to_string())?
-            .is_some()
-        {
-            return Err("Taira history export is incomplete".into());
-        }
-        let first = PqArchivedDecisionV1::read_staged_taira(&directory, 1)
-            .map_err(|error| error.to_string())?;
-        let origin = TairaOriginV1::authenticate(&first).map_err(|error| error.to_string())?;
-        if origin.authority() != authority
-            || first.block_header.hash() != pins.network.into_genesis_hash()
-        {
-            return Err("Taira genesis differs from the configured trust anchor".into());
-        }
-        let mut walk = origin.clone().into_history();
-        let mut predecessor = None;
-        for height in 2..=pins.last_archived {
-            let failure = |error: String| format!("Taira archive at height {height}: {error}");
-            // Held until this height is verified and its proof retires.
-            let _charge = budget
-                .try_reserve_bytes(PqArchivedDecisionV1::MAX_NATIVE_BYTES)
-                .map_err(|error| failure(error.to_string()))?;
-            let proof = PqArchivedDecisionV1::read_staged_taira(&directory, height)
-                .map_err(|error| failure(error.to_string()))?;
-            let anchor = walk
-                .advance_with_source_anchor(&proof)
-                .map_err(|error| failure(error.to_string()))?;
-            if height == pins.foundation_height && anchor.block_hash() != pins.foundation_block {
-                return Err(failure("foundation block differs from its pin".into()));
-            }
-            if height == pins.last_archived {
-                if anchor.block_hash() != pins.archived_block
-                    || anchor.result() != pins.archived_result
-                {
-                    return Err(failure("last archived block differs from its pin".into()));
-                }
-            } else if height.checked_add(1) == Some(pins.last_archived) {
-                // A test can name the keys that it signed A with. No release contains this.
-                #[cfg(any(test, feature = "iroha-core-tests"))]
-                let anchor = anchor.with_test_schedule_for_tests(&pins.archived_result);
-                predecessor = Some(CutPredecessor {
-                    decision: Arc::new(anchor),
-                    walk: walk.clone(),
-                });
-            }
-        }
-        // The pins keep A above F, and F above genesis, so a decision before A always exists.
-        let predecessor = predecessor.ok_or("Taira archive has no decision before A")?;
-        Ok(Self {
-            origin,
-            commission: None,
-            directory,
-            checkpoint: UpgradeCheckpointV1 {
-                height: pins.foundation_height,
-                block_hash: pins.foundation_block,
-            },
-            boundary: pins.unfinished_boundary(),
-            audited: OnceLock::new(),
-            cut_predecessor: Some(predecessor),
-        })
-    }
-
-    // The strict audit of a store at the cut: all of 1 to A, and nothing after A.
-    fn start_walk_at_cut(&self, hashes: &[HashOf<BlockHeader>]) -> Result<TairaHistoryV1, String> {
-        let pins = &self.boundary;
-        if usize::try_from(pins.last_archived).ok() != Some(hashes.len()) {
-            return Err(format!(
-                "the Taira cut requires a store that ends exactly at height {}, but it ends at {}",
-                pins.last_archived,
-                hashes.len()
-            ));
-        }
-        let stored = |height: u64| {
-            usize::try_from(height)
-                .ok()
-                .and_then(|height| height.checked_sub(1))
-                .and_then(|index| hashes.get(index))
-        };
-        if stored(1) != Some(&self.origin.header().hash())
-            || stored(pins.foundation_height) != Some(&pins.foundation_block)
-            || stored(pins.last_archived) != Some(&pins.archived_block)
-        {
-            return Err("the Taira store differs from the pins of the cut".into());
-        }
-        Ok(self.origin.clone().into_history())
-    }
-}
-
-#[cfg(feature = "taira-cut")]
-impl Kura {
-    /// Open a private copy of a seat's block store that ends exactly at A.
-    ///
-    /// The strict audit compares every durable frame with its staged proof. The returned Kura
-    /// owns `store` and removes it. It is never the seat's own store: blocks made on it reach
-    /// that store only through the separate append step.
-    ///
-    /// # Errors
-    /// An archive that [`TairaArchiveV1::open_at_cut`] did not open, a store that does not end
-    /// at A, or any refusal of the ordinary strict opening.
-    pub fn adopt_temporary_at_cut(
-        config: &Config,
-        lane_config: &LaneConfig,
-        catalog: &LaneCatalog,
-        store: tempfile::TempDir,
-        archive: TairaArchiveV1,
-    ) -> super::Result<Arc<Self>> {
-        if archive.cut_predecessor.is_none() {
-            return Err(Error::IO(
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "this Taira archive was not opened with the pins of the cut",
-                ),
-                store.path().to_path_buf(),
-            ));
-        }
-        Self::adopt_temporary_with_history(config, lane_config, catalog, store, Some(archive))
-    }
-
-    /// The audited decision of A, only on an audited private copy that was opened at the cut.
-    ///
-    /// Every other store returns `None`, also after its adoption.
-    #[must_use]
-    pub fn taira_cut_tip(&self) -> Option<&TairaSourceAnchorV1> {
-        self.taira_cut_decisions()
-            .map(|[_, archived]| archived.as_ref())
-    }
-
-    /// The audited decision before A, under the same conditions as [`Self::taira_cut_tip`].
-    ///
-    /// Its schedule names the committee that finalized A.
-    #[must_use]
-    pub fn taira_cut_predecessor(&self) -> Option<&TairaSourceAnchorV1> {
-        self.taira_cut_decisions()
-            .map(|[predecessor, _]| predecessor.as_ref())
-    }
-
-    /// The original owners of the audited decisions before A and of A, in this order.
-    ///
-    /// A retained copy of these handles proves by identity that a later reader still uses the
-    /// same audited archive.
-    pub(crate) fn taira_cut_decisions(&self) -> Option<[&Arc<TairaSourceAnchorV1>; 2]> {
-        let archived = self.taira_archived_parent()?;
-        let predecessor = self.taira_history.as_ref()?.cut_predecessor.as_ref()?;
-        self.is_temporary_staging()
-            .then_some([&predecessor.decision, archived])
-    }
-
-    /// The audited decision of A with the certificate of another proof file of A.
-    ///
-    /// Any quorum of the committee of A makes a valid certificate, so two seats can hold
-    /// different proof files of one block. The archive verifier checks `proof` as the block
-    /// after A-1, exactly as the walk checked the file of this seat. Nothing is replaced: this
-    /// store keeps its own audited decision.
-    ///
-    /// # Errors
-    /// A store that was not opened at the cut, a proof of another height, block or result, a
-    /// certificate that the committee of A did not sign, or a local resource refusal.
-    pub(crate) fn taira_cut_tip_from(
-        &self,
-        proof: &SumeragiFinalityProof,
-    ) -> super::Result<Arc<TairaSourceAnchorV1>> {
-        let height = proof.height();
-        let mismatch = || Error::CanonicalBlockWireMismatch { height };
-        let [_, archived] = self.taira_cut_decisions().ok_or_else(mismatch)?;
-        let mut walk = self
-            .taira_history
-            .as_ref()
-            .and_then(|archive| archive.cut_predecessor.as_ref())
-            .map(|predecessor| predecessor.walk.clone())
-            .ok_or_else(mismatch)?;
-        let decision = walk
-            .advance_with_source_anchor(proof)
-            .map_err(|error| proof_failure(height, error))?;
-        if decision.height() != archived.height()
-            || decision.block_hash() != archived.block_hash()
-            || decision.core_hash() != archived.core_hash()
-            || decision.result() != archived.result()
-        {
-            return Err(mismatch());
-        }
-        Ok(Arc::new(decision))
-    }
-}
-// --- cut source: end -----------------------------------------------------------------------
 
 // Every operand comes from a different owner: the signed receipt, the commissioned
 // encoding pins, the durable journal and the certified migration evidence.
@@ -1147,8 +851,6 @@ mod tests {
             checkpoint,
             boundary: pins,
             audited: OnceLock::new(),
-            #[cfg(feature = "taira-cut")]
-            cut_predecessor: None,
         };
         let read = || archive.match_slot(2, second.block_header.hash(), &second.block_wire);
         let refused = norito::with_decode_limits_scope(

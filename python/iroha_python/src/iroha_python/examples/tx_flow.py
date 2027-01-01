@@ -185,6 +185,8 @@ def main() -> None:
         args.base_url,
         auth_token=args.auth_token,
         api_token=args.api_token,
+        # Plain HTTP is still refused unless --base-url names a local node.
+        allow_local_http=True,
     )
     envelope, fee_quote = draft.quote_and_sign(client, keypair.private_key)
 

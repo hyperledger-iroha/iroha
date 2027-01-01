@@ -240,6 +240,11 @@ impl PagedQueryContinuation {
                     "paged query cursor disagrees with its remaining count".to_owned(),
                 ));
             }
+            if u64::try_from(batch.len()).ok() != Some(previous - remaining) {
+                return Err(QueryExecutionFail::Conversion(
+                    "paged query remaining count disagrees with its batch length".to_owned(),
+                ));
+            }
         }
         if let Some(next_cursor) = next_cursor {
             if next_cursor.get() <= cursor {
@@ -413,7 +418,10 @@ impl LiveQueryStore {
         )
     }
     fn spawn_pruning_task(self: Arc<Self>) -> JoinHandle<()> {
-        let mut idle_interval = tokio::time::interval(self.idle_time);
+        // Tokio timers have millisecond resolution and reject a zero period.
+        // Cursor access still checks the exact configured idle threshold.
+        let mut idle_interval = tokio::time::interval(self.idle_time.max(Duration::from_millis(1)));
+        idle_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         tokio::task::spawn(async move {
             loop {
                 tokio::select! {
@@ -455,7 +463,7 @@ impl LiveQueryStore {
     fn try_reserve_query_slot(&self) -> bool {
         self.query_slots
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                (current < self.capacity.get()).then_some(current + 1)
+                (current < self.capacity.get()).then(|| current + 1)
             })
             .is_ok()
     }
@@ -1440,6 +1448,56 @@ mod tests {
         }
     }
     #[test]
+    fn saturated_slot_counter_refuses_another_query_without_overflow() {
+        let store = LiveQueryStore::from_config(
+            Config {
+                capacity: NonZeroUsize::MAX,
+                ..Config::default()
+            },
+            ShutdownSignal::new(),
+        );
+        store.query_slots.store(usize::MAX - 1, Ordering::Release);
+        assert!(store.try_reserve_query_slot());
+        assert!(!store.try_reserve_query_slot());
+        assert_eq!(store.query_slots.load(Ordering::Acquire), usize::MAX);
+    }
+    #[tokio::test]
+    async fn zero_idle_time_starts_pruning_and_releases_expired_queries() {
+        let shutdown = ShutdownSignal::new();
+        let store = Arc::new(LiveQueryStore::from_config(
+            Config {
+                idle_time: Duration::ZERO,
+                ..Config::default()
+            },
+            shutdown.clone(),
+        ));
+        let handle = LiveQueryStoreHandle::new(Arc::clone(&store));
+        let cursor = handle
+            .handle_iter_start(two_item_permission_iterator(), &ALICE_ID, None)
+            .unwrap()
+            .continue_cursor
+            .unwrap();
+        store
+            .queries
+            .get_mut(&cursor.query)
+            .unwrap()
+            .last_access_time = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .unwrap();
+        let worker = Arc::clone(&store).spawn_pruning_task();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while store.query_slots.load(Ordering::Acquire) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("zero idle time must still reclaim queries");
+        shutdown.send();
+        worker.await.unwrap();
+        assert!(store.queries_per_user.is_empty());
+        assert!(store.queries.is_empty());
+    }
+    #[test]
     fn cursor_ttl_eviction_returns_expired_error() {
         let config = Config {
             idle_time: Duration::from_millis(1),
@@ -2335,6 +2393,21 @@ mod tests {
             Err(QueryExecutionFail::Conversion(message))
                 if message.contains("cursor disagrees")
         ));
+    }
+    #[test]
+    fn counted_paged_cursor_must_account_for_each_returned_row() {
+        // A nonincreasing total can still skip a row or count one twice.
+        for (remaining, next) in [(0, None), (2, Some(nonzero!(2_u64)))] {
+            let mut page = PagedQueryContinuation::new_counted(nonzero!(1_u64), 2, move |_| {
+                Ok((permission_batch(["p1"]), remaining, next))
+            });
+            assert!(matches!(
+                page.next_batch(1, None),
+                Err(QueryExecutionFail::Conversion(message)) if message.contains("batch length")
+            ));
+            assert_eq!(page.expected_cursor(), nonzero!(1_u64));
+            assert_eq!(page.remaining(), Some(2));
+        }
     }
     #[test]
     fn paged_permanent_error_releases_per_authority_quota() {

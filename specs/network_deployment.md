@@ -1178,8 +1178,9 @@ The key files the configuration parser reads (`validator.key`, `transport.key`, 
 - **What bounds the exposure:**
   - per-IP and per-prefix accept throttling and `max_incoming` in `iroha_p2p`;
   - the 97-connection core cap;
-  - Sumeragi's bounded ingress: each consensus instance bounds ingress per `(peer, traffic class)` and serves peers round-robin within a class, so an observer flood cannot starve committee traffic; `network.max_total_connections` leaves room for only the `authenticated_non_validator_sources` allowance beyond the committee (§11.2, D-4).
-- **Deferred:** a connection-slot reservation for topology and committee peers (T8). The exposure exists today for any NPoS network, and S2b inherits it.
+  - Sumeragi's bounded ingress: each consensus instance bounds ingress per `(peer, traffic class)` and serves peers round-robin within a class, so an observer flood cannot starve committee traffic; `network.max_total_connections` leaves room for only the `authenticated_non_validator_sources` allowance beyond the committee (§11.2, D-4);
+  - in a full connection table, unauthenticated connections give way to this node's own dials and to sources that hold fewer slots; only such a dial ends an authenticated observer, and topology members keep their slots, also one that is configured by host name and connects again from where it was last (`specs/p2p.md`).
+- **Deferred:** a fixed connection-slot reservation for topology and committee peers (T8). S2b inherits the remaining exposure.
 - **Torii** is loopback-only behind the mTLS gateway (or on a private address). Only the edge's tcp/443 is public.
 - **G9** probes P2P reachability from the controller's vantage point for every validator whenever S2b dataspaces or observers exist.
 

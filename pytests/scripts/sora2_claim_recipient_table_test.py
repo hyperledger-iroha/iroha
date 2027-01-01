@@ -39,6 +39,17 @@ NEGATIVE = {case["case_id"]: case for case in REKEY["negative"]}
 DERIVED = {case["case_id"]: case for case in REKEY["derived"]}
 VECTORS = {case["case_id"]: case for case in COMMITMENT["positive"]}
 H = 1000
+# The network XOR definition, and an asset any account could have defined.
+XOR = "00000000000040008000000000000001"
+OTHER = "00000000000040008000000000000002"
+# The approved claim signer is R6's account under its retired and adopted ID.
+AUTHORITIES = [POSITIVE["R6"]["retired_id_hex"], POSITIVE["R6"]["new_id_hex"]]
+
+
+def build(*records, definition=XOR, authorities=AUTHORITIES, **options):
+    """`build_table` with the pinned definition and the approved claim signer."""
+
+    return tool.build_table(*records, definition=definition, authorities=authorities, **options)
 
 
 def tx(n: int) -> str:
@@ -68,22 +79,33 @@ def adopted_hex(case_id: str) -> str:
     return (POSITIVE.get(case_id) or DERIVED.get(case_id))["new_id_hex"]
 
 
-def claim(name, tx_hash, recipient, *, height=10, amount="10", outcome="applied", paid=None):
-    """A claim transaction; `paid` is the case whose account the mint paid, by
-    default the account its metadata recipient names: its retired ID at or below
-    H, its adopted ID above H."""
+def claim(name, tx_hash, recipient, *, height=10, amount="10", outcome="applied", paid=None,
+          signer="R6", definition=XOR, mint_index=0):
+    """A mint of a claim transaction; `paid` is the case whose account it paid, by
+    default the account its metadata recipient names, and `signer` the case that
+    signed it: retired IDs at or below H, adopted IDs above H."""
 
     if paid is None:
         paid = next(case_id for case_id in (*POSITIVE, *DERIVED) if literal(case_id) == recipient)
     return {
         "minamoto_tx_hash": name,
+        "mint_index": mint_index,
         "height": height,
         "outcome": outcome,
+        "asset_definition_hex": definition,
+        "authority_hex": retired_hex(signer) if height <= H else adopted_hex(signer),
         "amount": amount,
         "mint_destination_hex": retired_hex(paid) if height <= H else adopted_hex(paid),
         "sora_v2_claim_tx_hash": tx_hash,
         "sora_nexus_claim_recipient": recipient,
     }
+
+
+def foreign(name, tx_hash, *, height, paid="R1", **fields):
+    """A stranger's applied mint of its own asset that carries `tx_hash`."""
+
+    recipient = literal(paid) if height <= H else POSITIVE[paid]["new_i105"]["sora"]
+    return {**claim(name, tx_hash, recipient, height=height, paid=paid, signer="R7", definition=OTHER), **fields}
 
 
 def literal(case_id: str) -> str:
@@ -144,7 +166,7 @@ STORE = [
 
 @pytest.fixture(scope="module")
 def table():
-    return tool.build_table(BURNS, CLAIMS, H, DERIVED_INPUT, STORE, inventory=D_AT_H)
+    return build(BURNS, CLAIMS, H, DERIVED_INPUT, STORE, inventory=D_AT_H)
 
 
 def rows(table, n):
@@ -255,11 +277,11 @@ def test_store_holds_refuse_claims() -> None:
     and an unreadable claimed store record, hold claims as they hold rows."""
 
     burns = [burn(1, literal("R1")), burn(7, VECTORS["V1"]["i105"]["sora"], version=2)]
-    reserved = tool.build_table(burns, [], H, [], [{"sora_v2_claim_tx_hash": "0x" + tx(1), "claimed": True}], inventory=NO_D_AT_H)
+    reserved = build(burns, [], H, [], [{"sora_v2_claim_tx_hash": "0x" + tx(1), "claimed": True}], inventory=NO_D_AT_H)
     exclusions = tool.PaymentExclusions.from_table(reserved)
     assert tool.claim_refusal(tx(1), exclusions).startswith("the claim application's store marks the SORA 2 hash")
     assert tool.claim_refusal(tx(7), exclusions) is None
-    unresolved = tool.build_table(burns, [], H, [], [{"sora_v2_claim_tx_hash": "0X" + tx(30), "claimed": True}], inventory=NO_D_AT_H)
+    unresolved = build(burns, [], H, [], [{"sora_v2_claim_tx_hash": "0X" + tx(30), "claimed": True}], inventory=NO_D_AT_H)
     exclusions = tool.PaymentExclusions.from_table(unresolved)
     for value in (tx(1), tx(7), tx(77)):
         assert tool.claim_refusal(value, exclusions).startswith("the claim application's store marks claimed"), value
@@ -312,9 +334,9 @@ def test_output_and_digest_are_byte_stable_across_runs_and_input_order(table) ->
         shuffle.shuffle(burns)
         shuffle.shuffle(claims)
         shuffle.shuffle(store)
-        again = tool.build_table(burns, claims, H, DERIVED_INPUT, store, inventory=D_AT_H)
+        again = build(burns, claims, H, DERIVED_INPUT, store, inventory=D_AT_H)
         assert tool.render(again) == text
-    assert tool.render(tool.build_table(BURNS, CLAIMS, H, DERIVED_INPUT, STORE, inventory=D_AT_H)) == text
+    assert tool.render(build(BURNS, CLAIMS, H, DERIVED_INPUT, STORE, inventory=D_AT_H)) == text
 
 
 def write_inputs(tmp_path: Path, **values) -> dict:
@@ -328,11 +350,13 @@ def write_inputs(tmp_path: Path, **values) -> dict:
 def arguments_for(paths: dict, height: int = H) -> list:
     return ["--burns", str(paths["burns"]), "--claims", str(paths["claims"]), "--height", str(height),
             "--derived", str(paths["derived"]), "--store", str(paths["store"]),
+            "--network-xor-definition", XOR, "--claim-authorities", str(paths["authorities"]),
             "--derived-inventory", str(paths["inventory"])]
 
 
 def test_cli_writes_the_same_bytes(tmp_path: Path, table, capsys) -> None:
-    paths = write_inputs(tmp_path, burns=BURNS, claims=CLAIMS, derived=DERIVED_INPUT, inventory=D_AT_H, store=STORE)
+    paths = write_inputs(tmp_path, burns=BURNS, claims=CLAIMS, derived=DERIVED_INPUT, inventory=D_AT_H, store=STORE,
+                         authorities=AUTHORITIES)
     out = tmp_path / "table.json"
     assert tool.main(arguments_for(paths) + ["--out", str(out)]) == 0
     assert out.read_text(encoding="utf-8") == tool.render(table)
@@ -347,7 +371,8 @@ def test_inputs_with_repeated_keys_are_refused(tmp_path: Path, capsys) -> None:
     record `"claimed": true, "claimed": false` would silently erase a hold."""
 
     store = '[{"sora_v2_claim_tx_hash": "%s", "claimed": true, "claimed": false}]' % tx(1)
-    paths = write_inputs(tmp_path, burns=[burn(1, literal("R1"))], claims=[], derived=[], inventory=NO_D_AT_H, store=store)
+    paths = write_inputs(tmp_path, burns=[burn(1, literal("R1"))], claims=[], derived=[], inventory=NO_D_AT_H, store=store,
+                         authorities=AUTHORITIES)
     assert tool.main(arguments_for(paths)) == 2
     assert 'repeats the key "claimed"' in capsys.readouterr().err
     with pytest.raises(tool.InputError, match="repeats"):
@@ -355,7 +380,7 @@ def test_inputs_with_repeated_keys_are_refused(tmp_path: Path, capsys) -> None:
     # The same record without the repeat holds the row.
     single = tmp_path / "single.json"
     single.write_text('[{"sora_v2_claim_tx_hash": "%s", "claimed": true}]' % tx(1), encoding="utf-8")
-    held = tool.build_table([burn(1, literal("R1"))], [], H, [], tool._load(single), inventory=NO_D_AT_H)
+    held = build([burn(1, literal("R1"))], [], H, [], tool._load(single), inventory=NO_D_AT_H)
     assert held["rows"][0]["payment_holds"] == ["store_claimed_not_consumed_at_height"]
     for text in ('{"a": NaN}', "[" * 1_000_000 + "]" * 1_000_000, "not json",
                  '{"nested":{"count":1,"count":0}}'):
@@ -367,15 +392,15 @@ def test_inputs_with_repeated_keys_are_refused(tmp_path: Path, capsys) -> None:
 
 def test_input_errors_are_refused() -> None:
     with pytest.raises(tool.InputError, match="repeats"):
-        tool.build_table([BURNS[0], BURNS[0]], [], H, [], [])
+        build([BURNS[0], BURNS[0]], [], H, [], [])
     with pytest.raises(tool.InputError, match="amount must be a decimal string"):
-        tool.build_table([{**BURNS[0], "amount": 10}], [], H, [], [])
+        build([{**BURNS[0], "amount": 10}], [], H, [], [])
     with pytest.raises(tool.InputError, match="outcome"):
-        tool.build_table([], [{**CLAIMS[0], "outcome": "committed"}], H, [], [])
+        build([], [{**CLAIMS[0], "outcome": "committed"}], H, [], [])
     with pytest.raises(tool.InputError, match="exactly one of"):
-        tool.build_table([{**BURNS[0], "remark_hex": "00"}], [], H, [], [])
+        build([{**BURNS[0], "remark_hex": "00"}], [], H, [], [])
     with pytest.raises(tool.InputError, match="burn_index"):
-        tool.build_table([{**BURNS[0], "burn_index": 1 << 32}], [], H, [], [])
+        build([{**BURNS[0], "burn_index": 1 << 32}], [], H, [], [])
 
 
 def test_burn_hashes_have_one_spelling() -> None:
@@ -386,10 +411,10 @@ def test_burn_hashes_have_one_spelling() -> None:
     for spelling in ("0X" + tx(1), "0x" + tx(1), tx(1).upper(), " " + tx(1), tx(1) + "\n", tx(1)[:-1], None, 7):
         second = {**burn(1, literal("R1"), index=1), "sora2_tx_hash": spelling}
         with pytest.raises(tool.InputError, match="lowercase hex digits"):
-            tool.build_table([first, second], [], H, [], [], inventory=NO_D_AT_H)
+            build([first, second], [], H, [], [], inventory=NO_D_AT_H)
     assert tool.history_hash(tx(1)) == tx(1)
     assert tool.history_hash("0x" + tx(1)) is None
-    both = tool.build_table([first, burn(1, literal("R1"), index=1)], [], H, [], [], inventory=NO_D_AT_H)
+    both = build([first, burn(1, literal("R1"), index=1)], [], H, [], [], inventory=NO_D_AT_H)
     assert [r["review_code"] for r in both["rows"]] == ["several_burns", "several_burns"]
 
 
@@ -444,7 +469,7 @@ def test_deeply_nested_remarks_are_reviewed() -> None:
     with pytest.raises(tool.Review) as raised:
         tool.parse_remark(deep)
     assert raised.value.reason == "remark nests JSON values deeper than 32 levels"
-    table = tool.build_table([burn(1, text=deep), burn(2, literal("R1"))], [], H, [], [], inventory=NO_D_AT_H)
+    table = build([burn(1, text=deep), burn(2, literal("R1"))], [], H, [], [], inventory=NO_D_AT_H)
     assert [r["review_code"] if not r["payable"] else "pay" for r in table["rows"]] == ["remark", "pay"]
     # Brackets inside strings are text.
     assert tool.parse_remark(remark("[" * 100 + "{" * 100, 2)) == (2, "[" * 100 + "{" * 100)
@@ -562,20 +587,24 @@ def test_derived_and_store_are_required() -> None:
     inventory's evidence pays no version 1 row."""
 
     with pytest.raises(TypeError):
-        tool.build_table(BURNS, CLAIMS, H)  # type: ignore[call-arg]
+        build(BURNS, CLAIMS, H)  # type: ignore[call-arg]
+    # Nor is there a default for what counts as a payment.
+    for given in ({}, {"definition": XOR}, {"authorities": AUTHORITIES}):
+        with pytest.raises(TypeError):
+            tool.build_table(BURNS, CLAIMS, H, DERIVED_INPUT, STORE, **given)  # type: ignore[call-arg]
     for derived, store in ((None, STORE), (DERIVED_INPUT, None), ("x", STORE), (DERIVED_INPUT, "x")):
         with pytest.raises(tool.InputError, match="list of records"):
-            tool.build_table(BURNS, CLAIMS, H, derived, store)
+            build(BURNS, CLAIMS, H, derived, store)
     # Rows in block order: R1 (tx 1), D1 (tx 4), the version 2 V1 (tx 7).
     burns = [burn(4, literal("D1")), burn(1, literal("R1")), burn(7, VECTORS["V1"]["i105"]["sora"], version=2)]
     for unattested, d1_code in (([], "derived_inventory_unattested"), (DERIVED_INPUT, "derived_account")):
-        without = tool.build_table(burns, [], H, unattested, [])
+        without = build(burns, [], H, unattested, [])
         assert [r["sora2_tx_hash"] for r in without["rows"]] == [tx(1), tx(4), tx(7)]
         assert [r.get("review_code") for r in without["rows"]] == ["derived_inventory_unattested", d1_code, None]
         assert [r["payable"] for r in without["rows"]] == [False, False, True]
         assert without["inputs"]["derived_inventory"] is None
         assert "new_recipient" not in without["rows"][0]
-    with_d = tool.build_table(burns, [], H, DERIVED_INPUT, [], inventory=D_AT_H)
+    with_d = build(burns, [], H, DERIVED_INPUT, [], inventory=D_AT_H)
     assert [r.get("review_code") for r in with_d["rows"]] == [None, "derived_account", None]
     assert [r["payable"] for r in with_d["rows"]] == [True, False, True]
 
@@ -595,28 +624,31 @@ def test_the_derived_inventory_evidence_must_match() -> None:
         ({**D_AT_H, "extra": 1}, "exactly height, count"),
     ):
         with pytest.raises(tool.InputError, match=message):
-            tool.build_table(burns, [], H, DERIVED_INPUT, [], inventory=wrong)
+            build(burns, [], H, DERIVED_INPUT, [], inventory=wrong)
     # An empty export cannot attest to its own completeness.
     with pytest.raises(tool.InputError, match="list of records"):
-        tool.build_table([burn(4, literal("D1"))], [], H, {**NO_D_AT_H, "records": []}, [])
+        build([burn(4, literal("D1"))], [], H, {**NO_D_AT_H, "records": []}, [])
     with pytest.raises(tool.InputError, match="names 1 records and holds 0"):
-        tool.build_table([burn(4, literal("D1"))], [], H, [], [], inventory=D_AT_H)
+        build([burn(4, literal("D1"))], [], H, [], [], inventory=D_AT_H)
     # The digest covers every field of every record.
     changed = [{**DERIVED_INPUT[0], "fields_hex": DERIVED_INPUT[0]["fields_hex"][:-1]}]
     assert tool.derived_inventory_sha256(tool.derived_index(changed)) != D_AT_H["sha256"]
 
 
-@pytest.mark.parametrize("missing", ["--derived", "--store"])
-def test_the_cli_requires_d_and_the_store(tmp_path: Path, missing: str) -> None:
-    arguments = []
-    for name in ("burns", "claims", "derived", "store"):
+@pytest.mark.parametrize("missing", ["--derived", "--store", "--network-xor-definition", "--claim-authorities"])
+def test_the_cli_requires_d_the_store_and_the_payment_rule(tmp_path: Path, capsys, missing: str) -> None:
+    options = {"--height": "1", "--network-xor-definition": XOR}
+    for name in ("burns", "claims", "derived", "store", "claim-authorities"):
         path = tmp_path / f"{name}.json"
         path.write_text("[]", encoding="utf-8")
-        if f"--{name}" != missing:
-            arguments += [f"--{name}", str(path)]
+        options[f"--{name}"] = str(path)
+    assert tool.main([part for option in options.items() for part in option]) == 0
+    capsys.readouterr()
+    del options[missing]
     with pytest.raises(SystemExit) as raised:
-        tool.main(arguments + ["--height", "1"])
+        tool.main([part for option in options.items() for part in option])
     assert raised.value.code == 2
+    assert missing in capsys.readouterr().err
 
 
 def test_later_claims_and_unresolved_store_records_hold_payment(table) -> None:
@@ -626,10 +658,10 @@ def test_later_claims_and_unresolved_store_records_hold_payment(table) -> None:
     assert held["consumed"] is False and held["claimed_after_height_by"] == ["m-after"]
     assert held["payment_holds"] == ["claimed_after_height", "store_claimed_not_consumed_at_height"]
     assert held["new_recipient"]["id_hex"] == POSITIVE["R1"]["new_id_hex"] and held["payable"] is False
-    only_store = tool.build_table([burn(1, literal("R1"))], [], H, [],
+    only_store = build([burn(1, literal("R1"))], [], H, [],
                                   [{"sora_v2_claim_tx_hash": tx(1), "claimed": True}], inventory=NO_D_AT_H)
     assert only_store["rows"][0]["payment_holds"] == ["store_claimed_not_consumed_at_height"]
-    unresolved = tool.build_table(BURNS, CLAIMS, H, DERIVED_INPUT,
+    unresolved = build(BURNS, CLAIMS, H, DERIVED_INPUT,
                                   STORE + [{"sora_v2_claim_tx_hash": "0X" + tx(30), "claimed": True}], inventory=D_AT_H)
     assert unresolved["payable_rows"] == 0
     assert unresolved["reconciliation"]["store_unparseable_claimed_hashes"] == [json.dumps("0X" + tx(30))]
@@ -646,17 +678,17 @@ def test_mint_destinations_are_read_by_the_checkpoint() -> None:
     adopted = POSITIVE["R1"]["new_i105"]["sora"]
     later = claim("m-later", tx(1), adopted, height=H + 1, paid="R1")
     assert later["mint_destination_hex"] == POSITIVE["R1"]["new_id_hex"]
-    table = tool.build_table(burns, [later], H, [], [], inventory=NO_D_AT_H)
+    table = build(burns, [later], H, [], [], inventory=NO_D_AT_H)
     assert table["claims_after_height"][0]["mint_destination_hex"] == POSITIVE["R1"]["new_id_hex"]
     assert table["recipient_mismatches"] == [] and table["rows"][0]["payment_holds"] == ["claimed_after_height"]
     for wrong, height in ((retired_hex("R1"), H + 1), (POSITIVE["R1"]["new_id_hex"], H)):
         with pytest.raises(tool.InputError, match="mint destination at height"):
-            tool.build_table(burns, [{**later, "height": height, "mint_destination_hex": wrong}], H, [], [], inventory=NO_D_AT_H)
+            build(burns, [{**later, "height": height, "mint_destination_hex": wrong}], H, [], [], inventory=NO_D_AT_H)
     # A claim above H that paid another adopted ID is a mismatch, for either version.
     others = [claim("m-v1", tx(1), adopted, height=H + 1, paid="R2"),
               claim("m-v2", tx(7), adopted, height=H + 2, paid="R1"),
               claim("m-v2-amount", tx(7), adopted, height=H + 3, paid="R1", amount="11")]
-    table = tool.build_table(burns, others, H, [], [], inventory=NO_D_AT_H)
+    table = build(burns, others, H, [], [], inventory=NO_D_AT_H)
     assert [(m["claim"]["minamoto_tx_hash"], m["remark_new_id_hex"]) for m in table["recipient_mismatches"]] == [
         ("m-v1", POSITIVE["R1"]["new_id_hex"]), ("m-v2", VECTORS["V1"]["id_hex"]),
         ("m-v2-amount", VECTORS["V1"]["id_hex"])]
@@ -670,7 +702,7 @@ def test_a_burn_before_the_reservation_start_is_reviewed() -> None:
     assert start == 25_867_650
 
     def first(*records):
-        return tool.build_table(list(records), [], H, [], [], inventory=NO_D_AT_H)["rows"][0]
+        return build(list(records), [], H, [], [], inventory=NO_D_AT_H)["rows"][0]
 
     at = first({**burn(1, literal("R1")), "block": start})
     assert at["payable"] is True and at["before_reservation_start_block"] is False
@@ -692,7 +724,7 @@ def test_mismatches_read_the_mint_destination() -> None:
         claim("m-pays-other", tx(1), literal("R1"), paid="R2"),
         claim("m-names-other", "0x" + tx(7), literal("R2"), paid="R22"),
     ]
-    table = tool.build_table(burns, claims, H, [], [])
+    table = build(burns, claims, H, [], [])
     (mismatch,) = table["recipient_mismatches"]
     assert mismatch["claim"]["minamoto_tx_hash"] == "m-pays-other"
     assert mismatch["claim"]["mint_destination_hex"] == retired_hex("R2")
@@ -700,13 +732,13 @@ def test_mismatches_read_the_mint_destination() -> None:
     assert mismatch["remark_new_id_hex"] == POSITIVE["R1"]["new_id_hex"]
     assert [c["minamoto_tx_hash"] for c in table["metadata_recipient_not_mint_destination"]] == [
         "m-names-other", "m-pays-other"]
-    version_2 = tool.build_table(burns, [claim("m-v2", tx(7), literal("R1"), paid="R1")], H, [], [])
+    version_2 = build(burns, [claim("m-v2", tx(7), literal("R1"), paid="R1")], H, [], [])
     (mismatch,) = version_2["recipient_mismatches"]
     assert mismatch["remark_new_id_hex"] == VECTORS["V1"]["id_hex"] and mismatch["remark_retired_id_hex"] is None
     for paid in (None, "", retired_hex("R1").upper(), "02", 7):
         record = {**claim("m-x", tx(1), literal("R1")), "mint_destination_hex": paid}
         with pytest.raises(tool.InputError, match="mint"):
-            tool.build_table(burns, [record], H, [], [])
+            build(burns, [record], H, [], [])
 
 
 def test_mismatches_keep_the_comparison_id_of_reviewed_rows() -> None:
@@ -721,7 +753,7 @@ def test_mismatches_keep_the_comparison_id_of_reviewed_rows() -> None:
         "protocol": [burn(7, VECTORS["V7"]["i105"]["sora"], version=2)],
     }
     for name, burns in cases.items():
-        table = tool.build_table(burns, [claim("m-other", tx(7), literal("R1"), paid="R1")], H, [], [], inventory=NO_D_AT_H)
+        table = build(burns, [claim("m-other", tx(7), literal("R1"), paid="R1")], H, [], [], inventory=NO_D_AT_H)
         assert all(not r["payable"] for r in table["rows"]), name
         expected = VECTORS["V7" if name == "protocol" else "V1"]["id_hex"]
         assert [m["remark_new_id_hex"] for m in table["recipient_mismatches"]] == [expected] * len(burns), name
@@ -746,7 +778,7 @@ def test_amounts_are_exact_and_in_range() -> None:
             tool.canonical_amount(refused, "t")
     # Two amounts that a 28-digit decimal context would round together differ.
     near = [burn(1, literal("R1"), amount=long)]
-    table = tool.build_table(near, [claim("m", tx(1), literal("R1"), amount=long[:-1] + "9")], H, [], [])
+    table = build(near, [claim("m", tx(1), literal("R1"), amount=long[:-1] + "9")], H, [], [])
     assert [m["claim"]["amount"] for m in table["amount_mismatches"]] == [long[:-1] + "9"]
 
 
@@ -771,7 +803,7 @@ def test_only_network_xor_quantities_are_paid() -> None:
     fractional digits); another amount goes to review, written exactly."""
 
     def only(amount):
-        return tool.build_table([burn(1, literal("R1"), amount=amount)], [], H, [], [], inventory=NO_D_AT_H)["rows"][0]
+        return build([burn(1, literal("R1"), amount=amount)], [], H, [], [], inventory=NO_D_AT_H)["rows"][0]
 
     for amount in ("0.000000001", "1.123456789", "123456789012345678901234567890"):
         assert only(amount)["payable"] is True and only(amount)["amount"] == amount, amount
@@ -784,14 +816,14 @@ def test_only_network_xor_quantities_are_paid() -> None:
     assert only("1.0000000000000")["payable"] is True and only("1.0000000000000")["amount"] == "1"
     # The block and the burn count come first, as in the adoption import.
     early = {**burn(1, literal("R1"), amount="0.0000000001"), "block": tool.RESERVATION_START_BLOCK - 1}
-    assert tool.build_table([early], [], H, [], [], inventory=NO_D_AT_H)["rows"][0]["review_code"] == "before_reservation_start"
+    assert build([early], [], H, [], [], inventory=NO_D_AT_H)["rows"][0]["review_code"] == "before_reservation_start"
 
 
 @pytest.mark.parametrize("amount", ["0", "000", "00.0000000000", "0." + "0" * 28])
 def test_zero_burn_is_reviewed_with_its_original_amount(amount) -> None:
     burns = [burn(1, literal("R1"), amount=amount),
              burn(2, VECTORS["V1"]["i105"]["sora"], version=2, amount=amount)]
-    table = tool.build_table(burns, [], H, [], [], inventory=NO_D_AT_H)
+    table = build(burns, [], H, [], [], inventory=NO_D_AT_H)
     assert table["payable_rows"] == 0
     for reviewed in table["rows"]:
         assert reviewed["amount"] == amount
@@ -801,7 +833,7 @@ def test_zero_burn_is_reviewed_with_its_original_amount(amount) -> None:
 
     # Keep the exact burn in the audit even if an applied mint disagrees.
     paid = claim("m", tx(1), literal("R1"), amount="0.000000001")
-    audit = tool.build_table(burns, [paid], H, [], [], inventory=NO_D_AT_H)
+    audit = build(burns, [paid], H, [], [], inventory=NO_D_AT_H)
     assert row(audit, 1)["consumed"] and not row(audit, 1)["payable"]
     assert row(audit, 1)["review_code"] == "zero_amount"
     assert [entry["burn_amount"] for entry in audit["amount_mismatches"]] == [amount]
@@ -817,7 +849,7 @@ def test_the_consumed_lookup_is_a_set(monkeypatch) -> None:
 
     original = tool.consumed_set
     monkeypatch.setattr(tool, "consumed_set", lambda claims, height: NoScan(original(claims, height)))
-    table = tool.build_table(BURNS, CLAIMS, H, DERIVED_INPUT, STORE, inventory=D_AT_H)
+    table = build(BURNS, CLAIMS, H, DERIVED_INPUT, STORE, inventory=D_AT_H)
     assert row(table, 2)["consumed"] is True and row(table, 1)["consumed"] is False
 
 
@@ -847,11 +879,22 @@ def test_burn_row_pins_are_independent_of_the_generator() -> None:
         [(22, 0, "1", False)],
         [(23, 0, "1", False)],
         [(24, 0, "0", False), (25, 0, "0", False)],
+        [(26, 0, "1", True), (27, 0, "1", True)],
+        [(28, 0, "1", True), (29, 0, "1", True)],
+        [(30, 0, "1", True)],
+        [(31, 0, "1", False), (32, 0, "1", False)],
+        [(33, 0, "1", False), (34, 0, "1", True), (35, 0, "1", False), (36, 0, "1", False)],
+        [(38, 0, "1", False), (37, 0, "1", False), (37, 1, "1", False), (39, 0, "0", False)],
+        [(40, 0, "1", False)],
     ]
+    # Positions of the claims that are mints of another asset, and of the XOR
+    # mints by an account that is not an approved signer.
+    evidence = {"B20": ([0, 1], []), "B21": ([0, 1], []), "B22": ([0, 1], []), "B23": ([], [0, 1]), "B26": ([1], [])}
     assert [case["case_id"] for case in cases] == [f"B{i}" for i in range(1, len(expected) + 1)]
     for case, answers in zip(cases, expected):
         found = [(r["sora2_tx_hash"], r["burn_index"], r["amount"], r["payable"]) for r in case["rows"]]
         assert found == [(f"{n:064x}", i, amount, eligible) for n, i, amount, eligible in answers], case["case_id"]
+        assert (case["other_asset_mints"], case["unexpected_authorities"]) == evidence.get(case["case_id"], ([], []))
 
 
 def test_the_shared_claim_vectors_hold() -> None:
@@ -864,12 +907,14 @@ def test_the_shared_claim_vectors_hold() -> None:
     rekey = {**POSITIVE, **NEGATIVE, **DERIVED}
     derived = tool.derived_index(vectors_tool.derived_records(REKEY))
     assert shared["derived_inventory"] == {"count": len(derived), "sha256": tool.derived_inventory_sha256(derived)}
+    assert shared["network_xor_definition_hex"] == XOR and shared["claim_authorities"] == AUTHORITIES
     assert len(shared["recipients"]) > 100
     for case in shared["recipients"]:
         resolved = tool.resolve_literal(case["version"], vectors_tool.expand(case["recipient"], rekey), derived)
         assert vectors_tool.outcome(resolved) == case["outcome"], case["case_id"]
     for case in shared["burns"]:
-        assert vectors_tool.burn_rows(case, rekey, REKEY) == case["rows"], case["case_id"]
+        answer = vectors_tool.burn_answer(case, rekey, REKEY)
+        assert answer == {key: case[key] for key in ("rows", "other_asset_mints", "unexpected_authorities")}, case["case_id"]
 
 
 def _load_vectors():
@@ -889,7 +934,7 @@ def test_unreadable_applied_hash_holds_every_burn(height) -> None:
     for value in ("0X" + tx(1), None, "bad", 1):
         unreadable = claim("m-unreadable", value, metadata, height=height, paid="R1")
         for outcome in ("applied", "rejected"):
-            result = tool.build_table(burns, [{**unreadable, "outcome": outcome}], H, [], [], inventory=NO_D_AT_H)
+            result = build(burns, [{**unreadable, "outcome": outcome}], H, [], [], inventory=NO_D_AT_H)
             assert result["consumed_hashes"] == []
             assert result["unparseable_claim_hashes"][0]["metadata_value"] == json.dumps(value)
             exclusions = tool.PaymentExclusions.from_table(result)
@@ -902,9 +947,9 @@ def test_unreadable_applied_hash_holds_every_burn(height) -> None:
 def test_burn_and_claim_history_must_be_lists() -> None:
     for malformed in ({}, "", None):
         with pytest.raises(tool.InputError, match="claims"):
-            tool.build_table(BURNS, malformed, H, DERIVED_INPUT, STORE, inventory=D_AT_H)
+            build(BURNS, malformed, H, DERIVED_INPUT, STORE, inventory=D_AT_H)
         with pytest.raises(tool.InputError, match="burns"):
-            tool.build_table(malformed, CLAIMS, H, DERIVED_INPUT, STORE, inventory=D_AT_H)
+            build(malformed, CLAIMS, H, DERIVED_INPUT, STORE, inventory=D_AT_H)
 
 
 def test_exclusion_keys_are_canonical_and_never_a_string(table) -> None:
@@ -927,7 +972,7 @@ def test_mint_metadata_uses_the_layout_at_the_claim_height() -> None:
         claim("mismatch", tx(4), adopted, height=H + 1, paid="R2"),
         claim("obsolete", tx(5), literal("R1"), height=H + 1, paid="R1"),
     ]
-    result = tool.build_table([], claims, H, [], [], inventory=NO_D_AT_H)
+    result = build([], claims, H, [], [], inventory=NO_D_AT_H)
     assert [c["minamoto_tx_hash"] for c in result["unparseable_claim_recipients"]] == ["before", "obsolete"]
     assert [c["minamoto_tx_hash"] for c in result["metadata_recipient_not_mint_destination"]] == ["mismatch"]
 
@@ -935,7 +980,7 @@ def test_mint_metadata_uses_the_layout_at_the_claim_height() -> None:
 def test_reconciliation_lists_repeated_and_orphan_claims_across_checkpoint() -> None:
     claims = [claim("first", tx(1), literal("R1"), height=H),
               claim("second", "0x" + tx(1), POSITIVE["R1"]["new_i105"]["sora"], height=H + 1, paid="R1")]
-    result = tool.build_table([], claims, H, [], [], inventory=NO_D_AT_H)
+    result = build([], claims, H, [], [], inventory=NO_D_AT_H)
     assert [c["minamoto_tx_hash"] for c in result["orphan_claims"]] == ["first", "second"]
     assert [c["minamoto_tx_hash"] for c in result["claimed_more_than_once"][0]["claims"]] == ["first", "second"]
     assert [c["minamoto_tx_hash"] for c in result["consumed_at_height"]] == ["first"]
@@ -943,7 +988,7 @@ def test_reconciliation_lists_repeated_and_orphan_claims_across_checkpoint() -> 
 
 def test_oversize_json_integer_only_reviews_its_remark() -> None:
     text = '{"type":"soraNexusXorClaim","version":' + "9" * 5000 + ',"recipient":"x"}'
-    result = tool.build_table([burn(1, text=text), burn(2, literal("R1"))], [], H, [], [], inventory=NO_D_AT_H)
+    result = build([burn(1, text=text), burn(2, literal("R1"))], [], H, [], [], inventory=NO_D_AT_H)
     assert result["rows"][0]["review_code"] == "remark"
     assert result["rows"][1]["payable"] is True
 
@@ -1039,3 +1084,167 @@ def test_retired_literal_helper_keeps_boundary_verdicts() -> None:
     retired = bytes.fromhex(retired_hex("R1"))
     numeric = tool.commitment.i105_encode(retired, "n12")
     assert codec.retired_literal_bytes(numeric, expected=12) == retired
+
+
+# ---- what counts as a payment -------------------------------------------------
+
+UNREADABLE_HASHES = ("0X" + tx(1), None, "bad", 1)
+
+
+@pytest.mark.parametrize("height", [H, H + 1])
+@pytest.mark.parametrize("amount", ["10", "1"])
+def test_another_assets_mint_neither_consumes_nor_holds_a_burn(height, amount) -> None:
+    """Any account can mint its own asset and attach somebody's burn hash. The burn
+    stays payable whatever the amount and wherever the mint went, even to an ID
+    that the re-keying refuses, and the mint is kept as evidence."""
+
+    burns = [burn(1, literal("R1")), burn(2, literal("R2"))]
+    clean = build(burns, [], H, [], [], inventory=NO_D_AT_H)
+    for destination in (retired_hex("R1"), adopted_hex("R1"), NEGATIVE["RN12"]["input_hex"], "ff"):
+        mint = foreign("m-stranger", tx(1), height=height, amount=amount, mint_destination_hex=destination)
+        table = build(burns, [mint], H, [], [], inventory=NO_D_AT_H)
+        assert table["rows"] == clean["rows"] and table["payable_rows"] == 2
+        assert table["payment_exclusions"] == clean["payment_exclusions"]
+        (kept,) = table["other_asset_mints"]
+        assert kept["asset_definition_hex"] == OTHER and kept["mint_destination_hex"] == destination
+        assert kept["metadata_value"] == json.dumps(tx(1)) and kept["amount"] == amount
+        for key in ("consumed_at_height", "claims_after_height", "amount_mismatches", "recipient_mismatches",
+                    "claimed_more_than_once", "orphan_claims", "metadata_recipient_not_mint_destination",
+                    "unparseable_claim_recipients", "unexpected_authorities"):
+            assert table[key] == [], key
+        assert tool.claim_refusal(tx(1), tool.PaymentExclusions.from_table(table)) is None
+    # Beside the payment it is not a second payment.
+    paid = claim("m-paid", tx(1), literal("R1"))
+    both = build(burns, [paid, foreign("m-stranger", tx(1), height=height, amount=amount)], H, [], [], inventory=NO_D_AT_H)
+    assert row(both, 1)["consumed_by"] == ["m-paid"] and row(both, 1)["payment_holds"] == []
+    assert both["claimed_more_than_once"] == [] and both["amount_mismatches"] == []
+
+
+@pytest.mark.parametrize("height", [H, H + 1])
+def test_another_assets_mint_with_an_unreadable_hash_holds_nothing(height) -> None:
+    burns = [burn(1, literal("R1")), burn(7, VECTORS["V1"]["i105"]["sora"], version=2)]
+    for value in UNREADABLE_HASHES:
+        table = build(burns, [foreign("m-stranger", value, height=height)], H, [], [], inventory=NO_D_AT_H)
+        assert table["payable_rows"] == 2 and all(found["payment_holds"] == [] for found in table["rows"])
+        assert table["payment_exclusions"]["unparseable_applied_claims"] == []
+        assert table["unparseable_claim_hashes"] == []
+        assert [c["metadata_value"] for c in table["other_asset_mints"]] == [json.dumps(value)]
+        # The same mint of network XOR holds every burn.
+        xor = foreign("m-stranger", value, height=height, asset_definition_hex=XOR)
+        held = build(burns, [xor], H, [], [], inventory=NO_D_AT_H)
+        assert held["payable_rows"] == 0 and held["other_asset_mints"] == []
+
+
+def test_an_xor_mint_by_an_unexpected_authority_still_counts_and_is_reported() -> None:
+    burns = [burn(1, literal("R1")), burn(2, literal("R2")), burn(3, literal("R4"))]
+    claims = [
+        claim("m-approved", tx(3), literal("R4")),
+        claim("m-at", tx(1), literal("R1"), signer="R7"),
+        claim("m-after", tx(2), POSITIVE["R2"]["new_i105"]["sora"], height=H + 1, paid="R2", signer="R7"),
+        claim("m-rejected", tx(2), literal("R2"), signer="R7", outcome="rejected"),
+        foreign("m-foreign", tx(2), height=H),
+    ]
+    table = build(burns, claims, H, [], [], inventory=NO_D_AT_H)
+    assert row(table, 1)["consumed"] is True
+    assert row(table, 2)["payment_holds"] == ["claimed_after_height"]
+    assert [c["minamoto_tx_hash"] for c in table["unexpected_authorities"]] == ["m-at", "m-after"]
+    assert [c["authority_hex"] for c in table["unexpected_authorities"]] == [retired_hex("R7"), adopted_hex("R7")]
+    # The approved list only reports.
+    everyone = AUTHORITIES + [retired_hex("R7"), adopted_hex("R7")]
+    for authorities, reported in ((everyone, 0), ([], 3)):
+        other = build(burns, claims, H, [], [], authorities=authorities, inventory=NO_D_AT_H)
+        assert len(other["unexpected_authorities"]) == reported
+        assert other["rows"] == table["rows"] and other["payment_exclusions"] == table["payment_exclusions"]
+        assert other["inputs"]["claim_authorities"] == sorted(authorities)
+        assert other["inputs"]["network_xor_definition_hex"] == XOR
+
+
+def test_one_transaction_can_execute_several_mints() -> None:
+    """A record per mint: the mint's position tells the records of a transaction
+    apart, and one position is given once."""
+
+    burns = [burn(1, literal("R1"))]
+    own = foreign("m", tx(1), height=10, mint_index=0)
+    paid = claim("m", tx(1), literal("R1"), mint_index=1)
+    table = build(burns, [paid, own], H, [], [], inventory=NO_D_AT_H)
+    assert row(table, 1)["consumed_by"] == ["m"]
+    assert [c["mint_index"] for c in table["other_asset_mints"]] == [0]
+    assert [c["mint_index"] for c in table["consumed_at_height"]] == [1]
+    twice = build(burns, [paid, claim("m", tx(1), literal("R1"), mint_index=2)], H, [], [], inventory=NO_D_AT_H)
+    assert [c["mint_index"] for c in twice["claimed_more_than_once"][0]["claims"]] == [1, 2]
+    with pytest.raises(tool.InputError, match="mint 1 repeats"):
+        build(burns, [paid, {**own, "mint_index": 1}], H, [], [])
+
+
+def test_claim_records_name_the_asset_the_authority_and_the_mint() -> None:
+    """No field has a default: a missing one could hide which mint is a payment."""
+
+    good = claim("m", tx(1), literal("R1"))
+    for key, values in {
+        "mint_index": (-1, True, "0", 1 << 32),
+        "asset_definition_hex": ("", XOR.upper() + "0", XOR[:-1], XOR.replace("4", "3"), XOR.replace("8", "0"), 7),
+        "authority_hex": ("", "0", "0A", "zz", 7),
+    }.items():
+        with pytest.raises(tool.InputError, match=key):
+            build([], [{name: value for name, value in good.items() if name != key}], H, [], [])
+        for value in values:
+            with pytest.raises(tool.InputError, match=key):
+                build([], [{**good, key: value}], H, [], [])
+    # The destination of a mint of another asset is evidence, but still an ID in hex.
+    for value in (None, "", "0", "0A", "zz"):
+        with pytest.raises(tool.InputError, match="mint_destination_hex"):
+            build([], [foreign("m", tx(1), height=10, mint_destination_hex=value)], H, [], [])
+    for value in ("", "0" * 32, XOR + "00", None):
+        with pytest.raises(tool.InputError, match="network-xor-definition"):
+            build([], [], H, [], [], definition=value)
+    for value in (None, "ab", {}, ["AB"], [7], [AUTHORITIES[0]] * 2):
+        with pytest.raises(tool.InputError, match="claim.authorit"):
+            build([], [], H, [], [], authorities=value)
+
+
+def test_evidence_ids_are_bounded_before_they_are_matched(monkeypatch) -> None:
+    class NoHex:
+        @staticmethod
+        def fullmatch(value):
+            pytest.fail("matched an oversized ID")
+
+    monkeypatch.setattr(tool, "HEX_BYTES", NoHex)
+    with pytest.raises(tool.InputError, match="authority_hex"):
+        tool._evidence_id("aa" * (tool.MAX_RETIRED_ID_BYTES + 1), "claim", "authority_hex")
+
+
+# ---- unreadable remarks ---------------------------------------------------------
+
+
+def test_an_unreadable_remark_is_a_review_row_with_its_original_bytes() -> None:
+    """A verified burn whose remark cannot be read, or that has none, is reviewed
+    and never dropped. The readable burns beside it stay payable."""
+
+    unreadable = {2: b"not json", 3: b"\xff\x00", 4: b"", 5: "\ud83d".encode("utf-8", "surrogatepass")}
+    burns = [burn(1, literal("R1"))] + [burn(n, hex_text=data.hex()) for n, data in unreadable.items()]
+    table = build(burns, [], H, [], [], inventory=NO_D_AT_H)
+    assert len(table["rows"]) == len(burns)
+    assert row(table, 1)["payable"] is True and "remark_hex" not in row(table, 1)
+    for n, data in unreadable.items():
+        found = row(table, n)
+        assert found["review_code"] == "remark" and found["payable"] is False, n
+        assert bytes.fromhex(found["remark_hex"]) == data
+        assert found["remark_recipient"] is None
+    # A remark given as text keeps its bytes too, and has the same digest.
+    text = build([burn(2, text="not json")], [], H, [], [])
+    assert row(text, 2)["remark_hex"] == b"not json".hex()
+    assert text["digest"] == build([burn(2, hex_text=b"not json".hex())], [], H, [], [])["digest"]
+    # An earlier review keeps the bytes as well.
+    early = build([burn(2, hex_text="ff00", block=1)], [], H, [], [])["rows"][0]
+    assert (early["review_code"], early["remark_hex"]) == ("before_reservation_start", "ff00")
+    # A record that says nothing about the remark is an input error, not an empty remark.
+    silent = {key: value for key, value in burn(2, hex_text="").items() if key != "remark_hex"}
+    with pytest.raises(tool.InputError, match="exactly one of"):
+        build([silent], [], H, [], [])
+
+
+def test_two_unreadable_remarks_have_different_digests() -> None:
+    first, second = (build([burn(1, hex_text=remark_hex)], [], H, [], []) for remark_hex in ("ff00", "ff01"))
+    assert first["rows"][0]["review_reason"] == second["rows"][0]["review_reason"] == "remark is not UTF-8"
+    assert first["inputs"]["burns_sha256"] != second["inputs"]["burns_sha256"]
+    assert first["digest"] != second["digest"]

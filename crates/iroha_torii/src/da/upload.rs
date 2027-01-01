@@ -151,12 +151,17 @@ fn operate(
         })?;
     }
     root.require_same_lock("lock", &lock).map_err(storage)?;
-    let mut key = to_bytes(owner).map_err(storage)?;
-    let owner_digest = BlobDigest::from_hash(blake3_hash(&key));
-    if let Some(stream) = &upload.stream_transaction {
-        key.extend_from_slice(stream.to_string().as_bytes());
-    }
-    let owner_name = blake3_hash(&key).to_hex().to_string();
+    let producer = crate::da::source::producer_digest(owner).map_err(storage)?;
+    let owner_digest = BlobDigest::from_hash(producer);
+    let session_digest = match &upload.stream_transaction {
+        Some(stream) => {
+            let mut key = to_bytes(owner).map_err(storage)?;
+            key.extend_from_slice(stream.to_string().as_bytes());
+            blake3_hash(&key)
+        }
+        None => producer,
+    };
+    let owner_name = session_digest.to_hex().to_string();
     let mut session = root.open_child_optional(&owner_name).map_err(storage)?;
     if let Some(dir) = session.take() {
         match session_record(&dir)? {
@@ -317,10 +322,9 @@ pub async fn handler_post_da_parts(
         .map_err(fail)?;
         None
     };
-    let place = stream
-        .as_ref()
-        .map(|_| app.da_ingest_compute_inflight.enter(&principal.account))
-        .transpose()
+    let mut place = app
+        .da_ingest_compute_inflight
+        .enter(&principal.account)
         .map_err(fail)?;
     let standing = match &stream {
         Some((app, hash)) if !app.taikai_openings.contains(hash, &principal.account) => {
@@ -330,18 +334,16 @@ pub async fn handler_post_da_parts(
     };
     let beginning = matches!(&envelope.action, DaUploadAction::Begin);
     let finishing = matches!(&envelope.action, DaUploadAction::Finish(_));
-    // Bound restored request bodies through admission as well as during the disk read.
-    let finish_permit = if finishing {
-        Some(Arc::new(
+    // The full restored body needs a separate reservation until its ingest ends.
+    if finishing {
+        place.restored_payload = Some(
             app.da_upload_finishes
                 .acquire(&principal.account, standing)
                 .await
                 .map_err(fail)?,
-        ))
-    } else {
-        None
-    };
-    let worker_permit = finish_permit.clone();
+        );
+    }
+    let place = Arc::new(place);
     let release = finishing.then(|| DaUploadRequest {
         upload: envelope.upload,
         action: DaUploadAction::Release,
@@ -349,45 +351,38 @@ pub async fn handler_post_da_parts(
     let spool = app.da_ingest.manifest_store_dir.clone();
     let owner = principal.account.clone();
     let ttl = app.da_ingest.replay_cache_ttl;
-    let outcome = run_da_ingest_compute_job(
-        app.da_ingest_compute_inflight.clone(),
-        &principal.account,
-        standing,
-        move || {
-            // Authenticate the opening in the same bounded worker before touching staging.
-            if let Some((app, hash)) = stream {
-                let (lane, epoch) = (envelope.upload.lane_id, envelope.upload.epoch);
-                let paid = taikai::stream::authenticate_upload(&app, &owner, lane, epoch, hash)?;
-                if beginning {
-                    // A closed stream cannot use its media, so it gets no session. The sequence is
-                    // not known yet, and the finished request is checked again.
-                    StreamWindow::new(&app, paid, LaneEpoch::new(lane, epoch), u64::MAX)
-                        .require_open(finalized_source_time(&app.state))?;
-                }
+    let outcome = run_da_ingest_compute_job(Arc::clone(&place), standing, move || {
+        // Authenticate the opening in the same bounded worker before touching staging.
+        if let Some((app, hash)) = stream {
+            let (lane, epoch) = (envelope.upload.lane_id, envelope.upload.epoch);
+            let paid = taikai::stream::authenticate_upload(&app, &owner, lane, epoch, hash)?;
+            if beginning {
+                // A closed stream cannot use its media, so it gets no session. The sequence is
+                // not known yet, and the finished request is checked again.
+                StreamWindow::new(&app, paid, LaneEpoch::new(lane, epoch), u64::MAX)
+                    .require_open(finalized_source_time(&app.state))?;
             }
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(storage)?
-                .as_secs();
-            let _guard = worker_permit;
-            operate(&spool, &owner, envelope, now, ttl)
-        },
-    )
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(storage)?
+            .as_secs();
+        operate(&spool, &owner, envelope, now, ttl)
+    })
     .await
     .map_err(fail)?;
-    // The ingest of a finished upload takes a place of its own.
-    drop(place);
     match outcome {
         Outcome::Progress(next_part) => Ok(utils::respond_with_format(
             &DaUploadProgress { next_part },
             format,
         )),
         Outcome::Ready(request) => {
-            let response = handler_post_da_ingest(
-                State(Arc::clone(&app)),
-                Extension(principal.clone()),
-                headers,
-                utils::extractors::JsonOnly(*request),
+            let response = ingest_in_place(
+                Arc::clone(&app),
+                principal.clone(),
+                *request,
+                Arc::clone(&place),
+                format,
             )
             .await?;
             if response.extensions().get::<AcceptedDaIngest>().is_some()
@@ -397,7 +392,7 @@ pub async fn handler_post_da_parts(
                 // Finishes already own bounded capacity. Carry it through physical cleanup
                 // so a saturated compute pool or a dropped HTTP future cannot leak a session.
                 let cleanup = panic_recovery::spawn_blocking_recoverable(move || {
-                    let _reservation = finish_permit;
+                    let _reservation = place;
                     let now = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map_err(storage)?

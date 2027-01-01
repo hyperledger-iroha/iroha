@@ -12,7 +12,9 @@ use crate::runtime::{catalog::additions::RUNTIME_LIFECYCLE, release_catalog};
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
 fn network() -> NetworkId {
-    NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed([0x11; 32])))
+    NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed(
+        iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1,
+    )))
 }
 
 fn keys() -> Vec<KeyPair> {
@@ -123,8 +125,12 @@ fn a_node_signs_an_anchor_only_if_its_store_agrees_with_every_field() {
     );
     let mut another_checkpoint = configured;
     another_checkpoint.height = 39;
-    assert_eq!(
+    assert!(matches!(
         sign(&record, &store, Some(&another_checkpoint)),
+        Err(RecordAttestationError::History(_))
+    ));
+    assert_eq!(
+        adoption_record(&store, &elsewhere, Some(&configured)),
         Err(RecordAttestationError::NotAdopted)
     );
     let mut authorized = record;
@@ -403,6 +409,7 @@ fn chain_anchor(
 ) -> RuntimeAdoptionAnchorV1 {
     let (mut record, _, _) = adoption(keys);
     record.network = network;
+    record.authorization = [6; 32];
     record.height = 4;
     record.block_hash = hashes[&4];
     RuntimeAdoptionAnchorV1 {

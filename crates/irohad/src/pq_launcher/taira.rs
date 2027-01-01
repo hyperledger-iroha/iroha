@@ -11,7 +11,6 @@ use iroha_data_model::sumeragi_finality::{
 mod policy_sections;
 pub(crate) mod seat;
 mod seat_config;
-pub(crate) mod signing_records;
 
 const LOCAL_TAIRA: &str = "taira-local.norito";
 pub(super) const PINS: &str = "taira-pins.norito";

@@ -621,9 +621,11 @@ For higher-level walkthroughs, see:
 - **Zero-knowledge:** attachment operations and verifying key registry read/event helpers (`getVerifyingKey`, `listVerifyingKeys`, `streamVerifyingKeyEvents`).
 - **Confidential assets:** derive the wallet key hierarchy locally through `deriveConfidentialKeyset`, build memo envelopes with
   `ConfidentialEncryptedPayload`, and inspect rollout windows with
-  `getConfidentialAssetPolicy(assetDefinitionId:)`, which wraps
+  `getConfidentialAssetPolicy(assetDefinitionId:canonicalAuth:)`, which wraps
   `GET /v1/confidential/assets/{definition_id}/transitions` and exposes pending transition
-  metadata (transition id, conversion window, derived window-open height). Use
+  metadata (transition id, conversion window, derived window-open height). The request is signed
+  only with a `canonicalAuth` argument or a configured `canonicalRequestAuth`; without one it sees
+  public data spaces only. Use
   `getConfidentialGasSchedule()` when you need the active verification multipliers that
   Torii reads from `confidential_gas` in `/v1/configuration`. The first-release Swift SDK
   deliberately exposes no generic shield, shielded-transfer, or unshield request,

@@ -16,6 +16,7 @@ use iroha_data_model::{
 };
 use iroha_sccp::{
     light_client::{
+        SccpVerifierWorkV1,
         ethereum::{
             EthereumAncestryV1, EthereumEventSelectorV1, EthereumLogRefV1, EthereumProofAnchorV1,
             EthereumSourceProofV1,
@@ -29,7 +30,7 @@ use iroha_sccp::{
     v1::evm_abi::TransferToTairaLogV1,
 };
 
-const NETWORK: SccpNetworkV1 = SccpNetworkV1::EthereumMainnet;
+pub(crate) const NETWORK: SccpNetworkV1 = SccpNetworkV1::EthereumMainnet;
 const PERIOD: u64 = 1_868;
 
 /// A chain whose Ethereum light client is one period behind, and a self-claim that proves a
@@ -142,6 +143,35 @@ pub(crate) fn fixture() -> Fixture {
     }
 }
 
+/// Record each frame and refuse work beyond a fixed allowance.
+#[derive(Default)]
+struct RecordingIngress {
+    allowed: usize,
+    seen: Vec<SccpVerifierWorkV1>,
+    limits: Option<SccpAdmissionKeysV1>,
+}
+impl LightClientIngress for RecordingIngress {
+    fn claim(&mut self, keys: &SccpAdmissionKeysV1) -> Result<(), SccpAdmissionRejectV1> {
+        assert!(
+            self.seen.is_empty(),
+            "pending limits come before any proof work"
+        );
+        assert!(self.limits.replace(keys.clone()).is_none());
+        Ok(())
+    }
+    fn verify(&mut self, work: &SccpVerifierWorkV1) -> Result<(), SccpAdmissionRejectV1> {
+        assert!(self.limits.is_some());
+        if self.seen.len() == self.allowed {
+            return Err(reject("no allowance"));
+        }
+        self.seen.push(*work);
+        Ok(())
+    }
+    fn unused(&mut self) {
+        unreachable!("the fixture has enough memory")
+    }
+}
+
 #[test]
 fn signed_bundle_uses_original_overlay_and_checks_each_advance_cas() {
     let fixture = fixture();
@@ -149,7 +179,7 @@ fn signed_bundle_uses_original_overlay_and_checks_each_advance_cas() {
     let before = *store::light_clients::get(view.world(), &NETWORK).unwrap();
     let classify = |instructions| {
         let tx = fixture.chain.sign(&fixture.key, instructions, fixture.now);
-        super::super::admission::classify(view.world(), &view, 2, &tx, &mut |_| Ok(()))
+        super::super::admission::classify(view.world(), &view, 2, &tx)
     };
     assert!(
         classify(vec![fixture.submit.clone().into()]).is_err(),
@@ -175,28 +205,19 @@ fn signed_bundle_uses_original_overlay_and_checks_each_advance_cas() {
         fixture.now,
     );
     let gated = |allowed: usize| {
-        let mut seen = Vec::new();
-        let mut limits = None;
+        let mut ingress = RecordingIngress {
+            allowed,
+            ..RecordingIngress::default()
+        };
         let result =
-            super::super::admission::classify(view.world(), &view, 2, &bundle, &mut |step| {
-                let work = match step {
-                    SccpAdmissionStepV1::Work(work) => work,
-                    SccpAdmissionStepV1::Keys(keys) => {
-                        assert!(seen.is_empty(), "pending limits come before any proof work");
-                        assert!(limits.replace(keys.clone()).is_none());
-                        return Ok(());
-                    }
-                };
-                if seen.len() == allowed {
-                    return Err(reject("no allowance"));
-                }
-                seen.push(*work);
-                Ok(())
-            });
+            super::super::admission::classify_from(view.world(), &view, 2, &bundle, &mut ingress);
         if let Ok(admitted) = &result {
-            assert_eq!(*admitted, limits, "the same limits that the gate saw");
+            assert_eq!(
+                *admitted, ingress.limits,
+                "the same limits that the gate saw"
+            );
         }
-        (seen, result)
+        (ingress.seen, result)
     };
     let (seen, result) = gated(2);
     assert!(result.is_ok());
@@ -259,8 +280,7 @@ fn exhausted_bundle_admission_preserves_original_deferral_and_retry() {
     let occupied = budget
         .try_reserve_bytes(budget.limit_bytes() - baseline)
         .unwrap();
-    let classify =
-        || super::super::admission::classify(view.world(), &view, 2, &tx, &mut |_| Ok(()));
+    let classify = || super::super::admission::classify(view.world(), &view, 2, &tx);
     let error = classify().unwrap_err();
     assert!(
         error.deferred.is_some(),

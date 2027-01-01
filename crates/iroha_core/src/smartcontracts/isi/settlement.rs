@@ -148,25 +148,9 @@ fn has_exact_permission(
     authority: &AccountId,
     required: &Permission,
 ) -> bool {
-    if stx
-        .world
-        .account_permissions
-        .get(authority)
-        .is_some_and(|permissions| permissions.contains(required))
-    {
-        return true;
-    }
-    stx.world
-        .account_roles
-        .iter()
-        .filter_map(|(role_key, ())| {
-            if &role_key.account == authority {
-                stx.world.roles.get(&role_key.id)
-            } else {
-                None
-            }
-        })
-        .any(|role| role.permissions().any(|permission| permission == required))
+    crate::smartcontracts::isi::helpers::account_holds(&stx.world, authority, |permission| {
+        permission == required
+    })
 }
 fn can_manage_fx_corridors(stx: &StateTransaction<'_, '_>, authority: &AccountId) -> bool {
     let manager: Permission = CanManageFxCorridors.into();
@@ -565,13 +549,8 @@ fn settlement_consent_sources(
         .flat_map(BTreeSet::iter);
     let role_permissions = stx
         .world
-        .account_roles
-        .iter()
-        .filter_map(|(role_key, ())| {
-            (&role_key.account == authority)
-                .then(|| stx.world.roles.get(&role_key.id))
-                .flatten()
-        })
+        .account_roles_iter(authority)
+        .filter_map(|role_id| stx.world.roles.get(role_id))
         .flat_map(iroha_data_model::Role::permissions);
     direct_permissions
         .chain(role_permissions)
@@ -1547,6 +1526,68 @@ mod tests {
             message.contains(expected),
             "expected `{message}` to contain `{expected}`"
         );
+    }
+    /// Permissions reach a settlement through the authority's own roles only.
+    #[test]
+    fn settlement_permissions_come_from_the_authority_roles() {
+        let state = State::new_for_testing(
+            World::default(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, 0, 0));
+        let mut stx = block.transaction();
+        let settlement_id =
+            SettlementId::new(ALICE_ID.clone(), "role_consent".parse().expect("name"));
+        let intent_hash = Hash::prehashed([0x5A; Hash::LENGTH]);
+        let consent = |owner: &AccountId| CanExecuteSettlement {
+            debited_asset: AssetId::new(
+                AssetDefinitionId::derive_from_components(
+                    DomainId::try_new("wonderland", "universal").expect("domain"),
+                    "consent".parse().expect("asset name"),
+                ),
+                owner.clone(),
+            ),
+            settlement_id: settlement_id.clone(),
+            intent_hash,
+        };
+        let manager: Permission = CanManageFxCorridors.into();
+        for (holder, name, owner) in [
+            (&*ALICE_ID, "ALICE_CONSENT", &*BOB_ID),
+            (&*BOB_ID, "BOB_CONSENT", &*CARPENTER_ID),
+        ] {
+            let role_id: iroha_data_model::role::RoleId = name.parse().expect("role id");
+            let mut permissions = BTreeSet::from([Permission::from(consent(owner))]);
+            if holder == &*BOB_ID {
+                permissions.insert(manager.clone());
+            }
+            stx.world.roles.insert(
+                role_id.clone(),
+                iroha_data_model::role::Role {
+                    id: role_id.clone(),
+                    permissions,
+                    permission_epochs: std::collections::BTreeMap::new(),
+                },
+            );
+            stx.world.account_roles.insert(
+                crate::role::RoleIdWithOwner::new(holder.clone(), role_id),
+                (),
+            );
+        }
+        let sources = |authority: &AccountId| {
+            super::settlement_consent_sources(&stx, authority, &settlement_id, intent_hash)
+        };
+        assert_eq!(
+            sources(&ALICE_ID),
+            BTreeSet::from([consent(&BOB_ID).debited_asset])
+        );
+        assert_eq!(
+            sources(&BOB_ID),
+            BTreeSet::from([consent(&CARPENTER_ID).debited_asset])
+        );
+        assert!(sources(&CARPENTER_ID).is_empty());
+        assert!(super::has_exact_permission(&stx, &BOB_ID, &manager));
+        assert!(!super::has_exact_permission(&stx, &ALICE_ID, &manager));
     }
     #[test]
     fn bilateral_settlement_requires_distinct_counterparties_and_assets() {

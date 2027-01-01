@@ -443,7 +443,7 @@ fn offline<C: Parser>(operation: impl FnOnce(C) -> io::Result<()>) -> ExitCode {
 }
 
 /// Seats of the original Taira network: offline commands and startup selection.
-pub(crate) use taira::{seat, signing_records};
+pub(crate) use taira::seat;
 
 /// Dispatch explicit offline commissioning or the native validator CLI.
 pub fn main_entry(build: CompiledBuildMetadata) -> ExitCode {

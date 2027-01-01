@@ -102,7 +102,7 @@ def auth() -> ToriiCanonicalRequestAuth:
 def client_for(response: TallyResponse, auth: ToriiCanonicalRequestAuth):
     session = TallySession(response)
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         local_signing_context=LocalSigningContext(NetworkId.parse(auth.network_id)),
         sorafs_alias_policy=SorafsAliasPolicy(
@@ -123,7 +123,7 @@ def client_for(response: TallyResponse, auth: ToriiCanonicalRequestAuth):
 def tally_method_for(response: TallyResponse, auth: ToriiCanonicalRequestAuth, method: str):
     if method == "low_typed":
         session = TallySession(response)
-        client = LowToriiClient("http://node.test", session=session)
+        client = LowToriiClient("https://node.test", session=session)
         return client.get_governance_tally, session
     client, session = client_for(response, auth)
     return getattr(client, method), session
@@ -316,7 +316,7 @@ def test_tally_keeps_exact_canonical_auth_and_one_shot_streaming(method, auth) -
     assert len(session.calls) == 1
     request, options = session.calls[0]
     assert request.method == "GET"
-    assert request.url == "http://node.test/v1/gov/tally/ref-1"
+    assert request.url == "https://node.test/v1/gov/tally/ref-1"
     assert request.body in (None, b"")
     assert request.headers["Accept"] == "application/json"
     assert request.headers["Accept-Encoding"] == "identity"

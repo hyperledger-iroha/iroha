@@ -19,7 +19,7 @@ python3.11 -IB scripts/taira_parliament_archive/replay.py \
   --tip-archive "$TIP_ARCHIVE" --successor "$ORIGINAL_22412"
 ```
 
-The default run only uses private temporary build storage. To supply the adoption importer, add `--emit-proposals`. After a successful check it writes the original adaptive payloads `plan.bin`, `proposal-18071.bin` and `proposal-21669.bin` into the evidence directory with mode 0600. Existing identical originals remain untouched. A conflicting file or symlink causes refusal. The only standard output of a successful replay is the public [commitment manifest](pins.json).
+The default run only uses private temporary build storage. To keep the proposals for the TON suffix check, add `--emit-proposals`. After a successful check it writes the original adaptive payloads `plan.bin`, `proposal-18071.bin` and `proposal-21669.bin` into the evidence directory with mode 0600. Existing identical originals remain untouched. A conflicting file or symlink causes refusal. The only standard output of a successful replay is the public [commitment manifest](pins.json).
 
 Run the synthetic tests without an archive or state replies.
 
@@ -91,15 +91,8 @@ python3.11 -IB scripts/taira_parliament_archive/check_successor.py \
   --parent "$ORIGINAL_22412" --head "$ORIGINAL_22413" \
   --following "$ORIGINAL_22414" --following "$ORIGINAL_22415" \
   --following "$ORIGINAL_22416" --following "$ORIGINAL_22417" --test
-cargo build --locked -p iroha_adoption_import --features adoption-tools --bin taira-replay-parliament
-python3.11 -IB scripts/taira_parliament_archive/check_import.py \
-  "$PWD/target/debug/taira-replay-parliament" "$EVIDENCE" "$DIR_22412" \
-  "$DIR_22413" "$DIR_22414" "$DIR_22415" "$POLICY_22416" "$TON_22416"
 ```
 
-Use absolute paths and the corresponding trusted binary if building outside
-`target`. The importer checks the three consecutive post-bootstrap client
-changes through H22415. It reports the six H22416 lookups separately.
 The [SCCP replay](../taira_sccp_suffix/README.md) covers all projected
 H22417 validator sets. A later matching witness cannot establish every
 historical permission, the original owner policy or all V2 admission rules.

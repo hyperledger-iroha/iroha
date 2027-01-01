@@ -7,7 +7,7 @@ use super::pairing::StackPairing;
 use crate::Error;
 use blstrs::{G1Affine, G1Projective, G2Affine, G2Projective};
 use group::{Curve as _, Group as _, prime::PrimeCurveAffine as _};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 /// IETF BLS min-pk proof-of-possession signature ciphersuite DST used by Ethereum consensus.
 pub const ETHEREUM_BLS_POP_DST: &[u8] = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
 /// Positions of an Ethereum sync committee.
@@ -16,10 +16,6 @@ const COMMITTEE: usize = 512;
 const KEYS_PER_JOB: usize = 16;
 /// Compressed public key.
 type Key = [u8; 48];
-/// Uncompressed encoding of a valid public key, or [`INVALID`].
-type Parsed = [u8; 96];
-/// Stands for a key that is not valid. No point has this encoding.
-const INVALID: Parsed = [0; 96];
 
 /// Validate compressed Ethereum BLS min-pk public keys.
 ///
@@ -35,9 +31,7 @@ const INVALID: Parsed = [0; 96];
 pub fn ethereum_bls_pop_validate_public_keys(public_keys: &[Key]) -> Result<(), usize> {
     let mut valid = 0;
     for keys in public_keys.chunks(COMMITTEE) {
-        if let Some(index) = parse(keys).iter().position(|parsed| *parsed == INVALID)
-            && index < keys.len()
-        {
+        if let Some(index) = parse(keys)[..keys.len()].iter().position(Option::is_none) {
             return Err(valid + index);
         }
         valid += keys.len();
@@ -64,42 +58,58 @@ pub fn ethereum_bls_pop_fast_aggregate_verify(
 ) -> Result<(), Error> {
     let mut aggregate = G1Projective::identity();
     for keys in public_keys.chunks(COMMITTEE) {
-        aggregate += sum(&parse(keys)[..keys.len()])?;
+        aggregate += sum(parse(keys)[..keys.len()].iter().copied())?;
     }
     verify_aggregate(&aggregate, message, signature)
 }
-/// Verify the fast aggregate signature of the sync-committee positions set in `participants`
-/// (an SSZ `Bitvector[512]`, least-significant bit first).
+/// Decoded public keys of one sync committee, in committee order.
 ///
-/// The verdict is that of [`ethereum_bls_pop_fast_aggregate_verify`] over the keys of those
-/// positions. A committee signs for 27 hours, so the parsed keys of the last few committees are
-/// kept. Pass only a committee that is already trusted, so that a stranger's input cannot
-/// displace one that is in use.
-///
-/// Repeated keys are intentionally retained: Ethereum sync committees are sampled with
-/// replacement, so one validator can occupy multiple positions and contributes once per set
-/// participation bit.
-///
-/// # Errors
-///
-/// As for [`ethereum_bls_pop_fast_aggregate_verify`]. An invalid key matters only at a
-/// participating position.
-pub fn ethereum_bls_pop_verify_committee(
-    committee: &[Key; COMMITTEE],
-    participants: &[u8; COMMITTEE / 8],
-    message: &[u8],
-    signature: &[u8; 96],
-) -> Result<(), Error> {
-    let aggregate = ParsedCommittees::sum(&COMMITTEES, committee, participants)?;
-    verify_aggregate(&aggregate, message, signature)
+/// Decoding a compressed key takes a square root and a subgroup check, which is nearly the whole
+/// cost of a fast aggregate verification over hundreds of keys. The same committee signs for more
+/// than a day, so its owner decodes it once. A key that fails `KeyValidate` stays in its position
+/// and refuses exactly the verifications that select it, as decoding it there would.
+pub struct EthereumBlsCommitteeKeys(Vec<Option<G1Affine>>);
+impl EthereumBlsCommitteeKeys {
+    /// Decode `public_keys`, or return `None` when their memory cannot be reserved.
+    #[must_use]
+    pub fn decode(public_keys: &[Key]) -> Option<Self> {
+        let mut keys = Vec::new();
+        keys.try_reserve_exact(public_keys.len()).ok()?;
+        for chunk in public_keys.chunks(COMMITTEE) {
+            keys.extend_from_slice(&parse(chunk)[..chunk.len()]);
+        }
+        Some(Self(keys))
+    }
+    /// Return the first position whose key fails
+    /// [`ethereum_bls_pop_validate_public_keys`].
+    #[must_use]
+    pub fn first_invalid(&self) -> Option<usize> {
+        self.0.iter().position(Option::is_none)
+    }
+    /// Verify one aggregate signature of the `positions` over `message`, exactly as
+    /// [`ethereum_bls_pop_fast_aggregate_verify`] does for their compressed keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BadSignature`] where that function does, and for a position outside the
+    /// committee.
+    pub fn fast_aggregate_verify(
+        &self,
+        positions: impl Iterator<Item = usize>,
+        message: &[u8],
+        signature: &[u8; 96],
+    ) -> Result<(), Error> {
+        let keys = positions.map(|position| self.0.get(position).copied().flatten());
+        verify_aggregate(&sum(keys)?, message, signature)
+    }
 }
-/// Parse at most [`COMMITTEE`] keys, each into its uncompressed encoding or [`INVALID`].
+/// Parse at most [`COMMITTEE`] keys, retaining invalid positions as `None`.
 #[expect(
     clippy::large_stack_arrays,
     reason = "The protocol fixes 512 keys; bounded stack scratch avoids unadmitted verifier allocations"
 )]
-fn parse(keys: &[Key]) -> [Parsed; COMMITTEE] {
-    let mut parsed = [INVALID; COMMITTEE];
+fn parse(keys: &[Key]) -> [Option<G1Affine>; COMMITTEE] {
+    let mut parsed = [None; COMMITTEE];
     let mut chunks = keys
         .chunks(KEYS_PER_JOB)
         .zip(parsed.chunks_mut(KEYS_PER_JOB))
@@ -109,25 +119,17 @@ fn parse(keys: &[Key]) -> [Parsed; COMMITTEE] {
         if let Some(job) = &jobs[job] {
             let (keys, parsed) = &mut *job.lock();
             for (key, parsed) in keys.iter().zip(parsed.iter_mut()) {
-                *parsed = parse_public_key(key).map_or(INVALID, |point| point.to_uncompressed());
+                *parsed = parse_public_key(key).ok();
             }
         }
     });
     parsed
 }
 /// Add up valid keys. The points were checked when they were parsed.
-fn sum<'a>(parsed: impl IntoIterator<Item = &'a Parsed>) -> Result<G1Projective, Error> {
-    parsed
-        .into_iter()
-        .try_fold(G1Projective::identity(), |aggregate, parsed| {
-            if *parsed == INVALID {
-                return Err(Error::BadSignature);
-            }
-            G1Affine::from_uncompressed_unchecked(parsed)
-                .into_option()
-                .map(|point| aggregate + point)
-                .ok_or(Error::BadSignature)
-        })
+fn sum(mut parsed: impl Iterator<Item = Option<G1Affine>>) -> Result<G1Projective, Error> {
+    parsed.try_fold(G1Projective::identity(), |aggregate, point| {
+        Ok(aggregate + point.ok_or(Error::BadSignature)?)
+    })
 }
 fn verify_aggregate(
     aggregate: &G1Projective,
@@ -149,63 +151,6 @@ fn verify_aggregate(
         Ok(())
     } else {
         Err(Error::BadSignature)
-    }
-}
-/// The parsed keys of recently used sync committees, in fixed storage.
-///
-/// An entry maps the exact compressed bytes to the result of the complete parser, invalid keys
-/// included, so a hit never changes a verdict. The initial entries map the all-zero committee,
-/// which has no valid key.
-struct ParsedCommittees {
-    entries: [([Key; COMMITTEE], [Parsed; COMMITTEE]); ParsedCommittees::CAPACITY],
-    /// The entry to replace next.
-    next: usize,
-}
-/// Public keys only. A reader holds the lock while it adds up points, a writer while it copies one
-/// entry, and neither calls out.
-static COMMITTEES: RwLock<ParsedCommittees> = RwLock::new(ParsedCommittees::new());
-impl ParsedCommittees {
-    /// The committees before and after a period boundary, on two networks.
-    const CAPACITY: usize = 4;
-
-    const fn new() -> Self {
-        Self {
-            entries: [([[0; 48]; COMMITTEE], [INVALID; COMMITTEE]); Self::CAPACITY],
-            next: 0,
-        }
-    }
-    fn get(&self, committee: &[Key; COMMITTEE]) -> Option<&[Parsed; COMMITTEE]> {
-        self.entries
-            .iter()
-            .find(|(keys, _)| keys == committee)
-            .map(|(_, parsed)| parsed)
-    }
-    /// Add up the keys of `participants`, parsing `committee` first if it is not known.
-    fn sum(
-        known: &RwLock<Self>,
-        committee: &[Key; COMMITTEE],
-        participants: &[u8; COMMITTEE / 8],
-    ) -> Result<G1Projective, Error> {
-        let add = |parsed: &[Parsed; COMMITTEE]| {
-            sum(parsed.iter().enumerate().filter_map(|(position, parsed)| {
-                (participants[position / 8] & (1 << (position % 8)) != 0).then_some(parsed)
-            }))
-        };
-        if let Some(parsed) = known.read().get(committee) {
-            return add(parsed);
-        }
-        // Parse without the lock: other committees stay available, and two callers that miss
-        // at once only do the work twice.
-        let parsed = parse(committee);
-        let mut known = known.write();
-        if known.get(committee).is_none() {
-            let next = known.next;
-            known.entries[next].0 = *committee;
-            known.entries[next].1 = parsed;
-            known.next = (next + 1) % Self::CAPACITY;
-        }
-        drop(known);
-        add(&parsed)
     }
 }
 fn parse_public_key(bytes: &[u8; 48]) -> Result<G1Affine, Error> {
@@ -386,7 +331,6 @@ mod tests {
             bits
         };
         let everyone = bits(&|_| true);
-        let known = RwLock::new(ParsedCommittees::new());
         let sets = [
             everyone,
             bits(&|_| false),
@@ -395,72 +339,80 @@ mod tests {
             bits(&|position| position == 40),
             bits(&|position| position % 3 != 0),
         ];
-        // The second round finds every committee known.
         let mut accepted = 0;
-        for (committee, participants) in [&committee, &invalid, &committee, &invalid]
-            .into_iter()
-            .flat_map(|committee| sets.iter().map(move |set| (committee, set)))
-        {
-            let chosen = |position: usize| participants[position / 8] & (1 << (position % 8)) != 0;
-            let signature = (0..COMMITTEE)
-                .filter(|position| chosen(*position))
-                .fold(G2Projective::identity(), |sum, position| {
-                    sum + signatures[position]
-                })
-                .to_affine()
-                .to_compressed();
-            for message in [&message[..], b"another message"] {
-                let keys = (0..COMMITTEE)
+        for committee in [&committee, &invalid] {
+            let decoded = EthereumBlsCommitteeKeys::decode(committee).unwrap();
+            for participants in &sets {
+                let chosen =
+                    |position: usize| participants[position / 8] & (1 << (position % 8)) != 0;
+                let signature = (0..COMMITTEE)
                     .filter(|position| chosen(*position))
-                    .map(|position| committee[position]);
-                let expected = one_by_one(keys.clone(), message, &signature).is_ok();
-                let keys: Vec<_> = keys.collect();
-                let listed = ethereum_bls_pop_fast_aggregate_verify(&keys, message, &signature);
-                assert_eq!(listed.is_ok(), expected);
-                let committee_verdict = ParsedCommittees::sum(&known, committee, participants)
-                    .and_then(|sum| verify_aggregate(&sum, message, &signature));
-                assert_eq!(committee_verdict.is_ok(), expected);
-                accepted += usize::from(expected);
+                    .fold(G2Projective::identity(), |sum, position| {
+                        sum + signatures[position]
+                    })
+                    .to_affine()
+                    .to_compressed();
+                for message in [&message[..], b"another message"] {
+                    let keys = (0..COMMITTEE)
+                        .filter(|position| chosen(*position))
+                        .map(|position| committee[position]);
+                    let expected = one_by_one(keys.clone(), message, &signature).is_ok();
+                    let keys: Vec<_> = keys.collect();
+                    let listed = ethereum_bls_pop_fast_aggregate_verify(&keys, message, &signature);
+                    assert_eq!(listed.is_ok(), expected);
+                    let committee_verdict = decoded.fast_aggregate_verify(
+                        (0..COMMITTEE).filter(|position| chosen(*position)),
+                        message,
+                        &signature,
+                    );
+                    assert_eq!(committee_verdict.is_ok(), expected);
+                    accepted += usize::from(expected);
+                }
             }
         }
         // Every set but the empty one signs for the valid committee. Only two sets avoid the
         // invalid keys of the other.
-        assert_eq!(accepted, 2 * (5 + 2));
-        assert_eq!(known.read().next, 2, "each committee was parsed once");
-        ethereum_bls_pop_verify_committee(
-            &committee,
-            &everyone,
-            message,
-            &signatures
-                .iter()
-                .fold(G2Projective::identity(), |sum, signature| sum + signature)
-                .to_affine()
-                .to_compressed(),
-        )
-        .expect("the public entry point");
+        assert_eq!(accepted, 5 + 2);
     }
     #[test]
-    fn known_committees_are_matched_by_all_bytes_and_replaced_in_turn() {
-        let known = RwLock::new(ParsedCommittees::new());
-        let committee = |last: u64| {
-            let mut committee = [key_and_signature(3, b"").0; COMMITTEE];
-            committee[COMMITTEE - 1] = key_and_signature(last, b"").0;
-            committee
-        };
-        let mut last_only = [0; COMMITTEE / 8];
-        last_only[COMMITTEE / 8 - 1] = 0x80;
-        for secret in 1..=6 {
-            let sum = ParsedCommittees::sum(&known, &committee(secret), &last_only).unwrap();
-            assert_eq!(sum, G1Projective::generator() * Scalar::from(secret));
+    fn decoded_committee_decides_like_the_compressed_keys() {
+        let message = b"decoded committee";
+        let signer = |secret| key_and_signature(secret, message);
+        let ((a, sign_a), (b, sign_b)) = (signer(31), signer(37));
+        let negated_a = (-(G1Projective::generator() * Scalar::from(31_u64)))
+            .to_affine()
+            .to_compressed();
+        let committee = [a, b, a, [0xff; 48], negated_a];
+        let keys = EthereumBlsCommitteeKeys::decode(&committee).expect("decode");
+        assert_eq!(keys.first_invalid(), Some(3));
+        let valid = EthereumBlsCommitteeKeys::decode(&committee[..3]).expect("decode");
+        assert_eq!(valid.first_invalid(), None);
+        let compress = |signature: G2Projective| signature.to_affine().to_compressed();
+        let mut accepted = 0;
+        for signature in [
+            compress(sign_a),
+            compress(sign_a + sign_b),
+            compress(sign_a + sign_b + sign_a),
+            compress(G2Projective::identity()),
+            [0xff; 96],
+        ] {
+            for selection in 0_u32..1 << committee.len() {
+                let positions = (0..committee.len()).filter(|index| selection >> index & 1 == 1);
+                let selected: Vec<_> = positions.clone().map(|index| committee[index]).collect();
+                let decision = keys.fast_aggregate_verify(positions, message, &signature);
+                assert_eq!(
+                    decision.is_ok(),
+                    ethereum_bls_pop_fast_aggregate_verify(&selected, message, &signature).is_ok(),
+                    "selection {selection:05b}"
+                );
+                accepted += usize::from(decision.is_ok());
+            }
         }
-        let known = known.read();
-        for secret in 1..=6 {
-            assert_eq!(known.get(&committee(secret)).is_some(), secret > 2);
-        }
-        // The storage a new process starts with knows only the all-zero committee.
-        let empty = RwLock::new(ParsedCommittees::new());
-        assert!(ParsedCommittees::sum(&empty, &[[0; 48]; COMMITTEE], &last_only).is_err());
-        assert_eq!(empty.read().next, 0);
+        assert!(accepted >= 4, "honest selections verify: {accepted}");
+        assert!(
+            keys.fast_aggregate_verify([5].into_iter(), message, &compress(sign_a))
+                .is_err()
+        );
     }
     #[test]
     fn rejects_cancelling_keys_and_non_standard_dst() {

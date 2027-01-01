@@ -54,9 +54,6 @@ fn account_client<C: RunContext>(context: &C) -> Result<blocking::AccountClient>
         context.client_from_config()?.account_client()?,
     )?)
 }
-fn public_client<C: RunContext>(context: &C) -> Result<blocking::Client> {
-    blocking::Client::from_client(context.client_from_config()?)
-}
 #[derive(clap::Args, Debug)]
 pub struct PlanPrepareArgs {
     /// Plan asset definition to register.
@@ -82,7 +79,7 @@ pub enum SubscriptionCommand {
     Prepare(SubscriptionPrepareArgs),
     /// List matching subscriptions.
     List(crate::collection_list::ListArgs),
-    /// Read one subscription.
+    /// Read one subscription, signed by the configured account.
     Get(SubscriptionIdArgs),
     /// Prepare pausing billing.
     Pause(SubscriptionIdArgs),
@@ -110,7 +107,7 @@ impl Run for SubscriptionCommand {
             }
             Self::Get(args) => {
                 return context.print_data(
-                    &public_client(context)?
+                    &account_client(context)?
                         .subscriptions()
                         .get(&args.subscription_id)?,
                 );

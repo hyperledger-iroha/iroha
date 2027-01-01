@@ -453,6 +453,11 @@ pub(super) fn commissioned_history(
     config: &Config,
 ) -> ReportResult<Option<iroha_core::kura::TairaArchiveV1>, MainError> {
     let network = NetworkId::from_genesis_hash(config.genesis.expected_hash);
+    let configured = config
+        .snapshot
+        .upgrade_checkpoint
+        .checkpoint_for(&network)
+        .map_err(failure)?;
     if network.as_bytes() != &iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1 {
         return Ok(None);
     }
@@ -464,12 +469,8 @@ pub(super) fn commissioned_history(
             "Taira requires strict snapshot restore without a replacement genesis",
         ));
     }
-    let checkpoint = config
-        .snapshot
-        .upgrade_checkpoint
-        .checkpoint()
-        .map_err(failure)?
-        .ok_or_else(|| failure("Taira requires its original foundation checkpoint"))?;
+    let checkpoint =
+        configured.ok_or_else(|| failure("Taira requires its original foundation checkpoint"))?;
     let trust = ResolvedGenesisTrustAnchor::resolve(
         &config.genesis.public_key,
         config.genesis.expected_hash,
@@ -530,6 +531,12 @@ fn check_replay_diagnostic(
     // One pool for the copy, the snapshot restore and the replay State, as at startup.
     let budget = AllocationBudget::new(config.pipeline.ivm_execution_max_bytes);
     let history = commissioned_history(config)?;
+    let network_id = NetworkId::from_genesis_hash(config.genesis.expected_hash);
+    let configured = config
+        .snapshot
+        .upgrade_checkpoint
+        .checkpoint_for(&network_id)
+        .map_err(failure)?;
     let (stored_genesis, consensus_mode, context) = if let Some(archive) = &history {
         let metadata = archive
             .origin()
@@ -561,7 +568,6 @@ fn check_replay_diagnostic(
     };
     startup_root_topology::validate(&config.nexus, consensus_mode, context.root_scope)
         .map_err(failure)?;
-    let network_id = NetworkId::from_genesis_hash(config.genesis.expected_hash);
     let lane_manifests = freeze_lane_manifests_for_startup_replay(&config.nexus)
         .map_err(|error| Report::new(error).change_context(MainError::CheckReplay))
         .attach("lane manifest registry is not ready")?;
@@ -597,18 +603,8 @@ fn check_replay_diagnostic(
         copy.store_root().display(),
         started.elapsed().as_secs()
     );
-    if stored_genesis.is_none() {
-        if copy.taira_origin().is_none() {
-            return Err(failure("Taira copy lost its original authority"));
-        }
-    } else if let Some(checkpoint) = config
-        .snapshot
-        .upgrade_checkpoint
-        .checkpoint()
-        .map_err(failure)?
-    {
-        copy.set_upgrade_checkpoint(&UpgradeCheckpointV1::from_config(&checkpoint))
-            .map_err(failure)?;
+    if stored_genesis.is_none() && copy.taira_origin().is_none() {
+        return Err(failure("Taira copy lost its original authority"));
     }
     let (mut state, from_snapshot) = match restore_snapshot(
         config,
@@ -656,6 +652,13 @@ fn check_replay_diagnostic(
             )
         }
     };
+    iroha_core::state::upgrade_checkpoint::require_restored_adoption(
+        &state,
+        &network_id,
+        configured.as_ref(),
+        from_snapshot,
+    )
+    .map_err(failure)?;
     configure_state(&mut state, config, from_snapshot, &lane_manifests)?;
     let state: Arc<State> = Arc::from(state);
     if pq_launcher
@@ -707,6 +710,12 @@ fn check_replay_diagnostic(
         }
     }
     if report.is_ok() && report.replayed_to == tip_height {
+        iroha_core::state::upgrade_checkpoint::require_replayed_anchor(
+            &state,
+            &network_id,
+            configured.as_ref(),
+        )
+        .map_err(failure)?;
         report.kagemusha_suffix_rows = Some(suffix_inventory::capture(&state, tip_height)?);
         if let Some(build) = diagnostic {
             report.taira_replay_compatibility = Some(taira_compatibility::capture(

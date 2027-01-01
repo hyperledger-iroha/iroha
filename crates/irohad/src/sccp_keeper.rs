@@ -571,14 +571,8 @@ impl KeeperHost for NodeHost {
             );
             let authority = AccountId::new(self.key.public_key().clone());
             // The keeper's own watch paces its proofs.
-            if let Err(error) = preverify_keeper_advance(
-                world,
-                &view,
-                height,
-                &advance,
-                &authority,
-                &mut |_| Ok(()),
-            ) {
+            if let Err(error) = preverify_keeper_advance(world, &view, height, &advance, &authority)
+            {
                 if !error.source_data_rejected {
                     return Err(error.into());
                 }

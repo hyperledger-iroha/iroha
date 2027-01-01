@@ -143,8 +143,7 @@ impl Server {
 pub(super) struct Processes {
     hub: Server,
     hub_program: ResolvedProgram,
-    primary: Option<Server>,
-    secondary: Server,
+    exits: [Option<Server>; 2],
     pub(super) profile: Profile,
     pub(super) fixture: Fixture,
 }
@@ -169,17 +168,25 @@ impl Processes {
         Ok(Self {
             hub,
             hub_program: programs.hub.clone(),
-            primary: Some(primary),
-            secondary,
+            exits: [Some(primary), Some(secondary)],
             profile: programs.profile,
             fixture,
         })
     }
 
     pub(super) fn relays(&self, guest: bool) -> Result<Vec<RelayTarget>> {
-        let mut relays = vec![self.fixture.target(1, self.secondary.address)];
-        if let Some(primary) = &self.primary {
-            relays.insert(usize::from(guest), self.fixture.target(0, primary.address));
+        let mut relays: Vec<_> = self
+            .exits
+            .iter()
+            .enumerate()
+            .filter_map(|(index, server)| {
+                server
+                    .as_ref()
+                    .map(|s| self.fixture.target(index, s.address))
+            })
+            .collect();
+        if guest {
+            relays.reverse();
         }
         match self.profile {
             Profile::Stream => Ok(relays),
@@ -190,10 +197,11 @@ impl Processes {
         }
     }
 
-    pub(super) async fn stop_primary(&mut self) -> Result<()> {
-        self.primary
-            .take()
-            .ok_or_else(|| eyre!("missing primary relay"))?
+    pub(super) async fn stop_relay(&mut self, index: usize) -> Result<()> {
+        self.exits
+            .get_mut(index)
+            .and_then(Option::take)
+            .ok_or_else(|| eyre!("missing selected relay"))?
             .stop()
             .await
     }
@@ -209,10 +217,9 @@ impl Processes {
     }
 
     pub(super) async fn stop(mut self) -> Result<Fixture> {
-        if self.primary.is_some() {
-            self.stop_primary().await?;
+        for server in self.exits.iter_mut().flatten() {
+            server.stop().await?;
         }
-        self.secondary.stop().await?;
         self.hub.stop().await?;
         self.fixture.direct_to(None);
         Ok(self.fixture)

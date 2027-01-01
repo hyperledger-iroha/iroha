@@ -25,6 +25,15 @@ use std::{
 /// Expired tickets that one request may retire when the budget is full.
 const RETIRE_FOR_SPACE: usize = 4;
 
+/// The fixed-size name of a producer in private DA storage.
+pub(super) fn producer_digest(
+    owner: &iroha_data_model::account::AccountId,
+) -> io::Result<blake3::Hash> {
+    norito::to_bytes(owner)
+        .map(|bytes| blake3::hash(&bytes))
+        .map_err(io::Error::other)
+}
+
 /// Write each physical data and parity shard before committing the local ingest receipt.
 /// A retry may reuse only identical bytes. The manifest digest is published last.
 pub(super) fn retain(
@@ -58,6 +67,9 @@ pub(super) fn retain(
     let source = quota::Source {
         manifest,
         digest: *manifest_hash,
+        owner: *producer_digest(&request.owner)
+            .map_err(storage_error)?
+            .as_bytes(),
         assigned,
         sequence: request.sequence,
         sidecar_bytes: request

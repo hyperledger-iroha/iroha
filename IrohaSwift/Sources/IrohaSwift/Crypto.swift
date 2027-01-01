@@ -856,7 +856,7 @@ public enum AccountId {
         networkPrefix: UInt16 = defaultNetworkPrefix
     ) throws -> String {
         let address = try AccountAddress.fromAccount(publicKey: publicKey, algorithm: algorithm, distid: distid)
-        return try address.toI105(networkPrefix: networkPrefix)
+        return address.toI105(networkPrefix: networkPrefix)
     }
 
     /// Normalizes account id literals for equality checks.
@@ -871,9 +871,8 @@ public enum AccountId {
         let trimmed = literal.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
 
-        if let address = try? AccountAddress.parseEncoded(trimmed, expectedPrefix: expectedPrefix),
-           let i105 = try? address.toI105(networkPrefix: expectedPrefix) {
-            return i105
+        if let address = try? AccountAddress.parseEncoded(trimmed, expectedPrefix: expectedPrefix) {
+            return address.toI105(networkPrefix: expectedPrefix)
         }
 
         return trimmed

@@ -22,8 +22,8 @@ Purpose
       wrong ID that the single-key branch of `R` would give, which is why `D`
       applies first.
 
-    `crates/iroha_adoption_import/tests/account_rekey_vectors.rs` recomputes every
-    vector with the Rust codec.
+    `crates/iroha_data_model/tests/account_id_commitment_vectors.rs` checks that the
+    Rust codec refuses every retired ID and literal in them.
 
 Inputs
     Only the retired IDs and their SORA literals in the committed rekey

@@ -173,13 +173,12 @@ def test_isolated_cli_keeps_tool_features_local(capsys) -> None:
     ]
 
 
-def test_adoption_import_runs_as_standalone_tooling() -> None:
-    """The one-time importer needs coverage without launching a node."""
+def test_claim_issuer_runs_as_standalone_tooling() -> None:
+    """The claim issuer needs coverage without launching a node."""
 
     manifest = rust_ci.load_lane_manifest()
-    for package in ("iroha_adoption_import", "iroha_claim_issuer"):
-        assert package in manifest.lanes["tooling"]
-        assert package not in manifest.package_binaries
+    assert "iroha_claim_issuer" in manifest.lanes["tooling"]
+    assert "iroha_claim_issuer" not in manifest.package_binaries
 
 
 @pytest.mark.parametrize("name", ["", "-option", "nested/path", "two words", "a;b", "bad\n"])
@@ -1414,20 +1413,16 @@ def test_gated_executable_owners_test_their_dev_tools_targets(workspace: bool) -
     """Test routes compile optional executables whose unit tests live in the binary."""
 
     build, test = rust_ci.commands_for_checks(
-        ("iroha_core", "iroha_native_source_delivery", "iroha_release_bundle", "iroha_torii",
-         "iroha_adoption_import"),
+        ("iroha_core", "iroha_native_source_delivery", "iroha_release_bundle", "iroha_torii"),
         ("build", "test"), workspace=workspace,
     )
     assert "--features" not in build
     assert test[test.index("--features") + 1] == (
         "iroha_torii/test-fixtures,iroha_release_bundle/dev-tools,"
-        "iroha_native_source_delivery/dev-tools,iroha_core/dev-tools,"
-        "iroha_adoption_import/adoption-tools"
+        "iroha_native_source_delivery/dev-tools,iroha_core/dev-tools"
     )
     only, = rust_ci.commands_for_checks(("iroha_release_bundle",), ("test",), workspace=workspace)
     assert only[only.index("--features") + 1] == "iroha_release_bundle/dev-tools"
-    adoption, = rust_ci.commands_for_checks(("iroha_adoption_import",), ("test",), workspace=workspace)
-    assert adoption[adoption.index("--features") + 1] == "iroha_adoption_import/adoption-tools"
 
 
 @pytest.mark.parametrize("inventory", ({}, {"iroha_data_model": ("mutation-testing",)},

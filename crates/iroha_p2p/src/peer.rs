@@ -8521,6 +8521,9 @@ pub mod message {
             conn_id: ConnectionId,
             /// Remote socket address reported by transport
             remote_addr: std::net::SocketAddr,
+            /// Ends the connection when its slot goes to another one. Dropping it lets the
+            /// connection stay.
+            evict: tokio::sync::oneshot::Sender<()>,
             /// Reply whether to accept (true) or drop (false)
             reply: tokio::sync::oneshot::Sender<bool>,
         },

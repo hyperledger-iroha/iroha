@@ -124,7 +124,7 @@ def test_cancel_asset_lock_instruction_builder_has_exact_two_argument_runtime_sh
 
 def test_cancel_asset_lock_and_wait_builds_compare_and_cancel_instruction() -> None:
     client = ToriiClient(
-        "http://torii.example",
+        "https://torii.example",
         session=NoRequestSession(),
         max_retries=0,
         local_signing_context=TRANSACTION_LOCAL_SIGNING_CONTEXT,
@@ -183,7 +183,7 @@ def test_cancel_asset_lock_and_wait_builds_compare_and_cancel_instruction() -> N
 
 def test_cancel_asset_lock_and_wait_requires_expected_remaining_amount() -> None:
     client = ToriiClient(
-        "http://torii.example",
+        "https://torii.example",
         session=NoRequestSession(),
         max_retries=0,
         local_signing_context=TRANSACTION_LOCAL_SIGNING_CONTEXT,
@@ -202,7 +202,7 @@ def test_cancel_asset_lock_and_wait_requires_expected_remaining_amount() -> None
 
 def test_cancel_asset_lock_and_wait_rejects_non_positive_remaining_amount() -> None:
     client = ToriiClient(
-        "http://torii.example",
+        "https://torii.example",
         session=NoRequestSession(),
         max_retries=0,
         local_signing_context=TRANSACTION_LOCAL_SIGNING_CONTEXT,

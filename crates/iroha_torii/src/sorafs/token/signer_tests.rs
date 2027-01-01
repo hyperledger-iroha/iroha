@@ -314,6 +314,18 @@ fn issuer_with_capacity(limit: u32, max_issuance_budgets: usize) -> StreamTokenI
     issuer.max_issuance_budgets = max_issuance_budgets;
     issuer
 }
+fn expire_issuance_budget(issuer: &StreamTokenIssuer, subject: StreamTokenQuotaSubject) {
+    let stale = Instant::now()
+        .checked_sub(ISSUANCE_QUOTA_WINDOW + Duration::from_secs(1))
+        .expect("stale instant");
+    let mut budgets = issuer.issuance_budgets.lock().expect("issuance budgets");
+    budgets
+        .entries
+        .get_mut(&subject)
+        .expect("charged subject")
+        .window_start = stale;
+    budgets.oldest_start = Some(stale);
+}
 fn quota_subject(label: &str) -> StreamTokenQuotaSubject {
     let seed = *blake3::hash(label.as_bytes()).as_bytes();
     let signing_key = SigningKey::from_bytes(&seed);
@@ -515,7 +527,7 @@ fn unavailable_completed_proof_source_prevents_provider_call() {
     assert_eq!(signer.calls.load(Ordering::SeqCst), 0);
     assert_eq!(signer.recover_calls.load(Ordering::SeqCst), 0);
     assert_eq!(signer.observer_calls.load(Ordering::SeqCst), 1);
-    assert!(issuer.issuance_budgets.lock().unwrap().is_empty());
+    assert!(issuer.issuance_budgets.lock().unwrap().entries.is_empty());
 }
 #[test]
 fn signer_rechecks_completed_proof_source_before_provider_io() {
@@ -1002,19 +1014,7 @@ fn authenticated_subject_quota_is_enforced() {
         err,
         StreamTokenIssuerError::IssuanceQuotaExceeded { .. }
     ));
-    if let Some(entry) = issuer
-        .issuance_budgets
-        .lock()
-        .expect("issuance budgets")
-        .get_mut(&subject)
-    {
-        if let Some(reset) =
-            Instant::now().checked_sub(ISSUANCE_QUOTA_WINDOW + Duration::from_secs(1))
-        {
-            entry.window_start = reset;
-        }
-        entry.used = 2;
-    }
+    expire_issuance_budget(&issuer, subject);
     let refreshed = issuer
         .issue_token(
             subject,
@@ -1115,16 +1115,7 @@ fn issuance_state_capacity_fails_closed_and_prunes_idle_subjects() {
         ),
         Err(StreamTokenIssuerError::IssuanceQuotaCapacityExceeded { capacity: 2 })
     ));
-    let stale = Instant::now()
-        .checked_sub(ISSUANCE_QUOTA_WINDOW + Duration::from_secs(1))
-        .expect("stale instant");
-    issuer
-        .issuance_budgets
-        .lock()
-        .expect("issuance budgets")
-        .get_mut(&quota_subject("credential-a"))
-        .expect("credential-a")
-        .window_start = stale;
+    expire_issuance_budget(&issuer, quota_subject("credential-a"));
     issuer
         .issue_token(
             quota_subject("credential-c"),
@@ -1135,6 +1126,38 @@ fn issuance_state_capacity_fails_closed_and_prunes_idle_subjects() {
             None,
         )
         .expect("stale client pruned before capacity check");
+}
+#[test]
+fn issuance_sweep_tracks_reordered_starts_and_retained_subjects() {
+    let issuer = issuer_with_capacity(2, 2);
+    let [a, b, c] = ["a", "b", "c"].map(quota_subject);
+    let start = Instant::now();
+    let reserve =
+        |subject, offset: Duration| issuer.reserve_issuance_budget(subject, start + offset, 2);
+    let delay = Duration::from_secs(10);
+    let before = ISSUANCE_QUOTA_WINDOW
+        .checked_sub(Duration::from_nanos(1))
+        .unwrap();
+
+    // The earlier timestamp reaches the lock second. Spending again must not move its start.
+    assert_eq!(reserve(a, delay).unwrap(), 1);
+    assert_eq!(reserve(b, Duration::ZERO).unwrap(), 1);
+    assert_eq!(reserve(b, delay).unwrap(), 0);
+    assert!(matches!(
+        reserve(b, before),
+        Err(StreamTokenIssuerError::IssuanceQuotaExceeded {
+            limit: 2,
+            retry_after_secs: 1
+        })
+    ));
+    assert!(matches!(
+        reserve(c, before),
+        Err(StreamTokenIssuerError::IssuanceQuotaCapacityExceeded { capacity: 2 })
+    ));
+    assert_eq!(reserve(c, ISSUANCE_QUOTA_WINDOW).unwrap(), 1);
+    assert!(issuer.issuance_budgets.lock().unwrap().get(&b).is_none());
+    assert_eq!(reserve(a, ISSUANCE_QUOTA_WINDOW).unwrap(), 0);
+    assert_eq!(reserve(b, ISSUANCE_QUOTA_WINDOW + delay).unwrap(), 1);
 }
 #[test]
 fn concurrent_issuance_never_exceeds_authenticated_subject_budget() {

@@ -94,8 +94,6 @@ use norito::streaming::{
     TelemetryNetworkStats, TelemetrySecurityStats,
 };
 #[cfg(feature = "telemetry")]
-use std::collections::btree_map::Entry as BTreeEntry;
-#[cfg(feature = "telemetry")]
 use std::sync::Mutex;
 #[cfg_attr(not(feature = "telemetry"), allow(unused_imports))]
 use std::time::Duration;
@@ -3939,26 +3937,44 @@ impl core::ops::Deref for StateTelemetry {
         self.metrics.as_ref()
     }
 }
+/// One reporting session's contribution to the active parity gauge.
+/// The session owns this guard, so retirement and shutdown both release it.
+#[cfg(feature = "telemetry")]
+pub(crate) struct StreamingFecParity {
+    metrics: Arc<Metrics>,
+    bucket: &'static str,
+}
+#[cfg(feature = "telemetry")]
+impl core::fmt::Debug for StreamingFecParity {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("StreamingFecParity")
+            .field(&self.bucket)
+            .finish()
+    }
+}
+#[cfg(feature = "telemetry")]
+impl Drop for StreamingFecParity {
+    fn drop(&mut self) {
+        self.metrics
+            .streaming_fec_parity_current
+            .with_label_values(&[self.bucket])
+            .dec();
+    }
+}
 /// Streaming telemetry helper capturing Norito streaming metrics.
 #[cfg(feature = "telemetry")]
 #[derive(Clone)]
 pub struct StreamingTelemetry {
     metrics: Arc<Metrics>,
     enabled: bool,
-    parity_buckets: Arc<Mutex<BTreeMap<PeerId, &'static str>>>,
     rekeys_total: Arc<AtomicU64>,
     gck_rotations_total: Arc<AtomicU64>,
 }
 #[cfg(feature = "telemetry")]
 impl core::fmt::Debug for StreamingTelemetry {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let parity_buckets_len = self
-            .parity_buckets
-            .try_lock()
-            .map_or(0, |guard| guard.len());
         f.debug_struct("StreamingTelemetry")
             .field("enabled", &self.enabled)
-            .field("parity_buckets_len", &parity_buckets_len)
             .field("rekeys_total", &self.rekeys_total.load(Ordering::Relaxed))
             .field(
                 "gck_rotations_total",
@@ -4001,7 +4017,6 @@ impl StreamingTelemetry {
         Self {
             metrics,
             enabled,
-            parity_buckets: Arc::new(Mutex::new(BTreeMap::new())),
             rekeys_total: Arc::new(AtomicU64::new(0)),
             gck_rotations_total: Arc::new(AtomicU64::new(0)),
         }
@@ -4188,8 +4203,8 @@ impl StreamingTelemetry {
     [inc_storage_budget_exceeded(component: &'static str) =>
         .storage_budget_exceeded_total.with_label_values(&[component]).inc();]
     }
-    /// Update the active parity bucket for the given peer.
-    pub fn record_fec_parity(&self, peer: &PeerId, parity: u8) {
+    /// Update the active parity bucket while the reporting session is locked.
+    pub(crate) fn record_fec_parity(&self, current: &mut Option<StreamingFecParity>, parity: u8) {
         if !self.is_enabled() {
             return;
         }
@@ -4201,33 +4216,19 @@ impl StreamingTelemetry {
             4 => "4",
             _ => "ge5",
         };
-        let mut guard = self
-            .parity_buckets
-            .lock()
-            .expect("streaming parity bucket map poisoned");
-        match guard.entry(peer.clone()) {
-            BTreeEntry::Occupied(mut entry) => {
-                let previous = *entry.get();
-                if previous != bucket {
-                    self.metrics
-                        .streaming_fec_parity_current
-                        .with_label_values(&[previous])
-                        .dec();
-                    self.metrics
-                        .streaming_fec_parity_current
-                        .with_label_values(&[bucket])
-                        .inc();
-                    entry.insert(bucket);
-                }
-            }
-            BTreeEntry::Vacant(entry) => {
-                self.metrics
-                    .streaming_fec_parity_current
-                    .with_label_values(&[bucket])
-                    .inc();
-                entry.insert(bucket);
-            }
+        if current.as_ref().is_some_and(|active| {
+            active.bucket == bucket && Arc::ptr_eq(&active.metrics, &self.metrics)
+        }) {
+            return;
         }
+        *current = Some(StreamingFecParity {
+            metrics: Arc::clone(&self.metrics),
+            bucket,
+        });
+        self.metrics
+            .streaming_fec_parity_current
+            .with_label_values(&[bucket])
+            .inc();
     }
     streaming_telemetry_enabled_metric_methods! {
     /// Increment the sent datagram counter by the provided delta.
@@ -5505,6 +5506,7 @@ struct Actor {
     #[cfg(test)]
     status_reads: Vec<usize>,
     last_online_peers: BTreeSet<PeerId>,
+    account_gauge_labels: Vec<String>,
     online_peers: watch::Receiver<OnlinePeers>,
     local_peer_id: PeerId,
     metrics: Arc<Metrics>,
@@ -5741,26 +5743,13 @@ impl Actor {
             // These metrics may briefly lead "latest block" when the world snapshot is ahead;
             // that observation window should remain very narrow.
             self.metrics.domains.set(world_view.domains().len() as u64);
-            // Domains are registered by users: export a bounded label set, and
-            // count each domain from the account-scope index instead of visiting
-            // its accounts.
-            for domain in world_view.domains_iter().take(ACCOUNTS_GAUGE_MAX_DOMAINS) {
-                match self
-                    .metrics
-                    .accounts
-                    .get_metric_with_label_values(&[domain.id().name().as_ref()])
-                {
-                    Err(err) => {
-                        #[cfg(debug_assertions)]
-                        panic!("BUG: Failed to compose domains: {err}");
-                        #[cfg(not(debug_assertions))]
-                        iroha_logger::error!(?err, "Failed to compose domains")
-                    }
-                    Ok(metrics) => {
-                        metrics.set(domain_account_count(world_view, domain.id()) as u64);
-                    }
-                }
-            }
+            refresh_account_gauges(
+                &self.metrics,
+                &mut self.account_gauge_labels,
+                world_view
+                    .domains_iter()
+                    .map(|domain| (domain.id(), domain_account_count(world_view, domain.id()))),
+            );
             // Runtime: export the fixed v1 ABI version used by this release.
             self.metrics
                 .runtime_abi_version
@@ -6067,6 +6056,31 @@ impl Actor {
 /// Domains are registered on chain, so an unbounded label set would grow the
 /// metrics registry, every scrape and every status sync with each new domain.
 const ACCOUNTS_GAUGE_MAX_DOMAINS: usize = 256;
+/// Export the first domains in storage order, qualified by their owning data space.
+/// Remove displaced labels before adding new ones so concurrent scrapes retain
+/// unchanged gauges and the registry stays bounded even across domain churn.
+fn refresh_account_gauges<'a>(
+    metrics: &Metrics,
+    previous: &mut Vec<String>,
+    counts: impl Iterator<Item = (&'a DomainId, usize)>,
+) {
+    let current: BTreeMap<_, _> = counts
+        .take(ACCOUNTS_GAUGE_MAX_DOMAINS)
+        .map(|(domain, count)| (domain.to_string(), count))
+        .collect();
+    for label in previous.drain(..) {
+        if !current.contains_key(&label) {
+            let _ = metrics.accounts.remove_label_values(&[&label]);
+        }
+    }
+    for (label, count) in current {
+        metrics
+            .accounts
+            .with_label_values(&[&label])
+            .set(count as u64);
+        previous.push(label);
+    }
+}
 /// Number of accounts bound to `domain` through its account-scope index.
 ///
 /// The index is maintained with every alias, label and account change, so its
@@ -6239,6 +6253,7 @@ pub fn start(
                     #[cfg(test)]
                     status_reads: Vec::new(),
                     last_online_peers: BTreeSet::new(),
+                    account_gauge_labels: Vec::new(),
                     last_reported_block,
                     online_peers,
                     local_peer_id,
@@ -8404,6 +8419,33 @@ mod tests {
     }
     #[test]
     #[cfg(feature = "telemetry")]
+    fn streaming_fec_parity_moves_one_session_between_buckets() {
+        let metrics = Arc::new(Metrics::default());
+        let count = |bucket: &str| {
+            metrics
+                .streaming_fec_parity_current
+                .with_label_values(&[bucket])
+                .get()
+        };
+        let mut session = None;
+        StreamingTelemetry::new(Arc::clone(&metrics), false).record_fec_parity(&mut session, 2);
+        assert!(session.is_none());
+        assert_eq!(count("2"), 0);
+
+        let telemetry = StreamingTelemetry::new(Arc::clone(&metrics), true);
+        telemetry.record_fec_parity(&mut session, 2);
+        telemetry.record_fec_parity(&mut session, 2);
+        assert_eq!(count("2"), 1);
+        telemetry.record_fec_parity(&mut session, 5);
+        telemetry.record_fec_parity(&mut session, u8::MAX);
+        assert_eq!(count("2"), 0);
+        assert_eq!(count("ge5"), 1);
+        assert!(format!("{session:?}").contains("ge5"));
+        drop(session);
+        assert_eq!(count("ge5"), 0);
+    }
+    #[test]
+    #[cfg(feature = "telemetry")]
     fn streaming_telemetry_records_metrics() {
         let metrics = Arc::new(Metrics::default());
         let telemetry = StreamingTelemetry::new(metrics.clone(), true);
@@ -9629,6 +9671,40 @@ mod tests {
             2_000,
             "uptime reuses the cached genesis creation time"
         );
+    }
+    #[test]
+    fn account_gauges_distinguish_same_named_domains_in_different_data_spaces() {
+        let metrics = Metrics::default();
+        let retail = DomainId::try_new("shop", "retail").unwrap();
+        let universal = DomainId::try_new("shop", "universal").unwrap();
+        refresh_account_gauges(
+            &metrics,
+            &mut Vec::new(),
+            [(&retail, 2), (&universal, 5)].into_iter(),
+        );
+        let text = metrics.try_to_string().expect("export account counts");
+        assert!(text.contains("accounts{domain=\"shop.retail\"} 2\n"));
+        assert!(text.contains("accounts{domain=\"shop.universal\"} 5\n"));
+    }
+    #[test]
+    fn account_gauge_limit_holds_across_domain_churn() {
+        let metrics = Metrics::default();
+        let domains: Vec<_> = (0..=ACCOUNTS_GAUGE_MAX_DOMAINS)
+            .map(|index| DomainId::try_new(format!("shop{index:03}"), "retail").unwrap())
+            .collect();
+        let mut previous = Vec::new();
+        for current in [&domains[1..], &domains[..], &domains[..0]] {
+            refresh_account_gauges(&metrics, &mut previous, current.iter().map(|id| (id, 1)));
+            let text = metrics.try_to_string().expect("export account counts");
+            let rows: BTreeSet<_> = text
+                .lines()
+                .filter(|line| line.starts_with("accounts{"))
+                .collect();
+            assert_eq!(rows.len(), current.len().min(ACCOUNTS_GAUGE_MAX_DOMAINS));
+            for id in current.iter().take(ACCOUNTS_GAUGE_MAX_DOMAINS) {
+                assert!(rows.contains(format!("accounts{{domain=\"{id}\"}} 1").as_str()));
+            }
+        }
     }
     #[test]
     fn domain_account_count_reads_the_account_scope_index() {

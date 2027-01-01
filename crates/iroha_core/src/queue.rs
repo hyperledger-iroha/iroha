@@ -13,12 +13,15 @@ pub(crate) use sumeragi_wake::SumeragiQueueRegistration;
 use sumeragi_wake::SumeragiQueueReservation;
 use sumeragi_wake::SumeragiQueueWake;
 mod forgery_ingress;
-pub use forgery_ingress::ForgeryIngressError;
+use forgery_ingress::SubmissionOrigin;
+pub use forgery_ingress::{ForgeryIngressError, SubmissionSource};
 mod ingress_admission;
+use ingress_admission::gossip_origin;
 pub use ingress_admission::{IngressAdmission, IngressAdmissionUnavailable};
+mod light_client_ingress;
+mod pairing_bucket;
 mod proof_ingress;
 use proof_ingress::ProofCharge;
-pub use proof_ingress::SubmissionOrigin;
 mod resident_owner;
 pub(crate) use resident_owner::QueuedTransaction;
 use resident_owner::{QueueResidentLedger, ResidentCounters, ResidentPartition};
@@ -144,8 +147,8 @@ use tokio::{
 pub(crate) mod policy_route;
 type EntrypointHash = HashOf<TransactionEntrypoint>;
 use crate::smartcontracts::isi::sccp::admission::{
-    SccpAdmissionKeysV1, SccpAdmissionRejectV1, SccpAdmissionStepV1, SccpExemptBlockBudgetV1,
-    SccpExemptClassV1, SccpPendingClaimErrorV1, SccpPendingIndexV1,
+    SccpAdmissionKeysV1, SccpExemptBlockBudgetV1, SccpExemptClassV1, SccpPendingClaimErrorV1,
+    SccpPendingIndexV1,
 };
 #[cfg(test)]
 fn queue_test_network_id() -> iroha_data_model::NetworkId {
@@ -498,6 +501,9 @@ pub struct Queue {
     sccp_proof_ingress: parking_lot::Mutex<proof_ingress::ProofIngress>,
     /// Node-local pacing of those checks (`[queue.sccp_proofs]`).
     sccp_proof_bounds: iroha_config::parameters::actual::QueueSccpProofs,
+    /// Light-client verification of keeper advances and self-claims that each source owes,
+    /// shared by every ingress handle.
+    light_client_ingress: parking_lot::Mutex<light_client_ingress::LightClientBucket>,
     /// Authoritative cached routing plan per entrypoint hash.
     routing_plans: DashMap<EntrypointHash, RoutingPlan>,
     /// Cached encoded length per queued transaction hash.
@@ -1319,7 +1325,7 @@ impl BackpressureHandle {
 pub enum Error {
     /// Local admission did not complete: {0}
     Deferred(crate::execution_attempt::ExecutionDeferred),
-    /// Native SCCP forgery ingress did not admit this attempt: {0}
+    /// Native SCCP evidence ingress did not admit this attempt: {0}
     SccpForgeryIngress(ForgeryIngressError),
     /// Queue is full
     Full,
@@ -1351,6 +1357,10 @@ pub enum Error {
     // execution relation")` after its binding checks. Honest proposers never carry it.
     /// No profile of this release admits proved IVM execution
     ProvedExecutionUnavailable,
+    // `Executable::Ivm` on a private root: consensus gives it no route, so it would hold its
+    // place in the queue until it expires, and no block would ever say why.
+    /// private roots require address-bound contract execution
+    AddressBoundExecutionRequired,
     /// Transaction routing could not be resolved: {reason}
     UnresolvedRoute {
         /// Deterministic route-resolution failure reason.
@@ -1561,6 +1571,15 @@ trait QueueAdmissionStateAccess {
     fn verification_gas(&mut self) -> ConfidentialGas;
     /// The committed block gas limit.
     fn block_gas_limit(&self) -> u64;
+    /// Whether the committed root executes contracts only through their exact address and
+    /// `transaction` carries code without one (`executor::root_scope`).
+    ///
+    /// # Errors
+    /// Returns the original local refusal when the committed root scope cannot be read.
+    fn requires_address_bound_execution(
+        &mut self,
+        transaction: &AcceptedTransaction<'_>,
+    ) -> Result<bool, crate::execution_attempt::ExecutionDeferred>;
     /// Whether a proposer of the committed chain can include `transaction` on its route
     /// (`sumeragi::payload::check_includable_transaction`).
     fn check_includable_transaction(
@@ -1633,7 +1652,7 @@ impl EagerAdmissionStateAccess<'_, '_> {
             local_manifest: None,
             next_block_height,
             ledger_time_ms,
-            proof_charge: ProofCharge::new(SubmissionOrigin::Unattributed),
+            proof_charge: ProofCharge::new(SubmissionOrigin::Remote),
         }
     }
     const fn with_origin(mut self, origin: SubmissionOrigin) -> Self {
@@ -1752,6 +1771,23 @@ impl QueueAdmissionStateAccess for EagerAdmissionStateAccess<'_, '_> {
     }
     fn block_gas_limit(&self) -> u64 {
         crate::state::gas_limit_from_parameters(self.view.world().parameters())
+    }
+    fn requires_address_bound_execution(
+        &mut self,
+        transaction: &AcceptedTransaction<'_>,
+    ) -> Result<bool, crate::execution_attempt::ExecutionDeferred> {
+        // Only code without an address asks for the scope. Every other input skips the read.
+        let Some(executable @ (Executable::Ivm(_) | Executable::IvmProved(_))) =
+            transaction.executable()
+        else {
+            return Ok(false);
+        };
+        Ok(
+            crate::sumeragi::lanes::routing::read_routing_root_scope(self.view.world())?
+                .is_some_and(|scope| {
+                    crate::executor::root_scope::requires_address_bound_execution(scope, executable)
+                }),
+        )
     }
     fn check_includable_transaction(
         &mut self,
@@ -1889,47 +1925,21 @@ impl QueueAdmissionStateAccess for EagerAdmissionStateAccess<'_, '_> {
                 .admit_forgery(self.view, transaction, self.proof_charge.origin())
                 .map(Some);
         }
-        let charge = &mut self.proof_charge;
-        let mut pending = None;
-        crate::smartcontracts::isi::sccp::admission::classify(
+        let mut ingress =
+            light_client_ingress::LightClientAdmission::new(queue, &mut self.proof_charge);
+        crate::smartcontracts::isi::sccp::admission::classify_from(
             self.view.world(),
             self.view,
             self.next_block_height,
             transaction,
-            &mut |step| match step {
-                // Enqueueing checks these limits again under its own lock. Here they spare
-                // the proof checks of another copy of a pending claim or advance, and the
-                // peer that passes it on is not charged for it.
-                SccpAdmissionStepV1::Keys(keys) => queue
-                    .pending_sccp_exempt
-                    .lock()
-                    .validate_claim(&transaction.hash_as_entrypoint(), keys)
-                    .map_err(|error| {
-                        let reject = SccpAdmissionRejectV1::new(error.to_string());
-                        pending = Some(error);
-                        reject
-                    }),
-                SccpAdmissionStepV1::Work(work) => {
-                    queue.charge_sccp_proof(charge, work, Instant::now())
-                }
-            },
+            &mut ingress,
         )
         .map_err(|reject| {
-            if let Some(error) = pending {
-                return Queue::sccp_pending_claim_error(error);
+            if let Some(refusal) = ingress.into_refusal() {
+                return refusal;
             }
             match reject.deferred {
-                Some(original) => {
-                    // A local shortage is no fault of the source, which will try again.
-                    queue.refund_sccp_proof(charge, Instant::now());
-                    Error::Deferred(original)
-                }
-                // As for a spent ballot verification rate: retry the same bytes later.
-                None if charge.is_refused() => {
-                    let origin = charge.origin();
-                    iroha_logger::debug!(?origin, %reject, "SCCP proof checks paced");
-                    Error::Full
-                }
+                Some(original) => Error::Deferred(original),
                 None => Error::NexusFeeAdmissionRejected {
                     code: FeeRejectionCode::OperationNotAllowed,
                     reason: reject.to_string(),
@@ -2439,7 +2449,7 @@ impl Queue {
                                 retired,
                                 reads: &mut reads,
                             },
-                            SubmissionOrigin::Unattributed,
+                            SubmissionOrigin::Remote,
                             TeuBacklogPublication::AfterAdmission,
                         )?;
                         accepted += 1;
@@ -3691,6 +3701,7 @@ impl Queue {
                 forgery_ingress: parking_lot::Mutex::new(None),
                 sccp_proof_ingress: parking_lot::Mutex::default(),
                 sccp_proof_bounds: sccp_proofs,
+                light_client_ingress: parking_lot::Mutex::default(),
                 txs_per_user: DashMap::new(),
                 routing_plans: DashMap::new(),
                 tx_encoded_len: DashMap::new(),
@@ -4974,13 +4985,14 @@ impl Queue {
     /// view, and it skips re-deriving a plan that this view's installed router derived.
     /// Every other routing and admission check runs exactly as in that sequence. The TEU
     /// backlog gauges are left to the caller's one [`Self::publish_teu_backlog_with_state`]
-    /// per gossip batch.
+    /// per gossip batch. The admission counts against `producer`, the authenticated peer that
+    /// produced the gossip, as in [`IngressAdmission::attribute_gossip_to`].
     pub(crate) fn admit_gossip_with_state(
         &self,
         tx: AcceptedTransaction<'static>,
         state: &State,
         advertised: &RoutingPlan,
-        origin: SubmissionOrigin,
+        producer: Option<&iroha_model_base::peer::PeerId>,
     ) -> GossipAdmission {
         let mut alignment = QueuePrivacyRetirements::default();
         let mut retired = QueuePrivacyRetirements::default();
@@ -5001,7 +5013,7 @@ impl Queue {
                             retired: &mut retired,
                             reads: &mut AdmissionReads::default(),
                         },
-                        origin,
+                        gossip_origin(view, producer),
                         TeuBacklogPublication::AfterBatch,
                     )))
                 })
@@ -5231,7 +5243,7 @@ impl Queue {
                 retired: &mut retired,
                 reads: &mut AdmissionReads::default(),
             },
-            SubmissionOrigin::Unattributed,
+            SubmissionOrigin::Remote,
             TeuBacklogPublication::AfterAdmission,
         )
     }
@@ -5389,7 +5401,8 @@ impl Queue {
         let notification =
             self.enqueue_prepared_admission(prepared, telemetry, &view.execution_budget())?;
         // A peer passes on the claims of everyone who submits to it. Each queued self-claim
-        // proves a different paid transfer, so it does not count against that peer. Anyone can
+        // proves a different paid transfer, so refund its per-source allowance. The shared
+        // verification budget still accounts for work actually done. Anyone can
         // sign another copy of one valid keeper advance, so an advance always counts.
         if self_claim && matches!(origin, SubmissionOrigin::Peer(_)) {
             self.refund_sccp_proof(&access.proof_charge, Instant::now());
@@ -5429,6 +5442,15 @@ impl Queue {
         }
         if let Err(err) = validate_current_admission_route(&routing_plan) {
             return Err(Self::refused(err, checked));
+        }
+        // Consensus gives raw IVM no route on a private root (`RoutingInputs::route`), so no
+        // proposer ever takes it. Its immutable genesis scope decides, so every node agrees.
+        match state_access.requires_address_bound_execution(checked.as_accepted()) {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(Self::refused(Error::AddressBoundExecutionRequired, checked));
+            }
+            Err(unread) => return Err(Self::refused(Error::Deferred(unread), checked)),
         }
         // A transaction larger than the selection budget of every proposer on its route would
         // only wait for its expiry. The bound comes from committed parameters and the committed
@@ -6159,33 +6181,16 @@ impl Queue {
             tx,
             state,
             None,
-            SubmissionOrigin::Unattributed,
+            SubmissionOrigin::Remote,
         )
-    }
-    /// Push a transaction that `origin` submitted, with its routing plan if it is resolved.
-    ///
-    /// Admission is identical to [`Self::push_with_lane_with_state`], which serves the
-    /// transactions this node's own runtimes build. The proof checks of a fee-exempt SCCP
-    /// transaction count against `origin` (`specs/sccp.md` §4.19).
-    ///
-    /// # Errors
-    /// See [`enum@Error`]
-    pub fn push_from(
-        &self,
-        origin: SubmissionOrigin,
-        tx: AcceptedTransaction<'static>,
-        state: &State,
-        routing_plan: Option<RoutingPlan>,
-    ) -> Result<RoutingDecision, Failure> {
-        self.push_with_lane_internal_with_state_and_routing(tx, state, routing_plan, origin)
     }
     /// Push a transaction that this node's own SCCP keeper built and signed.
     ///
-    /// Admission is identical to [`Self::push_with_lane_with_state`] with two exceptions
-    /// (`specs/sccp.md` §4.9 ingress and §4.19): forgery evidence skips the repeat cache and
-    /// the node-wide pairing bucket, which remote floods share, and proof checks are not
-    /// paced. Every other check and the full verification stay. Only the in-node keeper calls
-    /// this; Torii, P2P gossip and every other remote source use the throttled entrypoints.
+    /// Admission is identical to [`Self::push_with_lane_with_state`] with one exception
+    /// (`specs/sccp.md` §4.9 and §4.19 ingress): forgery evidence, advances and self-claims
+    /// skip the repeat cache and proof work limits that remote floods use up, but still
+    /// run every other check and the full verification. Only the in-node keeper calls this;
+    /// Torii, P2P gossip and every other remote source use the throttled entrypoints.
     ///
     /// # Errors
     /// See [`enum@Error`]
@@ -6215,8 +6220,24 @@ impl Queue {
             tx,
             state,
             Some(routing_plan),
-            SubmissionOrigin::Unattributed,
+            SubmissionOrigin::Remote,
         )
+    }
+    /// Push a transaction that `source` sent to Torii, with its routing plan if one is resolved.
+    ///
+    /// Admission is identical to [`Self::push_with_lane_with_state`], except that the light-client
+    /// work of a fee-exempt submission uses the allowance of `source`.
+    ///
+    /// # Errors
+    /// See [`enum@Error`]
+    pub fn push_submission_with_state(
+        &self,
+        tx: AcceptedTransaction<'static>,
+        state: &State,
+        routing_plan: Option<RoutingPlan>,
+        source: SubmissionSource,
+    ) -> Result<RoutingDecision, Failure> {
+        self.push_with_lane_internal_with_state_and_routing(tx, state, routing_plan, source.0)
     }
     /// Pushes an accepted transaction into the queue, routing it to the lane resolved from the
     /// supplied [`StateView`].
@@ -11146,6 +11167,7 @@ pub mod tests {
     include!("queue/current_admission_tests.rs");
     include!("queue/runtime_envelope_admission_tests.rs");
     include!("queue/proved_execution_admission_tests.rs");
+    include!("queue/raw_execution_admission_tests.rs");
     include!("queue/keepalive_tests.rs");
     include!("queue/domain_admission_tests.rs");
 

@@ -1377,6 +1377,14 @@ impl StateValueSchemaV1 {
                 element_len: usize,
             },
         }
+        // A single leaf fills the entire schema without traversal stacks.
+        if let [StateValueNodeV1::Leaf(_)] = self.nodes.as_slice() {
+            return Some(StateValueAnalysisV1 {
+                node_count: 1,
+                max_words: 1,
+                depth: 1,
+            });
+        }
         let mut pending = vec![Pending::Enter {
             nodes: &self.nodes,
             index: 0,
@@ -3643,6 +3651,25 @@ mod tests {
             decode_canonical_state_value_record_v1(&tailed),
             Err(NoritoError::LengthMismatch)
         ));
+    }
+    #[test]
+    fn single_leaf_analysis_requires_the_entire_schema() {
+        use StateValueNodeV1 as N;
+        for kind in (0..=u8::MAX).filter_map(StateValueKindV1::from_wire_tag) {
+            let mut schema = StateValueSchemaV1 {
+                nodes: vec![N::Leaf(kind)],
+            };
+            let analysis = schema.analyze().expect("single leaf");
+            assert_eq!(
+                (analysis.node_count, analysis.max_words, analysis.depth),
+                (1, 1, 1)
+            );
+            schema.nodes.push(N::Unit);
+            assert!(schema.analyze().is_none());
+        }
+        for nodes in [vec![], vec![N::Option], vec![N::Result]] {
+            assert!(StateValueSchemaV1 { nodes }.analyze().is_none());
+        }
     }
     #[test]
     fn malformed_schema_shape_is_rejected() {

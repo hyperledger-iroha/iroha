@@ -5711,11 +5711,10 @@ Replay checks use $e$ with a Norito length. At both arm64 \texttt{pow58}
 call sites, Lean checks all 130 words and 22 nested calls for any contents of the 512-byte stack region.
 
 \textbf{Checking the signature.}
-For an ordinary Ed25519 transfer, Lean follows the transaction pointer from entry.
-Given the fee, witness and parser replies, the key check compares all 32 witness
-bytes before returning the tagged key. The proof assumes correct encoding of
-nine modeled fields, copying and compression. The verifier preserves the result
-pointer in X27. Live payload, key and signature construction remain open.
+Given the layout, Lean checks that the \mbox{32-byte} key is nonzero and compares
+all 50 authority bytes. With access to both buffers, the mapped code copies up to
+128 pending bytes. The verifier preserves the result pointer in X27. Live inputs,
+fee validation, account calculation, key parsing, encoding and compression remain open.
 
 Lean relinks 5,822 verifier words using nine recovered addresses.
 For $B$ of order $\ell$, the model rejects $S\geq\ell$ and reduces the little-endian SHA-512 digest of
@@ -5749,7 +5748,7 @@ Lean checks the signer's opening grants.
 Both changes use the exact decimal from the signed payload. Columns 269--284 hold the old and new
 leaf digests at row 0 for the debit and row 32,768 for the credit.
 
-\texttt{RegisteredAuthority} binds the check to the signed entry. With the loaded AIR
+\texttt{RegisteredPending} binds the check to the signed entry. With the loaded AIR
 and $2^{40}$ queries, the chance of successful replay and acceptance without
 a matching witness is $<2^{-157}$ classically and $\le 2^{-114}$ for quantum queries.
 

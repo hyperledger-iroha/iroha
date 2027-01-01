@@ -56,7 +56,8 @@ assert not any(root.iterdir())
 (root / 'start.sh').write_text('#!/bin/sh\ntest -x "$IROHAD_BIN"\n')
 (root / 'stop.sh').write_text('#!/bin/sh\ntouch stopped\n')
 for index in range(4):
-    (root / f'peer{index}.toml').write_text('[queue]\ncapacity = 42\n')
+    pipeline = os.environ.get('STUB_PIPELINE', '') if index % 2 else ''
+    (root / f'peer{index}.toml').write_text(pipeline + '[queue]\ncapacity = 42\n')
 """,
             root / "curl": r"""#!/bin/sh
 for url in "$@"; do :; done
@@ -157,6 +158,27 @@ esac
         self.assertEqual((output / "peer0.toml").stat().st_mode & 0o777, 0o600)
         self.assertIn("capacity = 128", (output / "peer0.toml").read_text())
         self.assertFalse((output / "stopped").exists())
+
+    def test_ivm_cache_limit_written_to_every_final_peer_config(self):
+        existing = "[pipeline]\nivm_cache_max_bytes = 42\nivm_execution_max_bytes = 12345\n"
+        root, result = self._run_network("--no-build", "--ivm-cache-max-bytes", "268435456",
+                                         STUB_PIPELINE=existing)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for index in range(4):
+            text = (root / "network" / f"peer{index}.toml").read_text()
+            self.assertEqual(text.count("[pipeline]"), 1)
+            self.assertEqual(text.count("ivm_cache_max_bytes"), 1)
+            self.assertIn("ivm_cache_max_bytes = 268435456", text)
+            self.assertIn("capacity = 128", text)
+            if index % 2:
+                self.assertIn("ivm_execution_max_bytes = 12345", text)
+
+    def test_invalid_ivm_cache_limit_fails_before_generation(self):
+        for value in ("-1", "01", "4\n[other]"):
+            with self.subTest(value=value):
+                root, result = self._run_network("--no-build", "--ivm-cache-max-bytes", value)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((root / "network").exists())
 
     def test_optional_smoke_registers_transfers_and_reads_the_generated_accounts(self):
         root, result = self._run_network("--no-build", "--smoke-transfer")

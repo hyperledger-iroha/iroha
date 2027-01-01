@@ -988,8 +988,8 @@ const register = buildRegisterBondInstruction({ bondId: bond, terms });
 const claim = buildClaimBondCashflowInstruction({ bondId: bond, index: 0, holder });
 ```
 
-`ToriiClient.getBond(bondId)` (`GET /v1/bonds/{bond_id}`, null when not
-registered) returns the native `BondRecord` JSON: `{ id, vault, terms, state:
+`ToriiClient.getBond(bondId)` (`GET /v1/bonds/{bond_id}`, null when the reader
+sees no such bond) returns the native `BondRecord` JSON: `{ id, vault, terms, state:
 { lifecycle, outstanding_units, redeemed_units, retired_units, transfers_frozen,
 cashflows }
 }`, each cash flow carrying its effective `terms`, `status`, the `recording`
@@ -1001,6 +1001,11 @@ pages the holders of record (`GET /v1/bonds/{bond_id}/entitlements`, at most
 1000 rows): `{ id, bond, index, holder, units, amount, claimed, claimed_at_ms
 }`. `ToriiBrowserClient` has the same three methods; responses are size
 capped and shape checked.
+
+These reads show public data spaces. `canonicalRequestAuth` on either client, or
+the `canonicalAuth` option of the three `ToriiClient` methods, signs the read and
+adds the restricted data spaces that the account may read. A bond that the reader
+may not see is reported like one that is not registered.
 
 `reviewTransactionPayload` renders a `bond` row for every bond instruction.
 Registration rows list the terms and every scheduled cash flow. Pass
@@ -1893,6 +1898,7 @@ import {
   createConnectSessionPreview,
   registerConnectSession,
   resolveConnectLaunchUri,
+  resolveConnectQrUri,
   openConnectWebSocket,
 } from "@iroha/iroha-js/connect-browser";
 import { NetworkId } from "@iroha/iroha-js/browser";
@@ -1910,6 +1916,9 @@ const session = await registerConnectSession("https://taira.sora.org", preview, 
 const walletUri = resolveConnectLaunchUri("wallet", preview, session);
 // Launch IrohaConnect with the canonical one-time wallet URI from Torii.
 window.location.href = walletUri;
+// For a wallet on another device, draw this shorter link as a QR code instead. It leaves out `app_pk`,
+// which the wallet takes from the Open frame and checks against `sid`.
+const qrUri = resolveConnectQrUri(session);
 
 const socket = openConnectWebSocket(
   "https://taira.sora.org",
@@ -2189,6 +2198,10 @@ Subscription plans are stored on asset definitions and billed by triggers. Use
 `bill_for.period = "previous_period"` to charge in arrears (for example, bill
 on the first for last month's usage); fixed-price plans typically bill the next
 period in advance.
+
+`subscriptionPlans`, `subscriptions` and `getSubscription` read public data spaces. A
+`canonicalAuth` option, or `canonicalRequestAuth` on the client, signs the read and adds the
+restricted data spaces that the account may read.
 
 The methods that create, change, charge or record usage for a subscription do not
 submit anything. Each one returns an unsigned draft, and the ledger changes only
@@ -3232,12 +3245,11 @@ const request = await buildCanonicalJsonRequest({
 const response = await fetch(`${toriiBaseUrl}/v1/aliases/resolve`, request);
 ```
 
-`buildCanonicalJsonRequest` sends the signing key as padded standard base64 in
-`X-Iroha-Public-Key`. With `privateKey` it derives the Ed25519 key locally.
-The header leaves the signed message unchanged. Browser deployments must
-allow `X-Iroha-Public-Key` in CORS preflights. When calling the lower-level
-`buildCanonicalRequestHeaders` directly, set `includePublicKeyHeader: true`
-for Torii single-key requests.
+`buildCanonicalJsonRequest` and the lower-level `buildCanonicalRequestHeaders`
+send the signing key as padded standard base64 in `X-Iroha-Public-Key`. With
+`privateKey` they derive the Ed25519 key locally. The header leaves the signed
+message unchanged. Browser deployments must allow `X-Iroha-Public-Key` in CORS
+preflights.
 
 Canonical methods are non-empty ASCII HTTP tokens and signed paths use the
 exact root-relative ASCII wire spelling. The public header builders and the
@@ -4348,7 +4360,9 @@ nullable.
 If you already have a message identifier, call
 `waitForIsoMessageStatus(messageId, waitOptions)` directly or use
 `getIsoMessageStatus(id, { signal })` for a single fetch. Both reject a response
-for another message. The SDK rejects duplicate JSON fields and contradictory
+for another message. Message identifiers are unique per sender: when several
+participants sent you the same one, name the sender with
+`getIsoMessageStatus(id, { sender })` or `waitForIsoMessageStatus(id, { sender })`. The SDK rejects duplicate JSON fields and contradictory
 status and pacs.002 code pairs before notifying observers. Once a submission
 or poll reports a `payload_hash`, every subsequent status must carry that
 same hash. The SDK copies a delegated status as soon as the reader returns

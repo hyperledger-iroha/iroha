@@ -13,6 +13,9 @@ use std::{
     ptr::NonNull,
 };
 
+/// Bound scratch and the amount of destination memory initialized ahead of a read.
+const STREAM_CHUNK_BYTES: usize = 8192;
+
 /// A stream owns its layout code. No thread-local guard may survive a read.
 pub(crate) fn open<C: NoritoSchema, R: Read>(
     mut reader: R,
@@ -298,24 +301,75 @@ impl<R: Read> DigestingReader<R> {
         Ok(count)
     }
 
-    pub(crate) fn read_map_field(&mut self, flags: u8, buffer: &mut Vec<u8>) -> Result<(), Error> {
+    fn read_element_len(&mut self, flags: u8) -> Result<usize, Error> {
+        let compact = super::compact_len_enabled_for_flags(flags);
+        let raw = self.read_prefix(compact).map_err(map_unexpected_eof)?;
+        // Compact prefixes historically convert before checking the field limit.
+        let len = if compact {
+            let len = super::len_u64_to_usize(raw)?;
+            super::enforce_decode_field_length(raw)?;
+            len
+        } else {
+            super::enforce_decode_field_length(raw)?;
+            super::len_u64_to_usize(raw)?
+        };
+        if len > self.available() {
+            return Err(Error::LengthMismatch);
+        }
+        Ok(len)
+    }
+
+    fn read_map_field_len(&mut self, flags: u8) -> Result<usize, Error> {
         let raw = self.read_prefix(super::compact_len_enabled_for_flags(flags))?;
         super::enforce_decode_field_length(raw)?;
         let length = super::payload_len_to_usize(raw)?;
         if length > self.available() {
             return Err(Error::LengthMismatch);
         }
+        Ok(length)
+    }
+
+    pub(crate) fn read_map_field(&mut self, flags: u8, buffer: &mut Vec<u8>) -> Result<(), Error> {
+        let length = self.read_map_field_len(flags)?;
+        if length == buffer.len() {
+            return self.read_exact(buffer);
+        }
         if length > buffer.capacity() {
-            let additional = length - buffer.len();
-            super::reserve_decode_allocation(additional)?;
-            buffer
-                .try_reserve(additional)
-                .map_err(|_| Error::AllocationFailed {
-                    bytes: super::limit_to_u64(length),
-                })?;
+            // Grow geometrically for increasing fields, but never reserve spare
+            // capacity beyond what a later field in this frame could use.
+            let field_limit = super::budget_scope::tightest_limits().field_bytes;
+            let future =
+                (self.available() - length).min(usize::try_from(field_limit).unwrap_or(usize::MAX));
+            let growth = buffer.capacity().saturating_mul(2).min(future);
+            // Charge the entire new backing before allocation, including spare bytes.
+            *buffer = super::try_decode_exact_vec(length.max(growth))?;
         }
         buffer.resize(length, 0);
         self.read_exact(buffer)
+    }
+
+    // Keep the drain buffer off the stack of callers that consumed every field.
+    #[inline(never)]
+    fn drain_fields(
+        &mut self,
+        count: usize,
+        mut read_len: impl FnMut(&mut Self) -> Result<usize, Error>,
+    ) -> Result<(), Error> {
+        let mut buffer = [0; STREAM_CHUNK_BYTES];
+        for _ in 0..count {
+            let mut left = read_len(self)?;
+            while left != 0 {
+                let n = left.min(buffer.len());
+                self.read_exact(&mut buffer[..n])?;
+                left -= n;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn drain_map_entries(&mut self, flags: u8, count: usize) -> Result<(), Error> {
+        let fields = count.checked_mul(2).ok_or(Error::LengthMismatch)?;
+        self.drain_fields(fields, |reader| reader.read_map_field_len(flags))
     }
 
     pub(crate) fn verify(&mut self) -> Result<(), Error> {
@@ -395,27 +449,10 @@ impl<R: Read> SequenceStream<R> {
         self.remaining
     }
 
-    fn read_body<T>(&mut self, decode: bool) -> Result<&[u8], Error> {
-        let compact = super::compact_len_enabled_for_flags(self.flags);
-        let raw = self
-            .reader
-            .read_prefix(compact)
-            .map_err(map_unexpected_eof)?;
-        // Compact prefixes historically convert before checking the field limit.
-        let len = if compact {
-            let len = super::len_u64_to_usize(raw)?;
-            super::enforce_decode_field_length(raw)?;
-            len
-        } else {
-            super::enforce_decode_field_length(raw)?;
-            super::len_u64_to_usize(raw)?
-        };
-        if len > self.reader.available() {
-            return Err(Error::LengthMismatch);
-        }
-        // A decoder must have depth available before growing scratch. Finishing
-        // an iterator only drains framing and never enters an element.
-        let _depth = decode.then(super::DecodeDepthGuard::enter).transpose()?;
+    fn read_body<T>(&mut self) -> Result<&[u8], Error> {
+        let len = self.reader.read_element_len(self.flags)?;
+        // Require depth before growing scratch for a value we will decode.
+        let _depth = super::DecodeDepthGuard::enter()?;
         let bytes =
             self.scratch
                 .read_exact(&mut self.reader, len, archived_payload_align::<T>())?;
@@ -436,7 +473,7 @@ impl<R: Read> SequenceStream<R> {
             self.remaining -= 1;
             return T::__norito_scalar(&byte);
         }
-        decode_canonical_value(self.read_body::<T>(true)?)
+        decode_canonical_value(self.read_body::<T>()?)
     }
 
     /// Avoid a reader call and CRC update per byte for bulk consumption. Lazy
@@ -446,7 +483,7 @@ impl<R: Read> SequenceStream<R> {
         mut acc: A,
         mut visit: impl FnMut(A, &[u8]) -> Result<A, Error>,
     ) -> Result<A, Error> {
-        let mut buffer = [0; 8192];
+        let mut buffer = [0; STREAM_CHUNK_BYTES];
         while self.remaining != 0 {
             let count = self.remaining.min(buffer.len());
             self.reader.read_exact(&mut buffer[..count])?;
@@ -473,7 +510,7 @@ impl<R: Read> SequenceStream<R> {
             })?;
         } else {
             while self.remaining != 0 {
-                let bytes = self.read_body::<T>(true)?;
+                let bytes = self.read_body::<T>()?;
                 let value = decode_canonical_value(bytes)?;
                 // A user fold runs in the element's context outside its panic guard.
                 let _depth = super::DecodeDepthGuard::enter()?;
@@ -485,13 +522,27 @@ impl<R: Read> SequenceStream<R> {
         Ok(acc)
     }
 
-    pub(crate) fn finish<T>(&mut self) -> Result<(), Error> {
+    fn collect<T, C>(self) -> Result<C, Error>
+    where
+        T: for<'de> DeserializePayload<'de> + SerializePayload,
+        C: DecodeCollection<T>,
+    {
+        let out = C::reserve_output(self.remaining)?;
+        self.fold(out, |mut out, item| {
+            out.push_decoded(item)?;
+            Ok(out)
+        })
+    }
+
+    pub(crate) fn finish(&mut self) -> Result<(), Error> {
         let _layout = DecodeFlagsGuard::enter(self.flags);
-        if self.raw {
-            self.drain_raw((), |(), _| Ok(()))?;
-        } else {
-            while self.remaining != 0 {
-                self.read_body::<T>(false)?;
+        if self.remaining != 0 {
+            if self.raw {
+                self.drain_raw((), |(), _| Ok(()))?;
+            } else {
+                self.reader
+                    .drain_fields(self.remaining, |reader| reader.read_element_len(self.flags))?;
+                self.remaining = 0;
             }
         }
         self.reader.verify_frame()
@@ -528,10 +579,28 @@ where
     T: for<'de> DeserializePayload<'de> + SerializePayload,
     C: DecodeCollection<T> + NoritoSchema,
 {
-    let stream = SequenceStream::open::<C, T>(reader, false)?;
-    let out = C::reserve_output(stream.remaining)?;
-    stream.fold(out, |mut out, item| {
-        out.push_decoded(item)?;
-        Ok(out)
-    })
+    SequenceStream::open::<C, T>(reader, false)?.collect::<T, C>()
+}
+
+pub(crate) fn collect_vec<R, T>(reader: R) -> Result<Vec<T>, Error>
+where
+    R: Read,
+    T: for<'de> DeserializePayload<'de> + SerializePayload + NoritoSchema,
+{
+    let mut stream = SequenceStream::vector::<T>(reader, false)?;
+    if !stream.raw || T::__norito_from_byte_elements(Vec::new()).is_err() {
+        return stream.collect::<T, _>();
+    }
+    // The count is the byte extent. Read directly into the admitted output,
+    // initializing only one chunk ahead even for a truncated large frame.
+    let mut bytes = super::try_decode_exact_vec(stream.remaining)?;
+    let _layout = DecodeFlagsGuard::enter(stream.flags);
+    while bytes.len() < stream.remaining {
+        let start = bytes.len();
+        let chunk = (stream.remaining - start).min(STREAM_CHUNK_BYTES);
+        bytes.resize(start + chunk, 0);
+        stream.reader.read_exact(&mut bytes[start..])?;
+    }
+    stream.reader.verify_frame()?;
+    T::__norito_from_byte_elements(bytes).map_err(|_| Error::LengthMismatch)
 }

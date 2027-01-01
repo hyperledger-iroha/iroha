@@ -3071,45 +3071,65 @@ then proves the corresponding buffer offsets before and after a functional
 update to the raw digest slot. The archive's `RegisteredStream.observed`
 uses the same ledger record and AIR witness columns for both postings.
 
-[AuthorityNative.admission](tools/FastpqAuthorityAdmission.lean) follows the
-ordinary single-key Ed25519 branch from the dispatcher at `0x105bc6fc0`.
+[CarriedNative.admission](tools/FastpqCarriedAdmission.lean) follows the
+ordinary Ed25519 branch from the dispatcher at `0x105bc6fc0`.
 [Route.entered](tools/FastpqAuthorityRoute.lean) reads the transaction
-pointer at candidate offset 56. Only the transaction-owned successor
-at `0x105bc3b3c` continues into this proof. The prepared call, whole-envelope
-receipt and equation receipt need separate verification.
+pointer at candidate offset 56. Only the transaction-owned successor at
+`0x105bc3b3c` continues into this proof. The prepared singleton, block
+batch and two receipt routes require separate verification. The TON
+adapter prepares another transcript.
 
-[Run](tools/FastpqAuthorityRun.lean) quantifies over three upstream
-[replies](tools/FastpqAuthorityReplies.lean). The fee check must return
-success. Witness binding must supply the single-key descriptor and the
-submitted 32 bytes. The parser must preserve the borrowed memory, saved
-words and live registers. It can return arbitrary status and key bytes.
-[Outcome](tools/FastpqAuthorityOutcome.lean) separates status and format
-errors from the comparison. At a valid return with suitable mapped
-storage, the resolved platform comparison returns zero exactly when the
-33 bytes are the zero tag followed by the witness. The return stores the
-descriptor at SP+160 and restores X21 to the transaction pointer.
-[Slot.placed](tools/FastpqAuthoritySlot.lean) follows the rebased helper
-and lazy record 157 under the specified resolver. The constructed
-[dispatcher input](tools/FastpqAuthorityRouteFresh.lean) and
-[successful responses](tools/FastpqAuthoritySuccess.lean) establish that
-the modeled path is possible.
+[Layout](tools/FastpqCarriedLayout.lean) specifies the authority and
+witness fields in the borrowed transaction. The key occupies the last
+32 bytes of the submitted envelope. The 64 signature bytes have offsets
+`14+2i`. [Fresh.fresh](tools/FastpqCarriedFresh.lean) constructs a
+direct-dispatch state in a modeled image. Production of that state by
+the Rust decoder and caller is open.
 
+[Run](tools/FastpqCarriedRun.lean) needs a successful fee reply preserving
+the transaction and key. [Validator.executed](tools/FastpqCarriedValidator.lean)
+follows the jump table and checks length 32 and at least one nonzero
+byte. [binding](tools/FastpqCarriedBinding.lean) supplies the borrowed
+key to the account calculation and handles an arbitrary reply preserving
+the specified registers and bytes. A clear low tag bit and equality of
+all 50 authority bytes select the descriptor write. It returns the
+original key pointer, the signature reference at transaction offset 456
+and a null bundle. [possible](tools/FastpqCarriedSuccess.lean) constructs
+a consistent success and separate refusals for odd tags or different
+account bytes. Error handling after those branches remains open.
+
+[Outcome](tools/FastpqAuthorityOutcome.lean) checks the compact parser
+reply. Given a valid format and suitable mapping, the comparison succeeds
+exactly when the 33 bytes equal the zero tag followed by the witness.
+The modeled return restores X21 to the transaction pointer.
 [PayloadNative.linked](tools/FastpqPayloadLinked.lean) continues at
-`0x105bc3d20`. Its writer, two 208-byte transfers and finalizer use
-120 selected instructions. [Encoded](tools/FastpqPayloadEncoder.lean),
-[Middle.Reply](tools/FastpqPayloadMiddleMemory.lean) with lower-memory
-preservation, and [Compressed](tools/FastpqPayloadCompression.lean)
-describe the other three open calls. The digest is derived for every
-write list. The acceptance conclusion requires the submitted payload.
-The archive's `RegisteredAuthority.observed` relates these results to
-the same request, statement, postings and supplied AIR columns.
+`0x105bc3d20`. Its writer, two 208-byte transfers and finalizer use 120
+selected instructions. The binary comparison also includes an alternate
+load at `0x105bc3dbc` and 64 constant bytes.
 
-Live admission must still supply the transaction corresponding to the
-ledger record, its signature descriptor at byte 456 and backing bytes,
-and the authority-bound witness. The proof leaves the six callees,
-allocation and lifetime, exact serializer writes, general compilation,
-loading and runtime behavior, and production witness generation open.
-The TON adapter uses a separate transcript.
+[PendingCopy.admission](tools/FastpqPendingAdmission.lean) carries the
+same transaction into the writer. [copied](tools/FastpqPendingWriter.lean)
+derives the bound of 128 pending bytes from the represented writer
+state. [Route.site](tools/FastpqPendingSite.lean) follows the branch
+island and stub to the resolved copy slot. [Call.execute](tools/FastpqPendingCall.lean)
+runs the mapped instructions with permission to read the source and
+write the destination. It uses the scalar proof below 64 bytes and
+[Wide.executed](tools/FastpqPendingWide.lean) for 64 through 128 bytes.
+[Reply.returned](tools/FastpqPendingReply.lean) proves the caller's copy
+and lower-memory conditions. The finalizer resumes on that return.
+The code map and byte store are separate. Live resolution, permissions,
+allocation, concurrency and faults still need proofs.
+
+[Encoded](tools/FastpqPayloadEncoder.lean) and
+[Compressed](tools/FastpqPayloadCompression.lean) describe the two
+remaining writer calls. The digest follows from the write list. The
+acceptance conclusion requires the submitted payload.
+
+The archive's `RegisteredPending.observed` uses the same request, ledger
+record, statement, postings and supplied AIR columns. Live input production,
+fee validation, account calculation, compact parsing, serialization,
+compression, compilation, linking, loading, runtime semantics and production
+witness generation still require proofs.
 
 [DeployWire.layout](tools/FastpqDeployWireBytes.lean) locates the
 64 individually framed signature bytes, the compact payload and

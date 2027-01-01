@@ -844,6 +844,15 @@ a native lane identifier. Execution source identity and output custody retain th
 and incarnation. Neither a catalog-order choice nor a sibling lane in the same data space
 substitutes for the selected application profile.
 
+A private root executes contracts only through their exact address. Raw `Ivm` and `IvmProved`
+name none, so `route` gives them no lane there and no proposer takes them. Queue admission
+refuses raw `Ivm` from the same committed root scope with
+`PRTRY:ADDRESS_BOUND_EXECUTION_REQUIRED`, at submission and for gossip, before it takes a queue
+place or a fee reservation. `IvmProved` is refused earlier on every root. A block that still
+carries such code commits
+`NotPermitted("private roots require address-bound contract execution")`. A root scope that
+could not be read defers the input and is no refusal.
+
 A Global root that activates the `deployment_route_policy_v1` Parameter definition
 installs the all-zero disabled value. A subsequent authorized parameter change can
 bind one nonzero data space ID, restricted physical lane and SNS ownership generation.

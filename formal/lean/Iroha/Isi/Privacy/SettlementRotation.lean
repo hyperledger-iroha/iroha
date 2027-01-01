@@ -86,7 +86,12 @@ theorem rotate_revision {c a e g w w'} (h : (rotate c a e g).run w = .ok ((),w')
 
 isi "iroha.private_settlement.rotate_pool_policy.v1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/private_settlement.rs::impl Execute for RotatePrivateSettlementPoolPolicyV1", "crates/iroha_data_model/src/isi/private_settlement.rs::impl RotatePrivateSettlementPoolPolicyV1", "crates/iroha_core/src/state.rs::pub(crate) fn rotate_private_settlement_pool_policy_v1(", "crates/iroha_core/src/private_settlement/global_state.rs::pub(crate) fn pool_output_lock_range_v1(", "crates/iroha_core/src/state.rs::fn ensure_private_settlement_admitted_v1(", "crates/iroha_core/src/state.rs::fn ensure_private_settlement_route_active_v1(", "crates/iroha_core/src/private_settlement/global_state.rs::pub fn plan_private_settlement_pool_rotation_v1(", "crates/iroha_data_model/src/nexus/private_settlement/context/governance.rs::pub fn validate_public_lineage(", "crates/iroha_core/src/private_settlement/state.rs::impl PrivateSettlementPoolStateExtV1 for PrivateSettlementPoolStateV1", "crates/iroha_core/src/private_settlement/state.rs::impl PrivateSettlementPoolGovernanceExtV1 for PrivateSettlementPoolGovernanceProjectionV1",
-    "crates/iroha_core/src/private_swap/planner.rs::pub(crate) fn priced_completion_on_note_pool_at_v1<"]
+    "crates/iroha_core/src/private_swap/planner.rs::pub(crate) fn priced_completion_on_note_pool_at_v1<",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {"]
   model := rotate
   characterization := [rotate_ok]
   effects := [rotate_effects]

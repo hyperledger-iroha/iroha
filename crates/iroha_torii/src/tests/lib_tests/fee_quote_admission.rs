@@ -97,53 +97,40 @@ fn fee_quote_hold_publication(
 }
 
 #[tokio::test(start_paused = true)]
-async fn fee_quote_admission_does_not_poll_unowned_bodies_and_refunds_on_cancellation() {
+async fn fee_quote_admission_charges_arrived_bytes_and_refunds_on_cancellation() {
+    use futures::StreamExt as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tower::ServiceExt as _;
-    let mut app = mk_app_state_for_tests();
-    Arc::get_mut(&mut app).unwrap().query_queue_timeout = Duration::from_millis(100);
+    let app = mk_app_state_for_tests();
     let router = fee_quote_admission_router(app.clone());
-    let before = app.app_routed_read_body_inflight.available_bytes();
-    let waiters_before = app.app_routed_read_waiters.available_permits();
-    let occupied = app
-        .app_routed_read_body_inflight
-        .try_acquire_parts([before])
-        .unwrap();
-    let polls = Arc::new(AtomicUsize::new(0));
-    let counted = polls.clone();
-    let body = Body::from_stream(futures::stream::poll_fn(move |_| {
-        counted.fetch_add(1, Ordering::SeqCst);
-        std::task::Poll::<Option<Result<Bytes, std::io::Error>>>::Pending
-    }));
+    let routed_before = app.app_routed_read_body_inflight.available_bytes();
+    let before = app.unverified_body_memory.available_bytes();
+    let limit = app.transaction_max_content_len;
+    // The client announces the largest legal quote, sends 100 bytes and stalls.
+    let body = Body::from_stream(
+        futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from(vec![b' '; 100]))])
+            .chain(futures::stream::pending()),
+    );
     let request = Request::builder()
         .method(Method::POST)
         .uri("/v1/fees/quote")
-        .header(axum::http::header::CONTENT_LENGTH, "100")
+        .header(axum::http::header::CONTENT_LENGTH, limit)
         .body(body)
         .unwrap();
     let mut waiting = Box::pin(router.clone().oneshot(request));
     assert!(futures::poll!(waiting.as_mut()).is_pending());
-    assert_eq!(
-        polls.load(Ordering::SeqCst),
-        0,
-        "body stays unread until its own memory is admitted"
-    );
-    drop(occupied);
-    assert!(futures::poll!(waiting.as_mut()).is_pending());
-    assert!(polls.load(Ordering::SeqCst) > 0);
+    assert_eq!(app.unverified_body_memory.available_bytes(), before - 100);
+    assert_eq!(app.unverified_body_shares.held(""), 100);
     assert_eq!(
         app.app_routed_read_body_inflight.available_bytes(),
-        before - 100
+        routed_before,
+        "a quote owns nothing that routed reads and signed queries need"
     );
     drop(waiting);
-    assert_eq!(app.app_routed_read_body_inflight.available_bytes(), before);
-    assert_eq!(
-        app.app_routed_read_waiters.available_permits(),
-        waiters_before
-    );
+    assert_eq!(app.unverified_body_memory.available_bytes(), before);
+    assert_eq!(app.unverified_body_shares.held(""), 0);
 
-    // Oversized declared input is rejected before the stream is polled, rather than
-    // bypassing the real byte budget while waiting behind other fee quotes.
+    // Oversized declared input is rejected before the stream is polled.
     let polls = Arc::new(AtomicUsize::new(0));
     let counted = polls.clone();
     let body = Body::from_stream(futures::stream::poll_fn(move |_| {
@@ -153,13 +140,73 @@ async fn fee_quote_admission_does_not_poll_unowned_bodies_and_refunds_on_cancell
     let request = Request::builder()
         .method(Method::POST)
         .uri("/v1/fees/quote")
-        .header(axum::http::header::CONTENT_LENGTH, before + 1)
+        .header(axum::http::header::CONTENT_LENGTH, limit + 1)
         .body(body)
         .unwrap();
     let response = router.oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(polls.load(Ordering::SeqCst), 0);
-    assert_eq!(app.app_routed_read_body_inflight.available_bytes(), before);
+    assert_eq!(app.unverified_body_memory.available_bytes(), before);
+}
+
+#[tokio::test]
+async fn fee_quote_uploads_of_one_address_block_neither_reads_nor_other_callers() {
+    use futures::StreamExt as _;
+    use tower::ServiceExt as _;
+    let _guard = app_auth_test_guard(crate::app_auth::CanonicalRequestAuthConfig::default());
+    let key = checked_torii_test_ed25519_keypair(0xc3, "fee quote share signer");
+    let account = AccountId::new(key.public_key().clone());
+    let mut app = mk_app_state_for_tests_with_world(world_with_account(&account));
+    let (headers, body, _) = fee_quote_admission_request(&app, &key, false);
+    Arc::get_mut(&mut app)
+        .expect("unshared app")
+        .unverified_body_shares = shares::Shares::new(body.len() as u64);
+    // Routed reads and signed queries hold their whole pool, which quotes do not need.
+    let routed = app.app_routed_read_body_inflight.available_bytes();
+    let _occupied = app
+        .app_routed_read_body_inflight
+        .try_acquire_parts([routed])
+        .unwrap();
+    let router = fee_quote_admission_router(app.clone());
+    let from = |address: &'static str, sent: Body| {
+        let mut request = fee_quote_http_request(&headers, &body);
+        request.headers_mut().insert(
+            limits::REMOTE_ADDR_HEADER,
+            HeaderValue::from_static(address),
+        );
+        *request.body_mut() = sent;
+        request
+    };
+    // One address sends its whole share, never finishes, and gets no more.
+    let stalled = Body::from_stream(
+        futures::stream::iter([Ok::<_, std::io::Error>(body.clone())])
+            .chain(futures::stream::pending()),
+    );
+    let mut upload = Box::pin(router.clone().oneshot(from("192.0.2.1", stalled)));
+    assert!(futures::poll!(upload.as_mut()).is_pending());
+    assert_eq!(
+        app.unverified_body_shares.held("192.0.2.1"),
+        body.len() as u64
+    );
+    let refused = router
+        .clone()
+        .oneshot(from("192.0.2.1", Body::from(body.clone())))
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        refused.headers().get("x-iroha-reject-code"),
+        Some(&HeaderValue::from_static("request_body_capacity"))
+    );
+    // A quote as large as the whole share is served to another address.
+    let served = router
+        .oneshot(from("192.0.2.2", Body::from(body.clone())))
+        .await
+        .unwrap();
+    assert_eq!(served.status(), StatusCode::OK);
+    drop(upload);
+    assert_eq!(app.unverified_body_shares.held("192.0.2.1"), 0);
+    assert_eq!(app.unverified_body_shares.held("192.0.2.2"), 0);
 }
 
 #[tokio::test]
@@ -187,7 +234,7 @@ async fn fee_quote_admission_serves_100_signed_callers_after_pool_and_publicatio
     state.query_fanout_working_set_bytes = 192_000_000;
     state.query_queue_timeout = Duration::from_secs(30);
     let before = app.query_fanout_inflight.available_bytes();
-    let body_before = app.app_routed_read_body_inflight.available_bytes();
+    let body_before = app.unverified_body_memory.available_bytes();
     let waiters_before = app.app_routed_read_waiters.available_permits();
     let occupied = app
         .query_fanout_inflight
@@ -223,7 +270,7 @@ async fn fee_quote_admission_serves_100_signed_callers_after_pool_and_publicatio
         waiters_before - 100
     );
     assert_eq!(
-        body_before - app.app_routed_read_body_inflight.available_bytes(),
+        body_before - app.unverified_body_memory.available_bytes(),
         requests
             .iter()
             .map(|(_, body, _)| body.len() as u64)
@@ -277,10 +324,7 @@ async fn fee_quote_admission_serves_100_signed_callers_after_pool_and_publicatio
         "the cohort must finish once its owners are released"
     );
     assert_eq!(app.query_fanout_inflight.available_bytes(), before);
-    assert_eq!(
-        app.app_routed_read_body_inflight.available_bytes(),
-        body_before
-    );
+    assert_eq!(app.unverified_body_memory.available_bytes(), body_before);
     assert_eq!(
         app.app_routed_read_waiters.available_permits(),
         waiters_before
@@ -308,23 +352,25 @@ async fn fee_quote_admission_keeps_one_deadline_and_preserves_nonce_after_timeou
     Arc::get_mut(&mut app).unwrap().query_queue_timeout = Duration::from_millis(100);
     let (headers, body, _) = fee_quote_admission_request(&app, &key, false);
     let before = app.query_fanout_inflight.available_bytes();
-    let body_before = app.app_routed_read_body_inflight.available_bytes();
+    let body_before = app.unverified_body_memory.available_bytes();
     let waiters_before = app.app_routed_read_waiters.available_permits();
-    let body_occupied = app
-        .app_routed_read_body_inflight
-        .try_acquire_parts([body_before])
-        .unwrap();
+    let (send_body, arriving) = tokio::sync::oneshot::channel::<Bytes>();
     let occupied = app
         .query_fanout_inflight
         .try_acquire_parts([before])
         .unwrap();
     let (release, holder) = fee_quote_hold_publication(app.state.clone());
     let router = fee_quote_admission_router(app.clone());
-    let mut waiting = Box::pin(router.oneshot(fee_quote_http_request(&headers, &body)));
+    // The upload, the execution queue and the publication wait share one deadline.
+    let mut request = fee_quote_http_request(&headers, &body);
+    *request.body_mut() = Body::from_stream(futures::stream::once(async move {
+        Ok::<_, std::io::Error>(arriving.await.expect("the client sends its body"))
+    }));
+    let mut waiting = Box::pin(router.oneshot(request));
     let started = tokio::time::Instant::now();
     assert!(futures::poll!(waiting.as_mut()).is_pending());
     tokio::time::advance(Duration::from_millis(30)).await;
-    drop(body_occupied);
+    send_body.send(body.clone()).expect("the body is awaited");
     assert!(futures::poll!(waiting.as_mut()).is_pending());
     tokio::time::advance(Duration::from_millis(30)).await;
     drop(occupied);
@@ -341,10 +387,7 @@ async fn fee_quote_admission_keeps_one_deadline_and_preserves_nonce_after_timeou
         StatusCode::TOO_MANY_REQUESTS
     );
     assert_eq!(app.query_fanout_inflight.available_bytes(), before);
-    assert_eq!(
-        app.app_routed_read_body_inflight.available_bytes(),
-        body_before
-    );
+    assert_eq!(app.unverified_body_memory.available_bytes(), body_before);
     assert_eq!(
         app.app_routed_read_waiters.available_permits(),
         waiters_before

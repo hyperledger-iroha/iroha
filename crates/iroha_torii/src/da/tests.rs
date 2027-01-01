@@ -115,8 +115,7 @@ async fn da_ingest_compute_jobs_respect_configured_parallelism() {
         let peak = Arc::clone(&peak);
         let started_tx = started_tx.clone();
         tasks.push(tokio::spawn(run_da_ingest_compute_job(
-            limiter,
-            &ALICE_ID,
+            Arc::new(limiter.enter(&ALICE_ID).unwrap()),
             Standing::Known,
             move || {
                 let active_now = active.fetch_add(1, Ordering::SeqCst) + 1;
@@ -140,8 +139,7 @@ async fn da_ingest_compute_jobs_respect_configured_parallelism() {
     // One more request keeps its place. The next one finds the queue full.
     let queued_jobs = Arc::clone(&peak);
     let queued = tokio::spawn(run_da_ingest_compute_job(
-        limiter.clone(),
-        &ALICE_ID,
+        Arc::new(limiter.enter(&ALICE_ID).unwrap()),
         Standing::Known,
         move || Ok::<_, (StatusCode, String)>(queued_jobs.load(Ordering::SeqCst)),
     ));
@@ -156,10 +154,14 @@ async fn da_ingest_compute_jobs_respect_configured_parallelism() {
     let rejected_job_ran_in_worker = Arc::clone(&rejected_job_ran);
     let err = tokio::time::timeout(
         crate::test_utils::HANG_LIMIT,
-        run_da_ingest_compute_job(limiter.clone(), &ALICE_ID, Standing::Known, move || {
-            rejected_job_ran_in_worker.store(true, Ordering::SeqCst);
-            Ok::<_, (StatusCode, String)>(())
-        }),
+        run_da_ingest_compute_job(
+            Arc::new(limiter.enter(&BOB_ID).unwrap()),
+            Standing::Known,
+            move || {
+                rejected_job_ran_in_worker.store(true, Ordering::SeqCst);
+                Ok::<_, (StatusCode, String)>(())
+            },
+        ),
     )
     .await
     .expect("saturated compute admission must return promptly")
@@ -185,12 +187,11 @@ async fn da_ingest_compute_jobs_respect_configured_parallelism() {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_da_ingest_keeps_compute_permit_until_physical_worker_exits() {
-    let limiter = DaWorkLimit::new(1, 1);
+    let limiter = DaWorkLimit::new(1, 0);
     let (started_tx, started_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     let task = tokio::spawn(run_da_ingest_compute_job(
-        limiter.clone(),
-        &ALICE_ID,
+        Arc::new(limiter.enter(&ALICE_ID).unwrap()),
         Standing::Known,
         move || {
             started_tx.send(()).expect("report started compute job");
@@ -211,15 +212,56 @@ async fn cancelled_da_ingest_keeps_compute_permit_until_physical_worker_exits() 
         0,
         "request cancellation must not release capacity while physical work continues"
     );
+    assert_eq!(
+        limiter.enter(&ALICE_ID).err().unwrap().0,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the cancelled request still counts against its producer"
+    );
     release_tx.send(()).expect("release physical compute job");
-    let permit = tokio::time::timeout(
-        crate::test_utils::HANG_LIMIT,
-        limiter.acquire(&BOB_ID, Standing::Known),
+    tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
+        while limiter.free() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("physical worker should release capacity");
+    drop(
+        limiter
+            .enter(&ALICE_ID)
+            .expect("the producer may start again"),
+    );
+}
+#[tokio::test]
+async fn restored_payload_and_producer_share_last_through_a_panicking_job() {
+    let limiter = DaWorkLimit::new(1, 0);
+    let restores = DaWorkLimit::new(1, 0);
+    let mut place = limiter.enter(&ALICE_ID).unwrap();
+    place.restored_payload = Some(restores.acquire(&ALICE_ID, Standing::Known).await.unwrap());
+    let place = Arc::new(place);
+    let error = run_da_ingest_compute_job(
+        Arc::clone(&place),
+        Standing::Known,
+        || -> Result<(), (StatusCode, String)> { panic!("intentional DA worker panic") },
     )
     .await
-    .expect("physical worker should release capacity")
-    .expect("compute limiter should remain open");
-    drop(permit);
+    .unwrap_err();
+    assert_eq!(error.0, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(limiter.free(), 1);
+    assert_eq!(restores.free(), 0);
+    assert_eq!(
+        limiter.enter(&ALICE_ID).err().unwrap().0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        run_da_ingest_compute_job(place, Standing::Begun, || Ok(7)).await,
+        Ok(7)
+    );
+    assert_eq!(restores.free(), 1);
+    drop(
+        limiter
+            .enter(&ALICE_ID)
+            .expect("the producer may start again"),
+    );
 }
 /// Start one request of `account`. Its task sends `label` when its turn comes, and then ends
 /// the turn.
@@ -749,6 +791,57 @@ fn check_source_expiry(class: BlobClass) {
             }
         );
     }
+}
+
+#[test]
+fn ordinary_producer_shares_survive_retries_and_release_on_expiry() {
+    use crate::da::source;
+    let temp = tempdir().unwrap();
+    let spool = temp.path().canonicalize().unwrap();
+    let context = sample_manifest_context_for(BlobClass::NexusLaneSidecar);
+    let canonical = normalize_payload(&context.request).unwrap();
+    let store = build_chunk_store(&context.request, canonical.as_slice());
+    let retain = |owner: &AccountId, ticket: u8, budget| {
+        let mut request = context.request.clone();
+        request.owner = owner.clone();
+        let mut manifest = context.artifacts.manifest.clone();
+        manifest.issued_at_unix = 10;
+        manifest.retention_policy.hot_retention_secs = 10;
+        manifest.retention_policy.cold_retention_secs = 10;
+        manifest.storage_ticket = StorageTicketId::new([ticket; 32]);
+        source::retain(
+            &spool,
+            &request,
+            &store,
+            canonical.as_slice(),
+            (&manifest, &[ticket; 32]),
+            (10, 0, source_budget(budget)),
+            || Ok(()),
+        )
+        .map(drop)
+    };
+    retain(&ALICE_ID, 1, u64::MAX).unwrap();
+    let (charge, _) = source::usage(&spool).unwrap();
+    let budget = charge * 3;
+    retain(&ALICE_ID, 1, budget).expect("an identical retry adds no charge");
+    assert_eq!(
+        retain(&BOB_ID, 1, budget).unwrap_err().0,
+        StatusCode::CONFLICT
+    );
+    let (status, message) = retain(&ALICE_ID, 2, 8 * charge / 3 - 1).unwrap_err();
+    assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+    assert!(message.contains("producer holds its share"), "{message}");
+    retain(&ALICE_ID, 2, (8 * charge).div_ceil(3)).unwrap();
+    retain(&BOB_ID, 3, 4 * charge).expect("another producer has room");
+    assert_eq!(source::usage(&spool).unwrap(), (3 * charge, 0));
+    assert_eq!(source::retire_expired(&spool, 20, 64).unwrap(), (3, 0));
+    assert_eq!(source::usage(&spool).unwrap(), (0, 0));
+    assert_eq!(
+        fs::read_dir(spool.join("source-quota/producers"))
+            .unwrap()
+            .count(),
+        0
+    );
 }
 
 #[test]
@@ -1625,6 +1718,15 @@ fn manifest_response_rejects_corrupt_pdp_commitment_sidecar() {
     .expect_err("corrupt PDP commitment should fail manifest response");
     let response = axum::response::IntoResponse::into_response(err);
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
+#[test]
+fn da_manifest_response_reports_a_ticket_without_a_manifest() {
+    let dir = tempdir().expect("dir");
+    let ticket = StorageTicketId::new([0x5A; 32]);
+    let error = da_manifest_response(dir.path(), &ticket, ResponseFormat::Json)
+        .expect_err("an unknown ticket has no manifest");
+    let response = axum::response::IntoResponse::into_response(error);
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 #[test]
 fn manifest_response_rejects_pdp_commitment_manifest_digest_mismatch() {

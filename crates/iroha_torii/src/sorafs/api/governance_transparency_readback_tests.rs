@@ -460,6 +460,26 @@ async fn governance_dag_indexes_reject_unknown_host_path_fields() {
     assert!(!String::from_utf8_lossy(&body_bytes).contains(FORBIDDEN_PATH));
 }
 #[test]
+fn governance_publication_state_is_parsed_once_per_generation() {
+    let (app, _temp, _digest, _car_archive_digest) = sorafs_app_state_with_governance_car_queue();
+    let snapshot = app
+        .sorafs_node
+        .governance_dag_publication_snapshot()
+        .expect("read typed publication fixture")
+        .expect("published publication fixture");
+    let cache = GovernancePublicationStateCache::new(None);
+    let first = retained_governance_publication_state(&cache, &snapshot)
+        .expect("parse the publication state");
+    let second = retained_governance_publication_state(&cache, &snapshot)
+        .expect("reuse the publication state");
+    assert!(Arc::ptr_eq(&first.publish_index, &second.publish_index));
+    assert!(Arc::ptr_eq(&first.car_queue, &second.car_queue));
+    assert_eq!(
+        first.metadata.source_generation,
+        snapshot.store_identity().0
+    );
+}
+#[test]
 fn governance_dag_pending_car_segment_cannot_hide_an_artifact_path() {
     let (app, _temp, _digest, car_archive_digest) = sorafs_app_state_with_governance_car_queue();
     let mut queue = read_publication_section_fixture(&app, "car_queue");

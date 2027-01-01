@@ -146,7 +146,7 @@ use norito::json::{self, Map, Value};
 use sorafs_car::FileEntry;
 use sorafs_car::verifier::CarVerifier;
 use sorafs_car::{
-    CarBuildPlan, CarChunk, CarStreamingWriter, ChunkFetchSpec, ChunkStoreError, FilePlan,
+    CarBuildPlan, CarChunk, CarStreamingWriter, ChunkStoreError, FilePlan,
     por_json::sample_to_map,
     proof_stream::{ProofStreamItem, ProofStreamSequenceVerifier, ProofStreamVerificationContext},
 };
@@ -190,17 +190,18 @@ use sorafs_node::reputation::runtime::{
     ReputationCommittedReadViewV1,
 };
 use sorafs_node::{
-    GovernanceDagServiceError, MODERATION_READ_VIEW_MAX_RECORDS_V1,
-    ModerationAuthenticatedScreeningAdmissionError, ModerationAuthenticatedScreeningEvidenceV1,
-    ModerationAuthenticatedScreeningOutcomeV1, ModerationAuthenticatedScreeningRequestV1,
-    ModerationCorpusRegistryRecord, ModerationModelRegistryError, ModerationModelRegistryReadView,
-    ModerationQuarantineObjectError, ModerationQuarantineObjectInput,
-    ModerationQuarantineObjectPayload, ModerationQuarantineObjectRecord,
-    ModerationQuarantineReadView, ModerationQuarantineRecord, ModerationQuarantineReleaseInput,
-    ModerationQuarantineReviewInput, ModerationQuarantineState, ModerationReproRegistryRecord,
-    ModerationScreeningAuthenticationError, ModerationScreeningError, ModerationScreeningReadView,
-    ModerationScreeningRecord, NodeStorageError, PrivacyAggregateScheduleOutcome,
-    PrivacyAggregateSourceEvent, PrivacyAggregateSourceMetric,
+    GovernanceDagPublicationSnapshotV1, GovernanceDagServiceError,
+    MODERATION_READ_VIEW_MAX_RECORDS_V1, ModerationAuthenticatedScreeningAdmissionError,
+    ModerationAuthenticatedScreeningEvidenceV1, ModerationAuthenticatedScreeningOutcomeV1,
+    ModerationAuthenticatedScreeningRequestV1, ModerationCorpusRegistryRecord,
+    ModerationModelRegistryError, ModerationModelRegistryReadView, ModerationQuarantineObjectError,
+    ModerationQuarantineObjectInput, ModerationQuarantineObjectPayload,
+    ModerationQuarantineObjectRecord, ModerationQuarantineReadView, ModerationQuarantineRecord,
+    ModerationQuarantineReleaseInput, ModerationQuarantineReviewInput, ModerationQuarantineState,
+    ModerationReproRegistryRecord, ModerationScreeningAuthenticationError,
+    ModerationScreeningError, ModerationScreeningReadView, ModerationScreeningRecord,
+    NodeStorageError, PrivacyAggregateScheduleOutcome, PrivacyAggregateSourceEvent,
+    PrivacyAggregateSourceMetric,
     store::{StorageError as StorageBackendError, StoredFileRecord, StoredManifest},
 };
 use std::{
@@ -213,7 +214,7 @@ use std::{
     path::{Component, Path as StdPath, PathBuf},
     str::FromStr,
     sync::{
-        Arc, LazyLock,
+        Arc, LazyLock, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -3804,38 +3805,50 @@ fn provider_list_unix_now() -> u64 {
 /// List the cached provider adverts that are current at `unix_now()`.
 ///
 /// While the cache's last prune still covers the committed tip and the current
-/// second, a request shares the cache with other readers and repeats no admission
-/// read. Any other request prunes first, under the exclusive lock, so a provider
-/// revoked in a committed block is gone from the first listing after that block.
+/// second, a request repeats no admission read. Any other request prunes first, so a
+/// provider revoked in a committed block is gone from the first listing after that block.
+///
+/// Anyone may ask for this list, and range serving needs the cache on every request. The
+/// admission reads of a prune therefore run without the cache lock, for one request at a
+/// time, and the exclusive lock is held only to drop the refused adverts.
 async fn provider_list_response(
     state: &SharedAppState,
     cache: &RwLock<ProviderAdvertCache>,
     limit: usize,
     unix_now: impl Fn() -> u64 + Send,
 ) -> Response {
-    {
+    let turn = {
         let shared = cache.read().await;
         if shared.prune_is_current(unix_now()) {
             return provider_list_json(&shared, limit);
         }
-    }
-    let mut exclusive = cache.write().await;
-    // Read the clock again: this request may have waited here behind the prune of
-    // another one, which then already covers it.
-    let now = unix_now();
-    if !exclusive.prune_is_current(now) {
-        let Ok(pruned) = exclusive.prune_stale(now) else {
-            return json_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "provider admission unavailable",
-            );
-        };
-        if pruned > 0 {
-            warn!(removed = pruned, "pruned stale SoraFS provider adverts");
+        shared.prune_turn()
+    };
+    let _turn = turn.lock().await;
+    let review = {
+        let shared = cache.read().await;
+        // Read the clock again: this request may have waited here behind the prune of
+        // another one, which then already covers it.
+        let now = unix_now();
+        if shared.prune_is_current(now) {
+            return provider_list_json(&shared, limit);
         }
-        record_range_capability_metrics(&exclusive, &state.telemetry);
+        shared.advert_review(now)
+    };
+    let Ok(reviewed) = review.run() else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "provider admission unavailable",
+        );
+    };
+    let mut exclusive = cache.write().await;
+    let pruned = exclusive.apply_review(reviewed);
+    let shared = exclusive.downgrade();
+    if pruned > 0 {
+        warn!(removed = pruned, "pruned stale SoraFS provider adverts");
     }
-    provider_list_json(&exclusive, limit)
+    record_range_capability_metrics(&shared, &state.telemetry);
+    provider_list_json(&shared, limit)
 }
 fn provider_list_json(cache: &ProviderAdvertCache, limit: usize) -> Response {
     let total_count = cache.len();
@@ -4094,7 +4107,7 @@ fn governance_dag_publish_index_response(
         &[limit_component.as_str()],
     );
     let (index, indexed_entry_count, truncated_entries) =
-        match limit_governance_publish_index_entries(index, limit) {
+        match limit_governance_publish_index_entries(Value::clone(&index), limit) {
             Ok(value) => value,
             Err(response) => return response,
         };
@@ -5574,7 +5587,7 @@ fn governance_car_queue_response(state: &SharedAppState, headers: &HeaderMap) ->
         "pending_count".into(),
         queue.get("pending_count").cloned().unwrap_or(Value::Null),
     );
-    response.insert("queue".into(), queue);
+    response.insert("queue".into(), Value::clone(&queue));
     governance_dag_json_response(Value::Object(response), &etag)
 }
 pub(crate) async fn handle_get_sorafs_governance_dag_car_queue_digest(
@@ -6271,10 +6284,39 @@ fn validate_governance_dag_mirror_index(index: &Value) -> Result<(), Response> {
     }
     Ok(())
 }
+#[derive(Clone)]
 struct LoadedGovernancePublicationState {
-    publish_index: Value,
-    car_queue: Value,
-    metadata: GovernanceDagSourceMetadata,
+    publish_index: Arc<Value>,
+    car_queue: Arc<Value>,
+    metadata: Arc<GovernanceDagSourceMetadata>,
+}
+/// One parsed publication state under the store identity of its bytes.
+type GovernancePublicationStateCache =
+    Mutex<Option<((u64, [u8; 32]), LoadedGovernancePublicationState)>>;
+/// The newest publication state read. The open transparency routes use it on every request and
+/// it grows with each publication, so a generation is parsed and validated once.
+static GOVERNANCE_PUBLICATION_STATE: GovernancePublicationStateCache = Mutex::new(None);
+fn retained_governance_publication_state(
+    cache: &GovernancePublicationStateCache,
+    snapshot: &GovernanceDagPublicationSnapshotV1,
+) -> Result<LoadedGovernancePublicationState, Response> {
+    let identity = snapshot.store_identity();
+    let mut retained = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((held, loaded)) = retained.as_ref()
+        && *held == identity
+    {
+        return Ok(loaded.clone());
+    }
+    *retained = None;
+    let metadata = GovernanceDagSourceMetadata::new(
+        GOVERNANCE_DAG_PUBLICATION_SOURCE_V1,
+        identity,
+        snapshot.canonical_bytes(),
+        None,
+    );
+    let loaded = parse_governance_publication_state(snapshot.canonical_bytes(), metadata)?;
+    *retained = Some((identity, loaded.clone()));
+    Ok(loaded)
 }
 fn load_governance_publication_state(
     state: &SharedAppState,
@@ -6296,13 +6338,7 @@ fn load_governance_publication_state(
                 "governance publication state was not found",
             )
         })?;
-    let metadata = GovernanceDagSourceMetadata::new(
-        GOVERNANCE_DAG_PUBLICATION_SOURCE_V1,
-        snapshot.store_identity(),
-        snapshot.canonical_bytes(),
-        None,
-    );
-    parse_governance_publication_state(snapshot.canonical_bytes(), metadata)
+    retained_governance_publication_state(&GOVERNANCE_PUBLICATION_STATE, &snapshot)
 }
 fn parse_governance_publication_state(
     canonical_bytes: &[u8],
@@ -6399,14 +6435,14 @@ fn parse_governance_publication_state(
         )
     })?;
     Ok(LoadedGovernancePublicationState {
-        publish_index,
-        car_queue,
-        metadata,
+        publish_index: Arc::new(publish_index),
+        car_queue: Arc::new(car_queue),
+        metadata: Arc::new(metadata),
     })
 }
 fn load_governance_dag_publish_index(
     state: &SharedAppState,
-) -> Result<(Value, GovernanceDagSourceMetadata), Response> {
+) -> Result<(Arc<Value>, Arc<GovernanceDagSourceMetadata>), Response> {
     let loaded = load_governance_publication_state(state)?;
     Ok((loaded.publish_index, loaded.metadata))
 }
@@ -6815,7 +6851,7 @@ fn validate_governance_dag_publish_index(index: &Value) -> Result<(), Response> 
 }
 fn load_governance_dag_car_queue(
     state: &SharedAppState,
-) -> Result<(Value, GovernanceDagSourceMetadata), Response> {
+) -> Result<(Arc<Value>, Arc<GovernanceDagSourceMetadata>), Response> {
     let loaded = load_governance_publication_state(state)?;
     Ok((loaded.car_queue, loaded.metadata))
 }
@@ -15806,7 +15842,6 @@ async fn submit_sorafs_appeal_finance_delivery(
     } else {
         let response = crate::execute_torii_transaction_via_proxy(
             state,
-            iroha_core::queue::SubmissionOrigin::Unattributed,
             accepted,
             routing_plan,
             true,
@@ -16695,7 +16730,6 @@ async fn submit_sorafs_proof_outcome_delivery(
     } else {
         let response = crate::execute_torii_transaction_via_proxy(
             state,
-            iroha_core::queue::SubmissionOrigin::Unattributed,
             accepted,
             routing_plan,
             true,
@@ -18487,7 +18521,6 @@ async fn submit_sorafs_repair_transaction(
     } else {
         let response = crate::execute_torii_transaction_via_proxy(
             state,
-            iroha_core::queue::SubmissionOrigin::Unattributed,
             accepted,
             routing_plan,
             true,
@@ -24567,24 +24600,11 @@ pub(crate) async fn handle_get_sorafs_storage_plan(
     }
     match sorafs_heavy_blocking_task(&state, "SoraFS plan read", move || {
         let manifest_v1 = stored.load_manifest().map_err(storage_backend_error)?;
-        let chunk_profile = match chunk_profile_for_manifest(&manifest_v1) {
-            Ok(profile) => profile,
-            Err(err) => return Err(err.into_response()),
-        };
-        let plan = stored
-            .try_to_car_plan(chunk_profile)
-            .map_err(storage_backend_error)?;
-        let specs = plan.try_chunk_fetch_specs().map_err(|err| {
-            error!(
-                ?err,
-                manifest = manifest_id_hex,
-                "failed to derive bounded chunk fetch plan"
-            );
-            json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "failed to derive bounded chunk plan",
-            )
-        })?;
+        if let Err(err) = chunk_profile_for_manifest(&manifest_v1) {
+            return Err(err.into_response());
+        }
+        // Admission and restart recovery validated the whole layout. Rebuilding and validating a
+        // CAR plan here would make this open route pay for every chunk and file on each page.
         let file_count = stored.files().len();
         let offset = query
             .offset
@@ -24598,19 +24618,17 @@ pub(crate) async fn handle_get_sorafs_storage_plan(
             .map(file_listing_entry_json)
             .collect::<Vec<_>>();
         let returned_file_count = files.len();
-        let chunk_count = specs.len();
+        let chunk_count = stored.chunk_count();
         let chunk_offset = offset.min(chunk_count);
-        let chunk_digests = specs
-            .iter()
-            .skip(chunk_offset)
+        let page = (chunk_offset..chunk_count)
             .take(limit)
-            .map(|spec| Value::String(hex::encode(spec.digest)))
+            .filter_map(|index| stored.chunk(index).map(|chunk| (index, chunk)));
+        let chunk_digests = page
+            .clone()
+            .map(|(_, chunk)| Value::String(hex::encode(chunk.digest)))
             .collect::<Vec<_>>();
-        let chunks = specs
-            .iter()
-            .skip(chunk_offset)
-            .take(limit)
-            .map(chunk_fetch_spec_json)
+        let chunks = page
+            .map(|(index, chunk)| stored_chunk_json(index, chunk))
             .collect::<Vec<_>>();
         let mut plan_map = Map::new();
         plan_map.insert("chunk_count".into(), Value::from(chunk_count as u64));
@@ -24624,10 +24642,13 @@ pub(crate) async fn handle_get_sorafs_storage_plan(
             "truncated_chunks".into(),
             Value::from(chunk_offset.saturating_add(chunks.len()) < chunk_count),
         );
-        plan_map.insert("content_length".into(), Value::from(plan.content_length));
+        plan_map.insert(
+            "content_length".into(),
+            Value::from(stored.content_length()),
+        );
         plan_map.insert(
             "payload_digest_blake3".into(),
-            Value::String(hex::encode(plan.payload_digest.as_bytes())),
+            Value::String(hex::encode(stored.payload_digest())),
         );
         plan_map.insert(
             "chunk_profile_handle".into(),
@@ -27514,7 +27535,7 @@ pub(crate) async fn handle_get_sorafs_storage_car_range(
     }
     if state.sorafs_gateway_config.enforce_capabilities {
         if let Some(provider) = provider_id.as_ref() {
-            match state.provider_supports_chunk_range(provider) {
+            match state.provider_supports_chunk_range(provider).await {
                 Some(true) => {}
                 Some(false) => {
                     drop(stream_token_guard);
@@ -28021,7 +28042,7 @@ pub(crate) async fn handle_get_sorafs_storage_chunk(
     }
     if state.sorafs_gateway_config.enforce_capabilities {
         if let Some(provider) = provider_id.as_ref() {
-            match state.provider_supports_chunk_range(provider) {
+            match state.provider_supports_chunk_range(provider).await {
                 Some(true) => {}
                 Some(false) => {
                     drop(stream_token_guard);
@@ -30501,14 +30522,14 @@ fn storage_stored_file_dto(file: &StoredFileRecord) -> StorageStoredFileDto {
         chunk_count: file.chunk_count as u64,
     }
 }
-fn chunk_fetch_spec_json(spec: &ChunkFetchSpec) -> Value {
+fn stored_chunk_json(index: usize, chunk: &sorafs_node::store::ChunkFileRecord) -> Value {
     let mut obj = Map::new();
-    obj.insert("chunk_index".into(), Value::from(spec.chunk_index as u64));
-    obj.insert("offset".into(), Value::from(spec.offset));
-    obj.insert("length".into(), Value::from(u64::from(spec.length)));
+    obj.insert("chunk_index".into(), Value::from(index as u64));
+    obj.insert("offset".into(), Value::from(chunk.offset));
+    obj.insert("length".into(), Value::from(u64::from(chunk.length)));
     obj.insert(
         "digest_blake3".into(),
-        Value::from(hex::encode(spec.digest)),
+        Value::from(hex::encode(chunk.digest)),
     );
     Value::Object(obj)
 }
@@ -40069,7 +40090,7 @@ mod advert_tests {
         // neither wait for the exclusive lock nor read any admission again.
         let reader = cache.read().await;
         let second = tokio::time::timeout(
-            Duration::from_secs(5),
+            crate::test_utils::HANG_LIMIT,
             provider_list_response(&app, &cache, 1, || now),
         )
         .await
@@ -40082,6 +40103,76 @@ mod advert_tests {
         let later = provider_list_response(&app, &cache, 1, || now + 1).await;
         assert_eq!(later.status(), StatusCode::OK);
         assert!(ADMISSION_LOOKUPS.get() > pruned);
+    }
+    #[tokio::test]
+    async fn a_listing_that_waits_to_prune_holds_no_cache_lock() {
+        let fixture = make_signed_advert();
+        let now = fixture.issued_at() + 1;
+        let (app, _storage) = app_state_with_seeded_cache(&fixture);
+        let cache = app.sorafs_cache.clone().expect("cache enabled");
+        let turn = cache.read().await.prune_turn();
+        let reviewing = turn.lock().await;
+        let listing = provider_list_response(&app, &cache, 1, || now);
+        tokio::pin!(listing);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut listing)
+                .await
+                .is_err(),
+            "one listing at a time reviews the cached adverts"
+        );
+        assert!(
+            cache.try_write().is_ok(),
+            "a review must leave the cache to range serving and to new adverts"
+        );
+        drop(reviewing);
+        assert_eq!(listing.await.status(), StatusCode::OK);
+        assert!(cache.read().await.prune_is_current(now));
+    }
+    #[tokio::test]
+    async fn a_busy_advert_cache_delays_the_capability_answer_and_does_not_change_it() {
+        let fixture = make_signed_advert();
+        let provider = fixture.provider_id();
+        let (app, _storage) = app_state_with_seeded_cache(&fixture);
+        let cache = app.sorafs_cache.clone().expect("cache enabled");
+        let writer = cache.write().await;
+        let answer = app.provider_supports_chunk_range(&provider);
+        tokio::pin!(answer);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut answer)
+                .await
+                .is_err(),
+            "a cache writer says nothing about the provider's capability"
+        );
+        drop(writer);
+        assert_eq!(answer.await, Some(true));
+    }
+    #[test]
+    fn an_advert_stored_during_a_review_is_pruned_before_the_review_is_reused() {
+        let fixture_a =
+            make_signed_advert_with_host_and_provider("a.storage.example.test", [0x11; 32]);
+        let fixture_b =
+            make_signed_advert_with_host_and_provider("b.storage.example.test", [0x22; 32]);
+        let now = fixture_b.issued_at() + 1;
+        let admission = fixture_admission_registry([&fixture_a.envelope, &fixture_b.envelope]);
+        let mut cache = ProviderAdvertCache::new(
+            vec![
+                CapabilityType::ToriiGateway,
+                CapabilityType::ChunkRangeFetch,
+                CapabilityType::PotrMlDsa,
+            ],
+            Arc::new(admission),
+        );
+        ingest_provider_advert_for_test(&mut cache, fixture_a.advert.clone(), now)
+            .expect("ingest before the review");
+        let review = cache.advert_review(now);
+        ingest_provider_advert_for_test(&mut cache, fixture_b.advert.clone(), now)
+            .expect("ingest during the review");
+        let reviewed = review.run().expect("read the fixture admissions");
+        assert_eq!(cache.apply_review(reviewed), 0);
+        assert_eq!(cache.len(), 2);
+        assert!(!cache.prune_is_current(now));
+        assert_eq!(cache.prune_stale(now), Ok(0));
+        assert!(cache.prune_is_current(now));
     }
     #[test]
     fn advert_committed_on_an_older_clock_reading_ends_the_remembered_prune() {
@@ -42085,7 +42176,8 @@ mod advert_tests {
         assert_eq!(
             context
                 .app
-                .provider_supports_chunk_range(&advert.provider_id()),
+                .provider_supports_chunk_range(&advert.provider_id())
+                .await,
             Some(true)
         );
         let manifest = context.manifest();
@@ -42930,7 +43022,8 @@ mod advert_tests {
         assert_eq!(
             context
                 .app
-                .provider_supports_chunk_range(&advert.provider_id()),
+                .provider_supports_chunk_range(&advert.provider_id())
+                .await,
             Some(true)
         );
         let manifest = context.manifest();

@@ -160,16 +160,17 @@ impl PreparedStartup {
             iroha_allocation::AllocationBudget::new(config.pipeline.ivm_execution_max_bytes);
         // Blocks at or below an upgrade checkpoint are the predecessor release's history, which
         // this release never re-executes: it restores a snapshot of its own above them.
-        let upgrade_checkpoint = config
+        let network = NetworkId::from_genesis_hash(config.genesis.expected_hash);
+        let configured = config
             .snapshot
             .upgrade_checkpoint
-            .checkpoint()
-            .map_err(|error| Report::new(StartError::InitKura).attach(error))?
-            .map(|checkpoint| {
-                iroha_core::state::upgrade_checkpoint::UpgradeCheckpointV1::from_config(&checkpoint)
-            });
-        let taira = NetworkId::from_genesis_hash(config.genesis.expected_hash).as_bytes()
-            == &iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1;
+            .checkpoint_for(&network)
+            .map_err(|error| Report::new(StartError::InitKura).attach(error))?;
+        let upgrade_checkpoint = configured
+            .as_ref()
+            .map(iroha_core::state::upgrade_checkpoint::UpgradeCheckpointV1::from_config);
+        let taira =
+            *network.as_bytes() == iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1;
         let (archive, archive_context) = if taira {
             if genesis.is_some()
                 || emergency_fast
@@ -439,34 +440,13 @@ impl PreparedStartup {
                 "restored native chain identity differs from configured consensus instance",
             ));
         }
-        {
-            // The ratified foundation checkpoint must match the configured anchor.
-            // On Taira this is F, even after the encoding boundary A or the last BLS vote H.
-            // Node preparation advances the durable store boundary only after the
-            // complete restored State matches its certified successor.
-            let world = state.world_view();
-            let anchor = iroha_core::runtime::checkpoint::committed_anchor(&world);
-            if taira
-                && (!loaded_state_from_snapshot
-                    || anchor.is_none()
-                    || kura.taira_origin().is_none())
-            {
-                return Err(Report::new(StartError::InitKura).attach(
-                    "Taira adoption requires an authenticated snapshot with its ratified adoption anchor",
-                ));
-            }
-            if let (Some(anchor), Some(configured)) = (anchor, &upgrade_checkpoint) {
-                let configured_hash: &[u8; 32] = configured.block_hash.as_ref();
-                if anchor.record.height != configured.height
-                    || anchor.record.block_hash != *configured_hash
-                {
-                    return Err(Report::new(StartError::InitKura).attach(format!(
-                        "snapshot.upgrade_checkpoint names height {}, but the network ratified its adoption anchor at height {} with another block",
-                        configured.height, anchor.record.height
-                    )));
-                }
-            }
-        }
+        iroha_core::state::upgrade_checkpoint::require_restored_adoption(
+            &state,
+            &expected_network_id,
+            configured.as_ref(),
+            loaded_state_from_snapshot,
+        )
+        .map_err(|error| Report::new(StartError::InitKura).attach(error))?;
         if !loaded_state_from_snapshot {
             // Snapshot candidates install this at their post-decode,
             // pre-reconciliation boundary. Fresh and Kura-rebuilt state has no
@@ -675,6 +655,13 @@ impl PreparedStartup {
                     .change_context(StartError::InitKura)
                     .attach("Sumeragi could not rebuild the state")
             })?;
+            // The suffix may have installed the first ratification after the snapshot.
+            iroha_core::state::upgrade_checkpoint::require_replayed_anchor(
+                &state,
+                &expected_network_id,
+                configured.as_ref(),
+            )
+            .map_err(|error| Report::new(StartError::InitKura).attach(error))?;
             iroha_logger::info!(
                 height = state.committed_height(),
                 instance = ?prepared.instance(),

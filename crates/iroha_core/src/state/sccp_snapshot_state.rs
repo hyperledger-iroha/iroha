@@ -1663,14 +1663,6 @@ pub(crate) fn serialize_block_bounded(
     serialize_sccp_fields!(world, out, serialize_block_bounded, bounded)
 }
 
-/// Append the same bounded SCCP envelope from the committed State.
-pub(crate) fn serialize_bounded(
-    world: &World,
-    out: &mut crate::snapshot::checkpoint_capture::encoding::Writer,
-) -> Result<(), json::BoundedJsonError> {
-    serialize_sccp_fields!(world, out, serialize_bounded, bounded)
-}
-
 fn invalid(field: &str, message: impl Into<String>) -> json::Error {
     json::Error::InvalidField {
         field: format!("state.{SCCP_SNAPSHOT_MEMBER}.{field}"),

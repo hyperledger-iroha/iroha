@@ -117,6 +117,34 @@ mod tests_queue_metadata {
             Some("PRTRY:PROVED_EXECUTION_UNAVAILABLE")
         );
     }
+    /// A private root never executes raw code. The sender gets the exact reason in the message
+    /// every client prints, not only in the node's log.
+    #[test]
+    fn address_bound_execution_required_is_permanent_and_names_the_reason() {
+        let error = queue::Error::AddressBoundExecutionRequired;
+        assert_eq!(
+            Error::status_code_for_queue_error(&error),
+            StatusCode::BAD_REQUEST
+        );
+        let reason = "private roots require address-bound contract execution";
+        assert_eq!(
+            Error::queue_error_summary(&error),
+            ("address_bound_execution_required", reason)
+        );
+        assert_eq!(
+            queue_rejection_metadata(&error),
+            ("PRTRY:ADDRESS_BOUND_EXECUTION_REQUIRED", reason.to_owned())
+        );
+        let envelope = Error::queue_error_envelope(&error, None);
+        assert_eq!(envelope.code, "address_bound_execution_required");
+        assert_eq!(envelope.message, reason);
+        let details = envelope.details.unwrap();
+        assert!(details.retry_after_seconds.is_none());
+        assert_eq!(
+            details.reject_code.as_deref(),
+            Some("PRTRY:ADDRESS_BOUND_EXECUTION_REQUIRED")
+        );
+    }
     /// An envelope the committed runtime selection does not admit is refused with the stable
     /// code execution would commit (`specs/live_runtime_upgrades.md` §5.2).
     #[test]
@@ -243,6 +271,11 @@ mod tests_queue_metadata {
             ),
             (Native::Seen, StatusCode::TOO_MANY_REQUESTS, false),
             (Native::RateLimited, StatusCode::TOO_MANY_REQUESTS, false),
+            (
+                Native::LightClientRateLimited,
+                StatusCode::TOO_MANY_REQUESTS,
+                false,
+            ),
             (Native::Duplicate, StatusCode::CONFLICT, true),
             (
                 Native::Verification(Verify::BadSignature),

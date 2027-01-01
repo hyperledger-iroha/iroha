@@ -9,10 +9,14 @@ fn require_subscription_draft_account(
 #[cfg(feature = "app_api")]
 async fn handler_subscription_plans_list(
     State(app): State<SharedAppState>,
+    method: axum::http::Method,
     uri: axum::http::Uri,
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
 ) -> Result<Response, Error> {
+    let caller =
+        torii_one_shot_caller_from_headers(&app, &headers, &method, &uri, "v1/subscriptions/plans")
+            .await?;
     if !limits::is_allowed_by_cidr(&headers, Some(remote.ip()), &app.api_rate_limit_bypass_nets) {
         let enforce =
             app.fee_policy.is_enabled() || app.queue.active_len() >= app.high_load_tx_threshold;
@@ -25,10 +29,11 @@ async fn handler_subscription_plans_list(
         )
         .await?;
     }
-    execute_direct_collection_read(
+    execute_scoped_direct_collection_read(
         &app,
         routing::collection_sources::CollectionTarget::SubscriptionPlans,
         list_query_from_query_string(uri.query())?,
+        caller.dataspace_visibility(app.as_ref()),
     )
     .await
 }
@@ -36,6 +41,7 @@ async fn handler_subscription_plans_list(
 #[cfg(feature = "app_api")]
 async fn handler_subscription_plans_query(
     State(app): State<SharedAppState>,
+    Extension(caller): Extension<ToriiAccountReadVisibility>,
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     crate::JsonOnly(body): crate::JsonOnly<norito::json::Value>,
@@ -50,10 +56,11 @@ async fn handler_subscription_plans_query(
         )
         .await?;
     }
-    execute_direct_collection_read(
+    execute_scoped_direct_collection_read(
         &app,
         routing::collection_sources::CollectionTarget::SubscriptionPlans,
         list_query_from_json(body)?,
+        caller.dataspace_visibility(app.as_ref()),
     )
     .await
 }

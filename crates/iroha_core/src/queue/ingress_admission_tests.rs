@@ -340,7 +340,7 @@ fn ingress_gossip_admission_matches_separate_gossip_admission() {
                     accept_ingress_input(tx, &separate.time_source),
                     &separate.state,
                     plan,
-                    SubmissionOrigin::Unattributed,
+                    None
                 )
             )
         })

@@ -209,6 +209,62 @@ fn every_query_answers_like_decoding_every_row() {
 }
 
 #[test]
+fn permission_cursors_keep_distinct_spellings_of_equal_numbers() {
+    let rows: BTreeSet<_> = [
+        Value::from(9_u64),
+        Value::from("9"),
+        Value::from("9.0"),
+        Value::from(10_u64),
+    ]
+    .into_iter()
+    .map(|payload| Permission::new("Alpha".to_owned(), Json::new(payload)))
+    .collect();
+    let query = ListQuery::new().limit(1).include_total();
+    let mut current = query.clone();
+    let mut seen = Vec::new();
+    for _ in 0..=rows.len() {
+        let prepared = prepare(&ACCOUNT_PERMISSIONS, "scope", &current, &LIMITS).unwrap();
+        let page = prepared
+            .execute_canonical(
+                ACCOUNT_PERMISSION_FIELDS,
+                rows.iter().map(canonical_row),
+                &LIMITS,
+            )
+            .unwrap();
+        let decoded = prepared
+            .execute(rows.iter().rev().map(decoded_row), &LIMITS)
+            .unwrap();
+        assert_eq!(page.total, Some(4));
+        assert_eq!(page, decoded, "source order must not break ties");
+        seen.extend(
+            page.items
+                .iter()
+                .map(|row| norito::json::to_json(&row["payload"]).unwrap()),
+        );
+        let Some(cursor) = page.next_cursor else {
+            break;
+        };
+        current = query.clone().cursor(cursor);
+    }
+    assert_eq!(seen, [r#""9""#, r#""9.0""#, "9", "10"]);
+}
+
+#[test]
+fn numeric_identity_keys_charge_the_canonical_spelling() {
+    let query = ListQuery::new();
+    let prepared = prepare(&ACCOUNT_PERMISSIONS, "scope", &query, &LIMITS).unwrap();
+    let field = &prepared.sort[1];
+    let json = r#""9""#;
+    let mut bytes = LIMITS.bytes;
+    bytes.scratch_bytes = IDENTITY_NUMBER_BYTES + json.len();
+    let key = SortValue::from_canonical_json(json, field, bytes).unwrap();
+    assert_eq!(sort_value_bytes(&key), bytes.scratch_bytes);
+    bytes.scratch_bytes -= 1;
+    let error = SortValue::from_canonical_json(json, field, bytes).unwrap_err();
+    assert_eq!(error.code, "query_capacity_exceeded");
+}
+
+#[test]
 fn aggregates_answer_like_decoding_every_row() {
     let rows = permissions();
     let by_name = AggregateSpec {
@@ -271,11 +327,14 @@ fn the_scan_limit_answers_like_decoding_every_row() {
 
 #[test]
 fn container_keys_read_from_text_equal_keys_from_decoded_values() {
+    let query = ListQuery::new();
+    let prepared = prepare(&ACCOUNT_PERMISSIONS, "scope", &query, &LIMITS).unwrap();
+    let field = &prepared.sort[1];
+    assert!(field.json_identity);
     for payload in payloads() {
         let json = Json::new(payload.clone());
-        let from_text =
-            SortValue::from_canonical_json(json.get(), FieldType::Json, LIMITS.bytes).unwrap();
-        let from_value = SortValue::from_value(&payload, FieldType::Json, LIMITS.bytes).unwrap();
+        let from_text = SortValue::from_canonical_json(json.get(), field, LIMITS.bytes).unwrap();
+        let from_value = SortValue::from_value(&payload, field, LIMITS.bytes).unwrap();
         assert_eq!(from_text, from_value, "{}", json.get());
     }
 }

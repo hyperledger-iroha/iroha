@@ -132,7 +132,7 @@ fileprivate func canonicalizeGovernanceZkOwnerLiteral(_ raw: String, field: Stri
     }
     do {
         let canonical = try exactCanonicalToriiAccountAddress(trimmed)
-        return try canonical.address.toI105(
+        return canonical.address.toI105(
             networkPrefix: canonical.chainDiscriminant
         )
     } catch {

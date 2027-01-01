@@ -336,12 +336,14 @@ async fn handle(
                         .map_err(|_| "native names state serialization refused".to_owned())
                 })
                 .map_err(|error| refused("snapshot", snapshot_refusal_reason(&error)))?;
+            let unread = memory.unread();
             body.memory = Some(memory);
             let content_type = match format {
                 ResponseFormat::Norito => "application/x-norito",
                 ResponseFormat::Json => "application/json",
             };
             let mut response = AxResponse::new(Body::from(Bytes::from_owner(body)));
+            response.extensions_mut().insert(unread);
             response.headers_mut().insert(
                 axum::http::header::CONTENT_TYPE,
                 HeaderValue::from_static(content_type),

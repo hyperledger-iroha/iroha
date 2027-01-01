@@ -50,7 +50,7 @@ impl PreparedControlFlow {
             Some(budget) => SharedAllocation::try_from_iter_with_memory_budget(values, budget)?,
             None => SharedAllocation::try_from_iter(values)?,
         };
-        let is_boundary = |pc: u64| boundaries.binary_search(&pc).is_ok();
+        let is_boundary = |pc: u64| boundary_index(&boundaries, pc).is_some();
         // SharedAllocation admits backing and control before consuming the
         // iterator, so node construction never grows uncharged temporary storage.
         let values = decoded.iter().map(|op| {
@@ -127,12 +127,20 @@ impl PreparedControlFlow {
         Ok(Self { boundaries, nodes })
     }
     pub(super) fn node(&self, pc: u64) -> Option<&PreparedControlFlowNode> {
-        let index = self.boundaries.binary_search(&pc).ok()?;
+        let index = boundary_index(&self.boundaries, pc)?;
         let node = self.nodes.get(index)?;
         debug_assert_eq!(node.pc, pc);
         Some(node)
     }
 }
+
+/// Preparation has checked a dense, zero-based stream of four-byte words.
+/// Require the stored PC to match exactly, including for unaligned requests.
+fn boundary_index(boundaries: &[u64], pc: u64) -> Option<usize> {
+    let index = usize::try_from(pc / 4).ok()?;
+    (*boundaries.get(index)? == pc).then_some(index)
+}
+
 fn direct_target(op: &DecodedOp) -> Option<u64> {
     let offset_words = wide::direct_transfer_offset(op.inst)?;
     let byte_offset = offset_words.checked_mul(4)?;

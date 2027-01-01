@@ -610,6 +610,8 @@ pub mod json {
     mod exact_string;
     mod key_codec;
     mod key_hash;
+    #[cfg(test)]
+    mod value_count_tests;
     mod value_depth;
     #[cfg(test)]
     mod value_depth_tests;
@@ -1485,6 +1487,13 @@ pub mod json {
     }
     /// Convert `value` into a native JSON `Value` using `JsonSerialize`.
     pub fn to_value<T: JsonSerialize + ?Sized>(value: &T) -> Result<Value, Error> {
+        // Even a scalar parse checks inherited depth and reserves zero bytes
+        // against every active decode budget. Keep those checks in the parser.
+        if let Some(bounded::Scalar(scalar)) = value.__norito_json_scalar()
+            && !crate::core::decode_limits_active()
+        {
+            return Ok(scalar);
+        }
         let json = to_json(value)?;
         parse_value(&json)
     }
@@ -1545,8 +1554,7 @@ pub mod json {
         crate::core::check_decode_field_length(length).map_err(Error::from_decode_resource)
     }
     fn try_decode_string_copy(value: &str) -> Result<String, Error> {
-        check_json_string_length(value.len())?;
-        crate::core::reserve_decode_allocation(value.len()).map_err(Error::from_decode_resource)?;
+        string_decode::admit_string(value.len())?;
         let mut decoded = exact_string::allocate(value.len())?;
         decoded.extend_from_slice(value.as_bytes());
         // SAFETY: `value` is UTF-8 and was copied without modification.
@@ -1562,74 +1570,127 @@ pub mod json {
     struct ContainerCounts {
         slots: [usize; preflight::COUNT_SLOTS],
         unread: std::ops::Range<usize>,
+        // Used only by a document with more containers than the window.
+        rescanned: Option<RescannedSubtrees>,
     }
 
     impl ContainerCounts {
-        fn scan(&mut self, p: &mut Parser<'_>) -> Result<JsonPreflightProfile, Error> {
-            let (profile, _) = p.preflight_value(1, &mut self.slots)?;
-            self.unread = 0..self.slots.len().min(profile.arrays() + profile.objects());
-            Ok(profile)
-        }
-
-        fn next_entries(&mut self, p: &mut Parser<'_>) -> Result<usize, Error> {
-            if self.unread.is_empty() {
-                // Beyond the window, scan only the next unrecorded subtree.
-                self.scan(p)?;
-            }
-            let slot = self.unread.next().ok_or_else(|| p.err_unexpected_char())?;
-            let entries = self.slots[slot];
+        fn next_entries(&mut self, p: &Parser<'_>, depth: usize) -> Result<usize, Error> {
+            let entries = match self.unread.next() {
+                Some(slot) => self.slots[slot],
+                None => self.entries_beyond_window(p, depth)?,
+            };
             charge_json_entries(entries)?;
             Ok(entries)
+        }
+
+        /// Count a container that opens at the cursor, `depth` levels into the document.
+        #[inline(never)]
+        fn entries_beyond_window(&mut self, p: &Parser<'_>, depth: usize) -> Result<usize, Error> {
+            let start = p.position();
+            // Small sibling containers come here one by one, so build the table only once.
+            let rescanned = self.rescanned.get_or_insert_with(RescannedSubtrees::empty);
+            if let Some(counted) = rescanned
+                .largest
+                .iter()
+                .map(|by_depth| by_depth[depth])
+                .find(|counted| counted.start == start)
+            {
+                return Ok(counted.entries);
+            }
+            // Lexical preflight admitted this immutable subtree. Count direct
+            // separators without repeating the grammar and depth checks.
+            let retired = rescanned.ends.iter().position(|&end| end <= start);
+            let largest: &mut [structure::CountedContainer] = match retired {
+                Some(row) => &mut rescanned.largest[row][depth..],
+                None => &mut [],
+            };
+            let (recorded, end) =
+                structure::validated_container_counts(p.s, start, &mut self.slots, largest)
+                    .ok_or_else(|| p.err_unexpected_char())?;
+            if let Some(row) = retired {
+                rescanned.ends[row] = end;
+            }
+            self.unread = 0..recorded;
+            let slot = self.unread.next().ok_or_else(|| p.err_unexpected_char())?;
+            Ok(self.slots[slot])
+        }
+    }
+
+    /// Counts kept from the subtrees scanned after the window ran out.
+    ///
+    /// Each subtree keeps its longest container at every depth. Another container at
+    /// that depth is at most half as long as the subtree, so every nested scan halves
+    /// the span. Without these counts, each level of a deep document scans its
+    /// whole subtree again. When every row is in use, a subtree keeps no counts and
+    /// its nested containers are scanned again.
+    struct RescannedSubtrees {
+        largest: [[structure::CountedContainer; MAX_JSON_VALUE_NESTING_DEPTH]; RESCANNED_ROWS],
+        ends: [usize; RESCANNED_ROWS],
+    }
+
+    const RESCANNED_ROWS: usize = 4;
+
+    impl RescannedSubtrees {
+        const fn empty() -> Self {
+            Self {
+                largest: [[structure::CountedContainer::NONE; MAX_JSON_VALUE_NESTING_DEPTH];
+                    RESCANNED_ROWS],
+                ends: [0; RESCANNED_ROWS],
+            }
         }
     }
 
     fn parse_value_container(p: &mut Parser<'_>) -> Result<Value, Error> {
-        use std::collections::btree_map::Entry;
-
         let mut counts = ContainerCounts {
             slots: [0; preflight::COUNT_SLOTS],
             unread: 0..0,
+            rescanned: None,
         };
-        let profile = counts.scan(p)?;
+        // This scan admits the entire subtree's peak depth before any
+        // allocation. The native Value walk invokes no user decoders and
+        // never changes the active depth, even when refilling counts.
+        let profile = p.preflight_value(1, &mut counts.slots)?.profile;
+        counts.unread = 0..counts.slots.len().min(profile.arrays() + profile.objects());
+        parse_preflighted_container(p, profile, |p, depth| counts.next_entries(p, depth))
+    }
+
+    fn parse_preflighted_container(
+        p: &mut Parser<'_>,
+        profile: JsonPreflightProfile,
+        mut next_entries: impl FnMut(&mut Parser<'_>, usize) -> Result<usize, Error>,
+    ) -> Result<Value, Error> {
+        use std::collections::btree_map::Entry;
+
         let frame_capacity = profile.max_nesting_depth().saturating_sub(1);
         let mut state = ValueParseState::with_frame_capacity(frame_capacity)?;
-        let mut next_depth = 1;
         'parse: loop {
-            ensure_json_value_depth(next_depth)?;
             p.skip_ws();
             state.completed = match p.peek() {
                 Some(b'[') => {
-                    let entries = counts.next_entries(p)?;
+                    let entries = next_entries(p, state.frames.len())?;
                     let values = try_decode_vec_with_capacity(entries)?;
                     p.bump();
                     if p.try_consume_char(b']')? {
                         Value::Array(values)
                     } else {
-                        let child_depth = next_depth.saturating_add(1);
-                        state.frames.push(ValueParseFrame::Array {
-                            values,
-                            child_depth,
-                        });
-                        next_depth = child_depth;
+                        state.frames.push(ValueParseFrame::Array(values));
                         continue 'parse;
                     }
                 }
                 Some(b'{') => {
-                    let entries = counts.next_entries(p)?;
+                    let entries = next_entries(p, state.frames.len())?;
                     crate::core::reserve_decode_btree_allocation::<String, Value>(entries)
                         .map_err(Error::from_decode_resource)?;
                     p.bump();
                     if p.try_consume_char(b'}')? {
                         Value::Object(Map::new())
                     } else {
-                        let key = p.parse_object_key()?;
-                        let child_depth = next_depth.saturating_add(1);
+                        let key = p.parse_object_key(string_decode::MeasuredString::into_string)?;
                         state.frames.push(ValueParseFrame::Object {
                             values: Map::new(),
                             key,
-                            child_depth,
                         });
-                        next_depth = child_depth;
                         continue 'parse;
                     }
                 }
@@ -1640,21 +1701,13 @@ pub mod json {
                     return Ok(state.completed.take());
                 };
                 match frame {
-                    ValueParseFrame::Array {
-                        values,
-                        child_depth,
-                    } => {
+                    ValueParseFrame::Array(values) => {
                         values.push(state.completed.take());
                         if p.consume_separator_or_end(b']')? {
-                            next_depth = *child_depth;
                             continue 'parse;
                         }
                     }
-                    ValueParseFrame::Object {
-                        values,
-                        key,
-                        child_depth,
-                    } => {
+                    ValueParseFrame::Object { values, key } => {
                         match values.entry(std::mem::take(key)) {
                             Entry::Vacant(slot) => {
                                 slot.insert(state.completed.take());
@@ -1668,8 +1721,8 @@ pub mod json {
                             }
                         }
                         if p.consume_separator_or_end(b'}')? {
-                            *key = p.parse_object_key()?;
-                            next_depth = *child_depth;
+                            *key =
+                                p.parse_object_key(string_decode::MeasuredString::into_string)?;
                             continue 'parse;
                         }
                     }
@@ -2762,6 +2815,12 @@ pub mod json {
     pub trait JsonSerialize {
         /// Serialize `self` into `out` as JSON.
         fn json_serialize(&self, out: &mut String);
+        /// Codec-internal result of parsing a built-in integer or boolean writer.
+        #[doc(hidden)]
+        #[inline]
+        fn __norito_json_scalar(&self) -> Option<bounded::Scalar> {
+            None
+        }
         /// Serialize `self` into a checked JSON sink.
         ///
         /// Manual serializers retain their ordinary behaviour but fail closed
@@ -2901,6 +2960,7 @@ pub mod json {
         let minified = to_json(value)?;
         Ok(pretty_format_minified_json(&minified))
     }
+    mod skip;
     mod string_decode;
     pub use string_decode::unescape_json_string;
     /// A minimal JSON parser over `&str`.
@@ -3322,8 +3382,11 @@ pub mod json {
             }
             Ok(value)
         }
-        fn parse_object_key(&mut self) -> Result<String, Error> {
-            let key = self.parse_string()?;
+        fn parse_object_key<T>(
+            &mut self,
+            decode: impl FnOnce(string_decode::MeasuredString<'a>) -> Result<T, Error>,
+        ) -> Result<T, Error> {
+            let key = self.read_string(decode)?;
             self.skip_ws();
             if self.peek() == Some(b':') {
                 self.bump();
@@ -3333,7 +3396,8 @@ pub mod json {
                 Err(Error::ExpectedColon { byte, line, col })
             }
         }
-        fn preflight_container_entries(&mut self, opening: u8) -> Result<usize, Error> {
+        /// Scan the container at the cursor without charging or consuming it.
+        fn preflight_container(&mut self, opening: u8) -> Result<JsonPreflightProfile, Error> {
             self.skip_ws();
             if self.peek() != Some(opening) {
                 let (byte, line, col) = self.pos_meta(self.i);
@@ -3346,7 +3410,10 @@ pub mod json {
             let (profile, _) = preflight::container_profile_at_depth(self.input(), self.i, 1)
                 .map_err(|error| self.lexical_preflight_error(error))?;
             ensure_json_value_depth(profile.max_nesting_depth())?;
-            let entries = profile.root_container_entries();
+            Ok(profile)
+        }
+        fn preflight_container_entries(&mut self, opening: u8) -> Result<usize, Error> {
+            let entries = self.preflight_container(opening)?.root_container_entries();
             charge_json_entries(entries)?;
             Ok(entries)
         }
@@ -3467,7 +3534,7 @@ pub mod json {
         /// intended for typed dispatch (notably tagged enums) that immediately parses the borrowed
         /// fragment and therefore must not copy an attacker-sized `content` subtree first.
         pub fn raw_value_slice(&mut self) -> Result<&'a str, Error> {
-            let (_, end) = self.preflight_value(1, &mut [])?;
+            let end = self.preflight_value(1, &mut [])?.end;
             let start = self.i;
             self.i = end;
             Ok(&self.input()[start..end])
@@ -3532,18 +3599,17 @@ pub mod json {
             &mut self,
             root_depth: usize,
             counts: &mut [usize],
-        ) -> Result<(JsonPreflightProfile, usize), Error> {
+        ) -> Result<preflight::ValueScan, Error> {
             if root_depth == 0 {
                 return Err(Error::Message(
                     "JSON root depth must be at least 1".to_owned(),
                 ));
             }
             self.skip_ws();
-            let (profile, end) =
-                preflight::value_profile_at_depth(self.input(), self.i, root_depth, counts)
-                    .map_err(|error| self.lexical_preflight_error(error))?;
-            ensure_json_value_depth(profile.max_nesting_depth())?;
-            Ok((profile, end))
+            let scan = preflight::value_profile_at_depth(self.input(), self.i, root_depth, counts)
+                .map_err(|error| self.lexical_preflight_error(error))?;
+            ensure_json_value_depth(scan.profile.max_nesting_depth())?;
+            Ok(scan)
         }
         fn lexical_preflight_error(&self, error: preflight::JsonPreflightError) -> Error {
             if error.resource_kind() == Some(preflight::JsonPreflightResource::NestingDepth) {
@@ -3614,71 +3680,6 @@ pub mod json {
         pub fn skip_value(&mut self) -> Result<(), Error> {
             self.skip_value_at_depth(1)
         }
-        /// Skip an exact JSON value that will appear at `root_depth` in its enclosing document.
-        #[doc(hidden)]
-        pub fn skip_value_at_depth(&mut self, root_depth: usize) -> Result<(), Error> {
-            enum Frame {
-                Array,
-                Object {
-                    keys: BTreeSet<String>,
-                    pending_key: String,
-                },
-            }
-
-            let (profile, _) = self.preflight_value(root_depth, &mut [])?;
-            let mut frames =
-                Vec::with_capacity(profile.max_nesting_depth().saturating_sub(root_depth));
-            'parse: loop {
-                ensure_json_value_depth(root_depth + frames.len())?;
-                self.skip_ws();
-                match self.peek() {
-                    Some(b'{') => {
-                        self.bump();
-                        if !self.try_consume_char(b'}')? {
-                            frames.push(Frame::Object {
-                                keys: BTreeSet::new(),
-                                pending_key: self.parse_object_key()?,
-                            });
-                            continue 'parse;
-                        }
-                    }
-                    Some(b'[') => {
-                        self.bump();
-                        if !self.try_consume_char(b']')? {
-                            frames.push(Frame::Array);
-                            continue 'parse;
-                        }
-                    }
-                    Some(b'"') => self.skip_string()?,
-                    _ => {
-                        self.parse_primitive()?;
-                    }
-                }
-                while let Some(frame) = frames.last_mut() {
-                    match frame {
-                        Frame::Array => {
-                            if self.consume_separator_or_end(b']')? {
-                                continue 'parse;
-                            }
-                        }
-                        Frame::Object { keys, pending_key } => {
-                            // A duplicate is reported only after its value and trailing
-                            // whitespace. The set returns the matching name without a copy.
-                            self.skip_ws();
-                            if let Some(duplicate) = keys.replace(std::mem::take(pending_key)) {
-                                return Err(Error::duplicate_field(duplicate));
-                            }
-                            if self.consume_separator_or_end(b'}')? {
-                                *pending_key = self.parse_object_key()?;
-                                continue 'parse;
-                            }
-                        }
-                    }
-                    frames.pop();
-                }
-                return Ok(());
-            }
-        }
     }
     /// Trait for types that can be deserialized from JSON using the simple parser.
     pub trait JsonDeserialize: Sized {
@@ -3702,9 +3703,25 @@ pub mod json {
     pub use JsonDeserializeOwned as DeserializeOwned;
     fn json_from_value_via_string<T: JsonDeserialize>(value: &Value) -> Result<T, Error> {
         value_depth::ensure(value)?;
-        let json = to_json_bounded(value, usize::MAX)
-            .map_err(|error| Error::from_decode_resource(error.into_core_error()))?;
-        let mut parser = Parser::new(&json);
+        // The longest numeric spelling is u128::MAX. Preserve the exact
+        // scratch charge even when the typed parser can read from the stack.
+        let mut buffer = [0; U128_DECIMAL_DIGITS];
+        let owned;
+        let json = match value {
+            Value::Number(_) | Value::Bool(_) | Value::Null => {
+                let text = bounded::scalar_text(value, &mut buffer)
+                    .map_err(|error| Error::from_decode_resource(error.into_core_error()))?;
+                crate::core::reserve_decode_allocation(text.len())
+                    .map_err(Error::from_decode_resource)?;
+                text
+            }
+            _ => {
+                owned = to_json_bounded(value, usize::MAX)
+                    .map_err(|error| Error::from_decode_resource(error.into_core_error()))?;
+                &owned
+            }
+        };
+        let mut parser = Parser::new(json);
         let result = T::json_deserialize(&mut parser)?;
         finish_decoded(result, parser.finish_document())
     }
@@ -3754,25 +3771,29 @@ pub mod json {
             try_decode_string_copy(key)
         }
     }
+    fn parse_url(text: &str) -> Result<Url, Error> {
+        text.parse()
+            .map_err(|e| Error::Message(format!("invalid url: {e}")))
+    }
     impl JsonDeserialize for Url {
         fn json_deserialize(parser: &mut Parser<'_>) -> Result<Self, Error> {
-            let raw = String::json_deserialize(parser)?;
-            raw.parse()
-                .map_err(|e| Error::Message(format!("invalid url: {e}")))
+            let raw = parser.read_string(string_decode::MeasuredString::into_cow)?;
+            parse_url(&raw)
         }
         fn json_from_value(value: &Value) -> Result<Self, Error> {
             if let Some(s) = value.as_str() {
-                return s
-                    .parse()
-                    .map_err(|e| Error::Message(format!("invalid url: {e}")));
+                string_decode::admit_string(s.len())?;
+                return parse_url(s);
             }
             json_from_value_via_string(value)
         }
     }
     impl JsonObjectKeyOwned for Url {
         fn from_json_key_text(key: &str) -> Result<Self, Error> {
-            key.parse()
-                .map_err(|e| Error::Message(format!("invalid url: {e}")))
+            // Escaped map keys also have a separately admitted spelling
+            // retained by the map reader for duplicate diagnostics.
+            string_decode::admit_string(key.len())?;
+            parse_url(key)
         }
     }
     impl JsonDeserialize for std::time::Duration {
@@ -3800,8 +3821,9 @@ pub mod json {
             map.finish()?;
             let secs = secs.ok_or_else(|| Error::missing_field("secs"))?;
             let nanos = nanos.ok_or_else(|| Error::missing_field("nanos"))?;
-            Ok(std::time::Duration::from_secs(secs)
-                + std::time::Duration::from_nanos(u64::from(nanos)))
+            std::time::Duration::from_secs(secs)
+                .checked_add(std::time::Duration::from_nanos(u64::from(nanos)))
+                .ok_or_else(|| Error::Message("duration overflow".into()))
         }
     }
     impl JsonSerialize for std::path::PathBuf {
@@ -3853,6 +3875,20 @@ pub mod json {
         crate::core::enforce_decode_sequence_length(length).map_err(Error::from_decode_resource)
     }
 
+    fn convert_array<T>(
+        items: &[Value],
+        convert: impl Fn(&Value) -> Result<T, Error>,
+    ) -> Result<Vec<T>, Error> {
+        if !cfg!(all(test, sumeragi_norito_mutation = "NC9")) {
+            charge_json_entries(items.len())?;
+        }
+        let mut out = try_decode_vec_with_capacity(items.len())?;
+        for item in items {
+            out.push(convert(item)?);
+        }
+        Ok(out)
+    }
+
     impl<T: JsonDeserialize> JsonDeserialize for Vec<T> {
         fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
             p.parse_array()
@@ -3863,14 +3899,7 @@ pub mod json {
                 return json_from_value_via_string(value);
             };
             value_depth::ensure(value)?;
-            if !cfg!(all(test, sumeragi_norito_mutation = "NC9")) {
-                charge_json_entries(items.len())?;
-            }
-            let mut out = try_decode_vec_with_capacity(items.len())?;
-            for item in items {
-                out.push(T::json_from_value(item)?);
-            }
-            Ok(out)
+            convert_array(items, T::json_from_value)
         }
     }
 
@@ -3978,18 +4007,33 @@ pub mod json {
         visitor.finish()
     }
 
-    fn convert_map_entries<K: JsonObjectKeyOwned, V: JsonDeserialize>(
+    fn convert_map_entries<K: JsonObjectKeyOwned, V>(
         object: &Map,
+        convert: impl Fn(&Value) -> Result<V, Error>,
         mut insert: impl FnMut(K, V) -> Option<V>,
     ) -> Result<(), Error> {
         for (key, value) in object {
             check_json_string_length(key.len())?;
             let parsed = K::from_json_key_text(key)?;
-            if insert(parsed, V::json_from_value(value)?).is_some() {
+            if insert(parsed, convert(value)?).is_some() {
                 return Err(Error::duplicate_field(key));
             }
         }
         Ok(())
+    }
+
+    fn convert_btree_map<K: JsonObjectKeyOwned + Ord, V>(
+        object: &Map,
+        convert: impl Fn(&Value) -> Result<V, Error>,
+    ) -> Result<BTreeMap<K, V>, Error> {
+        if !cfg!(all(test, sumeragi_norito_mutation = "NC12")) {
+            charge_json_entries(object.len())?;
+        }
+        crate::core::reserve_decode_btree_allocation::<K, V>(object.len())
+            .map_err(Error::from_decode_resource)?;
+        let mut map = BTreeMap::new();
+        convert_map_entries(object, convert, |k, v| map.insert(k, v))?;
+        Ok(map)
     }
 
     impl<K: JsonObjectKeyOwned + Ord, V: JsonDeserialize> JsonDeserialize for BTreeMap<K, V> {
@@ -4007,14 +4051,7 @@ pub mod json {
                 return json_from_value_via_string(value);
             };
             value_depth::ensure(value)?;
-            if !cfg!(all(test, sumeragi_norito_mutation = "NC12")) {
-                charge_json_entries(object.len())?;
-            }
-            crate::core::reserve_decode_btree_allocation::<K, V>(object.len())
-                .map_err(Error::from_decode_resource)?;
-            let mut map = Self::new();
-            convert_map_entries(object, |k, v| map.insert(k, v))?;
-            Ok(map)
+            convert_btree_map(object, V::json_from_value)
         }
     }
 
@@ -4048,7 +4085,7 @@ pub mod json {
                 charge_json_entries(object.len())?;
             }
             let mut map = try_decode_hash_map(object.len())?;
-            convert_map_entries(object, |k, v| map.insert(k, v))?;
+            convert_map_entries(object, V::json_from_value, |k, v| map.insert(k, v))?;
             Ok(map)
         }
     }
@@ -4069,18 +4106,27 @@ pub mod json {
             drop_json_value_iteratively(self);
         }
         fn json_from_value(value: &Value) -> Result<Self, Error> {
+            // Only built-in Value children are visited here. The root check
+            // bounds recursion by MAX_JSON_VALUE_NESTING_DEPTH and admits
+            // the entire immutable tree before the first storage charge.
+            fn copy_admitted(value: &Value) -> Result<Value, Error> {
+                match value {
+                    Value::Null => Ok(Value::Null),
+                    Value::Bool(value) => Ok(Value::Bool(*value)),
+                    Value::Number(value) => Ok(Value::Number(*value)),
+                    Value::String(value) => try_decode_string_copy(value).map(Value::String),
+                    Value::Array(items) => convert_array(items, copy_admitted).map(Value::Array),
+                    Value::Object(object) => {
+                        convert_btree_map(object, copy_admitted).map(Value::Object)
+                    }
+                }
+            }
+
             value_depth::ensure(value)?;
             if cfg!(all(test, sumeragi_norito_mutation = "NC8")) {
                 return Ok(value.clone());
             }
-            match value {
-                Value::Null => Ok(Value::Null),
-                Value::Bool(value) => Ok(Value::Bool(*value)),
-                Value::Number(value) => Ok(Value::Number(*value)),
-                Value::String(value) => try_decode_string_copy(value).map(Value::String),
-                Value::Array(_) => Vec::<Value>::json_from_value(value).map(Value::Array),
-                Value::Object(_) => Map::json_from_value(value).map(Value::Object),
-            }
+            copy_admitted(value)
         }
     }
     mod stage1;
@@ -4433,13 +4479,24 @@ pub mod json {
         fn parse<'b>(w: &mut TapeWalker<'a>, arena: &'b mut Arena) -> Result<Self, FastPathError>;
     }
 
+    #[inline]
     fn hex_digit(byte: u8) -> Option<u8> {
-        match byte {
-            b'0'..=b'9' => Some(byte - b'0'),
-            b'a'..=b'f' => Some(byte - b'a' + 10),
-            b'A'..=b'F' => Some(byte - b'A' + 10),
-            _ => None,
-        }
+        const DIGITS: [u8; 256] = {
+            let mut digits = [u8::MAX; 256];
+            let mut i = 0;
+            while i < 16 {
+                if i < 10 {
+                    digits[b'0' as usize + i] = i as u8;
+                } else {
+                    digits[b'a' as usize + i - 10] = i as u8;
+                    digits[b'A' as usize + i - 10] = i as u8;
+                }
+                i += 1;
+            }
+            digits
+        };
+        let digit = DIGITS[usize::from(byte)];
+        (digit != u8::MAX).then_some(digit)
     }
 
     // JSON values and persisted keys accept the same digits but report
@@ -4464,24 +4521,23 @@ pub mod json {
         Ok(out)
     }
 
-    fn decode_hex<const N: usize>(text: &str) -> Result<[u8; N], Error> {
-        decode_hex_array(text).map_err(|error| {
-            Error::Message(match error {
-                HexError::Length => {
-                    format!("expected {N} byte hex string, got length {}", text.len())
-                }
-                HexError::Digit { byte, offset } => format!(
-                    "invalid hex digit `{}` at position {offset}",
-                    char::from(byte)
-                ),
-            })
+    fn hex_error<const N: usize>(error: HexError, length: usize) -> Error {
+        Error::Message(match error {
+            HexError::Length => format!("expected {N} byte hex string, got length {length}"),
+            HexError::Digit { byte, offset } => format!(
+                "invalid hex digit `{}` at position {offset}",
+                char::from(byte)
+            ),
         })
+    }
+
+    fn decode_hex<const N: usize>(text: &str) -> Result<[u8; N], Error> {
+        decode_hex_array(text).map_err(|error| hex_error::<N>(error, text.len()))
     }
 
     impl<const N: usize> JsonDeserialize for [u8; N] {
         fn json_deserialize(parser: &mut Parser<'_>) -> Result<Self, Error> {
-            let raw = parser.parse_string()?;
-            decode_hex(&raw)
+            parser.parse_hex_array()
         }
         fn json_from_value(value: &Value) -> Result<Self, Error> {
             if let Some(s) = value.as_str() {
@@ -5496,7 +5552,7 @@ where
     R: Read,
     T: for<'de> NoritoDeserialize<'de> + core::NoritoSerialize,
 {
-    core::stream::collect_sequence::<R, T, _>(reader)
+    core::stream::collect_vec::<R, T>(reader)
 }
 /// Collect a top-level `VecDeque<T>` by streaming.
 pub fn stream_vecdeque_collect_from_reader<R, T>(
@@ -5712,7 +5768,7 @@ where
     /// checksum verification fails, or the iterator's decode budget is exceeded.
     pub fn finish(self) -> Result<(), Error> {
         core::with_optional_decode_budget(self.decode_budget.as_ref(), || match self.stream {
-            Some(mut stream) => stream.finish::<T>(),
+            Some(mut stream) => stream.finish(),
             None if self.incomplete => Err(Error::LengthMismatch),
             None => Ok(()),
         })
@@ -5731,7 +5787,7 @@ where
             if stream.remaining() == 0 {
                 // Report the final framing or checksum error exactly once,
                 // even if the last value was also invalid.
-                let result = stream.finish::<T>();
+                let result = stream.finish();
                 self.stream = None;
                 if let Err(err) = result {
                     return Some(Err(err));

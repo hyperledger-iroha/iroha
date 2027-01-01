@@ -71,7 +71,7 @@ async fn handler_post_transactions_batch(
     admit_transaction_api_token_preauth(&app.tx_preauth_rate_limiter, token, transactions.len())
         .await?;
     let worker_app = app.clone();
-    let (mut prepared, permit) = run_transaction_ingress_compute_job(
+    let (prepared, permit) = run_transaction_ingress_compute_job(
         permit,
         "transaction_batch_admission_worker_failed",
         move || {
@@ -129,10 +129,6 @@ async fn handler_post_transactions_batch(
         },
     )
     .await?;
-    let origin = client_submission_origin(&headers);
-    for (_, entry) in &mut prepared {
-        entry.origin = origin;
-    }
     let outcomes = dispatch_prepared_transaction_batch(
         &app,
         prepared,
@@ -403,7 +399,6 @@ async fn dispatch_prepared_transaction_batch(
         if let Some((hash, prepared, reservation)) = dispatched.remote {
             let entrypoint_hash = prepared.transaction.hash_as_entrypoint();
             let PreparedFreshTransactionIngress {
-                origin,
                 transaction,
                 routing_plan,
                 ..
@@ -411,7 +406,6 @@ async fn dispatch_prepared_transaction_batch(
             let response = tokio::time::timeout_at(deadline, async {
                 let response = execute_torii_transaction_via_proxy(
                     app,
-                    origin,
                     transaction,
                     routing_plan,
                     true,
@@ -2062,7 +2056,8 @@ fn pipeline_transaction_details_response(
     Ok(PipelineTransactionDetailsResponse { hash, transaction })
 }
 // Keep native acquisition, authorization, projection and encoding under the same
-// admitted request. Extracted response bytes retain that owner through their last slice.
+// admitted request. Extracted response bytes retain that owner through their last slice, so the
+// response names its credit: one client cannot keep the query memory of all by not reading.
 fn pipeline_transaction_details_http_response(
     app: &SharedAppState,
     authority: &AccountId,
@@ -2075,7 +2070,9 @@ fn pipeline_transaction_details_http_response(
     owner.scope(|| {
         let response = pipeline_transaction_details_response(app, authority, entrypoint_hash)?;
         if matches!(format, ResponseFormat::Json) {
-            return owner.json(&response);
+            let mut response = owner.json(&response)?;
+            owner.name_unread_credit(&mut response);
+            return Ok(response);
         }
         let capacity = crate::native_projection_response::capacity;
         let encoded = crate::utils::encode_norito_bounded(&response, owner.response_bytes())
@@ -2090,6 +2087,7 @@ fn pipeline_transaction_details_http_response(
             axum::http::header::CONTENT_TYPE,
             axum::http::HeaderValue::from_static(crate::utils::NORITO_MIME_TYPE),
         );
+        owner.name_unread_credit(&mut response);
         Ok(response)
     })
 }

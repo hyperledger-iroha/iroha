@@ -99,7 +99,7 @@ impl ReleaseCatalog {
             && self.supports_signing_key_rebinds(selection)
     }
 
-    /// Authenticate the two optional groups against the exact native bundle of
+    /// Authenticate the optional groups against the exact native bundle of
     /// the signing-key profile. The public ballots have the same interfaces under
     /// both custody policies, so their implementation identity is essential.
     fn supports_signing_key_rebinds(&self, selection: &RootSelectionV1) -> bool {
@@ -149,6 +149,10 @@ impl ReleaseCatalog {
                 owners.lifecycle,
             )),
             owners.citizen_referenda,
+        ) && matches(
+            self.single_rebinds
+                .get(&(additions::APPLICATION_POLLS.module, owners.lifecycle)),
+            owners.application_polls,
         )
     }
 }

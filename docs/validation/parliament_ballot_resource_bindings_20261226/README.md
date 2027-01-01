@@ -1,6 +1,6 @@
 # Parliament ballot resource source review
 
-[The delta](source-delta.json) binds 50 changed files and three additions
+[The delta](source-delta.json) binds 53 changed files and three additions
 to the [previous scope](../parliament_ballot_resource_bindings_20261222/codec-scope.json).
 It supplies no new executable, measurement, external review or release approval.
 The historical inventories and their timings keep their original identities.
@@ -43,6 +43,14 @@ The bounded prefix helper still debits one field. The exact-copy helpers
 for bulk readers leave the positional ballot decoder unchanged. The
 parallel hash module leaves the single network marker check and its
 diagnostic unchanged.
+
+Norito batches fixed-width scalar sequences. The ballot context still decodes
+the commitment and required-body vectors as records, with a span plan and
+one destination per vector. Raw byte vectors keep their eight-byte count,
+and fixed ballot fields keep their exact widths. The new division shortcut
+in `Numeric` leaves bond decoding unchanged. The application poll module
+and BLS verification helpers leave the canonical worker's call path unchanged.
+The lifecycle receipt edit changes a test diagnostic only.
 
 The signed transaction and its payload each borrow one record decoder.
 The decoder retains the layout and reads the current budget layers for

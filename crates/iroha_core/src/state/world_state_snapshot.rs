@@ -516,8 +516,8 @@ fn with_names_originals<T>(
         &[(&iroha_model_base::state_path::StatePath, &Vec<u8>)],
     ) -> Result<T, String>,
 ) -> Result<T, WorldStateSnapshotError> {
-    let aliases_len = world.asset_definition_alias_bindings().iter().count();
-    let keys_len = world.smart_contract_state().iter().count();
+    let aliases_len = world.asset_definition_alias_bindings().len();
+    let keys_len = world.smart_contract_state().len();
     let _prefix_charge = budget
         .try_reserve_bytes(64)
         .map_err(|error| error.to_string())?;
@@ -542,7 +542,8 @@ fn with_names_originals<T>(
         "world.asset_definition_alias_bindings",
         aliases_len,
     )?;
-    require_complete_table_count(snapshot, "world.smart_contract_state", keys_len)?;
+    let contract_rows =
+        require_complete_table_count(snapshot, "world.smart_contract_state", keys_len)?;
     let mut aliases = ChargedBuffer::new(aliases_len, budget).map_err(|e| e.to_string())?;
     let mut keys = ChargedBuffer::new(keys_len, budget).map_err(|e| e.to_string())?;
     let mut sns = ChargedBuffer::new(sns_len, budget).map_err(|e| e.to_string())?;
@@ -556,16 +557,31 @@ fn with_names_originals<T>(
         )?;
         aliases.push_reserved((key, value));
     }
+    // One digest byte selects a slot in this cut's borrowed scratch. Reuse requires
+    // the full certified hash and identical Vec<u8> bytes. Metered or nested
+    // encodings must still visit every value, even when the bytes repeat.
+    let reuse_values = norito::core::unmetered_encode_root();
+    let mut verified_values = [None; 256];
     for (key, value) in world.smart_contract_state().iter() {
-        // Even withheld values must match this cut: no post-tail key or
-        // value can be relabeled as an original certified projection.
-        require_target(
-            snapshot,
-            "world.smart_contract_state",
-            WorldStateElementKindV1::Table,
-            Some(hash_value(key)?),
-            hash_value(value)?,
-        )?;
+        // The complete range has already passed the field, kind and key checks.
+        let key_hash = hash_value(key)?;
+        let expected = contract_rows
+            .binary_search_by(|row| row.key_hash.as_ref().cmp(&Some(&key_hash)))
+            .ok()
+            .map(|index| &contract_rows[index].value_hash);
+        let verified = reuse_values
+            && expected.is_some_and(|hash| {
+                verified_values[usize::from(hash.as_ref()[0])] == Some((hash, value))
+            });
+        if !verified {
+            // Even withheld values must match. Preserve encoding failure precedence
+            // when the typed key is absent from the certified execution.
+            let actual = hash_value(value)?;
+            let Some(hash) = expected.filter(|hash| **hash == actual) else {
+                return Err(target_mismatch("world.smart_contract_state").into());
+            };
+            verified_values[usize::from(hash.as_ref()[0])] = Some((hash, value));
+        }
         keys.push_reserved(key);
         if key.as_ref().starts_with(&prefix) {
             sns.push_reserved((key, value));
@@ -595,37 +611,40 @@ fn require_target(
         .ok()
         .and_then(|index| snapshot.entries.get(index));
     if row.is_none_or(|entry| entry.value_hash != value) {
-        return Err(format!(
-            "World cut exact typed target {id} differs from certified execution"
-        ));
+        return Err(target_mismatch(id));
     }
     Ok(())
 }
 
-fn require_complete_table_count(
-    snapshot: &WorldStateSnapshotV1,
+fn target_mismatch(id: &str) -> String {
+    format!("World cut exact typed target {id} differs from certified execution")
+}
+
+fn require_complete_table_count<'a>(
+    snapshot: &'a WorldStateSnapshotV1,
     field: &str,
     count: usize,
-) -> Result<(), String> {
-    let mut certified = 0usize;
-    for entry in &snapshot.entries {
-        if entry.field_id == field {
-            if entry.kind != WorldStateElementKindV1::Table || entry.key_hash.is_none() {
-                return Err(format!(
-                    "World names original {field} has an incompatible native field kind"
-                ));
-            }
-            certified = certified
-                .checked_add(1)
-                .ok_or("World names original count overflows")?;
-        }
+) -> Result<&'a [WorldStateSnapshotEntryV1], String> {
+    // Reconstruction verifies strict (field, kind, key) order before any consumer runs.
+    // Bound by field alone so a cell or missing key still fails before a count mismatch.
+    let entries = &snapshot.entries;
+    let start = entries.partition_point(|entry| entry.field_id.as_str() < field);
+    let tail = &entries[start..];
+    let rows = &tail[..tail.partition_point(|entry| entry.field_id == field)];
+    if rows
+        .iter()
+        .any(|entry| entry.kind != WorldStateElementKindV1::Table || entry.key_hash.is_none())
+    {
+        return Err(format!(
+            "World names original {field} has an incompatible native field kind"
+        ));
     }
-    if certified != count {
+    if rows.len() != count {
         return Err(format!(
             "World names original {field} omits or adds certified keys"
         ));
     }
-    Ok(())
+    Ok(rows)
 }
 
 fn require_names_read_authority(
@@ -1070,7 +1089,7 @@ impl State {
                 require_complete_table_count(
                     snapshot,
                     "world.runtime_definitions",
-                    view.world().runtime_definitions().iter().count(),
+                    view.world().runtime_definitions().len(),
                 )?;
                 for (key, value) in view.world().runtime_definitions().iter() {
                     require_target(
@@ -1084,7 +1103,7 @@ impl State {
                 require_complete_table_count(
                     snapshot,
                     "world.runtime_retirements",
-                    view.world().runtime_retirements().iter().count(),
+                    view.world().runtime_retirements().len(),
                 )?;
                 for (key, value) in view.world().runtime_retirements().iter() {
                     require_target(

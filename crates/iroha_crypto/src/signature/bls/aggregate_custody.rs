@@ -144,7 +144,7 @@ impl NormalRelation<'_> {
             }
         }
         let signature = match uncached::signature(Orientation::Normal, aggregate)
-            .map_err(SignatureVerificationError::from_bls)?
+            .map_err(|failure| SignatureVerificationError::from_bls(failure.into()))?
         {
             uncached::Signature::Normal(signature) => signature,
             uncached::Signature::Small(_) => {

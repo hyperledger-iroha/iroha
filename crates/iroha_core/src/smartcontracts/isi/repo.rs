@@ -825,6 +825,27 @@ pub mod query {
         }
     }
 }
+
+#[cfg(any(test, feature = "iroha-core-tests"))]
+impl crate::state::World {
+    /// Seed one repo agreement (and its derived indexes) into an owned test world for
+    /// read-path fixtures.
+    ///
+    /// This moves no asset and authorizes no agreement; `RepoIsi` keeps every consent, custody
+    /// and quantity check.
+    pub fn insert_repo_agreement_for_testing(&mut self, agreement: &RepoAgreement) {
+        let mut block = self.block();
+        {
+            let mut transaction = block.transaction_without_telemetry(
+                iroha_config::parameters::actual::LaneConfig::default(),
+                0,
+            );
+            transaction.insert_repo_agreement_entry(agreement);
+            transaction.apply();
+        }
+        block.commit();
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

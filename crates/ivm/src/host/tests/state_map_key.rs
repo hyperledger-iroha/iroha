@@ -165,6 +165,71 @@ fn scalar_keys_require_the_same_canonical_record_and_reject_retired_pointer_carr
 }
 
 #[test]
+fn cached_int_schema_still_binds_every_record_and_authenticates_each_envelope() {
+    let vm = IVM::new(1_000_000);
+    let ty = Embedded::Int;
+    validate_key_record(&vm, &ty, &encoded(&ty, vec![integer(-1)])).unwrap();
+    let (nodes, hash) = INT_KEY_SCHEMA.get().unwrap();
+    let schema = ivm_abi::state_value::state_value_schema_for_embedded_type_v1(&ty).unwrap();
+    assert_eq!(nodes.as_slice(), schema.nodes.as_slice());
+    assert_eq!(
+        *hash,
+        state_value_schema_hash_v1(&norito::encode_canonical(&schema).unwrap())
+    );
+    for invalid in [
+        encoded(&Embedded::Quantity, vec![integer(7)]),
+        encoded(&ty, vec![Atom::Bool(true)]),
+        encoded(&ty, vec![integer(7), integer(8)]),
+    ] {
+        assert!(matches!(
+            validate_key_record(&vm, &ty, &invalid),
+            Err(VMError::Trap(VmTrap::NoritoInvalid))
+        ));
+    }
+    let Atom::Pointer(mut envelope) = integer(7) else {
+        unreachable!()
+    };
+    *envelope.last_mut().unwrap() ^= 1;
+    let corrupt = encoded(&ty, vec![Atom::Pointer(envelope)]);
+    assert!(matches!(
+        validate_key_record(&vm, &ty, &corrupt),
+        Err(VMError::Trap(VmTrap::PointerAbiFault(
+            crate::numeric::PointerAbiFaultV1::PayloadHashMismatch
+        )))
+    ));
+    validate_key_record(&vm, &ty, &encoded(&ty, vec![integer(7)])).unwrap();
+}
+
+#[test]
+fn cached_int_schema_requires_the_full_original_reservation_and_preserves_gas() {
+    let pool = iroha_allocation::AllocationBudget::new(256 * 1024 * 1024);
+    let vm = IVM::try_new_with_memory_budget(1_000_000, &pool).unwrap();
+    let gas = vm.remaining_gas();
+    let baseline = pool.reserved_bytes();
+    let key = encoded(&Embedded::Int, vec![integer(42)]);
+    validate_key_record(&vm, &Embedded::Int, &key).unwrap();
+    assert_eq!(pool.reserved_bytes(), baseline);
+    let demand = MAX_STATE_VALUE_NODES * core::mem::size_of::<Node>()
+        + 4 * MAX_STATE_VALUE_SCHEMA_BYTES
+        + norito::canonical_decode_limits(key.len()).max_total_allocated_bytes()
+        + norito::core::DecodeBudgetContext::allocation_layout().size();
+    pool.set_limit_bytes(baseline + demand - 1);
+    let error = validate_key_record(&vm, &Embedded::Int, &key).unwrap_err();
+    assert!(matches!(
+        error,
+        VMError::Deferred(VmDeferral::AllocationDeferred(_))
+    ));
+    assert_eq!(error.metered_gas(), None);
+    assert_eq!(pool.reserved_bytes(), baseline);
+    pool.set_limit_bytes(baseline + demand);
+    validate_key_record(&vm, &Embedded::Int, &key).unwrap();
+    assert_eq!(vm.remaining_gas(), gas);
+    assert_eq!(pool.reserved_bytes(), baseline);
+    drop(vm);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
 fn key_record_bound_is_exact_and_all_physical_paths_sort_by_encoded_bytes() {
     let vm = IVM::new(1_000_000);
     let ty = Embedded::Bytes;

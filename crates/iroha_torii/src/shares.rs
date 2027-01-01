@@ -52,6 +52,12 @@ impl Shares {
         share.try_grow(amount).then_some(share)
     }
 
+    /// Take `amount` for `key`, but never ask for more than the limit: a key that holds nothing
+    /// is not refused, however large the amount.
+    pub fn try_take_at_most_limit(&self, key: impl Into<String>, amount: u64) -> Option<Share> {
+        self.try_take(key, amount.min(self.limit))
+    }
+
     /// What `key` holds now.
     #[cfg(test)]
     pub fn held(&self, key: &str) -> u64 {
@@ -118,6 +124,16 @@ mod tests {
         assert_eq!(shares.held("a"), 5);
         drop(first);
         assert!(shares.held.lock().is_empty(), "unused keys are pruned");
+    }
+
+    #[test]
+    fn an_amount_above_the_limit_takes_the_whole_share() {
+        let shares = Shares::new(10);
+        let whole = shares.try_take_at_most_limit("a", 11);
+        assert!(whole.is_some(), "a key that holds nothing is served");
+        assert_eq!(shares.held("a"), 10);
+        assert!(shares.try_take_at_most_limit("a", 1).is_none());
+        assert!(shares.try_take_at_most_limit("b", 1).is_some());
     }
 
     #[test]

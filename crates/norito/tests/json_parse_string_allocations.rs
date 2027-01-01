@@ -141,6 +141,7 @@ mod field_budget {
         cell::Cell,
         collections::{BTreeMap, HashMap},
     };
+    use url::Url;
 
     fn limits(field: usize, allocation: usize) -> DecodeLimits {
         DecodeLimits::new(16, field, 64, allocation, 32)
@@ -424,6 +425,207 @@ mod field_budget {
             })
         ));
         assert_eq!((parser.allocations, tape.allocations), (0, 0));
+    }
+
+    #[test]
+    fn urls_borrow_plain_text_and_charge_decoded_bytes_once() {
+        let text = format!("https://example.org/é{}", "a".repeat(64 * 1024));
+        let length = text.len();
+        let plain = format!(r#""{text}",0"#);
+        let escaped = plain.replace('é', r"\u00e9");
+        let (expected, url_allocations) = measured_allocations(|| Url::parse(&text).unwrap());
+        let native = Value::String(text);
+
+        for (source, scratch) in [(&plain, 0), (&escaped, 1)] {
+            let exact = DecodeBudgetContext::new(limits(length, length));
+            let mut parser = Parser::new(source);
+            let (result, allocations) =
+                exact.with(|| measured_allocations(|| Url::json_deserialize(&mut parser)));
+            assert_eq!(result.unwrap(), expected);
+            assert_eq!(parser.input_from_pos(), ",0");
+            assert_eq!(allocations, url_allocations + scratch);
+            assert_eq!(exact.consumed_allocated_bytes(), length as u64);
+        }
+        let exact = DecodeBudgetContext::new(limits(length, length));
+        let (result, allocations) =
+            exact.with(|| measured_allocations(|| Url::json_from_value(&native)));
+        assert_eq!(result.unwrap(), expected);
+        assert_eq!(allocations, url_allocations);
+        assert_eq!(exact.consumed_allocated_bytes(), length as u64);
+    }
+
+    #[test]
+    fn url_limits_precede_parsing_and_preserve_string_cursor() {
+        let native = Value::String("abc".into());
+        let sources = [r#""abc""#, r#""\u0061bc""#];
+        for (field, bytes) in [(2, 0), (3, 2)] {
+            let short = DecodeBudgetContext::new(limits(field, bytes));
+            let check_refusal = |(result, allocations): (Result<Url, Error>, usize)| {
+                if field < 3 {
+                    assert_field(result, 3, 2);
+                } else {
+                    assert_eq!(
+                        result
+                            .unwrap_err()
+                            .into_core_error()
+                            .decode_resource_error(),
+                        Some(DecodeResourceError::TotalAllocationExceeded {
+                            attempted: 3,
+                            limit: 2,
+                        })
+                    );
+                }
+                assert_eq!(allocations, 0);
+                assert_eq!(short.consumed_allocated_bytes(), 0);
+            };
+            check_refusal(short.with(|| measured_allocations(|| Url::json_from_value(&native))));
+            check_refusal(short.with(|| {
+                measured_allocations(|| {
+                    <Url as json::JsonObjectKeyOwned>::from_json_key_text("abc")
+                })
+            }));
+            for source in sources {
+                let mut parser = Parser::new(source);
+                check_refusal(
+                    short.with(|| measured_allocations(|| Url::json_deserialize(&mut parser))),
+                );
+                assert_eq!(
+                    parser.position(),
+                    if source.contains('\\') {
+                        1
+                    } else {
+                        source.len()
+                    }
+                );
+            }
+        }
+        let expected = Url::json_from_value(&native).unwrap_err().to_string();
+        assert!(expected.contains("invalid url"));
+        assert_eq!(
+            <Url as json::JsonObjectKeyOwned>::from_json_key_text("abc")
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+        for source in sources {
+            let mut parser = Parser::new(source);
+            let error = Url::json_deserialize(&mut parser).unwrap_err();
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(parser.position(), source.len());
+        }
+    }
+
+    #[test]
+    fn url_map_keys_charge_the_owned_key_and_any_escape_buffer() {
+        type UrlMap = BTreeMap<Url, bool>;
+        let plain = r#"{"https://example.org/":true}"#;
+        let escaped = r#"{"https:\/\/example.org/":true}"#;
+        let native = json::from_json::<Value>(plain).unwrap();
+        let key = "https://example.org/";
+        let base = 1 + norito::core::owned_btree_allocation_bytes::<Url, bool>(1).unwrap();
+        for (source, copies) in [(None, 1), (Some(plain), 1), (Some(escaped), 2)] {
+            let decode = || match source {
+                None => UrlMap::json_from_value(&native),
+                Some(text) => UrlMap::json_deserialize(&mut Parser::new(text)),
+            };
+            let cost = base + copies * key.len();
+            let exact = DecodeBudgetContext::new(limits(key.len(), cost));
+            let map = exact.with(decode).unwrap();
+            assert_eq!(map.get(&Url::parse(key).unwrap()), Some(&true));
+            assert_eq!(exact.consumed_allocated_bytes(), cost as u64);
+            let short = DecodeBudgetContext::new(limits(key.len(), cost - 1));
+            let error = short.with(decode).unwrap_err();
+            assert_eq!(
+                error.into_core_error().decode_resource_error(),
+                Some(DecodeResourceError::TotalAllocationExceeded {
+                    attempted: cost as u64,
+                    limit: (cost - 1) as u64,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_hex_decodes_every_escape_boundary_without_string_storage() {
+        use std::fmt::Write as _;
+
+        for mask in 0..16 {
+            let mut source = String::from("\"");
+            for (index, byte) in b"aF09".iter().copied().enumerate() {
+                if mask & (1 << index) == 0 {
+                    source.push(char::from(byte));
+                } else {
+                    write!(source, "\\u{byte:04x}").unwrap();
+                }
+            }
+            source.push_str("\",0");
+            let context = DecodeBudgetContext::new(limits(4, 4));
+            let mut parser = Parser::new(&source);
+            let (value, allocations) =
+                context.with(|| measured_allocations(|| <[u8; 2]>::json_deserialize(&mut parser)));
+            assert_eq!(value.unwrap(), [0xaf, 9]);
+            assert_eq!(allocations, 0, "{source}");
+            assert_eq!(context.consumed_allocated_bytes(), 4);
+            assert_eq!(parser.input_from_pos(), ",0");
+        }
+        assert!(json::from_json::<[u8; 0]>(r#""""#).unwrap().is_empty());
+    }
+
+    #[test]
+    fn fixed_hex_checks_string_limits_before_length_and_digit_errors() {
+        for source in [r#""Z12""#, r#""\u005A12""#] {
+            for (field, bytes) in [(2, 0), (3, 2)] {
+                let context = DecodeBudgetContext::new(limits(field, bytes));
+                let mut parser = Parser::new(source);
+                let (result, allocations) = context
+                    .with(|| measured_allocations(|| <[u8; 2]>::json_deserialize(&mut parser)));
+                if field < 3 {
+                    assert_field(result, 3, 2);
+                } else {
+                    assert_eq!(
+                        result
+                            .unwrap_err()
+                            .into_core_error()
+                            .decode_resource_error(),
+                        Some(DecodeResourceError::TotalAllocationExceeded {
+                            attempted: 3,
+                            limit: 2
+                        })
+                    );
+                }
+                assert_eq!(context.consumed_allocated_bytes(), 0);
+                assert_eq!(allocations, 0);
+                assert_eq!(
+                    parser.position(),
+                    if source.contains('\\') {
+                        1
+                    } else {
+                        source.len()
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_fixed_hex_allocates_only_its_length_diagnostic() {
+        let text = "Z".repeat(64 * 1024);
+        let plain = format!("\"{text}\"");
+        let escaped = format!(r#""\u005A{}""#, &text[1..]);
+        let length = text.len();
+        let native = Value::String(text);
+        let (expected, diagnostic) = measured_allocations(|| <[u8; 1]>::json_from_value(&native));
+        let expected = expected.unwrap_err().to_string();
+        for source in [&plain, &escaped] {
+            let mut parser = Parser::new(source);
+            let context = DecodeBudgetContext::new(limits(length, length));
+            let (result, allocations) =
+                context.with(|| measured_allocations(|| <[u8; 1]>::json_deserialize(&mut parser)));
+            assert_eq!(result.unwrap_err().to_string(), expected);
+            assert_eq!(allocations, diagnostic);
+            assert_eq!(context.consumed_allocated_bytes(), length as u64);
+            assert_eq!(parser.position(), source.len());
+        }
     }
 
     #[test]
@@ -932,7 +1134,7 @@ mod fast_depth_order {
 }
 
 mod fallback_scratch {
-    //! The default Value adapter admits its original serialization scratch before allocation.
+    //! The default Value adapter admits its serialization scratch before typed parsing.
 
     use super::measured_allocations;
     use norito::{
@@ -982,7 +1184,7 @@ mod fallback_scratch {
     }
 
     #[test]
-    fn scalar_fallback_refuses_before_scratch_and_preserves_cumulative_owner() {
+    fn scalar_fallback_uses_stack_scratch_and_preserves_cumulative_owner() {
         for consuming in [false, true] {
             let value = Value::from(7_u64);
             let refused = DecodeBudgetContext::new(limits(0, 0));
@@ -1007,7 +1209,7 @@ mod fallback_scratch {
         let (result, allocations) =
             owner.with(|| measured_allocations(|| Scalar::json_from_value(&value)));
         assert_eq!(result.unwrap(), Scalar(7));
-        assert_eq!(allocations, 1);
+        assert_eq!(allocations, 0, "the canonical digit fits in stack scratch");
         assert_eq!(owner.consumed_allocated_bytes(), 1);
         let (result, allocations) =
             owner.with(|| measured_allocations(|| Scalar::json_from_value(&value)));

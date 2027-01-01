@@ -69,6 +69,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod application;
 pub mod ballot;
 pub mod board;
 pub mod context;

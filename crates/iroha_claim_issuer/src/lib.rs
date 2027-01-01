@@ -1,6 +1,6 @@
 //! Minamoto XOR claim issuance after version 1 issuance closes.
 //!
-//! The separate adoption importer publishes an immutable lookup. This service
+//! It reads an immutable published lookup, which no program of this release writes, and
 //! authenticates the published Norito file with the independently approved
 //! digest before decoding it. A historical request is a lookup by burn hash,
 //! never a new reading of a retired literal.
@@ -13,7 +13,7 @@
 //! sync. The signer only signs locally. The caller may broadcast only the
 //! exact envelope returned by [`Outcome::Submit`].
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use iroha_data_model::{
     account::{AccountId, MultisigPolicy, curve::CurveId},
@@ -27,7 +27,8 @@ use thiserror::Error;
 mod claim;
 pub use claim::{
     BurnRemark, CLAIM_CHAIN_DISCRIMINANT, CLAIM_REMARK_TYPE, ClaimRecipient, ClaimRequest,
-    LiteralReview, RESERVATION_START_BLOCK, Sora2TxHash, check_literal_whitespace, resolve_v2,
+    LiteralReview, RESERVATION_START_BLOCK, Remark, Sora2TxHash, check_literal_whitespace,
+    resolve_v2,
 };
 
 pub mod custody;
@@ -138,8 +139,7 @@ struct Row {
     hash: [u8; 32],
     index: u32,
     block: u64,
-    version: u64,
-    literal: String,
+    remark: Remark,
     amount: Numeric,
     destination: Option<String>,
     policy: Option<MultisigPolicy>,
@@ -166,10 +166,8 @@ pub struct FrozenBurn<'a> {
     pub index: u32,
     /// Finalized SORA 2 height.
     pub block: u64,
-    /// Original explicit remark version.
-    pub version: u64,
-    /// Original literal retained for audit, never accepted as a request alias.
-    pub literal: &'a str,
+    /// Original remark retained for audit, including one that cannot be read.
+    pub remark: &'a Remark,
     /// Original exact burn amount, including unrepresentable cases.
     pub amount: &'a Numeric,
     /// Canonical destination for resolved recipients.
@@ -233,8 +231,7 @@ impl FrozenRecipients {
                     hash: *burn.sora2_tx_hash.as_bytes(),
                     index: burn.burn_index,
                     block: burn.sora2_block,
-                    version: burn.version,
-                    literal: burn.recipient.to_string(),
+                    remark: Arc::unwrap_or_clone(burn.remark),
                     amount: burn.amount,
                     destination,
                     policy,
@@ -331,8 +328,7 @@ impl FrozenRecipients {
             hash: Sora2TxHash::from_bytes(row.hash),
             index: row.index,
             block: row.block,
-            version: row.version,
-            literal: &row.literal,
+            remark: &row.remark,
             amount: &row.amount,
             destination: row.destination.as_deref(),
             review: row.review.as_deref(),
@@ -393,15 +389,22 @@ pub struct Entitlement {
 
 impl Row {
     fn entitlement(&self) -> Option<Entitlement> {
-        if self.block < RESERVATION_START_BLOCK || !matches!(self.version, 1 | 2) {
+        let Remark::Claim {
+            version: version @ (1 | 2),
+            recipient: literal,
+        } = &self.remark
+        else {
+            return None;
+        };
+        if self.block < RESERVATION_START_BLOCK {
             return None;
         }
         let destination = self.destination.as_ref()?;
-        if self.version == 2 && &self.literal != destination {
+        if *version == 2 && literal != destination {
             return None;
         }
         let mut recipient = resolve_v2(destination).ok()?;
-        match (&mut recipient, self.version, &self.policy) {
+        match (&mut recipient, *version, &self.policy) {
             (ClaimRecipient::Multisig { id, policy }, 1, Some(approved)) => {
                 if AccountId::new_multisig(approved.clone()).id_bytes() != id {
                     return None;

@@ -55,7 +55,7 @@ def test_rust_corpus_keeps_every_lane_state_and_unsigned_range():
     assert record.closing is None
     assert (record.created_at, record.active_from) == (40, 42)
     assert (record.merged.height, record.merged.block_hash, record.merged.result) == (7, "22" * 32, "33" * 32)
-    assert record.params.key_allowed_algorithms == ("bls_normal",)
+    assert record.params.key_allowed_algorithms == ("bls_normal", "ml-dsa")
     assert record.params.due_work_max_lag_ms == 60_000
     assert record.da_layout == SumeragiDataAvailabilityLayout("reed_solomon16", 262144, 4, 2, 16777216, 1024)
     assert running.instance is not None and running.instance.protocol_version == 1

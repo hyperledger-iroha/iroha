@@ -54,12 +54,8 @@ def cargo_record(command, *, features=None, leave_out=(), executables=None):
         return command[command.index(flag) + 1]
     crates = Path(option("--manifest-path")).parent / "crates"
     output = Path(option("--target-dir")) / option("--target") / option("--profile")
-    owners = dict((*release.BINARIES, *(binary for row in release.IN_PLACE_RUNS for binary in row[1])))
+    owners = dict(release.BINARIES)
     libraries = {"iroha_core": ["default", "node", "telemetry"], "iroha_data_model": []}
-    if programs(command)[0] == release.CUT_RUN[0]:
-        libraries["iroha_core"].append("taira-cut")  # Only this run contains the one-time source of the cut.
-    elif programs(command)[0] in (release.SEAT_SIGNER[0], release.CHECKPOINT_CHECK[0]):
-        del libraries["iroha_core"]  # These two do not link the core.
     compiled = {**libraries, **{owners[name]: [] for name in programs(command)}}
     for selected in option("--features").split(","):
         package, _, feature = selected.partition("/")
@@ -3009,14 +3005,14 @@ class TairaPrepareTests(unittest.TestCase):
                     release.parser().parse_args(
                         [command, "--source-mode", "unchecked", *arguments])
 
-    def refuse_record(self, name, message, *, edit=None, run=0, **record):
-        """Change the Cargo record of one run. The preparation must stop there, before any capture."""
+    def refuse_record(self, name, message, *, edit=None, **record):
+        """Change the Cargo record. The preparation must stop there, before any capture."""
         self.out = self.args.output_dir = self.root / ("refused-" + name)
         commands = []
         def build(_root, command, _env, log):
             self.binaries(names=programs(command))
-            self.cargo(command, log, **(record if len(commands) == run else {}))
-            if edit is not None and len(commands) == run:
+            self.cargo(command, log, **record)
+            if edit is not None:
                 log.write_bytes(edit(log.read_bytes()))
             commands.append(command)
         with self.subTest(record=name):
@@ -3024,9 +3020,8 @@ class TairaPrepareTests(unittest.TestCase):
                 with self.assertRaisesRegex(release.PrepareError, message):
                     self.prepare(build=build)
             capture.assert_not_called()
-            self.assertEqual(len(commands), run + 1)
-            logs = ("cargo.log", "cargo-seat-signer.log", "cargo-cut-run.log", "cargo-checkpoint-check.log")
-            self.assertEqual({path.name for path in (self.out / "attempts/000001").iterdir()}, set(logs[:run + 1]))
+            self.assertEqual(len(commands), 1)
+            self.assertEqual({path.name for path in (self.out / "attempts/000001").iterdir()}, {"cargo.log"})
             self.assertFalse((self.out / "result.json").exists())
 
     def test_a_log_without_the_record_of_one_successful_build_is_refused(self):
@@ -3066,16 +3061,6 @@ class TairaPrepareTests(unittest.TestCase):
         for owner, _ in release.TEST_ONLY_FEATURES:
             self.refuse_record(owner, f"the compiled feature list is incomplete: no {owner}$", leave_out=(owner,))
 
-    def feature_list(self, result, name, program, *rows, others=()):
-        """Check one kept list line by line and return its path. `others` are more programs of the same run."""
-        path = self.out / result["attempt"] / name
-        digests = [next(row["sha256"] for row in result["artifacts"] if row["name"] == item) for item in (program, *others)]
-        self.assertEqual(path.read_text().splitlines(), [
-            "commit " + self.args.expected_commit, "target " + self.args.target,
-            *("executable " + digest for digest in digests), *rows])
-        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o400)
-        return path
-
     RELEASE_ROWS = (
         "iroha_cli 2.0.0-rc.2.0 -", "iroha_core 2.0.0-rc.2.0 default,node,telemetry",
         "iroha_data_model 2.0.0-rc.2.0 -", "iroha_kagami 2.0.0-rc.2.0 -",
@@ -3085,11 +3070,15 @@ class TairaPrepareTests(unittest.TestCase):
 
     def test_a_release_keeps_the_exact_feature_list_of_its_validator(self):
         result, _, _ = self.prepare()
-        path = self.feature_list(result, "resolved-features.txt", "iroha3d_taira", *self.RELEASE_ROWS)
+        path = self.out / result["attempt"] / "resolved-features.txt"
+        validator, = (row["sha256"] for row in result["artifacts"] if row["name"] == "iroha3d_taira")
+        self.assertEqual(path.read_text().splitlines(), [
+            "commit " + self.args.expected_commit, "target " + self.args.target, "executable " + validator,
+            *self.RELEASE_ROWS])
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o400)
         self.assertEqual(result["resolved_features_sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
         self.assertEqual({entry.name for entry in path.parent.iterdir()},
                          {"bin", "cargo.log", "capture.json", "resolved-features.txt"})
-        self.assertFalse([key for key in result if key.startswith("seat_signer")])
 
     def refuse_changed_list(self, path):
         """Refuse a completed preparation whose kept list `path` changed, from both of its checkpoints."""
@@ -3135,103 +3124,12 @@ class TairaPrepareTests(unittest.TestCase):
         self.out.chmod(0o700)
         for name, record in (("absent", {key: value for key, value in result.items()
                                          if key != "resolved_features_sha256"}),
-                             ("further field", dict(result, seat_signer_features_sha256="0" * 64))):
+                             ("further field", dict(result, other_features_sha256="0" * 64))):
             with self.subTest(field=name):
                 (self.out / "result.json").unlink()
                 release.write_record(self.out / "result.json", record)
                 with self.assertRaisesRegex(release.PrepareError, "completed preparation identity differs"):
                     self.prepare(build=lambda *_: self.fail("an incomplete record started a build"))
-
-    def test_the_seat_signer_has_its_own_run_and_its_own_feature_list(self):
-        self.args.with_seat_signer = True
-        result, _, compiled = self.prepare()
-        ordinary, signer, cut, check = (call.args[1] for call in compiled.call_args_list)
-        self.assertEqual([programs(cut), programs(check)],
-                         [["taira-cut-run", "taira-verify-history", "taira-cut-transactions"], ["taira-checkpoint-check"]])
-        self.assertEqual(ordinary, release.build_command(self.source, self.target, "/fixed/cargo", self.args.target))
-        self.assertEqual(programs(signer), ["taira-seat-sign"])
-        self.assertEqual([signer[index + 1] for index, flag in enumerate(signer) if flag in ("-p", "--features")],
-                         ["iroha_adoption_import", "iroha_adoption_import/seat-sign"])
-        self.assertEqual(signer[:ordinary.index("-p")], ordinary[:ordinary.index("-p")])
-        self.assertEqual(result["seat_signer_command"], signer)
-        self.assertEqual([(row["name"], row["package"]) for row in result["artifacts"]],
-                         [*release.BINARIES, *((name, "iroha_adoption_import") for name in (
-                             "taira-seat-sign", "taira-cut-run", "taira-verify-history", "taira-cut-transactions",
-                             "taira-checkpoint-check"))])
-        # The first list is that of a release without the signer. The second has no core.
-        first = self.feature_list(result, "resolved-features.txt", "iroha3d_taira", *self.RELEASE_ROWS)
-        second = self.feature_list(result, "resolved-features-taira-seat-sign.txt", "taira-seat-sign",
-                                   "iroha_adoption_import 2.0.0-rc.2.0 seat-sign", "iroha_data_model 2.0.0-rc.2.0 -",
-                                   "proc-macro2 1.0.107 default,proc-macro")
-        self.assertEqual([result["resolved_features_sha256"], result["seat_signer_features_sha256"]],
-                         [hashlib.sha256(path.read_bytes()).hexdigest() for path in (first, second)])
-        self.assertEqual(stat.S_IMODE((second.parent / "cargo-seat-signer.log").stat().st_mode), 0o400)
-        self.refuse_changed_list(second)
-        self.args.with_seat_signer = False
-        with self.assertRaisesRegex(release.PrepareError, "checkpoint belongs to different inputs"):
-            self.prepare(build=lambda *_: self.fail("a release without the signer reused this preparation"))
-
-    def test_the_cut_run_and_the_checkpoint_check_have_their_own_run_and_their_own_feature_list(self):
-        self.args.with_seat_signer = True
-        result, _, compiled = self.prepare()
-        ordinary, _, *others = (call.args[1] for call in compiled.call_args_list)
-        for command, name, more, feature, field, rows in zip(
-                others, ("taira-cut-run", "taira-checkpoint-check"), (["taira-verify-history", "taira-cut-transactions"], []),
-                ("cut-run", "adoption-tools"), ("cut_run", "checkpoint_check"),
-                (["iroha_core 2.0.0-rc.2.0 default,node,taira-cut,telemetry"], []), strict=True):
-            with self.subTest(program=name):
-                self.assertEqual(programs(command), [name, *more])
-                self.assertEqual([command[index + 1] for index, flag in enumerate(command) if flag in ("-p", "--features")],
-                                 ["iroha_adoption_import", "iroha_adoption_import/" + feature])
-                self.assertEqual(command[:ordinary.index("-p")], ordinary[:ordinary.index("-p")])
-                self.assertEqual(result[field + "_command"], command)
-                path = self.feature_list(result, f"resolved-features-{name}.txt", name,
-                                         "iroha_adoption_import 2.0.0-rc.2.0 " + feature, *rows,
-                                         "iroha_data_model 2.0.0-rc.2.0 -", "proc-macro2 1.0.107 default,proc-macro",
-                                         others=more)
-                self.assertEqual(result[field + "_features_sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
-                log = path.parent / f"cargo-{field.replace('_', '-')}.log"
-                self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o400)
-                self.refuse_changed_list(path)
-
-    def test_the_records_of_the_cut_run_and_of_the_checkpoint_check_are_checked_like_the_first(self):
-        self.args.with_seat_signer = True
-        for run, name in ((2, "taira-cut-run"), (3, "taira-checkpoint-check")):
-            message = "does not describe one successful build of " + name
-            self.refuse_record(name + "-missing", message, run=run, edit=lambda _raw: b"fixture compiler output\n")
-            self.refuse_record(name + "-failed", message, run=run,
-                               edit=lambda raw: raw.replace(b'"success":true', b'"success":false'))
-            self.refuse_record(name + "-names-validator", message, run=run, executables={
-                name: self.target / self.args.target / "release/iroha3d_taira"})
-            self.refuse_record(name + "-fixtures", "test-only feature iroha_data_model/test-fixtures", run=run,
-                               features={"iroha_data_model": ["test-fixtures"]})
-            self.refuse_record(name + "-incomplete", "list is incomplete: no iroha_data_model", run=run,
-                               leave_out=("iroha_data_model",))
-        # The run of the cut makes three programs. Each must stand in Cargo's record.
-        for name in ("taira-verify-history", "taira-cut-transactions"):
-            self.refuse_record(name + "-names-validator", "one successful build of taira-cut-run and taira-verify-history "
-                               "and taira-cut-transactions", run=2, executables={
-                                   name: self.target / self.args.target / "release/iroha3d_taira"})
-        # The one-time source of the cut belongs into exactly one of the four runs.
-        self.refuse_record("run-without-source", "taira-cut-run was compiled without iroha_core/taira-cut", run=2,
-                           features={"iroha_core": ["node"]})
-        self.refuse_record("validator-with-source", "iroha3d_taira was compiled with iroha_core/taira-cut",
-                           features={"iroha_core": ["node", "taira-cut"]})
-
-    def test_the_record_of_the_seat_signer_is_checked_like_the_first(self):
-        self.args.with_seat_signer = True
-        name = "does not describe one successful build of taira-seat-sign"
-        self.refuse_record("signer-missing", name, run=1, edit=lambda _raw: b"fixture compiler output\n")
-        self.refuse_record("signer-failed", name, run=1, edit=lambda raw: raw.replace(b'"success":true', b'"success":false'))
-        self.refuse_record("signer-names-validator", name, run=1, executables={
-            "taira-seat-sign": self.target / self.args.target / "release/iroha3d_taira"})
-        self.refuse_record("signer-fixtures", "test-only feature iroha_data_model/test-fixtures", run=1,
-                           features={"iroha_data_model": ["test-fixtures"]})
-        self.refuse_record("signer-incomplete", "list is incomplete: no iroha_data_model", run=1,
-                           leave_out=("iroha_data_model",))
-        # A refused validator stops the preparation before the signer is built.
-        self.refuse_record("validator-first", "test-only feature iroha_core/iroha-core-tests",
-                           features={"iroha_core": ["iroha-core-tests"]})
 
 
 if __name__ == "__main__":

@@ -66,9 +66,8 @@ private func canonicalRequestV1TransportQuery(_ raw: String?) -> String? {
 }
 
 func canonicalRequestAccountHeaderValue(_ accountId: String) -> String? {
-    if let address = try? AccountAddress.parseEncoded(accountId),
-       let canonicalHex = try? address.canonicalHex() {
-        return canonicalHex
+    if let address = try? AccountAddress.parseEncoded(accountId) {
+        return address.canonicalHex()
     }
     guard !accountId.hasPrefix("0x"),
           accountId.utf8.count <= canonicalRequestMaxAliasLiteralBytesV1,
@@ -311,7 +310,7 @@ public struct CanonicalRequest {
         }
         let canonicalQuery = try canonicalQueryString(from: query)
         let hash = SHA256.hash(data: body)
-        let bodyHex = hash.compactMap { String(format: "%02x", $0) }.joined()
+        let bodyHex = HexEncoding.encode(hash)
         let rendered = "\(exactMethod.uppercased())\n\(exactPath)\n\(canonicalQuery)\n\(bodyHex)"
         return Data(rendered.utf8)
     }

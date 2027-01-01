@@ -7,6 +7,7 @@ theorems quantify over arbitrary following fields. -/
 
 -- Rust: crates/norito/src/core.rs::fn encode_varint(
 -- Rust: crates/norito/src/core.rs::fn write_seq_len<
+-- Rust: crates/norito/src/core.rs::fn write_seq_len_with_flags<
 -- Rust: crates/norito/src/core.rs::fn write_len_with_flags<
 -- Rust: crates/norito/src/core.rs::fn default_encode_flags()
 -- Rust: crates/fastpq_prover/src/backend/deep_proof.rs::const MAX_FRAME_BYTES:

@@ -308,7 +308,11 @@ class NexusAppError(RuntimeError):
 
 @dataclass(frozen=True)
 class NexusAppConfig:
-    """Static configuration for a Nexus app facade instance."""
+    """Static configuration for a Nexus app facade instance.
+
+    Connect tokens and signed requests need an ``https`` ``base_url``. ``allow_local_http=True``
+    also admits plain ``http`` and ``ws`` to a local development node.
+    """
 
     network_id: NetworkId
     account_chain_discriminant: int
@@ -317,6 +321,7 @@ class NexusAppConfig:
     node: Optional[str] = None
     signing_public_key: Optional[bytes] = None
     app_metadata: Optional[Mapping[str, Any]] = None
+    allow_local_http: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -887,7 +892,7 @@ class DefaultNexusConnectTransport:
         from .client import ToriiClient
         from .connect import bootstrap_connect_preview_session
 
-        torii_client = ToriiClient(config.base_url)
+        torii_client = ToriiClient(config.base_url, allow_local_http=config.allow_local_http)
         bootstrap = bootstrap_connect_preview_session(
             torii_client,
             network_id=config.network_id,
@@ -1152,7 +1157,7 @@ class NexusAppClient:
         if torii_client is None and config.base_url:
             from .client import ToriiClient
 
-            torii_client = ToriiClient(config.base_url)
+            torii_client = ToriiClient(config.base_url, allow_local_http=config.allow_local_http)
         self.torii_client = torii_client
 
     def start_connect(self, options: Optional[NexusConnectOptions] = None) -> NexusConnectSession:

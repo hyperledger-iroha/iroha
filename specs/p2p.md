@@ -839,6 +839,31 @@ trust_min_score = -20              # drop trust gossip at or below this score
   terminated. Operators whose legitimate peers share a NAT may raise the cap,
   but it remains enabled by default. Rejections increment
   `p2p_preauth_source_cap_reject_total` without consuming a global slot.
+- A full connection table (`max_total_connections` or `max_incoming`) stays open
+  to new sources. A newcomer that passes the address policy takes the slot of the
+  oldest unauthenticated connection of the source that holds the most slots,
+  unless that source would end up with fewer slots than the newcomer's. Sources
+  are compared by IPv4 /24 or IPv6 /48, and within one of those by IPv4 address or
+  IPv6 /64. A dial of this node to a topology member or relay hub takes such a slot
+  from any source. A connection from the configured IP address of a topology member
+  never yields.
+- A topology member that is configured by host name, or that connects from another
+  address than the configured one, is recognized by the source on which it proved its
+  identity last since this node started. While the member has no connection here, the
+  newest unauthenticated connection from that source does not yield to newcomers, and
+  a dial of this node takes it only if no other unauthenticated connection is left.
+  This is one slot for each member, which the member keeps anyway once it has
+  identified itself. The node makes no DNS lookup for this and uses no DNS answer:
+  whoever forges one could otherwise protect connections of its own. Before the first
+  proof, and after a proof on an outbound connection only, such a member is an
+  ordinary source, and this node's own dial reaches it.
+- A newcomer never ends an authenticated session. If no unauthenticated connection
+  is left, a dial of this node to a topology member or relay hub ends an inbound
+  observer instead, one at a time and at most one every 30 seconds, so the repeated
+  dials to a dead validator do not end one session after another. An observer is an
+  authenticated peer that is neither a topology member nor trusted nor a relay hub;
+  the committee peers of data spaces are observers here. Its slot is free after its
+  teardown, so the dial gets it with a later attempt.
 - `transaction_gossip_size` may be lowered to reduce per-message admission work,
   but cannot exceed 512. The canonical decoder rejects transaction, route, or
   routing-plan sequences above that ceiling before allocating or decoding their
