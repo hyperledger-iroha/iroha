@@ -108,11 +108,11 @@ class ProbeTests(unittest.TestCase):
     CONFIG = {"status": "ready", "node_identity": {"network_id": "n"}}
     REPLAY = {"outcome": "matched", "tip_height": 7, "replayed_to": 7, "divergence": None,
               "missing_height": None, "start": {"source": "snapshot", "height": 7}}
-    SAFETY = {"global_height": 7, "records": 2}
+    SAFETY = {"root_height": 7, "records": 2}
 
     def test_complete_reports_pass(self):
         row = rehearsal.check_probes(self.CONFIG, self.REPLAY, self.SAFETY, 7)
-        self.assertEqual((row["tip_height"], row["global_height"], row["records"]), (7, 7, 2))
+        self.assertEqual((row["tip_height"], row["root_height"], row["records"]), (7, 7, 2))
 
     def test_each_incomplete_report_is_refused(self):
         for config, replay, safety in (
@@ -120,7 +120,7 @@ class ProbeTests(unittest.TestCase):
                 (self.CONFIG, {**self.REPLAY, "outcome": "diverged"}, self.SAFETY),
                 (self.CONFIG, {**self.REPLAY, "replayed_to": 6}, self.SAFETY),
                 (self.CONFIG, {**self.REPLAY, "tip_height": 6, "replayed_to": 6}, self.SAFETY),
-                (self.CONFIG, self.REPLAY, {**self.SAFETY, "global_height": None}),
+                (self.CONFIG, self.REPLAY, {**self.SAFETY, "root_height": None}),
                 (self.CONFIG, self.REPLAY, {**self.SAFETY, "records": 0})):
             with self.subTest(config=config, replay=replay, safety=safety), self.assertRaises(Refusal):
                 rehearsal.check_probes(config, replay, safety, 7)
@@ -193,6 +193,49 @@ class ProcessTests(Scratch):
                 net.balance(release, "unknown")
         query.assert_called_once_with(release, citizens / "recipient.toml", "ledger", "asset", "get",
                                       "--definition", "xor", "--account", "recipient")
+
+    def test_governance_needs_healthy_network_time_on_each_peer(self):
+        net = self.network()
+        ready = {
+            "enforcement_mode": "reject", "fallback": False, "sample_count": 3, "peer_count": 3,
+            "health": {"healthy": True, "min_samples_ok": True, "offset_ok": True, "confidence_ok": True},
+        }
+        with mock.patch.object(net, "status", return_value=ready) as status:
+            self.assertTrue(net.time_ready())
+            self.assertEqual(status.call_args_list, [mock.call(p, "/v1/time/now") for p in rehearsal.PEERS])
+        for bad in ({"fallback": True}, {"enforcement_mode": "warn"}, {"sample_count": 0},
+                    {"peer_count": 2}, {"sample_count": True}, {"health": None},
+                    {"health": {**ready["health"], "min_samples_ok": False}}):
+            replies = [ready] * 3 + [{**ready, **bad}]
+            with self.subTest(bad=bad), mock.patch.object(net, "status", side_effect=replies):
+                self.assertFalse(net.time_ready())
+        with mock.patch.object(net, "status", return_value={}):
+            self.assertFalse(net.time_ready())
+
+    def test_snapshot_location_follows_kura_and_overlay_is_temporary(self):
+        net = self.network()
+        net.root.mkdir(parents=True)
+        config = net.config(1)
+        config.write_text('[kura]\nstore_dir = "custom/peer1"\n')
+        self.assertEqual(net.snapshots(1), net.root / "custom/peer1/snapshot")
+        before = rehearsal.manifest(net.root)
+        selected = self.tmp / 'empty "snapshot"'
+        selected.mkdir()
+        overlays = []
+
+        def check_probe(args, **options):
+            overlay = Path(args[args.index("--config") + 1])
+            overlays.append(overlay)
+            self.assertEqual(rehearsal.tomllib.loads(overlay.read_text()), {
+                "extends": str(config), "snapshot": {"store_dir": str(selected)},
+            })
+            self.assertNotIn("SNAPSHOT_STORE_DIR", options["env"])
+            raise subprocess.TimeoutExpired(args, 1)
+
+        with mock.patch.object(subprocess, "run", side_effect=check_probe), self.assertRaises(subprocess.TimeoutExpired):
+            net.probe(mock.Mock(bin=self.tmp), 1, ["--check-replay"], snapshots=selected)
+        self.assertFalse(overlays[0].exists())
+        self.assertEqual(rehearsal.manifest(net.root), before)
 
     def test_teardown_ends_own_children_and_no_other_process(self):
         net = self.network()

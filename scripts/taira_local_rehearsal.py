@@ -6,7 +6,8 @@
     python3 scripts/taira_local_rehearsal.py replacement --former-bin DIR --candidate-bin DIR --run DIR
 
 A binary directory holds `iroha3d_taira`, `iroha` and `kagami` of one release. The run directory
-must not exist. It receives `evidence.json`, the logs and, with `--keep`, the generated networks.
+must not exist. The update candidate must support `--check-config --check-safety-record`.
+The directory receives `evidence.json`, the logs and, with `--keep`, the generated networks.
 
 The script builds nothing, uses no service manager and names no host other than 127.0.0.1. It
 generates every key itself and signals only its own unreaped children. One network path serves
@@ -34,6 +35,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 import traceback
@@ -133,11 +135,11 @@ def check_probes(config: dict, replay: dict, safety: dict, tip: int) -> dict:
     require(replay.get("outcome") == "matched" and replay.get("tip_height") == tip
             and replay.get("replayed_to") == tip and replay.get("divergence") is None
             and replay.get("missing_height") is None, "the replay did not match through the tip")
-    height, records = safety.get("global_height"), safety.get("records")
+    height, records = safety.get("root_height"), safety.get("records")
     require(type(height) is int and height > 0 and type(records) is int and records > 0,
             "the global safety record is not readable")
     return {"network_id": config["node_identity"]["network_id"], "tip_height": tip,
-            "replay_start": replay.get("start"), "global_height": height, "records": records}
+            "replay_start": replay.get("start"), "root_height": height, "records": records}
 
 
 def refused_history(exit_code: int, stdout: bytes, stderr: bytes) -> dict:
@@ -401,7 +403,8 @@ class Network:
         return self.path(peer, "sumeragi", "records_dir")
 
     def snapshots(self, peer: int) -> Path:
-        return self.state(peer) / "snapshot"
+        """Generated Taira configs use the snapshot directory derived from the Kura store."""
+        return self.path(peer, "kura", "store_dir") / "snapshot"
 
     def record_rows(self) -> dict:
         return {str(peer): manifest(self.records(peer)) for peer in PEERS}
@@ -445,7 +448,7 @@ class Network:
         require(peer not in self.children, f"peer {peer} already runs")
         fresh = start_decision(self.state(peer), self.records(peer),
                                self.path(peer, "sumeragi", "installation_log"))
-        (self.snapshots(peer) / "generations").mkdir(parents=True, exist_ok=True)
+        # The first boot must see a pristine Kura store. The daemon creates its snapshot directory.
         with contextlib.suppress(OSError):
             os.fstat(SIGNER_FD)
             raise Refusal(f"descriptor {SIGNER_FD} is in use")
@@ -456,7 +459,7 @@ class Network:
                 self.children[peer] = subprocess.Popen(
                     [release.bin / "iroha3d_taira", "--sora", "--config", self.config(peer), *fresh],
                     cwd=self.state(peer), stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                    env=environment(self.run, SNAPSHOT_STORE_DIR=str(self.snapshots(peer)), LOG_LEVEL="info"),
+                    env=environment(self.run, LOG_LEVEL="info"),
                     pass_fds=(SIGNER_FD,), start_new_session=True)
         finally:
             os.close(source)
@@ -506,15 +509,31 @@ class Network:
 
     # Loopback reads
 
-    def status(self, peer: int) -> dict:
+    def status(self, peer: int, path: str = "/status") -> dict:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        request = urllib.request.Request(f"http://127.0.0.1:{self.api + peer}/status",
+        request = urllib.request.Request(f"http://127.0.0.1:{self.api + peer}{path}",
                                          headers={"Accept": "application/json"})
         try:
             with opener.open(request, timeout=8) as response:
                 return json.loads(response.read(2 << 20))
         except (OSError, ValueError):
             return {}
+
+    def time_ready(self) -> bool:
+        """Check the full Taira clock policy before submitting a governance transaction."""
+        self.alive()
+        for peer in PEERS:
+            sample = self.status(peer, "/v1/time/now")
+            if sample.get("enforcement_mode") != "reject" or sample.get("fallback") is not False:
+                return False
+            health = sample.get("health")
+            checks = ("healthy", "min_samples_ok", "offset_ok", "confidence_ok")
+            if not isinstance(health, dict) or not all(health.get(key) is True for key in checks):
+                return False
+            used, peers = sample.get("sample_count"), sample.get("peer_count")
+            if type(used) is not int or type(peers) is not int or not 0 < used <= peers:
+                return False
+        return True
 
     def heights(self) -> list[int]:
         return [self.status(peer).get("blocks") or 0 for peer in PEERS]
@@ -583,11 +602,21 @@ class Network:
     # Offline checks
 
     def probe(self, release: Release, peer: int, flags, config=None, snapshots=None, name="probe"):
-        child = subprocess.run(
-            [release.bin / "iroha3d_taira", "--sora", "--config", config or self.config(peer), *flags],
-            cwd=self.state(peer), stdin=subprocess.DEVNULL, capture_output=True,
-            env=environment(self.run, SNAPSHOT_STORE_DIR=str(snapshots or self.snapshots(peer))),
-            timeout=self.bounds.seconds("probe"))
+        path = config or self.config(peer)
+        with contextlib.ExitStack() as stack:
+            if snapshots is not None:
+                # Node configuration ignores environment overrides. Select the replay image
+                # without editing the stopped validator's configuration or snapshot store.
+                overlay = stack.enter_context(tempfile.NamedTemporaryFile(
+                    mode="w", dir=self.run / "tmp", suffix=".toml", encoding="utf-8"))
+                overlay.write(f"extends = {json.dumps(str(path), ensure_ascii=False)}\n"
+                              f"[snapshot]\nstore_dir = {json.dumps(str(snapshots), ensure_ascii=False)}\n")
+                overlay.flush()
+                path = Path(overlay.name)
+            child = subprocess.run(
+                [release.bin / "iroha3d_taira", "--sora", "--config", path, *flags],
+                cwd=self.state(peer), stdin=subprocess.DEVNULL, capture_output=True,
+                env=environment(self.run), timeout=self.bounds.seconds("probe"))
         stem = self.run / "logs" / f"{name}{flags[0]}-peer{peer}"
         stem.with_suffix(".out").write_bytes(child.stdout)
         stem.with_suffix(".err").write_bytes(child.stderr)
@@ -605,7 +634,7 @@ class Network:
             rows.append(check_probes(
                 self.report(release, peer, ["--check-config", "--json"], name=name),
                 self.report(release, peer, ["--check-replay"], name=name),
-                self.report(release, peer, ["--check-safety-record"], name=name), len(journal)))
+                self.report(release, peer, ["--check-safety-record", "--check-config"], name=name), len(journal)))
         # A graceful stop leaves a snapshot at the tip, which would hide the older blocks. So also
         # replay from the former release's earlier snapshots, and once from genesis.
         for peer in PEERS:
@@ -757,8 +786,9 @@ def rollback(args, net: Network, evidence: Evidence, former: Release, candidate:
         for path, raw in kept.items():
             path.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
         for peer in PEERS:
-            require(net.probe(candidate, peer, ["--check-safety-record"], name="corrupt").returncode != 0,
-                    f"the candidate read a changed record of peer {peer}")
+            refusal = net.probe(candidate, peer, ["--check-safety-record", "--check-config"], name="corrupt")
+            require(refusal.returncode != 0 and b"invalid Sumeragi safety record" in refusal.stderr,
+                    f"the candidate did not identify the changed record of peer {peer}")
         row.update(watch_refusal(net, candidate, "corrupt-candidate", args.idle_seconds))
         for path, raw in kept.items():
             path.write_bytes(raw)
@@ -861,6 +891,7 @@ def routes(net: Network, release: Release, client: Path) -> dict:
 
 def propose_routes(args, net: Network, evidence: Evidence, release: Release, client: Path):
     def propose(name: str, actions: list, by: Path, expect=0) -> bytes:
+        net.bounds.until("start", "healthy network time on all four validators", net.time_ready)
         path = net.run / "tmp" / f"{name}.json"
         path.write_text(json.dumps(actions))
         return net.iroha(release, by, "sccp", "governance", "propose", "--actions", path, expect=expect, name=name)
