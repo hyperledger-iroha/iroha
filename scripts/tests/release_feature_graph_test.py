@@ -2648,6 +2648,8 @@ def test_taira_docker_features_are_scoped_to_the_reviewed_workspace_targets(tmp_
     for owner, feature in (
         ("irohad", "profiling-endpoint"),
         ("irohad", "telegram-alerts"),
+        ("irohad", "xmss-finality"),
+        ("iroha_kagami", "xmss-finality"),
         ("iroha_torii", "taira-connect-bin"),
         ("iroha_torii", "zk-proof-tags"),
     ):
@@ -2669,6 +2671,8 @@ def test_taira_docker_features_are_scoped_to_the_reviewed_workspace_targets(tmp_
     for changed in (
         source.replace('if [ "${CONFIG_PROFILE}" = "taira" ]', 'if [ "${CONFIG_PROFILE}" = "single" ]'),
         source.replace("irohad/profiling-endpoint", "irohad/dev-tools"),
+        source.replace("irohad/xmss-finality,", ""),
+        source.replace(",iroha_kagami/xmss-finality", ""),
         source.replace("iroha_torii/taira-connect-bin,", ""),
         source.replace("iroha_torii/zk-proof-tags,", ""),
     ):

@@ -242,6 +242,8 @@ TAIRA_DOCKER_FEATURES = (
     "iroha_torii/zk-proof-tags",
     "irohad/telegram-alerts",
     "irohad/profiling-endpoint",
+    "irohad/xmss-finality",
+    "iroha_kagami/xmss-finality",
 )
 REQUIRED_FEATURES = {
     "irohad": (
