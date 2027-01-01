@@ -69,9 +69,10 @@ impl Fixture {
             .clone()
     }
 
-    /// The seated fixture as `--citizen-referenda` and `--escrow-court-public-key` found it: the
-    /// recipe that combines SCCP with citizen referenda, a voting asset with a fixed scale, the
-    /// fixture ballot custody that `referendum_seating_config_toml` names, and one court member.
+    /// The seated fixture as `--citizen-referenda`, `--escrow-court-public-key` and
+    /// `--fhe-governor-public-key` found it: the recipe that combines SCCP with citizen referenda,
+    /// a voting asset with a fixed scale, the fixture ballot custody that
+    /// `referendum_seating_config_toml` names, one court member and one FHE governor.
     pub(crate) fn seated_with_referenda() -> Self {
         static FIXTURE: std::sync::OnceLock<Fixture> = std::sync::OnceLock::new();
         FIXTURE
@@ -81,12 +82,14 @@ impl Fixture {
                         .expect("compiled recipe");
                 let custody = fixture_ballot_custody();
                 let court = AccountId::new(key(103, Algorithm::Ed25519).public_key().clone());
+                let governor = AccountId::new(key(104, Algorithm::Ed25519).public_key().clone());
                 let governance = seated_governance(Some(&custody));
                 let mut instructions =
                     seated_citizen_instructions(&governance, NumericSpec::fractional(9));
                 instructions.extend(civic_genesis_instructions(
                     Some(&custody),
                     Some(&court),
+                    Some(&governor),
                     |_| false,
                 ));
                 Self::build_with_governance(

@@ -16209,6 +16209,18 @@
    ]
   },
   {
+   "id": "deploy.taira_fhe_governor",
+   "role": "consumer",
+   "summary": "Genesis seating that grants one account the scoped permission to govern one Taira FHE policy.",
+   "component": "iroha_cli",
+   "tasks": ["C.6", "C.7", "C.9"],
+   "files": [
+    {"path": "crates/iroha_cli/src/deployment_genesis_fixture.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true},
+    {"path": "crates/iroha_cli/src/taira_parliament_seating.rs", "patterns": ["bfv", "fhe"]},
+    {"path": "crates/iroha_cli/src/taira_parliament_seating_tests.rs", "patterns": ["fhe"], "cfg": ["test"], "test_only": true}
+   ]
+  },
+  {
    "id": "bridge.identifier_receipts",
    "component": "connect_norito_bridge",
    "role": "consumer",

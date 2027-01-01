@@ -14795,6 +14795,12 @@
    {
     "family": "rust",
     "path": "crates/iroha_cli/src/taira_parliament_seating.rs",
+    "product": "soracloud_fhe",
+    "symbols": ["fhe_governance_permission"]
+   },
+   {
+    "family": "rust",
+    "path": "crates/iroha_cli/src/taira_parliament_seating.rs",
     "product": "voting",
     "symbols": ["grants_parliament_manager", "parliament_parameters"]
    },
