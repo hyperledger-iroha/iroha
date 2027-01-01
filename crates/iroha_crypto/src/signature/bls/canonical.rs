@@ -89,11 +89,24 @@ pub(super) fn signature_nonzero(bytes: &[u8]) -> Result<(), Failure> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TYPED_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Typed point decodes this thread ran, so tests can show that acceptance needs none.
+#[cfg(test)]
+pub(crate) fn typed_decodes_for_tests() -> usize {
+    TYPED_DECODES.with(std::cell::Cell::get)
+}
+
 /// Decode a canonical nonidentity key with the original checked point parser.
 pub(super) fn public_key<E: EngineBLS>(bytes: &[u8]) -> Result<(PublicKey<E>, Encoding), Failure> {
     if all_zero(bytes) {
         return Err(Failure::PublicKeyZero);
     }
+    #[cfg(test)]
+    TYPED_DECODES.with(|count| count.set(count.get() + 1));
     let key = PublicKey::<E>::from_bytes(bytes).map_err(Failure::PublicKeyDecode)?;
     let canonical = encode(&key).ok_or(Failure::PublicKeyInvalid)?;
     if canonical.as_slice() != bytes {
@@ -108,6 +121,8 @@ pub(super) fn public_key<E: EngineBLS>(bytes: &[u8]) -> Result<(PublicKey<E>, En
 /// Decode a canonical nonidentity signature with exact existing error ordering.
 pub(super) fn signature<E: EngineBLS>(bytes: &[u8]) -> Result<(Signature<E>, Encoding), Failure> {
     signature_nonzero(bytes)?;
+    #[cfg(test)]
+    TYPED_DECODES.with(|count| count.set(count.get() + 1));
     let signature = Signature::<E>::from_bytes(bytes).map_err(|_| Failure::SignatureInvalid)?;
     let canonical = encode(&signature).ok_or(Failure::SignatureInvalid)?;
     if canonical.as_slice() != bytes {

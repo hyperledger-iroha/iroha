@@ -7170,7 +7170,6 @@ class TairaDevnetTests(unittest.TestCase):
                 "taira_source_observation.py",
                 "taira_update.py",
                 "taira_update_guest.py",
-                "taira_update_handoff.py",
                 "taira_validator_unit.py",
                 "update_taira_privacy_rollout_pins.py",
             },

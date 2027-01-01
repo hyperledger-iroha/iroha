@@ -510,28 +510,34 @@ impl AliasStorage {
         storage.metrics = Some(metrics);
         storage
     }
-    /// Insert or update an alias record.
+    /// Insert an alias or update its record at the same unique Merkle index.
     ///
     /// # Errors
-    /// Returns [`AliasError::Poison`] when the alias or index map lock is poisoned.
+    /// Returns [`AliasError::IndexConflict`] if either key is already paired with a
+    /// different key, [`AliasError::Poison`] for a poisoned map lock, or
+    /// [`AliasError::Signing`] if attestation fails. Both maps are unchanged on error.
     #[instrument(skip(self))]
     pub fn put(&self, record: AliasRecord) -> Result<AliasEvent, AliasError> {
         let attestation = self.attester.sign_record(&record)?;
         let index = record.index;
         let alias = record.alias.clone();
         {
+            // Acquire both locks before changing either side of the binding.
             let mut by_alias = self
                 .inner
                 .write()
                 .map_err(|_| AliasError::Poison("alias"))?;
-            by_alias.insert(alias.clone(), record.clone());
-        }
-        {
             let mut by_index = self
                 .index
                 .write()
                 .map_err(|_| AliasError::Poison("index"))?;
-            by_index.insert(index, alias.clone());
+            if by_alias.get(&alias).is_some_and(|old| old.index != index)
+                || by_index.get(&index).is_some_and(|name| name != &alias)
+            {
+                return Err(AliasError::IndexConflict { alias, index });
+            }
+            by_alias.insert(alias.clone(), record.clone());
+            by_index.insert(index, alias);
         }
         Ok(AliasEvent::Recorded(AliasRecordedEvent {
             record,
@@ -601,6 +607,14 @@ impl AliasStorage {
 /// Errors returned by alias operations.
 #[derive(Debug, Error)]
 pub enum AliasError {
+    /// The alias or its stable Merkle index already has a different binding.
+    #[error("binding alias {alias} to {index:?} conflicts with an existing binding")]
+    IndexConflict {
+        /// Requested alias.
+        alias: Name,
+        /// Requested Merkle index.
+        index: AliasIndex,
+    },
     /// Provided alias was not found.
     #[error("alias not found: {0}")]
     NotFound(Name),
@@ -936,6 +950,46 @@ mod tests {
         assert_eq!(resolved_by_index.alias, alias);
     }
     #[test]
+    fn storage_preserves_a_unique_stable_index_across_updates() {
+        let storage = alias_storage();
+        let mut record = AliasRecord::new(
+            "first".parse().unwrap(),
+            owner(),
+            AliasTarget::Custom(vec![1]),
+            AliasIndex(1),
+        );
+        storage.put(record.clone()).expect("insert alias");
+        record.target = AliasTarget::Custom(vec![2]);
+        storage.put(record.clone()).expect("update target");
+
+        let mut moved = record.clone();
+        moved.index = AliasIndex(2);
+        assert!(matches!(
+            storage.put(moved),
+            Err(AliasError::IndexConflict {
+                index: AliasIndex(2),
+                ..
+            })
+        ));
+        let mut conflicting = record.clone();
+        conflicting.alias = "second".parse().unwrap();
+        assert!(matches!(
+            storage.put(conflicting.clone()),
+            Err(AliasError::IndexConflict {
+                index: AliasIndex(1),
+                ..
+            })
+        ));
+
+        assert_eq!(
+            storage.resolve(&record.alias).unwrap(),
+            Some(record.clone())
+        );
+        assert_eq!(storage.resolve_index(record.index).unwrap(), Some(record));
+        assert_eq!(storage.resolve(&conflicting.alias).unwrap(), None);
+        assert_eq!(storage.resolve_index(AliasIndex(2)).unwrap(), None);
+    }
+    #[test]
     fn service_resolve_success() {
         let service = alias_service();
         let alias = Name::from_str("alice").expect("valid");
@@ -980,12 +1034,11 @@ mod tests {
             AliasTarget::Custom(vec![1, 2, 3]),
             AliasIndex(1),
         );
-        // Pre-populate alias map so alias lock isn't poisoned.
         storage
-            .inner
-            .write()
-            .expect("setup should not be poisoned")
-            .insert(alias.clone(), record.clone());
+            .put(record.clone())
+            .expect("install original record");
+        let mut replacement = record.clone();
+        replacement.target = AliasTarget::Custom(vec![4]);
         let storage_clone = storage.clone();
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let _guard = storage_clone
@@ -995,9 +1048,10 @@ mod tests {
             panic!("poison index lock");
         }));
         let err = storage
-            .put(record)
+            .put(replacement)
             .expect_err("index lock poisoning should error");
         assert!(matches!(err, AliasError::Poison("index")));
+        assert_eq!(storage.resolve(&alias).unwrap(), Some(record));
     }
     #[test]
     fn service_resolve_poisoned_lock() {

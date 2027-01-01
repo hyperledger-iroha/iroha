@@ -33,24 +33,6 @@ fn boundary(kura: &Kura, height: u64) -> UpgradeCheckpointV1 {
 }
 
 #[test]
-fn another_journal_cannot_install_a_verified_adoption_or_raise_its_floor() {
-    run(|| {
-        use iroha_data_model::runtime::adoption::certificate::test_fixtures::synthetic_adoption_certificate;
-        let chain = chain();
-        let kura = chain.kura();
-        let (certificate, _) = synthetic_adoption_certificate();
-        let record = certificate.record;
-        let approval = certificate
-            .verify(record.network, &record.id().unwrap())
-            .unwrap();
-        assert!(kura.install_verified_adoption(approval).is_err());
-        assert!(kura.adoption_authority().is_none());
-        assert!(kura.history_boundary().is_none());
-        assert!(kura.upgrade_checkpoint().is_none());
-    });
-}
-
-#[test]
 fn highest_boundary_survives_reload_and_an_older_configured_anchor() {
     run(|| {
         let chain = chain();

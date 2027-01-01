@@ -109,8 +109,8 @@ impl MusubiSearchProjectionV1 {
     /// authoritative package directory.
     ///
     /// # Errors
-    /// Returns `InconsistentFinalizedEvent` for invalid package/metadata records,
-    /// metadata without a package, duplicate metadata, or a package without metadata.
+    /// Returns `InconsistentFinalizedEvent` unless each package has exactly one
+    /// matching metadata record at its declared revision, dated at or after its claim.
     pub fn rebuild_records<P, M>(packages: P, metadata: M) -> Result<Self, MusubiSearchError>
     where
         P: IntoIterator,
@@ -118,47 +118,63 @@ impl MusubiSearchProjectionV1 {
         M: IntoIterator,
         M::Item: Borrow<MusubiPackageMetadataRecordV1>,
     {
-        let mut projection = Self::default();
+        Self::rebuild_records_through(packages, metadata, u64::MAX)
+    }
+    fn rebuild_records_through<P, M>(
+        packages: P,
+        metadata: M,
+        finalized_height: u64,
+    ) -> Result<Self, MusubiSearchError>
+    where
+        P: IntoIterator,
+        P::Item: Borrow<MusubiPackageRecordV1>,
+        M: IntoIterator,
+        M::Item: Borrow<MusubiPackageMetadataRecordV1>,
+    {
+        // Consume each claim exactly once as its current metadata arrives.
+        let mut claims = BTreeMap::new();
         for package in packages {
             let package = package.borrow();
             package
                 .validate()
                 .map_err(|_| MusubiSearchError::InconsistentFinalizedEvent)?;
-            let document = projection
-                .documents
-                .entry(package.package.clone())
-                .or_default();
-            document.claimed_namespace = Some(package.claimed_namespace.clone());
+            let claim = (
+                package.claimed_namespace.clone(),
+                package.revisions.metadata,
+                package.claimed_at_height,
+            );
+            if claims.insert(package.package.clone(), claim).is_some() {
+                return Err(MusubiSearchError::InconsistentFinalizedEvent);
+            }
         }
+        let mut projection = Self::default();
         for metadata in metadata {
             let metadata = metadata.borrow();
             metadata
                 .validate()
                 .map_err(|_| MusubiSearchError::InconsistentFinalizedEvent)?;
-            let Some(document) = projection.documents.get_mut(&metadata.package) else {
+            let Some((package, (namespace, revision, claimed_at))) =
+                claims.remove_entry(&metadata.package)
+            else {
                 return Err(MusubiSearchError::InconsistentFinalizedEvent);
             };
-            if document.metadata_revision != 0 {
+            if metadata.revision != revision
+                || !(claimed_at..=finalized_height).contains(&metadata.changed_at_height)
+            {
                 return Err(MusubiSearchError::InconsistentFinalizedEvent);
             }
-            document.metadata = metadata.metadata.clone();
-            document.metadata_revision = metadata.revision;
+            let mut document = MusubiSearchDocument {
+                claimed_namespace: Some(namespace),
+                metadata: metadata.metadata.clone(),
+                metadata_revision: revision,
+                terms: BTreeSet::new(),
+            };
+            document.terms = document_terms(&package, &document);
+            projection.documents.insert(package, document);
+            projection.insert_postings(&metadata.package);
         }
-        if projection
-            .documents
-            .values()
-            .any(|document| document.metadata_revision == 0)
-        {
+        if !claims.is_empty() {
             return Err(MusubiSearchError::InconsistentFinalizedEvent);
-        }
-        let packages = projection.documents.keys().cloned().collect::<Vec<_>>();
-        for package in packages {
-            let document = projection
-                .documents
-                .get_mut(&package)
-                .expect("collected Musubi search document exists");
-            document.terms = document_terms(&package, document);
-            projection.insert_postings(&package);
         }
         Ok(projection)
     }
@@ -171,34 +187,41 @@ impl MusubiSearchProjectionV1 {
     /// Returns `InconsistentFinalizedEvent` for conflicting namespace claims, invalid
     /// metadata, a regressing revision, or different metadata at the same revision.
     pub fn apply_finalized(&mut self, event: &MusubiEvent) -> Result<(), MusubiSearchError> {
-        self.apply_finalized_changed(event).map(|_| ())
+        // An unanchored projection does not retain a revision between events.
+        self.apply_finalized_at_revision(event, 0).map(|_| ())
     }
-    fn apply_finalized_changed(&mut self, event: &MusubiEvent) -> Result<bool, MusubiSearchError> {
+    fn apply_finalized_at_revision(
+        &mut self,
+        event: &MusubiEvent,
+        revision: u64,
+    ) -> Result<u64, MusubiSearchError> {
+        // Only a change consumes a revision. Check for overflow after recognizing
+        // a replay, but before modifying either the document or its postings.
+        let next_revision = || {
+            revision
+                .checked_add(1)
+                .ok_or(MusubiSearchError::RevisionOverflow)
+        };
         match event {
             MusubiEvent::PackageClaimed(event) => {
-                if let Some(existing) = self.documents.get(&event.package)
-                    && existing
-                        .claimed_namespace
-                        .as_ref()
-                        .is_some_and(|namespace| namespace != &event.namespace)
-                {
-                    return Err(MusubiSearchError::InconsistentFinalizedEvent);
-                }
-                if self
+                if let Some(namespace) = self
                     .documents
                     .get(&event.package)
                     .and_then(|document| document.claimed_namespace.as_ref())
-                    == Some(&event.namespace)
                 {
-                    return Ok(false);
+                    if namespace != &event.namespace {
+                        return Err(MusubiSearchError::InconsistentFinalizedEvent);
+                    }
+                    return Ok(revision);
                 }
+                let next = next_revision()?;
                 let package = event.package.clone();
                 self.remove_postings(&package);
                 let document = self.documents.entry(package.clone()).or_default();
                 document.claimed_namespace = Some(event.namespace.clone());
                 document.terms = document_terms(&package, document);
                 self.insert_postings(&package);
-                Ok(true)
+                Ok(next)
             }
             MusubiEvent::PackageMetadataChanged(event) => {
                 event
@@ -212,19 +235,20 @@ impl MusubiSearchProjectionV1 {
                     {
                         return Err(MusubiSearchError::InconsistentFinalizedEvent);
                     }
-                    if event.revision == existing.metadata_revision {
-                        return Ok(false);
+                    if same_revision {
+                        return Ok(revision);
                     }
                 }
+                let next = next_revision()?;
                 self.remove_postings(&package);
                 let document = self.documents.entry(package.clone()).or_default();
                 document.metadata = event.metadata.clone();
                 document.metadata_revision = event.revision;
                 document.terms = document_terms(&package, document);
                 self.insert_postings(&package);
-                Ok(true)
+                Ok(next)
             }
-            _ => Ok(false),
+            _ => Ok(revision),
         }
     }
     /// Search exact normalized terms without scanning the package directory.
@@ -353,7 +377,7 @@ impl MusubiSearchIndexV1 {
     ///
     /// # Errors
     /// Returns `InconsistentFinalizedEvent` if the snapshot anchor is invalid or
-    /// package and metadata records cannot form a consistent projection.
+    /// package and metadata records cannot form a consistent projection at that height.
     pub fn rebuild_records<P, M>(
         packages: P,
         metadata: M,
@@ -369,7 +393,11 @@ impl MusubiSearchIndexV1 {
             .validate()
             .map_err(|_| MusubiSearchError::InconsistentFinalizedEvent)?;
         Ok(Self {
-            projection: MusubiSearchProjectionV1::rebuild_records(packages, metadata)?,
+            projection: MusubiSearchProjectionV1::rebuild_records_through(
+                packages,
+                metadata,
+                snapshot.finalized_height,
+            )?,
             snapshot: Some(snapshot),
         })
     }
@@ -386,7 +414,8 @@ impl MusubiSearchIndexV1 {
     /// Apply one finalized event and advance the search-specific projection revision.
     ///
     /// `finalized_height` and `finalized_block_hash` must identify the block that emitted the
-    /// event. Events unrelated to package discovery do not change the anchor or revision.
+    /// event. Duplicates and events unrelated to package discovery leave the anchor and
+    /// revision unchanged, even at the maximum revision.
     ///
     /// # Errors
     /// Returns `InconsistentFinalizedEvent` for invalid, regressing or mismatched
@@ -414,15 +443,13 @@ impl MusubiSearchIndexV1 {
         }) {
             return Err(MusubiSearchError::InconsistentFinalizedEvent);
         }
-        let projection_revision = match self.snapshot {
-            Some(snapshot) => snapshot
-                .projection_revision
-                .checked_add(1)
-                .ok_or(MusubiSearchError::RevisionOverflow)?,
-            None => 1,
-        };
-        let changed = self.projection.apply_finalized_changed(event)?;
-        if !changed {
+        let previous = self
+            .snapshot
+            .map_or(0, |snapshot| snapshot.projection_revision);
+        let projection_revision = self
+            .projection
+            .apply_finalized_at_revision(event, previous)?;
+        if projection_revision == previous {
             return Ok(false);
         }
         self.snapshot = Some(MusubiSearchSnapshotV1 {
@@ -716,8 +743,11 @@ mod tests {
             Err(MusubiSearchError::InconsistentFinalizedEvent)
         );
     }
-    #[test]
-    fn finalized_state_rebuild_produces_an_anchored_search_page() {
+    fn finalized_records() -> (
+        MusubiPackageRecordV1,
+        MusubiPackageMetadataRecordV1,
+        MusubiSearchSnapshotV1,
+    ) {
         let package = package("math-kit");
         let owner = account(1);
         let package_record = MusubiPackageRecordV1 {
@@ -749,6 +779,11 @@ mod tests {
             finalized_block_hash: [3; 32],
             projection_revision: 7,
         };
+        (package_record, metadata_record, snapshot)
+    }
+    #[test]
+    fn finalized_state_rebuild_produces_an_anchored_search_page() {
+        let (package_record, metadata_record, snapshot) = finalized_records();
         let index =
             MusubiSearchIndexV1::rebuild_records([&package_record], [&metadata_record], snapshot)
                 .expect("rebuild finalized state");
@@ -756,6 +791,42 @@ mod tests {
         assert_eq!(page.snapshot, snapshot);
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].package.name.as_str(), "math-kit");
+    }
+    #[test]
+    fn rebuild_requires_one_matching_metadata_revision_per_package() {
+        let (mut package, metadata, _) = finalized_records();
+        let invalid = Err(MusubiSearchError::InconsistentFinalizedEvent);
+        assert_eq!(
+            MusubiSearchProjectionV1::rebuild_records([&package, &package], [&metadata]),
+            invalid
+        );
+        assert_eq!(
+            MusubiSearchProjectionV1::rebuild_records([&package], [&metadata, &metadata]),
+            invalid
+        );
+        package.revisions.metadata += 1;
+        assert_eq!(
+            MusubiSearchProjectionV1::rebuild_records([&package], [&metadata]),
+            invalid
+        );
+    }
+    #[test]
+    fn rebuild_requires_claim_and_metadata_in_the_finalized_snapshot() {
+        let (mut package, mut metadata, snapshot) = finalized_records();
+        metadata.changed_at_height = snapshot.finalized_height + 1;
+        assert_eq!(
+            MusubiSearchIndexV1::rebuild_records([&package], [&metadata], snapshot),
+            Err(MusubiSearchError::InconsistentFinalizedEvent)
+        );
+        package.claimed_at_height = snapshot.finalized_height;
+        metadata.changed_at_height = snapshot.finalized_height - 1;
+        assert_eq!(
+            MusubiSearchIndexV1::rebuild_records([&package], [&metadata], snapshot),
+            Err(MusubiSearchError::InconsistentFinalizedEvent)
+        );
+        metadata.changed_at_height = snapshot.finalized_height;
+        MusubiSearchIndexV1::rebuild_records([&package], [&metadata], snapshot)
+            .expect("same-height claim and metadata are visible at the snapshot");
     }
     #[test]
     fn search_cursor_binds_query_and_projection_revision() {
@@ -797,6 +868,21 @@ mod tests {
             index.search(&continuation),
             Err(MusubiSearchError::StaleCursor)
         );
+    }
+    #[test]
+    fn duplicate_claim_at_maximum_revision_keeps_the_snapshot() {
+        let claim = claimed(package("same-claim"));
+        let mut index = MusubiSearchIndexV1::default();
+        assert_eq!(index.apply_finalized(&claim, 1, [1; 32]), Ok(true));
+        index.snapshot.as_mut().unwrap().projection_revision = u64::MAX;
+        let before = index.clone();
+        assert_eq!(index.apply_finalized(&claim, 1, [1; 32]), Ok(false));
+        let other = claimed(package("another-claim"));
+        assert_eq!(
+            index.apply_finalized(&other, 1, [1; 32]),
+            Err(MusubiSearchError::RevisionOverflow)
+        );
+        assert_eq!(index, before);
     }
     #[test]
     fn finalized_anchor_is_monotonic_and_accepts_same_block_events() {
@@ -860,6 +946,8 @@ mod tests {
             .expect("snapshot")
             .projection_revision = u64::MAX;
         let before = overflow.clone();
+        assert_eq!(overflow.apply_finalized(&second, 2, [2; 32]), Ok(false));
+        assert_eq!(overflow, before);
         let next = metadata_at(package("same-block"), 3, 3, "third metadata", &["third"]);
         assert_eq!(
             overflow.apply_finalized(&next, 3, [3; 32]),

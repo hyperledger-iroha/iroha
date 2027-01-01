@@ -1,7 +1,15 @@
 # App API routed-read HTTP admission
 
 All 46 first-release `ToriiReadEndpointV1` public handlers share one outer HTTP
-admission corridor. Before a request body is polled, Torii waits within the
+admission corridor. Torii first collects the complete request body. A body owns
+credit in the body-retention pool only for the bytes that have arrived: 8 KiB at
+first, then in steps that at most double it, up to the declared length or the
+endpoint's limit. The first step waits within the query admission queue; growth
+never waits, and a body that the pool cannot hold is refused with
+`query_capacity_exceeded`. A client that announces a body and stalls therefore
+holds no execution memory.
+
+For a complete body, Torii waits within the
 bounded query admission queue for the smallest query-fanout owner whose limits
 admit the request target and declared body (256 KiB, 2 MiB and 16 MiB phase
 units below `torii.query_fanout_max_working_set_bytes`, then that ceiling; an
@@ -20,7 +28,7 @@ with `Transfer-Encoding`, trailers, and any body framing on bodyless routes.
 Bodyless streams are still drained through end-of-stream under the same deadline,
 so a lying zero length cannot smuggle a DATA frame. Unknown-length streams are
 limited by bytes and the absolute deadline. A non-empty body is collected into
-one exact-capacity owner-backed buffer; an empty body uses the static empty
+one owner-backed buffer that grows with its credit; an empty body uses the static empty
 `Bytes` representation after the stream has completed. JSON is lexically
 preflighted before measured typed decoding. Form queries use a separate exact
 expanded-JSON phase before entering the typed decode scope.
@@ -29,8 +37,8 @@ The current Torii listener is HTTP/1 only. Its adapter exposes at most 8 KiB per
 socket read, which is the source bound used for Hyper DATA-frame accounting; no
 HTTP/2 listener path is enabled. Listener pre-authentication and the configured
 API token run before routed-read admission. Routes that additionally require a
-canonical account body signature verify it after the bounded body has been
-collected under the fanout reservation, but before any typed extractor or
+canonical account body signature verify it under the fanout reservation, after
+the bounded body has been collected, but before any typed extractor or
 handler executes.
 
 Canonical V1 request authentication also rejects ambiguous duplicate singleton
@@ -54,6 +62,24 @@ zeroes, fractional or exponent notation, and surrounding whitespace are
 rejected before signature verification.
 
 `torii.app_api_routed_read_body_read_timeout_ms` is the absolute deadline for
-collecting one admitted routed-read body. Its default is `10000` milliseconds;
-zero is rejected during configuration parsing. Timeout and capacity failures
-release the reservation only after their response body is dropped.
+collecting one routed-read, ledger state-proof or signed-query body. Its default is
+`10000` milliseconds; zero is rejected during configuration parsing. A body that
+times out has only its retention credit to release. Capacity failures of a read that
+owns execution memory release it only after their response body is dropped.
+
+A response keeps its execution memory until its last byte has left the node. One
+client address (one IPv6 /64) may hold half of the pool in responses that it has
+not read; above that, its next response is replaced by `429`
+`query_capacity_exceeded`. A response larger than the share is served when the
+client holds nothing else. A finality proof, lifecycle witness, SCCP proof, SNS lease or
+validator committee read books up to the whole pool while it runs. Its finished response
+returns that working set at once and keeps the memory of its encoded bytes and of its response
+controls.
+
+Such a read never needs the pool to be empty. A finality proof or SNS lease read that finds
+credit in use holds back free credit for at most 100 ms while running reads finish. After that,
+or if its client gives up before, and for the next two seconds, these reads take what is free, at
+least one ordinary working set (`torii.query_fanout_max_working_set_bytes`), or wait their turn
+for that amount. A proof that needs more than it was given is refused with `429` and can be asked
+for again. The lifecycle witness, SCCP proof and validator committee reads never wait: they take
+what is free, or refuse.

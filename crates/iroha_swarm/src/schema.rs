@@ -487,7 +487,10 @@ impl<'a> PeerEnv<'a> {
         }
     }
 }
-/// Mapping between `host:container` ports.
+/// Mapping between `host:container` ports, published on the host's loopback interface only.
+///
+/// Validators reach each other through the Compose network and need no published port. The
+/// development snapshots carry known private keys, so no other host may reach their peers.
 #[derive(Debug)]
 struct PortMapping(u16, u16);
 const GENESIS_PUBLIC_KEY_SECRET: &str = "iroha_genesis_public_key";
@@ -960,7 +963,10 @@ where
                 self.ports
                     .into_iter()
                     .map(|mapping| {
-                        norito::json::Value::String(format!("{}:{}", mapping.0, mapping.1))
+                        norito::json::Value::String(format!(
+                            "127.0.0.1:{}:{}",
+                            mapping.0, mapping.1
+                        ))
                     })
                     .collect(),
             ),

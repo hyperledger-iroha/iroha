@@ -5,10 +5,7 @@
 //! on ad hoc JSON maps or endpoint-specific response wrappers.
 use crate::query::projection_checkpoint::QueryProjectionResourceKind;
 use iroha_primitives::numeric::Quantity;
-use norito::{
-    codec::{Decode, Encode},
-    to_bytes,
-};
+use norito::codec::{Decode, Encode};
 /// Version of the logical rowset payload carried inside a shard archive.
 pub const QUERY_PROJECTION_ROWSET_VERSION: u16 = 1;
 /// Alias-aware projected account row.
@@ -319,13 +316,31 @@ impl QueryProjectionShardRowSet {
     ///
     /// Returns the Norito encode error when serialization fails.
     pub fn encode_payload(&self) -> Result<Vec<u8>, norito::core::Error> {
-        to_bytes(self)
+        norito::encode_canonical(self)
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     use norito::decode_from_bytes;
+    #[test]
+    fn projection_rowset_payload_ignores_ambient_layout() {
+        let rowset = QueryProjectionShardRowSet::Domains(QueryProjectionDomainsShardRowSet::new(
+            3,
+            vec![QueryProjectionDomainRow {
+                id: "wonderland".to_owned(),
+            }],
+        ));
+        let canonical = norito::encode_canonical(&rowset).expect("canonical rowset");
+        let alternate_flags =
+            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
+        let _ambient = norito::core::DecodeFlagsGuard::enter(alternate_flags);
+        assert_ne!(
+            norito::to_bytes(&rowset).expect("alternate rowset"),
+            canonical
+        );
+        assert_eq!(rowset.encode_payload().expect("encode rowset"), canonical);
+    }
     #[test]
     fn accounts_rowset_round_trips_through_norito() {
         let rowset = QueryProjectionShardRowSet::Accounts(QueryProjectionAccountsShardRowSet::new(

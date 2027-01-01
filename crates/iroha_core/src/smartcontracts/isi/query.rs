@@ -120,10 +120,41 @@ pub struct QueryLimits {
 pub enum QueryCountMode {
     /// Compute exact totals and remaining item counts.
     Exact,
-    /// Avoid an exact total. Ephemeral queries stop after the requested page
-    /// and `has_more`; stored cursors may additionally retain a hard-bounded
-    /// immutable tail so later pages cannot observe newer state.
+    /// Omit exact totals. Unsorted ephemeral queries stop after the requested
+    /// page and a probe for `has_more`. Sorting still visits the full source.
     Bounded,
+}
+impl QueryCountMode {
+    fn reported_remaining(self, remaining: u64) -> Option<u64> {
+        (self == Self::Exact).then_some(remaining)
+    }
+
+    fn ephemeral_page(self, batch: QueryOutputBatchBoxTuple, remaining: u64) -> QueryOutput {
+        match self {
+            Self::Exact => QueryOutput::new(batch, remaining, None),
+            Self::Bounded => QueryOutput::new_bounded(batch, remaining != 0, None),
+        }
+    }
+
+    fn batch_iter<I>(
+        self,
+        iter: I,
+        selector: SelectorTuple<I::Item>,
+        fetch_size: NonZeroU64,
+        cursor: u64,
+    ) -> ErasedQueryIterator
+    where
+        I: ExactSizeIterator + Send + Sync + 'static,
+        I::Item: HasProjection<SelectorMarker, AtomType = ()> + Send + Sync + 'static,
+        QueryOutputBatchBox: From<Vec<I::Item>>,
+    {
+        match self {
+            Self::Exact => ErasedQueryIterator::new_with_cursor(iter, selector, fetch_size, cursor),
+            Self::Bounded => {
+                ErasedQueryIterator::new_bounded_with_cursor(iter, selector, fetch_size, cursor)
+            }
+        }
+    }
 }
 /// Maximum number of raw values retained by one generic stored cursor.
 ///
@@ -352,6 +383,9 @@ pub(crate) fn bounded_bare_encoded_len<T: SerializePayload>(
     value: &T,
     limit: u64,
 ) -> Result<u64, Error> {
+    // Both the length hint and the measured bytes must use the layout emitted
+    // by the query encoder, even while decoding a different frame.
+    let _canonical = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
     if let Some(exact) = value.encoded_len_exact() {
         let exact = u64::try_from(exact).unwrap_or(u64::MAX);
         if exact > limit {
@@ -1712,7 +1746,7 @@ fn prepare_materialized_transaction_start(
     let deferred_values = values.collect::<Vec<_>>();
     let remaining = u64::try_from(deferred_values.len()).unwrap_or(u64::MAX);
     let first_batch = project_transaction_page(first_values, selector.clone(), fetch_size)?;
-    let reported_remaining = (count_mode == QueryCountMode::Exact).then_some(remaining);
+    let reported_remaining = count_mode.reported_remaining(remaining);
     if deferred_values.is_empty() {
         return Ok(PreparedQueryStart {
             first_batch,
@@ -1724,24 +1758,15 @@ fn prepare_materialized_transaction_start(
         NonZeroU64::new(u64::try_from(first_len).unwrap_or(u64::MAX)).ok_or_else(|| {
             Error::Conversion("materialized transaction window has an empty first page".to_owned())
         })?;
-    let deferred_continuation = DeferredQueryContinuation::new(
-        first_cursor,
-        reported_remaining,
-        move || match count_mode {
-            QueryCountMode::Exact => ErasedQueryIterator::new_with_cursor(
+    let deferred_continuation =
+        DeferredQueryContinuation::new(first_cursor, reported_remaining, move || {
+            count_mode.batch_iter(
                 deferred_values.into_iter(),
                 selector,
                 fetch_size,
                 first_cursor.get(),
-            ),
-            QueryCountMode::Bounded => ErasedQueryIterator::new_bounded_with_cursor(
-                deferred_values.into_iter(),
-                selector,
-                fetch_size,
-                first_cursor.get(),
-            ),
-        },
-    );
+            )
+        });
     Ok(PreparedQueryStart {
         first_batch,
         remaining_items: reported_remaining,
@@ -2150,19 +2175,21 @@ where
     deferred_values.extend(requested_values);
     let first_batch =
         ordinary_iterable::exact_one_column_batch(QueryOutputBatchBox::from(first_values))?;
-    let remaining_items = u64::try_from(deferred_values.len()).map_err(|_| Error::CapacityLimit)?;
+    let remaining_items = limits.count_mode.reported_remaining(
+        u64::try_from(deferred_values.len()).map_err(|_| Error::CapacityLimit)?,
+    );
     if deferred_values.is_empty() {
         return Ok(PreparedQueryStart {
             first_batch,
-            remaining_items: Some(0),
+            remaining_items,
             deferred_continuation: None,
         });
     }
     let first_cursor = NonZeroU64::new(u64::try_from(first_len).map_err(|_| Error::CapacityLimit)?)
         .ok_or(Error::CapacityLimit)?;
     let deferred_continuation =
-        DeferredQueryContinuation::new(first_cursor, Some(remaining_items), move || {
-            ErasedQueryIterator::new_with_cursor(
+        DeferredQueryContinuation::new(first_cursor, remaining_items, move || {
+            limits.count_mode.batch_iter(
                 deferred_values.into_iter(),
                 selector,
                 fetch_size,
@@ -2171,12 +2198,13 @@ where
         });
     Ok(PreparedQueryStart {
         first_batch,
-        remaining_items: Some(remaining_items),
+        remaining_items,
         deferred_continuation: Some(deferred_continuation),
     })
 }
 #[derive(Debug, Clone)]
 struct StoredSortedFastStartParams {
+    count_mode: QueryCountMode,
     key: Name,
     order: SortOrder,
     fetch_size: NonZeroU64,
@@ -2210,6 +2238,7 @@ fn stored_sorted_fast_start_params(
         return Ok(None);
     }
     Ok(Some(StoredSortedFastStartParams {
+        count_mode: limits.count_mode,
         key,
         order: params.sorting.order.unwrap_or(SortOrder::Asc),
         fetch_size,
@@ -2308,16 +2337,18 @@ where
         deferred,
         remaining_items,
     } = collect_stored_sorted_rows(iter, &fast, budget_items)?;
+    let reported_remaining = fast.count_mode.reported_remaining(remaining_items);
     let batch_len = first.len();
     let first_batch = ordinary_iterable::exact_one_column_batch(QueryOutputBatchBox::from(first))?;
     if remaining_items == 0 {
         return Ok(PreparedQueryStart {
             first_batch,
-            remaining_items: Some(remaining_items),
+            remaining_items: reported_remaining,
             deferred_continuation: None,
         });
     }
     let StoredSortedFastStartParams {
+        count_mode,
         key,
         order,
         fetch_size,
@@ -2331,7 +2362,7 @@ where
     let continuation_limit =
         NonZeroU64::new(remaining_items).expect("continuation limit must be non-zero");
     let deferred_continuation =
-        DeferredQueryContinuation::new(first_cursor, Some(remaining_items), move || {
+        DeferredQueryContinuation::new(first_cursor, reported_remaining, move || {
             let mut values = Vec::with_capacity(deferred_raw_values.len());
             let mut sort_keys = Vec::with_capacity(deferred_raw_values.len());
             let mut tiebreak_keys = Vec::with_capacity(deferred_raw_values.len());
@@ -2344,7 +2375,7 @@ where
                 offset: offset_u64,
                 limit: Some(continuation_limit),
             };
-            ErasedQueryIterator::new_with_cursor(
+            count_mode.batch_iter(
                 IncrementalSortedValues::new(
                     values,
                     sort_keys,
@@ -2360,7 +2391,7 @@ where
         });
     Ok(PreparedQueryStart {
         first_batch,
-        remaining_items: Some(remaining_items),
+        remaining_items: reported_remaining,
         deferred_continuation: Some(deferred_continuation),
     })
 }
@@ -2938,7 +2969,7 @@ where
                 initial_processed_items.saturating_add(count)
             );
             return Ok((
-                QueryOutput::new(batch, remaining_items, None),
+                limits.count_mode.ephemeral_page(batch, remaining_items),
                 execution_stats,
             ));
         }
@@ -2995,7 +3026,7 @@ where
             initial_processed_items.saturating_add(count)
         );
         return Ok((
-            QueryOutput::new(batch, remaining_items, None),
+            limits.count_mode.ephemeral_page(batch, remaining_items),
             execution_stats,
         ));
     }
@@ -3032,7 +3063,9 @@ where
         .ok_or(Error::GasBudgetExceeded)?;
     debug_assert_eq!(
         execution_stats.processed_items(),
-        skipped.saturating_add(count)
+        initial_processed_items
+            .saturating_add(skipped)
+            .saturating_add(count)
     );
     Ok((
         QueryOutput::new(batch, remaining_items, None),
@@ -3082,7 +3115,7 @@ where
             values.push(Some(value));
         }
         let order = params.sorting.order.unwrap_or(SortOrder::Asc);
-        ErasedQueryIterator::new(
+        limits.count_mode.batch_iter(
             IncrementalSortedValues::new(
                 values,
                 sort_keys,
@@ -3093,6 +3126,7 @@ where
             ),
             selector,
             fetch_size,
+            0,
         )
     } else {
         // FP: this collect is very deliberate
@@ -3131,7 +3165,9 @@ where
             }
             output
         };
-        ErasedQueryIterator::new(output.into_iter(), selector, fetch_size)
+        limits
+            .count_mode
+            .batch_iter(output.into_iter(), selector, fetch_size, 0)
     };
     Ok((output, execution_stats.processed_items()))
 }

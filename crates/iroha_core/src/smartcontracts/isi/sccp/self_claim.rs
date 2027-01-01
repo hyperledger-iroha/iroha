@@ -5,7 +5,7 @@
 //! predicate ([`super::fees::exempt_class`]): a pure function of the committed parent World and its original time,
 //! the authority and the instructions. A claim that is not eligible (a relayer, a third-party
 //! settle, an amount at or below the fee, a settle that cannot progress) is not refused: it
-//! pays the ordinary fee. Admission pre-verifies an eligible claim ([`preverify`]) and rejects
+//! pays the ordinary fee. Admission pre-verifies an eligible claim (`preverify`) and rejects
 //! it only when it is invalid.
 //!
 //! Bundled advances are verified in signed order over a borrowed original-state overlay.
@@ -13,7 +13,10 @@
 //! State pool; the overlay never writes committed state.
 
 use super::{
-    admission::{SccpAdmissionKeysV1, SccpAdmissionRejectV1, SccpAdmissionView, SccpExemptClassV1},
+    admission::{
+        LightClientIngress, SccpAdmissionKeysV1, SccpAdmissionRejectV1, SccpAdmissionView,
+        SccpExemptClassV1, verification_refused,
+    },
     light_clients::{WorldLightClientView, admission_profiles},
     store,
 };
@@ -168,7 +171,7 @@ fn decode_payload(
 /// * for a settle, the record is `Pending` and settlement can progress
 ///   ([`super::settle::inbound_settlement_may_progress`]).
 ///
-/// Nothing here verifies a proof; admission does that in [`preverify`].
+/// Nothing here verifies a proof; admission does that in `preverify`.
 #[must_use]
 pub fn eligible(
     world: &(impl WorldReadOnly + ?Sized),
@@ -230,17 +233,19 @@ pub(super) fn eligible_from(
 ///
 /// # Errors
 ///
-/// Rejects a transaction that is not a self-claim or whose claim is invalid.
+/// Rejects a transaction that is not a self-claim or whose claim is invalid, and what `ingress`
+/// refuses.
 #[expect(
     clippy::result_large_err,
     reason = "SCCP refusal retains the original execution or validation owner without allocating during rejection"
 )]
-pub fn preverify(
+pub(crate) fn preverify(
     world: &(impl WorldReadOnly + ?Sized),
     view: &(impl SccpAdmissionView + ?Sized),
     next_block_height: u64,
     authority: &AccountId,
     transaction: &SignedTransaction,
+    ingress: &mut dyn LightClientIngress,
 ) -> Result<SccpAdmissionKeysV1, SccpAdmissionRejectV1> {
     let claim = claim_of(&transaction.payload().instructions, authority)
         .ok_or_else(|| reject("not a self-claim"))?;
@@ -272,6 +277,8 @@ pub fn preverify(
         .filter(|record| record.activation != SccpRouteActivationV1::Staged)
         .ok_or_else(|| reject("the revision does not accept proofs"))?
         .deployment;
+    let claim_keys = keys(authority, &message_id);
+    ingress.claim(&claim_keys)?;
     let profiles = admission_profiles(world, next_block_height)?;
     let limits = view.sccp_verifier_limits();
     let maximum = usize::try_from(limits.max_proof_bytes_per_proof.get()).unwrap_or(usize::MAX);
@@ -302,21 +309,19 @@ pub fn preverify(
     let network = submit.network.source_chain();
     let original = WorldLightClientView(world);
     let mut total_work = iroha_sccp::light_client::SccpVerifierWorkV1::default();
-    let mut reserve_work =
-        |work: iroha_sccp::light_client::SccpVerifierWorkV1| -> Result<(), SccpAdmissionRejectV1> {
-            total_work = total_work
-                .checked_add(&work)
-                .ok_or_else(|| reject("self-claim verifier work overflows"))?;
-            if let Some(limit) = super::light_clients::exceeded_verifier_limit(
-                limits,
-                &work,
-                &total_work,
-                &total_work,
-            ) {
-                return Err(reject(format!("self-claim exceeds zk.sccp.{limit}")));
-            }
-            Ok(())
-        };
+    let mut reserve_work = |work: iroha_sccp::light_client::SccpVerifierWorkV1,
+                            ingress: &mut dyn LightClientIngress|
+     -> Result<(), SccpAdmissionRejectV1> {
+        total_work = total_work
+            .checked_add(&work)
+            .ok_or_else(|| reject("self-claim verifier work overflows"))?;
+        if let Some(limit) =
+            super::light_clients::exceeded_verifier_limit(limits, &work, &total_work, &total_work)
+        {
+            return Err(reject(format!("self-claim exceeds zk.sccp.{limit}")));
+        }
+        ingress.verify(&work)
+    };
     for instruction in advances {
         let advance = instruction
             .as_any()
@@ -335,16 +340,16 @@ pub fn preverify(
         }
         let prepared = PreparedLcFrameV1::advance(advance.advance.as_bytes(), maximum, &budget)
             .map_err(SccpAdmissionRejectV1::from_attempt)?;
-        reserve_work(prepared.work())?;
+        reserve_work(prepared.work(), ingress)?;
         let delta = prepared
             .verify_advance(&profiles, &overlay, network, view.committed_time_ms())
-            .map_err(SccpAdmissionRejectV1::from_attempt)?;
+            .map_err(|error| verification_refused(error, ingress))?;
         deltas.push_reserved(delta);
     }
     let overlay = SccpLcOverlayV1::new(&original, network, deltas.as_slice());
     let prepared = PreparedLcFrameV1::proof(submit.proof.as_bytes(), maximum, &budget)
         .map_err(SccpAdmissionRejectV1::from_attempt)?;
-    reserve_work(prepared.work())?;
+    reserve_work(prepared.work(), ingress)?;
     let verified = prepared
         .verify_proof(
             &profiles,
@@ -352,7 +357,7 @@ pub fn preverify(
             submit.network,
             view.committed_time_ms(),
         )
-        .map_err(SccpAdmissionRejectV1::from_attempt)?;
+        .map_err(|error| verification_refused(error, ingress))?;
     super::reconciliation::check_cutoff(
         world,
         (submit.network, submit.revision),
@@ -381,7 +386,7 @@ pub fn preverify(
             && *payload_hash == expected_payload_hash => {}
         _ => return Err(reject("the proven event does not match the payload")),
     }
-    Ok(keys(authority, &message_id))
+    Ok(claim_keys)
 }
 
 #[cfg(test)]
@@ -412,6 +417,7 @@ mod tests {
             1,
             &authority(1),
             &sample_signed_transaction(),
+            &mut crate::smartcontracts::isi::sccp::admission::Unlimited,
         )
         .expect_err("not a self-claim");
         assert!(!reject.reason.is_empty());
@@ -545,4 +551,4 @@ mod tests {
 }
 
 #[cfg(test)]
-mod bundled_tests;
+pub(crate) mod bundled_tests;

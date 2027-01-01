@@ -126,24 +126,30 @@ def axt (s : State) : State :=
     previous := identity out
     transitioned := fun ds => s.transitioned ds || s.previous ds != identity out ds}
 
-/-- The account tables have just relocated: indexed account details and liveness must
-refer to the new ID even in the aliasless case. If the manifest set is absent, native
-membership deletion returns before the scope entry refresh. -/
+/-- Retire the old scope and derive the new one even without aliases. When the account
+has a UAID, rebuild its memberships before deriving the new scope. -/
 def rebuild (s : State) (old new : AccountId) (uaid : Option Nat) : State := Id.run do
   let b := {s.bindings with uaid := put (put s.bindings.uaid old none) new uaid}
+  let b := refresh b old false
   let s := {s with bindings := b, accounts := put (put s.accounts old false) new true}
-  let some u := uaid | return s
+  let some u := uaid | return {s with bindings := refresh b new true}
   let rows := s.manifests.lookup u
   let memberships := (rows.getD []).filterMap (fun (d,m) =>
     if m.active && m.hash != 1 then some (d,[new]) else none)
   let b := {b with uaidSpaces := put b.uaidSpaces u memberships}
-  let updated := if rows.isSome then refresh b new true else b
+  let updated := refresh b new true
   let keys := if memberships.isEmpty then s.boundKeys.erase u else ListSet.insert s.boundKeys u
   return axt {s with bindings := updated, uaidAccounts := put s.uaidAccounts u (some new), boundKeys := keys}
 
 theorem rebuilt_owner (s : State) (old new : AccountId) (u : Nat) :
     (rebuild s old new (some u)).uaidAccounts u = some new := by
   simp [rebuild,axt,put]
+
+theorem rebuilt_scopes (s : State) (old new : AccountId) (h : old ≠ new) (u : Option Nat) :
+    (rebuild s old new u).bindings.scopeDirectory old = none ∧
+    (rebuild s old new u).bindings.scopeDirectory new =
+      some (deriveEntry (rebuild s old new u).bindings new) := by
+  cases u <;> simp [rebuild, axt, refresh, put, h, deriveEntry]
 
 theorem unrelated_uaid (s : State) (old new : AccountId) (u other : Nat) (h : other ≠ u) :
     (rebuild s old new (some u)).uaidAccounts other = s.uaidAccounts other := by

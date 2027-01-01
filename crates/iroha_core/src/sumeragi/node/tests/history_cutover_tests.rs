@@ -25,8 +25,6 @@ use sha2::{Digest as _, Sha256};
 
 use super::*;
 
-#[path = "history_cutover_tests/adoption.rs"]
-mod adoption;
 #[path = "history_cutover_tests/observer.rs"]
 mod observer;
 #[path = "history_cutover_tests/taira_genesis.rs"]

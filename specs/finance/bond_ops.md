@@ -428,24 +428,29 @@ wire id `iroha.query.v1::iterable::bond::BondRecord`). The JSON query envelope
 accepts `{"type": "FindBondById", "payload": {"bond": "<asset definition
 address>"}}` and the iterable `FindBonds`.
 
-Torii serves bond data on public application routes as Norito JSON:
+Torii serves bond data on application routes as Norito JSON:
 
 | Route | Content |
 | --- | --- |
 | `GET /v1/bonds` | Collection query (`filter`, `sort`, `select`, `limit`, `cursor`, `include_total`) over complete `BondRecord` rows, in bond identifier order. |
-| `GET /v1/bonds/{bond_id}` | One record; 404 when not registered. |
-| `GET /v1/bonds/{bond_id}/entitlements` | Collection query over the bond's entitlement rows `{id: "<index>:<holder>", bond, index, holder, units, amount, claimed, claimed_at_ms}` in cash-flow then holder order; 404 when not registered. |
+| `GET /v1/bonds/{bond_id}` | One record; 404 when the reader sees no such bond. |
+| `GET /v1/bonds/{bond_id}/entitlements` | Collection query over the bond's entitlement rows `{id: "<index>:<holder>", bond, index, holder, units, amount, claimed, claimed_at_ms}` in cash-flow then holder order; 404 when the reader sees no such bond. |
 
 The collection fields are listed in `specs/torii/collection_queries.md`; the
 OpenAPI contract types the pages (`BondRecordPage`, `BondEntitlementPage`).
 
-Read access: record-date holdings are market data of the same kind as current
-holders, which `GET /v1/assets/{definition_id}/holders` already serves
-publicly, so the Torii routes are public. The signed typed queries keep the
-native ledger-wide read root (`NativeQueryAccess::AllLedger`) for consistency
-with the repo-agreement and escrow typed queries, whose records are likewise
-published by public Torii routes; the root governs the signed query surface,
-not confidentiality.
+Read access: a bond belongs to the data space of its asset definition. The three
+routes accept an optional canonical account signature and use the data space
+visibility of the other collections. Without a signature they show public data
+spaces only. The signature of an account that holds
+`CanReadRestrictedDataspace` for a data space, or `CanReadAllLedgerData`, or
+that is bound to a data space, adds the rows it may read. A bond that is not
+visible answers like one that was never registered. Record-date holdings are
+data of the same kind as current holders, so an entitlement row follows the rule
+of `GET /v1/assets/{definition_id}/holders`: it is visible with its bond and the
+account of its holder. Hidden rows are left out of pages, totals and cursors.
+The signed typed queries keep the native ledger-wide read root
+(`NativeQueryAccess::AllLedger`), as the repo-agreement typed query does.
 
 ## 7. Initial executor, time and FASTPQ
 
@@ -542,7 +547,7 @@ Relative to `BOND_KERNEL_SPEC.md`:
     against unregistration; rekeys migrate references (§5).
 21. The vault derivation is network independent (the bond identifier alone).
 22. Queries are ledger-wide reads in the native executor, while Torii serves
-    records and entitlements publicly through collection routes (§6).
+    records and entitlements through collection routes, filtered by data space (§6).
 23. **Treasury retirement.** A new ninth instruction
     `RetireBondTreasuryUnits` lets the issuer burn units it holds directly
     (not units it owes back as repo collateral), with `retired_units` in the

@@ -135,12 +135,6 @@ def test_constant_anchor_reaches_the_last_record_and_excludes_the_next_item(tmp_
             isi_catalog.rust_item(anchor)
 
 
-def test_retired_profile_anchor_includes_all_three_stamps():
-    _, _, text = isi_catalog.rust_item("crates/iroha_core/src/runtime/retired_host_profile.rs::const STAMPS:")
-    assert text.count("Stamp {") == 3 and text.rstrip().endswith("];")
-    assert "fn stamped_on" not in text
-
-
 def test_layout_does_not_change_a_digest():
     assert isi_catalog.digest("fn a() {\n    b();\n}") == isi_catalog.digest("fn a() { b(); }")
     assert isi_catalog.digest("fn a() { b(); }") != isi_catalog.digest("fn a() { c(); }")

@@ -18,54 +18,6 @@ pub(super) struct ParentServiceCopyPreparation {
     complete: Option<NposParentServiceCommitQc>,
 }
 impl ParentServiceCopyPreparation {
-    /// The approved QC comes directly from the same Kura-owned certificate on each
-    /// retry. The header-only assembly carrier cannot serve as a certificate source.
-    pub(super) fn prepare_adoption(
-        &mut self,
-        approval: &Arc<iroha_data_model::runtime::adoption::certificate::VerifiedAdoption>,
-        pool: &AllocationBudget,
-    ) -> Result<(), ParentServiceError> {
-        if self.original.is_some() {
-            return Err(parent_source_failure(
-                "approved copy replaced a native parent",
-            ));
-        }
-        if self.complete.is_some() {
-            return self.get_adoption(approval, pool).map(drop);
-        }
-        let pending = if let Some(pending) = self.pending.take() {
-            pending
-        } else {
-            query_scratch_admission(approval.commit_qc_bytes().len())
-                .map_err(ParentServiceError::Deferred)?;
-            PreparedParentServiceCommitQc::from_adoption(approval, pool)
-        };
-        match pending.finish_adoption(approval, pool) {
-            Ok(value) => self.complete = Some(value),
-            Err((pending, error)) => {
-                self.pending = Some(pending);
-                return Err(custody_error(error));
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn get_adoption(
-        &self,
-        approval: &iroha_data_model::runtime::adoption::certificate::VerifiedAdoption,
-        pool: &AllocationBudget,
-    ) -> Result<NposParentServiceCommitQc, ParentServiceError> {
-        self.complete
-            .as_ref()
-            .filter(|qc| {
-                self.original.is_none()
-                    && qc.admitted_to(pool)
-                    && qc.as_slice() == approval.commit_qc_bytes()
-            })
-            .cloned()
-            .ok_or_else(|| parent_source_failure("approved producer copy is incomplete or changed"))
-    }
-
     fn check(
         &self,
         parent: &SharedSignedBlock,

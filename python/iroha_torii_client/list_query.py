@@ -359,7 +359,7 @@ def _literal_to_json(value: Literal) -> Any:
 
 
 def _literal_key(value: Literal) -> Tuple[Any, ...]:
-    """Exact identity of a literal; ``True`` and ``1`` are different literals."""
+    """Ignore object member order while preserving array order and scalar types."""
 
     if value is None:
         return ("null",)
@@ -370,7 +370,7 @@ def _literal_key(value: Literal) -> Tuple[Any, ...]:
     if isinstance(value, str):
         return ("string", value)
     if isinstance(value, _ObjectLiteral):
-        return ("object", tuple((key, _literal_key(nested)) for key, nested in value))
+        return ("object", frozenset((key, _literal_key(nested)) for key, nested in value))
     return ("array", tuple(_literal_key(item) for item in value))
 
 
@@ -1846,7 +1846,7 @@ class AggregateSpec:
             raise ValueError(
                 f"unknown aggregate member `{unknown[0]}`; expected group_by, metrics, having"
             )
-        group_by = value.get("group_by") or []
+        group_by = value.get("group_by", [])
         metrics = value.get("metrics") or []
         if not isinstance(group_by, list) or not all(isinstance(item, str) for item in group_by):
             raise ValueError("`group_by` must be an array of field names")
@@ -1987,8 +1987,8 @@ class ListQuery:
     def to_query_pairs(self) -> List[Tuple[str, str]]:
         """``GET`` parameters in canonical order (not yet percent-encoded).
 
-        Aggregates and filters with object or array literals exist only in the
-        ``POST`` body and raise :class:`ListQueryError`.
+        Aggregates, filters with object or array literals and ``select`` paths
+        containing commas require a ``POST`` body and raise :class:`ListQueryError`.
         """
 
         if self.aggregate is not None:
@@ -2002,6 +2002,8 @@ class ListQuery:
         if self.sort:
             pairs.append(("sort", ",".join(str(key) for key in self.sort)))
         if self.select is not None:
+            if any("," in path for path in self.select):
+                raise ListQueryError("select", "field names containing commas require POST /query")
             pairs.append(("select", ",".join(self.select)))
         if self.limit is not None:
             pairs.append(("limit", str(self.limit)))

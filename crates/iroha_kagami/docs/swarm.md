@@ -104,6 +104,12 @@ kagami docker [OPTIONS] --peers <COUNT> --config-dir <DIR> --image <NAME> --out-
     helper-service mode cannot be represented without changing the validated
     runtime semantics.
 
+Every validator port is published on `127.0.0.1` of the Docker host only.
+Validators reach each other through the Compose network. To let another host
+reach a validator, add `<host address>:<port>:<port>` to its `ports` in a
+Compose override file. Never do that for a manifest rendered with `--seed`:
+anyone who knows the seed has its private keys.
+
 The generated Compose manifest is validator-only and contains no genesis
 signing key or signing service. In normal mode it reuses the exact validator
 identities from the prepared bundle and mounts read-only secrets for the

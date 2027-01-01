@@ -23,6 +23,9 @@ env:
   IROHA_CROSS_RUST_IMAGE: ${{ vars.IROHA_CROSS_RUST_IMAGE }}
   IROHA_CROSS_RUNTIME_IMAGE: ${{ vars.IROHA_CROSS_RUNTIME_IMAGE }}
 
+permissions:
+  contents: read
+
 jobs:
   release-feature-graph:
     outputs:

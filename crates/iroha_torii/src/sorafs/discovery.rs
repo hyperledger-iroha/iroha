@@ -18,7 +18,7 @@ use sorafs_manifest::{
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     num::NonZeroUsize,
@@ -1023,6 +1023,8 @@ pub struct ProviderAdvertCache {
     // Committed tip of the admission source and Unix second of the last completed
     // prune. While both still describe the present, that prune's verdicts stand.
     pruned_cut: Option<(Option<[u8; 32]>, u64)>,
+    // Held by the one listing that reviews the cached adverts.
+    prune_turn: Arc<tokio::sync::Mutex<()>>,
 }
 impl ProviderAdvertCache {
     /// Construct a new cache with the provided capability allow-list.
@@ -1040,6 +1042,7 @@ impl ProviderAdvertCache {
             replay_checkpoint_poisoned: false,
             admission,
             pruned_cut: None,
+            prune_turn: Arc::default(),
         }
     }
     /// Construct a cache backed by an atomic, bounded Norito replay checkpoint.
@@ -1084,6 +1087,7 @@ impl ProviderAdvertCache {
             replay_checkpoint_poisoned: false,
             admission,
             pruned_cut: None,
+            prune_turn: Arc::default(),
         })
     }
     /// A batched discovery read must use this cache's original native State.
@@ -1326,43 +1330,101 @@ impl ProviderAdvertCache {
     /// # Errors
     /// If a local read is unavailable, leave all cached records unchanged.
     pub fn prune_stale(&mut self, now: u64) -> Result<usize, AdmissionUnavailable> {
-        // Sample the tip before the first admission read: every read below then sees
-        // this block or a later one, so a later block never equals the remembered tip.
-        let tip = self.admission.committed_tip();
-        let mut to_remove = Vec::new();
+        let reviewed = self.advert_review(now).run()?;
+        Ok(self.apply_review(reviewed))
+    }
+    /// The turn of the one caller that reviews the cached adverts. Others wait for its result.
+    #[must_use]
+    pub fn prune_turn(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.prune_turn)
+    }
+    /// Copy the cached adverts for a review of their admission at `now`.
+    ///
+    /// [`AdvertReview::run`] authenticates every provider from the ledger. Run it without the
+    /// cache lock: each range request needs that lock to check its provider's capability.
+    pub(super) fn advert_review(&self, now: u64) -> AdvertReview {
+        AdvertReview {
+            // Sample the tip before the first admission read: every read of the review then
+            // sees this block or a later one, so a later block never equals the remembered tip.
+            tip: self.admission.committed_tip(),
+            now,
+            adverts: self
+                .records
+                .iter()
+                .map(|(fingerprint, record)| (*fingerprint, record.advert.clone()))
+                .collect(),
+            admission: Arc::clone(&self.admission),
+        }
+    }
+    /// Drop the adverts a review refused and return how many of them were still cached.
+    pub(super) fn apply_review(&mut self, reviewed: ReviewedAdverts) -> usize {
+        let mut removed = 0;
+        for fingerprint in &reviewed.refused {
+            // A replacement stored during the review has another fingerprint and stays.
+            if let Some(record) = self.records.remove(fingerprint) {
+                self.by_provider.remove(&record.advert.body.provider_id);
+                removed += 1;
+            }
+        }
+        // The review did not see an advert stored while it ran, so the next listing prunes again.
+        self.pruned_cut = self
+            .records
+            .keys()
+            .all(|fingerprint| reviewed.kept.contains(fingerprint))
+            .then_some((reviewed.tip, reviewed.now));
+        removed
+    }
+}
+/// Adverts copied out of the cache for a review of their admission.
+pub(super) struct AdvertReview {
+    tip: Option<[u8; 32]>,
+    now: u64,
+    adverts: Vec<([u8; FINGERPRINT_LEN], ProviderAdvertV1)>,
+    admission: Arc<AdmissionRegistry>,
+}
+/// The verdicts of a completed review.
+pub(super) struct ReviewedAdverts {
+    tip: Option<[u8; 32]>,
+    now: u64,
+    kept: HashSet<[u8; FINGERPRINT_LEN]>,
+    refused: Vec<[u8; FINGERPRINT_LEN]>,
+}
+impl AdvertReview {
+    /// Check every advert against the clock and its provider's current admission.
+    ///
+    /// # Errors
+    /// Returns an error if a local read is unavailable. That refuses no advert.
+    pub(super) fn run(self) -> Result<ReviewedAdverts, AdmissionUnavailable> {
+        let mut refused = Vec::new();
         let mut unexpired = Vec::new();
-        for (&fingerprint, record) in &self.records {
-            let advert = record.advert();
-            let provider_id = advert.body.provider_id;
-            if advert.validate_with_body(now).is_err() {
-                to_remove.push((fingerprint, provider_id));
+        for (fingerprint, advert) in self.adverts {
+            if advert.validate_with_body(self.now).is_err() {
+                refused.push(fingerprint);
             } else {
-                unexpired.push((fingerprint, provider_id));
+                unexpired.push((fingerprint, advert));
             }
         }
         let providers = unexpired
             .iter()
-            .map(|(_, provider_id)| *provider_id)
+            .map(|(_, advert)| advert.body.provider_id)
             .collect::<Vec<_>>();
         let admissions = self.admission.entries(&providers)?;
-        for ((fingerprint, provider_id), admission) in unexpired.into_iter().zip(admissions) {
-            let admitted =
-                self.records
-                    .get(&fingerprint)
-                    .zip(admission)
-                    .is_some_and(|(record, entry)| {
-                        verify_advert_against_envelope(record.advert(), &entry).is_ok()
-                    });
-            if !admitted {
-                to_remove.push((fingerprint, provider_id));
+        let mut kept = HashSet::with_capacity(unexpired.len());
+        for ((fingerprint, advert), admission) in unexpired.into_iter().zip(admissions) {
+            if admission
+                .is_some_and(|entry| verify_advert_against_envelope(&advert, &entry).is_ok())
+            {
+                kept.insert(fingerprint);
+            } else {
+                refused.push(fingerprint);
             }
         }
-        for (fingerprint, provider_id) in &to_remove {
-            self.records.remove(fingerprint);
-            self.by_provider.remove(provider_id);
-        }
-        self.pruned_cut = Some((tip, now));
-        Ok(to_remove.len())
+        Ok(ReviewedAdverts {
+            tip: self.tip,
+            now: self.now,
+            kept,
+            refused,
+        })
     }
 }
 fn fingerprint(advert: &ProviderAdvertV1) -> Result<[u8; FINGERPRINT_LEN], AdvertError> {

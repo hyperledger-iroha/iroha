@@ -176,8 +176,121 @@ fn malformed_indexes_refund_both_allocations_and_empty_index_needs_no_credit() {
     assert_eq!(zero.peak_reserved_bytes(), 0);
 }
 
+/// The forward walk that one entrypoint defines.
+fn walk_reaches_private_input(
+    instructions: ValidatedInstructions<'_>,
+    graph: &PreparedControlFlow,
+    entry_pc: u64,
+) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pending = vec![entry_pc];
+    while let Some(pc) = pending.pop() {
+        if !seen.insert(pc) {
+            continue;
+        }
+        let op = instructions
+            .get(instructions.index_of(pc).unwrap())
+            .unwrap();
+        if wide::decoded_syscall_number(op.inst) == Some(crate::syscalls::SYSCALL_GET_PRIVATE_INPUT)
+        {
+            return true;
+        }
+        pending.extend(graph.node(pc).unwrap().successors());
+    }
+    false
+}
+
 #[test]
-fn overlapping_roots_reuse_only_exhausted_negative_searches() {
+fn one_backward_pass_agrees_with_a_walk_on_random_programs() {
+    // xorshift64, so a failure names a reproducible program.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut draw = |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state % bound as u64).unwrap()
+    };
+    let mut seen = [0_usize; 2];
+    for _ in 0..20_000 {
+        let length = 2 + draw(11);
+        let mut words: Vec<u32> = (0..length - 1)
+            .map(|index| {
+                let offset = i32::try_from(draw(length)).unwrap() - i32::try_from(index).unwrap();
+                match draw(12) {
+                    0..=2 => {
+                        enc::encode_branch(wide::control::BEQ, 1, 2, i16::try_from(offset).unwrap())
+                    }
+                    3 => enc::encode_jump(wide::control::JAL, 0, offset),
+                    4 => enc::encode_jump(wide::control::JAL, 1, offset),
+                    5 => enc::encode_offset24(wide::control::JALS, offset),
+                    6 => enc::encode_offset24(wide::control::JMP, offset),
+                    7 => enc::encode_halt(),
+                    8 => enc::encode_ri(wide::control::JALR, 0, 1, 0),
+                    9 => enc::encode_scall(crate::syscalls::SYSCALL_GET_PRIVATE_INPUT),
+                    _ => enc::encode_ri(wide::arithmetic::ADDI, 2, 2, 1),
+                }
+            })
+            .collect();
+        words.push(enc::encode_halt());
+        let bytes = encoded(&words);
+        let (instructions, graph) = instruction_graph(&bytes);
+        let descriptors: Vec<_> = (0..length)
+            .map(|index| descriptor(&format!("entry_{index:02}"), index as u64 * 4))
+            .collect();
+        let index = Entrypoints::prepare(&descriptors, instructions, &graph, 0, None).unwrap();
+        for descriptor in &descriptors {
+            let expected = walk_reaches_private_input(instructions, &graph, descriptor.entry_pc);
+            let entry = index.get(&descriptors, &descriptor.name).unwrap();
+            assert_eq!(
+                entry.requires_private_inputs, expected,
+                "{} of {words:08x?}",
+                descriptor.name
+            );
+            seen[usize::from(expected)] += 1;
+        }
+    }
+    assert!(seen.iter().all(|count| *count > 10_000), "{seen:?}");
+}
+
+#[test]
+fn entrypoints_sharing_one_large_helper_do_not_each_walk_it() {
+    const ENTRYPOINTS: usize = 8_192;
+    const HELPER: usize = 200_000;
+    // The private input at the end keeps every walk from stopping early.
+    let mut words = Vec::with_capacity(ENTRYPOINTS * 2 + HELPER);
+    for index in 0..ENTRYPOINTS {
+        let offset = i32::try_from((ENTRYPOINTS - index) * 2).unwrap();
+        words.push(enc::encode_offset24(wide::control::JALS, offset));
+        words.push(enc::encode_halt());
+    }
+    words.extend(std::iter::repeat_n(
+        enc::encode_ri(wide::arithmetic::ADDI, 2, 2, 1),
+        HELPER - 2,
+    ));
+    words.push(enc::encode_scall(
+        crate::syscalls::SYSCALL_GET_PRIVATE_INPUT,
+    ));
+    words.push(enc::encode_ri(wide::control::JALR, 0, 1, 0));
+    let bytes = encoded(&words);
+    let (instructions, graph) = instruction_graph(&bytes);
+    let descriptors: Vec<_> = (0..ENTRYPOINTS)
+        .map(|index| descriptor(&format!("entry_{index:04}"), index as u64 * 8))
+        .collect();
+    let started = std::time::Instant::now();
+    let index = Entrypoints::prepare(&descriptors, instructions, &graph, 0, None).unwrap();
+    // A walk per entrypoint visits 1.6 billion instructions.
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert!(
+        index
+            .0
+            .values()
+            .iter()
+            .all(|entry| entry.requires_private_inputs)
+    );
+}
+
+#[test]
+fn overlapping_roots_distinguish_cycles_from_private_input_paths() {
     let bytes = encoded(&[
         enc::encode_branch(wide::control::BEQ, 2, 3, 2),
         enc::encode_offset24(wide::control::JMP, 1),
@@ -191,9 +304,9 @@ fn overlapping_roots_reuse_only_exhausted_negative_searches() {
     let descriptors = [
         descriptor("cycle", 0),
         descriptor("inside_cycle", 4),
-        // The branch reaches the syscall first, leaving PC 16 queued.
+        // Both the direct branch and the path through PC 16 reach the syscall.
         descriptor("branch", 12),
-        descriptor("queued", 16),
+        descriptor("fallthrough", 16),
         descriptor("unrelated", 24),
         descriptor("again", 12),
     ];

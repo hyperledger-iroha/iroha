@@ -38,6 +38,10 @@ use iroha_data_model::{
     sccp::params::SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1,
     transaction::{Executable, SignedTransaction, TransactionEntrypoint, TransactionPayload},
 };
+use iroha_sccp::light_client::{
+    SccpVerifierWorkV1, prepared::SccpLcAttemptErrorV1,
+    state::admitted::SccpLcDeltaAdmissionErrorV1,
+};
 use norito::codec::Encode;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -353,6 +357,64 @@ impl<T: StateReadOnly + ?Sized> SccpAdmissionView for T {
     }
 }
 
+/// What a node limits while it pre-verifies the light-client frames of one transaction.
+///
+/// Verification of these frames costs signature checks before anyone has paid for them. The
+/// queue decides here whether this node runs them for this submission (§4.19). Block execution
+/// and block validation verify advances and proofs without pre-verification, so no limit of
+/// this kind can change which blocks are valid.
+pub(crate) trait LightClientIngress {
+    /// The transaction would claim `keys`. Called before any frame is decoded.
+    ///
+    /// # Errors
+    ///
+    /// Ends pre-verification.
+    fn claim(&mut self, keys: &SccpAdmissionKeysV1) -> Result<(), SccpAdmissionRejectV1>;
+
+    /// The verification of the next frame costs `work`. Called before that verification.
+    ///
+    /// # Errors
+    ///
+    /// Ends pre-verification.
+    fn verify(&mut self, work: &SccpVerifierWorkV1) -> Result<(), SccpAdmissionRejectV1>;
+
+    /// None of the work of the last [`Self::verify`] was done, because this node had no memory
+    /// for it.
+    fn unused(&mut self);
+}
+
+/// Turn the `error` of a verification that `ingress` let through into a rejection.
+///
+/// The verifier reserves the rows of its result before its first key or signature check, and
+/// only that step refuses with `Output(Admission)`. Every later refusal can follow such checks,
+/// so their cost stays charged. A sender could otherwise repeat them for nothing while this node
+/// is short of memory.
+pub(crate) fn verification_refused(
+    error: SccpLcAttemptErrorV1,
+    ingress: &mut dyn LightClientIngress,
+) -> SccpAdmissionRejectV1 {
+    if matches!(
+        error,
+        SccpLcAttemptErrorV1::Output(SccpLcDeltaAdmissionErrorV1::Admission(_))
+    ) {
+        ingress.unused();
+    }
+    SccpAdmissionRejectV1::from_attempt(error)
+}
+
+/// Pre-verification that no remote submission caused.
+pub(crate) struct Unlimited;
+
+impl LightClientIngress for Unlimited {
+    fn claim(&mut self, _: &SccpAdmissionKeysV1) -> Result<(), SccpAdmissionRejectV1> {
+        Ok(())
+    }
+    fn verify(&mut self, _: &SccpVerifierWorkV1) -> Result<(), SccpAdmissionRejectV1> {
+        Ok(())
+    }
+    fn unused(&mut self) {}
+}
+
 /// Classify `transaction` against committed state (`world` at the next block height
 /// `next_block_height`, the parent World of the next block).
 ///
@@ -374,6 +436,21 @@ pub fn classify(
     view: &(impl SccpAdmissionView + ?Sized),
     next_block_height: u64,
     transaction: &SignedTransaction,
+) -> Result<Option<SccpAdmissionKeysV1>, SccpAdmissionRejectV1> {
+    classify_from(world, view, next_block_height, transaction, &mut Unlimited)
+}
+
+/// [`classify`] for a submission whose light-client verification `ingress` limits.
+///
+/// # Errors
+///
+/// As [`classify`], and what `ingress` refuses.
+pub(crate) fn classify_from(
+    world: &impl WorldReadOnly,
+    view: &(impl SccpAdmissionView + ?Sized),
+    next_block_height: u64,
+    transaction: &SignedTransaction,
+    ingress: &mut dyn LightClientIngress,
 ) -> Result<Option<SccpAdmissionKeysV1>, SccpAdmissionRejectV1> {
     let payload = transaction.payload();
     if super::store::parameters::get(world).is_none() || exempt_shape(payload).is_none() {
@@ -403,12 +480,13 @@ pub fn classify(
                 _ => None,
             }
             .ok_or_else(|| SccpAdmissionRejectV1::new("malformed keeper-advance shape"))?;
-            super::light_clients::preverify_keeper_advance(
+            super::light_clients::preverify_keeper_advance_from(
                 world,
                 view,
                 next_block_height,
                 instruction,
                 &payload.authority,
+                ingress,
             )
             .map(Some)
         }
@@ -418,6 +496,7 @@ pub fn classify(
             next_block_height,
             &payload.authority,
             transaction,
+            ingress,
         )
         .map(Some),
     }
@@ -557,6 +636,18 @@ impl SccpPendingIndexV1 {
         if self.by_entrypoint.contains_key(hash) {
             return Err(SccpPendingClaimErrorV1::EntrypointClaimed);
         }
+        self.validate_keys(keys)
+    }
+
+    /// Check whether a transaction without a claim may claim `keys`.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the claim is refused.
+    pub(crate) fn validate_keys(
+        &self,
+        keys: &SccpAdmissionKeysV1,
+    ) -> Result<(), SccpPendingClaimErrorV1> {
         if let Some(holder) = keys
             .exclusive
             .iter()
@@ -740,6 +831,53 @@ mod tests {
         ));
         assert!(!local.source_data_rejected && local.deferred.is_some());
         assert!(!SccpAdmissionRejectV1::new("unclassified admission refusal").source_data_rejected);
+    }
+
+    #[test]
+    fn only_a_refusal_of_the_result_rows_takes_a_charge_back() {
+        use iroha_allocation::{AllocationBudget, AllocationRefusal, ChargedBufferError};
+        use iroha_sccp::light_client::{SccpLcError, prepared::SccpLcAttemptErrorV1 as Attempt};
+
+        struct Refunds(u32);
+        impl LightClientIngress for Refunds {
+            fn claim(&mut self, _: &SccpAdmissionKeysV1) -> Result<(), SccpAdmissionRejectV1> {
+                Ok(())
+            }
+            fn verify(&mut self, _: &SccpVerifierWorkV1) -> Result<(), SccpAdmissionRejectV1> {
+                Ok(())
+            }
+            fn unused(&mut self) {
+                self.0 += 1;
+            }
+        }
+        let refusal = || -> AllocationRefusal {
+            AllocationBudget::new(8)
+                .try_reserve_bytes(9)
+                .expect_err("the pool is too small")
+        };
+        let refunds = |error| {
+            let mut ingress = Refunds(0);
+            let rejection = verification_refused(error, &mut ingress);
+            (ingress.0, rejection.deferred.is_some())
+        };
+        assert_eq!(
+            refunds(Attempt::Output(SccpLcDeltaAdmissionErrorV1::Admission(
+                refusal()
+            ))),
+            (1, true)
+        );
+        // The verifier also asks for memory between and after its checks.
+        for later in [
+            Attempt::Admission(refusal()),
+            Attempt::Buffer(ChargedBufferError::Admission(refusal())),
+            Attempt::Output(SccpLcDeltaAdmissionErrorV1::Buffer(
+                ChargedBufferError::Admission(refusal()),
+            )),
+        ] {
+            assert_eq!(refunds(later), (0, true));
+        }
+        let invalid = Attempt::Protocol(SccpLcError::MalformedFrame("bad frame"));
+        assert_eq!(refunds(invalid), (0, false));
     }
 
     #[test]

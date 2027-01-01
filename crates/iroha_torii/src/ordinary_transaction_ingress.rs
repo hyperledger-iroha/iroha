@@ -4,9 +4,71 @@
 //! threshold-key lifecycle certificate additionally authenticates its own
 //! frozen-roster quorum before entering that queue.
 use super::*;
+use iroha_core::queue::SubmissionSource;
 use iroha_data_model::isi::consensus_keys::{
     ApplyThresholdKeyLifecycleCertificateV1, ThresholdKeyLifecycleCertificateV1,
 };
+
+tokio::task_local! {
+    /// Who sent the submissions of the running request. Every route sets it before its handler
+    /// runs, so no push has to be told. A task that a handler spawns does not inherit it.
+    static SUBMISSION_SOURCE: SubmissionSource;
+}
+
+/// Run `request` with every transaction that it pushes counted against the client at `address`,
+/// or against the common source of all senders without a name.
+pub(crate) async fn submitted_by<F: Future>(address: Option<IpAddr>, request: F) -> F::Output {
+    let source = address.map_or_else(SubmissionSource::default, |address| {
+        SubmissionSource::client(limits::policy_ip(address))
+    });
+    SUBMISSION_SOURCE.scope(source, request).await
+}
+
+/// Who sent what the current task or worker pushes.
+pub(crate) fn submission_source() -> SubmissionSource {
+    SUBMISSION_SOURCE
+        .try_with(|source| *source)
+        .unwrap_or_default()
+}
+
+/// Run `work` on a physical worker for the request that `source` sent.
+pub(crate) fn with_submission_source<T>(source: SubmissionSource, work: impl FnOnce() -> T) -> T {
+    SUBMISSION_SOURCE.sync_scope(source, work)
+}
+
+/// Whose allowance a transaction uses that `sender` forwards from one of its own Torii clients.
+///
+/// The envelope does not name that client. A registered node therefore counts as one source of
+/// its own, which its gossip and the clients of this node do not share. Any other sender counts
+/// as the client that it is here.
+#[cfg(feature = "connect")]
+pub(crate) fn forwarded_submission_source(
+    app: &AppState,
+    sender: Option<&PeerId>,
+) -> SubmissionSource {
+    sender
+        .filter(|peer| torii_proxy_authenticated_peer_is_trusted(app, peer))
+        .map_or_else(submission_source, SubmissionSource::forwarder)
+}
+
+/// [`submit`] for a transaction that `sender` forwards from one of its own Torii clients.
+#[cfg(feature = "connect")]
+pub(crate) async fn submit_forwarded(
+    app: &SharedAppState,
+    sender: Option<&PeerId>,
+    accepted: iroha_core::tx::AcceptedTransaction<'static>,
+    routing_plan: RoutingPlan,
+) -> Response {
+    let source = forwarded_submission_source(app, sender);
+    let submitted = submit(
+        app.clone(),
+        accepted,
+        routing_plan,
+        true,
+        ResponseFormat::Json,
+    );
+    SUBMISSION_SOURCE.scope(source, submitted).await
+}
 
 /// A replay index is only a locator. Acknowledgment requires the exact carrier,
 /// including its authorization proof, from the original authenticated execution.

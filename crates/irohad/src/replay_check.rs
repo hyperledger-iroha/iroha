@@ -338,25 +338,6 @@ pub fn check_replay(config: &Config) -> ReportResult<ReplayCheckReportV1, MainEr
     check_replay_then(config, |_| Ok(()))
 }
 
-// TODO: portable prefixes omit the approved predecessor and its first successor bodies.
-// Keep transfer closed until those decisions can be authenticated from the prefix and the
-// receiver can independently provision its certificate before replay and future restarts.
-fn require_portable_history(config: &Config) -> ReportResult<(), MainError> {
-    let network = NetworkId::from_genesis_hash(config.genesis.expected_hash);
-    if config
-        .snapshot
-        .upgrade_checkpoint
-        .checkpoint_for(&network)
-        .map_err(failure)?
-        .is_some_and(|checkpoint| checkpoint.adoption_record.is_some())
-    {
-        return Err(failure(
-            "portable checkpoints cannot authenticate a pinned adoption from the transferred prefix",
-        ));
-    }
-    Ok(())
-}
-
 /// Export a retained checkpoint from the exact matched offline replay into a fresh store pair.
 ///
 /// # Errors
@@ -368,7 +349,6 @@ pub fn run_runtime_checkpoint_export(
     output: &Path,
     config_path: Option<&Path>,
 ) -> ReportResult<(), MainError> {
-    require_portable_history(config)?;
     let output = sorafs_authority_inspect::output_destination(config, output, config_path)
         .map_err(failure)?;
     let mut exported = None;
@@ -466,30 +446,19 @@ fn attach_public_beacon_frames(state: &State) -> std::io::Result<()> {
     )
 }
 
-/// Resolve the same predecessor archive for storage inspection and isolated replay.
-/// No certificate or commissioned archive failure can select current genesis.
+/// Resolve only the commissioned predecessor archive accepted by strict
+/// startup. A Taira lookup failure must never fall back to current genesis.
 pub(super) fn commissioned_history(
     config: &Config,
-) -> ReportResult<Option<iroha_core::kura::PredecessorHistory>, MainError> {
+) -> ReportResult<Option<iroha_core::kura::TairaArchiveV1>, MainError> {
     let network = NetworkId::from_genesis_hash(config.genesis.expected_hash);
+    let configured = config
+        .snapshot
+        .upgrade_checkpoint
+        .checkpoint_for(&network)
+        .map_err(failure)?;
     if network.as_bytes() != &iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1 {
-        let configured = config
-            .snapshot
-            .upgrade_checkpoint
-            .checkpoint_for(&network)
-            .map_err(failure)?;
-        return configured
-            .as_ref()
-            .map(|checkpoint| {
-                startup_preparation::authenticate_adoption(
-                    config,
-                    checkpoint,
-                    config.genesis.file.is_some(),
-                )
-                .map(|a| iroha_core::kura::PredecessorHistory::Approved(Box::new(a)))
-                .map_err(failure)
-            })
-            .transpose();
+        return Ok(None);
     }
     if config.genesis.file.is_some()
         || config.kura.init_mode != InitMode::Strict
@@ -499,12 +468,8 @@ pub(super) fn commissioned_history(
             "Taira requires strict snapshot restore without a replacement genesis",
         ));
     }
-    let checkpoint = config
-        .snapshot
-        .upgrade_checkpoint
-        .checkpoint_for(&network)
-        .map_err(failure)?
-        .ok_or_else(|| failure("Taira requires its original foundation checkpoint"))?;
+    let checkpoint =
+        configured.ok_or_else(|| failure("Taira requires its original foundation checkpoint"))?;
     let trust = ResolvedGenesisTrustAnchor::resolve(
         &config.genesis.public_key,
         config.genesis.expected_hash,
@@ -516,7 +481,7 @@ pub(super) fn commissioned_history(
         &trust,
         UpgradeCheckpointV1::from_config(&checkpoint),
     )
-    .map(|a| Some(iroha_core::kura::PredecessorHistory::Taira(Box::new(a))))
+    .map(Some)
     .change_context(MainError::CheckReplay)
 }
 
@@ -571,43 +536,35 @@ fn check_replay_diagnostic(
         .upgrade_checkpoint
         .checkpoint_for(&network_id)
         .map_err(failure)?;
-    use iroha_core::kura::PredecessorHistory;
-    let (stored_genesis, consensus_mode, context) =
-        if let Some(PredecessorHistory::Approved(approved)) = &history {
-            let metadata = approved.facts().genesis.handshake;
-            (None, metadata.mode.into(), metadata.sumeragi_context)
-        } else if let Some(PredecessorHistory::Taira(archive)) = &history {
-            let metadata = archive
-                .origin()
-                .handshake()
-                .map_err(|error| failure(error.to_string()))?;
-            (
-                None,
-                iroha_data_model::block::consensus::ConsensusMode::Npos,
-                metadata.sumeragi_context,
-            )
-        } else {
-            let Some(genesis) = source
-                .get_block(NonZeroUsize::MIN, &budget)
-                .map_err(|error| failure(format!("cannot read signed genesis: {error}")))?
-            else {
-                return Ok(ReplayCheckReportV1::unstarted(tip_height, Some(1)));
-            };
-            ResolvedGenesisTrustAnchor::resolve(
-                &config.genesis.public_key,
-                config.genesis.expected_hash,
-                None,
-            )
-            .and_then(|anchor| anchor.verify(&genesis))
-            .change_context(MainError::CheckReplay)?;
-            require_authenticated_genesis_crypto_implementations(
-                &genesis,
-                &config.genesis.public_key,
-            )
-            .change_context(MainError::CheckReplay)?;
-            let (mode, context) = signed_genesis_context_metadata(&genesis).map_err(failure)?;
-            (Some(genesis), mode, context)
+    let (stored_genesis, consensus_mode, context) = if let Some(archive) = &history {
+        let metadata = archive
+            .origin()
+            .handshake()
+            .map_err(|error| failure(error.to_string()))?;
+        (
+            None,
+            iroha_data_model::block::consensus::ConsensusMode::Npos,
+            metadata.sumeragi_context,
+        )
+    } else {
+        let Some(genesis) = source
+            .get_block(NonZeroUsize::MIN, &budget)
+            .map_err(|error| failure(format!("cannot read signed genesis: {error}")))?
+        else {
+            return Ok(ReplayCheckReportV1::unstarted(tip_height, Some(1)));
         };
+        ResolvedGenesisTrustAnchor::resolve(
+            &config.genesis.public_key,
+            config.genesis.expected_hash,
+            None,
+        )
+        .and_then(|anchor| anchor.verify(&genesis))
+        .change_context(MainError::CheckReplay)?;
+        require_authenticated_genesis_crypto_implementations(&genesis, &config.genesis.public_key)
+            .change_context(MainError::CheckReplay)?;
+        let (mode, context) = signed_genesis_context_metadata(&genesis).map_err(failure)?;
+        (Some(genesis), mode, context)
+    };
     startup_root_topology::validate(&config.nexus, consensus_mode, context.root_scope)
         .map_err(failure)?;
     let lane_manifests = freeze_lane_manifests_for_startup_replay(&config.nexus)
@@ -645,11 +602,8 @@ fn check_replay_diagnostic(
         copy.store_root().display(),
         started.elapsed().as_secs()
     );
-    if stored_genesis.is_none()
-        && copy.taira_origin().is_none()
-        && copy.verified_adoption().is_none()
-    {
-        return Err(failure("copy lost its original archive authority"));
+    if stored_genesis.is_none() && copy.taira_origin().is_none() {
+        return Err(failure("Taira copy lost its original authority"));
     }
     let (mut state, from_snapshot) = match restore_snapshot(
         config,
@@ -701,9 +655,7 @@ fn check_replay_diagnostic(
         &state,
         &network_id,
         configured.as_ref(),
-        from_snapshot
-            .then_some(state.committed_height())
-            .and_then(|height| u64::try_from(height).ok()),
+        from_snapshot,
     )
     .map_err(failure)?;
     configure_state(&mut state, config, from_snapshot, &lane_manifests)?;
@@ -713,26 +665,15 @@ fn check_replay_diagnostic(
         && context.root_scope == iroha_data_model::block::consensus::SumeragiRootScope::Global
         && network_id.as_bytes() != &iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1
     {
-        let beacon = if let Some(approval) = copy.verified_adoption() {
-            approval
-                .certified_result()
-                .commitment()
-                .schedule
-                .current
-                .authorization
-                .beacon
-        } else {
-            let genesis = stored_genesis
-                .as_deref()
-                .ok_or_else(|| failure("missing signed genesis"))?;
-            iroha_data_model::sumeragi_finality::authenticated_genesis(genesis)
-                .map_err(|error| failure(error.to_string()))?
-                .into_parts()
-                .0
-                .authorization
-                .beacon
-        };
-        if beacon == iroha_data_model::sumeragi::epoch::BeaconEpochBindingV1::PqV1 {
+        let genesis = stored_genesis
+            .as_deref()
+            .ok_or_else(|| failure("missing signed genesis"))?;
+        let (epoch, _) = iroha_data_model::sumeragi_finality::authenticated_genesis(genesis)
+            .map_err(|error| failure(error.to_string()))?
+            .into_parts();
+        if epoch.authorization.beacon
+            == iroha_data_model::sumeragi::epoch::BeaconEpochBindingV1::PqV1
+        {
             attach_public_beacon_frames(&state).change_context(MainError::CheckReplay)?;
         }
     }
@@ -1203,7 +1144,7 @@ fn empty_state(
         &config.nexus.configured_lane_catalog,
     )
     .change_context(MainError::CheckReplay)?;
-    state_configuration_template(config, kura, budget, Some(genesis), network_id)
+    state_configuration_template(config, kura, budget, genesis, network_id)
 }
 
 /// Allocate only the configuration source used by exact checkpoint restoration.
@@ -1213,7 +1154,7 @@ fn state_configuration_template(
     config: &Config,
     kura: &Arc<Kura>,
     budget: &AllocationBudget,
-    genesis: Option<&SignedBlock>,
+    genesis: &SignedBlock,
     network_id: NetworkId,
 ) -> ReportResult<Box<State>, MainError> {
     let key = config.genesis.public_key.clone();
@@ -1226,16 +1167,12 @@ fn state_configuration_template(
     .map_err(|error: iroha_core::state::WorldConstructionError| {
         Report::new(error).change_context(MainError::CheckReplay)
     })?;
-    if let Some(genesis) = genesis {
-        iroha_core::sns::seed_genesis_alias_bootstrap(
-            &mut world,
-            genesis,
-            &config.nexus.dataspace_catalog,
-        )
-        .map_err(|error| failure(format!("genesis alias bootstrap: {error}")))?;
-    } else if kura.verified_adoption().is_none() {
-        return Err(failure("missing original genesis authority"));
-    }
+    iroha_core::sns::seed_genesis_alias_bootstrap(
+        &mut world,
+        genesis,
+        &config.nexus.dataspace_catalog,
+    )
+    .map_err(|error| failure(format!("genesis alias bootstrap: {error}")))?;
     State::try_new_with_chain_and_network_id(
         budget.clone(),
         world,

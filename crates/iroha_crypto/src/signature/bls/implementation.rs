@@ -16,12 +16,14 @@ use std::{
     vec,
     vec::Vec,
 };
+#[cfg(test)]
+use w3f_bls::Signature as BlsSignature;
 use w3f_bls::{
     EngineBLS, PublicKey, SecretKey as W3fSecretKey, SecretKeyVT, SerializableToBytes as _,
-    Signature as BlsSignature,
 };
 use zeroize::{Zeroize as _, Zeroizing};
 
+#[cfg(test)]
 pub(super) const MESSAGE_CONTEXT: &[u8; 20] = b"for signing messages";
 const VERIFY_OK_CACHE_LIMIT: usize = 4096;
 const VERIFY_OK_CACHE_INPUT_BYTES_LIMIT: usize = 2 * 1024 * 1024;
@@ -317,6 +319,7 @@ fn ensure_bls_seed_material_not_all_zero(context: &str, seed: &[u8]) -> Result<(
     }
     Ok(())
 }
+#[cfg(test)]
 fn parse_canonical_bls_signature<E: EngineBLS>(
     signature_bytes: &[u8],
 ) -> Result<BlsSignature<E>, Error> {
@@ -418,19 +421,29 @@ impl<C: BlsConfiguration + ?Sized> BlsImpl<C> {
             .map_err(|failure| Error::from(failure.into_parse_error()))?;
         let pk_bytes = super::canonical::encode(pk)
             .ok_or_else(|| super::canonical::Failure::PublicKeyInvalid.into_parse_error())?;
-        let orientation =
-            super::uncached::Orientation::for_algorithm(C::ALGORITHM).ok_or(Error::BadSignature)?;
-        let key = super::uncached::public_key(orientation, pk_bytes.as_slice())
-            .map_err(super::uncached::Rejection::into_error)?;
+        Self::verify_encoded(message, signature_bytes, pk_bytes.as_slice())
+    }
+
+    /// Verify encoded inputs with typed parser diagnostics, decoding each point once and
+    /// the public key first.
+    pub(crate) fn verify_encoded(
+        message: &[u8],
+        signature_bytes: &[u8],
+        public_key_bytes: &[u8],
+    ) -> Result<(), Error>
+    where
+        C: VerifyOkCacheAccess,
+    {
+        let orientation = Self::orientation()?;
+        let key = super::uncached::public_key(orientation, public_key_bytes)
+            .map_err(super::canonical::Failure::into_parse_error)?;
         let signature = super::uncached::signature(orientation, signature_bytes)
-            .map_err(super::uncached::Rejection::into_error)?;
-        Self::verify_parsed_inputs(
-            message,
-            signature_bytes,
-            pk_bytes.as_slice(),
-            &key,
-            &signature,
-        )
+            .map_err(super::canonical::Failure::into_parse_error)?;
+        Self::verify_parsed_inputs(message, signature_bytes, public_key_bytes, &key, &signature)
+    }
+
+    fn orientation() -> Result<super::uncached::Orientation, Error> {
+        super::uncached::Orientation::for_algorithm(C::ALGORITHM).ok_or(Error::BadSignature)
     }
 
     /// Verify the generic Signature facade without retaining a decoded key.
@@ -442,8 +455,7 @@ impl<C: BlsConfiguration + ?Sized> BlsImpl<C> {
     where
         C: VerifyOkCacheAccess,
     {
-        let orientation =
-            super::uncached::Orientation::for_algorithm(C::ALGORITHM).ok_or(Error::BadSignature)?;
+        let orientation = Self::orientation()?;
         let (key, signature) =
             super::uncached::prepare_facade(orientation, public_key_bytes, signature_bytes)
                 .map_err(super::uncached::Rejection::into_error)?;
@@ -483,80 +495,25 @@ impl<C: BlsConfiguration + ?Sized> BlsImpl<C> {
         signatures: &[&[u8]],
         public_keys: &[&[u8]],
     ) -> Result<(), Error> {
-        use core::ops::AddAssign as _;
         if signatures.is_empty() || signatures.len() != public_keys.len() {
             return Err(Error::BadSignature);
         }
-        let identity_pk = PublicKey::<C::Engine>(Default::default()).to_bytes();
-        let parse_signature = |bytes: &[u8]| -> Result<BlsSignature<C::Engine>, Error> {
-            parse_canonical_bls_signature::<C::Engine>(bytes)
-        };
-        let identity_sig = BlsSignature::<C::Engine>(Default::default()).to_bytes();
-        // Parse and aggregate signatures
-        let mut sig_it = signatures.iter();
-        let first_sig_bytes = sig_it.next().ok_or(Error::BadSignature)?;
-        let first_sig = parse_signature(first_sig_bytes)?;
-        let mut agg_sig_group = first_sig.0;
-        for s in sig_it {
-            let sig = parse_signature(s)?;
-            agg_sig_group.add_assign(&sig.0);
-        }
-        let agg_sig = BlsSignature::<C::Engine>(agg_sig_group);
-        if agg_sig.to_bytes() == identity_sig {
-            return Err(Error::BadSignature);
-        }
-        // Parse and aggregate public keys; enforce unique signers.
-        let mut seen_pks = BTreeSet::new();
-        let mut pk_it = public_keys.iter();
-        let first_pk_bytes = pk_it.next().ok_or(Error::BadSignature)?;
-        let first_pk = Self::parse_public_key(first_pk_bytes)?;
-        if !seen_pks.insert(*first_pk_bytes) {
-            return Err(Error::BadSignature);
-        }
-        let mut agg_pk_group = first_pk.0;
-        for pk_bytes in pk_it {
-            let pk = Self::parse_public_key(pk_bytes)?;
-            if !seen_pks.insert(*pk_bytes) {
-                return Err(Error::BadSignature);
-            }
-            agg_pk_group.add_assign(&pk.0);
-        }
-        let agg_pk = PublicKey::<C::Engine>(agg_pk_group);
-        if agg_pk.to_bytes() == identity_pk {
-            return Err(Error::BadSignature);
-        }
-        let message = w3f_bls::Message::new(MESSAGE_CONTEXT, message);
-        if !agg_sig.verify(&message, &agg_pk) {
-            return Err(Error::BadSignature);
-        }
-        Ok(())
+        let orientation = Self::orientation()?;
+        // Signatures are read before keys, so a malformed signature decides the refusal.
+        super::uncached::aggregate_signatures(orientation, signatures)
+            .and_then(|signature| {
+                let key = super::uncached::aggregate_public_keys(orientation, public_keys)?;
+                super::uncached::verify_parsed(&key, &signature, message)
+            })
+            .map_err(super::uncached::Rejection::into_error)
     }
     /// Aggregate a sequence of BLS signatures (same-message context) into a single signature.
     /// The caller is responsible for ensuring all signatures are valid and belong to the same
     /// scheme/engine variant. Rejects aggregates that cancel to the identity element.
     pub fn aggregate_signatures(signatures: &[&[u8]]) -> Result<Vec<u8>, Error> {
-        use core::ops::AddAssign as _;
-        if signatures.is_empty() {
-            return Err(Error::BadSignature);
-        }
-        let identity_sig = BlsSignature::<C::Engine>(Default::default()).to_bytes();
-        let parse_signature = |bytes: &[u8]| -> Result<BlsSignature<C::Engine>, Error> {
-            parse_canonical_bls_signature::<C::Engine>(bytes)
-        };
-        let mut sig_it = signatures.iter();
-        let first_sig_bytes = sig_it.next().ok_or(Error::BadSignature)?;
-        let first_sig = parse_signature(first_sig_bytes)?;
-        let mut agg_sig_group = first_sig.0;
-        for s in sig_it {
-            let sig = parse_signature(s)?;
-            agg_sig_group.add_assign(&sig.0);
-        }
-        let agg_sig = BlsSignature::<C::Engine>(agg_sig_group);
-        let agg_sig_bytes = agg_sig.to_bytes();
-        if agg_sig_bytes == identity_sig {
-            return Err(Error::BadSignature);
-        }
-        Ok(agg_sig_bytes)
+        super::uncached::aggregate_signatures(Self::orientation()?, signatures)
+            .map(|signature| signature.to_bytes())
+            .map_err(super::uncached::Rejection::into_error)
     }
     /// Verify a pre-aggregated signature for the case where all signers signed the same message.
     /// Public keys are aggregated inside this function and a single pairing check is performed.
@@ -565,37 +522,17 @@ impl<C: BlsConfiguration + ?Sized> BlsImpl<C> {
         aggregated_signature: &[u8],
         public_keys: &[&[u8]],
     ) -> Result<(), Error> {
-        use core::ops::AddAssign as _;
         if public_keys.is_empty() {
             return Err(Error::BadSignature);
         }
-        let sig = parse_canonical_bls_signature::<C::Engine>(aggregated_signature)?;
-        let identity_pk = PublicKey::<C::Engine>(Default::default()).to_bytes();
-        // Aggregate public keys; enforce unique signers.
-        let mut seen_pks = BTreeSet::new();
-        let mut pk_it = public_keys.iter();
-        let first_pk_bytes = pk_it.next().ok_or(Error::BadSignature)?;
-        let first_pk = Self::parse_public_key(first_pk_bytes)?;
-        if !seen_pks.insert(*first_pk_bytes) {
-            return Err(Error::BadSignature);
-        }
-        let mut agg_pk_group = first_pk.0;
-        for pk_bytes in pk_it {
-            let pk = Self::parse_public_key(pk_bytes)?;
-            if !seen_pks.insert(*pk_bytes) {
-                return Err(Error::BadSignature);
-            }
-            agg_pk_group.add_assign(&pk.0);
-        }
-        let agg_pk = PublicKey::<C::Engine>(agg_pk_group);
-        if agg_pk.to_bytes() == identity_pk {
-            return Err(Error::BadSignature);
-        }
-        let message = w3f_bls::Message::new(MESSAGE_CONTEXT, message);
-        if !sig.verify(&message, &agg_pk) {
-            return Err(Error::BadSignature);
-        }
-        Ok(())
+        let orientation = Self::orientation()?;
+        super::uncached::signature(orientation, aggregated_signature)
+            .map_err(super::uncached::Rejection::from)
+            .and_then(|signature| {
+                let key = super::uncached::aggregate_public_keys(orientation, public_keys)?;
+                super::uncached::verify_parsed(&key, &signature, message)
+            })
+            .map_err(super::uncached::Rejection::into_error)
     }
     /// Verify one pre-aggregated signature over several distinct messages, each signed by a
     /// group of already parsed public keys: the keys of every group are summed and one
@@ -646,11 +583,13 @@ impl<C: BlsConfiguration + ?Sized> BlsImpl<C> {
             .map(|(key, _)| key)
             .map_err(super::canonical::Failure::into_parse_error)
     }
-    /// Validate with the same canonical point relation without formatting a diagnostic.
+    /// Validate with the fixed point decoder without formatting a diagnostic.
     pub(crate) fn validate_public_key_for_decode(
         payload: &[u8],
     ) -> Result<(), super::canonical::Failure> {
-        super::canonical::public_key::<C::Engine>(payload).map(drop)
+        let orientation = super::uncached::Orientation::for_algorithm(C::ALGORITHM)
+            .ok_or(super::canonical::Failure::PublicKeyAlgorithm)?;
+        super::uncached::public_key(orientation, payload).map(drop)
     }
     pub fn parse_private_key(payload: &[u8]) -> Result<ManagedSecretKey<C>, ParseError> {
         let key = ManagedSecretKey::from_bytes(payload)?;
@@ -682,8 +621,7 @@ impl<C: BlsConfiguration + VerifyOkCacheAccess + ?Sized> BlsImpl<C> {
             .zip(signatures.iter())
             .zip(public_keys.iter())
         {
-            let public_key = Self::parse_public_key(public_key_bytes)?;
-            Self::verify(message, signature_bytes, &public_key)?;
+            Self::verify_encoded(message, signature_bytes, public_key_bytes)?;
         }
         Ok(())
     }

@@ -21,6 +21,29 @@ fn sample_data() -> Sample {
     }
 }
 #[cfg(feature = "bench-internal")]
+fn bench_scalars(c: &mut Criterion, name: &str, values: &impl NoritoSerialize) {
+    use std::hint::black_box;
+
+    let frame = norito::to_bytes(values).unwrap();
+    let mut streamed = Vec::new();
+    norito::core::write_canonical_to_writer(values, &mut streamed).unwrap();
+    assert_eq!(streamed, frame);
+
+    let mut group = c.benchmark_group(format!("norito_scalars/{name}"));
+    group.throughput(criterion::Throughput::Bytes(frame.len() as u64));
+    group.bench_function("buffer", |b| {
+        b.iter(|| norito::to_bytes(black_box(values)).unwrap())
+    });
+    group.bench_function("stream", |b| {
+        b.iter(|| {
+            let mut out = Vec::new();
+            norito::core::write_canonical_to_writer(black_box(values), &mut out).unwrap();
+            out
+        })
+    });
+    group.finish();
+}
+#[cfg(feature = "bench-internal")]
 fn bench_codec(c: &mut Criterion) {
     use norito::core::{
         DecodeFromSlice, DecodeLimits, WireLayout, WireLayoutGuard, serialize_to_buffer,
@@ -30,6 +53,12 @@ fn bench_codec(c: &mut Criterion) {
         collections::{BinaryHeap, VecDeque},
         hint::black_box,
     };
+
+    bench_scalars(c, "u32_1", &vec![42_u32]);
+    bench_scalars(c, "u32_16", &(0..16_u32).collect::<Vec<_>>());
+    bench_scalars(c, "u16_4096", &(0..4096_u16).collect::<Vec<_>>());
+    bench_scalars(c, "u32_4096", &(0..4096_u32).collect::<Vec<_>>());
+    bench_scalars(c, "u64_4096", &(0..4096_u64).collect::<Vec<_>>());
 
     let sample = sample_data();
     let norito_bytes = norito::to_bytes(&sample).unwrap();

@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     NetworkId,
-    block::{BlockHeader, CommitCertificate},
+    block::BlockHeader,
     sumeragi::epoch::ValidatorCommitteeMemberV1,
     sumeragi_finality::{ExecutionResultCommitment, KeyedStateRoot},
 };
@@ -23,7 +23,6 @@ pub struct TairaSourceAnchorV1 {
     genesis_hash: HashOf<BlockHeader>,
     header: BlockHeader,
     core_header: CoreHeader,
-    certificate: CommitCertificate,
     active_result: bool,
     core_hash: [u8; 32],
     result: [u8; 32],
@@ -49,7 +48,6 @@ impl TairaHistoryV1 {
             genesis_hash: self.native.genesis.hash(),
             header: proof.block_header,
             core_header: edge.header,
-            certificate: edge.certificate,
             active_result: result_header.is_active(),
             core_hash,
             result,
@@ -88,14 +86,6 @@ impl TairaSourceAnchorV1 {
     #[must_use]
     pub fn core_header(&self) -> &CoreHeader {
         &self.core_header
-    }
-
-    /// Original canonical certificate in the archive exporter’s container.
-    /// This includes the QC of this height, independent of any earlier QC
-    /// embedded in its payload. Reading this grants no native body custody.
-    #[must_use]
-    pub fn archive_certificate(&self) -> &CommitCertificate {
-        &self.certificate
     }
 
     /// Activity of the exact certified result header at this height.
@@ -158,27 +148,6 @@ impl TairaSourceAnchorV1 {
     #[must_use]
     pub fn post_state_root(&self) -> Hash {
         self.commitment.execution.post_state_root
-    }
-}
-
-// Test-only seam, gated exactly like `TairaHistoryV1::with_test_committee_for_tests`.
-#[cfg(any(test, all(feature = "test-fixtures", feature = "transparent_api")))]
-impl TairaSourceAnchorV1 {
-    /// Take over what a test says this block certified, if it is the one directly before the A with
-    /// the certified result `archived_result`. For tests only.
-    ///
-    /// The walk hands out this evidence before it can see which A follows. A reader that keeps it
-    /// knows A from its pins. After this call the evidence and the walk agree on the committee of
-    /// A. The identity, the result, the execution and the certificate stay the original ones.
-    /// Without an entry of [`TairaHistoryV1::use_test_committee_before_archived`] for exactly this
-    /// A, nothing changes.
-    #[must_use]
-    pub fn with_test_schedule_for_tests(mut self, archived_result: &[u8; 32]) -> Self {
-        let before = super::test_before_archived::schedule(archived_result, self.height());
-        if let Some(schedule) = before {
-            self.commitment.schedule = schedule;
-        }
-        self
     }
 }
 

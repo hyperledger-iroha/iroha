@@ -267,13 +267,26 @@ fn handshake_error_from_mlkem(err: &MlKemError) -> HandshakeError {
     }
 }
 /// Runtime-owned key material used to drive the control-plane handshake.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct StreamingKeyMaterial {
     identity: KeyPair,
     kyber_public: Option<Vec<u8>>,
     kyber_secret: Option<Zeroizing<Vec<u8>>>,
     kyber_fingerprint: Option<Hash>,
     kem_suite: MlKemSuite,
+}
+impl fmt::Debug for StreamingKeyMaterial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // `Zeroizing` prints its contents, so the secret key is replaced by a marker.
+        let kyber_secret = self.kyber_secret.as_ref().map(|_| "[REDACTED]");
+        f.debug_struct("StreamingKeyMaterial")
+            .field("identity", &self.identity)
+            .field("kyber_public", &self.kyber_public)
+            .field("kyber_secret", &kyber_secret)
+            .field("kyber_fingerprint", &self.kyber_fingerprint)
+            .field("kem_suite", &self.kem_suite)
+            .finish()
+    }
 }
 impl StreamingKeyMaterial {
     /// Construct a new key-material bundle from an identity key pair.
@@ -580,9 +593,9 @@ pub struct StreamingSession {
     /// Tracks the latest content-key rotation accepted by this session.
     content_state: ContentKeyState,
     suite: Option<EncryptionSuite>,
-    sts_root: Option<[u8; 32]>,
+    sts_root: Option<Zeroizing<[u8; 32]>>,
     transport_keys: Option<TransportKeys>,
-    latest_gck: Option<Vec<u8>>,
+    latest_gck: Option<Zeroizing<Vec<u8>>>,
     cadence: Option<SessionCadence>,
     transport_resolution: Option<TransportCapabilityResolution>,
     transport_capabilities_hash: Option<Hash>,
@@ -641,7 +654,9 @@ impl<'a> norito::core::DecodeFromSlice<'a> for TransportCapabilityResolutionSnap
     }
 }
 /// Minimal persistence snapshot for resuming streaming sessions after restarts.
-#[derive(Clone, Debug, NoritoSerialize, NoritoDeserialize, PartialEq, Eq, norito::NoritoSchema)]
+///
+/// It carries the transport root and the group content key, so `Debug` prints neither.
+#[derive(Clone, NoritoSerialize, NoritoDeserialize, PartialEq, Eq, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_crypto::streaming::StreamingSessionSnapshot")]
 pub struct StreamingSessionSnapshot {
     /// Endpoint role associated with the session.
@@ -679,6 +694,28 @@ pub struct StreamingSessionSnapshot {
     #[norito(default)]
     pub kyber_local_fingerprint: Option<Hash>,
 }
+impl fmt::Debug for StreamingSessionSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamingSessionSnapshot")
+            .field("role", &self.role)
+            .field("session_id", &self.session_id)
+            .field("key_counter", &self.key_counter)
+            .field("suite", &self.suite)
+            .field("kem_suite_id", &self.kem_suite_id)
+            .field("latest_gck_set", &self.latest_gck.is_some())
+            .field("last_content_key_id", &self.last_content_key_id)
+            .field(
+                "last_content_key_valid_from",
+                &self.last_content_key_valid_from,
+            )
+            .field("cadence", &self.cadence)
+            .field("transport_capabilities", &self.transport_capabilities)
+            .field("negotiated_capabilities", &self.negotiated_capabilities)
+            .field("kyber_remote_fingerprint", &self.kyber_remote_fingerprint)
+            .field("kyber_local_fingerprint", &self.kyber_local_fingerprint)
+            .finish_non_exhaustive()
+    }
+}
 impl<'a> DecodeFromSlice<'a> for StreamingSessionSnapshot {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::Error> {
         norito::core::decode_field_canonical::<StreamingSessionSnapshot>(bytes)
@@ -712,6 +749,31 @@ mod snapshot_tests {
             StreamingSessionSnapshot::decode_from_slice(&bytes).expect("decode snapshot");
         assert_eq!(used, bytes.len());
         assert_eq!(decoded, snapshot);
+    }
+    #[test]
+    fn streaming_session_snapshot_debug_omits_the_retained_secrets() {
+        let snapshot = StreamingSessionSnapshot {
+            role: CapabilityRole::Viewer,
+            session_id: [0x11; 32],
+            key_counter: 1,
+            suite: EncryptionSuite::X25519ChaCha20Poly1305([0x22; 32]),
+            kem_suite_id: mlkem_suite_to_id(STREAMING_DEFAULT_KEM_SUITE),
+            sts_root: [0xE3; 32],
+            latest_gck: Some(vec![0xE4; 32]),
+            last_content_key_id: Some(7),
+            last_content_key_valid_from: Some(8),
+            cadence: None,
+            transport_capabilities: None,
+            negotiated_capabilities: None,
+            kyber_remote_public: None,
+            kyber_remote_fingerprint: None,
+            kyber_local_public: None,
+            kyber_local_fingerprint: None,
+        };
+        let printed = format!("{snapshot:?}");
+        assert!(!printed.contains("227"), "transport root: {printed}");
+        assert!(!printed.contains("228"), "group content key: {printed}");
+        assert!(printed.contains("latest_gck_set: true"));
     }
     #[test]
     fn streaming_session_snapshot_rejects_invalid_payload() {
@@ -861,7 +923,7 @@ impl fmt::Debug for StreamingSession {
             .field("content_state", &self.content_state)
             .field("transport_keys", &self.transport_keys.is_some())
             .field("sts_root_set", &self.sts_root.is_some())
-            .field("latest_gck_len", &self.latest_gck.as_ref().map(Vec::len))
+            .field("latest_gck_len", &self.latest_gck().map(<[u8]>::len))
             .field("cadence_set", &self.cadence.is_some())
             .field("transport_resolution", &self.transport_resolution)
             .field(
@@ -979,11 +1041,11 @@ impl StreamingSession {
     }
     /// Return the Session Transport Secret (STS) root derived from the last key update.
     pub fn sts_root(&self) -> Option<&[u8; 32]> {
-        self.sts_root.as_ref()
+        self.sts_root.as_deref()
     }
     /// Return the most recently unwrapped Group Content Key (GCK), if available.
     pub fn latest_gck(&self) -> Option<&[u8]> {
-        self.latest_gck.as_deref()
+        self.latest_gck.as_deref().map(Vec::as_slice)
     }
     /// Record a feedback hint and update EWMA/loss state.
     ///
@@ -1073,7 +1135,7 @@ impl StreamingSession {
         let session_id = self.session_id?;
         let key_counter = self.key_state.last_counter()?;
         let suite = self.suite.or_else(|| self.key_state.suite().copied())?;
-        let sts_root = self.sts_root?;
+        let sts_root = *self.sts_root()?;
         Some(StreamingSessionSnapshot {
             role: self.role,
             session_id,
@@ -1081,7 +1143,7 @@ impl StreamingSession {
             suite,
             kem_suite_id: mlkem_suite_to_id(self.kem_suite),
             sts_root,
-            latest_gck: self.latest_gck.clone(),
+            latest_gck: self.latest_gck().map(<[u8]>::to_vec),
             last_content_key_id: self.content_state.last_id(),
             last_content_key_valid_from: self.content_state.last_valid_from(),
             cadence: self.cadence.as_ref().map(SessionCadence::snapshot),
@@ -1186,9 +1248,9 @@ impl StreamingSession {
         self.key_state.restore(Some(key_counter), Some(suite))?;
         self.suite = Some(suite);
         self.kem_suite = restored_kem_suite;
-        self.sts_root = Some(sts_root);
+        self.sts_root = Some(Zeroizing::new(sts_root));
         self.transport_keys = Some(transport);
-        self.latest_gck = latest_gck;
+        self.latest_gck = latest_gck.map(Zeroizing::new);
         self.content_state
             .restore(last_content_key_id, last_content_key_valid_from)?;
         self.cadence = cadence.map(SessionCadence::from_snapshot);
@@ -1574,7 +1636,7 @@ impl StreamingSession {
             .transpose()?;
         self.record_outbound_key_update(session_id, suite, key_counter)?;
         if let Some((sts_root, transport)) = transport_material {
-            self.sts_root = Some(sts_root);
+            self.sts_root = Some(Zeroizing::new(sts_root));
             self.transport_keys = Some(transport);
         }
         Ok(frame)
@@ -1684,7 +1746,7 @@ impl StreamingSession {
         }
         self.key_state = next_key_state;
         self.suite = Some(suite);
-        self.sts_root = Some(sts_root);
+        self.sts_root = Some(Zeroizing::new(sts_root));
         let transport = self.transport_keys.insert(transport);
         Ok(&*transport)
     }
@@ -1727,7 +1789,7 @@ impl StreamingSession {
         .map_err(Self::map_group_content_key_error)?;
         Self::validate_group_content_key_len(gck.as_slice())?;
         self.content_state.record(frame)?;
-        self.latest_gck = Some(gck.clone());
+        self.latest_gck = Some(Zeroizing::new(gck.clone()));
         Ok(gck)
     }
     /// Construct a `ContentKeyUpdate` for the provided plaintext GCK and rotation metadata.
@@ -1767,7 +1829,7 @@ impl StreamingSession {
             valid_from_segment,
         };
         self.content_state.record(&update)?;
-        self.latest_gck = Some(gck_plaintext.to_vec());
+        self.latest_gck = Some(Zeroizing::new(gck_plaintext.to_vec()));
         Ok(update)
     }
     fn validate_content_key_progression(
@@ -2095,6 +2157,22 @@ mod key_update_tests {
             }
             other => panic!("expected inert random material error, got {other:?}"),
         }
+    }
+    #[test]
+    fn key_material_debug_omits_the_kyber_secret_key() {
+        let identity = KeyPair::try_from_seed(vec![0x72; 32], Algorithm::Ed25519)
+            .expect("seeded streaming identity");
+        let mut material = StreamingKeyMaterial::new(identity).expect("streaming key material");
+        let pair = generate_mlkem_keypair_from_os(STREAMING_DEFAULT_KEM_SUITE)
+            .expect("generate kyber keypair");
+        material
+            .set_kyber_keys(&pair.public_key, pair.secret_key.as_ref())
+            .expect("install kyber keys");
+        let printed = format!("{material:?}");
+        // The derived form printed the secret as a decimal byte list.
+        let secret = format!("{:?}", &pair.secret_key[..8]);
+        assert!(!printed.contains(secret.trim_matches(['[', ']'])));
+        assert!(printed.contains(r#"kyber_secret: Some("[REDACTED]")"#));
     }
     #[test]
     fn snapshot_session_key_is_deterministic_and_domain_separated() {

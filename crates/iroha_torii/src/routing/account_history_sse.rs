@@ -113,7 +113,8 @@ struct AccountHistorySseState<F> {
 /// reader's current visibility and a fresh query-memory owner, and matching rows
 /// are sent oldest first as `event: movement` frames. Authorization is rechecked
 /// before every frame, from a decision refreshed whenever a block commits and
-/// at least once per authorization interval; a backlog beyond the history
+/// at least once per authorization interval. A stream waits while the node has no
+/// query memory for its read; a backlog beyond the history
 /// serving limit, a revoked authorization or an unreadable height ends the
 /// stream with a terminal `stream_error`.
 pub fn handle_v1_account_history_sse(
@@ -220,36 +221,30 @@ where
                                 state,
                             ));
                         }
-                        let owner = if let Ok(owner) = (state.acquire)().await { owner } else {
-                            state.terminal = true;
-                            return Some((
-                                Ok(stream_error_event(
-                                    "stream_history_capacity",
-                                    "Account history is temporarily beyond local capacity; reconnect to retry.",
-                                    None,
-                                )),
-                                state,
-                            ));
-                        };
                         let current = state.authorization.visibility().clone();
                         let request = Arc::clone(&state.request);
                         let worker_source = Arc::clone(&source);
-                        let worker = crate::panic_recovery::spawn_blocking_recoverable(move || {
-                            owner.scope(|| project_heights(&worker_source, &current, &request, first, last))
+                        let read = read_in_turn(Arc::clone(&state.acquire), move || {
+                            project_heights(&worker_source, &current, &request, first, last)
                         });
-                        match crate::panic_recovery::join_recoverable(worker).await {
-                            Ok(Ok(rows)) => {
+                        let read = detached_stream_read(
+                            &mut state.authorization,
+                            &mut state.authorization_interval,
+                            read,
+                        );
+                        match read.await {
+                            Some(Ok(rows)) => {
                                 state.pending.extend(rows);
                                 state.next_height = last.checked_add(1);
                             }
-                            Ok(Err(error)) => {
+                            Some(Err(error)) => {
                                 iroha_logger::warn!(%error, first, last, "account-history stream read failed");
                                 state.terminal = true;
                                 return Some((Ok(history_unavailable_event()), state));
                             }
-                            Err(_) => {
+                            None => {
                                 state.terminal = true;
-                                return Some((Ok(history_unavailable_event()), state));
+                                return Some((Ok(stream_authorization_revoked_event()), state));
                             }
                         }
                     }
@@ -269,6 +264,50 @@ where
             .interval(SSE_HEARTBEAT_INTERVAL)
             .text("heartbeat"),
     )
+}
+
+/// Account-history streams that wait for query memory or read at the same time.
+///
+/// Every stream wakes for the same block. The ones without a turn wait in the order in which
+/// they ask, and hold neither query memory nor a place in the admission queue of the requests.
+const STREAM_READ_CONCURRENCY: usize = 4;
+static STREAM_READ_TURNS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(STREAM_READ_CONCURRENCY);
+
+/// Take a turn, wait for query memory and run `read` on a blocking thread.
+///
+/// A busy node delays the read: a stream that is refused memory leaves its turn to the others and
+/// asks again. The turn lives as long as the physical read.
+async fn read_in_turn<F, T>(
+    acquire: Arc<F>,
+    read: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T>
+where
+    F: Fn() -> futures::future::BoxFuture<
+            'static,
+            Result<crate::history_producer::HistoryProducerOwner>,
+        > + Send
+        + Sync,
+    T: Send + 'static,
+{
+    let (owner, turn) = loop {
+        let turn = STREAM_READ_TURNS
+            .acquire()
+            .await
+            .map_err(|_| crate::native_projection_response::capacity())?;
+        if let Ok(owner) = acquire().await {
+            break (owner, turn);
+        }
+        // The pause keeps the turn, which bounds how often all refused streams ask together.
+        tokio::time::sleep(STREAM_READ_RETRY).await;
+    };
+    let worker = crate::panic_recovery::spawn_blocking_recoverable(move || {
+        let _turn = turn;
+        owner.scope(read)
+    });
+    crate::panic_recovery::join_recoverable(worker)
+        .await
+        .map_err(|error| conversion_error(error.to_string()))?
 }
 
 fn history_unavailable_event() -> SseEvent {
@@ -473,6 +512,28 @@ pub(super) mod tests {
         names
     }
 
+    /// Poll `bodies` until `done`, however long this machine takes. None may emit an event
+    /// meanwhile, and a stream that ends says why in one.
+    async fn quiet_until(
+        bodies: &mut [&mut axum::body::Body],
+        done: impl Fn() -> bool + Send + Sync,
+    ) {
+        let poll = async {
+            while !done() {
+                let polls = bodies
+                    .iter_mut()
+                    .map(|body| read_for(body, Duration::from_millis(20)));
+                for names in futures::future::join_all(polls).await {
+                    assert!(names.is_empty(), "{names:?}");
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, poll)
+            .await
+            .expect("the streams make progress");
+    }
+
     fn rows(events: &[(String, String)]) -> Vec<norito::json::Value> {
         assert!(
             events.iter().all(|(name, _)| name == "movement"),
@@ -599,6 +660,307 @@ pub(super) mod tests {
             .await
             .expect("a terminal stream ends");
         assert!(terminal.is_none());
+    }
+
+    /// All streams wake for the same block. Without turns they would all enter the admission
+    /// queue of the requests, and the ones that found it full would end.
+    #[tokio::test]
+    async fn streams_take_turns_before_they_wait_for_query_memory() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut fixture = fixture(0xD8);
+        let memory = Arc::new(tokio::sync::Semaphore::new(0));
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let mut streams = (0..STREAM_READ_CONCURRENCY + 2)
+            .map(|_| {
+                let (memory, waiting, most) =
+                    (Arc::clone(&memory), Arc::clone(&waiting), Arc::clone(&most));
+                account_history_stream(
+                    Arc::clone(&fixture.state),
+                    ToriiDataspaceReadContext::all_for_tests(),
+                    fixture
+                        .request(ListQuery::new())
+                        .expect("valid subscription"),
+                    64,
+                    move || {
+                        let (memory, waiting, most) =
+                            (Arc::clone(&memory), Arc::clone(&waiting), Arc::clone(&most));
+                        Box::pin(async move {
+                            most.fetch_max(
+                                waiting.fetch_add(1, Ordering::SeqCst) + 1,
+                                Ordering::SeqCst,
+                            );
+                            drop(memory.acquire().await.expect("open test memory"));
+                            waiting.fetch_sub(1, Ordering::SeqCst);
+                            Ok(crate::history_producer::HistoryProducerOwner::for_test())
+                        })
+                    },
+                )
+                .into_response()
+                .into_body()
+            })
+            .collect::<Vec<_>>();
+        let height = fixture.commit_movements(2_000);
+        let release = async {
+            while waiting.load(Ordering::SeqCst) < STREAM_READ_CONCURRENCY {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            memory.add_permits(1);
+        };
+        let reads = futures::future::join_all(streams.iter_mut().map(|body| read_events(body, 2)));
+        let (streamed, ()) = tokio::join!(reads, release);
+        for events in &streamed {
+            assert!(
+                rows(events).iter().all(|row| coordinate(row).0 == height),
+                "{events:?}"
+            );
+        }
+        assert_eq!(most.load(Ordering::SeqCst), STREAM_READ_CONCURRENCY);
+    }
+
+    type OwnerFuture =
+        futures::future::BoxFuture<'static, Result<crate::history_producer::HistoryProducerOwner>>;
+
+    /// One working set of query memory.
+    const WORKING_SET: usize = 48 * 1024 * 1024;
+
+    /// What became of one stream's requests for query memory.
+    #[derive(Default)]
+    struct Requests {
+        refused: std::sync::atomic::AtomicUsize,
+        granted: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Requests {
+        fn refused(&self) -> usize {
+            self.refused.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn granted(&self) -> usize {
+            self.granted.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// A pool that holds one working set, and the permit that keeps it full.
+    fn full_pool() -> (
+        crate::ByteWeightedMemoryPool,
+        tokio::sync::OwnedSemaphorePermit,
+    ) {
+        let pool = crate::ByteWeightedMemoryPool::new(WORKING_SET).expect("one working set");
+        let busy = pool
+            .try_acquire_parts([u64::try_from(WORKING_SET).expect("working set")])
+            .expect("free pool");
+        (pool, busy)
+    }
+
+    /// Query-memory owners of one working set each from `pool`.
+    fn owners_from(
+        pool: &crate::ByteWeightedMemoryPool,
+        requests: &Arc<Requests>,
+    ) -> impl Fn() -> OwnerFuture + Send + Sync + 'static + use<> {
+        use std::sync::atomic::Ordering;
+        let pool = pool.clone();
+        let requests = Arc::clone(requests);
+        let credit = u64::try_from(WORKING_SET).expect("working set");
+        move || {
+            let owner = pool.try_acquire_parts([credit]).map_or_else(
+                || {
+                    requests.refused.fetch_add(1, Ordering::SeqCst);
+                    Err(crate::native_projection_response::capacity())
+                },
+                |permit| {
+                    requests.granted.fetch_add(1, Ordering::SeqCst);
+                    let reservation = crate::QueryFanoutMemoryReservation::from_admitted_fanout(
+                        permit,
+                        crate::QueryFanoutMemoryEnvelope::for_body_admission(WORKING_SET)
+                            .expect("envelope"),
+                        pool.generation(),
+                    )
+                    .expect("admitted owner");
+                    crate::history_producer::HistoryProducerOwner::from_reservation(&reservation)
+                },
+            );
+            Box::pin(async move { owner })
+        }
+    }
+
+    /// A stream of every movement whose query memory comes from `acquire`.
+    fn stream_with_owners(
+        fixture: &Fixture,
+        visibility: ToriiDataspaceReadContext,
+        acquire: impl Fn() -> OwnerFuture + Send + Sync + 'static,
+    ) -> axum::body::Body {
+        account_history_stream(
+            Arc::clone(&fixture.state),
+            visibility,
+            fixture.request(ListQuery::new()).expect("subscription"),
+            64,
+            acquire,
+        )
+        .into_response()
+        .into_body()
+    }
+
+    /// A pool that stayed full for one wait used to end every stream with a block to read.
+    #[tokio::test]
+    async fn streams_outlast_a_full_pool_and_then_read_the_block() {
+        let mut fixture = fixture(0xD7);
+        let (pool, busy) = full_pool();
+        let requests: [Arc<Requests>; 2] = std::array::from_fn(|_| Arc::default());
+        let mut bodies = requests.each_ref().map(|requests| {
+            stream_with_owners(
+                &fixture,
+                ToriiDataspaceReadContext::all_for_tests(),
+                owners_from(&pool, requests),
+            )
+        });
+        fixture.commit_movements(2_000);
+        quiet_until(&mut bodies.each_mut(), || {
+            requests.iter().all(|stream| stream.refused() > 2)
+        })
+        .await;
+        drop(busy);
+        for body in &mut bodies {
+            assert_eq!(rows(&read_events(body, 2).await).len(), 2);
+        }
+        assert_eq!(
+            requests.each_ref().map(|stream| stream.granted()),
+            [1; 2],
+            "each stream read the block once"
+        );
+    }
+
+    /// A client that takes no data stops the polling of its body. While the wait was part of the
+    /// body, such clients kept their turns and shut the other streams out.
+    #[tokio::test]
+    async fn clients_that_take_no_data_keep_no_turn() {
+        let mut fixture = fixture(0xD9);
+        let (pool, busy) = full_pool();
+        let requests: [Arc<Requests>; STREAM_READ_CONCURRENCY] =
+            std::array::from_fn(|_| Arc::default());
+        let open = |requests: &Arc<Requests>| {
+            stream_with_owners(
+                &fixture,
+                ToriiDataspaceReadContext::all_for_tests(),
+                owners_from(&pool, requests),
+            )
+        };
+        let live = Arc::<Requests>::default();
+        let mut stalled = requests.each_ref().map(open);
+        let mut body = open(&live);
+        fixture.commit_movements(2_000);
+        // Every stream had a turn and waits for memory; then nobody polls these bodies again.
+        quiet_until(&mut stalled.each_mut(), || {
+            requests.iter().all(|stream| stream.refused() > 0)
+        })
+        .await;
+        drop(busy);
+        assert_eq!(rows(&read_events(&mut body, 2).await).len(), 2);
+        drop(stalled);
+    }
+
+    /// A stream reader with one grant for a restricted data space, and the revocation of it.
+    pub(in crate::routing) fn revocable_reader(
+        seed: u8,
+    ) -> (ToriiDataspaceReadContext, impl FnOnce() + Send + 'static) {
+        use crate::tests_runtime_handlers as runtime;
+        let reader = dm::AccountId::new(
+            checked_routing_fixture_keypair(seed, Algorithm::Ed25519, "revoked stream reader")
+                .public_key()
+                .clone(),
+        );
+        let grant = iroha_data_model::permission::Permission::from(
+            iroha_executor_data_model::permission::query::CanReadRestrictedDataspace {
+                dataspace: DataSpaceId::new(10),
+            },
+        );
+        let mut world = runtime::world_with_account(&reader);
+        world
+            .account_permissions_mut_for_testing()
+            .insert(reader.clone(), BTreeSet::from([grant.clone()]));
+        let mut app = runtime::mk_app_state_for_tests_with_world_and_nexus(
+            world,
+            runtime::private_ingress_nexus_for_test(),
+        );
+        runtime::configure_private_ingress_routes_for_test(&mut app);
+        let context = crate::ToriiAccountReadVisibility::Signed(reader.clone())
+            .into_dataspace_context(Arc::clone(&app));
+        assert!(context.authorization_is_current());
+        assert!(
+            context
+                .current_visibility()
+                .allows_dataspace(DataSpaceId::new(10))
+        );
+        let revoke = move || {
+            let height = app
+                .state
+                .latest_block_header_fast()
+                .map_or(1, |header| header.height().get() + 1);
+            let mut block = app.state.block(iroha_data_model::block::BlockHeader::new(
+                core::num::NonZeroU64::new(height).unwrap(),
+                None,
+                None,
+                0,
+                0,
+            ));
+            let mut tx = block.transaction();
+            assert!(
+                tx.world_mut_for_testing()
+                    .remove_account_permission(&reader, &grant)
+            );
+            tx.apply();
+            block
+                .commit_world_overlay_for_testing()
+                .expect("commit the revocation");
+        };
+        (context, revoke)
+    }
+
+    pub(in crate::routing) async fn assert_ends_with_the_revocation(mut body: axum::body::Body) {
+        let ended = read_events(&mut body, 1).await;
+        assert_eq!(ended[0].0, "stream_error");
+        assert!(
+            ended[0].1.contains("\"stream_authorization_revoked\""),
+            "{}",
+            ended[0].1
+        );
+        assert!(body.frame().await.is_none(), "nothing follows");
+    }
+
+    /// The wait for memory must not outlive the authorization of the reader.
+    #[tokio::test]
+    async fn an_account_history_stream_ends_when_its_grant_is_revoked_while_the_read_waits() {
+        let mut fixture = fixture(0xDD);
+        let (context, revoke) = revocable_reader(0xDE);
+        let revoke = std::sync::Mutex::new(Some(revoke));
+        let body = stream_with_owners(&fixture, context, move || {
+            if let Some(revoke) = revoke.lock().expect("one revocation").take() {
+                revoke();
+            }
+            Box::pin(async { Err(crate::native_projection_response::capacity()) })
+        });
+        fixture.commit_movements(2_000);
+        assert_ends_with_the_revocation(body).await;
+    }
+
+    /// A stream that waits for memory still ends when its client goes away.
+    #[tokio::test]
+    async fn a_dropped_stream_stops_waiting_for_memory() {
+        let mut fixture = fixture(0xDA);
+        let (pool, _busy) = full_pool();
+        let requests = Arc::<Requests>::default();
+        let mut body = stream_with_owners(
+            &fixture,
+            ToriiDataspaceReadContext::all_for_tests(),
+            owners_from(&pool, &requests),
+        );
+        fixture.commit_movements(2_000);
+        quiet_until(&mut [&mut body], || requests.refused() > 0).await;
+        drop(body);
+        tokio::task::yield_now().await;
+        let before = requests.refused();
+        tokio::time::sleep(STREAM_READ_RETRY * 5).await;
+        assert_eq!(requests.refused(), before);
     }
 
     #[test]

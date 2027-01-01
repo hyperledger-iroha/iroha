@@ -131,10 +131,11 @@ default is 10,000 milliseconds. A successful continuation refreshes the last
 access time. Foreign, unknown, malformed-position, and failed continuation
 attempts do not refresh it.
 
-The pruning task runs once per configured idle interval. A cursor becomes
-eligible for eviction after the idle threshold, but it can remain usable until
-the next pruning pass. Clients must therefore treat the configured value as an
-idle threshold, not as a precise lease expiry timestamp or a guaranteed lease.
+The store checks the idle threshold on access. Once the elapsed idle time
+exceeds the threshold, the cursor is expired even before the next pruning pass.
+The background task reclaims abandoned cursors at the configured interval,
+with a minimum timer period of one millisecond. Setting the threshold to zero
+expires a cursor as soon as any idle time elapses.
 
 The position inside a returned cursor is single-use after a successful
 continuation. Replaying that old position after the server advanced returns a

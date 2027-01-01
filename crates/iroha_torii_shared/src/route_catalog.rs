@@ -1742,8 +1742,9 @@ pub mod core {
         ApiSurface::Public,
         Listener::Torii,
         RouteEffect::ReadOnly,
-        AdmissionPolicy::Public,
+        AdmissionPolicy::DataspaceVisible,
     )
+    .with_authentication(AuthenticationPolicy::OptionalCanonicalAccountSignature)
     .with_projections(RouteProjections::OPENAPI_AND_SDK)
     .with_cors_options(true);
     /// Read native exact-price NFT offer state.
@@ -1754,8 +1755,9 @@ pub mod core {
         ApiSurface::Public,
         Listener::Torii,
         RouteEffect::ReadOnly,
-        AdmissionPolicy::Public,
+        AdmissionPolicy::DataspaceVisible,
     )
+    .with_authentication(AuthenticationPolicy::OptionalCanonicalAccountSignature)
     .with_projections(RouteProjections::OPENAPI_AND_SDK)
     .with_cors_options(true);
     /// Read native game session state or verifier qualification.
@@ -4490,11 +4492,11 @@ pub mod application_api {
         ACCOUNTS_BY_ACCOUNT_ID_IDENTIFIERS_CLAIM_RECEIPT_POST => account_compute_post("application.accounts_by_account_id_identifiers_claim_receipt_post", "/v1/accounts/{account_id}/identifiers/claim-receipt");
         IDENTIFIERS_RECEIPTS_BY_RECEIPT_HASH_GET => app_get("application.identifiers_receipts_by_receipt_hash_get", "/v1/identifiers/receipts/{receipt_hash}");
         IDENTIFIERS_RESOLVE_POST => account_compute_post("application.identifiers_resolve_post", "/v1/identifiers/resolve");
-        REPO_AGREEMENTS_GET => app_get("application.repo_agreements_get", "/v1/repo/agreements");
+        REPO_AGREEMENTS_GET => dataspace_get("application.repo_agreements_get", "/v1/repo/agreements");
         REPO_AGREEMENTS_QUERY_POST => account_read_post("application.repo_agreements_query_post", "/v1/repo/agreements/query");
-        BONDS_GET => app_get("application.bonds_get", "/v1/bonds");
-        BONDS_BY_BOND_ID_GET => app_get("application.bonds_by_bond_id_get", "/v1/bonds/{bond_id}");
-        BONDS_BY_BOND_ID_ENTITLEMENTS_GET => app_get("application.bonds_by_bond_id_entitlements_get", "/v1/bonds/{bond_id}/entitlements");
+        BONDS_GET => dataspace_get("application.bonds_get", "/v1/bonds");
+        BONDS_BY_BOND_ID_GET => dataspace_get("application.bonds_by_bond_id_get", "/v1/bonds/{bond_id}");
+        BONDS_BY_BOND_ID_ENTITLEMENTS_GET => dataspace_get("application.bonds_by_bond_id_entitlements_get", "/v1/bonds/{bond_id}/entitlements");
         NOTIFY_DEVICES_POST => push_post("application.notify_devices_post", "/v1/notify/devices");
         NOTIFY_DEVICES_DELETE => push_delete("application.notify_devices_delete", "/v1/notify/devices");
         SNS_NAMES_BY_NAMESPACE_BY_LITERAL_GET => app_get("application.sns_names_by_namespace_by_literal_get", "/v1/sns/names/{namespace}/{literal}");
@@ -4553,18 +4555,18 @@ pub mod application_api {
         ASSETS_DEFINITIONS_GET => dataspace_get("application.assets_definitions_get", "/v1/assets/definitions");
         ASSETS_DEFINITIONS_BY_ASSET_GET => dataspace_get("application.assets_definitions_by_asset_get", "/v1/assets/definitions/{asset}");
         ASSETS_DEFINITIONS_QUERY_POST => dataspace_post("application.assets_definitions_query_post", "/v1/assets/definitions/query");
-        CONFIDENTIAL_ASSETS_BY_DEFINITION_ID_TRANSITIONS_GET => app_get("application.confidential_assets_by_definition_id_transitions_get", "/v1/confidential/assets/{definition_id}/transitions");
+        CONFIDENTIAL_ASSETS_BY_DEFINITION_ID_TRANSITIONS_GET => dataspace_get("application.confidential_assets_by_definition_id_transitions_get", "/v1/confidential/assets/{definition_id}/transitions");
         NFTS_GET => dataspace_get("application.nfts_get", "/v1/nfts");
         NFTS_QUERY_POST => dataspace_post("application.nfts_query_post", "/v1/nfts/query");
         RWAS_GET => dataspace_get("application.rwas_get", "/v1/rwas");
         RWAS_QUERY_POST => dataspace_post("application.rwas_query_post", "/v1/rwas/query");
-        SUBSCRIPTIONS_PLANS_GET => app_get("application.subscriptions_plans_get", "/v1/subscriptions/plans");
-        SUBSCRIPTIONS_PLANS_QUERY_POST => app_post("application.subscriptions_plans_query_post", "/v1/subscriptions/plans/query");
+        SUBSCRIPTIONS_PLANS_GET => dataspace_get("application.subscriptions_plans_get", "/v1/subscriptions/plans");
+        SUBSCRIPTIONS_PLANS_QUERY_POST => dataspace_post("application.subscriptions_plans_query_post", "/v1/subscriptions/plans/query");
         SUBSCRIPTIONS_PLANS_POST => account_mutation_post("application.subscriptions_plans_post", "/v1/subscriptions/plans");
-        SUBSCRIPTIONS_GET => app_get("application.subscriptions_get", "/v1/subscriptions");
-        SUBSCRIPTIONS_QUERY_POST => app_post("application.subscriptions_query_post", "/v1/subscriptions/query");
+        SUBSCRIPTIONS_GET => dataspace_get("application.subscriptions_get", "/v1/subscriptions");
+        SUBSCRIPTIONS_QUERY_POST => dataspace_post("application.subscriptions_query_post", "/v1/subscriptions/query");
         SUBSCRIPTIONS_POST => account_mutation_post("application.subscriptions_post", "/v1/subscriptions");
-        SUBSCRIPTIONS_BY_SUBSCRIPTION_ID_GET => app_get("application.subscriptions_by_subscription_id_get", "/v1/subscriptions/{subscription_id}");
+        SUBSCRIPTIONS_BY_SUBSCRIPTION_ID_GET => dataspace_get("application.subscriptions_by_subscription_id_get", "/v1/subscriptions/{subscription_id}");
         SUBSCRIPTIONS_BY_SUBSCRIPTION_ID_PAUSE_POST => account_mutation_post("application.subscriptions_by_subscription_id_pause_post", "/v1/subscriptions/{subscription_id}/pause");
         SUBSCRIPTIONS_BY_SUBSCRIPTION_ID_RESUME_POST => account_mutation_post("application.subscriptions_by_subscription_id_resume_post", "/v1/subscriptions/{subscription_id}/resume");
         SUBSCRIPTIONS_BY_SUBSCRIPTION_ID_CANCEL_POST => account_mutation_post("application.subscriptions_by_subscription_id_cancel_post", "/v1/subscriptions/{subscription_id}/cancel");

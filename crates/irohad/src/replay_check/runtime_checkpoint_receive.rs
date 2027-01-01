@@ -398,7 +398,6 @@ pub(crate) fn run_runtime_checkpoint_receive(
     output: &Path,
     config_path: Option<&Path>,
 ) -> ReportResult<(), MainError> {
-    require_portable_history(config)?;
     let signing_key = match config.snapshot.mode {
         SnapshotMode::ReadWrite => Some(snapshot_signing_key(config).map_err(failure)?),
         SnapshotMode::Readonly => None,

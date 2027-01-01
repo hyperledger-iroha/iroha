@@ -1135,7 +1135,6 @@ Root {
         upgrade_checkpoint: SnapshotUpgradeCheckpoint {
             height: None,
             block_hash: None,
-            adoption_record: None,
         },
     },
     telemetry_profile: Operator,

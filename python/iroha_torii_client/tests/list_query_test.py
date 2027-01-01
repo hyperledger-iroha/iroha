@@ -284,6 +284,29 @@ def test_structured_literals_only_for_metadata_fields() -> None:
         (F.tags == ["a"]).validate()
 
 
+def test_structured_literal_identity_ignores_object_order_but_preserves_array_order_and_types() -> None:
+    first = {"items": [{"x": 1, "y": True}, "a"]}
+    reordered = {"items": [{"y": True, "x": 1}, "a"]}
+    left = F.metadata.obj == first
+    right = Filter.from_json({"op": "eq", "args": ["metadata.obj", reordered]})
+    assert left == right
+    assert hash(left) == hash(right)
+    F.metadata.obj.in_(
+        first, {"items": ["a", {"x": 1, "y": True}]}, {"items": [{"x": 1, "y": 1}, "a"]}
+    ).validate()
+
+
+@pytest.mark.parametrize("op", ["in", "nin"])
+def test_membership_rejects_reordered_object_duplicates(op: str) -> None:
+    values = [{"id": 2, "data": {"a": 1, "b": 2}}, {"data": {"b": 2, "a": 1}, "id": 2}]
+    expr = Membership(op, "metadata.obj", values)
+    with pytest.raises(FilterError, match="must be unique"):
+        expr.validate()
+    with pytest.raises(ListQueryError, match="must be unique") as raised:
+        ListQuery.from_json({"filter": expr.to_json()})
+    assert raised.value.code == "invalid_filter"
+
+
 @pytest.mark.parametrize(
     "expr",
     [
@@ -681,6 +704,30 @@ def test_list_query_validation_names_the_control() -> None:
             query.validate()
         assert (raised.value.parameter, raised.value.code) == (parameter, code), query
     ListQuery(filter="raw text is not parsed client-side ==").validate()
+
+
+def test_select_with_embedded_comma_needs_post() -> None:
+    body = {"select": ["id", "metadata.region,zone"]}
+    query = ListQuery.from_json(body)
+    with pytest.raises(ListQueryError, match="POST") as raised:
+        query.to_query_pairs()
+    assert raised.value.code == "invalid_select"
+    assert query.to_json() == body
+
+
+@pytest.mark.parametrize("invalid", [None, False, 0, "", {}])
+def test_aggregate_rejects_non_array_group_by(invalid: object) -> None:
+    metric = {"alias": "n", "fn": "count"}
+    with pytest.raises(ListQueryError, match="group_by") as raised:
+        ListQuery.from_json({"aggregate": {"metrics": [metric], "group_by": invalid}})
+    assert raised.value.code == "invalid_aggregate"
+
+
+def test_aggregate_accepts_omitted_and_empty_group_by() -> None:
+    metrics = [{"alias": "n", "fn": "count"}]
+    assert ListQuery.from_json({"aggregate": {"metrics": metrics}}) == ListQuery.from_json(
+        {"aggregate": {"metrics": metrics, "group_by": []}}
+    )
 
 
 def test_aggregates_serialize_in_post_bodies_only() -> None:

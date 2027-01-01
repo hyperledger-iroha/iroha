@@ -492,21 +492,10 @@ public final class SorafsReputationClient: @unchecked Sendable {
                 http,
                 maximumBytes: maximumResponseBytes
             )
-            var data = Data()
-            data.reserveCapacity(min(declaredLength ?? 64 * 1024, 64 * 1024))
-            do {
-                for try await byte in bytes {
-                    guard data.count < maximumResponseBytes else {
-                        bytes.task.cancel()
-                        throw SorafsReputationClientError.responseTooLarge(
-                            maximumBytes: maximumResponseBytes
-                        )
-                    }
-                    data.append(byte)
-                }
-            } catch {
-                bytes.task.cancel()
-                throw error
+            guard let data = try await bytes.collect(maximumBytes: maximumResponseBytes) else {
+                throw SorafsReputationClientError.responseTooLarge(
+                    maximumBytes: maximumResponseBytes
+                )
             }
             if let declaredLength, data.count != declaredLength {
                 throw SorafsReputationClientError.invalidResponse(

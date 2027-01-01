@@ -979,11 +979,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             (0..10).collect::<Vec<_>>()
         );
-        // Tag 9 belongs to G2a's LapseRequest. Keep G3 outside this receipt enum.
         let mut reader = &10_u32.to_le_bytes()[..];
         assert!(
             <GovernanceLifecycleItemV1 as Decode>::decode(&mut reader).is_err(),
-            "a native receipt must never accept a new G3 tag"
+            "a native receipt must reject an unassigned lifecycle tag"
         );
     }
 

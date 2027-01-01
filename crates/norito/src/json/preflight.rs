@@ -985,14 +985,32 @@ fn profile_prefix(
             JsonPreflightSyntax::UnexpectedToken,
         ));
     }
-    Scanner::new(
+    let scanned = Scanner::new(
         input.as_bytes(),
         start,
         root_depth,
         JsonPreflightLimits::lexical_unbounded(),
     )
-    .run(mode, counts)
+    .run(mode, counts);
+    #[cfg(test)]
+    PREFIX_BYTES_SCANNED.with(|total| {
+        let end = match &scanned {
+            Ok(scan) => scan.end,
+            Err(error) => error.offset(),
+        };
+        total.set(total.get() + end.saturating_sub(start));
+    });
+    scanned
 }
+#[cfg(test)]
+thread_local! {
+    /// Source bytes this thread's prefix scans and structural refills have visited, counting repeats.
+    pub(super) static PREFIX_BYTES_SCANNED: core::cell::Cell<usize> =
+        const { core::cell::Cell::new(0) };
+}
+/// Profile the next value and find its end.
+///
+/// `counts` receives the entry count of each container in opening order.
 pub(super) fn value_profile_at_depth(
     input: &str,
     start: usize,

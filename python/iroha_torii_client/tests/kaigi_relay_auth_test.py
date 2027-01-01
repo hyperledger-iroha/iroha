@@ -387,7 +387,7 @@ def test_list_kaigi_relays_parses_summary() -> None:
     )
     session.queue(response)
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         operator_signing_context=_operator_context(signed_messages),
     )
@@ -457,7 +457,7 @@ def test_get_kaigi_relay_returns_detail_and_none_on_404() -> None:
     session.queue(not_found_response)
     session.queue(detail_response)
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         operator_signing_context=_operator_context(),
     )
@@ -499,7 +499,7 @@ def test_get_kaigi_relays_health_snapshot() -> None:
     )
     session.queue(response)
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         operator_signing_context=_operator_context(),
     )
@@ -526,7 +526,7 @@ def test_kaigi_relay_reads_enforce_declared_and_actual_response_bounds(
     session = RecordingSession()
     session.queue(response)
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         operator_signing_context=_operator_context(),
     )
@@ -552,7 +552,7 @@ def test_kaigi_relay_reads_require_strict_json_objects(raw: bytes, message: str)
     session = RecordingSession()
     session.queue(response)
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         operator_signing_context=_operator_context(),
     )
@@ -571,7 +571,7 @@ def test_kaigi_relay_error_response_is_bounded_and_closed(
     session = RecordingSession()
     session.queue(response)
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         operator_signing_context=_operator_context(),
     )
@@ -585,7 +585,7 @@ def test_kaigi_relay_error_response_is_bounded_and_closed(
 
 def test_kaigi_relay_reads_require_fresh_operator_auth_before_dispatch() -> None:
     missing_session = RecordingSession()
-    missing = ToriiClient("http://node.test", session=missing_session)
+    missing = ToriiClient("https://node.test", session=missing_session)
     with pytest.raises(ValueError, match="ToriiOperatorSigningContext"):
         missing.list_kaigi_relays()
     assert missing_session.calls == []
@@ -593,7 +593,7 @@ def test_kaigi_relay_reads_require_fresh_operator_auth_before_dispatch() -> None
     precomputed_session = RecordingSession()
     precomputed_session.headers["X-Iroha-Operator-Nonce"] = "precomputed"
     precomputed = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=precomputed_session,
         operator_signing_context=_operator_context(),
     )
@@ -603,7 +603,7 @@ def test_kaigi_relay_reads_require_fresh_operator_auth_before_dispatch() -> None
 
     cookie_session = RecordingSession()
     cookie_client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=cookie_session,
         operator_signing_context=_operator_context(),
     )
@@ -618,7 +618,7 @@ def test_kaigi_relay_reads_reject_retired_iso_profile_before_signing() -> None:
     session = RecordingSession()
     session.headers["X-Iroha-Iso-Profile"] = "legacy-profile"
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         operator_signing_context=_operator_context(signed_messages),
     )
@@ -642,7 +642,7 @@ def test_kaigi_relay_reads_reject_ambient_netrc_before_signing(
         lambda *_args, **_kwargs: ("ambient-user", "ambient-secret"),
     )
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         operator_signing_context=_operator_context(signed_messages),
     )
@@ -669,10 +669,10 @@ def test_kaigi_relay_reads_reject_ambient_proxy_before_signing(
     monkeypatch.setattr(
         requests.sessions,
         "get_environ_proxies",
-        lambda *_args, **_kwargs: {"http": "http://ambient-proxy.test:8080"},
+        lambda *_args, **_kwargs: {"https": "http://ambient-proxy.test:8080"},
     )
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         operator_signing_context=_operator_context(signed_messages),
     )
@@ -690,10 +690,10 @@ def test_kaigi_relay_reads_reject_configured_proxy_auth_before_signing() -> None
     signed_messages: List[bytes] = []
     session = RecordingSession()
     session.trust_env = False
-    session.proxies["http"] = "http://proxy-user:proxy-secret@proxy.test:8080"
+    session.proxies["https"] = "http://proxy-user:proxy-secret@proxy.test:8080"
     original_proxies = dict(session.proxies)
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         operator_signing_context=_operator_context(signed_messages),
     )
@@ -710,7 +710,7 @@ def test_kaigi_relay_operator_read_is_one_shot() -> None:
     session = RecordingSession()
     session.queue(StubResponse(status_code=503, payload={"error": "unavailable"}))
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         operator_signing_context=_operator_context(),
     )
@@ -725,7 +725,7 @@ def test_kaigi_detail_empty_success_is_not_treated_as_not_found() -> None:
     session = RecordingSession()
     session.queue(StubResponse(status_code=200))
     client = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         operator_signing_context=_operator_context(),
     )

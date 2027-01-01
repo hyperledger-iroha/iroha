@@ -171,14 +171,6 @@ impl PreparedStartup {
             .map(iroha_core::state::upgrade_checkpoint::UpgradeCheckpointV1::from_config);
         let taira =
             *network.as_bytes() == iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1;
-        let approval = if let Some(checkpoint) = configured.filter(|_| !taira) {
-            Some(
-                authenticate_adoption(&config, &checkpoint, genesis.is_some())
-                    .map_err(|error| Report::new(StartError::InitKura).attach(error))?,
-            )
-        } else {
-            None
-        };
         let (archive, archive_context) = if taira {
             if genesis.is_some()
                 || emergency_fast
@@ -207,21 +199,7 @@ impl PreparedStartup {
         } else {
             (None, None)
         };
-        let archive_context = approval
-            .as_ref()
-            .map(|approved| {
-                let metadata = approved.facts().genesis.handshake;
-                (metadata.mode.into(), metadata.sumeragi_context)
-            })
-            .or(archive_context);
-        let (kura, mut block_count) = if let Some(approval) = approval {
-            Kura::new_with_adoption(
-                &config.kura,
-                &config.nexus.lane_config,
-                &config.nexus.configured_lane_catalog,
-                approval,
-            )
-        } else if let Some(archive) = archive {
+        let (kura, mut block_count) = if let Some(archive) = archive {
             Kura::new_with_taira_history(
                 &config.kura,
                 &config.nexus.lane_config,
@@ -284,7 +262,7 @@ impl PreparedStartup {
             .verification_public_key
             .as_ref()
             .unwrap_or_else(|| config.common.key_pair.public_key());
-        let stored_genesis_block = if archive_context.is_some() {
+        let stored_genesis_block = if taira {
             None
         } else {
             read_stored_genesis_block(kura.as_ref(), block_count, &state_execution_budget)?
@@ -324,9 +302,7 @@ impl PreparedStartup {
                     report.attach("lane manifest registry is not ready before snapshot restoration")
                 })?
         };
-        if let Some(checkpoint) = &upgrade_checkpoint
-            && kura.verified_adoption().is_none()
-        {
+        if let Some(checkpoint) = &upgrade_checkpoint {
             kura.set_upgrade_checkpoint(checkpoint)
                 .map_err(|error| Report::new(StartError::InitKura).attach(error))?;
         }
@@ -387,7 +363,6 @@ impl PreparedStartup {
             }
             Err(error)
                 if !taira
-                    && kura.verified_adoption().is_none()
                     && snapshot_failure_allows_empty_state_fallback(&error, emergency_fast) =>
             {
                 if matches!(&error, TryReadSnapshotError::NotFound) {
@@ -469,9 +444,7 @@ impl PreparedStartup {
             &state,
             &expected_network_id,
             configured.as_ref(),
-            loaded_state_from_snapshot
-                .then_some(state.committed_height())
-                .and_then(|height| u64::try_from(height).ok()),
+            loaded_state_from_snapshot,
         )
         .map_err(|error| Report::new(StartError::InitKura).attach(error))?;
         if !loaded_state_from_snapshot {
@@ -564,21 +537,6 @@ impl PreparedStartup {
                 "irohad.state.runtime_config_applied",
                 startup_trace_started_at,
             );
-        }
-        if let Some(approval) = kura.verified_adoption()
-            && let Some(runtime) = pq_runtime
-            && approval
-                .certified_result()
-                .commitment()
-                .schedule
-                .current
-                .authorization
-                .beacon
-                == iroha_data_model::sumeragi::epoch::BeaconEpochBindingV1::PqV1
-        {
-            runtime
-                .attach_beacon_inbox(&state)
-                .map_err(|error| Report::new(error).change_context(StartError::InitKura))?;
         }
         // Select the public source from the verified signed genesis before
         // capturing either isolated replay seed. A fresh State has no epoch
@@ -778,59 +736,6 @@ impl PreparedStartup {
         drop(listeners);
         result
     }
-}
-
-/// Check the operator's independent record identity before opening the journal. The approved
-/// certificate never supplies configuration, a replacement genesis or a fallback to empty State.
-pub(super) fn authenticate_adoption(
-    config: &Config,
-    checkpoint: &iroha_config::parameters::user::UpgradeCheckpoint,
-    has_genesis: bool,
-) -> Result<iroha_data_model::runtime::adoption::certificate::VerifiedAdoption, String> {
-    use iroha_data_model::{
-        block::consensus::SumeragiRootScope,
-        runtime::adoption::certificate::{AdoptionCertificateV1, MAX_ADOPTION_CERTIFICATE_BYTES},
-    };
-    if has_genesis
-        || config.kura.init_mode == InitMode::Fast
-        || !snapshot_mode_allows_restore(config.snapshot.mode)
-    {
-        return Err(
-            "adoption requires strict snapshot restore without a replacement genesis".into(),
-        );
-    }
-    let pin = checkpoint
-        .adoption_record
-        .as_ref()
-        .ok_or("missing adoption record pin")?;
-    let bytes = iroha_fs::OwnerDirectory::open(config.kura.store_dir.resolve_relative_path())
-        .and_then(|root| root.open_private_child("adoption"))
-        .and_then(|dir| dir.read("certificate.norito", MAX_ADOPTION_CERTIFICATE_BYTES))
-        .map_err(|error| format!("reading adoption certificate: {error}"))?;
-    let network = NetworkId::from_genesis_hash(config.genesis.expected_hash);
-    let approval = AdoptionCertificateV1::decode_canonical(&bytes)
-        .and_then(|certificate| certificate.verify(network, pin))
-        .map_err(|error| format!("invalid adoption certificate: {error}"))?;
-    let facts = approval.facts();
-    if approval.record().height != checkpoint.height
-        || approval.record().block_hash != checkpoint.block_hash
-        || facts.genesis.authority != config.genesis.public_key
-        || facts.chain_id != config.common.chain
-        || facts.root_scope != SumeragiRootScope::Global
-    {
-        return Err(
-            "adoption certificate differs from configured checkpoint or chain identity".into(),
-        );
-    }
-    require_crypto_verification_implementations(&facts.genesis.signing_policy)
-        .map_err(|error| error.to_string())?;
-    for key in std::iter::once(&facts.genesis.authority).chain(approval.committee()) {
-        key.try_algorithm()
-            .map_err(|e| e.to_string())?
-            .require_implementation(iroha_crypto::CryptoOperation::VerifySignature)
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(approval)
 }
 
 // Historical startup has the same configured trust source as current genesis.

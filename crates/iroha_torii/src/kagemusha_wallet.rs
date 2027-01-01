@@ -365,11 +365,13 @@ async fn read(
                     &budget,
                 )?
             };
+            let unread = memory.unread();
             let body = IssuanceBody {
                 bytes,
                 _memory: memory,
             };
             let mut response = AxResponse::new(Body::from(Bytes::from_owner(body)));
+            response.extensions_mut().insert(unread);
             response.headers_mut().insert(
                 axum::http::header::CONTENT_TYPE,
                 HeaderValue::from_static("application/x-norito"),
@@ -522,11 +524,13 @@ async fn ledger_read(
             if bytes.as_slice().is_empty() || bytes.as_slice().len() > maximum {
                 return Err(ledger_finality_unavailable());
             }
+            let unread = memory.unread();
             let body = IssuanceBody {
                 bytes,
                 _memory: memory,
             };
             let mut response = AxResponse::new(Body::from(Bytes::from_owner(body)));
+            response.extensions_mut().insert(unread);
             response.headers_mut().insert(
                 axum::http::header::CONTENT_TYPE,
                 HeaderValue::from_static("application/x-norito"),

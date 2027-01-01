@@ -33,14 +33,18 @@ Domain endorsements let operators gate domain creation and reuse under a committ
 
   ```
   iroha endorsement prepare \
-    --domain wonderland \
+    --domain wonderland.universal \
     --committee-id default \
     --issued-at-height 5 \
     --expires-at-height 25 \
     --block-start 5 \
     --block-end 15 \
-    --signer-key <PRIVATE_KEY> --signer-key <PRIVATE_KEY>
+    --signer-key-file /secure/member-a.key --signer-key-file /secure/member-b.key
   ```
+
+  Each file holds one private key. Its path must be absolute, and only its owner may read it
+  (mode 0600 or 0400). No option takes the key itself, because local accounts can read process
+  arguments.
 
 - Submit an endorsement:
 
@@ -51,9 +55,9 @@ Domain endorsements let operators gate domain creation and reuse under a committ
 
 - Manage governance:
   - `iroha endorsement register-committee --committee-id jdga --quorum 2 --member <PK> --member <PK> [--metadata path]`
-  - `iroha endorsement set-policy --domain wonderland --committee-id jdga --max-endorsement-age 1000 --required`
-  - `iroha endorsement policy --domain wonderland`
+  - `iroha endorsement set-policy --domain wonderland.universal --committee-id jdga --max-endorsement-age 1000 --required`
+  - `iroha endorsement policy --domain wonderland.universal`
   - `iroha endorsement committee --committee-id jdga`
-  - `iroha endorsement list --domain wonderland`
+  - `iroha endorsement list --domain wonderland.universal`
 
 Validation failures return stable error strings (quorum mismatch, stale/expired endorsement, scope mismatch, unknown dataspace, missing committee).

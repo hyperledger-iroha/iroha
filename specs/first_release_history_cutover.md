@@ -334,8 +334,8 @@ history from an earlier build does not replay in this binary. The pinned history
 is regenerated and its digest recorded; it now proves the founded baseline. A
 running network does not take a fresh genesis for this cutover: it adopts the
 foundation at a governed checkpoint (`live_runtime_upgrades.md` §13). The required
-adoption import must found the runtime fields on the predecessor's World; that
-import is still unimplemented. No live network was changed.
+adoption import must found the runtime fields on the predecessor's World; this
+repository has no such import. No live network was changed.
 
 The lifecycle implementation in `90ea8ea33b` completed the same declared cutover:
 `runtime_change_sets` replaced `runtime_upgrades`, `runtime_containments` was added,
@@ -405,9 +405,7 @@ gas, the admission order, the pointer-ABI account payloads and with them the
 ABI V1 hash, the native bridge ABI (33 to 34), and the KAGEMUSHA and FASTPQ
 values that encode an account. The embedded layout (account headers `0x02` and
 `0x0A`) and every API that derives a controller from an ID are deleted, with no
-decoder, alias or version dispatch. The retired-layout decoder exists afterwards
-only inside Minamoto's one-time adoption import, which is deleted after the
-adoption.
+decoder, alias or version dispatch.
 
 The cutover lands as a declared series of compiling commits that begins with
 this declaration (section 9.4 of that spec). The series carries and checks
@@ -544,19 +542,8 @@ complete-State or IVM admission capability. Decoding a snapshot also does not
 recreate the original native World publication cut. These implemented World and
 history checks therefore do not establish complete-State checkpoint authority.
 
-One offline program opens a State that has no certified successor yet:
-`taira-cut-run`, at A, the last archived block of the original Taira network
-(`state::taira_successor::source`). The four validators of A sign its height,
-block hash and certified result, the digest of the converted State and the root
-of the State that a node builds from it. The program verifies every original
-proof from the signed genesis to A, compares that decision and its committee
-with the signed ones, and accepts only a keyed State with the signed root, the
-signed reservations and the matching migration receipt. It discards no
-history and A is its tip, so there is no suffix to replay; A+1 names the signed
-root as its parent. The source is compiled only with the Cargo feature
-`taira-cut`. No node package enables that feature, and a node does not compile
-with it. A node start still refuses a snapshot at or below A. The source is
-deleted after the adoption.
+A node start refuses an original Taira snapshot at or below A, the last archived
+block of that network.
 
 A future authenticated checkpoint must state its height, block hash and
 certified result, how they are authenticated against the genesis-bound

@@ -89,7 +89,7 @@ pub enum CommittedTxPredicate {
     ResultNin(Vec<bool>),
     /// Matches existence (or absence) of a result (always `true` for committed transactions).
     ResultExists(bool),
-    // Metadata atoms (External entrypoints only)
+    // External transactions and sealed reveals expose metadata.
     /// Matches metadata key that equals the provided JSON value.
     MetadataEq {
         /// Metadata key being compared.
@@ -125,7 +125,7 @@ pub enum CommittedTxPredicate {
         /// Whether the key must exist (`true`) or be absent (`false`).
         exists: bool,
     },
-    /// Matches metadata key being `null` (or not).
+    /// Matches a present metadata value by nullness. Missing keys match neither flag.
     MetadataIsNull {
         /// Metadata key being queried.
         key: Name,
@@ -1669,9 +1669,6 @@ impl CommittedTxPredicate {
             .metadata()
             .and_then(|metadata| metadata.get(key))
     }
-    fn metadata_json_value(json: &Json) -> Option<norito::json::Value> {
-        json.try_into_any_norito::<norito::json::Value>().ok()
-    }
     /// Evaluate the predicate against the provided committed transaction.
     #[must_use]
     pub fn applies(&self, tx: &CommittedTransaction) -> bool {
@@ -1720,7 +1717,7 @@ impl CommittedTxPredicate {
             P::ResultNe(b) => tx.result().as_ref().is_ok() != *b,
             P::ResultIn(list) => list.contains(&tx.result().as_ref().is_ok()),
             P::ResultNin(list) => !list.contains(&tx.result().as_ref().is_ok()),
-            // Metadata map comparisons (External entrypoints only)
+            // Metadata map comparisons
             P::MetadataExists { key, exists } => Self::metadata_value(tx, key).is_some() == *exists,
             P::MetadataEq { key, value } => {
                 Self::metadata_value(tx, key).is_some_and(|json| json.get() == value.get())
@@ -1742,15 +1739,16 @@ impl CommittedTxPredicate {
                     .any(|candidate| candidate.get() == actual.get())
             }),
             P::MetadataIsNull { key, is_null } => {
-                let Some(value) = Self::metadata_value(tx, key).and_then(Self::metadata_json_value)
-                else {
-                    return false;
-                };
-                if *is_null {
-                    value.is_null()
-                } else {
-                    !value.is_null()
-                }
+                Self::metadata_value(tx, key).is_some_and(|json| {
+                    // Preserve parser charges and a non-match on any decode refusal.
+                    if norito::core::decode_limits_active() {
+                        return json
+                            .try_into_any_norito::<Value>()
+                            .is_ok_and(|value| value.is_null() == *is_null);
+                    }
+                    // Json stores canonical text. Unlike AsRef<str>, get() retains string quotes.
+                    (json.get() == "null") == *is_null
+                })
             }
         }
     }
@@ -2471,6 +2469,9 @@ mod tests {
     fn sample_committed_tx() -> CommittedTransaction {
         let mut metadata = Metadata::default();
         metadata.insert(Name::from_str("topic").expect("metadata key"), "example");
+        committed_tx_with_metadata(metadata)
+    }
+    fn committed_tx_with_metadata(metadata: Metadata) -> CommittedTransaction {
         let (public_key, private_key) =
             iroha_crypto::KeyPair::try_from_seed(vec![0x21; 32], Algorithm::Ed25519)
                 .expect("fixture seed derives Ed25519 keypair")
@@ -2513,6 +2514,70 @@ mod tests {
             .applies(&tx)
         );
         assert!(!CommittedTxPredicate::AuthorityExists(false).applies(&tx));
+    }
+    #[test]
+    fn metadata_is_null_matches_parsed_values_and_requires_a_present_key() {
+        let mut metadata = Metadata::default();
+        for (key, value) in [
+            ("default", Json::default()),
+            ("literal", Json::from_raw_json("null".into()).unwrap()),
+            ("optional", Json::new(None::<u32>)),
+            ("quoted", Json::new("null")),
+            ("bool", Json::from(false)),
+            ("number", Json::from(0_u64)),
+            ("array", Json::from(norito::json!([null]))),
+            ("object", Json::from(norito::json!({"value": null}))),
+        ] {
+            metadata.insert(key.parse().unwrap(), value);
+        }
+        let tx = committed_tx_with_metadata(metadata);
+        for is_null in [true, false] {
+            for (key, json) in tx.entrypoint.metadata().unwrap().iter() {
+                let parsed = json.try_into_any_norito::<Value>().unwrap();
+                let predicate = CommittedTxPredicate::MetadataIsNull {
+                    key: key.clone(),
+                    is_null,
+                };
+                assert_eq!(predicate.applies(&tx), parsed.is_null() == is_null, "{key}");
+            }
+            assert!(
+                !CommittedTxPredicate::MetadataIsNull {
+                    key: "missing".parse().unwrap(),
+                    is_null,
+                }
+                .applies(&tx)
+            );
+        }
+    }
+    #[test]
+    fn metadata_is_null_preserves_decode_charges_and_refusals() {
+        use norito::core::{DecodeLimits, with_decode_limits_measured};
+
+        let tx = sample_committed_tx();
+        let key: Name = "topic".parse().unwrap();
+        let json = tx.entrypoint.metadata().unwrap().get(&key).unwrap();
+        let limits = |bytes| DecodeLimits::new(16, 1024, 16, bytes, 8);
+        let parse = || json.try_into_any_norito::<Value>();
+        let (_, usage) = with_decode_limits_measured(limits(1024), parse);
+        let exact = usage.total_allocated_bytes();
+        assert!(exact > 0);
+        for bytes in [exact, exact - 1] {
+            let (parsed, expected_usage) = with_decode_limits_measured(limits(bytes), parse);
+            assert_eq!(parsed.is_ok(), bytes == exact);
+            for is_null in [true, false] {
+                let predicate = CommittedTxPredicate::MetadataIsNull {
+                    key: key.clone(),
+                    is_null,
+                };
+                let (matched, usage) =
+                    with_decode_limits_measured(limits(bytes), || predicate.applies(&tx));
+                assert_eq!(
+                    matched,
+                    parsed.as_ref().is_ok_and(|v| v.is_null() == is_null)
+                );
+                assert_eq!(usage, expected_usage);
+            }
+        }
     }
     #[test]
     fn predicate_applies_extended_atoms_and_boolean_forms() {

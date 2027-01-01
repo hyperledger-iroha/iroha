@@ -1,6 +1,6 @@
 //! Minamoto XOR claim issuance after version 1 issuance closes.
 //!
-//! The separate adoption importer publishes an immutable lookup. This service
+//! It reads an immutable published lookup, which no program of this release writes, and
 //! authenticates the published Norito file with the independently approved
 //! digest before decoding it. A historical request is a lookup by burn hash,
 //! never a new reading of a retired literal.

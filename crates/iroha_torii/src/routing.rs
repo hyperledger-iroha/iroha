@@ -312,6 +312,9 @@ pub struct DataspaceReadVisibility {
     /// The signed caller whose `CanResolveAccountAlias` grants open the aliases of restricted
     /// dataspaces in account rows; without one only public-dataspace aliases are disclosed.
     alias_resolver: Option<AccountId>,
+    /// The signed caller's view of its own balances, which also opens the repo agreements it is
+    /// a party of.
+    own_agreements: Option<Box<DataspaceReadVisibility>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -376,6 +379,7 @@ impl DataspaceReadVisibility {
             can_read_all,
             exact_account: None,
             alias_resolver: None,
+            own_agreements: None,
         }
     }
 
@@ -407,6 +411,18 @@ impl DataspaceReadVisibility {
         self
     }
 
+    /// Let `account` also read the repo agreements it is a party of, in the data spaces where
+    /// it reads its own balances.
+    pub(crate) fn with_own_agreements(
+        mut self,
+        balance_dataspaces: BTreeSet<DataSpaceId>,
+        account: AccountId,
+    ) -> Self {
+        let own = self.clone().with_exact_account(balance_dataspaces, account);
+        self.own_agreements = Some(Box::new(own));
+        self
+    }
+
     pub(crate) fn exact_account_id(&self) -> Option<&AccountId> {
         self.exact_account.as_ref().map(|scope| &scope.account)
     }
@@ -419,6 +435,7 @@ impl DataspaceReadVisibility {
             can_read_all: true,
             exact_account: None,
             alias_resolver: None,
+            own_agreements: None,
         }
     }
 
@@ -441,6 +458,7 @@ impl DataspaceReadVisibility {
             can_read_all,
             exact_account: None,
             alias_resolver: None,
+            own_agreements: None,
         }
     }
 
@@ -603,21 +621,57 @@ impl DataspaceReadVisibility {
         {
             return false;
         }
+        self.allows_balance_scope(asset_id.scope())
+    }
+
+    fn allows_balance_scope(&self, scope: &iroha_data_model::asset::AssetBalanceScope) -> bool {
         // One execution serves the complete authorized route set. Definition
         // visibility, including a global grant, cannot add other balance routes.
         if let Some(exact_account) = &self.exact_account {
-            let dataspace = match asset_id.scope() {
+            let dataspace = match scope {
                 iroha_data_model::asset::AssetBalanceScope::Global => DataSpaceId::UNIVERSAL,
                 iroha_data_model::asset::AssetBalanceScope::Dataspace(dataspace) => *dataspace,
             };
             return exact_account.balance_dataspaces.contains(&dataspace);
         }
-        match asset_id.scope() {
+        match scope {
             iroha_data_model::asset::AssetBalanceScope::Global => true,
             iroha_data_model::asset::AssetBalanceScope::Dataspace(dataspace) => {
                 self.allows_dataspace(*dataspace)
             }
         }
+    }
+
+    /// Return whether both legs of a repo agreement belong only to visible routes, or to the
+    /// routes on which a party reads its own balances.
+    ///
+    /// An agreement has no data space of its own. Its two source balances name the asset
+    /// definition and the balance scope of each leg. A settled agreement outlives those
+    /// balances, so [`Self::allows_asset`], which asks for an existing one, does not apply.
+    pub(crate) fn allows_repo_agreement(
+        &self,
+        world: &impl WorldReadOnly,
+        agreement: &iroha_data_model::repo::RepoAgreement,
+    ) -> bool {
+        let readable = |visibility: &Self| {
+            [
+                agreement.cash_source(),
+                agreement.collateral_custody_asset(),
+            ]
+            .into_iter()
+            .all(|source| {
+                visibility.allows_balance_scope(source.scope())
+                    && visibility.allows_asset_definition(world, source.definition())
+            })
+        };
+        readable(self)
+            || self.own_agreements.as_deref().is_some_and(|own| {
+                own.exact_account_id().is_some_and(|account| {
+                    account == agreement.initiator()
+                        || account == agreement.counterparty()
+                        || agreement.custodian().as_ref() == Some(account)
+                }) && readable(own)
+            })
     }
 
     /// Return whether an NFT's authoritative domain route is visible.
@@ -4426,11 +4480,15 @@ fn encode_hash_hex(hash: &Hash) -> String {
 #[iroha_futures::telemetry_future]
 pub async fn handle_v1_confidential_asset_transitions(
     state: Arc<CoreState>,
+    visibility: DataspaceReadVisibility,
     axum::extract::Path(definition_id): axum::extract::Path<String>,
 ) -> Result<impl IntoResponse> {
     let now_ms = asset_alias_observation_time_ms(&state);
     let world = state.world_view();
     let def_id = resolve_asset_definition_selector(&world, &definition_id, now_ms)?;
+    if !visibility.allows_asset_definition(&world, &def_id) {
+        return Err(explorer_not_found());
+    }
     let block_height = state.committed_height() as u64;
     let definition = world
         .asset_definition(&def_id)
@@ -6861,6 +6919,24 @@ fn envelope_diagnostic_error(
     }
     None
 }
+/// Rate units of a batch: one for each started 256 elements of the domain of every proof.
+///
+/// The group operations of a verification, and of the parameters at the first use of a size, grow
+/// with the domain. An envelope beyond the size limit is refused before any of them.
+#[cfg(feature = "zk-verify-batch")]
+fn verify_batch_rate_cost<'a>(
+    envs: impl IntoIterator<Item = &'a iroha_zkp_halo2::OpenVerifyEnvelope>,
+    limits: ZkVerifyBatchLimits,
+) -> u64 {
+    const ELEMENTS_PER_UNIT: u64 = 256;
+    let largest = 1_u64.checked_shl(limits.open.max_k()).unwrap_or(u64::MAX);
+    envs.into_iter()
+        .map(|env| match u64::from(env.params.n) {
+            size if size > largest => 1,
+            size => size.div_ceil(ELEMENTS_PER_UNIT).max(1),
+        })
+        .fold(0, u64::saturating_add)
+}
 #[cfg(feature = "zk-verify-batch")]
 fn verify_batch_outcomes(
     envs: &[iroha_zkp_halo2::OpenVerifyEnvelope],
@@ -6944,11 +7020,13 @@ fn zk_verify_batch_decode_limits(
         16,
     )
 }
+/// Decode and verify a batch. `charge` admits its rate cost before the first verification.
 #[cfg(feature = "zk-verify-batch")]
 fn handle_v1_zk_verify_batch_sync(
     format: crate::utils::TypedRequestContentFormat,
     body: &axum::body::Bytes,
     limits: ZkVerifyBatchLimits,
+    charge: impl FnOnce(u64) -> Result<()>,
 ) -> Result<Response> {
     if body.len() > limits.max_body_bytes {
         return verify_batch_limit_rejected("body_too_large", limits.max_body_bytes, body.len());
@@ -6991,6 +7069,7 @@ fn handle_v1_zk_verify_batch_sync(
                 if envs.len() != batch_len {
                     return render_zk_verify_batch_response(false, &(statuses_json));
                 }
+                charge(verify_batch_rate_cost(&envs, limits))?;
                 let encoded_lens: Vec<usize> = envs
                     .iter()
                     .map(|value| norito::to_bytes(value).map_or(usize::MAX, |bytes| bytes.len()))
@@ -7016,38 +7095,49 @@ fn handle_v1_zk_verify_batch_sync(
                     );
                 }
                 let max_base64_len = max_standard_base64_len(limits.max_envelope_bytes);
-                let outcomes: Vec<ZkVerifyBatchOutcome> = arr
+                let envelopes: Vec<core::result::Result<_, ZkVerifyBatchOutcome>> = arr
                     .iter()
                     .map(|item| {
                         let Some(s) = item.as_str() else {
-                            return ZkVerifyBatchOutcome::Error("invalid_entry_type");
+                            return Err(ZkVerifyBatchOutcome::Error("invalid_entry_type"));
                         };
                         if s.len() > max_base64_len {
-                            return ZkVerifyBatchOutcome::Error("envelope_too_large");
+                            return Err(ZkVerifyBatchOutcome::Error("envelope_too_large"));
                         }
                         if s.len() % 4 != 0 {
-                            return ZkVerifyBatchOutcome::Error("invalid_base64");
+                            return Err(ZkVerifyBatchOutcome::Error("invalid_base64"));
                         }
                         let Ok(bytes) =
                             base64::engine::general_purpose::STANDARD.decode(s.as_bytes())
                         else {
-                            return ZkVerifyBatchOutcome::Error("invalid_base64");
+                            return Err(ZkVerifyBatchOutcome::Error("invalid_base64"));
                         };
                         let encoded_len = bytes.len();
                         if encoded_len > limits.max_envelope_bytes {
-                            return ZkVerifyBatchOutcome::Error("envelope_too_large");
+                            return Err(ZkVerifyBatchOutcome::Error("envelope_too_large"));
                         }
                         let Ok(env) = norito::decode_from_bytes_with_limits::<
                             iroha_zkp_halo2::OpenVerifyEnvelope,
                         >(
                             &bytes, zk_verify_batch_decode_limits(encoded_len, limits)
                         ) else {
-                            return ZkVerifyBatchOutcome::Error("invalid_envelope");
+                            return Err(ZkVerifyBatchOutcome::Error("invalid_envelope"));
                         };
-                        verify_batch_outcomes(&[env], &[encoded_len], limits)
-                            .into_iter()
-                            .next()
-                            .unwrap_or(ZkVerifyBatchOutcome::Error("verification_error"))
+                        Ok((env, encoded_len))
+                    })
+                    .collect();
+                let decoded = envelopes.iter().flatten().map(|(env, _)| env);
+                charge(verify_batch_rate_cost(decoded, limits))?;
+                let outcomes: Vec<ZkVerifyBatchOutcome> = envelopes
+                    .into_iter()
+                    .map(|envelope| match envelope {
+                        Ok((env, encoded_len)) => {
+                            verify_batch_outcomes(&[env], &[encoded_len], limits)
+                                .into_iter()
+                                .next()
+                                .unwrap_or(ZkVerifyBatchOutcome::Error("verification_error"))
+                        }
+                        Err(outcome) => outcome,
                     })
                     .collect();
                 statuses_json = batch_outcomes_json(outcomes);
@@ -7070,8 +7160,9 @@ pub async fn handle_v1_zk_verify_batch_with_limits(
         Ok(format) => format,
         Err(response) => return Ok(response),
     };
+    // This embedding entry point has no caller to charge.
     crate::panic_recovery::join_recoverable(crate::panic_recovery::spawn_blocking_recoverable(
-        move || handle_v1_zk_verify_batch_sync(format, &(body), limits),
+        move || handle_v1_zk_verify_batch_sync(format, &(body), limits, |_| Ok(())),
     ))
     .await
     .map_err(|_| query_internal_error("ZK batch verification worker failed"))?
@@ -7081,12 +7172,13 @@ pub async fn handle_v1_zk_verify_batch_admitted(
     format: crate::utils::TypedRequestContentFormat,
     body: axum::body::Bytes,
     limits: ZkVerifyBatchLimits,
+    charge: impl FnOnce(u64) -> Result<()> + Send + 'static,
     admission: crate::QueryAdmissionPermit,
 ) -> Result<Response> {
     run_admitted_blocking(
         admission,
         "ZK batch verification worker failed",
-        move || handle_v1_zk_verify_batch_sync(format, &(body), limits),
+        move || handle_v1_zk_verify_batch_sync(format, &(body), limits, charge),
     )
     .await
 }
@@ -10399,10 +10491,11 @@ fn push_accepted_transaction_for_ingress_with_routing(
         }
     }
     note_ingress_queue_pressure(queue, state, &accepted_tx);
+    let source = crate::ordinary_transaction_ingress::submission_source();
     let result = routing.dispatch(
         accepted_tx,
-        |tx| queue.push_with_lane_with_state(tx, state.as_ref()),
-        |tx, plan| queue.push_with_lane_with_state_and_routing_plan(tx, state.as_ref(), plan),
+        |tx| queue.push_submission_with_state(tx, state.as_ref(), None, source),
+        |tx, plan| queue.push_submission_with_state(tx, state.as_ref(), Some(plan), source),
     );
     ingress_push_outcome(queue, result)
 }
@@ -10417,6 +10510,7 @@ pub(crate) fn push_accepted_transaction_in_admission(
 ) -> Result<RoutingDecision> {
     super::require_current_transaction_route(&routing_plan)?;
     note_ingress_queue_pressure(queue, state, &accepted_tx);
+    admission.attribute_submissions_to(crate::ordinary_transaction_ingress::submission_source());
     ingress_push_outcome(queue, admission.push(accepted_tx, routing_plan))
 }
 fn note_ingress_queue_pressure(
@@ -41142,7 +41236,7 @@ mod explorer_lookup_tests {
         let source = Arc::clone(chain.state());
         let response = explorer_stream(
             source, crate::stream_control::ExplorerReadContext::all_for_tests_at(u64::try_from(chain.state().committed_height()).unwrap()), ExplorerStreamKind::Blocks, 1,
-            || Ok(crate::history_producer::HistoryProducerOwner::for_test()),
+            || Ok(Some(crate::history_producer::HistoryProducerOwner::for_test())),
         );
         let key = checked_explorer_lookup_keypair(0x20, Algorithm::Ed25519, "explorer input authority");
         for message in ["successor one", "successor two"] {
@@ -41163,6 +41257,31 @@ mod explorer_lookup_tests {
             .await.expect("terminal Explorer stream should not hang");
         assert!(terminal.is_none());
     }
+    routing_test! { async explorer_stream_waits_for_the_share_of_its_client
+        let instruction: dm::InstructionBox = dm::Log::new(dm::Level::INFO, "initial".to_owned()).into();
+        let (mut chain, _) = build_chain_with_executables_and_route_plans(
+            vec![dm::Executable::from(vec![instruction])], None, None,
+        );
+        let initial = u64::try_from(chain.state().committed_height()).unwrap();
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&requests);
+        let response = explorer_stream(
+            Arc::clone(chain.state()), crate::stream_control::ExplorerReadContext::all_for_tests_at(initial), ExplorerStreamKind::Blocks, 2,
+            move || Ok((counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0)
+                .then(crate::history_producer::HistoryProducerOwner::for_test)),
+        );
+        let key = checked_explorer_lookup_keypair(0x20, Algorithm::Ed25519, "explorer input authority");
+        let transaction = dm::TransactionBuilder::new(
+            chain.network_id(), dm::AccountId::new(key.public_key().clone()),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        ).with_instructions([dm::Log::new(dm::Level::INFO, "successor".to_owned())]).sign(key.private_key());
+        crate::test_utils::commit_native_accepted_inputs(&mut chain, &[AcceptedTransaction::new_unchecked(Cow::Owned(transaction))]);
+        let mut body = response.into_body();
+        let mut frame = next_sse_chunk(&mut body).await;
+        if frame == ": keepalive\n\n" { frame = next_sse_chunk(&mut body).await; }
+        assert!(frame.starts_with("data: "), "a busy share delays the block and does not end the stream: {frame}");
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
     routing_test! { async explorer_stream_emits_both_canonical_successors_in_order
         let instruction: dm::InstructionBox = dm::Log::new(dm::Level::INFO, "initial".to_owned()).into();
         let (mut chain, _) = build_chain_with_executables_and_route_plans(
@@ -41171,7 +41290,7 @@ mod explorer_lookup_tests {
         let initial = u64::try_from(chain.state().committed_height()).unwrap();
         let response = explorer_stream(
             Arc::clone(chain.state()), crate::stream_control::ExplorerReadContext::all_for_tests_at(initial), ExplorerStreamKind::Blocks, 2,
-            || Ok(crate::history_producer::HistoryProducerOwner::for_test()),
+            || Ok(Some(crate::history_producer::HistoryProducerOwner::for_test())),
         );
         let key = checked_explorer_lookup_keypair(0x20, Algorithm::Ed25519, "explorer input authority");
         for message in ["successor one", "successor two"] {
@@ -41702,6 +41821,44 @@ pub fn stream_resume_unsupported_response() -> Response {
         .extensions_mut()
         .insert(crate::ReviewedProtocolNativeError::StreamResumeUnsupported);
     response
+}
+/// Pause of a live stream's read before it asks again for query memory.
+const STREAM_READ_RETRY: Duration = Duration::from_millis(20);
+/// Ends the wait of a stream read whose stream is gone. A physical read that has started runs to
+/// its end and keeps its query memory until then.
+struct AbortStreamRead(tokio::task::AbortHandle);
+impl Drop for AbortStreamRead {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+/// Wait for a live stream's `read`, or return `None` once the reader has lost its authorization.
+///
+/// The read, and its wait for a turn or for query memory, is a task of its own. A stream is
+/// polled only while its client takes data, so a wait inside the stream would let a client with
+/// a full write buffer keep the place that the other streams wait for.
+async fn detached_stream_read<T: Send + 'static>(
+    authorization: &mut crate::stream_read_authorization::ToriiStreamReadAuthorization,
+    authorization_interval: &mut tokio::time::Interval,
+    read: impl Future<Output = Result<T>> + Send + 'static,
+) -> Option<Result<T>> {
+    use crate::stream_read_authorization::StreamAuthorization as _;
+    let task = crate::panic_recovery::spawn_joined_recoverable(read);
+    let _abort = AbortStreamRead(task.abort_handle());
+    let joined = crate::panic_recovery::join_recoverable(task);
+    tokio::pin!(joined);
+    loop {
+        tokio::select! {
+            read = &mut joined => {
+                return Some(read.unwrap_or_else(|error| Err(conversion_error(error.to_string()))));
+            }
+            _ = authorization_interval.tick() => {
+                if !authorization.revalidate() {
+                    return None;
+                }
+            }
+        }
+    }
 }
 fn contract_event_projection_is_visible(
     reads: &HistoryVisibilityReads,
@@ -42301,41 +42458,55 @@ pub fn handle_v1_explorer_blocks_stream(
     source: Arc<iroha_core::state::State>,
     visibility: crate::stream_control::ExplorerReadContext,
     app: crate::SharedAppState,
+    client: String,
 ) -> Response {
     explorer_stream(source, visibility, ExplorerStreamKind::Blocks, app_query_limits().max_fetch_size, move || {
-        let reservation = crate::try_acquire_new_query_fanout_memory(&app)
-            .map_err(|_| crate::native_projection_response::capacity())?;
-        crate::history_producer::HistoryProducerOwner::from_reservation(&reservation)
+        explorer_block_owner(&app, &client)
     })
 }
 pub fn handle_v1_explorer_transactions_stream(
     source: Arc<iroha_core::state::State>,
     visibility: crate::stream_control::ExplorerReadContext,
     app: crate::SharedAppState,
+    client: String,
 ) -> Response {
     explorer_stream(source, visibility, ExplorerStreamKind::Transactions, app_query_limits().max_fetch_size, move || {
-        let reservation = crate::try_acquire_new_query_fanout_memory(&app)
-            .map_err(|_| crate::native_projection_response::capacity())?;
-        crate::history_producer::HistoryProducerOwner::from_reservation(&reservation)
+        explorer_block_owner(&app, &client)
     })
 }
 pub fn handle_v1_explorer_instructions_stream(
     source: Arc<iroha_core::state::State>,
     visibility: crate::stream_control::ExplorerReadContext,
     app: crate::SharedAppState,
+    client: String,
 ) -> Response {
     explorer_stream(source, visibility, ExplorerStreamKind::Instructions, app_query_limits().max_fetch_size, move || {
-        let reservation = crate::try_acquire_new_query_fanout_memory(&app)
-            .map_err(|_| crate::native_projection_response::capacity())?;
-        crate::history_producer::HistoryProducerOwner::from_reservation(&reservation)
+        explorer_block_owner(&app, &client)
     })
 }
+/// Own the query memory for one block of a stream that `client` reads.
+///
+/// The memory stays with the block's payloads until the client has read them. `None` means that
+/// the client holds its whole share of it in blocks and responses that it has not read.
+fn explorer_block_owner(
+    app: &crate::SharedAppState,
+    client: &str,
+) -> Result<Option<crate::history_producer::HistoryProducerOwner>> {
+    let reservation = crate::try_acquire_new_query_fanout_memory(app)
+        .map_err(|_| crate::native_projection_response::capacity())?;
+    if !reservation.charge_reader(app, client) {
+        return Ok(None);
+    }
+    crate::history_producer::HistoryProducerOwner::from_reservation(&reservation).map(Some)
+}
+/// How long a stream waits before it asks again for its client's share of query memory.
+const EXPLORER_CLIENT_SHARE_RETRY: Duration = Duration::from_millis(100);
 fn explorer_stream(
     source: Arc<iroha_core::state::State>,
     visibility: crate::stream_control::ExplorerReadContext,
     kind: ExplorerStreamKind,
     maximum_backlog: u64,
-    acquire: impl Fn() -> Result<crate::history_producer::HistoryProducerOwner> + Send + 'static,
+    acquire: impl Fn() -> Result<Option<crate::history_producer::HistoryProducerOwner>> + Send + 'static,
 ) -> Response {
     // A new stream follows canonical successors of the committed State visible at admission.
     // It never receives/clones arbitrary pipeline events before acquiring a block owner.
@@ -42344,7 +42515,7 @@ fn explorer_stream(
     let now = tokio::time::Instant::now();
     let stream = stream::unfold(
         ExplorerStreamState {
-            source, pending: None, kind, keepalive_at: now, authorization_at: now,
+            source, pending: None, kind, keepalive_at: now, authorization_at: now, acquire_at: now,
             next_height, maximum_backlog, terminal: false,
             authorization: crate::stream_read_authorization::ExplorerStreamReadAuthorization::new(visibility), acquire,
         },
@@ -42381,7 +42552,11 @@ fn explorer_stream(
                 // Sleep is !Unpin. Pin it inside this physical future, never in the
                 // movable unfold state returned after an item. No timer Box is created.
                 let source = state.source.clone();
-                let committed = source.wait_for_committed_height(height);
+                let acquire_at = state.acquire_at;
+                let committed = async {
+                    tokio::time::sleep_until(acquire_at).await;
+                    source.wait_for_committed_height(height).await;
+                };
                 let keepalive = tokio::time::sleep_until(state.keepalive_at);
                 let authorization = tokio::time::sleep_until(state.authorization_at);
                 tokio::pin!(committed, keepalive, authorization);
@@ -42392,9 +42567,18 @@ fn explorer_stream(
                             state.terminal = true;
                             return Some((Ok(axum::body::Bytes::from_static(EXPLORER_STREAM_LAGGED)), state));
                         }
-                        let owner = if let Ok(owner) = (state.acquire)() { owner } else {
-                            state.terminal = true;
-                            return Some((Ok(axum::body::Bytes::from_static(EXPLORER_STREAM_HISTORY_UNAVAILABLE)), state));
+                        let owner = match (state.acquire)() {
+                            Ok(Some(owner)) => owner,
+                            // Other streams of this client still deliver. The bounded backlog
+                            // ends the wait.
+                            Ok(None) => {
+                                state.acquire_at = tokio::time::Instant::now() + EXPLORER_CLIENT_SHARE_RETRY;
+                                continue;
+                            }
+                            Err(_) => {
+                                state.terminal = true;
+                                return Some((Ok(axum::body::Bytes::from_static(EXPLORER_STREAM_HISTORY_UNAVAILABLE)), state));
+                            }
                         };
                         // Admission moves into the physical decoder. Cancellation cannot
                         // refund it while the source or its result still owns backing.
@@ -42448,6 +42632,8 @@ struct ExplorerStreamState<F> {
     kind: ExplorerStreamKind,
     keepalive_at: tokio::time::Instant,
     authorization_at: tokio::time::Instant,
+    /// When the next block may ask for query memory.
+    acquire_at: tokio::time::Instant,
     next_height: Option<u64>,
     maximum_backlog: u64,
     terminal: bool,
@@ -61255,6 +61441,21 @@ fn subscription_plan_from_metadata(metadata: &Metadata) -> Result<Option<Subscri
         .map_err(|err| conversion_error(format!("invalid subscription plan metadata: {err}")))?;
     Ok(Some(plan))
 }
+/// The plan embedded in a subscription read. The plan's definition has its own home data
+/// space, so a visible subscription does not make it visible: a hidden plan reads as absent.
+fn visible_subscription_plan(
+    world: &impl WorldReadOnly,
+    visibility: &DataspaceReadVisibility,
+    plan_id: &AssetDefinitionId,
+) -> Result<Option<SubscriptionPlan>> {
+    if !visibility.allows_asset_definition(world, plan_id) {
+        return Ok(None);
+    }
+    match world.asset_definitions().get(plan_id) {
+        Some(definition) => subscription_plan_from_metadata(definition.metadata()),
+        None => Ok(None),
+    }
+}
 fn subscription_state_from_metadata(metadata: &Metadata) -> Result<Option<SubscriptionState>> {
     let Some(value) = metadata.get(&*SUBSCRIPTION_KEY) else {
         return Ok(None);
@@ -61674,6 +61875,9 @@ async fn handle_v1_subscription_plans(
         &collection_sources::CollectionTarget::SubscriptionPlans, query,
         &MaybeTelemetry::disabled(), &DataspaceReadVisibility::all()).await
 }
+// A subscriber may enrol in a plan whose data space they cannot read: Core asks for no read
+// grant, and the draft has to show the state it creates. The plan is therefore not filtered by
+// visibility. Callers check the authority's rights to the subscription NFT first.
 fn subscription_draft_plan(
     world: &impl WorldReadOnly,
     plan_id: &AssetDefinitionId,
@@ -61700,10 +61904,8 @@ fn ensure_subscription_nft_access(
 ) -> Result<()> {
     use iroha_executor_data_model::permission::nft::{CanModifyNftMetadata, CanRegisterNft};
 
-    let domain = world
-        .domain(id.domain())
-        .map_err(|_| conversion_error("subscription NFT domain not found".into()))?;
-    if domain.owned_by() == authority {
+    let domain = world.domain(id.domain()).ok();
+    if domain.is_some_and(|domain| domain.owned_by() == authority) {
         return Ok(());
     }
     if registering
@@ -61726,6 +61928,10 @@ fn ensure_subscription_nft_access(
             "subscription updates require CanModifyNftMetadata for this NFT".into(),
         )));
     }
+    // Reported last: an authority without rights in a domain does not learn whether it exists.
+    if domain.is_none() {
+        return Err(conversion_error("subscription NFT domain not found".into()));
+    }
     Ok(())
 }
 
@@ -61734,13 +61940,15 @@ fn subscription_owner_snapshot(
     authority: &AccountId,
     id: &NftId,
 ) -> Result<(SubscriptionState, SubscriptionRevision, Metadata)> {
+    // One answer for both cases: the authority may be unable to read the NFT's data space, and
+    // must not learn there whether somebody else's subscription exists.
     let nft = world
         .nfts()
         .get(id)
-        .ok_or_else(|| conversion_error("subscription nft not found".into()))?;
-    if &nft.owned_by != authority {
-        return Err(conversion_error("subscription owner must match authority".into()));
-    }
+        .filter(|nft| &nft.owned_by == authority)
+        .ok_or_else(|| {
+            conversion_error("authority owns no subscription with this ID".into())
+        })?;
     let row = subscription_state_from_metadata(&nft.content)?
         .ok_or_else(|| conversion_error("subscription metadata missing".into()))?;
     if &row.subscriber != authority {
@@ -61783,6 +61991,7 @@ pub async fn handle_post_v1_subscription_create(
     let authority: AccountId = authority;
     let (plan, charge_at_ms, period_start, period_end, billing_trigger_id, usage_trigger_id) = {
         let world = state.world_view();
+        ensure_subscription_nft_access(&world, &authority, &subscription_id, true)?;
         let plan = subscription_draft_plan(&world, &plan_id)?;
         let charge_at_ms = resolve_charge_ms(plan.billing, first_charge_ms)?;
         let (period_start, period_end) = initial_period_for_charge(plan.billing, charge_at_ms)?;
@@ -61812,7 +62021,6 @@ pub async fn handle_post_v1_subscription_create(
         {
             return Err(conversion_error("subscription trigger ID already registered".into()));
         }
-        ensure_subscription_nft_access(&world, &authority, &subscription_id, true)?;
         (
             plan,
             charge_at_ms,
@@ -61907,20 +62115,22 @@ async fn handle_v1_subscriptions(
 #[iroha_futures::telemetry_future]
 pub async fn handle_v1_subscription_get(
     state: Arc<CoreState>,
+    visibility: DataspaceReadVisibility,
     subscription_id: NftId,
 ) -> Result<impl IntoResponse> {
     let world = state.world_view();
-    let nft = world
-        .nfts()
-        .get(&subscription_id)
-        .ok_or_else(|| conversion_error("subscription nft not found".to_string()))?;
-    let subscription = subscription_state_from_metadata(&nft.content)?
-        .ok_or_else(|| conversion_error("subscription metadata missing".to_string()))?;
+    // The domain alone decides visibility. A hidden subscription is not looked up, so its
+    // answer is the one of an ID that was never registered. An NFT without a subscription
+    // is no subscription either.
+    let nft = visibility
+        .allows_nft(&world, &subscription_id)
+        .then(|| world.nfts().get(&subscription_id))
+        .flatten()
+        .ok_or_else(explorer_not_found)?;
+    let subscription =
+        subscription_state_from_metadata(&nft.content)?.ok_or_else(explorer_not_found)?;
     let invoice = subscription_invoice_from_metadata(&nft.content)?;
-    let plan = match world.asset_definitions().get(&subscription.plan_id) {
-        Some(def) => subscription_plan_from_metadata(def.metadata())?,
-        None => None,
-    };
+    let plan = visible_subscription_plan(&world, &visibility, &subscription.plan_id)?;
     let payload = SubscriptionGetResponse {
         subscription_id,
         subscription,

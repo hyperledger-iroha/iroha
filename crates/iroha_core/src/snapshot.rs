@@ -10,7 +10,6 @@ use crate::{
     state::{
         LaneIncarnationLineage, SnapshotNexusRuntime, State, ZkConfigInstallError,
         deserialize::KuraSeed, lane_incarnation_lineage_root, snapshot_storage,
-        taira_successor::cold::SnapshotNeeds,
     },
 };
 #[cfg(test)]
@@ -25,10 +24,7 @@ use iroha_crypto::{
     Algorithm, CompactMerkleProof, Hash, HashOf, KeyPair, MerkleTree, MerkleTreeCommitment,
     PublicKey, Signature,
 };
-use iroha_data_model::{
-    NetworkId, block::BlockHeader, nexus::LaneCatalog,
-    runtime::adoption::certificate::VerifiedAdoption,
-};
+use iroha_data_model::{NetworkId, block::BlockHeader, nexus::LaneCatalog};
 use iroha_futures::supervisor::{Child, OnShutdown, ShutdownSignal};
 use iroha_logger::prelude::*;
 use iroha_model_base::chain::ChainId;
@@ -54,9 +50,6 @@ pub(crate) mod checkpoint_store;
 pub mod checkpoints;
 mod errors;
 mod startup_recovery;
-/// Offline extraction of the certified first current Taira State, before commissioning.
-pub mod taira_candidate;
-pub mod taira_cut_write;
 pub mod taira_genesis;
 /// Transfer retained checkpoint bytes with body-independent certified history.
 pub mod transfer;
@@ -2123,16 +2116,6 @@ struct SnapshotJsonSummary {
     items: usize,
     transient_bytes: usize,
 }
-impl SnapshotJsonSummary {
-    /// What a reader of the scanned text must allow.
-    fn needs(&self, payload_bytes: usize) -> SnapshotNeeds {
-        SnapshotNeeds {
-            payload_bytes,
-            decode_items: self.items,
-            transient_bytes: self.transient_bytes,
-        }
-    }
-}
 struct SnapshotJsonBudgetScanner<'a> {
     input: &'a str,
     cursor: usize,
@@ -2693,53 +2676,27 @@ fn validate_snapshot_json_resources(
 
 /// No snapshot of the original Taira State is longer than 4 GiB, whatever its reader allows.
 /// Only 64-bit hosts convert it. The other targets just build this code.
-pub(crate) const TAIRA_SNAPSHOT_BOUND: usize = if usize::BITS > 32 {
+const TAIRA_SNAPSHOT_BOUND: usize = if usize::BITS > 32 {
     4 << 30
 } else {
     usize::MAX
 };
 
-/// The length that a reader allows, but never more than [`TAIRA_SNAPSHOT_BOUND`].
-fn taira_snapshot_maximum(reader: NonZeroUsize) -> usize {
-    reader.get().min(TAIRA_SNAPSHOT_BOUND)
-}
-
-/// Resources of the offline steps. They convert one State for all seats and know no seat.
+/// Whether this text passes startup's structural checks as a complete Taira snapshot.
 ///
-/// The scan keeps nothing, and the typed decoders behind it have a memory budget of their own. So
-/// the length of the snapshot bounds the counts here. What a seat must allow at its start is
-/// another question. [`taira_snapshot_needs`] answers it, before anybody signs.
-pub(crate) fn taira_offline_resources() -> SnapshotResourcePolicy {
-    SnapshotResourcePolicy {
+/// The scan keeps nothing, so the length of the text bounds its counts. No header, signed owner
+/// or execution authority follows from it.
+fn is_complete_taira_snapshot(bytes: &[u8]) -> bool {
+    let policy = SnapshotResourcePolicy {
         max_decode_items: NonZeroUsize::MAX,
         max_transient_bytes: NonZeroUsize::MAX,
         ..SnapshotResourcePolicy::default()
-    }
-}
-
-/// Use startup's byte and structural checks for a local Taira migration candidate, and return
-/// what a node must allow to read it. The caller gives the limits.
-/// No header, signed owner or execution authority follows from this scan.
-pub(crate) fn taira_snapshot_needs(
-    bytes: &[u8],
-    maximum: NonZeroUsize,
-    policy: SnapshotResourcePolicy,
-) -> Option<SnapshotNeeds> {
-    if bytes.is_empty() || bytes.len() > taira_snapshot_maximum(maximum) {
-        return None;
-    }
-    let summary = validate_snapshot_json_resources(bytes, policy).ok()?;
-    (summary.has_space_directory_manifests && summary.block_hash_count.is_some())
-        .then(|| summary.needs(bytes.len()))
-}
-
-/// Whether a reader with these limits takes a local Taira migration candidate.
-pub(crate) fn validate_taira_snapshot_resources(
-    bytes: &[u8],
-    maximum: NonZeroUsize,
-    policy: SnapshotResourcePolicy,
-) -> bool {
-    taira_snapshot_needs(bytes, maximum, policy).is_some()
+    };
+    !bytes.is_empty()
+        && bytes.len() <= TAIRA_SNAPSHOT_BOUND
+        && validate_snapshot_json_resources(bytes, policy).is_ok_and(|summary| {
+            summary.has_space_directory_manifests && summary.block_hash_count.is_some()
+        })
 }
 
 fn snapshot_object_field_raw<'a>(
@@ -3262,24 +3219,14 @@ fn verify_snapshot_restore_preflight(
     Ok(())
 }
 
-/// At the predecessor's final height only, the unanimously approved import commits the
-/// complete State before any successor exists. This check only selects a candidate. The
-/// native tip, schedule, journal and complete keyed publication are verified separately.
+/// Only the certified successor of a positive-height snapshot authenticates its State, so a
+/// snapshot at the Kura tip cannot be restored; refuse it before reading its payload.
 fn require_certified_successor(
     manifest: &EmergencyFastSnapshotManifestV1,
     block_count: usize,
-    approval: Option<&VerifiedAdoption>,
 ) -> Result<(), TryReadError> {
     let height = manifest.committed_height;
-    if height > 0
-        && u64::try_from(block_count).is_ok_and(|count| height == count)
-        && !approval.is_some_and(|approval| {
-            height == approval.record().height
-                && manifest.network_id == approval.record().network
-                && manifest.chain_id == approval.facts().chain_id
-                && manifest.tip_hash == Some(approval.checkpoint_header().hash())
-        })
-    {
+    if height > 0 && u64::try_from(block_count).is_ok_and(|count| height == count) {
         return Err(TryReadError::SuccessorRequired {
             snapshot_height: height,
         });
@@ -3287,10 +3234,10 @@ fn require_certified_successor(
     Ok(())
 }
 
-/// Signed generations eligible for complete State authentication, newest first.
+/// Signed generations of this chain whose World the next Kura block certifies, newest first.
 struct RestorableGenerations {
     /// Eligible typed locations: this chain and network, and an empty State or a committed
-    /// height below the Kura tip or the exact approved import at the tip.
+    /// height below the Kura tip.
     names: Vec<SnapshotLocation>,
     /// Signed height of the current generation when ineligible, or the newest unpointed
     /// generation when no rolling pointer exists: at the Kura tip or above a lost tail.
@@ -3313,7 +3260,6 @@ fn restorable_snapshot_generations(
     verification_key: &PublicKey,
     expected_chain_id: &ChainId,
     expected_network_id: NetworkId,
-    approval: Option<&VerifiedAdoption>,
 ) -> Result<Option<RestorableGenerations>, TryReadError> {
     let store_identity = direct_snapshot_directory_identity(store_dir)?;
     let pointer_path = store_dir.join(SNAPSHOT_CURRENT_FILE_NAME);
@@ -3414,9 +3360,8 @@ fn restorable_snapshot_generations(
             if height < history_boundary {
                 continue;
             }
-            if u64::try_from(block_count).is_ok_and(|count| height <= count)
-                && require_certified_successor(&manifest, block_count, approval).is_ok()
-            {
+            // Empty State needs no certificate; a positive height needs its successor.
+            if height == 0 || u64::try_from(block_count).is_ok_and(|count| height < count) {
                 eligible.push((height, is_current, location));
             } else if is_current || current.is_none() {
                 current_height = current_height.max(Some(height));
@@ -3623,11 +3568,7 @@ where
         return Ok(SnapshotReadOutcome { state });
     }
     verify_signature_hex(signature_hex, &bundle_digest, verification_key)?;
-    let approval = match purpose {
-        SnapshotRestorePurpose::Startup => kura.verified_adoption(),
-        SnapshotRestorePurpose::CheckpointReconciliation => None,
-    };
-    require_certified_successor(&fast_manifest, block_count, approval)?;
+    require_certified_successor(&fast_manifest, block_count)?;
     kura.verify_taira_migration_snapshot(
         fast_manifest.committed_height,
         fast_manifest.tip_hash,
@@ -3976,8 +3917,8 @@ where
             )?;
             return Ok(outcome.state);
         }
-        // The next block authenticates a normal generation. At the exact approved adoption
-        // height the imported State has an independent signed root before the first successor.
+        // The newest signed generation below the Kura tip: the next Kura block certifies its
+        // World. The snapshot written at shutdown sits at the tip and waits for its successor.
         // A portable prefix authenticates the omitted bodies but cannot execute them.
         // The physical replay floor and any governed startup floor both apply.
         let restore_floor = kura
@@ -3991,7 +3932,6 @@ where
             verification_key,
             expected_chain_id,
             *expected_network_id,
-            kura.verified_adoption(),
         )?
         else {
             return Err(TryReadError::NotFound);

@@ -40,7 +40,7 @@ use iroha_data_model::{
     isi::error::InstructionExecutionError,
     parameter::{CustomParameter, Parameters, RuntimeCheckpointPolicyV1},
     runtime::{
-        adoption::{SignedAdoptionAttestationV1, certificate::VerifiedAdoption},
+        adoption::SignedAdoptionAttestationV1,
         checkpoint::{
             RuntimeAdoptionAnchorV1, RuntimeBoundaryV1, RuntimeStartupFloorV1,
             SignedStartupFloorAttestationV1, StartupFloorV1,
@@ -310,13 +310,6 @@ impl<V: StateReadOnly + ?Sized> History
     for crate::sumeragi::certified_chain::CertifiedChain<'_, V>
 {
     fn block_hash(&self, height: u64) -> Option<[u8; 32]> {
-        if let Some(header) = self
-            .taira_root()
-            .and_then(|root| root.approved())
-            .and_then(|approval| approval.ledger_header(height))
-        {
-            return Some(*header.hash().as_ref());
-        }
         let certified = self.certified(height).ok()?;
         let hash = certified.committed().block_hash();
         let bytes: &[u8; 32] = hash.as_ref();
@@ -324,13 +317,6 @@ impl<V: StateReadOnly + ?Sized> History
     }
 
     fn committed_ms(&self, height: u64) -> Option<u64> {
-        if let Some(header) = self
-            .taira_root()
-            .and_then(|root| root.approved())
-            .and_then(|approval| approval.ledger_header(height))
-        {
-            return u64::try_from(header.creation_time().as_millis()).ok();
-        }
         let certified = self.certified(height).ok()?;
         u64::try_from(
             certified
@@ -408,53 +394,23 @@ pub enum RecordAttestationError {
     Signature(String),
 }
 
-/// Authority retained by a node after it authenticates its adoption checkpoint.
-#[derive(Clone, Copy)]
-pub enum AdoptionAuthority<'a> {
-    /// The original Taira network adopted at its configured archive boundary.
-    Taira(&'a UpgradeCheckpointV1),
-    /// Every other adoption requires a certificate authenticated against the operator's pin.
-    Approved(&'a VerifiedAdoption),
-}
-
-/// Derive the anchor from the authenticated predecessor and the first certified successor.
-/// The latter independently commits the imported State root. A validator never substitutes
+/// Derive the anchor of the original Taira network from the checkpoint it was `configured` to
+/// adopt at and the first certified successor, which commits the imported State root. No other
+/// network adopted the foundation over a predecessor's history. A validator never substitutes
 /// an authorization or selection supplied in a request.
 ///
 /// # Errors
-/// The authority is absent, belongs to another network, or disagrees with certified history.
+/// This is another network, no checkpoint is configured, or certified history disagrees with it.
 pub fn adoption_record(
     history: &impl History,
     network: &NetworkId,
-    authority: Option<AdoptionAuthority<'_>>,
+    configured: Option<&UpgradeCheckpointV1>,
 ) -> Result<AdoptionRecordV1, RecordAttestationError> {
-    let taira = *network.as_bytes() == iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1;
+    if *network.as_bytes() != iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1 {
+        return Err(RecordAttestationError::NotAdopted);
+    }
+    let configured = configured.ok_or(RecordAttestationError::NotAdopted)?;
     let differs = RecordAttestationError::History;
-    let configured = match authority {
-        Some(AdoptionAuthority::Approved(approval)) if !taira => {
-            let record = approval.record();
-            if record.network != *network {
-                return Err(RecordAttestationError::Network);
-            }
-            let successor = record
-                .height
-                .checked_add(1)
-                .ok_or_else(|| differs("no block follows the adoption height"))?;
-            if history.parent_world_root(successor) != Some(record.imported_state_root) {
-                return Err(differs(
-                    "the first foundation block executed on another State",
-                ));
-            }
-            // The certificate already checked H's ledger header, result and committee.
-            // A validator must also have this exact parent on its local chain.
-            if history.block_hash(record.height) != Some(record.block_hash) {
-                return Err(differs("another block at the adoption height"));
-            }
-            return Ok(*record);
-        }
-        Some(AdoptionAuthority::Taira(configured)) if taira => configured,
-        _ => return Err(RecordAttestationError::NotAdopted),
-    };
     let block_hash: &[u8; 32] = configured.block_hash.as_ref();
     if history.block_hash(configured.height) != Some(*block_hash) {
         return Err(differs("another block at the adoption height"));
@@ -492,7 +448,7 @@ pub fn adoption_record(
 pub fn attest_anchor(
     history: &impl History,
     network: &NetworkId,
-    authority: Option<AdoptionAuthority<'_>>,
+    configured: Option<&UpgradeCheckpointV1>,
     committee: &[PublicKey],
     record: &AdoptionRecordV1,
     key_pair: &KeyPair,
@@ -504,7 +460,7 @@ pub fn attest_anchor(
     if record.network != *network {
         return Err(RecordAttestationError::Network);
     }
-    let expected = adoption_record(history, network, authority)?;
+    let expected = adoption_record(history, network, configured)?;
     if record.height != expected.height
         || record.block_hash != expected.block_hash
         || record.authorization != expected.authorization

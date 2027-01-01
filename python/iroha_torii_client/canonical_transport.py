@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 import requests
 
 from .canonical_request_v1 import require_zero_retry_adapter
+from .transport_security import require_request_transport
 
 OPERATOR_FORBIDDEN_AUTH_HEADERS = frozenset(
     {
@@ -227,10 +228,20 @@ def send_request(
     timeout: Optional[float],
     build_headers: Callable[..., dict[str, str]],
     build_operator_headers: Callable[..., dict[str, str]],
+    allow_local_http: bool = False,
 ) -> requests.Response:
     """Dispatch unsigned requests normally and signed requests through one preparation."""
 
     url = f"{base_url}{path}"
+    require_request_transport(
+        url,
+        "ToriiClient",
+        session=session,
+        headers=headers,
+        body=data,
+        signed=isinstance(headers, (CanonicalRequestHeaderPlan, OperatorRequestHeaderPlan)),
+        allow_local_http=allow_local_http,
+    )
     if not isinstance(
         headers,
         (CanonicalRequestHeaderPlan, OperatorRequestHeaderPlan),

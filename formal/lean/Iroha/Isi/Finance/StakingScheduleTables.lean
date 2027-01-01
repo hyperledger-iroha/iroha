@@ -80,14 +80,10 @@ structure Preparation where
 
 structure Schedule where
   committedHeight : Nat
-  /-- At the adoption height, `current_authority` selects the verified adoption first.
-  Otherwise this is the height of the portable checkpoint prefix, if any. -/
   checkpointPrefix : Option Nat
-  /-- The selected checkpoint's validated schedule yields the boundary's next context
-  when present and the current context otherwise. An adoption must match the applied
-  network, chain, header and native execution tip. Any mismatch projects to `none`. -/
+  /-- The certified block/portable checkpoint verifier, including canonical schedule proof.
+  The value is the boundary's next context if present, otherwise its current context. -/
   checkpoint : Option Incumbent
-  /-- The certified block verifier selects the same schedule context at other heights. -/
   native : Nat → Option Incumbent
   readySlots : Nat → Option Incumbent
   preparations : Nat → Option Preparation

@@ -87,7 +87,10 @@ Cargo's `CARGO_BIN_EXE_*` supplies sibling binaries for other package tests.
 
 When the binary-free node selection includes `iroha_core`, three jobs divide
 the full test inventory by exact name using the same packages and features.
-The first also runs Clippy, the build, example compilation, doctests and rustdoc.
+Each job verifies its exact filters against the complete test list for every
+compiled target and requires at least one runnable test. The first job runs
+Clippy and rustdoc over all supported features in the selection. It also
+builds the selected packages, compiles examples and runs doctests.
 To replay a slice, use the job's comma-separated package list and slice number
 (1, 2 or 3), for example
 `python3 scripts/rust_ci.py run --packages iroha_core,iroha_torii --checks clippy,build,test,doc --node-slice 1`.

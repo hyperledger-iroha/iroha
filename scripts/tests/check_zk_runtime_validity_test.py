@@ -1512,21 +1512,6 @@ def test_crypto_policy_migration_does_not_close_qualification_or_retain_old_cata
                for test in local["tests"])
 
 
-def test_taira_cut_loader_has_separate_availability_and_local_resource_entries() -> None:
-    """The temporary archive loader reads node resources under the committed policy."""
-    feature = CENSUS["features"]["iroha_core"]["taira-cut"]
-    assert feature["class"] == "availability_gate" and feature["cfg_sites"] > 0
-    gate = entry(CENSUS, feature["entry"])
-    assert (gate["id"], gate["status"], gate["owner"]) == ("feature.taira_cut", "open", "F.4")
-    source = "crates/iroha_core/src/state/taira_successor/source.rs"
-    readers = entry(CENSUS, "cfg.zk.node_readers")
-    assert readers["status"] == "not_a_gate"
-    assert [source, "node_config_read", "zk", 1] in readers["sites"]
-    assert ".install_node_zk(self.zk.clone())" in (ROOT / source).read_text()
-    refusal = (ROOT / "crates/irohad/src/taira_cut_refusal.rs").read_text()
-    assert "!iroha_core::sumeragi::node::TAIRA_CUT_SOURCE" in refusal
-
-
 def test_native_lifecycle_evidence_does_not_hide_deployment_bootstrap_authority() -> None:
     """Proofs of committed selection and a compiled deployment waiver have separate owners."""
     evidence = entry(CENSUS, "runtime.lifecycle_selection_evidence")

@@ -1636,14 +1636,14 @@ const ROOTS: &[Root] = &[
         scope: "all pairs of original and mapped occurrence reservations under multisig/reservation in world.smart_contract_state",
         construction: "require identical canonical bytes at both distinct keys of every pair. Count each original once and hash the domain followed by the original, mapped and instruction hash triples in original StatePath order with SHA-256. Require a nonzero signed count and exact agreement on both count and digest",
         witnesses: "none",
-        owner: "Taira multisig checkpoint and recovery",
-        disposition: "kept to reject drift in checkpoint candidates and restored reservation images. A restored World with the Taira migration receipt requires the signed commitment. Without the receipt it must contain no reservations. This comparison checks local artifacts, never State reads or transaction validity. The World commitment binds the installed rows and admission checks the reservation key directly",
+        owner: "Taira multisig recovery",
+        disposition: "kept to reject drift in restored reservation images. A restored World with the Taira migration receipt requires the signed commitment. Without the receipt it must contain no reservations. This comparison checks local artifacts, never State reads or transaction validity. The World commitment binds the installed rows and admission checks the reservation key directly",
         defect: None,
         domains: &[r"iroha:taira:multisig-reservations:v1\0"],
         evidence: &[
             (
                 "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
-                "require_signed(measure_taira_reservations(rows)?, signed)",
+                "pub fn verify_restored_reservations(",
             ),
             (
                 "crates/iroha_core/src/smartcontracts/isi/multisig/reservations.rs",
@@ -1672,10 +1672,6 @@ const ROOTS: &[Root] = &[
             (
                 "crates/iroha_core/src/state/deserialize_core.rs",
                 "kura.taira_signed_reservations().as_ref(),",
-            ),
-            (
-                "crates/iroha_core/src/state/taira_successor/source.rs",
-                "verify_restored_reservations(world, Some(&self.pins.reservations))",
             ),
             (
                 "crates/iroha_core/src/state/deserialize_world.rs",
@@ -2150,14 +2146,6 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         path: "crates/iroha_core/src/sumeragi/commitment.rs",
         uses: &[("MerkleTree", 12), ("smt::", 1)],
         owner: UseOwner::Roots(&["execution_witness_roots"]),
-    },
-    ConstructionUse {
-        path: "crates/iroha_core/src/sumeragi/lanes/original/table.rs",
-        uses: &[("MerkleTree", 2)],
-        owner: UseOwner::Other(
-            Use::BlockContent,
-            "Rebuilds the Merkle root of one archived block's transaction entrypoint hashes and compares it with the header of that block",
-        ),
     },
     ConstructionUse {
         path: "crates/iroha_core/src/sumeragi/node/replay/check.rs",
@@ -12198,7 +12186,7 @@ fn every_listed_commitment_has_one_owner_and_disposition() {
         ("query_projection_payload_hash", "Query projection store"),
         (
             "taira_multisig_reservation_inventory",
-            "Taira multisig checkpoint and recovery",
+            "Taira multisig recovery",
         ),
         (
             "taira_outbound_owner_binding",

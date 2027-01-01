@@ -79,39 +79,9 @@ def compatible (old new : Interface) : Bool :=
     new.slots.all (fun slot => slot.isMap || old.slots.any (fun t => t.name == slot.name) ||
       new.entrypoints.any (fun e => e.2 == Kind.kaizen))
 
-/-- Header sizes and exact 32-byte stamps from `retired_host_profile::STAMPS`.
-These identify retained predecessor bytes only. They grant no execution rights. -/
-def retiredStamps : List (Nat × Code.Bytes) :=
-  [(49, [0x75, 0x31, 0xb4, 0x5d, 0xd9, 0xd7, 0x9a, 0xab, 0xc3, 0xa0, 0xf6, 0x4a, 0xb3, 0x0a,
-         0x05, 0x3a, 0xf8, 0x47, 0xdf, 0xe2, 0x48, 0x07, 0x8c, 0xff, 0x83, 0x9a, 0xb2, 0xe1,
-         0x4e, 0x32, 0x61, 0xa7]),
-   (49, [0xcd, 0x18, 0xf9, 0x40, 0x0b, 0x81, 0x4b, 0x2b, 0x00, 0x72, 0x4f, 0x6d, 0x3a, 0x07,
-         0x7e, 0xf3, 0x4a, 0x83, 0x8c, 0x4b, 0x5b, 0xe3, 0xf5, 0xf1, 0xc0, 0x66, 0x3f, 0x45,
-         0xec, 0x8e, 0xbc, 0x19]),
-   (48, [0xbd, 0xd5, 0x18, 0x8f, 0xba, 0x28, 0xf6, 0x64, 0xa4, 0xc6, 0x72, 0x74, 0x69, 0x34,
-         0x45, 0x0e, 0xf1, 0xaa, 0x4a, 0x2e, 0x53, 0xfe, 0x3f, 0x3a, 0x54, 0x33, 0xea, 0x0f,
-         0xf7, 0x3d, 0xd8, 0x49])]
-
-def retiredAbi (bytes : Code.Bytes) : Bool :=
-  bytes.take 4 == [0x49, 0x56, 0x4d, 0] && retiredStamps.any fun stamp =>
-    decide (stamp.1 ≤ bytes.length) && (bytes.drop (stamp.1 - 33)).take 33 == (1 :: stamp.2)
-
-/-- The version byte precedes the stamp at the end of the corresponding header.
-Only the header matters, including when the program has a nonempty body. -/
-theorem retired_headers_exact :
-    retiredStamps.all (fun stamp =>
-      let head : Code.Bytes := [0x49, 0x56, 0x4d, 0] ++ List.replicate (stamp.1 - 37) 0
-      let program := head ++ (1 :: stamp.2)
-      retiredAbi (program ++ [1]) && !retiredAbi (program.take (stamp.1 - 1)) &&
-        !retiredAbi (head ++ (2 :: stamp.2))) = true := by
-  decide +kernel
-
 def upgrade (s : Context) (addr old new : Nat) : Check Unit := do
   let prior ← artifactId s addr old
   let next ← artifactId s addr new
-  if (s.core.artifacts.code prior).any retiredAbi then
-    let _ ← admittedInterface s next
-    return ()
   let before ← admittedInterface s prior
   let later ← admittedInterface s next
   check (compatible before later)

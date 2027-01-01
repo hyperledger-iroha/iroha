@@ -131,6 +131,9 @@ mod payload_tests;
 #[cfg(test)]
 #[path = "core/scalar_field_tests.rs"]
 mod scalar_field_tests;
+#[cfg(test)]
+#[path = "core/scalar_slice_tests.rs"]
+mod scalar_slice_tests;
 pub mod simd_crc64;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub use simd_crc64::crc64_neon;
@@ -2826,8 +2829,8 @@ where
 /// Write an element sequence held in one slice.
 ///
 /// The bytes, errors and charges are those of [`write_element_sequence`] over
-/// `items.iter()`. Dense byte elements are written directly from the slice. Other layouts
-/// frame each byte and preserve bounded work and count charges.
+/// `items.iter()`. Dense byte elements are written directly from the slice. Unmetered
+/// buffers and streams can batch length-prefixed, fixed-width scalar elements.
 ///
 /// # Errors
 /// Returns serialization errors or a changed second-pass length. Discard the incomplete
@@ -4528,15 +4531,9 @@ pub fn serialize_to_writer_exact<W: Write>(
     writer: &mut W,
     expected_len: usize,
 ) -> Result<(), Error> {
-    let mut exact = ExactLengthWriter::new(writer, expected_len);
-    let result = serialize_to_writer(value, &mut exact);
-    if exact.rejected_write() {
-        return Err(Error::LengthMismatch);
-    }
-    result?;
-    (exact.written_len() == expected_len)
-        .then_some(())
-        .ok_or_else(|| Error::LengthMismatch)
+    // Keep the bound visible to the encoder. Batching scalar fields across it
+    // could report a later length overrun before an earlier destination error.
+    Encoder::new(writer).with_exact_length(expected_len, |encoder| value.serialize(encoder))
 }
 // Call only after this codec path has measured this same value. The public
 // serialize_to_writer_exact seam deliberately always validates actual bytes:

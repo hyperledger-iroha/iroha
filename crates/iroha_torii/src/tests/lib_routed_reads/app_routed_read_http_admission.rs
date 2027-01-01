@@ -525,9 +525,8 @@ mod app_routed_read_http_admission_tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(polls.load(Ordering::SeqCst), 2);
-        assert!(app.query_fanout_inflight.available_bytes() < before);
-        drop(response);
         assert_eq!(app.query_fanout_inflight.available_bytes(), before);
+        drop(response);
 
         // The other new endpoint remains bodyless at the same outer boundary.
         let proof = route_catalog::application_api::EXPLORER_TRANSACTIONS_BY_HASH_PROOF_GET;
@@ -565,9 +564,8 @@ mod app_routed_read_http_admission_tests {
             assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
             assert_eq!(started.elapsed(), Duration::from_secs(expected));
             assert!(polls.load(Ordering::SeqCst) > 0);
-            assert!(app.query_fanout_inflight.available_bytes() < before);
-            drop(response);
             assert_eq!(app.query_fanout_inflight.available_bytes(), before);
+            drop(response);
         }
     }
 
@@ -581,14 +579,13 @@ mod app_routed_read_http_admission_tests {
     }
 
     #[tokio::test]
-    async fn every_direct_collection_rejects_busy_memory_before_body_polling() {
+    async fn every_direct_collection_rejects_busy_execution_memory() {
         let mut app = mk_app_state_for_tests();
         Arc::get_mut(&mut app).unwrap().query_queue_timeout = Duration::ZERO;
         let _occupied = occupy_fanout_pool(&app);
         for entry in APP_LOCAL_COLLECTION_HTTP_ROUTES_V1 {
-            let polls = Arc::new(AtomicUsize::new(0));
             let request = if entry.decoder.body_type_name().is_some() {
-                json_request(entry.route.path(), pending_body(&polls))
+                json_request(entry.route.path(), Body::from("{}"))
             } else {
                 Request::builder()
                     .uri(entry.route.path())
@@ -605,7 +602,11 @@ mod app_routed_read_http_admission_tests {
                 "{}",
                 entry.route.stable_route_id()
             );
-            assert_eq!(polls.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                app.app_routed_read_body_inflight.available_bytes(),
+                app.app_routed_read_body_inflight.capacity_bytes(),
+                "a refused body returns its retention credit"
+            );
         }
     }
 
@@ -853,8 +854,6 @@ mod app_routed_read_http_admission_tests {
             .expect("bodyless deadline response");
         assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
         assert!(polls.load(Ordering::SeqCst) > 0);
-        assert!(app.query_fanout_inflight.available_permits() < before);
-        drop(response);
         assert_eq!(app.query_fanout_inflight.available_permits(), before);
     }
     #[tokio::test]
@@ -956,12 +955,10 @@ mod app_routed_read_http_admission_tests {
             .expect("deadline response");
         assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
         assert!(authenticated_polls.load(Ordering::SeqCst) > 0);
-        assert!(app.query_fanout_inflight.available_permits() < before);
-        drop(response);
         assert_eq!(app.query_fanout_inflight.available_permits(), before);
     }
     #[tokio::test]
-    async fn busy_body_admission_waits_without_body_poll_and_task_local_clone_does_not_reacquire() {
+    async fn busy_execution_admission_waits_and_task_local_clone_does_not_reacquire() {
         let mut app = mk_app_state_for_tests();
         Arc::get_mut(&mut app).unwrap().query_queue_timeout = Duration::from_millis(20);
         let reservation = try_acquire_new_query_fanout_memory(&app)
@@ -972,17 +969,15 @@ mod app_routed_read_http_admission_tests {
             .expect("fixture occupies every other complete working set");
         let occupied = app.query_fanout_inflight.available_permits();
         let waiters = app.app_routed_read_waiters.available_permits();
-        let polls = Arc::new(AtomicUsize::new(0));
         let descriptor = route_catalog::application_api::ACCOUNTS_QUERY_POST;
         let mut response = Box::pin(
             admission_router(Arc::clone(&app), descriptor, false)
-                .oneshot(json_request(descriptor.path(), pending_body(&polls))),
+                .oneshot(json_request(descriptor.path(), Body::from("{}"))),
         );
         assert!(futures::poll!(response.as_mut()).is_pending());
         assert_eq!(app.app_routed_read_waiters.available_permits(), waiters - 1);
         let response = response.await.expect("busy response");
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(polls.load(Ordering::SeqCst), 0);
         assert_eq!(app.app_routed_read_waiters.available_permits(), waiters);
         assert_eq!(app.query_fanout_inflight.available_permits(), occupied);
         let plan = torii_routed_read_request_preflight_plan(&app).expect("test request plan");
@@ -1109,22 +1104,20 @@ mod app_routed_read_http_admission_tests {
         assert!(custody.admitted_envelope(&other).is_err());
     }
     #[tokio::test]
-    async fn bodyless_read_waits_before_polling_and_releases_capacity_on_cancellation() {
+    async fn bodyless_read_waits_for_execution_and_releases_capacity_on_cancellation() {
         let mut app = mk_app_state_for_tests();
         Arc::get_mut(&mut app).unwrap().query_queue_timeout = Duration::from_secs(1);
         let before = app.query_fanout_inflight.available_permits();
         let waiters = app.app_routed_read_waiters.available_permits();
         let occupied = occupy_fanout_pool(&app);
-        let polls = Arc::new(AtomicUsize::new(0));
         let descriptor = route_catalog::application_api::ACCOUNTS_GET;
         let router = admission_router(Arc::clone(&app), descriptor, false);
         let request = Request::builder()
             .uri(descriptor.path())
-            .body(pending_body(&polls))
+            .body(Body::empty())
             .unwrap();
         let mut response = Box::pin(router.oneshot(request));
         assert!(futures::poll!(response.as_mut()).is_pending());
-        assert_eq!(polls.load(Ordering::SeqCst), 0);
         assert_eq!(app.app_routed_read_waiters.available_permits(), waiters - 1);
         drop(response);
         assert_eq!(app.app_routed_read_waiters.available_permits(), waiters);
@@ -1139,22 +1132,26 @@ mod app_routed_read_http_admission_tests {
     }
 
     #[tokio::test]
-    async fn body_read_waits_before_polling_and_proceeds_when_capacity_frees() {
+    async fn body_read_waits_for_execution_and_proceeds_when_capacity_frees() {
         let mut app = mk_app_state_for_tests();
         Arc::get_mut(&mut app).unwrap().query_queue_timeout = Duration::from_secs(5);
         let before = app.query_fanout_inflight.available_permits();
         let waiters = app.app_routed_read_waiters.available_permits();
+        let body_before = app.app_routed_read_body_inflight.available_bytes();
         let occupied = occupy_fanout_pool(&app);
-        let polls = Arc::new(AtomicUsize::new(0));
         let descriptor = route_catalog::application_api::ACCOUNTS_QUERY_POST;
         let waiting = admission_router(Arc::clone(&app), descriptor, false)
-            .oneshot(json_request(descriptor.path(), pending_body(&polls)));
+            .oneshot(json_request(descriptor.path(), Body::from("{}")));
         let mut waiting = Box::pin(waiting);
         assert!(futures::poll!(waiting.as_mut()).is_pending());
-        assert_eq!(polls.load(Ordering::SeqCst), 0);
         assert_eq!(app.app_routed_read_waiters.available_permits(), waiters - 1);
+        assert!(app.app_routed_read_body_inflight.available_bytes() < body_before);
         drop(waiting);
         assert_eq!(app.app_routed_read_waiters.available_permits(), waiters);
+        assert_eq!(
+            app.app_routed_read_body_inflight.available_bytes(),
+            body_before
+        );
         let read = admission_router(Arc::clone(&app), descriptor, false)
             .oneshot(json_request(descriptor.path(), Body::from("{}")));
         let mut read = Box::pin(read);
@@ -1165,6 +1162,115 @@ mod app_routed_read_http_admission_tests {
         drop(response);
         assert_eq!(app.query_fanout_inflight.available_permits(), before);
         assert_eq!(app.app_routed_read_waiters.available_permits(), waiters);
+    }
+
+    #[tokio::test]
+    async fn stalled_bodies_own_neither_execution_nor_unsent_retention_memory() {
+        let app = mk_app_state_for_tests();
+        let execution = app.query_fanout_inflight.available_bytes();
+        let retention = app.app_routed_read_body_inflight.available_bytes();
+        let descriptor = route_catalog::application_api::ACCOUNTS_QUERY_POST;
+        let polls = Arc::new(AtomicUsize::new(0));
+        // More stalled uploads than the pool has execution owners; half announce a length.
+        let mut stalled = (0..16)
+            .map(|index| {
+                let mut request = json_request(descriptor.path(), pending_body(&polls));
+                if index % 2 == 0 {
+                    request
+                        .headers_mut()
+                        .insert(header::CONTENT_LENGTH, HeaderValue::from_static("65536"));
+                }
+                Box::pin(admission_router(Arc::clone(&app), descriptor, false).oneshot(request))
+            })
+            .collect::<Vec<_>>();
+        for request in &mut stalled {
+            assert!(futures::poll!(request.as_mut()).is_pending());
+        }
+        assert!(polls.load(Ordering::SeqCst) >= stalled.len());
+        assert_eq!(app.query_fanout_inflight.available_bytes(), execution);
+        assert_eq!(
+            retention - app.app_routed_read_body_inflight.available_bytes(),
+            16 * APP_ROUTED_READ_BODY_INITIAL_CREDIT_BYTES as u64
+        );
+        let served = admission_router(Arc::clone(&app), descriptor, false)
+            .oneshot(json_request(descriptor.path(), Body::from("{}")))
+            .await
+            .expect("complete request beside stalled uploads");
+        assert_eq!(served.status(), StatusCode::NO_CONTENT);
+        drop(served);
+        drop(stalled);
+        assert_eq!(
+            app.app_routed_read_body_inflight.available_bytes(),
+            retention
+        );
+    }
+
+    #[tokio::test]
+    async fn body_credit_grows_with_received_bytes_and_never_past_the_destination() {
+        const BYTES: usize = 40_000;
+        let app = mk_app_state_for_tests();
+        let before = app.app_routed_read_body_inflight.available_bytes();
+        let mut memory = acquire_app_routed_read_body_memory(&app, BYTES)
+            .await
+            .unwrap();
+        for (needed, charged) in [
+            (1, 8_192),
+            (8_192, 8_192),
+            (8_193, 16_384),
+            (33_000, 33_000),
+            (33_001, BYTES),
+            (BYTES, BYTES),
+        ] {
+            assert!(memory.cover(needed));
+            assert_eq!(memory.charged_bytes, charged);
+            assert_eq!(
+                before - app.app_routed_read_body_inflight.available_bytes(),
+                charged as u64
+            );
+        }
+        assert!(!memory.cover(BYTES + 1));
+        drop(memory);
+        assert_eq!(app.app_routed_read_body_inflight.available_bytes(), before);
+
+        let exact = Bytes::from(vec![7_u8; BYTES]);
+        let frames = exact
+            .chunks(1_000)
+            .map(|chunk| Ok::<_, Infallible>(Bytes::copy_from_slice(chunk)))
+            .collect::<Vec<_>>();
+        let body = Body::from_stream(futures::stream::iter(frames));
+        let admitted = collect_test_body(body, BYTES, Some(BYTES)).await.unwrap();
+        assert_eq!(admitted.bytes, exact);
+
+        // Other owners in the pool shorten the step instead of refusing a body that still fits.
+        let mut memory = acquire_app_routed_read_body_memory(&app, BYTES)
+            .await
+            .unwrap();
+        assert!(memory.cover(16_384));
+        let rest = app.app_routed_read_body_inflight.available_bytes();
+        let others = app
+            .app_routed_read_body_inflight
+            .try_acquire_parts([rest - 12_000])
+            .unwrap();
+        assert!(memory.cover(16_385));
+        assert_eq!(memory.charged_bytes, 16_384 + 16_384 / 2);
+        assert!(memory.cover(25_000), "one eighth more still fits");
+        assert!(!memory.cover(30_000), "the pool cannot hold these bytes");
+        drop((memory, others));
+        assert_eq!(app.app_routed_read_body_inflight.available_bytes(), before);
+
+        // A body that cannot own what it sends is refused; it does not wait with a partial body.
+        let memory = acquire_app_routed_read_body_memory(&app, BYTES)
+            .await
+            .unwrap();
+        let rest = app.app_routed_read_body_inflight.available_bytes();
+        let _occupied = app
+            .app_routed_read_body_inflight
+            .try_acquire_parts([rest])
+            .unwrap();
+        let refused = collect_app_routed_read_body(Body::from(exact), BYTES, Some(BYTES), memory)
+            .await
+            .expect_err("an exhausted pool refuses body growth");
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[tokio::test]

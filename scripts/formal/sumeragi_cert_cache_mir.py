@@ -199,7 +199,7 @@ def layout(mir, typ):
     cache = _layouts(mir)
     if typ not in cache:
         try:
-            owner = {"Proposal": "message::Proposal", "Held": "machine::Held"}.get(typ, typ)
+            owner = {"Proposal": "message::Proposal"}.get(typ, typ)
             cache[typ] = reader.fields(mir, owner)
         except Unsupported:
             cache[typ] = None

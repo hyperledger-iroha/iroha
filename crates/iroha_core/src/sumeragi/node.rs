@@ -7,13 +7,12 @@
 //! the transport `N` (P2P in the node, in-memory in tests), the file record and body stores,
 //! Kura, the system clock and the State executor.
 
-mod adoption;
+#[cfg(test)]
+mod archive_end_tests;
 mod configuration;
 #[cfg(test)]
 mod portable_resume_tests;
 mod replay;
-#[cfg(test)]
-pub(crate) mod taira_cut_refusal_tests;
 pub use configuration::consensus_configuration_fingerprint;
 /// Offline replay check of a copied store with this build (`iroha3d --check-replay`).
 pub use replay::check as replay_check;
@@ -21,22 +20,6 @@ pub use replay::check as replay_check;
 pub(crate) use replay::original_source_fixture_for_test as isolated_replay_source_fixture_for_test;
 pub(crate) use replay::{IsolatedNativeReplay, IsolatedReplayError, ReplayedNativeTransport};
 pub use replay::{NativeReplaySeed, NativeReplaySeedError};
-// One-time source for the cut of the original Taira network. No node package enables it.
-#[cfg(feature = "taira-cut")]
-mod taira_cut;
-#[cfg(feature = "taira-cut")]
-pub use taira_cut::{
-    PreparedTairaCut, RunningTairaCut, TairaCutInputs, TairaCutTrial, prepare_at_taira_cut,
-};
-/// Whether this build carries the one-time source at A of the original Taira network.
-///
-/// True only with the Cargo feature `taira-cut`. A node package asserts at compile time that it
-/// is false: a build that selects a node together with the program of the cut would otherwise
-/// give the node that source, because Cargo unifies the features of one build.
-///
-/// TODO: delete this constant with the feature after the adoption.
-pub const TAIRA_CUT_SOURCE: bool = cfg!(feature = "taira-cut");
-
 use std::{
     path::PathBuf,
     sync::Arc,
@@ -709,7 +692,7 @@ fn prepare_with_checkpoint_writer_inner(
     // Sparse recovery has no earlier bodies to fall back to. Pin the published suffix
     // before consuming the snapshot claim, then check it again before startup succeeds.
     fn durable_suffix_tip(kura: &Kura) -> Result<Option<u64>, String> {
-        if kura.checkpoint_prefix_height().is_none() && kura.verified_adoption().is_none() {
+        if kura.checkpoint_prefix_height().is_none() {
             return Ok(None);
         }
         let durable = kura
@@ -1161,8 +1144,7 @@ fn prepare_restored(
     // Check the independently selected identity before consuming the snapshot claim or
     // recording a history boundary. The Taira archive instead needs its authenticated
     // adoption anchor from the complete restored State below.
-    let approved = inputs.state.kura().verified_adoption();
-    let current_identity = (!inputs.state.kura().has_taira_archive() && approved.is_none())
+    let current_identity = (!inputs.state.kura().has_taira_archive())
         .then(|| restored_current_identity(&inputs))
         .transpose()?;
     // Under the keyed commitment a decoded State is still a claim (§16.5). With the node's
@@ -1175,12 +1157,9 @@ fn prepare_restored(
         .authenticate_restored_keyed_state()
         .map_err(|reason| state_root_error(height, reason))?;
     if current_identity.is_none() && !authenticated {
-        let reason = if approved.is_some() {
-            "adoption requires a freshly authenticated keyed snapshot"
-        } else {
-            "Taira adoption requires a freshly authenticated keyed snapshot"
-        };
-        return Err(NodeError::Input(reason.into()));
+        return Err(NodeError::Input(
+            "Taira adoption requires a freshly authenticated keyed snapshot".into(),
+        ));
     }
     // An earlier replay can leave a valid published prefix on this temporary
     // State. It cannot supply evidence of a snapshot start on a later check.
@@ -1213,31 +1192,6 @@ fn prepare_restored(
     }
     let identity = if let Some(identity) = current_identity {
         identity
-    } else if let Some(approval) = approved {
-        let facts = approval.facts();
-        if height < approval.record().height
-            || inputs.genesis.is_some()
-            || inputs.genesis_account != AccountId::new(facts.genesis.authority.clone())
-            || inputs.state.network_id_ref() != &approval.record().network
-            || inputs.state.chain_id_ref() != &facts.chain_id
-            || inputs.consensus_mode != ConsensusMode::from(facts.genesis.handshake.mode)
-            || facts.root_scope != iroha_data_model::block::consensus::SumeragiRootScope::Global
-            || isolated_source.is_some() && !inputs.state.kura().is_temporary_staging()
-        {
-            return Err(NodeError::Input(
-                "restored identity differs from the approved adoption".into(),
-            ));
-        }
-        StartupIdentity {
-            instance: approval.instance(),
-            root_scope: facts.root_scope,
-            tip: GenesisTip {
-                block_hash: Hash32(*approval.record().network.as_bytes()),
-                result: Hash32(facts.genesis.result),
-            },
-            genesis_epoch: facts.genesis.epoch,
-            config_fingerprint: facts.genesis.config_fingerprint,
-        }
     } else {
         let origin = inputs.state.kura().taira_origin().ok_or_else(|| {
             NodeError::Input("Taira restoration requires its commissioned foundation".into())
@@ -1579,23 +1533,6 @@ impl Prepared {
                 .map_err(|error| NodeError::Input(error.to_string()))?,
         );
         guard_signing_key(&node_gate, &records, &key, &driver)?;
-        let approval = state.kura().adoption_handle();
-        let continuity = approval
-            .as_deref()
-            .filter(|_| signing)
-            .map(|approved| {
-                adoption::continuity(
-                    approved,
-                    &records,
-                    &*crypto,
-                    &key,
-                    instance,
-                    config.assert_fresh_key,
-                )
-            })
-            .transpose()
-            .map_err(|error| NodeError::Input(error.to_string()))?
-            .flatten();
         let assertion = FreshKeyAssertion::from_operator_flag(config.assert_fresh_key);
         let found = install(
             &*records,
@@ -1607,11 +1544,6 @@ impl Prepared {
             assertion.as_ref(),
         )
         .map_err(|error| NodeError::Input(error.to_string()))?;
-        if let Some(continuity) = continuity {
-            continuity
-                .confirm(&key, &found)
-                .map_err(|error| NodeError::Input(error.to_string()))?;
-        }
         // An active key without a safety record signs nothing until peers anchor it (§7.4 R2).
         // That is expected when joining a running network, but on a brand-new network every key
         // starts unanchored and consensus never begins, so name the one-shot first-boot flag.
@@ -1656,24 +1588,17 @@ impl Prepared {
                 &config.retired_keys,
             ),
         };
-        let init = if let Some(approval) = approval
-            .as_deref()
-            .filter(|a| a.record().height == blocks.height())
-        {
-            adoption::init(approval, &blocks, demotion_window, found, configs)?
-        } else {
-            assemble_init(
-                &*blocks,
-                instance,
-                GENESIS_HEIGHT,
-                (tip.block_hash, tip.result),
-                demotion_window,
-                found,
-                configs,
-                startup_nonce(),
-            )
-            .map_err(NodeError::from)?
-        };
+        let init = assemble_init(
+            &*blocks,
+            instance,
+            GENESIS_HEIGHT,
+            (tip.block_hash, tip.result),
+            demotion_window,
+            found,
+            configs,
+            startup_nonce(),
+        )
+        .map_err(NodeError::from)?;
         let bodies = Arc::new(
             FileBodyStore::open(
                 &config.bodies_dir,
@@ -2644,11 +2569,7 @@ mod tests {
             }),
             key_pair,
             beacon_signer: None,
-            genesis: disk
-                .kura
-                .verified_adoption()
-                .is_none()
-                .then(|| chain.genesis.clone()),
+            genesis: Some(chain.genesis.clone()),
             genesis_account: SAMPLE_GENESIS_ACCOUNT_ID.clone(),
             consensus_mode: super::super::epoch::authenticated_genesis(&chain.genesis)
                 .expect("signed fixture consensus mode")

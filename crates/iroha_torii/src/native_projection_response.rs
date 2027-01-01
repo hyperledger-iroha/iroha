@@ -15,6 +15,20 @@ pub fn capacity() -> Error {
     ))
 }
 
+/// The refusal of a read to which a busy pool gave less credit than the node configures.
+///
+/// Its limits follow from that credit, so an answer that does not fit them can still be served to
+/// the same request later. Clients repeat a capacity refusal, and take the others as final.
+pub fn reduced_credit_refusal(error: Error) -> Error {
+    match error {
+        Error::HistoryReadExceedsBudget { .. }
+        | Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+            iroha_data_model::query::error::QueryExecutionFail::Conversion(_),
+        )) => capacity(),
+        error => error,
+    }
+}
+
 /// Original producer failure, retained until the route's HTTP or snapshot boundary.
 #[derive(Debug, thiserror::Error)]
 pub enum NativeProjectionError {

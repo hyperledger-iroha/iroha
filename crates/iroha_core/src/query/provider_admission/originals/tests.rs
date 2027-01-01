@@ -14,10 +14,6 @@ use iroha_data_model::sorafs::provider_admission::governance::{
 use std::cell::Cell;
 
 fn chain() -> (CertifiedTestChain, InitializeSorafsProviderAdmissionV1) {
-    chain_with_world(World::new())
-}
-
-fn chain_with_world(world: World) -> (CertifiedTestChain, InitializeSorafsProviderAdmissionV1) {
     let fixture = Fixture::new();
     let initialize = InitializeSorafsProviderAdmissionV1 {
         council: InitialProviderAdmissionCouncilV1 {
@@ -36,54 +32,11 @@ fn chain_with_world(world: World) -> (CertifiedTestChain, InitializeSorafsProvid
             .unwrap(),
         }],
     };
-    let mut config = TestChainConfig::new(world, NOW * 1000);
+    let mut config = TestChainConfig::new(World::new(), NOW * 1000);
     config.genesis_key = key(1);
     config.genesis_instructions = vec![initialize.clone().into()];
     (CertifiedTestChain::start(config).unwrap(), initialize)
 }
-
-#[test]
-fn adopted_checkpoint_provider_originals_refuse_before_any_genesis_read() {
-    let mut world = World::new();
-    crate::runtime::keyed_state::install_for_test(&mut world);
-    let (mut chain, _) = chain_with_world(world);
-    chain.commit_at(NOW * 1000 + 1, Vec::new());
-    let certificate = crate::state::native_execution_tip::adoption_fixture::certificate(&chain);
-    let pin = certificate.record.id().unwrap();
-    let approval = certificate.verify(chain.network_id(), &pin).unwrap();
-    chain.kura().install_verified_adoption(approval).unwrap();
-    let view = chain.state().view();
-    let budget = AllocationBudget::new(0);
-    let called = Cell::new(false);
-    let read = classify_genesis_provider_admission_originals_v1(&view, 3, &budget, |_| {
-        called.set(true);
-        Ok(())
-    });
-    assert_eq!(
-        read,
-        Err(GenesisProviderOriginalsReadErrorV1::Admission(
-            ProviderAdmissionErrorV1::Rejected
-        ))
-    );
-    assert!(!called.get());
-    assert!(matches!(
-        native::certify_current_block(&view),
-        Err(ProviderAdmissionErrorV1::Rejected)
-    ));
-    native::ORIGINAL_GENESIS_READS.with(|count| count.set(0));
-    for start in [
-        native::AdmissionHistoryStart::Tip,
-        native::AdmissionHistoryStart::VerifiedCheckpoint,
-    ] {
-        let mut reader = native::GenesisRead::at_start(&view, start);
-        assert_eq!(
-            native::authenticate_current_head(&mut reader),
-            Err(ProviderAdmissionErrorV1::Rejected)
-        );
-    }
-    native::ORIGINAL_GENESIS_READS.with(|count| assert_eq!(count.get(), 0));
-}
-
 #[test]
 fn original_signed_intent_is_available_at_h1_without_current_execution_authority() {
     let (mut chain, initialize) = chain();

@@ -29,8 +29,7 @@ const RECOVERY_SOURCES: &str = "Returns individual provider identifiers from the
 const SIGNED_INSTANCE: &str = "Returns the consensus instance derived from signed genesis after checking the original source, with its root scope when requested";
 const DERIVED_SEED: &str =
     "Derives a sampling seed or an identifier from committed records or from the current block";
-const ARCHIVED_ROOT: &str = "Returns the certified identity and result at the end of the authenticated archive after checking the same reader’s committed block hashes. Taira also pins the first current block. A separately approved import can precede its first successor. This reader computes no digest of State content";
-const CUT_ROOT: &str = "Returns the end of the original Taira archive on a private copy that was opened at the Taira cut, after comparison with the committed block hashes of the same reader: the audited identity and result of the last archived block, and those of the first current block that this copy executed. Before that block both pairs are the ones of the last archived block. No signed boundary names the first current block yet. It computes no digest of State content";
+const ARCHIVED_ROOT: &str = "Returns the authenticated end of the original Taira archive, which was compared with the committed block hashes of the same reader: the certified identity and result of the last archived block, and the pinned identity and result of the first current block. It computes no digest of State content";
 const EXPECTED_VALUE: &str = "Canonical hash of one State value (the protected runtime catalog parameter) that a lane lifecycle transaction names as its expected value and that the status endpoint serves";
 const TEST_ONLY: &str =
     "Table accessors and fixtures compiled for tests or under a test-only feature";
@@ -1539,12 +1538,6 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         UseOwner::Roots(&["keyed_state_root", "world_state_root"]),
     ),
     function(
-        "crates/iroha_core/src/state/keyed_state/recovery.rs",
-        "verify_taira_candidate_roots",
-        1,
-        UseOwner::Roots(&["keyed_state_root", "world_state_root"]),
-    ),
-    function(
         "crates/iroha_core/src/state/lifecycle_configuration.rs",
         "lifecycle_consensus_config_fingerprint",
         1,
@@ -1668,30 +1661,6 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         UseOwner::Other(Use::Record, TAIRA_REPLAY_ENTRIES),
     ),
     function(
-        "crates/iroha_core/src/state/taira_successor.rs",
-        "capture",
-        1,
-        UseOwner::Roots(&["world_state_root"]),
-    ),
-    function(
-        "crates/iroha_core/src/state/taira_successor/published.rs",
-        "publish_taira_source",
-        1,
-        UseOwner::Roots(&["keyed_state_root"]),
-    ),
-    function(
-        "crates/iroha_core/src/state/taira_successor/published.rs",
-        "published_taira_source",
-        1,
-        UseOwner::Roots(&["keyed_state_root"]),
-    ),
-    function(
-        "crates/iroha_core/src/state/taira_successor/source.rs",
-        "published_source",
-        1,
-        UseOwner::Roots(&["keyed_state_root"]),
-    ),
-    function(
         "crates/iroha_core/src/state/world_projection.rs",
         "net_state_delta",
         1,
@@ -1792,36 +1761,6 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         "archived_root",
         1,
         UseOwner::Other(Use::ResultBinding, ARCHIVED_ROOT),
-    ),
-    function(
-        "crates/iroha_core/src/sumeragi/certified_chain/successor_context.rs",
-        "recheck_cut_identity",
-        1,
-        UseOwner::Other(Use::Seed, SIGNED_INSTANCE),
-    ),
-    function(
-        "crates/iroha_core/src/sumeragi/certified_chain/taira_cut.rs",
-        "authenticated_instance",
-        1,
-        UseOwner::Other(Use::Seed, SIGNED_INSTANCE),
-    ),
-    function(
-        "crates/iroha_core/src/sumeragi/certified_chain/taira_cut.rs",
-        "authenticated_root",
-        1,
-        UseOwner::Other(Use::Seed, SIGNED_INSTANCE),
-    ),
-    function(
-        "crates/iroha_core/src/sumeragi/certified_chain/taira_cut.rs",
-        "cut_root",
-        1,
-        UseOwner::Other(Use::ResultBinding, CUT_ROOT),
-    ),
-    function(
-        "crates/iroha_core/src/sumeragi/certified_chain/taira_cut.rs",
-        "first_current",
-        1,
-        UseOwner::Other(Use::ResultBinding, CERTIFIED_IDENTITY),
     ),
     function(
         "crates/iroha_core/src/sumeragi/certified_chain/taira_prefix.rs",

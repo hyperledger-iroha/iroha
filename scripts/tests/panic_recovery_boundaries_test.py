@@ -2472,3 +2472,37 @@ def test_archive_retention_preserves_its_recoverable_worker(raw_spawn: str) -> N
         assert module._required_recovery_marker_failures(relative, removed) == [
             f"{relative}: missing audited recovery marker {marker!r}"
         ]
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ('a::b..=c => |x| x', ["a", "::", "b", "..=", "c", "=>", "|", "x", "|", "x"]),
+        ('x // y "z"\n/* a /* b */ "c" */ w', ["x", "w"]),
+        ('/* never closed "x"', []),
+        ('br##"a"#"## r#type', ['br##"a"#"##', "r", "#", "type"]),
+        ('r#"never closed" x', ['r#"never closed" x']),
+        ('"a\\"b" c"d" b"e"', ['"a\\"b"', 'c"d"', 'b"e"']),
+        ('"never closed\\', ['"never closed\\']),
+        ("&'a str, 'b', b'\\n', '\\u{1F600}'",
+         ["&", "'", "a", "str", ",", "'b'", ",", "b'\\n'", ",", "'\\u{1F600}'"]),
+        ("\u3042x \u00e9 \u00b2 _1", ["\u3042x", "\u00e9", "\u00b2", "_1"]),
+    ],
+)
+def test_rust_tokens_skip_comments_and_keep_literals_whole(
+    source: str, expected: list[str]
+) -> None:
+    tokens = load_guard_module()._rust_tokens(source)
+    assert [token.text for token in tokens] == expected
+    assert all(source[token.start : token.end] == token.text for token in tokens)
+
+
+def test_an_edited_source_is_lexed_again(tmp_path: Path) -> None:
+    module = load_guard_module()
+    path = tmp_path / "worker.rs"
+    path.write_text("fn quiet() {}\n", encoding="utf-8")
+    quiet, quiet_counts = module._source_inventory(path, tmp_path)
+    assert quiet.endswith("\tnone") and not any(quiet_counts.values())
+    path.write_text("fn loud() { tokio::task::spawn_blocking(work); }\n", encoding="utf-8")
+    loud, loud_counts = module._source_inventory(path, tmp_path)
+    assert loud.endswith(":spawn_blocking=1") and sum(loud_counts.values()) == 1

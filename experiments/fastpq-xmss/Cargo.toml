@@ -1,0 +1,44 @@
+[package]
+name = "fastpq-xmss"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "FASTPQ XMSS STARK and multiproof benchmarks for Sumeragi Commit votes"
+
+# Keep the experimental signer and its upstream revision out of node builds.
+default-run = "fastpq-xmss"
+
+[[bin]]
+name = "xmss-stark"
+path = "src/prove.rs"
+
+[workspace]
+
+[dependencies]
+fastpq_prover = { path = "../../crates/fastpq_prover", features = [
+  "dev-tools",
+] }
+iroha_sumeragi = { path = "../../crates/iroha_sumeragi" }
+iroha_measurement = { path = "../../crates/iroha_measurement" }
+lean_xmss = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898" }
+primitives = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898" }
+fiat_shamir_prover = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898" }
+keccak_gkr = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898" }
+pcs = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898" }
+verifier = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898" }
+parallel = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9f8297c52c2e6c533b3d509dd311bb0dda394898" }
+fastpq_xmss_kernel = { path = "kernel" }
+rayon = "1.11.0"
+fastpq_isi = { path = "../../crates/fastpq_isi" }
+
+[patch.crates-io]
+num-bigint = { path = "../../vendor/num-bigint-0.5.1" }
+ark-ff = { path = "../../vendor/ark-ff-0.5.0" }
+ark-bls12-381 = { path = "../../vendor/ark-bls12-381-0.5.0" }
+halo2curves = { path = "../../vendor/halo2curves-0.10.0" }
+
+# Keep compilation of the large linked model bounded. It is not timed.
+[profile.release.package.iroha_data_model]
+opt-level = 0
+[profile.release.package.iroha_model_base]
+opt-level = 0

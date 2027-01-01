@@ -151,13 +151,18 @@ class ClientConfig private constructor(builder: Builder) {
             .setAllowLocalDevelopmentHttp(allowLocalDevelopmentHttp).build()
 
     fun toSubscriptionToriiClient(executor: HttpTransportExecutor): SubscriptionToriiClient =
-        SubscriptionToriiClient.builder().executor(executor).baseUri(baseUri).timeout(requestTimeout)
-            .defaultHeaders(defaultHeaders).observers(observers)
-            .setAllowLocalDevelopmentHttp(allowLocalDevelopmentHttp).build()
+        subscriptionToriiClientBuilder().executor(executor).build()
 
-    fun toSubscriptionToriiClient(): SubscriptionToriiClient = SubscriptionToriiClient.builder()
-        .baseUri(baseUri).timeout(requestTimeout).defaultHeaders(defaultHeaders).observers(observers)
-        .setAllowLocalDevelopmentHttp(allowLocalDevelopmentHttp).build()
+    fun toSubscriptionToriiClient(): SubscriptionToriiClient = subscriptionToriiClientBuilder().build()
+
+    private fun subscriptionToriiClientBuilder(): SubscriptionToriiClient.Builder {
+        val builder = SubscriptionToriiClient.builder()
+            .baseUri(baseUri).timeout(requestTimeout).defaultHeaders(defaultHeaders).observers(observers)
+            .setAllowLocalDevelopmentHttp(allowLocalDevelopmentHttp)
+        localSigningContext?.let { builder.localSigningContext(it) }
+        canonicalAuth?.let { builder.canonicalAuth(it) }
+        return builder
+    }
 
     private fun maybeInstallCrashTelemetryHandler(builder: Builder, sink: TelemetrySink?): CrashTelemetryHandler? {
         if (!builder.crashTelemetryEnabled) return null

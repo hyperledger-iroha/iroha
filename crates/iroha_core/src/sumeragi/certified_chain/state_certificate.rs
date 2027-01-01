@@ -20,8 +20,6 @@ pub use parent_service_copy::{
 use parent_service_qc::ParentServiceQcPreparation;
 mod parent_service_context;
 mod parent_service_inputs;
-mod taira_parent;
-pub use taira_parent::ArchivedTairaParent;
 mod parent_service_signers;
 use parent_service_context::{
     ParentServiceBlock, parent_service_authority, verify_service_boundary,
@@ -1518,16 +1516,8 @@ fn parent_verification_source(error: VerificationReadError) -> ParentServiceErro
 }
 
 impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
-    /// Signed genesis or a pinned import and its resource refusal remain in the same attempt.
+    /// Signed genesis source and its resource refusal remain in the same attempt.
     pub(crate) fn new_for_parent_service(view: &'v V) -> Result<Self, ParentServiceError> {
-        if view.kura().verified_adoption().is_some() {
-            return Self::new(view).map_err(|error| match error {
-                ExecutionAttemptError::Deferred(original) => ParentServiceError::Deferred(original),
-                ExecutionAttemptError::Rejected(original) => {
-                    ParentServiceError::NativeSource(original)
-                }
-            });
-        }
         let genesis = view
             .canonical_history()
             .block_with_admission(NonZeroUsize::new(1).expect("genesis is nonzero"), |_, _| {
@@ -1601,14 +1591,6 @@ impl<'v, V: StateReadOnly + ?Sized> CertifiedChain<'v, V> {
         parent: &SignedBlock,
         workers: Option<std::sync::Arc<rayon::ThreadPool>>,
     ) -> Result<iroha_data_model::consensus::NposParentServiceCommitQc, ParentServiceError> {
-        if let ChainSource::State(view) = &self.source
-            && view.kura().verified_adoption().is_some()
-        {
-            let mut prepared = ParentServicePreparation::default();
-            prepared.prepare(*view, parent.header().height().get())?;
-            prepared.prepare_producer_copy(*view, parent, workers)?;
-            return prepared.proposal_original(*view, parent);
-        }
         let height = usize::try_from(parent.header().height().get())
             .ok()
             .and_then(NonZeroUsize::new)
@@ -1831,16 +1813,6 @@ impl ParentServicePreparation {
         view: &(impl StateReadOnly + ?Sized),
         parent: &SignedBlock,
     ) -> Result<iroha_data_model::consensus::NposParentServiceCommitQc, ParentServiceError> {
-        if self.approved_parent().is_some() {
-            let approval = self.require_approved_producer(view, parent)?;
-            return self
-                .producer_copy
-                .get_adoption(&approval, &view.execution_budget());
-        }
-        #[cfg(feature = "taira-cut")]
-        if self.is_at_cut() {
-            return self.proposal_original_at_cut(view, parent);
-        }
         self.require_producer_relation(view, parent)?;
         let original = self.native_current()?;
         self.producer_copy
@@ -1898,11 +1870,8 @@ impl ParentServicePreparation {
                 ParentServiceError::Invalid("parent height is not addressable".into())
             })?;
         self.require_complete(view, height)?;
-        let current_hash = self.approved_parent().map_or_else(
-            || self.service_inputs().1.block_hash(),
-            |approval| approval.checkpoint_header().hash(),
-        );
-        if proposal.header().prev_block_hash() != Some(current_hash) {
+        let (_, current, _, _, _) = self.service_inputs();
+        if proposal.header().prev_block_hash() != Some(current.block_hash()) {
             return Err(ParentServiceError::Invalid(
                 "proposal does not extend the authenticated parent".into(),
             ));
@@ -1981,21 +1950,6 @@ impl ParentServicePreparation {
             ));
         }
         self.require_complete(view, parent_height)?;
-        if let Some(approval) = self.approved_parent() {
-            if proposal.header().prev_block_hash() != Some(approval.checkpoint_header().hash()) {
-                return Err(ParentServiceError::Invalid(
-                    "proposal does not extend the approved parent".into(),
-                ));
-            }
-            let qc = self.offered_qc.get(proposal, &view.execution_budget())?;
-            self.verify_approved_qc(approval, qc)?;
-            return Ok(Some(verified_parent_service(
-                proposal,
-                approval.as_ref(),
-                self.signers
-                    .get(view, proposal, approval.as_ref(), approval.as_ref(), qc)?,
-            )?));
-        }
         let (parent, current, authority, _, context) = self.service_inputs();
         if proposal.header().prev_block_hash() != Some(current.block_hash()) {
             return Err(ParentServiceError::Invalid(

@@ -2468,6 +2468,10 @@ if #available(iOS 15, macOS 12, *) {
 }
 ```
 
+The request is unsigned and sees public data spaces, unless the client has a
+`canonicalRequestAuth` or the call gets a `canonicalAuth` argument. The signature adds the
+restricted data spaces that the account may read.
+
 `ToriiConfidentialAssetPolicy` exposes the active/pending modes, verifier parameter ids,
 and the derived window-open height so UI layers can display countdowns without manual JSON
 decoding. The completion-based overload mirrors the async helper for apps that still rely
@@ -3017,7 +3021,11 @@ will decrypt ciphertext frames into `ConnectEnvelope` instances automatically (u
 Store the application’s session-scoped ML-KEM-768 keys via `ConnectKeyStore` to retain the
 attestation bundle (SHA-256 digest + device label + created-at). The default store writes
 to Application Support; inject a custom directory if you need sandboxed storage. Integrity
-checks use a canonical JSON ordering; noncanonical HMAC orderings are rejected.
+checks use a canonical JSON ordering; noncanonical HMAC orderings are rejected. Key files are
+owner-only (`0600`): a more open file is tightened before it is read, and a symbolic link is
+refused. With `requireBiometrics: true` each load of a stored key shows the system prompt with
+`authenticationReason`. Call `generateOrLoad` off the main thread in that case, and add
+`NSFaceIDUsageDescription` to the app; a cancelled prompt throws `keychainFailure`.
 > After deriving direction keys (e.g., via `ConnectCrypto.deriveDirectionKeys`), call
 > `ConnectSession.setDirectionKeys(_:)` to unlock automatic decryption of encrypted
 > control frames. Use `ConnectEnvelope.decrypt(frame:symmetricKey:)` for direct access

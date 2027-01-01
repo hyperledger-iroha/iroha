@@ -740,6 +740,16 @@ fn a_signed_carrier_dispatches_only_under_a_root_that_activated_the_addition() {
 // End to end: pool, registration, both Commit records
 // ---------------------------------------------------------------------------
 
+// These end-to-end fixtures keep State overlays, both legs and the reference
+// ledger live across nested calls. Use the worker stack for the full scenario.
+fn on_settlement_stack(test: fn()) {
+    crate::sumeragi::threads::sumeragi_thread_builder("private-swap-settlement")
+        .spawn(test)
+        .expect("spawn private swap settlement fixture")
+        .join()
+        .unwrap_or_else(|failure| std::panic::resume_unwind(failure));
+}
+
 /// Run the whole settlement, recording the legs' Commit certificates in `order`.
 ///
 /// Returns the final tables of the State.
@@ -1051,6 +1061,10 @@ fn settle(fixture: PricedCoreFixtureV1, order: [usize; 2]) -> TestLedgerV1 {
 
 #[test]
 fn a_pool_a_registration_and_both_commit_records_settle_in_a_state() {
+    on_settlement_stack(check_both_recording_orders);
+}
+
+fn check_both_recording_orders() {
     // One fixture for both runs: two separately built fixtures carry different
     // audit-policy digests (the auditor ML-KEM keys mix OS entropy), hence
     // different `restricted_pool_policy_digest` values in every note pool.
@@ -2484,7 +2498,7 @@ fn a_genuine_apx1_swap_registers_through_the_carrier_and_moves_the_pool_head() {
 /// both local and shared custody. The harness omits executor fee charging.
 #[test]
 fn priced_relayer_atomic_end_to_end() {
-    run_priced_relayer(None);
+    on_settlement_stack(|| run_priced_relayer(None));
 }
 
 /// Run the same three genuine proofs, durable custody and signed dispatch
@@ -2492,6 +2506,10 @@ fn priced_relayer_atomic_end_to_end() {
 /// for the two data spaces' auditors.
 #[test]
 fn priced_relayer_atomic_end_to_end_with_disjoint_committees_and_auditors() {
+    on_settlement_stack(check_disjoint_committees_and_auditors);
+}
+
+fn check_disjoint_committees_and_auditors() {
     let mut quote_keys = [0x80_u8, 0x81, 0x82, 0x83]
         .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::BlsNormal));
     quote_keys.sort_by_cached_key(|key| {

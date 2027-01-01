@@ -131,28 +131,6 @@ impl NativeGlobalAvailability {
                 invalid("native execution tip differs from captured State publication").into(),
             );
         }
-        if let Some(approval) = view.kura().verified_adoption() {
-            let h = approval.record().height;
-            if height <= h {
-                return Err(
-                    invalid("the approved prefix confers no current body authority").into(),
-                );
-            }
-            if height.checked_sub(1) == Some(h) {
-                if authenticated_instance(&view).map_err(|e| e.map_rejection(invalid))?
-                    != self.instance
-                    || approval.instance() != self.instance
-                {
-                    return Err(invalid("approved availability instance differs").into());
-                }
-                return match &approval.certified_result().commitment().schedule.next {
-                    ScheduledSlot::Ready(config) if config.height == height => {
-                        Ok(Some(config.clone()))
-                    }
-                    _ => Err(invalid("approved parent has no exact next-height authority").into()),
-                };
-            }
-        }
         if view.kura().has_taira_archive() {
             let archived = view
                 .kura()
@@ -275,26 +253,23 @@ impl AvailabilitySchedule for NativeGlobalAvailability {
                 .map(Some)
             });
         }
-        let approved = self.state.kura().adoption_handle();
-        let Some(floor) = approved
-            .as_deref()
-            .map(|a| a.record().height)
-            .or_else(|| self.state.kura().checkpoint_prefix_height())
-        else {
+        let Some(floor) = self.state.kura().checkpoint_prefix_height() else {
             return Ok(None);
         };
         if first <= 1 || last < first || last > floor {
-            return Err(invalid("startup window is outside its certified prefix").into());
+            return Err(invalid("portable startup window is outside its certified prefix").into());
         }
         let view = self.state.try_view_once().map_err(state_view_error)?;
         let tip = view
             .native_execution_tip()
-            .ok_or_else(|| invalid("startup history has no original native State tip"))?;
+            .ok_or_else(|| invalid("portable startup history has no original native State tip"))?;
         if tip.height() != view.height() as u64
             || Some(tip.iroha_hash()) != view.latest_block_hash()
             || tip.height() < floor
         {
-            return Err(invalid("startup history differs from its published State cut").into());
+            return Err(
+                invalid("portable startup history differs from its published State cut").into(),
+            );
         }
         let count = usize::try_from(last - first + 1).map_err(invalid)?;
         let layout = std::alloc::Layout::array::<iroha_sumeragi::message::BlockHeader>(count)
@@ -311,38 +286,6 @@ impl AvailabilitySchedule for NativeGlobalAvailability {
                 iroha_allocation::AllocatorRefusal::from_vec_reserve(original, layout).into(),
             )
         })?;
-        if let Some(approval) = approved {
-            if view.kura().native_consensus_gate().is_closed()
-                || first < approval.first_core_height()
-                || approval.instance() != self.instance
-                || authenticated_instance(&view).map_err(|error| error.map_rejection(invalid))?
-                    != self.instance
-            {
-                return Err(invalid(
-                    "approved header window is unavailable or belongs to another instance",
-                )
-                .into());
-            }
-            for height in first..=last {
-                let index =
-                    usize::try_from(height - approval.first_core_height()).map_err(invalid)?;
-                let header = approval
-                    .facts()
-                    .core_headers
-                    .get(index)
-                    .filter(|header| header.height == height && header.instance == self.instance)
-                    .ok_or_else(|| invalid("approved header window has a gap"))?;
-                let copied = norito::core::classify_decode_attempt(|| {
-                    let bytes = norito::encode_canonical(header)?;
-                    norito::decode_canonical(&bytes)
-                })
-                .map_err(|error| {
-                    crate::execution_attempt::canonical_decode_attempt_error(error, invalid)
-                })?;
-                headers.push(copied);
-            }
-            return Ok(Some(headers));
-        }
         let hashes = view.block_hashes();
         let proof_error =
             |message: &str| crate::sumeragi::checkpoint_prefix::Error::Invalid(message.into());

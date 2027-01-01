@@ -17581,94 +17581,17 @@ pub mod isi {
         asset_definition_ids: &BTreeSet<AssetDefinitionId>,
         domain_dataspace: Option<DataSpaceId>,
     ) {
-        let account_ids: Vec<AccountId> = state_transaction
-            .world
-            .account_permissions
-            .iter()
-            .map(|(account_id, _)| account_id.clone())
-            .collect();
-        for account_id in account_ids {
-            let should_remove = state_transaction
-                .world
-                .account_permissions
-                .get(&account_id)
-                .is_some_and(|permissions| {
-                    permissions.iter().any(|permission| {
-                        is_permission_domain_associated(
-                            permission,
-                            domain_id,
-                            asset_definition_ids,
-                            domain_dataspace,
-                        )
-                    })
-                });
-            if !should_remove {
-                continue;
-            }
-            let remove_entry = state_transaction
-                .world
-                .account_permissions
-                .get_mut(&account_id)
-                .is_some_and(|permissions| {
-                    permissions.retain(|permission| {
-                        !is_permission_domain_associated(
-                            permission,
-                            domain_id,
-                            asset_definition_ids,
-                            domain_dataspace,
-                        )
-                    });
-                    permissions.is_empty()
-                });
-            if remove_entry {
-                state_transaction
-                    .world
-                    .account_permissions
-                    .remove(account_id.clone());
-            }
-            state_transaction.invalidate_permission_cache_for_account(&account_id);
-        }
-        let role_ids: Vec<RoleId> = state_transaction
-            .world
-            .roles
-            .iter()
-            .map(|(role_id, _)| role_id.clone())
-            .collect();
-        for role_id in role_ids {
-            let should_remove = state_transaction
-                .world
-                .roles
-                .get(&role_id)
-                .is_some_and(|role| {
-                    role.permissions().any(|permission| {
-                        is_permission_domain_associated(
-                            permission,
-                            domain_id,
-                            asset_definition_ids,
-                            domain_dataspace,
-                        )
-                    })
-                });
-            if !should_remove {
-                continue;
-            }
-            let impacted_accounts = state_transaction.accounts_with_role(&role_id);
-            if let Some(role) = state_transaction.world.roles.get_mut(&role_id) {
-                role.permissions.retain(|permission| {
-                    !is_permission_domain_associated(
-                        permission,
-                        domain_id,
-                        asset_definition_ids,
-                        domain_dataspace,
-                    )
-                });
-                role.permission_epochs
-                    .retain(|permission, _| role.permissions.contains(permission));
-            }
-            if !impacted_accounts.is_empty() {
-                state_transaction.invalidate_permission_cache_for(impacted_accounts.iter());
-            }
-        }
+        crate::smartcontracts::isi::helpers::remove_matching_permissions(
+            state_transaction,
+            |permission| {
+                is_permission_domain_associated(
+                    permission,
+                    domain_id,
+                    asset_definition_ids,
+                    domain_dataspace,
+                )
+            },
+        );
     }
     impl Execute for Unregister<Domain> {
         #[metrics("unregister_domain")]

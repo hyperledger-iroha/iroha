@@ -67,51 +67,34 @@ pub(super) fn replay_exact_checkpoint(
             "exact checkpoint replay requires the checkpoint's certified successor",
         ));
     }
-    let budget = AllocationBudget::new(config.pipeline.ivm_execution_max_bytes);
     let network = NetworkId::from_genesis_hash(config.genesis.expected_hash);
-    let configured = config
+    if config
         .snapshot
         .upgrade_checkpoint
         .checkpoint_for(&network)
-        .map_err(failure)?;
-    let approval = configured
-        .as_ref()
-        .map(|checkpoint| {
-            if network.as_bytes() == &iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1 {
-                return Err(failure(
-                    "exact floor replay cannot read archived Taira genesis",
-                ));
-            }
-            startup_preparation::authenticate_adoption(
-                config,
-                checkpoint,
-                config.genesis.file.is_some(),
-            )
-            .map_err(failure)
-        })
-        .transpose()?;
-    let (genesis, consensus_mode, context) = if let Some(approved) = &approval {
-        let metadata = approved.facts().genesis.handshake;
-        (None, metadata.mode.into(), metadata.sumeragi_context)
-    } else {
-        let stored_genesis = source
-            .get_block(NonZeroUsize::MIN, &budget)
-            .map_err(|error| Report::new(error).change_context(MainError::CheckReplay))?
-            .ok_or_else(|| failure("exact checkpoint replay requires original signed genesis"))?;
-        let genesis: &SignedBlock = stored_genesis.as_ref();
-        ResolvedGenesisTrustAnchor::resolve(
-            &config.genesis.public_key,
-            config.genesis.expected_hash,
-            None,
-        )
-        .and_then(|anchor| anchor.verify(genesis))
+        .map_err(failure)?
+        .is_some()
+    {
+        return Err(failure(
+            "exact floor replay cannot read archived Taira genesis",
+        ));
+    }
+    let budget = AllocationBudget::new(config.pipeline.ivm_execution_max_bytes);
+    let stored_genesis = source
+        .get_block(NonZeroUsize::MIN, &budget)
+        .map_err(|error| Report::new(error).change_context(MainError::CheckReplay))?
+        .ok_or_else(|| failure("exact checkpoint replay requires original signed genesis"))?;
+    let genesis: &SignedBlock = stored_genesis.as_ref();
+    ResolvedGenesisTrustAnchor::resolve(
+        &config.genesis.public_key,
+        config.genesis.expected_hash,
+        None,
+    )
+    .and_then(|anchor| anchor.verify(genesis))
+    .change_context(MainError::CheckReplay)?;
+    require_authenticated_genesis_crypto_implementations(genesis, &config.genesis.public_key)
         .change_context(MainError::CheckReplay)?;
-        require_authenticated_genesis_crypto_implementations(genesis, &config.genesis.public_key)
-            .change_context(MainError::CheckReplay)?;
-        let (consensus_mode, context) =
-            signed_genesis_context_metadata(genesis).map_err(failure)?;
-        (Some(stored_genesis), consensus_mode, context)
-    };
+    let (consensus_mode, context) = signed_genesis_context_metadata(genesis).map_err(failure)?;
     startup_root_topology::validate(&config.nexus, consensus_mode, context.root_scope)
         .map_err(failure)?;
     let manifests = freeze_lane_manifests_for_startup_replay(&config.nexus)
@@ -119,12 +102,11 @@ pub(super) fn replay_exact_checkpoint(
     let started = Instant::now();
     let mut reported = 0;
     eprintln!("checkpoint: copying the stopped store through height {tip_height}");
-    let copy = replay_check::copy_store_with_history(
+    let copy = replay_check::copy_store(
         &source,
         &config.kura,
         &config.nexus.lane_config,
         &config.nexus.configured_lane_catalog,
-        approval.map(|a| iroha_core::kura::PredecessorHistory::Approved(Box::new(a))),
         &mut |bytes| {
             if bytes >= reported + COPY_PROGRESS_BYTES {
                 reported = bytes;
@@ -139,8 +121,7 @@ pub(super) fn replay_exact_checkpoint(
     .map_err(|error| Report::new(error).change_context(MainError::CheckReplay))?;
     // This empty object supplies configuration only. The opaque Core owner restores H into
     // a separate State; neither an empty fallback nor a different snapshot can satisfy it.
-    let mut template =
-        state_configuration_template(config, &copy, &budget, genesis.as_deref(), network)?;
+    let mut template = state_configuration_template(config, &copy, &budget, genesis, network)?;
     install_zk_config_before_kura_replay(&mut template, config)
         .change_context(MainError::CheckReplay)?;
     apply_state_runtime_config_before_snapshot_auth(&mut template, config)
@@ -170,17 +151,13 @@ pub(super) fn replay_exact_checkpoint(
         .map_err(|error| Report::new(error).change_context(MainError::CheckReplay))?;
     drop(template);
     eprintln!("checkpoint: replaying exact checkpoint {height} to {tip_height}");
-    let completed = restored
+    restored
         .replay(&mut |height, stored| {
             if height.is_multiple_of(PROGRESS_INTERVAL) || height == stored {
                 eprintln!("checkpoint: replayed {height}/{stored}");
             }
         })
-        .map_err(|error| Report::new(error).change_context(MainError::CheckReplay))?;
-    completed
-        .require_adoption(configured.as_ref())
-        .map_err(failure)?;
-    Ok(completed)
+        .map_err(|error| Report::new(error).change_context(MainError::CheckReplay))
 }
 
 #[cfg(test)]

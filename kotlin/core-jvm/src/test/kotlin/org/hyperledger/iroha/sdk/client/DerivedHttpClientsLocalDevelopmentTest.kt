@@ -67,6 +67,36 @@ class DerivedHttpClientsLocalDevelopmentTest {
     }
 
     @Test
+    fun subscriptionReadsAreSignedOnlyWithCanonicalAuth() {
+        val executor = CapturingExecutor(identifier)
+        val config = ClientConfig.builder()
+            .setBaseUri(URI.create("https://torii.example"))
+            .setLocalSigningContext(context)
+        config.build().toSubscriptionToriiClient(executor).use {
+            it.getSubscription("subscription-1").join()
+            it.getSubscription("subscription-1", auth).join()
+        }
+        config.setCanonicalAuth(auth).build().toSubscriptionToriiClient(executor).use {
+            it.getSubscription("subscription-1").join()
+        }
+        val (anonymous, explicit, configured) = executor.requests
+        assertNull(anonymous.headers[CanonicalRequestSigner.HEADER_SIGNATURE])
+        assertCanonicalSignature(explicit)
+        assertCanonicalSignature(configured)
+    }
+
+    @Test
+    fun subscriptionReadsRefuseASignatureWithoutAnExactNetwork() {
+        val executor = CapturingExecutor(identifier)
+        SubscriptionToriiClient.builder()
+            .baseUri(URI.create("https://torii.example")).executor(executor)
+            .build().use { client ->
+                assertFailsWith<IllegalStateException> { client.getSubscription("subscription-1", auth) }
+            }
+        assertTrue(executor.requests.isEmpty())
+    }
+
+    @Test
     fun configDefaultsRejectCredentialedLocalHttpForEveryDerivedClient() {
         for (client in ClientKind.values()) {
             val executor = CapturingExecutor(identifier)

@@ -513,9 +513,6 @@ def require_parliament_identifiers(
 
 SUMERAGI_SOURCE_DIR = "crates/iroha_core/src/sumeragi"
 SUMERAGI_MODULE_ROOT = SUMERAGI_SOURCE_DIR + "/mod.rs"
-# The Taira cut's SCCP reader lives with State but is compiled as a child of
-# the Sumeragi archive reader. Remove this input with the cut module.
-SUMERAGI_SCCP_SOURCE = "crates/iroha_core/src/state/taira_successor/source_sccp.rs"
 # Modules compiled only for tests: unit-test modules and the certified test-chain
 # harness. Every other module declaration, gated or not, is production code.
 TEST_ONLY_MODULE_GATES = (
@@ -526,14 +523,12 @@ MODULE_DECLARATION = re.compile(r"(?<![A-Za-z0-9_])mod\s+([A-Za-z_][A-Za-z0-9_]*
 
 
 def sumeragi_sources() -> dict[str, str]:
-    """Read the driver and its external SCCP module, keyed by repository path."""
+    """Read every module of the driver, keyed by repository path."""
     directory = ROOT / SUMERAGI_SOURCE_DIR
-    sources = {
+    return {
         path.relative_to(ROOT).as_posix(): read(path.relative_to(ROOT).as_posix())
         for path in sorted(directory.rglob("*.rs"))
     }
-    sources[SUMERAGI_SCCP_SOURCE] = read(SUMERAGI_SCCP_SOURCE)
-    return sources
 
 
 def sumeragi_production_modules(sources: dict[str, str]) -> dict[str, str]:
@@ -1654,10 +1649,10 @@ def require_block_start_construction(state: str) -> None:
         (policy_path, "cb1254ebf9560191d283805b3bd89f3f7369cd4216b56f9596648b69e6ffc00a"),
         (acquisition_path, "6a64d3d0231415fc30520a2a1d4466964e5ffd0f7470aff7f375fabc1649223c"),
         # Proposal readiness uses try_read(). Without a portable checkpoint,
-        # an audited Taira prefix or verified adoption prefix can omit body
-        # reads. Both exclude DA hashes and bind every archived hash to State
-        # and Kura. Adoption ignores local cursors and replays later bundles.
-        (hydration_path, "315f20a6ac557e43fe94e0cd598da6c3a457c53e34441b0581acb547ab03a53a"),
+        # only the audited Taira prefix can omit body reads. Kura has ruled
+        # out both DA hashes and hydration still checks every archived hash
+        # against State. Later bodies retain both certified bundle checks.
+        (hydration_path, "ab715507efde81c16d6fb67c67be6b31967ec14656346361ac5022f70f3b1313"),
     ):
         if rust_token_digest(sources[location]) != expected:
             raise RuntimeError(f"{location}: start construction changed its defining module tokens")
@@ -1737,6 +1732,9 @@ ANONYMOUS_BALLOT_HANDLER_FORBIDDEN = (
     "validate_api_token", "authenticated_principal", "tx_preauth_rate_limiter",
     "transaction_ingress_compute_inflight", "try_acquire_transaction_ingress_compute",
     "HeaderMap", "remote_addr", "RemoteAddr", "ConnectInfo", "cookie", "authorization",
+)
+ANONYMOUS_BALLOT_UNADDRESSED_BODY_READ = re.compile(
+    r"(?<=\bread_unverified_body)\(\s*&app,\s*&HeaderMap::new\(\),\s*request\.into_body\(\),"
 )
 
 
@@ -1853,6 +1851,11 @@ def require_anonymous_ballot_public_route() -> None:
         if compact_rust(torii).count(compact_rust(mount)) != 1:
             raise RuntimeError(f"{torii_path}: anonymous-ballot {tag} mount changed")
         body = mask_rust(rust_item(torii, f"async fn {handler}(", torii_path))
+        # The shared body reader charges the client address that its header map names. This
+        # handler must pass an empty map, and it may name `HeaderMap` for nothing else.
+        body, readers = ANONYMOUS_BALLOT_UNADDRESSED_BODY_READ.subn("(", body)
+        if readers != 1 or len(re.findall(r"\bread_\w*body\w*", body)) != 1:
+            raise RuntimeError(f"{torii_path}: {handler} must read its body once, without a caller address")
         for forbidden in ANONYMOUS_BALLOT_HANDLER_FORBIDDEN:
             if re.search(rf"\b{re.escape(forbidden)}\b", body):
                 raise RuntimeError(

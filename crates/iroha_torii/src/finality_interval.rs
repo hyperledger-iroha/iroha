@@ -3,7 +3,9 @@
 //! One actual query reservation funds the original Core owner, cooperative stop
 //! control and encoded response. No response DTO is copied into another graph.
 //! Core retains a prepaid bounded live-graph working set while walking history;
-//! the complete original reservation survives physical work and the last response byte.
+//! the complete original reservation survives physical work. A finished response returns
+//! the credit that only its production needed, and the credit of its encoded backing and
+//! control corridor survives the last response byte.
 
 use super::*;
 use iroha_allocation::ChargedShared;
@@ -194,8 +196,8 @@ async fn wait_adjacent_with<T>(
 
 /// A direct single proof and the prefix ladder can meet at the same publication.
 /// The ladder's smaller reservation can temporarily prevent the complete native
-/// working set from fitting. Wait for that exact credit inside the existing
-/// queue, before starting any producer or allocating proof data.
+/// working set from fitting. Wait for credit inside the existing queue, before
+/// starting any producer or allocating proof data.
 pub(super) async fn admit_single(
     app: &SharedAppState,
     selection: Selection,
@@ -283,6 +285,22 @@ impl PreparedResponse {
             response: route_timeout_error_response(format),
             bytes: 0,
         }
+    }
+
+    /// Return the query credit that only the production of this response needed, so that a
+    /// client that does not read it cannot keep the working set. `memory` is the owner that this
+    /// read acquired for itself, or `None` under an inherited one, which other reads still use.
+    pub(crate) fn release_working_set(
+        mut self,
+        app: &AppState,
+        memory: Option<QueryFanoutMemoryReservation>,
+    ) -> Self {
+        // A response without encoded content never owned the reservation.
+        if let Some(memory) = memory.filter(|_| self.bytes != 0) {
+            let memory = memory.into_delivery(&app.query_fanout_inflight);
+            self.response.extensions_mut().insert(memory);
+        }
+        self
     }
 }
 
@@ -417,12 +435,16 @@ pub async fn prepare(
         format,
         admission,
         response_limit,
+        false,
         deadline,
     )
     .await
 }
 
 /// Keep the original owner and deadline across an optional publication wait.
+///
+/// `reduced_credit` tells that a busy pool gave `admission` less credit than the node configures
+/// for this read.
 pub(super) async fn prepare_for_request(
     headers: Option<&axum::http::HeaderMap>,
     state: Arc<CoreState>,
@@ -430,12 +452,26 @@ pub(super) async fn prepare_for_request(
     format: ResponseFormat,
     admission: QueryAdmissionPermit,
     response_limit: usize,
+    reduced_credit: bool,
     deadline: Instant,
 ) -> Result<PreparedResponse, Error> {
     let (from, to) = selection.range();
     let from = NonZeroU64::new(from).ok_or_else(invalid_interval)?;
     let to = NonZeroU64::new(to).ok_or_else(invalid_interval)?;
     let owner = history_producer::HistoryProducerOwner::from_admission(&admission)?;
+    // A response that exceeds this credit but not the configured limit is a matter of capacity.
+    let below_configured_limit = reduced_credit
+        && owner
+            .response_bytes()
+            .min(owner.cold_frames().limit_bytes())
+            < response_limit;
+    let refusal = |limited: bool, error: Error| {
+        if limited {
+            native_projection_response::reduced_credit_refusal(error)
+        } else {
+            error
+        }
+    };
     // Keep both configured HTTP content and the actual response corridor; neither
     // the interval count nor a native frame-length receipt grants more bytes.
     let response_limit = response_limit.min(owner.response_bytes());
@@ -477,7 +513,11 @@ pub(super) async fn prepare_for_request(
                 NativeFinalityProofIntervalError::Deadline
                 | NativeFinalityProofIntervalError::Destination(ProofDestinationError::Deadline),
             )) => return Ok(PreparedResponse::deadline(format)),
-            Err(error) => return Err(source_error(error)),
+            // The interval and its source limit were valid above: the proofs exceed the response.
+            Err(FinalityProofIntervalReadError::Proof(
+                NativeFinalityProofIntervalError::Request,
+            )) if below_configured_limit => return Err(native_projection_response::capacity()),
+            Err(error) => return Err(refusal(reduced_credit, source_error(error))),
         };
         drop(waiter);
         let encoded = match selection {
@@ -493,7 +533,8 @@ pub(super) async fn prepare_for_request(
                 response_limit,
                 owner.cold_frames(),
             ),
-        }?;
+        }
+        .map_err(|error| refusal(below_configured_limit, error.into()))?;
         // The full outer header and sequence framing were counted before
         // allocation. Core's individual-frame sum is never the HTTP extent.
         let bytes = encoded.as_ref().len();

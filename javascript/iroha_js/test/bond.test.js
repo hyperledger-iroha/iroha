@@ -27,8 +27,10 @@ import {
   noritoEncodeInstruction,
   noritoEncodeInstructionBoxArchive,
 } from "../src/norito.js";
+import { AccountAddress } from "../src/address.js";
+import { NetworkId } from "../src/networkId.js";
 import { KotodamaQuantity } from "../src/numericV1.js";
-import { ToriiClient } from "../src/toriiClient.js";
+import { LocalSigningContext, ToriiClient } from "../src/toriiClient.js";
 import { ToriiBrowserClient } from "../src/toriiBrowserClient.js";
 import { makeNativeTest } from "./helpers/native.js";
 
@@ -555,6 +557,72 @@ for (const [label, Client] of [["ToriiClient", ToriiClient], ["ToriiBrowserClien
     );
   });
 }
+
+const READER_PUBLIC_KEY = Buffer.from(
+  "EDF6D7B52C7032D03AEC696F2068BD53101528F3C7B6081BFF05A1662D7FC245",
+  "hex",
+);
+const READER_ID = AccountAddress.fromAccount({
+  algorithm: "ed25519", publicKey: READER_PUBLIC_KEY,
+}).toI105();
+const READER_NETWORK_ID = NetworkId.fromBytes(Buffer.alloc(32, 0xa5));
+
+/** Bond reads in the order list, record, entitlements; the last two answer 404. */
+const BOND_READS = [
+  (client, options) => client.listBonds(options),
+  (client, options) => client.getBond(FIXTURE.payment_asset, options),
+  (client, options) => client.getBondEntitlements(FIXTURE.payment_asset, options),
+];
+
+/** Record which bond reads carry the four canonical signature headers. */
+function recordSignedReads(signed) {
+  return async (input, init) => {
+    const headers = new Headers(init.headers);
+    const present = ["account", "signature", "timestamp-ms", "nonce"]
+      .filter((name) => headers.has(`x-iroha-${name}`)).length;
+    assert.ok(present === 0 || present === 4, `${present} canonical headers`);
+    signed.push(present === 4);
+    return new URL(input).pathname === "/v1/bonds"
+      ? jsonResponse(200, { items: [], next_cursor: null })
+      : jsonResponse(404, null);
+  };
+}
+
+test("ToriiClient bond reads are signed only with canonicalAuth", async () => {
+  const signed = [];
+  const canonicalAuth = { accountId: READER_ID, privateKey: Buffer.alloc(32, 0x31) };
+  const client = (options) => new ToriiClient("https://torii.example", {
+    localSigningContext: new LocalSigningContext(READER_NETWORK_ID, 753),
+    fetchImpl: recordSignedReads(signed),
+    ...options,
+  });
+  for (const [reader, options, expected] of [
+    [client(), {}, false],
+    [client(), { canonicalAuth }, true],
+    [client({ canonicalRequestAuth: canonicalAuth }), {}, true],
+    [client({ canonicalRequestAuth: canonicalAuth }), { canonicalAuth: null }, false],
+  ]) {
+    signed.length = 0;
+    for (const read of BOND_READS) await read(reader, options);
+    assert.deepEqual(signed, [expected, expected, expected]);
+  }
+});
+
+test("ToriiBrowserClient bond reads are signed only with a configured signer", async () => {
+  const signed = [];
+  const base = { networkId: READER_NETWORK_ID, fetchImpl: recordSignedReads(signed) };
+  const canonicalRequestAuth = {
+    accountId: READER_ID,
+    publicKey: READER_PUBLIC_KEY,
+    sign: async () => Buffer.alloc(64, 0x31),
+  };
+  for (const [options, expected] of [[base, false], [{ ...base, canonicalRequestAuth }, true]]) {
+    signed.length = 0;
+    const client = new ToriiBrowserClient("https://torii.example", options);
+    for (const read of BOND_READS) await read(client);
+    assert.deepEqual(signed, [expected, expected, expected]);
+  }
+});
 
 const BOUNDED_BOND_LOOKUPS = [
   (client, options) => client.getBond(FIXTURE.payment_asset, options),

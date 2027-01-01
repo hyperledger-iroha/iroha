@@ -548,8 +548,9 @@ decoders accept canonical `[len = 1][byte]` runs in one pass with the same
 checks and charges in the original order; any other input takes the
 per-element decoder and its original rejection. The bytes are unchanged.
 
-Vectors, arrays and borrowed element slices of other built-in fixed-width
-scalars batch the same length-prefixed fields into fixed stack storage.
+Unmetered buffers and unbounded streams batch length-prefixed fields into
+fixed stack storage for vectors, arrays and borrowed element slices of
+other built-in fixed-width scalars.
 Each scalar uses its little-endian wire width, including eight bytes for
 pointer-sized integers. The encoder checks the total extent before issuing a
 fallible buffer reservation. An unbounded counter can use that extent directly.
@@ -1172,7 +1173,9 @@ hiding beneath a typed outer object or array.
 Lexical preflight keeps one fixed-stack entry per open array or object. The
 native `Value` parser retains the first 64 container counts in opening order
 and refills this fixed buffer at the next unrecorded subtree. Refills count
-direct separators outside strings in the already validated input. The parser
+direct separators outside strings in the already validated input. For up to
+four nested refills, the parser also caches the count of the longest container
+of at least 4 KiB at each depth to avoid repeated scans of large subtrees. It
 charges each count immediately before reserving that container's storage. Document
 and single-value scans reject trailing commas immediately. When counting
 entries for a typed visitor, the scanner leaves that error to the visitor
@@ -1180,6 +1183,11 @@ to report on the next entry request or when the visitor finishes.
 Preflight, the token reader and native value parsing share the number
 grammar. Range checks happen during conversion, so a reader can return
 the original spelling of a number outside the native range.
+
+Outside a decode scope, `json::to_value` can construct built-in integer and
+boolean values directly. It chooses the same number variant as parsing the
+decimal spelling. Custom writers, floating-point values and conversions under
+active decode limits still use the JSON parser.
 
 Rust `validate_json` and `Parser::skip_value` reuse the checked value boundary
 when there are no object entries and every number is an integer spelled in

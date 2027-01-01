@@ -7,8 +7,8 @@ stops its deployment, and only a separately authorized genesis that preserves
 the complete current State may start a new network. The owner approved one
 exception, which
 [replaces a single named network](../docs/source/taira_release.md#replace-the-one-approved-network)
-without its State (section 9.2). Minamoto
-requires a one-time adoption import (section 9.3). Section 11 records the
+without its State (section 9.2). Minamoto's
+one-time adoption import (section 9.3) was deleted. Section 11 records the
 remaining decisions and the rulings used for this candidate.
 
 **Audience:** data model, Core admission and execution, Torii, Connect,
@@ -2960,8 +2960,9 @@ Generate `fixtures/account/address_vectors.json` with the data-model test
 `multisig_wire_v1.json` with `kotlin-fixture-gen multisig-accounts-v1`.
 Keep the keys of the `all-eleven-algorithms` policy fixed. Rebuild
 `kotlin-fixture-gen` before generating `fastpq-balance-keys-v1` because it
-embeds the multisig fixture. Only `rekey_vectors.json` supplies retired
-inputs to the adoption tests (section 11 item 31).
+embeds the multisig fixture. The model tests use `rekey_vectors.json`
+to verify that current account readers reject the retired bytes and literals
+(section 11 item 31).
 
 Pinned frames that fail from the series step that changes their layout until
 phase 4 regenerates them (section 9.4). For step 1 the second column names the
@@ -3199,6 +3200,10 @@ records the impact of a new genesis on consumers and fixtures.
 
 ### 9.3 Minamoto
 
+By the owner's decision, the import code and the code that started a node from an
+adoption certificate are deleted. This section keeps the requirements that any later
+move of the Minamoto ledger must meet.
+
 **Owner decision, 2026-12-13**
 
 > we just need to preserve xor balances and claimability on minamoto
@@ -3232,8 +3237,8 @@ anchors there, accepts only the new layout and executes forward.
    `AdoptionRecordV1` binds the network, height, block hash, predecessor
    World root and imported State root. Governance must bind the reviewed
    account mapping and claim evidence to the same checkpoint (item 24).
-   Every validator signs the exact approved record. Each operator pins its
-   identity independently of the certificate (section 11, items 17 and 24).
+   Every validator signs the exact approved record. Each operator obtains its
+   identity from the approval itself (section 11, items 17 and 24).
 
 Three adoption gates remain.
 
@@ -3389,9 +3394,8 @@ digest and its binding to the governance authorization.
 
 #### 9.3.4 Evidence and reconciliation
 
-`iroha_adoption_import::xor_checkpoint::XorCheckpoint::prepare` checks the
-supplied rows and constructs the balances, controllers and claim inventory.
-`reconcile` checks an independent read-back. Read the target XOR definition
+An import must check the supplied rows before it constructs the balances,
+controllers and claim inventory, and must check an independent read-back. Read the target XOR definition
 and its stored total from the same State as the target holdings. Require the
 certified definition ID and exact supply even for an empty ledger. A total
 recomputed from those holdings cannot detect an inconsistent stored supply.
@@ -3413,7 +3417,7 @@ or their decoders in the issuer. A service reservation remains on hold
 until reconciled.
 
 These checks require an authenticated source and an independently verified
-target. The offline crate never accesses a live ledger. The application adapter
+target. The application adapter
 must verify finality before calling the issuer. For each transaction that
 carries a burn hash after `H`, it reports every mint the transaction
 executed, including mints by contracts and triggers. The issuer counts only
@@ -3441,7 +3445,7 @@ submission cannot be replaced on a local timeout. Preserve predecessor signature
 and receipts as historical evidence. Only archived predecessor tools verify
 their original bytes. Do not rewrite signed history or replay old envelopes.
 
-**Minamoto import and issuer implementation (M1–M5).** Only applied mints
+**Requirements for a future Minamoto migration.** Only applied mints
 of the pinned network XOR definition consume a burn. Reconcile the exact
 destination and amount. List other assets and unexpected signing authorities
 separately. An unexpected authority does not make paid XOR payable again.
@@ -3451,24 +3455,20 @@ balances in the audit and block activation while any remain. Bind each
 control proof to the network, height, block hash, definition, retired holder,
 scope and amount. Protocol custody also requires a release proof.
 
-`PreparedImport::reconcile_evidence` compares the independent read-back
-with the staged target. It hashes the domain `iroha:minamoto:xor-adoption:v1`
-followed by the source pin digest, the account mapping digest (including
-the derived inventory digest), the frozen recipient table digest and the
-canonical Norito target bytes. Use SHA-256 and prefix each of the four
-inputs with its big-endian u64 byte length. `reconcile` binds this digest,
-the boundary facts digest and an independently verified nonzero governance
-approval digest in `AdoptionAuthorizationV1`. The record also binds the
-network, height, block hash, both roots, committee and successor selection.
-`reopen` requires a `VerifiedAdoption` for the pinned record and reproduces
-the record, authorization and target before provisioning the issuer.
+Compare the independent read-back with the complete staged target.
+`AdoptionRecordV1` binds the network, height, block hash, both roots,
+committee and successor selection, and its nonzero `authorization` must
+commit to the boundary facts, the evidence digest and an independently
+approved governance digest. A future migration must define that format and
+how to reproduce the evidence from the source, account mapping, frozen
+recipient table and canonical target. Reconcile all four against the approved
+record before provisioning any issuer.
 
-The issuer checks its signing authority and live access before signing or
-retrying. A successor holds an authenticated prior issuer's live reservation
+**Standalone issuer.** The issuer checks its signing authority and live
+access before signing or retrying. A successor holds an authenticated prior issuer's live reservation
 until certified payment, exact rejection or verified expiry without payment.
-It never retransmits the predecessor's envelope. Local tests cover refusal
-paths and a signed synthetic four-validator handoff with restart and
-shared reservations. Real adoption still needs the certified predecessor
+It never retransmits the predecessor's envelope. Local issuer tests cover rejection,
+restart and reservation handling. Real adoption still needs the certified predecessor
 export, custody verification, restored State and operator ledger read-back,
 a production history and reservation adapter, governance approval and an
 operator rehearsal. Manual review, disputed historical payments and
@@ -3678,14 +3678,10 @@ only):
 
 #### 9.3.6 Policy fit
 
-`iroha_adoption_import` isolates predecessor decoding, account remapping, XOR
-reconciliation and the reference claim checks. Its retired account vectors come
-from `fixtures/account/rekey_vectors.json` alone, whose ordered predecessor
-bytes and literals are pinned apart from the SDK fixtures. The crate also holds
-the offline tools that check Taira's history and snapshots. No node, Torii
-route, SDK or other workspace crate depends on it. Delete the Minamoto import
-and its predecessor types after Minamoto adopts, and the Taira tools after
-Taira's transition.
+No code in this repository decodes predecessor account IDs. The import crate,
+which also held the offline tools for Taira's history and snapshots, was
+deleted. `fixtures/account/rekey_vectors.json` keeps the retired IDs and
+literals, so tests can check that the current codecs refuse them.
 
 The standalone `iroha_claim_issuer` library uses the authenticated frozen
 table and current version 2 burns. Its operator directory retains
@@ -3775,8 +3771,8 @@ authority (section 5.3).
 
 **Representation and fees.** Switch all classes to the 50-byte ID at once.
 Delete the embedded layout, controller extraction, prepared controller
-decoder and format-1 generator. Only the one-time adoption import may
-interpret predecessor identities (section 9.3.6). Require the draft's
+decoder and format-1 generator. Nothing interprets predecessor identities
+(section 9.3.6). Require the draft's
 authority witness for public fee quotes. Count the payload frame and bare
 witness in both quoting and execution. Advance `DATA_MODEL_VERSION` to 5
 in a separate change with all SDK constants.
@@ -3835,8 +3831,8 @@ and its `--check` mode fails when that file differs from a fresh computation:
 30 `R` vectors, 23 refusals with their `ERR_*` codes and section 9.3.2 or 9.3.5
 reasons, and 4 `D` pairs. `pytests/scripts/account_rekey_vectors_test.py`
 recomputes every re-keyed ID from the sentence of section 9.3.2 and from
-Appendix A. The Rust adoption import tests check the same vectors. Only the isolated
-adoption import needs to interpret predecessor IDs.
+Appendix A. The data model tests check that the Rust codec refuses the retired IDs
+and literals.
 
 The independent generator checks 21 ID commitments and 21 I105 literals in
 `fixtures/account/address_vectors.json` and `fixtures/account/multisig_wire_v1.json`.
@@ -4041,9 +4037,8 @@ Decided during implementation (2026-12-10), for owner review:
   `ReplayCheckInputs`, for no gain in what is verified.
 - The claim consumed set is keyed by the normalized SORA 2 hash and records the
   mint destination as the recipient (section 9.3.5).
-- The retired-layout decoder leaves the data model at the flip and, in the
-  same commit, moves into the adoption import crate under `predecessor_…`
-  names (section 9.3.6, open item 38).
+- The retired-layout decoder leaves the data model at the flip (section 9.3.6,
+  open item 38).
 - The witness follows its types as written (section 5.2): `algorithm` is the
   derived `Algorithm` enum, a framed four-byte tag that takes 5 bytes with its
   length prefix, where an unframed one-byte curve identifier would take 1. That
@@ -5017,8 +5012,8 @@ list hold the evidence.
   - Recommended: none recorded.
   - Blocks: nothing in the series.
   - Meanwhile: both tests can fail on a loaded host.
-- **Item 38, adoption code.** The isolated offline crate is removed after
-  Minamoto adopts (section 9.3.6).
+- **Item 38, adoption code.** Closed: the isolated offline crate is deleted
+  (section 9.3.6).
 - **Item 39, `AccountAddress` after the flip.**
   - Question: whether `AccountAddress` keeps a JSON form of its own, canonical
     hex, now that it and `AccountId` hold the same 50 bytes with the same Norito
@@ -5188,37 +5183,26 @@ Decisions and open items in detail
     Extract any evidence needed to prove access or a claim before adoption.
 16. Keep signed records as evidence. Settle or preserve the authority and
     release conditions of every outstanding XOR obligation before adoption.
-17. Recovery at the approved checkpoint. Strict startup and stopped-store
-    replay take the same independently pinned certificate before opening
-    Kura. They require the complete original journal through `H`, including
-    genesis. The committee binds one wire digest per ledger header. Operators
-    must supply an identical approved archive even if local quorum witnesses
-    differed. Validator safety records stay with their original seat.
-
-    The verifier checks the genesis signature, chain, scope, linked ledger
-    headers, Core header window, proposal prefix, result, schedule and CommitQC.
-    The committee also attests to the original handshake, initial signing
-    policy, configuration fingerprint and original root fees with the approved
-    account mapping. Kura compares every header hash,
-    link and wire digest with its durable journal. No retired transaction
+17. Recovery at the approved checkpoint. The Minamoto import and checkpoint
+    startup code have been deleted (section 9.3). A future design must meet
+    the following requirements. Strict startup and stopped-store replay
+    authenticate the approval before they open Kura and require the complete
+    original journal through `H`, including genesis. They check the genesis
+    signature, chain, scope, linked ledger headers, Core header window,
+    proposal prefix, result, schedule and CommitQC. No retired transaction
     enters a current body decoder, index or availability proof.
 
-    The approved predecessor has no DA commitment or pin hashes. Hydration
-    checks each such header against both State and the journal, disregards
-    local cursor hints and verifies current bundles starting at `H+1`.
-    The SCCP forgery verifier needs the original history from genesis.
-    An approved import or subsequent restore therefore refuses SCCP forgery
-    claims in either current or undo State. Keep this route closed until
-    the original evidence can be authenticated. This constraint is separate
-    from the SORA 2 burn claims in section 9.3.5.
+    The approved predecessor has no DA commitment or pin hashes, so hydration
+    starts at `H+1`. The SCCP forgery verifier needs the original history from
+    genesis. Keep that route closed until the original evidence can be
+    authenticated. This constraint is separate from the SORA 2 burn claims in
+    section 9.3.5.
 
-    The imported snapshot at exactly `H` has no predecessor undo image.
-    Keyed recovery checks its native tip, selection, committee and a cold
-    reconstruction of the complete published State against the approved
-    imported root. A new validator process can now authenticate this cut
-    before `H+1` exists. Later ordinary snapshots still require their own
-    certified successor. Startup and replay refuse to go below the history
-    boundary. The first new result must name the imported root as its parent.
+    The imported snapshot at exactly `H` has no predecessor undo image. Check
+    its native tip, selection, committee and a cold reconstruction of the
+    complete published State against the approved imported root. The first new
+    result must name that root as its parent. Startup and replay refuse to go
+    below the history boundary.
 
     At initial activation a signing member of the checkpoint committee needs
     its original installation log and signing record. Sumeragi R3 covers
@@ -5328,22 +5312,16 @@ Decisions and open items in detail
     `null`, which would read as no record; `FindAccountController`, added in
     series step 6, returns the record (section 6.3).
  Account reads carry the same object (section 7.1).
-24. `AdoptionRecordV1.authorization` commits to the boundary facts, import
-    evidence (section 9.3.4) and an independently approved governance digest.
-    Only the original `TAIRA_NETWORK_ID_V1` uses zero. The consensus rule
-    enforces this distinction. For every other adoption, startup verifies
-    the canonical certificate against the configured record ID and requires
-    every committee signature. The signing path also checks the local block
-    and the first successor's certified parent State root. Any ratified
-    anchor must match the pin, including one ratified during replay.
-    Stopped-store replay installs the verified authority on the temporary
-    journal and checks the original snapshot height and the replayed anchor.
-    Exact floor rehearsal also checks both before it releases a statement.
-    Portable checkpoint export and receive refuse a pinned adoption before
-    transfer. A portable prefix omits the approved predecessor and successor
-    bodies needed to recheck the imported root. The owner and operators must
-    still authenticate the approval document and reproduce the evidence before signing. A digest
-    alone cannot establish who approved the document.
+24. `AdoptionRecordV1.authorization` is zero exactly on the original
+    `TAIRA_NETWORK_ID_V1`, and the consensus rule enforces this. Another
+    network's record must commit to the boundary facts, import evidence
+    (section 9.3.4) and an independently approved governance digest. No code
+    verifies such a record and no node signs one. A later design must bind the
+    record to the operator's configuration, check it again after replay and
+    refuse portable checkpoint transfer while a prefix omits the approved
+    predecessor. The owner and operators must authenticate the approval
+    document and reproduce the evidence before signing. A digest alone cannot
+    establish who approved the document.
 25. The 499-case capture at anchor `77600a4840` remains historical evidence
     in version control. It does not define the current IVM release. The Taira
     chain ID and BOI lab network remain separate operator decisions.
@@ -5442,10 +5420,11 @@ Decisions and open items in detail
     re-creates the old ID by implicit receive (section 7.3), the old key reads
     as that new, empty account. Owner decision pending on whether to change
     this rule.
-31. **Decided by the owner.** The sole source of retired inputs for
-    Minamoto import tests is `fixtures/account/rekey_vectors.json`.
-    Pin the ordered predecessor bytes and literals independently of the
-    current SDK fixtures. Delete the import reader with the adoption import.
+31. **Decided by the owner.** Keep the ordered predecessor bytes and
+    literals in `fixtures/account/rekey_vectors.json`, independent of the
+    current SDK fixtures. This remains the sole source of retired inputs
+    for any future Minamoto import tests. The importer and checkpoint
+    startup path are deleted (section 9.3).
 
 32. Admission preparation follows L and A on all paths (section 9.4, D1
     through D4). The replay exception has its own proof and permits no
@@ -5504,9 +5483,8 @@ Decisions and open items in detail
     Torii checks binding to the payload authority before metering. The
     HTTP authentication key may be an off-chain key, so it cannot stand
     in for that witness (section 5.8).
-38. The one-time `iroha_adoption_import` crate owns the predecessor
-    decoder and checks the re-keying vectors. No production path links it.
-    Remove the crate after adoption (section 9.3.6).
+38. **Closed.** The one-time import crate, which owned the predecessor
+    decoder, is deleted (section 9.3.6).
 39. `AccountAddress` after the flip (found by the flip lane). The flip makes
     `AccountAddress` a wrapper of the same `AccountIdBytes` as `AccountId`, with
     the same Norito payload (`Vec<u8>` of the 50 bytes), but the two keep
@@ -5675,11 +5653,8 @@ Decisions and open items in detail
     step 4. Owner decision: confirm, or choose (b) with its stored constant.
 46. Faucet markers are outside the owner's Minamoto scope. The SORA 2
     consumed set, holds and reservations remain mandatory (section 9.3.5).
-47. The offline importer verifies a pinned export, stages the target
-    and compares an independent read-back. The predecessor owner must
-    prove the export under the certified root rule. The target owner
-    must restore real State and the issuer ledger, verify custody and
-    rehearse the handoff with the claim operator (section 9.3.1).
+47. **Closed.** The offline importer is deleted, so there is no export,
+    staged target or handoff to rehearse (section 9.3.6).
 48. **Decode limits and caller ownership.** A malformed frame can exceed
     an input-derived ceiling that happens to equal a node's outer budget.
     If a decoder classifies the error after dropping the inner scope, the

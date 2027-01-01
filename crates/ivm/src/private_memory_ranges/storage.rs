@@ -71,10 +71,6 @@ impl Ranges {
         }
     }
 
-    pub(super) fn remove_at(&mut self, index: usize) {
-        self.remove_range(index..index + 1);
-    }
-
     pub(super) fn remove_range(&mut self, range: Range<usize>) {
         assert!(range.start <= range.end && range.end <= self.len());
         match self {

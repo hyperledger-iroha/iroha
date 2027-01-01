@@ -23,9 +23,14 @@ pub(super) struct State<const END: u8> {
 
 impl<const END: u8> State<END> {
     fn open(parser: &mut Parser<'_>) -> Result<Self, Error> {
-        let start = if END == b']' { b'[' } else { b'{' };
-        let total_entries = parser.preflight_container_entries(start)?;
-        parser.expect(start)?;
+        let total_entries = parser.preflight_container_entries(Self::START)?;
+        Self::enter(parser, total_entries)
+    }
+
+    const START: u8 = if END == b']' { b'[' } else { b'{' };
+
+    fn enter(parser: &mut Parser<'_>, total_entries: usize) -> Result<Self, Error> {
+        parser.expect(Self::START)?;
         let position = if parser.try_consume_char(END)? {
             Position::Finished
         } else {
@@ -97,6 +102,13 @@ impl<'a, 'p> MapVisitor<'a, 'p> {
     /// Begin visiting an object at the parser's current position.
     pub fn new(parser: &'p mut Parser<'a>) -> Result<Self, Error> {
         let state = MapState::open(parser)?;
+        Ok(Self { parser, state })
+    }
+    /// Begin an object inside a container whose preflight already covered it.
+    ///
+    /// The caller counts and charges the entries; `total_entries` stays zero.
+    pub(super) fn covered(parser: &'p mut Parser<'a>) -> Result<Self, Error> {
+        let state = MapState::enter(parser, 0)?;
         Ok(Self { parser, state })
     }
     /// Access the underlying parser.
@@ -290,6 +302,13 @@ impl<'a, 'p> SeqVisitor<'a, 'p> {
     /// Begin visiting an array at the parser's current position.
     pub fn new(parser: &'p mut Parser<'a>) -> Result<Self, Error> {
         let state = SeqState::open(parser)?;
+        Ok(Self { parser, state })
+    }
+    /// Begin an array inside a container whose preflight already covered it.
+    ///
+    /// The caller counts and charges the entries; `total_entries` stays zero.
+    pub(super) fn covered(parser: &'p mut Parser<'a>) -> Result<Self, Error> {
+        let state = SeqState::enter(parser, 0)?;
         Ok(Self { parser, state })
     }
     /// Access the underlying parser.

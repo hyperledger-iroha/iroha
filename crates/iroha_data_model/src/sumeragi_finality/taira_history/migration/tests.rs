@@ -349,80 +349,18 @@ fn a_statement_in_the_earlier_layout_is_never_read_as_this_one() {
     assert!(opens::<EarlierPlanNewName>(&new_name));
     for earlier in [&old_name, &new_name] {
         assert!(!opens::<TairaMigrationPlanV1>(earlier));
-        let mut message = DOMAIN.to_vec();
-        message.extend_from_slice(TAIRA_CHAIN_ID_V1.as_bytes());
-        message.extend_from_slice(earlier);
-        assert_eq!(
-            TairaMigrationPlanV1::from_signing_bytes(&message),
-            Err(MigrationError::Encoding)
-        );
     }
     assert!(!opens::<EarlierPlan>(&present));
     assert!(!opens::<EarlierPlanNewName>(&present));
 }
 
 #[test]
-fn a_statement_is_read_back_only_from_its_exact_bytes() {
-    let (plan, _) = plan();
-    let bytes = plan.signing_bytes().unwrap();
-    let read = TairaMigrationPlanV1::from_signing_bytes(&bytes).unwrap();
-    assert_eq!(read, plan);
-    assert_eq!(read.boundary(), &plan.boundary);
-    assert_eq!(read.committee(), &plan.committee);
-    assert_eq!(read.evidence(), &plan.evidence);
-    assert_eq!(read.source_commitments(), [[15; 32], [16; 32], [17; 32]]);
-    let frame = norito::encode_canonical(&plan).unwrap();
-    let mut other_domain = bytes.clone();
-    other_domain[0] ^= 1;
-    let mut other_chain = bytes.clone();
-    other_chain[DOMAIN.len()] ^= 1;
-    for bad in [
-        frame,
-        other_domain,
-        other_chain,
-        [bytes.as_slice(), &[0]].concat(),
-        bytes[..bytes.len() - 1].to_vec(),
-        DOMAIN.to_vec(),
-        Vec::new(),
-    ] {
-        assert_eq!(
-            TairaMigrationPlanV1::from_signing_bytes(&bad),
-            Err(MigrationError::Encoding)
-        );
-    }
-}
-
-#[test]
-fn taira_migration_rejects_early_source_and_archive_only_recovery() {
+fn taira_migration_rejects_a_source_before_the_foundation() {
     let origin = TairaOriginV1::authenticate(&proof(1)).unwrap();
-    let history = origin.into_history();
-    let mut advanced = history.clone();
-    let anchor = advanced.advance_with_source_anchor(&proof(2)).unwrap();
+    let mut history = origin.into_history();
+    let anchor = history.advance_with_source_anchor(&proof(2)).unwrap();
     assert_eq!(
         TairaMigrationPlanV1::prepare(&anchor, block(7), [1; 32], evidence()),
         Err(MigrationError::Source)
     );
-    assert!(
-        TairaMigrationPlanV1::prepare_handoff(
-            &history,
-            &proof(2),
-            &proof(3),
-            &proof(3),
-            evidence(),
-        )
-        .is_err()
-    );
-    assert_eq!(history.tip().0, 1);
-    assert!(
-        TairaMigrationCertificateV1::verify_handoff(
-            &[],
-            &history,
-            &proof(2),
-            &proof(3),
-            &proof(3),
-            evidence()
-        )
-        .is_err()
-    );
-    assert_eq!(history.tip().0, 1);
 }

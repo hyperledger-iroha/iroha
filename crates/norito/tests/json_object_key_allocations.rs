@@ -277,6 +277,84 @@ fn skipping_keyless_values_needs_no_heap_storage() {
 }
 
 #[test]
+fn scalar_to_value_matches_reparsing_without_allocations() {
+    use json::Value;
+    use std::{mem::discriminant, num::NonZeroU128};
+
+    fn check(input: &dyn json::JsonSerialize) {
+        let text = json::to_json(input).unwrap();
+        let expected = json::parse_value(&text).unwrap();
+        let (actual, count, bytes) = measured(|| json::to_value(input).unwrap());
+        assert_eq!((count, bytes), (0, 0), "{text}");
+        assert_eq!(actual, expected, "{text}");
+        // Number equality alone intentionally ignores integer storage width and sign.
+        if let (Value::Number(a), Value::Number(b)) = (actual, expected) {
+            assert_eq!(discriminant(&a), discriminant(&b), "{text}");
+        }
+    }
+
+    for input in [
+        &true as &dyn json::JsonSerialize,
+        &false,
+        &i8::MIN,
+        &i16::MIN,
+        &i32::MIN,
+        &i64::MIN,
+        &isize::MIN,
+        &0_i64,
+        &i64::MAX,
+        &u8::MAX,
+        &u16::MAX,
+        &u32::MAX,
+        &u64::MAX,
+        &usize::MAX,
+        &0_u128,
+        &u128::from(u64::MAX),
+        &(u128::from(u64::MAX) + 1),
+        &u128::MAX,
+        &NonZeroU128::MAX,
+        &&42_u64,
+        &&mut -42_i32,
+        &Value::Bool(false),
+        &Value::from(42_i64),
+        &Value::from(u64::MAX),
+        &Value::from(42_u128),
+        &Value::from(u128::MAX),
+    ] {
+        check(input);
+    }
+}
+
+#[test]
+fn scalar_to_value_keeps_inherited_depth_checks() {
+    let nested = norito::core::DecodeBudgetContext::new(fast_depth_limits(1))
+        .with_enclosing_depth(1, 1)
+        .unwrap();
+    norito::with_decode_limits_scope(norito::DecodeLimits::new(0, 0, 0, 0, 0), || {
+        assert_eq!(json::to_value(&true).unwrap(), json::Value::Bool(true));
+        nested.with(|| {
+            for result in [
+                json::to_value(&u128::MAX),
+                json::array([true]),
+                json::object([("key", json::Value::from(1_i64))]),
+            ] {
+                assert_eq!(
+                    result
+                        .unwrap_err()
+                        .into_core_error()
+                        .decode_resource_error(),
+                    Some(norito::core::DecodeResourceError::NestingDepthExceeded {
+                        depth: 1,
+                        limit: 0,
+                        context: "decode budget",
+                    })
+                );
+            }
+        });
+    });
+}
+
+#[test]
 fn value_writers_need_no_scratch_allocation_at_the_checked_depth_limit() {
     use json::{FastJsonWrite, MAX_JSON_VALUE_NESTING_DEPTH, Value};
 

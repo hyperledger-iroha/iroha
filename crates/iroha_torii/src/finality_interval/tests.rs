@@ -329,6 +329,72 @@ async fn interval_route_uses_real_state_and_counts_complete_outer_framing_for_bo
     }
 }
 
+/// A busy pool gives a proof read less credit, and so a smaller response bound. The same read can be
+/// served later, so its client must see the refusal that clients repeat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proof_above_the_bound_of_reduced_credit_is_refused_as_capacity() {
+    let is_capacity = |error: &Error| {
+        matches!(
+            error,
+            Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+                iroha_data_model::query::error::QueryExecutionFail::CapacityLimit
+            ))
+        )
+    };
+    let chain = chain();
+    let proofs = vec![build_proof(&chain.state().view(), 1).unwrap()];
+    let single = norito::canonical_frame_len(&proofs[0]).unwrap();
+    let interval = norito::canonical_frame_len(&proofs).unwrap();
+    // The proof itself exceeds the first bound, and only its sequence frame the second.
+    for bound in [single - 1, interval - 1] {
+        for reduced_credit in [true, false] {
+            let working = 48_000_000;
+            let (mut admission, pool, _query) = admission();
+            admission.fanout_memory = None;
+            let mut envelope = QueryFanoutMemoryEnvelope::for_bodyless_finality(working).unwrap();
+            envelope.final_body_bytes = bound;
+            admission.fanout_memory = Some(
+                QueryFanoutMemoryReservation::from_admitted_fanout(
+                    pool.try_acquire_parts([working as u64]).unwrap(),
+                    envelope,
+                    pool.generation(),
+                )
+                .unwrap(),
+            );
+            let error = prepare_for_request(
+                None,
+                Arc::clone(chain.state()),
+                Selection::Interval { from: 1, to: 1 },
+                ResponseFormat::Norito,
+                admission,
+                16 * 1024 * 1024,
+                reduced_credit,
+                deadline(),
+            )
+            .await
+            .err()
+            .expect("the response exceeds the bound of its credit");
+            // A bound that the node configures stays a final refusal.
+            assert_eq!(
+                is_capacity(&error),
+                reduced_credit,
+                "bound {bound}: {error}"
+            );
+            assert!(pool.try_acquire_parts([working as u64]).is_some());
+        }
+    }
+    let target = Error::HistoryReadExceedsBudget {
+        resource: "bytes",
+        required: 2,
+        limit: 1,
+    };
+    assert!(is_capacity(
+        &native_projection_response::reduced_credit_refusal(target)
+    ));
+    let other = native_projection_response::reduced_credit_refusal(invalid_interval());
+    assert!(matches!(other, Error::AppQueryValidation { .. }));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interval_outer_frame_refusal_has_no_partial_body_and_refunds_original_destination() {
     let chain = chain();
@@ -1053,9 +1119,119 @@ async fn single_credit_queues_behind_ladder_and_keeps_original_proof_until_last_
         norito::decode_canonical::<SumeragiFinalityProof>(&bytes).unwrap(),
         expected
     );
-    assert_eq!(pool.available_bytes(), 0);
+    assert_eq!(delivered_credit(&app), kept_response_credit(bytes.len()));
+    let last = bytes.slice(bytes.len() - 1..);
     drop(bytes);
+    assert_eq!(
+        delivered_credit(&app),
+        kept_response_credit(norito::canonical_frame_len(&expected).unwrap()),
+        "one retained byte keeps the backing of the whole response"
+    );
+    drop(last);
     assert_eq!(pool.available_bytes(), pool.capacity_bytes());
+}
+
+/// Query credit that responses in delivery hold now.
+fn delivered_credit(app: &SharedAppState) -> u64 {
+    app.query_fanout_inflight.capacity_bytes() - app.query_fanout_inflight.available_bytes()
+}
+
+/// Query credit of one finished native response: its exact buffer and the control corridor.
+fn kept_response_credit(encoded_bytes: usize) -> u64 {
+    let controls = history_producer::ProducerBudget::native_finality_metadata_bytes().unwrap();
+    u64::try_from(encoded_bytes + controls).unwrap()
+}
+
+/// Every finality read used to be refused, after 30 seconds, while anything else kept credit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finality_reads_are_served_while_other_credit_stays_in_use() {
+    let chain = chain_of(2);
+    let expected = build_proof(&chain.state().view(), 2).unwrap();
+    let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests();
+    let fixture = Arc::get_mut(&mut app).unwrap();
+    fixture.state = Arc::clone(chain.state());
+    fixture.kura = Arc::clone(chain.kura());
+    let pool = &app.query_fanout_inflight;
+    let ordinary = app.query_fanout_working_set_bytes as u64;
+    // One byte leaves room for a native owner, the other amount only for an ordinary one.
+    for in_use in [1, pool.capacity_bytes() - ordinary] {
+        let unread = pool.try_acquire_parts([in_use]).unwrap();
+        let response = single_get(&app, 2, deadline(), false).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), app.torii_proxy_max_response_bytes)
+            .await
+            .unwrap();
+        assert_eq!(
+            norito::decode_canonical::<SumeragiFinalityProof>(&bytes).unwrap(),
+            expected
+        );
+        drop(bytes);
+        drop(unread);
+        assert_eq!(pool.available_bytes(), pool.capacity_bytes());
+    }
+}
+
+/// A stranger that asks for one public proof and does not read it must not stop other reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unread_finality_response_returns_the_working_set_and_charges_only_its_bytes() {
+    async fn read(State(app): State<SharedAppState>) -> AxResponse {
+        single_get(&app, 2, deadline(), false).await
+    }
+    let chain = chain_of(2);
+    let mut app = crate::tests_runtime_handlers::mk_app_state_for_tests();
+    let fixture = Arc::get_mut(&mut app).unwrap();
+    fixture.state = Arc::clone(chain.state());
+    fixture.kura = Arc::clone(chain.kura());
+    let pool = &app.query_fanout_inflight;
+    assert_eq!(pool.capacity_bytes(), app.finality_working_set_bytes as u64);
+    let router = Router::new()
+        .route("/proof", axum::routing::get(read))
+        .layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            charge_query_delivery,
+        ))
+        .with_state(app.clone());
+    let request = axum::http::Request::builder()
+        .uri("/proof")
+        .header(limits::REMOTE_ADDR_HEADER, "192.0.2.1")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let unread = router.oneshot(request).await.unwrap();
+    assert_eq!(unread.status(), StatusCode::OK);
+
+    let proof = build_proof(&chain.state().view(), 2).unwrap();
+    let kept = kept_response_credit(norito::canonical_frame_len(&proof).unwrap());
+    assert_eq!(delivered_credit(&app), kept);
+    assert_eq!(
+        app.query_delivery_shares.held("192.0.2.1"),
+        kept,
+        "the client is charged for the credit that its response holds"
+    );
+    // Seven ordinary reads fit beside the unread proof; before, not even one did.
+    let mut others = Vec::new();
+    while let Ok(memory) = try_acquire_new_query_fanout_memory(&app) {
+        others.push(memory);
+    }
+    let ordinary = app.query_fanout_working_set_bytes as u64;
+    assert_eq!(
+        others.len() as u64,
+        (pool.capacity_bytes() - kept) / ordinary
+    );
+    assert!(!others.is_empty());
+    drop(others);
+
+    // The token in the extensions keeps the credit but admits no further read.
+    let token = unread
+        .extensions()
+        .get::<QueryFanoutMemoryReservation>()
+        .cloned()
+        .unwrap();
+    assert!(history_producer::HistoryProducerOwner::from_reservation(&token).is_err());
+    assert!(token.admitted_envelope(&app).is_err());
+    drop(token);
+    drop(unread);
+    assert_eq!(pool.available_bytes(), pool.capacity_bytes());
+    assert_eq!(app.query_delivery_shares.held("192.0.2.1"), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1170,7 +1346,11 @@ async fn single_credit_one_heavy_slot_allows_both_memory_first_and_cpu_first_rea
 
     let response = read.await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(pool.available_bytes(), 0);
+    let proof = build_proof(&chain.state().view(), 2).unwrap();
+    assert_eq!(
+        delivered_credit(&app),
+        kept_response_credit(norito::canonical_frame_len(&proof).unwrap())
+    );
     drop(response);
     assert_eq!(pool.available_bytes(), pool.capacity_bytes());
     assert_eq!(app.query_heavy_inflight.available_permits(), 1);
@@ -1355,16 +1535,17 @@ async fn foreground_reader_retains_exact_proof_before_warmer_and_owns_egress() {
     assert_eq!(response.status(), StatusCode::OK);
     assert!(warmer.await);
     assert_eq!(state.finality_ladder_floor(3), 2);
-    assert_eq!(pool.available_bytes(), 0);
+    let expected = build_proof(&state.view(), 2).unwrap();
+    let kept = kept_response_credit(norito::canonical_frame_len(&expected).unwrap());
+    assert_eq!(delivered_credit(&app), kept);
     let bytes = axum::body::to_bytes(response.into_body(), app.torii_proxy_max_response_bytes)
         .await
         .unwrap();
-    let expected = build_proof(&state.view(), 2).unwrap();
     assert_eq!(
         norito::decode_canonical::<SumeragiFinalityProof>(&bytes).unwrap(),
         expected
     );
-    assert_eq!(pool.available_bytes(), 0);
+    assert_eq!(delivered_credit(&app), kept);
     drop(bytes);
     assert_eq!(pool.available_bytes(), pool.capacity_bytes());
     // A waiter registered after completion must consult retained progress too.

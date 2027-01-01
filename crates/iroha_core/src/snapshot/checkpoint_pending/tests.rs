@@ -114,7 +114,6 @@ fn visible_before_promotion_restores_from_pending_after_rolling_generation_loss(
         restarted.signing_key.public_key(),
         state.chain_id_ref(),
         *state.network_id_ref(),
-        None,
     )
     .unwrap()
     .unwrap();

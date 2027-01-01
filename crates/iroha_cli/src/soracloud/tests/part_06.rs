@@ -33,7 +33,6 @@ fn app_deploy_uses_app_level_infra_endpoint_when_available() {
         receipt_out: None,
         inrou_host_receipts: Vec::new(),
         torii_url: Some(server.base_url.clone()),
-        api_token: None,
         api_token_file: None,
         timeout_secs: 5,
     }
@@ -122,7 +121,6 @@ fn app_deploy_split_app_cid_only_skips_reserved_static_site_config() {
         receipt_out: None,
         inrou_host_receipts: Vec::new(),
         torii_url: Some(server.base_url.clone()),
-        api_token: None,
         api_token_file: None,
         timeout_secs: 5,
     }
@@ -302,7 +300,6 @@ fn app_upgrade_split_app_cid_only_keeps_route_projection() {
         receipt_out: None,
         inrou_host_receipts: Vec::new(),
         torii_url: Some(server.base_url.clone()),
-        api_token: None,
         api_token_file: None,
         timeout_secs: 5,
     }

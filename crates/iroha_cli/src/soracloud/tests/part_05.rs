@@ -18,7 +18,6 @@ fn inrou_upgrade_budget_fails_before_qualification_or_publication() {
         receipt_out: None,
         inrou_host_receipts: Vec::new(),
         torii_url: None,
-        api_token: None,
         api_token_file: None,
         timeout_secs: 5,
     }
@@ -65,7 +64,6 @@ fn upgrade_returns_manifest_backed_service_projection() {
         receipt_out: None,
         inrou_host_receipts: Vec::new(),
         torii_url: Some(server.base_url.clone()),
-        api_token: None,
         api_token_file: None,
         timeout_secs: 5,
     }
@@ -1522,6 +1520,7 @@ fn app_doctor_rejects_any_hosted_live_route_outside_api_v1() {
 }
 #[test]
 fn app_release_dry_run_reports_build_and_deploy_plan() {
+    let token = token_file("token");
     let (dir, _) = split_app_fixture("split_app_release_dry_run");
     let key_pair = soracloud_fixture_key_pair(0x40);
     let authority = AccountId::new(key_pair.public_key().clone());
@@ -1530,12 +1529,11 @@ fn app_release_dry_run_reports_build_and_deploy_plan() {
             manifest: dir.join("app_manifest.json"),
             sorafs_retention_epoch: test_sorafs_retention_epoch(),
             torii_url: Some("http://127.0.0.1:8080".to_owned()),
-            api_token: Some("token".to_owned()),
+            api_token_file: Some(token.path.clone()),
             timeout_secs: 41,
             inrou_preseed_receipt: None,
             receipt_out: None,
             inrou_host_receipts: Vec::new(),
-            api_token_file: None,
         },
         dry_run: true,
     }
@@ -1604,12 +1602,11 @@ fn exercise_split_app_readiness(ready: bool) {
             manifest: dir.join("app_manifest.json"),
             sorafs_retention_epoch: test_sorafs_retention_epoch(),
             torii_url: Some(server.base_url.clone()),
-            api_token: None,
+            api_token_file: None,
             timeout_secs: 5,
             inrou_preseed_receipt: Some(inrou_preseed_receipt),
             receipt_out: Some(receipt.clone()),
             inrou_host_receipts: Vec::new(),
-            api_token_file: None,
         },
         dry_run: false,
     }
@@ -1758,12 +1755,11 @@ fn app_release_rejects_prepublished_inrou_guest_image_artifacts() {
             manifest: dir.join("app_manifest.json"),
             sorafs_retention_epoch: test_sorafs_retention_epoch(),
             torii_url: Some(server.base_url.clone()),
-            api_token: None,
+            api_token_file: None,
             timeout_secs: 5,
             inrou_preseed_receipt: None,
             receipt_out: None,
             inrou_host_receipts: Vec::new(),
-            api_token_file: None,
         },
         dry_run: false,
     }
@@ -1801,7 +1797,6 @@ fn app_manifest_fields_that_the_ledger_refuses_stop_the_release_offline() {
             receipt_out: None,
             inrou_host_receipts: Vec::new(),
             torii_url: Some(server.base_url.clone()),
-            api_token: None,
             api_token_file: None,
             timeout_secs: 5,
         }
@@ -2584,7 +2579,6 @@ fn app_status_filters_control_plane_status_to_split_app_services() {
     let output = AppStatusArgs {
         manifest: dir.join("app_manifest.json"),
         torii_url: Some(server.base_url.clone()),
-        api_token: None,
         api_token_file: None,
         timeout_secs: 5,
     }
@@ -2734,7 +2728,6 @@ fn app_status_keeps_missing_manifest_services_visible() {
     let output = AppStatusArgs {
         manifest: dir.join("app_manifest.json"),
         torii_url: Some(server.base_url.clone()),
-        api_token: None,
         api_token_file: None,
         timeout_secs: 5,
     }
@@ -2802,7 +2795,6 @@ fn app_status_projects_single_api_frontend_root_binding_url() {
     let output = AppStatusArgs {
         manifest: dir.join("app_manifest.json"),
         torii_url: Some(server.base_url.clone()),
-        api_token: None,
         api_token_file: None,
         timeout_secs: 5,
     }
@@ -2889,12 +2881,11 @@ fn an_app_release_that_status_cannot_confirm_names_its_transaction() {
             manifest: dir.join("app_manifest.json"),
             sorafs_retention_epoch: test_sorafs_retention_epoch(),
             torii_url: Some(server.base_url.clone()),
-            api_token: None,
+            api_token_file: None,
             timeout_secs: 5,
             inrou_preseed_receipt: None,
             receipt_out: None,
             inrou_host_receipts: Vec::new(),
-            api_token_file: None,
         },
         dry_run: false,
     }
@@ -2948,7 +2939,6 @@ fn app_deploy_single_api_root_binding_injects_reserved_static_site_config() {
         receipt_out: None,
         inrou_host_receipts: Vec::new(),
         torii_url: Some(server.base_url.clone()),
-        api_token: None,
         api_token_file: None,
         timeout_secs: 5,
     }
@@ -3080,7 +3070,6 @@ fn app_deploy_rejects_app_service_name_mismatch_before_network_mutation() {
         receipt_out: None,
         inrou_host_receipts: Vec::new(),
         torii_url: Some(server.base_url.clone()),
-        api_token: None,
         api_token_file: None,
         timeout_secs: 5,
     }

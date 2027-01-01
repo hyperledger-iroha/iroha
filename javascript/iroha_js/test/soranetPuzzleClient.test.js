@@ -81,6 +81,7 @@ test("getPuzzleConfig normalises fields", async () => {
   assert.equal(captured.url, `${BASE_URL}/v1/puzzle/config`);
   assert.equal(captured.init.body, undefined);
   assert.equal(captured.init.headers["Content-Type"], undefined);
+  assert.equal(captured.init.redirect, "error");
 });
 
 test("getPuzzleConfig rejects a missing mandatory puzzle", async () => {

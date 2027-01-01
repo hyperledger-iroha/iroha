@@ -1662,10 +1662,14 @@ impl TransactionGossiper {
         message: &RetainedGossip<Arc<TransactionGossip>>,
     ) -> Result<(), ExecutionDeferred> {
         let mut large_frames = Vec::new();
-        let result = self.admit_transaction_gossip(message.payload(), &mut large_frames);
         // The immediate sender supplied these bytes, even when it forwarded another
         // peer's message. Only remember a full frame the local queue actually retains.
         let peer = message.authenticated_via();
+        let result = self.admit_transaction_gossip(
+            message.payload(),
+            Some(message.origin()),
+            &mut large_frames,
+        );
         for (frame, bytes) in large_frames {
             if let Some(hash) = self.queue.resident_hash_for_frame(&frame) {
                 let key = PeerRecentSendKey::new(hash);
@@ -1684,7 +1688,7 @@ impl TransactionGossiper {
     /// One completed admission attempt using a synthetic payload.
     #[cfg(test)]
     fn handle_transaction_gossip(&self, gossip: Arc<TransactionGossip>) {
-        self.admit_transaction_gossip(&gossip, &mut Vec::new())
+        self.admit_transaction_gossip(&gossip, None, &mut Vec::new())
             .expect("fixture gossip attempt must complete");
     }
     fn reject_oversized_incoming_batch(
@@ -1747,13 +1751,17 @@ impl TransactionGossiper {
     ///
     /// Each admission defers that republish to this batch boundary; nothing admission
     /// decides reads the gauges. A deferred batch still republishes for the inputs it admitted.
+    /// The queue's limits for each source count the batch against `origin`, the authenticated peer
+    /// that produced it. A relay hub does not answer for the peers whose messages it forwards.
     fn admit_transaction_gossip(
         &self,
         gossip: &TransactionGossip,
+        origin: Option<&PeerId>,
         large_frames: &mut Vec<(Hash, usize)>,
     ) -> Result<(), ExecutionDeferred> {
         let mut enqueued = 0_usize;
-        let admitted = self.admit_transaction_gossip_entries(gossip, &mut enqueued, large_frames);
+        let admitted =
+            self.admit_transaction_gossip_entries(gossip, origin, &mut enqueued, large_frames);
         if enqueued > 0 {
             self.queue.publish_teu_backlog_with_state(&self.state);
         }
@@ -1764,6 +1772,7 @@ impl TransactionGossiper {
     fn admit_transaction_gossip_entries(
         &self,
         gossip: &TransactionGossip,
+        origin: Option<&PeerId>,
         enqueued: &mut usize,
         large_frames: &mut Vec<(Hash, usize)>,
     ) -> Result<(), ExecutionDeferred> {
@@ -2333,7 +2342,7 @@ impl TransactionGossiper {
             let outcomes = if chunk.is_empty() {
                 Vec::new()
             } else {
-                self.admit_gossip_chunk(state, chunk)
+                self.admit_gossip_chunk(state, chunk, origin)
             };
             for (input, admission) in outcomes {
                 let AcceptedGossipInput {
@@ -2488,6 +2497,18 @@ impl TransactionGossiper {
                                     tx = %tx.hash_as_entrypoint(),
                                     "queue rejected gossiped transaction due to backpressure"
                                 );
+                            } else if matches!(
+                                &err,
+                                crate::queue::Error::SccpForgeryIngress(refusal)
+                                    if refusal.is_throttled()
+                            ) {
+                                // Expected under a flood, which must not fill the log too. The
+                                // queue remembers nothing, so a later delivery is a full retry.
+                                iroha_logger::debug!(
+                                    ?err,
+                                    tx = %tx.hash_as_entrypoint(),
+                                    "Not verifying gossiped SCCP evidence at this rate"
+                                );
                             } else {
                                 iroha_logger::error!(
                                     ?err,
@@ -2514,6 +2535,7 @@ impl TransactionGossiper {
         &self,
         state: &State,
         chunk: Vec<(AcceptedTransaction<'static>, AcceptedGossipInput<'a>)>,
+        origin: Option<&PeerId>,
     ) -> Vec<(AcceptedGossipInput<'a>, GossipAdmission)> {
         fn deferred(admission: &GossipAdmission) -> bool {
             matches!(
@@ -2533,6 +2555,9 @@ impl TransactionGossiper {
         let shared =
             self.queue
                 .with_unpublished_ingress_admission(state, operations, |admission| {
+                    if let Some(origin) = origin {
+                        admission.attribute_gossip_to(origin);
+                    }
                     for (tx, input) in pending.by_ref() {
                         let outcome =
                             admission.admit_gossip(tx, input.advertised_plan, Some(&input.frame));
@@ -2545,9 +2570,9 @@ impl TransactionGossiper {
                 });
         if shared.is_err() && !stopped {
             for (tx, input) in pending {
-                let outcome = self
-                    .queue
-                    .admit_gossip_with_state(tx, state, input.advertised_plan);
+                let outcome =
+                    self.queue
+                        .admit_gossip_with_state(tx, state, input.advertised_plan, origin);
                 let stop = deferred(&outcome);
                 outcomes.push((input, outcome));
                 if stop {
@@ -5933,7 +5958,7 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             // Model a relay that preserved the payload's semantic origin.
             envelope.peer = origin.clone();
             let (_, _, _, _, guard) = envelope.into_parts();
-            RetainedGossip::new(message, guard)
+            RetainedGossip::new(message, guard).produced_by(origin.id().clone())
         };
 
         let (large, _) = build_transaction(&"l".repeat(300 * 1024));
@@ -5945,6 +5970,7 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
         let frame_len = message.payload().txs[0].encoded.len();
         assert!(frame_len > GOSSIP_RESEND_PACING_QUANTUM_BYTES);
         assert_eq!(message.authenticated_via(), via.id());
+        assert_eq!(message.origin(), origin.id());
 
         gossiper.handle_retained_gossip(&message).unwrap();
         assert_eq!(gossiper.queue.queued_len(), 2);

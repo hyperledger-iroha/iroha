@@ -34,7 +34,6 @@ public final class MusubiToriiClientV1: @unchecked Sendable {
 
     private static let requestMaximumBytes = 64 * 1024
     private static let errorResponseMaximumBytes = 4 * 1024
-    private static let responseInitialCapacity = 64 * 1024
     // Exact-release JSON repeats the bounded dependency vector in both registry projections.
     static let responseMaximumBytes = 32 * 1024 * 1024
 
@@ -382,28 +381,21 @@ public final class MusubiToriiClientV1: @unchecked Sendable {
             throw error
         }
 
-        var data = Data()
-        data.reserveCapacity(
-            min(
-                declaredLength ?? Self.responseInitialCapacity,
-                Self.responseInitialCapacity,
-                maximumBytes
-            )
-        )
+        var collector = BoundedByteCollector(maximumBytes: maximumBytes, declaredBytes: declaredLength)
         do {
             for try await byte in bytes {
-                guard data.count < maximumBytes else {
+                guard collector.append(byte) else {
                     cancel()
                     throw ToriiClientError.invalidPayload(
                         "Musubi response exceeds the \(maximumBytes)-byte client limit."
                     )
                 }
-                data.append(byte)
             }
         } catch {
             cancel()
             throw error
         }
+        let data = collector.finish()
 
         let contentEncoding = response.value(forHTTPHeaderField: "Content-Encoding")?
             .trimmingCharacters(in: .whitespacesAndNewlines)

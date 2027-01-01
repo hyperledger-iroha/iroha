@@ -57,15 +57,18 @@ async fn validator_committee_status_serves_exact_finality_and_closed_queries() {
         .await
         .unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::OK);
-        assert_eq!(
-            bytes_before - app.query_fanout_inflight.available_bytes(),
-            u64::try_from(app.finality_working_set_bytes).unwrap(),
-            "the response retains the complete configured finality reservation"
-        );
+        let kept = bytes_before - app.query_fanout_inflight.available_bytes();
         let body = http_body_util::BodyExt::collect(response.into_body())
             .await
             .unwrap()
             .to_bytes();
+        let controls =
+            crate::history_producer::ProducerBudget::native_finality_metadata_bytes().unwrap();
+        assert_eq!(
+            kept,
+            u64::try_from(body.len() + controls).unwrap(),
+            "the unread response retains the credit of its bytes and controls only"
+        );
         assert!(
             app.query_fanout_inflight.available_permits() < available,
             "collected bytes still retain the original response memory"
@@ -106,6 +109,49 @@ async fn validator_committee_status_serves_exact_finality_and_closed_queries() {
                 .is_err()
         );
     }
+}
+
+/// One unread status used to keep the whole pool, so that every other read was refused.
+#[tokio::test]
+async fn unread_validator_committee_status_leaves_the_pool_to_other_reads() {
+    use crate::validator_committee::{CommitteeStatusQuery, handler_validator_committee_status};
+    let (app, _) = native_committee_status_app(2);
+    let pool = &app.query_fanout_inflight;
+    let read = || {
+        handler_validator_committee_status(
+            State(app.clone()),
+            crate::NoritoQuery(CommitteeStatusQuery { target_epoch: None }),
+            axum::http::HeaderMap::from_iter([(
+                axum::http::header::ACCEPT,
+                "application/x-norito".parse().unwrap(),
+            )]),
+            axum::extract::ConnectInfo("127.0.0.1:12345".parse().unwrap()),
+        )
+    };
+    let unread = read().await.unwrap();
+    assert_eq!(unread.status(), axum::http::StatusCode::OK);
+    let kept = pool.capacity_bytes() - pool.available_bytes();
+    let token = unread
+        .extensions()
+        .get::<QueryFanoutMemoryReservation>()
+        .cloned()
+        .unwrap();
+    assert!(token.charge_reader(&app, "192.0.2.1"));
+    assert_eq!(
+        app.query_delivery_shares.held("192.0.2.1"),
+        kept,
+        "the client is charged for the credit that its response holds"
+    );
+    assert!(
+        token.admitted_envelope(&app).is_err(),
+        "the credit of a finished response admits no further read"
+    );
+    // The next status read works with the rest of the pool.
+    let next = read().await.unwrap();
+    assert_eq!(next.status(), axum::http::StatusCode::OK);
+    drop((next, token, unread));
+    assert_eq!(pool.available_bytes(), pool.capacity_bytes());
+    assert_eq!(app.query_delivery_shares.held("192.0.2.1"), 0);
 }
 
 #[tokio::test]

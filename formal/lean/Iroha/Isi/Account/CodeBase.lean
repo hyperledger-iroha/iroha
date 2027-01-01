@@ -206,8 +206,7 @@ theorem profile_of_selects {s : State} {b : Bytes} {p : Profile} (distinct : s.r
   simp [profile, named, found, Option.filter, selected]
 
 /-- The common header binds the selected host policy. Only a ZK trace declares a
-positive bound. Upgrades authenticate both current-format artifacts. A retained
-predecessor with an exact retired stamp is recognized only for replacement. -/
+positive bound. Upgrades authenticate both artifacts. -/
 def State.admit (s : State) (p : Profile) (b : Bytes) : Option Verified := do
   guard (s.verify.advertisedHash b == some (s.runtime.abiHash p))
   let v ← s.verify.artifact p s.budget b

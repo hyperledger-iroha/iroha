@@ -565,7 +565,7 @@ impl<'w, W: WorldReadOnly> CommittedProgress<'w, W> {
         &mut self,
         certified: &crate::sumeragi::certified_chain::CertifiedBlock,
     ) -> Result<(), Attempt<String>> {
-        self.observe_commitment(&certified.block().header(), certified.commitment(), None)
+        self.observe_commitment(&certified.block().header(), certified.commitment())
     }
 
     /// Check the same historical progress from a body-independent, genesis-rooted
@@ -577,7 +577,6 @@ impl<'w, W: WorldReadOnly> CommittedProgress<'w, W> {
         self.observe_commitment(
             certified.header(),
             certified.certified_result().commitment(),
-            None,
         )
     }
 
@@ -585,59 +584,13 @@ impl<'w, W: WorldReadOnly> CommittedProgress<'w, W> {
         &mut self,
         block: &super::native_execution_tip::TairaCertifiedBlock<'_>,
     ) -> Result<(), Attempt<String>> {
-        self.observe_commitment(block.header(), block.commitment(), None)
-    }
-
-    /// Start the certified walk at the one approved predecessor decision. Do not apply
-    /// Taira's exception for ended registrations. The ordinary checks still account for
-    /// every retained pulse, preparation, successor configuration and staking obligation.
-    pub(in crate::state) fn observe_adoption(
-        &mut self,
-        approval: &iroha_data_model::runtime::adoption::certificate::VerifiedAdoption,
-    ) -> Result<(), Attempt<String>> {
-        use crate::sumeragi::schedule::{ConsensusSchedule, ScheduledConfig, ScheduledSlot};
-        let height = approval.record().height;
-        let commitment = approval.certified_result().commitment();
-        let outcome = &commitment.schedule;
-        if self.next != 1
-            || self.graph.is_some()
-            || self.predecessor != 0
-            || approval.record().network != self.network
-            || height > self.height
-        {
-            return Err("adoption does not start this committee cut".into());
-        }
-        // H's result fixes the incumbent epoch and both successor slots. Only the
-        // already-spent H parameters come from the imported publication, whose complete
-        // keyed root must still match the certificate. Advancing drops this slot.
-        let params = if self.height == height {
-            self.world
-                .consensus_schedule()
-                .ready(height)
-                .map_err(|error| error.to_string())?
-                .params
-        } else {
-            *outcome.next.params()
-        };
-        let initial = ConsensusSchedule::from_owned_entries(vec![
-            ScheduledSlot::Ready(ScheduledConfig {
-                height,
-                epoch: outcome.current.clone(),
-                params,
-            }),
-            outcome.next.clone(),
-            outcome.after_next.clone(),
-        ])
-        .map_err(|error| error.to_string())?;
-        self.next = height;
-        self.observe_commitment(approval.checkpoint_header(), commitment, Some(initial))
+        self.observe_commitment(block.header(), block.commitment())
     }
 
     fn observe_commitment(
         &mut self,
         header: &iroha_data_model::block::BlockHeader,
         commitment: &iroha_data_model::sumeragi_finality::ExecutionResultCommitment,
-        adoption: Option<crate::sumeragi::schedule::ConsensusSchedule>,
     ) -> Result<(), Attempt<String>> {
         let block_height = header.height().get();
         use iroha_data_model::parameter::system::ConsensusMode;
@@ -672,25 +625,15 @@ impl<'w, W: WorldReadOnly> CommittedProgress<'w, W> {
         }
         let schedule = &commitment.schedule;
         let current = &schedule.current;
-        // A test can name the committee that it signed A with. No release contains this.
-        #[cfg(any(test, feature = "iroha-core-tests"))]
-        {
-            use iroha_data_model::sumeragi_finality::taira_history::TairaHistoryV1;
-            let held = self.graph.take();
-            self.graph =
-                held.map(|held| TairaHistoryV1::test_window_before_archived(held, commitment));
-        }
-        self.graph = Some(if let Some(initial) = adoption {
-            initial
-        } else {
+        self.graph = Some(
             self.graph
                 .take()
                 .map_or_else(
                     || crate::sumeragi::schedule::ConsensusSchedule::from_genesis_outcome(schedule),
                     |previous| previous.advanced(schedule),
                 )
-                .map_err(|error| error.to_string())?
-        });
+                .map_err(|error| error.to_string())?,
+        );
         if current.mode == ConsensusMode::Npos {
             add_obligations(
                 &mut self.historical_obligations,
@@ -919,31 +862,11 @@ pub fn current_authority(
     state: &impl StateReadOnly,
 ) -> Result<(ValidatorGenerationV1, ValidatorEpochAuthorizationV1), Attempt<String>> {
     let height = u64::try_from(state.height()).map_err(|_| "committed height overflows")?;
-    enum Incumbent<'a> {
+    enum Incumbent {
         Native(crate::sumeragi::certified_chain::CommittedBlock),
         Portable(iroha_data_model::sumeragi_finality::VerifiedPortableCheckpointV1),
-        Adopted(&'a iroha_data_model::runtime::adoption::certificate::VerifiedAdoption),
     }
-    let source = if let Some(approval) = state
-        .kura()
-        .verified_adoption()
-        .filter(|approval| approval.record().height == height)
-    {
-        if approval.record().network != *state.network_id()
-            || approval.facts().chain_id != *state.chain_id()
-            || state.latest_block_hash() != Some(approval.checkpoint_header().hash())
-            || state.native_execution_tip().is_none_or(|tip| {
-                tip.height() != height
-                    || tip.iroha_hash() != approval.checkpoint_header().hash()
-                    || tip.core_hash() != approval.core_hash()
-                    || tip.result() != approval.result()
-                    || tip.root_scope() != approval.facts().root_scope
-            })
-        {
-            return Err("applied State differs from the approved committee cut".into());
-        }
-        Incumbent::Adopted(approval)
-    } else if state.kura().checkpoint_prefix_height() == Some(height) {
+    let source = if state.kura().checkpoint_prefix_height() == Some(height) {
         let sealed = crate::sumeragi::certified_chain::portable_checkpoint_for_state(state)
             .map_err(|error| error.map_rejection(|error| error.to_string()))?
             .ok_or("installed portable checkpoint disappeared")?;
@@ -963,7 +886,6 @@ pub fn current_authority(
         Incumbent::Portable(sealed) => {
             &sealed.checkpoint().certified_result().commitment().schedule
         }
-        Incumbent::Adopted(approval) => &approval.certified_result().commitment().schedule,
     };
     outcome.validate().map_err(|error| error.to_string())?;
     let context = outcome

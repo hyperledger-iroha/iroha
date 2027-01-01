@@ -110,7 +110,7 @@ def norito_response(body, status):
 
 def client_for(response):
     session = RecordingSession(response)
-    return ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753), session
+    return ToriiClient("https://torii.example", session=session, max_retries=0, chain_discriminant=753), session
 
 
 def assert_typed(error, error_type, status, code, message):

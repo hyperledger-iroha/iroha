@@ -1,5 +1,10 @@
 //! Live contract-event delivery over real certified blocks.
-use super::{super::account_history_sse::tests::read_events, *};
+use super::{
+    super::account_history_sse::tests::{
+        assert_ends_with_the_revocation, read_events, revocable_reader,
+    },
+    *,
+};
 use http_body_util::BodyExt as _;
 use iroha_core::{
     state::World,
@@ -144,6 +149,95 @@ async fn subscribers_share_one_read_and_a_late_one_does_not_displace_the_tip() {
         Some((height, known, events)) if (*height, *known) == (newer, hash) && Arc::ptr_eq(events, &first)
     ));
     assert!(live.at(&app, newer + 1).await.is_err(), "not committed");
+}
+
+/// Poll `body` until its stream has the shared read of a block, which it has to wait for.
+async fn poll_until_reading(app: &SharedAppState, body: &mut axum::body::Body) {
+    let poll = async {
+        while app.live_contract_events.0.try_lock().is_ok() {
+            if let Ok(frame) = tokio::time::timeout(Duration::from_millis(5), body.frame()).await {
+                let data = frame
+                    .expect("the stream is still open")
+                    .expect("frame")
+                    .into_data()
+                    .expect("data frame");
+                assert!(data.starts_with(b":"), "only heartbeats: {data:?}");
+            }
+        }
+    };
+    tokio::time::timeout(crate::test_utils::HANG_LIMIT, poll)
+        .await
+        .expect("the stream reads the block");
+}
+
+/// The fixture on a node whose query memory is taken, and the permit that keeps it taken.
+fn busy_fixture() -> (
+    SharedAppState,
+    CertifiedTestChain,
+    tokio::sync::OwnedSemaphorePermit,
+) {
+    let (mut app, chain) = fixture();
+    Arc::get_mut(&mut app)
+        .expect("unshared app")
+        .query_queue_timeout = Duration::ZERO;
+    let pool = &app.query_fanout_inflight;
+    let busy = pool
+        .try_acquire_parts([pool.capacity_bytes()])
+        .expect("free pool");
+    (app, chain, busy)
+}
+
+/// A read that got no memory within one queue wait used to end its stream. A client that takes no
+/// data stops the polling of its body, which used to keep the shared read from all others.
+#[tokio::test]
+async fn a_busy_node_delays_the_events_and_a_client_that_takes_no_data_delays_nobody() {
+    let (app, mut chain, busy) = busy_fixture();
+    let mut stalled = open(&app, None, 64);
+    let mut live = open(&app, None, 64);
+    commit_block(&mut chain);
+    poll_until_reading(&app, &mut stalled).await;
+    // Nobody polls the first body from here on.
+    tokio::time::sleep(STREAM_READ_RETRY * 3).await;
+    drop(busy);
+    let next = commit_block(&mut chain);
+    tokio::time::timeout(
+        crate::test_utils::HANG_LIMIT,
+        publish(&app, next, vec![event("Paid", READABLE)]),
+    )
+    .await
+    .expect("the shared read ends without its client");
+    for stream in [&mut live, &mut stalled] {
+        assert_eq!(
+            read_events(stream, 1).await,
+            [("contract_event".to_owned(), event("Paid", READABLE).json)]
+        );
+    }
+}
+
+/// The wait for memory must not outlive the authorization of the reader.
+#[tokio::test]
+async fn a_contract_event_stream_ends_when_its_grant_is_revoked_while_the_read_waits() {
+    let (app, mut chain, _busy) = busy_fixture();
+    let (context, revoke) = revocable_reader(0xDC);
+    let mut body = contract_events_stream(
+        Arc::clone(&app),
+        context,
+        contract_event_query_from_sse_params(&ContractEventsSseParams::default()),
+        64,
+    )
+    .into_response()
+    .into_body();
+    commit_block(&mut chain);
+    poll_until_reading(&app, &mut body).await;
+    revoke();
+    assert_ends_with_the_revocation(body).await;
+    let guard = tokio::time::timeout(
+        crate::test_utils::HANG_LIMIT,
+        app.live_contract_events.0.lock(),
+    )
+    .await
+    .expect("an ended stream leaves the shared read");
+    drop(guard);
 }
 
 #[tokio::test]

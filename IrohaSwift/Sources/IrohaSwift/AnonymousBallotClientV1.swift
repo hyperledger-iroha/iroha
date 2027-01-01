@@ -140,15 +140,14 @@ public final class AnonymousBallotClientV1: Sendable {
                   frame != nil || http.value(forHTTPHeaderField: "Content-Type")?.lowercased() == Self.media
             else { throw AnonymousBallotErrorV1.invalidResponse }
         }
-        var data = Data()
-        let bound = expected ?? maximum
-        if let expected { data.reserveCapacity(expected) }
+        let data: Data
         do {
+            var collector = BoundedByteCollector(maximumBytes: expected ?? maximum, declaredBytes: expected)
             for try await byte in bytes {
-                guard data.count < bound else { throw AnonymousBallotErrorV1.invalidResponse }
-                data.append(byte)
+                guard collector.append(byte) else { throw AnonymousBallotErrorV1.invalidResponse }
             }
             try Task.checkCancellation()
+            data = collector.finish()
             if let expected, data.count != expected { throw AnonymousBallotErrorV1.invalidResponse }
         } catch {
             try Task.checkCancellation()

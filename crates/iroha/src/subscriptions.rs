@@ -1,7 +1,9 @@
-//! Public subscription reads and account-bound unsigned draft preparation.
+//! Public and account-signed subscription reads, and account-bound unsigned draft preparation.
 //!
 //! Read one subscription with [`crate::client::Client::subscriptions`]; list plans and
 //! subscriptions through [`crate::collections::Collection`] and [`crate::collections::ListQuery`].
+//! Reads of a [`crate::client::Client`] are unsigned and see public data spaces only; the same reads
+//! of a [`crate::client::AccountClient`] are signed and add the data spaces the account may read.
 //! Prepare drafts with [`crate::client::AccountClient::subscriptions`]. Preparing a draft never
 //! submits a transaction. Signing and submission are explicit account operations.
 //! Submit every instruction of an owner action in order in one transaction.

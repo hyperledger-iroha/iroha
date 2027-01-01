@@ -366,7 +366,7 @@ pub fn copy_store_with_history(
     config: &KuraConfig,
     lane_config: &LaneConfig,
     configured_lane_catalog: &iroha_data_model::nexus::LaneCatalog,
-    history: Option<crate::kura::PredecessorHistory>,
+    history: Option<crate::kura::TairaArchiveV1>,
     progress: &mut dyn FnMut(u64),
 ) -> Result<Arc<Kura>, ReplayCheckError> {
     let directory = tempfile::Builder::new()
@@ -558,8 +558,7 @@ pub struct ReplayCheckInputs {
 /// # Errors
 /// See [`ReplayCheckError`]; in particular a State below the configured upgrade checkpoint is
 /// refused before anything executes. A nonempty State must carry a fresh snapshot claim
-/// authenticated by the certified successor or the independently approved exact import.
-/// A previous replay's published State is refused.
+/// with a certified successor in the copy. A previous replay's published State is refused.
 pub fn check_replay(
     inputs: ReplayCheckInputs,
     progress: &mut dyn FnMut(u64, u64),
@@ -659,11 +658,7 @@ fn check_replay_inner(
         ReplayCheckStart::Snapshot(restored)
     };
     let stored = as_height(kura.blocks_count());
-    let exact_import = restored == stored
-        && kura
-            .verified_adoption()
-            .is_some_and(|approval| approval.record().height == restored);
-    if restored != 0 && restored >= stored && !exact_import {
+    if restored != 0 && restored >= stored {
         return Err(ReplayCheckError::Destination(
             "a snapshot start requires a successor in the copied store",
         ));

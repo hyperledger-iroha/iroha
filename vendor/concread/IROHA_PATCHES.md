@@ -208,13 +208,13 @@ belongs to Untracked mode. The original funded writer and all checkpoint lifetim
 must remain inside the original refund-deferral scope.
 
 Detached map owners expose borrowed ordered iteration directly from their retained
-cursor. The full-tree iterator tracks its remaining length through both forward
-and reverse consumption and implements `ExactSizeIterator`; its old size hint
-incorrectly kept the original length after consumption. Range iteration retains
-its separate conservative upper-bound contract. Full scans use `RangeFull` so
-the compiler can remove endpoint searches and owned key bounds for each storage
-type. These operations support native Storage undo ownership without cloning a
-separate standard-map read image.
+cursor. The full-tree `Iter` implements `ExactSizeIterator` and tracks the cursor's
+remaining entry count through both forward and reverse consumption. Once constructed,
+`Iter`, `KeyIter` and `ValueIter` answer `count()` in constant time from that same
+counter. Range iteration retains its separate conservative upper-bound contract.
+Full scans use `RangeFull` so the compiler can remove endpoint searches and owned
+key bounds for each storage type. These operations support native Storage undo
+ownership without cloning a separate standard-map read image.
 
 ### Closed prepaid current/undo insertion
 

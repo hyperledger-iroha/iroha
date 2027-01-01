@@ -57,7 +57,7 @@ pub(crate) mod signing;
 pub use signing::BlsSigningError;
 pub(crate) mod uncached;
 pub use ethereum::{
-    ETHEREUM_BLS_POP_DST, ethereum_bls_pop_fast_aggregate_verify,
+    ETHEREUM_BLS_POP_DST, EthereumBlsCommitteeKeys, ethereum_bls_pop_fast_aggregate_verify,
     ethereum_bls_pop_validate_public_key,
 };
 /// This version is the "normal" BLS signature scheme with the public key group in G1 and signature

@@ -610,6 +610,8 @@ pub mod json {
     mod exact_string;
     mod key_codec;
     mod key_hash;
+    #[cfg(test)]
+    mod value_count_tests;
     mod value_depth;
     #[cfg(test)]
     mod value_depth_tests;
@@ -1485,6 +1487,13 @@ pub mod json {
     }
     /// Convert `value` into a native JSON `Value` using `JsonSerialize`.
     pub fn to_value<T: JsonSerialize + ?Sized>(value: &T) -> Result<Value, Error> {
+        // Even a scalar parse checks inherited depth and reserves zero bytes
+        // against every active decode budget. Keep those checks in the parser.
+        if let Some(bounded::Scalar(scalar)) = value.__norito_json_scalar()
+            && !crate::core::decode_limits_active()
+        {
+            return Ok(scalar);
+        }
         let json = to_json(value)?;
         parse_value(&json)
     }
@@ -1561,41 +1570,105 @@ pub mod json {
     struct ContainerCounts {
         slots: [usize; preflight::COUNT_SLOTS],
         unread: std::ops::Range<usize>,
+        // Used only by a document with more containers than the window.
+        rescanned: Option<RescannedSubtrees>,
     }
 
     impl ContainerCounts {
-        fn next_entries(&mut self, p: &Parser<'_>) -> Result<usize, Error> {
-            if self.unread.is_empty() {
-                let recorded = structure::validated_container_counts(&p.s[p.i..], &mut self.slots)
-                    .ok_or_else(|| p.err_unexpected_char())?;
-                self.unread = 0..recorded;
-            }
-            let slot = self.unread.next().ok_or_else(|| p.err_unexpected_char())?;
-            let entries = self.slots[slot];
+        fn next_entries(&mut self, p: &Parser<'_>, depth: usize) -> Result<usize, Error> {
+            let entries = match self.unread.next() {
+                Some(slot) => self.slots[slot],
+                None => self.entries_beyond_window(p, depth)?,
+            };
             charge_json_entries(entries)?;
             Ok(entries)
+        }
+
+        /// Count a container that opens at the cursor, `depth` levels into the document.
+        #[inline(never)]
+        fn entries_beyond_window(&mut self, p: &Parser<'_>, depth: usize) -> Result<usize, Error> {
+            let start = p.position();
+            // Small sibling containers come here one by one, so build the table only once.
+            let rescanned = self.rescanned.get_or_insert_with(RescannedSubtrees::empty);
+            if let Some(counted) = rescanned
+                .largest
+                .iter()
+                .map(|by_depth| by_depth[depth])
+                .find(|counted| counted.start == start)
+            {
+                return Ok(counted.entries);
+            }
+            // Lexical preflight admitted this immutable subtree. Count direct
+            // separators without repeating the grammar and depth checks.
+            let retired = rescanned.ends.iter().position(|&end| end <= start);
+            let largest: &mut [structure::CountedContainer] = match retired {
+                Some(row) => &mut rescanned.largest[row][depth..],
+                None => &mut [],
+            };
+            let (recorded, end) =
+                structure::validated_container_counts(p.s, start, &mut self.slots, largest)
+                    .ok_or_else(|| p.err_unexpected_char())?;
+            if let Some(row) = retired {
+                rescanned.ends[row] = end;
+            }
+            self.unread = 0..recorded;
+            let slot = self.unread.next().ok_or_else(|| p.err_unexpected_char())?;
+            Ok(self.slots[slot])
+        }
+    }
+
+    /// Counts kept from the subtrees scanned after the window ran out.
+    ///
+    /// Each subtree keeps its longest container at every depth. Another container at
+    /// that depth is at most half as long as the subtree, so every nested scan halves
+    /// the span. Without these counts, each level of a deep document scans its
+    /// whole subtree again. When every row is in use, a subtree keeps no counts and
+    /// its nested containers are scanned again.
+    struct RescannedSubtrees {
+        largest: [[structure::CountedContainer; MAX_JSON_VALUE_NESTING_DEPTH]; RESCANNED_ROWS],
+        ends: [usize; RESCANNED_ROWS],
+    }
+
+    const RESCANNED_ROWS: usize = 4;
+
+    impl RescannedSubtrees {
+        const fn empty() -> Self {
+            Self {
+                largest: [[structure::CountedContainer::NONE; MAX_JSON_VALUE_NESTING_DEPTH];
+                    RESCANNED_ROWS],
+                ends: [0; RESCANNED_ROWS],
+            }
         }
     }
 
     fn parse_value_container(p: &mut Parser<'_>) -> Result<Value, Error> {
-        use std::collections::btree_map::Entry;
-
         let mut counts = ContainerCounts {
             slots: [0; preflight::COUNT_SLOTS],
             unread: 0..0,
+            rescanned: None,
         };
         // This scan admits the entire subtree's peak depth before any
         // allocation. The native Value walk invokes no user decoders and
         // never changes the active depth, even when refilling counts.
         let profile = p.preflight_value(1, &mut counts.slots)?.profile;
         counts.unread = 0..counts.slots.len().min(profile.arrays() + profile.objects());
+        parse_preflighted_container(p, profile, |p, depth| counts.next_entries(p, depth))
+    }
+
+    fn parse_preflighted_container(
+        p: &mut Parser<'_>,
+        profile: JsonPreflightProfile,
+        mut next_entries: impl FnMut(&mut Parser<'_>, usize) -> Result<usize, Error>,
+    ) -> Result<Value, Error> {
+        use std::collections::btree_map::Entry;
+
         let frame_capacity = profile.max_nesting_depth().saturating_sub(1);
         let mut state = ValueParseState::with_frame_capacity(frame_capacity)?;
         'parse: loop {
             p.skip_ws();
             state.completed = match p.peek() {
                 Some(b'[') => {
-                    let entries = counts.next_entries(p)?;
+                    let entries = next_entries(p, state.frames.len())?;
                     let values = try_decode_vec_with_capacity(entries)?;
                     p.bump();
                     if p.try_consume_char(b']')? {
@@ -1606,7 +1679,7 @@ pub mod json {
                     }
                 }
                 Some(b'{') => {
-                    let entries = counts.next_entries(p)?;
+                    let entries = next_entries(p, state.frames.len())?;
                     crate::core::reserve_decode_btree_allocation::<String, Value>(entries)
                         .map_err(Error::from_decode_resource)?;
                     p.bump();
@@ -2742,6 +2815,12 @@ pub mod json {
     pub trait JsonSerialize {
         /// Serialize `self` into `out` as JSON.
         fn json_serialize(&self, out: &mut String);
+        /// Codec-internal result of parsing a built-in integer or boolean writer.
+        #[doc(hidden)]
+        #[inline]
+        fn __norito_json_scalar(&self) -> Option<bounded::Scalar> {
+            None
+        }
         /// Serialize `self` into a checked JSON sink.
         ///
         /// Manual serializers retain their ordinary behaviour but fail closed
@@ -3317,7 +3396,8 @@ pub mod json {
                 Err(Error::ExpectedColon { byte, line, col })
             }
         }
-        fn preflight_container_entries(&mut self, opening: u8) -> Result<usize, Error> {
+        /// Scan the container at the cursor without charging or consuming it.
+        fn preflight_container(&mut self, opening: u8) -> Result<JsonPreflightProfile, Error> {
             self.skip_ws();
             if self.peek() != Some(opening) {
                 let (byte, line, col) = self.pos_meta(self.i);
@@ -3330,7 +3410,10 @@ pub mod json {
             let (profile, _) = preflight::container_profile_at_depth(self.input(), self.i, 1)
                 .map_err(|error| self.lexical_preflight_error(error))?;
             ensure_json_value_depth(profile.max_nesting_depth())?;
-            let entries = profile.root_container_entries();
+            Ok(profile)
+        }
+        fn preflight_container_entries(&mut self, opening: u8) -> Result<usize, Error> {
+            let entries = self.preflight_container(opening)?.root_container_entries();
             charge_json_entries(entries)?;
             Ok(entries)
         }

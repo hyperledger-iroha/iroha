@@ -157,10 +157,9 @@ fn default_snapshot_decode_depth_matches_norito() {
         norito::core::MAX_VALUE_NESTING_DEPTH,
     );
 }
-// A complete node file for `network` with an upgrade checkpoint and, optionally, a pin.
+// A complete node file for `network` with an upgrade checkpoint.
 fn load_upgrade_checkpoint(
     network: NetworkId,
-    adoption_record: Option<&str>,
 ) -> std::result::Result<Option<super::UpgradeCheckpoint>, String> {
     let mut table = base_table();
     table
@@ -171,9 +170,6 @@ fn load_upgrade_checkpoint(
     let mut checkpoint = Table::new();
     checkpoint.insert("height".into(), Value::Integer(44));
     checkpoint.insert("block_hash".into(), Value::String("ab".repeat(32)));
-    if let Some(record) = adoption_record {
-        checkpoint.insert("adoption_record".into(), Value::String(record.into()));
-    }
     table
         .entry("snapshot")
         .or_insert_with(|| Value::Table(Table::new()))
@@ -189,29 +185,31 @@ fn taira_network() -> NetworkId {
         iroha_data_model::sumeragi_finality::pq::TAIRA_NETWORK_ID_V1,
     )))
 }
-fn other_network() -> NetworkId {
-    NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
-        b"network that adopts the foundation",
-    )))
-}
 #[test]
-fn checkpoint_without_adoption_record_is_refused() {
-    let error = load_upgrade_checkpoint(other_network(), None).unwrap_err();
-    assert!(error.contains("needs adoption_record"), "{error}");
-    let checkpoint = load_upgrade_checkpoint(other_network(), Some(&"cd".repeat(32)))
-        .expect("pinned checkpoint")
+fn only_taira_configures_an_upgrade_checkpoint() {
+    let other = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
+        b"network with its own genesis",
+    )));
+    let error = load_upgrade_checkpoint(other).unwrap_err();
+    assert!(error.contains("only the original Taira network"), "{error}");
+    let checkpoint = load_upgrade_checkpoint(taira_network())
+        .expect("Taira's checkpoint")
         .expect("configured");
     assert_eq!(checkpoint.height, 44);
-    assert_eq!(checkpoint.adoption_record, Some([0xCD; 32]));
+    assert_eq!(checkpoint.block_hash, [0xAB; 32]);
 }
 #[test]
-fn taira_refuses_an_adoption_record() {
-    let error = load_upgrade_checkpoint(taira_network(), Some(&"cd".repeat(32))).unwrap_err();
-    assert!(error.contains("must be absent on Taira"), "{error}");
-    let checkpoint = load_upgrade_checkpoint(taira_network(), None)
-        .expect("Taira needs no pin")
-        .expect("configured");
-    assert_eq!(checkpoint.adoption_record, None);
+fn retired_adoption_record_setting_is_refused() {
+    let mut table = base_table();
+    let mut checkpoint = Table::new();
+    checkpoint.insert("adoption_record".into(), Value::String("cd".repeat(32)));
+    table
+        .entry("snapshot")
+        .or_insert_with(|| Value::Table(Table::new()))
+        .as_table_mut()
+        .expect("snapshot table")
+        .insert("upgrade_checkpoint".into(), Value::Table(checkpoint));
+    assert!(actual::Root::from_toml_source(TomlSource::inline(table)).is_err());
 }
 #[test]
 fn snapshot_rejects_retired_bootstrap_authority() {

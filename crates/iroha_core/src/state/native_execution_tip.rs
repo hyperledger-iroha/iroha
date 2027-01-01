@@ -9,20 +9,12 @@ use crate::{
     sumeragi::certified_chain::{CertifiedBlock, CertifiedChain, ChainReadError, CommittedBlock},
 };
 use iroha_allocation::{AllocationBudget, AllocationCharge};
-use iroha_data_model::{
-    runtime::adoption::certificate::VerifiedAdoption, sumeragi_finality::KeyedStateRoot,
-};
+use iroha_data_model::sumeragi_finality::KeyedStateRoot;
 use iroha_sumeragi::types::Hash32;
 
 #[cfg(test)]
-pub(crate) mod adoption_fixture;
+pub(crate) mod archive_end_tests;
 mod taira;
-#[cfg(all(test, feature = "taira-cut"))]
-#[path = "../sumeragi/certified_chain/taira_cut/fixture.rs"]
-pub(crate) mod taira_cut_fixture;
-#[cfg(test)]
-#[path = "../sumeragi/certified_chain/taira_cut/restore_refusal_tests.rs"]
-pub(crate) mod taira_cut_refusal_tests;
 #[cfg(any(test, feature = "iroha-core-tests"))]
 pub(crate) mod taira_fixture;
 pub(in crate::state) use taira::TairaCertifiedBlock;
@@ -36,8 +28,6 @@ pub(in crate::state) enum RestoredCertifiedBlock<'a> {
     Portable(&'a iroha_data_model::sumeragi_finality::PortableCertifiedBlockV1),
     /// Genesis-rooted Taira decision, checked by the adoption walk.
     Taira(TairaCertifiedBlock<'a>),
-    /// The unanimously approved final decision of the predecessor release.
-    Adopted(&'a VerifiedAdoption),
 }
 
 impl RestoredCertifiedBlock<'_> {
@@ -47,7 +37,6 @@ impl RestoredCertifiedBlock<'_> {
             Self::Native(block) => block.height(),
             Self::Portable(block) => block.header().height().get(),
             Self::Taira(block) => block.header().height().get(),
-            Self::Adopted(approval) => approval.record().height,
         }
     }
 }
@@ -78,65 +67,6 @@ impl norito::json::JsonSerialize for NativeExecutionTip {
 }
 
 impl NativeExecutionTip {
-    /// Derive the predecessor tip from the pinned certificate. Check the complete prefix
-    /// again at each publication boundary, including the history floor learned by this store.
-    pub(crate) fn approved_predecessor(
-        kura: &Kura,
-        chain_id: &iroha_model_base::chain::ChainId,
-        network: &NetworkId,
-        hashes: &(impl BlockHashRead + ?Sized),
-    ) -> Result<Self, String> {
-        let approval = kura
-            .verified_adoption()
-            .ok_or("missing verified adoption")?;
-        let record = approval.record();
-        let header = approval.checkpoint_header();
-        let height = u64::try_from(hashes.hash_count()).map_err(|e| e.to_string())?;
-        if kura.emergency_fast_startup_enabled()
-            || kura.has_taira_archive()
-            || kura.checkpoint_prefix_height().is_some()
-            || approval.facts().chain_id != *chain_id
-            || record.network != *network
-            || record.imported_state_root == [0; 32]
-            || height < record.height
-            || kura
-                .history_boundary()
-                .is_none_or(|floor| height < floor.height)
-            || kura
-                .upgrade_checkpoint()
-                .is_none_or(|cut| cut.height != record.height || cut.block_hash != header.hash())
-        {
-            return Err("snapshot differs from its approved adoption or history floor".into());
-        }
-        let journal = kura.exact_replay_boundary().map_err(|e| e.to_string())?;
-        if journal.count < height
-            || !hashes
-                .hash_range(0, hashes.hash_count())
-                .eq(journal.hashes.iter().take(hashes.hash_count()))
-            || !approval
-                .facts()
-                .ledger_headers
-                .iter()
-                .map(BlockHeader::hash)
-                .eq(journal
-                    .hashes
-                    .iter()
-                    .take(approval.facts().ledger_headers.len())
-                    .copied())
-        {
-            return Err("snapshot differs from the approved durable predecessor journal".into());
-        }
-        Ok(Self(NativeExecutionTipRecord {
-            root_scope: approval.facts().root_scope,
-            height: record.height,
-            creation_time_ms: u64::try_from(header.creation_time().as_millis())
-                .map_err(|e| e.to_string())?,
-            iroha_hash: header.hash(),
-            core_hash: approval.core_hash().0,
-            result: approval.result().0,
-        }))
-    }
-
     /// Immutable root scope inherited from the original authenticated execution owner.
     #[must_use]
     pub const fn root_scope(self) -> iroha_data_model::block::consensus::SumeragiRootScope {
@@ -332,48 +262,6 @@ impl NativeExecutionTipSnapshot {
         observe: &mut dyn FnMut(RestoredCertifiedBlock<'_>) -> Result<(), TipRestoreError>,
     ) -> Result<RestoredNativeTip, TipRestoreError> {
         let height = u64::try_from(hashes.len()).map_err(|error| error.to_string())?;
-        let adopted = if let Some(approval) = kura.verified_adoption() {
-            let tip = NativeExecutionTip::approved_predecessor(kura, chain_id, network, hashes)?;
-            if height == tip.height() {
-                // No H-1 publication exists in the new schema. In particular, an explicit
-                // Some(None) undo would pretend that H was a fresh genesis.
-                if !self.matches_original(Some(tip), None) {
-                    return Err("imported snapshot has a different tip or invented undo".into());
-                }
-                let imported = KeyedStateRoot(approval.record().imported_state_root);
-                if kura
-                    .exact_durable_blocks_count()
-                    .map_err(|e| e.to_string())?
-                    > hashes.len()
-                {
-                    let successor = height.checked_add(1).ok_or("adoption height overflows")?;
-                    let index = hashes
-                        .len()
-                        .checked_add(1)
-                        .and_then(NonZeroUsize::new)
-                        .ok_or("adoption successor exceeds host capacity")?;
-                    let hash = kura
-                        .get_durable_block_hash(index)
-                        .ok_or("missing adoption successor")?;
-                    let chain = CertifiedChain::for_snapshot(
-                        chain_id, network, &hashes, hash, kura, budget,
-                    )?;
-                    if restored_successor_world_root(&chain, successor, tip.0)? != imported {
-                        return Err("adoption successor executed on another State".into());
-                    }
-                }
-                observe(RestoredCertifiedBlock::Adopted(approval))?;
-                return Ok(RestoredNativeTip {
-                    cell: initialize(budget, Some(tip), None)
-                        .map_err(TipRestoreError::Admission)?,
-                    state_root: Some(imported),
-                });
-            }
-            observe(RestoredCertifiedBlock::Adopted(approval))?;
-            Some(tip.0)
-        } else {
-            None
-        };
         if kura.has_taira_archive()
             && kura
                 .taira_encoding_boundary()
@@ -441,30 +329,15 @@ impl NativeExecutionTipSnapshot {
         } else {
             None
         };
-        let mut current = adopted.or_else(|| {
-            portable
-                .as_ref()
-                .map(|cut| portable_record(cut.checkpoint()))
-        });
+        let mut current = portable
+            .as_ref()
+            .map(|cut| portable_record(cut.checkpoint()));
         let start = current.map_or(1, |tip| tip.height + 1);
         let mut walk = chain.walk(start, height);
-        if portable.is_none() && adopted.is_none() {
+        if portable.is_none() {
             observe_restored_genesis(&mut walk, observe)?;
         }
-        let mut observe_suffix = |block: RestoredCertifiedBlock<'_>| {
-            if let RestoredCertifiedBlock::Native(certified) = &block
-                && let Some(approval) = kura.verified_adoption()
-                && approval.record().height.checked_add(1) == Some(certified.height())
-                && certified.commitment().execution.parent_world_state_root
-                    != KeyedStateRoot(approval.record().imported_state_root)
-            {
-                return Err(TipRestoreError::from(
-                    "adoption successor executed on another State",
-                ));
-            }
-            observe(block)
-        };
-        while let Some(block) = next_restored_record(&mut walk, &mut observe_suffix)? {
+        while let Some(block) = next_restored_record(&mut walk, observe)? {
             checkpoints.record_sparse(block.height, checkpoint_of(block));
             previous = current.replace(block).or(previous);
         }
@@ -502,7 +375,7 @@ impl NativeExecutionTipSnapshot {
 pub(in crate::state) struct RestoredNativeTip {
     /// The funded tip Cell with its authenticated predecessor undo.
     pub(in crate::state) cell: TipCell,
-    /// The approved imported State root at H or the parent root of the certified successor;
+    /// The parent State root slot of the tip's certified successor, exactly as certified;
     /// `None` for empty history. Which profile produced it is the restored selection's
     /// claim, and that selection is itself a row the root commits.
     pub(in crate::state) state_root: Option<KeyedStateRoot>,

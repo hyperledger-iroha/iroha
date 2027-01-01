@@ -571,6 +571,19 @@ fn unbounded_writer_delegation_resumes_after_scoped_partial_accounting() {
     assert_eq!(destination.bytes, b"beforeABbetweenCDafter");
     assert_eq!(destination.all, 3);
     assert_eq!(destination.partial, 4);
+
+    // A scalar slice at the root of an immutable stream delegates both the
+    // length and the payload to write_all, even after the length table fills.
+    let values = vec![0x0102_0304_u32; 256];
+    let mut expected = Vec::new();
+    write_element_sequence::<u32, _>(&mut Encoder::for_buffer(&mut expected), &values).unwrap();
+    let mut immutable = Specialized::default();
+    Encoder::new(&mut immutable)
+        .write_immutable_payload(&values)
+        .unwrap();
+    assert_eq!(immutable.bytes, expected);
+    assert_eq!(immutable.partial, 0);
+    assert_eq!(immutable.all, 1 + 2 * values.len());
 }
 
 #[test]

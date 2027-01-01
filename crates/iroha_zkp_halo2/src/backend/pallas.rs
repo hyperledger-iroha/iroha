@@ -6,7 +6,7 @@ use crate::{
     field, group,
     norito_types::ZkCurveId,
 };
-use halo2curves::{CurveExt as _, pasta::Vesta};
+use halo2curves::{CurveExt as _, group::Curve as _, pasta::Vesta};
 /// Scalar type for the Pallas backend (existing implementation).
 pub type Scalar = field::PrimeField64;
 /// Group element type for the Pallas backend.
@@ -46,10 +46,10 @@ impl IpaBackend for PallasBackend {
                 actual: scalars.len(),
             });
         }
-        let affine_bases = bases
-            .iter()
-            .map(|base| VestaAffine::from(base.inner()))
-            .collect::<Vec<_>>();
+        // One shared inversion for all bases, not one inversion for each of them.
+        let projective = bases.iter().map(Group::inner).collect::<Vec<_>>();
+        let mut affine_bases = vec![VestaAffine::default(); bases.len()];
+        Vesta::batch_normalize(&projective, &mut affine_bases);
         let coeffs = scalars.iter().copied().map(Into::into).collect::<Vec<_>>();
         Ok(group::GroupElem::new(msm_best(&coeffs, &affine_bases)))
     }

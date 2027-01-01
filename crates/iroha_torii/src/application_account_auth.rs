@@ -123,6 +123,16 @@ define_optional_dataspace_application_query_mount!(
     RWAS_QUERY_POST,
     handler_rwas_query
 );
+define_optional_dataspace_application_query_mount!(
+    mount_subscription_plans_query,
+    SUBSCRIPTIONS_PLANS_QUERY_POST,
+    handler_subscription_plans_query
+);
+define_optional_dataspace_application_query_mount!(
+    mount_subscriptions_query,
+    SUBSCRIPTIONS_QUERY_POST,
+    handler_subscriptions_query
+);
 #[cfg(feature = "app_api")]
 fn mount_signed_proof_query(builder: &mut RouterBuilder) {
     builder.route(

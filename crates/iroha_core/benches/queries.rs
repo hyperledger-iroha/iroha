@@ -1018,6 +1018,26 @@ fn bench_find_accounts_with_asset_literal(c: &mut Criterion) {
     let definition = bench_asset_def_id();
     let target = bench_account("user4242");
     let filter = CompoundPredicate::<Account>::build(|p| p.equals("id", target.to_string()));
+    {
+        let view = state.view();
+        assert_eq!(
+            view.world()
+                .asset_definition_nonzero_holders_iter(&definition)
+                .count(),
+            10_000
+        );
+        let mut matches = ValidQuery::execute(
+            FindAccountsWithAsset::new(definition.clone()),
+            filter.clone(),
+            &view,
+        )
+        .expect("query execute");
+        assert_eq!(
+            matches.next().expect("target holds the asset").id(),
+            &target
+        );
+        assert!(matches.next().is_none());
+    }
     c.bench_function("find_accounts_with_asset_id_literal_10k", |b| {
         b.iter(|| {
             let v = state.view();

@@ -123,6 +123,11 @@ impl OpenVerifyLimits {
             max_transcript_label_len,
         }
     }
+    /// Largest accepted domain size exponent.
+    #[must_use]
+    pub const fn max_k(&self) -> u32 {
+        self.max_k
+    }
 }
 #[cfg(feature = "full")]
 impl Default for OpenVerifyLimits {
@@ -341,11 +346,12 @@ pub mod norito_helpers {
         }
         match ZkCurveId::from_u16(env.params.curve_id) {
             ZkCurveId::Pallas => {
-                let params = params_from_wire::<PallasBackend>(&env.params)?;
                 let proof = proof_from_wire_backend::<PallasBackend>(&env.proof)?;
                 let z = <PallasBackend as IpaBackend>::Scalar::from_bytes(&env.public.z)?;
                 let t = <PallasBackend as IpaBackend>::Scalar::from_bytes(&env.public.t)?;
                 let p_g = <PallasBackend as IpaBackend>::Group::from_bytes(&env.public.p_g)?;
+                // The first use of a size derives all its generators: refuse malformed bytes first.
+                let params = params_from_wire::<PallasBackend>(&env.params)?;
                 Ok(DecodedEnvelope::Pallas {
                     params,
                     proof: Box::new(proof),
@@ -358,7 +364,6 @@ pub mod norito_helpers {
                 backend: ZkCurveId::Goldilocks,
             }),
             ZkCurveId::Bn254 => {
-                let params = params_from_wire::<backend::bn254::Bn254Backend>(&env.params)?;
                 let proof = proof_from_wire_backend::<backend::bn254::Bn254Backend>(&env.proof)?;
                 let z = <backend::bn254::Bn254Backend as IpaBackend>::Scalar::from_bytes(
                     &env.public.z,
@@ -369,6 +374,8 @@ pub mod norito_helpers {
                 let p_g = <backend::bn254::Bn254Backend as IpaBackend>::Group::from_bytes(
                     &env.public.p_g,
                 )?;
+                // The first use of a size derives all its generators: refuse malformed bytes first.
+                let params = params_from_wire::<backend::bn254::Bn254Backend>(&env.params)?;
                 Ok(DecodedEnvelope::Bn254 {
                     params,
                     proof: Box::new(proof),

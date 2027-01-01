@@ -14,6 +14,8 @@ use ivm_abi::state_value::{
     admissible_state_value_schema_for_embedded_type_v1,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+mod reachability;
+use reachability::{EntrypointReach, ProgramReachability};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ValidationProfile {
     /// The caller has already checked the header and CNTR against this exact policy.
@@ -116,20 +118,13 @@ pub fn validate_contract_interface(
         ));
     }
     validate_bytecode_security(decoded, zk_enabled, profile)?;
-    // Only public PCs are queried by the cross-entrypoint check below.
-    // Invalid and duplicate PCs are still rejected in declaration order.
-    let mut visits = vec![Visit::default(); decoded.len()];
-    for entrypoint in &contract_interface.entrypoints {
-        if let Some((index, _)) = instruction_at_pc(decoded, entrypoint.entry_pc) {
-            visits[index].is_entrypoint = true;
-        }
-    }
     let mut entrypoint_names = BTreeSet::new();
     let mut entrypoint_kinds = BTreeMap::new();
     let mut entrypoint_pcs = BTreeSet::new();
     let mut entrypoint_reachability = BTreeMap::new();
     let mut hajimari_seen = false;
     let mut kaizen_seen = false;
+    let program = ProgramReachability::new(decoded, &contract_interface.entrypoints);
     for entrypoint in &contract_interface.entrypoints {
         validate_entrypoint_name(&entrypoint.name)?;
         if !entrypoint_names.insert(entrypoint.name.clone()) {
@@ -151,12 +146,16 @@ pub fn validate_contract_interface(
                 entrypoint.name, entrypoint.entry_pc
             )));
         }
-        let reachability = reachable_syscalls(
-            decoded,
-            entrypoint.entry_pc,
-            entrypoint.name.as_str(),
-            &mut visits,
-        )?;
+        let reachability = if let Some(reached) = program.reach_from(entrypoint.entry_pc) {
+            reached
+        } else {
+            // Some path has no next instruction. The walk names the first one.
+            let walked = walk_entrypoint(decoded, &contract_interface.entrypoints, entrypoint)?;
+            EntrypointReach {
+                syscalls: walked.syscalls,
+                another_entrypoint: walked.entrypoint_pcs.len() > 1,
+            }
+        };
         if profile == ValidationProfile::KotoTest
             && reachability
                 .syscalls
@@ -309,7 +308,7 @@ pub fn validate_contract_interface(
         }
         entrypoint_reachability.insert(entrypoint.name.clone(), reachability);
     }
-    drop(visits);
+    drop(program);
     let mut callable_roots = entrypoint_pcs.clone();
     if profile == ValidationProfile::KotoTest {
         // The crate-private loader authenticates this compiler-owned sidecar. Private test
@@ -329,9 +328,12 @@ pub fn validate_contract_interface(
         let reachability = entrypoint_reachability
             .get(&caller.name)
             .expect("validated entrypoint reachability is retained");
+        if !reachability.another_entrypoint {
+            continue;
+        }
+        let pcs = walk_entrypoint(decoded, &contract_interface.entrypoints, caller)?.entrypoint_pcs;
         for target in &contract_interface.entrypoints {
-            if caller.name != target.name && reachability.entrypoint_pcs.contains(&target.entry_pc)
-            {
+            if caller.name != target.name && pcs.contains(&target.entry_pc) {
                 return Err(ContractArtifactError::invalid(format!(
                     "entrypoint `{}` reaches distinct entrypoint `{}` at pc {}; raw cross-entrypoint control flow bypasses dispatch authorization",
                     caller.name, target.name, target.entry_pc
@@ -827,6 +829,23 @@ struct Reachability {
     syscalls: BTreeSet<u32>,
     entrypoint_pcs: BTreeSet<u64>,
 }
+/// Allocate traversal scratch only when the program summary needs a precise diagnostic.
+/// Only public PCs are queried by the cross-entrypoint check.
+fn walk_entrypoint(
+    decoded: &[DecodedOp],
+    entrypoints: &[EmbeddedEntrypointDescriptor],
+    entrypoint: &EmbeddedEntrypointDescriptor,
+) -> Result<Reachability, ContractArtifactError> {
+    let mut visits = vec![Visit::default(); decoded.len()];
+    for target in entrypoints {
+        if let Some((index, _)) = instruction_at_pc(decoded, target.entry_pc) {
+            visits[index].is_entrypoint = true;
+        }
+    }
+    reachable_syscalls(decoded, entrypoint.entry_pc, &entrypoint.name, &mut visits)
+}
+/// Walk one entrypoint in breadth-first order, which fixes the error it reports.
+/// [`ProgramReachability`] answers for a program whose paths all have a next instruction.
 fn reachable_syscalls(
     decoded: &[DecodedOp],
     entry_pc: u64,
@@ -2299,3 +2318,5 @@ mod tests {
 
 #[cfg(test)]
 mod nominal_abort_tests;
+#[cfg(test)]
+mod reachability_tests;

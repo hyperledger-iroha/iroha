@@ -1123,8 +1123,8 @@ not a date: it happens once everything its first selection needs is implemented 
 5. **Checkpoints, anchor and deletion.** Checkpoint export and certificate-chain bootstrap, the
    startup floor and its advancement, the deletion rule and its guard, Taira's trust anchor in
    committed State (section 13), and a rehearsal that physically deletes retired code and then
-   starts a node from the oldest accepted checkpoint. Done: the adoption import, used once on
-   Taira and deleted with the predecessor's root rule; the upgrade checkpoint as the history
+   starts a node from the oldest accepted checkpoint. Done: the adoption import is deleted with
+   the predecessor's root rule, before any network used it; the upgrade checkpoint as the history
    boundary that Kura checks against the stored block and below which no snapshot is restored;
    the committed checkpoint policy; the adoption anchor and the startup floor as committed
    records requiring a keyed selection and every validator's statement against its own certified history;

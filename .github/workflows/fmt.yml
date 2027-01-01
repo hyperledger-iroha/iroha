@@ -5,6 +5,9 @@ on:
   push:
     branches: [optimizations]
 
+permissions:
+  contents: read
+
 jobs:
   fmt:
     runs-on: ubuntu-latest

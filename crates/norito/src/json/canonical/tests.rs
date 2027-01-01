@@ -216,3 +216,162 @@ fn array_destination_uses_exact_ordinary_cursor_and_refusal_before_elements() {
         Err(Error::UnsupportedFeature("original destination refusal"))
     ));
 }
+
+fn check_with(source: &str, charges: EntryCharges) -> Result<(), Error> {
+    let mut comparison = Comparison {
+        source: source.as_bytes(),
+        position: 0,
+        equal: true,
+    };
+    validate_value(
+        &mut Parser::new(source),
+        &mut comparison,
+        &mut |length| Ok::<_, Error>(vec![0_u8; length]),
+        charges,
+    )
+}
+
+#[test]
+fn nesting_does_not_multiply_the_bytes_scanned() {
+    use super::super::preflight::PREFIX_BYTES_SCANNED;
+
+    let wrappers = super::super::MAX_JSON_VALUE_NESTING_DEPTH - 2;
+    let payload = format!("[{}1]", "1,".repeat(8 * 1024));
+    // Sixty-four empty siblings fill a fixed count window at every level.
+    let siblings = "[],".repeat(super::super::preflight::COUNT_SLOTS);
+    let arrays = format!(
+        "{}{payload}{}",
+        format!("[{siblings}").repeat(wrappers),
+        "]".repeat(wrappers)
+    );
+    let objects = format!(
+        "{}{payload}{}",
+        r#"{"k":"#.repeat(wrappers),
+        "}".repeat(wrappers)
+    );
+    let ample = crate::DecodeLimits::new(1 << 20, 1 << 20, 1 << 20, 1 << 20, 64);
+    for source in [arrays, objects] {
+        for limits in [None, Some(ample)] {
+            PREFIX_BYTES_SCANNED.set(0);
+            match limits {
+                None => check(&source).unwrap(),
+                Some(limits) => {
+                    crate::core::with_decode_limits_scope(limits, || check(&source)).unwrap();
+                }
+            }
+            assert_eq!(PREFIX_BYTES_SCANNED.get(), source.len());
+        }
+    }
+}
+
+/// Small documents, most of them canonical. The others have unordered or repeated keys,
+/// a number out of range, or one byte removed.
+fn random_documents(count: usize) -> Vec<String> {
+    fn value(draw: &mut impl FnMut(usize) -> usize, depth: usize, out: &mut String) {
+        match draw(if depth == 0 { 6 } else { 16 }) {
+            0 | 1 => out.push('7'),
+            2 | 3 => out.push_str(r#""xy""#),
+            4 => out.push_str(r#""\n""#),
+            5 => out.push_str(if draw(8) == 0 { "1e999" } else { "true" }),
+            6..=10 => {
+                out.push('[');
+                for index in 0..draw(4) {
+                    if index != 0 {
+                        out.push(',');
+                    }
+                    value(draw, depth - 1, out);
+                }
+                out.push(']');
+            }
+            _ => {
+                out.push('{');
+                let mut separator = "";
+                for key in ["\\u0001", "a", "b"] {
+                    if draw(2) == 0 {
+                        let key = if draw(16) == 0 { "a" } else { key };
+                        out.push_str(&format!("{separator}\"{key}\":"));
+                        separator = ",";
+                        value(draw, depth - 1, out);
+                    }
+                }
+                out.push('}');
+            }
+        }
+    }
+
+    // xorshift64, so a failure names a reproducible document.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut draw = |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state % bound as u64).unwrap()
+    };
+    (0..count)
+        .map(|_| {
+            let mut document = String::new();
+            value(&mut draw, 4, &mut document);
+            if draw(8) == 0 {
+                document.remove(draw(document.len()));
+            }
+            document
+        })
+        .collect()
+}
+
+#[test]
+fn deferred_entry_charges_keep_every_budget_total_and_refusal() {
+    use crate::core::{active_decode_limits_remaining, with_decode_limits_scope};
+
+    let mut documents = [
+        "[]",
+        "7",
+        r#""text""#,
+        "[1,2,3]",
+        r#"{"a":[1,[],{}],"b":{"c":"xy","\u0001":"\n"}}"#,
+        r#"[[[1,2],[3]],[["ab"]],{"k":[4,5,6,7]}]"#,
+        r#"{"b":1,"a":2}"#,
+        r#"[[1,2],[3,4 ]]"#,
+        "[[1,],2]",
+        "[[1,2],[3}]",
+        r#"{"a":[1,2],"b":[1,2,"\ud800"]}"#,
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    documents.extend(random_documents(300));
+    let mut plans = [0_usize; 2];
+    for source in documents.iter().map(String::as_str) {
+        for sequence in [0, 1, 2, 3, 4, 99] {
+            for elements in [0, 3, 7, 11, 99] {
+                for bytes in [0, 5, 11, 14, 17, 99] {
+                    let limits = crate::DecodeLimits::new(sequence, 99, elements, bytes, 64);
+                    let observe = |run: &dyn Fn() -> Result<(), Error>| {
+                        with_decode_limits_scope(limits, || {
+                            let result = run().map_err(|error| error.to_string());
+                            (result, active_decode_limits_remaining())
+                        })
+                    };
+                    let planned = observe(&|| {
+                        let charges = EntryCharges::plan(&mut Parser::new(source))?;
+                        check_with(source, charges)
+                    });
+                    let original = observe(&|| check_with(source, EntryCharges::Opening));
+                    // An invalid document may stop before its open containers are charged.
+                    assert_eq!(planned.0, original.0, "{source} under {limits:?}");
+                    if original.0.is_ok() {
+                        assert_eq!(planned.1, original.1, "{source} under {limits:?}");
+                        let deferred = observe(&|| check_with(source, EntryCharges::Closing));
+                        assert_eq!(deferred, original, "{source} under {limits:?}");
+                    }
+                    let plan = with_decode_limits_scope(limits, || {
+                        EntryCharges::plan(&mut Parser::new(source))
+                    });
+                    if let Ok(plan) = plan {
+                        plans[usize::from(plan == EntryCharges::Closing)] += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(plans.iter().all(|&count| count > 100), "{plans:?}");
+}

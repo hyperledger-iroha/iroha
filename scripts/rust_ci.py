@@ -999,7 +999,7 @@ def workspace_check_features(root: Path = ROOT) -> dict[str, tuple[str, ...]]:
     return inventory
 
 
-def _supported_features(
+def _supported_feature_args(
     packages: Sequence[str], inventory: Mapping[str, Sequence[str]]
 ) -> list[str]:
     """Select the complete supported matrix without a non-test mutation switch."""
@@ -1016,7 +1016,7 @@ def _supported_features(
         ):
             raise ClassificationError(f"invalid supported feature matrix: {package}")
         features.extend(f"{package}/{name}" for name in sorted(names))
-    return features
+    return ["--features", ",".join(features)] if features else []
 
 
 # Per-package features that complete `cargo test` coverage of the package's own targets.
@@ -1025,7 +1025,6 @@ TEST_FEATURES = (
     ("iroha_release_bundle", "iroha_release_bundle/dev-tools"),
     ("iroha_native_source_delivery", "iroha_native_source_delivery/dev-tools"),
     ("iroha_core", "iroha_core/dev-tools"),
-    ("iroha_adoption_import", "iroha_adoption_import/adoption-tools"),
 )
 
 
@@ -1048,36 +1047,30 @@ def commands_for_checks(
     package_args = (["--workspace"] if workspace else [
         argument for package in packages for argument in ("-p", package)
     ])
-    diagnostic_targets = []
+    feature_args = []
     if any(check in ("clippy", "doc") for check in checks):
         inventory = workspace_check_features() if features_by_package is None else features_by_package
-        features = _supported_features(packages, inventory)
-        # Cargo unifies the one-time Taira source into irohad_lib even through a
-        # dependency. Keep its two entry points in a separate invocation whenever
-        # the daemon or a test harness embedding it is selected.
-        cut = []
-        node_hosts = {"irohad", "irohad_lib", "iroha_test_network", "integration_tests"}
-        if workspace or not node_hosts.isdisjoint(packages):
-            cut = [name for name in ("iroha_core/taira-cut", "iroha_adoption_import/cut-run")
-                   if name in features]
-            features = [name for name in features if name not in cut]
-        feature_args = ["--features", ",".join(features)] if features else []
-        diagnostic_targets.append([*feature_args, *package_args])
-        if cut:
-            owners = [arg for name in cut for arg in ("-p", name.split("/", 1)[0])]
-            diagnostic_targets.append(["--features", ",".join(cut), *owners])
+        feature_args = _supported_feature_args(packages, inventory)
     commands: list[list[str]] = []
     for check in checks:
         if check == "clippy":
-            for targets in diagnostic_targets:
-                commands.append([
-                    "cargo", "clippy", "--locked", "--all-targets", *targets, "--", "-D", "warnings",
-                ])
+            commands.append(
+                [
+                    "cargo",
+                    "clippy",
+                    "--locked",
+                    "--all-targets",
+                    *feature_args,
+                    *package_args,
+                    "--",
+                    "-D",
+                    "warnings",
+                ]
+            )
         elif check == "build":
             commands.append(["cargo", "build", "--locked", *package_args])
         elif check == "test":
-            # Test routes opt into Torii fixtures and optional binaries with unit tests,
-            # including the offline adoption tools. A self
+            # Test routes opt into Torii fixtures and optional binaries with unit tests. A self
             # dev-dependency would also compile its owning mutation feature as a library.
             selected_test_features = [
                 feature for package, feature in TEST_FEATURES if package in packages
@@ -1088,8 +1081,16 @@ def commands_for_checks(
                 ["cargo", "test", "--locked", "--no-fail-fast", *test_features, *package_args]
             )
         elif check == "doc":
-            for targets in diagnostic_targets:
-                commands.append(["cargo", "doc", "--locked", "--no-deps", *targets])
+            commands.append(
+                [
+                    "cargo",
+                    "doc",
+                    "--locked",
+                    "--no-deps",
+                    *feature_args,
+                    *package_args,
+                ]
+            )
         else:
             raise ClassificationError(
                 f"unknown check {check!r}; choose from {', '.join(CHECK_NAMES)}"

@@ -22,10 +22,6 @@ impl Writer {
         }
     }
 
-    pub(in crate::snapshot) fn finish(self) -> String {
-        self.output
-    }
-
     pub(in crate::snapshot) fn remaining(&self) -> usize {
         self.maximum.saturating_sub(self.output.len())
     }

@@ -6,9 +6,7 @@ use iroha_allocation::{AllocationBudget, ChargedBuffer, ChargedBufferError};
 use iroha_config::parameters::actual::SnapshotResourcePolicy;
 use iroha_crypto::{Hash, KeyPair, Signature};
 use iroha_data_model::{
-    account::AccountId,
     block::SharedSignedBlock,
-    runtime::adoption::certificate::VerifiedAdoption,
     runtime::checkpoint::{
         STARTUP_FLOOR_ATTESTATION_DOMAIN, STARTUP_FLOOR_DOMAIN, SignedStartupFloorAttestationV1,
         StartupFloorAttestationV1, StartupFloorV1,
@@ -72,20 +70,13 @@ pub enum FloorRehearsalError {
     Crypto(#[from] iroha_crypto::Error),
 }
 
-/// Only a verified certificate already installed by Strict audit can replace a current
-/// genesis reader. The read-only source never chooses the authority of the replay copy.
-enum SourceGenesis {
-    Signed(SharedSignedBlock),
-    Approved(Arc<VerifiedAdoption>),
-}
-
 /// A stopped source and its exact terminal original frames, retained until signing ends.
 struct StoppedSource {
     kura: Arc<Kura>,
     journals: crate::kura::StoppedReplayJournals,
     budget: AllocationBudget,
     through: usize,
-    genesis: SourceGenesis,
+    genesis: SharedSignedBlock,
     tip: SharedSignedBlock,
 }
 
@@ -123,20 +114,9 @@ impl StoppedSource {
             ));
         }
         let through = kura.exact_durable_blocks_count()?;
-        let genesis = if let Some(approval) = copy.adoption_handle() {
-            // The terminal witness always comes from a genuine current-format successor.
-            if u64::try_from(through).map_or(true, |tip| tip <= approval.record().height) {
-                return Err(FloorRehearsalError::Invalid(
-                    "requested checkpoint requires its actual certified successor",
-                ));
-            }
-            SourceGenesis::Approved(approval)
-        } else {
-            SourceGenesis::Signed(read(&kura, &budget, 1)?)
-        };
         let source = Self {
             journals: kura.retain_stopped_replay_journals()?,
-            genesis,
+            genesis: read(&kura, &budget, 1)?,
             tip: read(&kura, &budget, through)?,
             kura,
             budget,
@@ -150,59 +130,15 @@ impl StoppedSource {
         self.journals.revalidate()?;
         if self.kura.exact_durable_blocks_count()? != self.through
             || copy.exact_durable_blocks_count()? != self.through
+            || read(&self.kura, &self.budget, 1)? != self.genesis
             || read(&self.kura, &self.budget, self.through)? != self.tip
+            || read(copy, &self.budget, 1)? != self.genesis
             || read(copy, &self.budget, self.through)? != self.tip
         {
             return Err(FloorRehearsalError::Invalid(
                 "original stopped source and replay copy no longer name the exact same tip",
             ));
         }
-        match &self.genesis {
-            SourceGenesis::Signed(genesis) => {
-                if copy.verified_adoption().is_some()
-                    || read(&self.kura, &self.budget, 1)? != *genesis
-                    || read(copy, &self.budget, 1)? != *genesis
-                {
-                    return Err(FloorRehearsalError::Invalid(
-                        "original stopped source and replay copy differ at genesis",
-                    ));
-                }
-            }
-            SourceGenesis::Approved(approval) => {
-                if copy
-                    .verified_adoption()
-                    .is_none_or(|held| !std::ptr::eq(held, approval.as_ref()))
-                    || self.kura.exact_replay_boundary()? != copy.exact_replay_boundary()?
-                {
-                    return Err(FloorRehearsalError::Invalid(
-                        "replayed adoption authority or stopped journal changed",
-                    ));
-                }
-                // Do not decode a retired layout. Each raw read independently checks the
-                // stable slot, durable hash and exact bytes from the original Strict audit.
-                let changed = || FloorRehearsalError::Invalid("approved predecessor frame changed");
-                for height in [1, approval.record().height] {
-                    let hash = approval.ledger_header(height).ok_or_else(changed)?.hash();
-                    let index = usize::try_from(height - 1).map_err(|_| changed())?;
-                    let expected = approval
-                        .facts()
-                        .wire_hashes
-                        .get(index)
-                        .ok_or_else(changed)?;
-                    for store in [self.kura.as_ref(), copy] {
-                        let mut source =
-                            store.native_frame_read(height, hash)?.ok_or_else(changed)?;
-                        let bytes = source
-                            .read_original(source.wire_len(), &self.budget)?
-                            .ok_or_else(changed)?;
-                        if Hash::new(bytes.as_slice()) != *expected {
-                            return Err(changed());
-                        }
-                    }
-                }
-            }
-        }
-        self.journals.revalidate()?;
         Ok(())
     }
 }
@@ -276,22 +212,9 @@ impl SnapshotCheckpoints {
                 "requested checkpoint requires its actual certified successor",
             ));
         }
-        let network = match &source.genesis {
-            SourceGenesis::Signed(genesis) => {
-                iroha_data_model::NetworkId::from_genesis_hash(genesis.hash())
-            }
-            SourceGenesis::Approved(approval) => {
-                if approval.facts().chain_id != *configuration_source.chain_id_ref()
-                    || height < approval.record().height
-                {
-                    return Err(FloorRehearsalError::Invalid(
-                        "requested floor differs from its approved predecessor",
-                    ));
-                }
-                approval.record().network
-            }
-        };
-        if network != *configuration_source.network_id_ref() {
+        if iroha_data_model::NetworkId::from_genesis_hash(source.genesis.hash())
+            != *configuration_source.network_id_ref()
+        {
             return Err(FloorRehearsalError::Invalid(
                 "configured network differs from the original signed genesis",
             ));
@@ -399,8 +322,7 @@ impl RestoredFloorCheckpoint {
     /// Authenticate the exact complete State against H+1 and replay every later certified body.
     ///
     /// This uses the same prepared executor and final cold commitment check as normal startup.
-    /// Genesis authority and consensus mode come from the original signed genesis or
-    /// the verified, pinned facts about the original genesis at adoption.
+    /// Genesis authority and consensus mode come only from the retained signed genesis.
     /// Progress is an observation only; it cannot supply a result or authorize a signature.
     ///
     /// # Errors
@@ -418,34 +340,22 @@ impl RestoredFloorCheckpoint {
         } = self;
         generation.verify_generation_unchanged()?;
         source.revalidate(state.kura())?;
-        let (genesis_account, consensus_mode) = match &source.genesis {
-            SourceGenesis::Signed(genesis) => {
-                let authority = genesis
-                    .external_transactions()
-                    .next()
-                    .ok_or(FloorRehearsalError::Invalid(
-                        "original signed genesis has no authority",
-                    ))?
-                    .authority()
-                    .clone();
-                let metadata =
-                    iroha_data_model::sumeragi_finality::signed_genesis_consensus_metadata(genesis)
-                        .map_err(|error| {
-                            crate::execution_attempt::genesis_read_attempt_error(
-                                error,
-                                |original| original,
-                            )
-                        })?;
-                (authority, metadata.mode.into())
-            }
-            SourceGenesis::Approved(approval) => {
-                let genesis = &approval.facts().genesis;
-                (
-                    AccountId::new(genesis.authority.clone()),
-                    genesis.handshake.mode.into(),
-                )
-            }
-        };
+        let genesis_account = source
+            .genesis
+            .external_transactions()
+            .next()
+            .ok_or(FloorRehearsalError::Invalid(
+                "original signed genesis has no authority",
+            ))?
+            .authority()
+            .clone();
+        let consensus_mode =
+            iroha_data_model::sumeragi_finality::signed_genesis_consensus_metadata(&source.genesis)
+                .map_err(|error| {
+                    crate::execution_attempt::genesis_read_attempt_error(error, |original| original)
+                })?
+                .mode
+                .into();
         let source_lanes = state.kura().store_root().join("lanes");
         let replay = replay_check::check_replay_retained(
             ReplayCheckInputs {
@@ -469,24 +379,6 @@ impl RestoredFloorCheckpoint {
 }
 
 impl ReplayedFloorCheckpoint {
-    /// Check the original snapshot height and the final ratified record before release of a
-    /// stopped-node floor statement or acceptance of a received package.
-    ///
-    /// # Errors
-    /// The source, exact checkpoint, approved predecessor or replayed anchor is inconsistent.
-    pub fn require_adoption(
-        &self,
-        configured: Option<&iroha_config::parameters::user::UpgradeCheckpoint>,
-    ) -> Result<(), String> {
-        self.revalidate().map_err(|error| error.to_string())?;
-        crate::state::upgrade_checkpoint::require_restored_adoption(
-            self.replay.state(),
-            &self.floor.network,
-            configured,
-            Some(self.floor.height),
-        )
-    }
-
     /// Bind an exact, replayed, portable H to the received package, retaining the stopped
     /// source and the original checkpoint files until the receiver finishes signing.
     pub(in crate::snapshot) fn received_generation(

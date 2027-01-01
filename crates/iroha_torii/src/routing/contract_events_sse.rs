@@ -25,7 +25,8 @@ pub struct LiveContractEvents(
 impl LiveContractEvents {
     /// The events committed at `height` in execution order.
     ///
-    /// Subscribers of one block wait here for its single read. A failed read is not kept.
+    /// Subscribers of one block wait here for its single read, which a node without free query
+    /// memory delays. A failed read is not kept.
     async fn at(&self, app: &SharedAppState, height: u64) -> Result<LiveBlockEvents> {
         let hash = app
             .state
@@ -38,7 +39,12 @@ impl LiveContractEvents {
         {
             return Ok(Arc::clone(events));
         }
-        let owner = HistoryProducerOwner::stream_read(app).await?;
+        let owner = loop {
+            if let Ok(owner) = HistoryProducerOwner::stream_read(app).await {
+                break owner;
+            }
+            tokio::time::sleep(STREAM_READ_RETRY).await;
+        };
         let state = Arc::clone(&app.state);
         let read = crate::panic_recovery::spawn_blocking_recoverable(move || {
             owner.scope(|| live_events_at(&state, height, hash))
@@ -115,9 +121,9 @@ impl ContractEventsSseState {
 /// emissions.
 ///
 /// Authorization is rechecked before every frame, from a decision refreshed whenever a block
-/// commits and at least once per authorization interval. A backlog beyond the history serving
-/// limit, a revoked authorization or an unreadable block ends the stream with a terminal
-/// `stream_error`.
+/// commits and at least once per authorization interval. A stream waits while the node has no
+/// query memory for its read; a backlog beyond the history serving limit, a revoked authorization
+/// or an unreadable block ends the stream with a terminal `stream_error`.
 pub fn handle_v1_contracts_events_sse(
     app: SharedAppState,
     visibility: ToriiDataspaceReadContext,
@@ -183,15 +189,22 @@ fn contract_events_stream(
                                 None,
                             );
                         }
-                        match state.app.live_contract_events.at(&state.app, height).await {
-                            Ok(events) => {
+                        let app = Arc::clone(&state.app);
+                        let read = detached_stream_read(
+                            &mut state.authorization,
+                            &mut state.authorization_interval,
+                            async move { app.live_contract_events.at(&app, height).await },
+                        );
+                        match read.await {
+                            Some(Ok(events)) => {
                                 state.current = Some((events, 0));
                                 state.next_height = height.checked_add(1);
                             }
-                            Err(error) => {
+                            Some(Err(error)) => {
                                 iroha_logger::warn!(%error, height, "contract event stream read failed");
                                 break unreadable_event(&error);
                             }
+                            None => break stream_authorization_revoked_event(),
                         }
                     }
                     _ = state.authorization_interval.tick() => {

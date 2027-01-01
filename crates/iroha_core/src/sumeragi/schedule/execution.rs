@@ -16,7 +16,6 @@ use iroha_allocation::RetainedPayload;
 use iroha_data_model::{
     block::SignedBlock,
     consensus::{FinalizedGlobalThresholdBeaconPulseV1, GlobalThresholdBeaconPulseContextV1},
-    runtime::adoption::certificate::VerifiedAdoption,
 };
 use mv::storage::StorageReadOnly;
 use std::fmt;
@@ -247,15 +246,6 @@ pub fn authenticate_successor_context(
 ) -> Result<(), ExecutionAttemptError<ScheduleError>> {
     require_successor_cut(state, header)?;
     let height = header.height().get();
-    if state
-        .kura()
-        .verified_adoption()
-        .is_some_and(|approval| approval.record().height == height - 1)
-    {
-        let instance = crate::sumeragi::certified_chain::authenticated_instance(state)
-            .map_err(|error| error.map_rejection(ScheduleError::from))?;
-        return compare_approved_successor_context(state, header, expected, instance);
-    }
     if state.kura().checkpoint_prefix_height() == Some(height - 1) {
         let portable = crate::sumeragi::certified_chain::portable_checkpoint_for_state(state)
             .map_err(|error| error.map_rejection(ScheduleError::from))?
@@ -263,15 +253,6 @@ pub fn authenticate_successor_context(
                 ScheduleError::Epoch("original portable predecessor disappeared".into())
             })?;
         return compare_portable_successor_context(state, header, expected, &portable);
-    }
-    #[cfg(feature = "taira-cut")]
-    if crate::sumeragi::certified_chain::taira_cut_tip(state)
-        .map_err(ScheduleError::from)?
-        .is_some()
-    {
-        let instance = crate::sumeragi::certified_chain::authenticated_instance(state)
-            .map_err(|error| error.map_rejection(ScheduleError::from))?;
-        return compare_cut_successor_context(state, header, expected, instance);
     }
     // Canonical committed reads exclude differences in local QC signer subsets.
     let parent = crate::sumeragi::certified_chain::committed_block(state, height - 1)
@@ -368,111 +349,6 @@ pub(crate) fn compare_portable_successor_context(
         parent.core_hash(),
         parent.result(),
         portable.successor_header().instance,
-    )
-}
-
-/// Check the original H schedule against the entire certified window. Only the cold
-/// imported State supplies H's own parameters. The certificate supplies its election
-/// and the two subsequent slots. Callers independently recheck both journal endpoints.
-pub(crate) fn approved_parent_schedule<'a>(
-    state: &'a (impl StateReadOnly + ?Sized),
-    approval: &VerifiedAdoption,
-) -> Result<&'a super::ScheduledConfig, ScheduleError> {
-    let height = approval.record().height;
-    let mismatch =
-        || ScheduleError::Epoch("original State differs from the approved checkpoint".into());
-    let tip = state.native_execution_tip().ok_or_else(mismatch)?;
-    let outcome = &approval.certified_result().commitment().schedule;
-    let schedule = state.world().consensus_schedule();
-    let current = schedule.ready(height)?;
-    if !state
-        .kura()
-        .verified_adoption()
-        .is_some_and(|original| std::ptr::eq(original, approval))
-        || tip.height() != height
-        || usize::try_from(height).ok() != Some(state.height())
-        || tip.iroha_hash() != approval.checkpoint_header().hash()
-        || tip.core_hash() != approval.core_hash()
-        || tip.result() != approval.result()
-        || tip.root_scope() != approval.facts().root_scope
-        || schedule.tip() != Some(height)
-        || outcome.height != height
-        || current.epoch != outcome.current
-        || height.checked_add(1).and_then(|h| schedule.get(h)) != Some(&outcome.next)
-        || height.checked_add(2).and_then(|h| schedule.get(h)) != Some(&outcome.after_next)
-        || !crate::runtime::keyed_state::selected(state.world().runtime_selection())
-        || state
-            .world()
-            .runtime_selection()
-            .id()
-            .map_err(|_| mismatch())?
-            != approval.record().selection
-    {
-        return Err(mismatch());
-    }
-    Ok(current)
-}
-
-/// Compare H+1 with the approved H decision, using only the instance authenticated
-/// against this State's original journal. There is no current-format receipt at H.
-pub(crate) fn compare_approved_successor_context(
-    state: &(impl StateReadOnly + ?Sized),
-    header: &iroha_data_model::block::BlockHeader,
-    expected: &GlobalThresholdBeaconPulseContextV1,
-    instance: iroha_sumeragi::types::Hash32,
-) -> Result<(), ExecutionAttemptError<ScheduleError>> {
-    let approval = state
-        .kura()
-        .verified_adoption()
-        .filter(|approval| {
-            approval.record().height.checked_add(1) == Some(header.height().get())
-                && header.prev_block_hash() == Some(approval.checkpoint_header().hash())
-                && approval.instance() == instance
-        })
-        .ok_or_else(|| {
-            ScheduleError::Epoch("successor differs from the approved checkpoint".into())
-        })?;
-    approved_parent_schedule(state, approval)?;
-    compare_successor_context_values(
-        state,
-        header,
-        expected,
-        approval.core_hash(),
-        approval.result(),
-        instance,
-    )
-}
-
-/// Compare the context of A+1 with the audited decision of A, whose body is archived.
-///
-/// Only the one-time run at the cut has such a parent. The decision comes from the archive of
-/// this State's own Kura, never from the caller.
-#[cfg(feature = "taira-cut")]
-pub(crate) fn compare_cut_successor_context(
-    state: &(impl StateReadOnly + ?Sized),
-    header: &iroha_data_model::block::BlockHeader,
-    expected: &GlobalThresholdBeaconPulseContextV1,
-    instance: iroha_sumeragi::types::Hash32,
-) -> Result<(), ExecutionAttemptError<ScheduleError>> {
-    let parent = crate::sumeragi::certified_chain::taira_cut_tip(state)
-        .map_err(ScheduleError::from)?
-        .filter(|parent| {
-            parent.height().checked_add(1) == Some(header.height().get())
-                && header.prev_block_hash() == Some(parent.block_hash())
-                && parent.core_header().instance == instance
-        })
-        .ok_or_else(|| {
-            ScheduleError::Epoch(
-                "the first current block differs from its archived predecessor".into(),
-            )
-        })?;
-    compare_successor_context_values(
-        state,
-        header,
-        expected,
-        iroha_sumeragi::types::Hash32(parent.core_hash()),
-        iroha_sumeragi::types::Hash32(parent.result()),
-        instance,
     )
 }
 

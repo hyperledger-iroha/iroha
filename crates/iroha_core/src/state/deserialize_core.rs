@@ -124,9 +124,6 @@ fn observe_committee<W: WorldReadOnly>(
             native_execution_tip::RestoredCertifiedBlock::Taira(block) => {
                 progress.observe_taira(block)
             }
-            native_execution_tip::RestoredCertifiedBlock::Adopted(approval) => {
-                progress.observe_adoption(approval)
-            }
         }
         .map_err(|error| committee_refusal(field, error)),
         _ => Ok(()),
@@ -1801,32 +1798,6 @@ impl KuraSeed {
             configured_nexus,
         )
     }
-    /// Decode a snapshot against another certified history than the journal of a node.
-    ///
-    /// Only the offline run at the end of the original Taira archive has one. The decoded
-    /// State has no keyed version, so no block executes on it until the caller publishes one.
-    #[cfg(feature = "taira-cut")]
-    pub(in crate::state) fn into_state_with_history(
-        self,
-        input: &str,
-        configured_nexus: &iroha_config::parameters::actual::Nexus,
-        allow_durable_recovery: bool,
-        history: &impl SnapshotHistory,
-    ) -> Result<Box<State>, StateRestoreError> {
-        let map = SnapshotJsonMap::parse_admitted(
-            input,
-            "state",
-            STATE_SNAPSHOT_FIELDS,
-            &self.execution_budget,
-        )?;
-        self.restore_snapshot(
-            map,
-            allow_durable_recovery,
-            Some(configured_nexus),
-            history,
-            taira_source_build::build_source_state,
-        )
-    }
     fn into_state_from_snapshot_map(
         self,
         map: SnapshotJsonMap<'_>,
@@ -1874,25 +1845,7 @@ impl KuraSeed {
         // certify, and H1 restarts from signed genesis before any cut is acquired.
         let walked = history.observes(committed_height);
         let current_world = world.view();
-        // The imported schema starts at H. It has no H-1 native execution, hence no
-        // predecessor committee to reconstruct. A normal H+1 snapshot still checks H.
-        let adopted = self
-            .kura
-            .verified_adoption()
-            .filter(|approval| approval.record().height == committed_height);
-        if let Some(approval) = adopted
-            && (!keyed_state
-                || current_world.runtime_selection().id().map_err(|error| {
-                    native_execution_tip::TipRestoreError::History(error.to_string())
-                })? != approval.record().selection
-                || current_world.runtime_boundaries().iter().next().is_some())
-        {
-            return Err(native_execution_tip::TipRestoreError::from(
-                "import requires the approved keyed selection without an existing boundary",
-            )
-            .into());
-        }
-        let previous_world = if walked && adopted.is_none() {
+        let previous_world = if walked {
             Some(world.try_block_and_revert(&self.execution_budget)?)
         } else {
             None
@@ -2083,10 +2036,7 @@ type StateBuilder = fn(BuildStateInputs, bool, bool) -> Result<Box<State>, Merge
 
 /// The certified history that a decoded snapshot is checked against.
 ///
-/// A node has exactly one: its own journal ([`NodeHistory`]). The offline run that makes the
-/// first two blocks after the original Taira archive opens the converted State at the last
-/// archived height, where no certified successor exists yet. Its history is in
-/// `state::taira_successor::source`. Every other check of a restored State is the same for both.
+/// A node has exactly one: its own journal ([`NodeHistory`]).
 pub(in crate::state) trait SnapshotHistory {
     /// The last height whose block body is kept only as an archived original.
     fn last_archived(&self, kura: &Kura) -> Option<u64>;
@@ -2558,12 +2508,6 @@ impl DecodedServices {
         })
     }
 }
-
-#[path = "taira_successor/cold/reader.rs"]
-pub(super) mod taira_cold;
-#[cfg(feature = "taira-cut")]
-#[path = "taira_successor/source_build.rs"]
-mod taira_source_build;
 
 /// Exercise exact durable Fast boundary admission without constructing native State.
 #[cfg(test)]

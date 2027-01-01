@@ -2014,9 +2014,12 @@ async fn identifier_receipt_lookup_returns_not_found_without_an_admitted_claim()
 #[cfg(feature = "app_api")]
 #[tokio::test]
 async fn bond_routes_serve_registered_records_and_report_unknown_bonds() {
-    use iroha_data_model::bond::{
-        BondCashflowKind, BondCashflowTerms, BondDayCount, BondEntitlement, BondEntitlementId,
-        BondIdentifiers, BondRecord, BondTerms,
+    use iroha_data_model::{
+        asset::{AssetBalancePolicy, AssetDefinition},
+        bond::{
+            BondCashflowKind, BondCashflowTerms, BondDayCount, BondEntitlement, BondEntitlementId,
+            BondIdentifiers, BondRecord, BondTerms,
+        },
     };
     async fn body_json(response: axum::response::Response) -> norito::json::Value {
         let body = http_body_util::BodyExt::collect(response.into_body())
@@ -2038,7 +2041,7 @@ async fn bond_routes_serve_registered_records_and_report_unknown_bonds() {
         issuer: issuer.clone(),
         paying_agent: agent,
         payment_asset: AssetDefinitionId::derive_from_components(
-            domain,
+            domain.clone(),
             Name::from_str("eur").expect("asset name"),
         ),
         denomination: Quantity::from(50_u32),
@@ -2068,7 +2071,23 @@ async fn bond_routes_serve_registered_records_and_report_unknown_bonds() {
     };
     terms.validate().expect("valid zero-coupon terms");
     let record = BondRecord::registered(bond.clone(), terms, Quantity::from(100_u32));
-    let mut world = World::default();
+    // The bond's definition and the holders' accounts decide who may read its rows, so they are
+    // registered here as `RegisterBond` and a transfer of units would require.
+    let definition = AssetDefinition::numeric(
+        bond.clone(),
+        "Bond",
+        AssetBalancePolicy::Global,
+        Some(domain.clone()),
+    )
+    .build(&issuer);
+    let mut world = World::with(
+        [Domain::new(domain).build(&issuer)],
+        [&issuer]
+            .into_iter()
+            .chain(&holders)
+            .map(|account| Account::new(account.clone()).build(account)),
+        [definition],
+    );
     world.insert_bond_record_for_testing(record.clone());
     for (units, holder) in [10_u32, 20, 30].into_iter().zip(&holders) {
         world.insert_bond_entitlement_for_testing(BondEntitlement {
@@ -2079,8 +2098,12 @@ async fn bond_routes_serve_registered_records_and_report_unknown_bonds() {
         });
     }
     let app = mk_native_app_state_for_tests_with_world(world);
+    // The handler takes the bond from its path argument; unsigned, it does not read the URI.
+    let bond_uri: axum::http::Uri = format!("/v1/bonds/{bond}").parse().expect("bond uri");
     let response = handler_bond_get(
         State(app.clone()),
+        Method::GET,
+        bond_uri.clone(),
         HeaderMap::new(),
         crate::loopback_connect_info(),
         AxPath(bond.to_string()),
@@ -2098,6 +2121,7 @@ async fn bond_routes_serve_registered_records_and_report_unknown_bonds() {
     // The list is a collection page of record rows.
     let response = handler_bonds(
         State(app.clone()),
+        Method::GET,
         "/v1/bonds?limit=10".parse().expect("uri"),
         HeaderMap::new(),
         crate::loopback_connect_info(),
@@ -2117,6 +2141,7 @@ async fn bond_routes_serve_registered_records_and_report_unknown_bonds() {
     assert_eq!(page.get("next_cursor"), Some(&norito::json::Value::Null));
     let filtered = handler_bonds(
         State(app.clone()),
+        Method::GET,
         "/v1/bonds?filter=state.lifecycle%20%3D%20%22Matured%22"
             .parse()
             .expect("uri"),
@@ -2136,6 +2161,7 @@ async fn bond_routes_serve_registered_records_and_report_unknown_bonds() {
     let entitlements = |query: &str| {
         handler_bond_entitlements(
             State(app.clone()),
+            Method::GET,
             format!("/v1/bonds/{bond}/entitlements{query}")
                 .parse()
                 .expect("uri"),
@@ -2193,6 +2219,7 @@ async fn bond_routes_serve_registered_records_and_report_unknown_bonds() {
     );
     let response = handler_bond_entitlements(
         State(app.clone()),
+        Method::GET,
         format!("/v1/bonds/{unknown}/entitlements")
             .parse()
             .expect("uri"),
@@ -2205,6 +2232,8 @@ async fn bond_routes_serve_registered_records_and_report_unknown_bonds() {
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     let response = handler_bond_get(
         State(app.clone()),
+        Method::GET,
+        bond_uri.clone(),
         HeaderMap::new(),
         crate::loopback_connect_info(),
         AxPath(unknown.to_string()),
@@ -2216,6 +2245,8 @@ async fn bond_routes_serve_registered_records_and_report_unknown_bonds() {
     assert!(
         handler_bond_get(
             State(app),
+            Method::GET,
+            bond_uri,
             HeaderMap::new(),
             crate::loopback_connect_info(),
             AxPath("not-a-bond".to_owned()),

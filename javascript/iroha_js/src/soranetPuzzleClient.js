@@ -143,6 +143,9 @@ export class SoranetPuzzleClient {
       method: (method ?? "GET").toUpperCase(),
       headers,
       body: hasBody ? JSON.stringify(body) : undefined,
+      // The service never redirects. Fetch would repeat a custom credential header and the
+      // body to another origin.
+      redirect: "error",
     };
     const response = await this._fetchWithTimeout(url, init, timeout, options.signal);
     if (response.status < 200 || response.status >= 300) {
