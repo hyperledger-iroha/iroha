@@ -1663,7 +1663,7 @@ def test_hosted_node_slices_preserve_cargo_features_and_each_test_once(monkeypat
         assert kwargs.get("node_console", False) == ("--quiet" in command)
         if "--no-run" in command:
             assert command[:len(test)] == test
-            assert command[-1] == "--message-format=json-render-diagnostics"
+            assert command[-4:] == ["--jobs", "1", "--no-run", "--message-format=json-render-diagnostics"]
             compiled.append("--tests" in command)
             stdout = "\n".join(json.dumps({
                 "reason": "compiler-artifact", "package_id": "pkg", "target": {"kind": [kind], "name": name},

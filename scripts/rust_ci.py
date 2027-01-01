@@ -1187,7 +1187,9 @@ def _node_test_commands(command: list[str], part: str, root: Path, dry_run: bool
     """Partition all node harnesses together, preserving the complete Cargo feature graph."""
     first = part == NODE_SLICES[0]
     tests = [*command, "--tests"]
-    compile_flags = ["--no-run", "--message-format=json-render-diagnostics"]
+    # On a cold hosted runner the Core test binary can exhaust memory when
+    # linked alongside another target. Serialize only the inventory builds.
+    compile_flags = ["--jobs", "1", "--no-run", "--message-format=json-render-diagnostics"]
     docs = [[*command, "--doc"]] if first else []
     if dry_run:
         return [
