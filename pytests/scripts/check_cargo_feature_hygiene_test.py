@@ -1432,8 +1432,10 @@ def test_peer_transport_selects_the_native_cipher_only_for_its_consumer() -> Non
     peers = _guarded_document("iroha_p2p")
     assert _guarded_errors("iroha_crypto", crypto) == []
     assert "p2p-accel" in FEATURE_HYGIENE.CONTEXTUAL_SHIPPING_FEATURES["iroha_crypto"]
-    assert crypto["features"]["p2p-accel"] == ["dep:aws-lc-rs"]
+    assert crypto["features"]["p2p-accel"] == ["dep:aws-lc-rs", "aes-gcm/aes"]
     assert crypto["dependencies"]["aws-lc-rs"]["optional"] is True
+    assert crypto["dependencies"]["aes-gcm"]["default-features"] is False
+    assert "aes" not in crypto["dependencies"]["aes-gcm"]["features"]
     assert "p2p-accel" in peers["features"]["default"]
     assert peers["features"]["p2p-accel"] == ["iroha_crypto/p2p-accel"]
 

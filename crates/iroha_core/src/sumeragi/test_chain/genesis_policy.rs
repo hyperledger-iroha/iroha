@@ -203,7 +203,7 @@ mod tests {
 
     #[test]
     fn state_bound_fixture_genesis_signs_the_policies_its_native_execution_derives() {
-        super::super::init_fixture_registry();
+        iroha_genesis::init_instruction_registry();
         let chain_id = ChainId::from("genesis-policy-fixture");
         let key = KeyPair::from_seed(vec![0xCE; 32], Algorithm::Ed25519);
         let account = AccountId::new(key.public_key().clone());
@@ -305,7 +305,7 @@ mod tests {
         };
         use iroha_model_base::domain::DomainId;
 
-        super::super::init_fixture_registry();
+        iroha_genesis::init_instruction_registry();
         let chain_id = ChainId::from("state-bound-explicit-staking");
         let key = KeyPair::from_seed(vec![0xCE; 32], Algorithm::Ed25519);
         let account = AccountId::new(key.public_key().clone());
@@ -427,7 +427,7 @@ mod tests {
         use iroha_data_model::isi::Register;
         use iroha_model_base::domain::DomainId;
 
-        super::super::init_fixture_registry();
+        iroha_genesis::init_instruction_registry();
         let chain_id = ChainId::from("genesis-policy-fixture");
         let key = KeyPair::from_seed(vec![0xCE; 32], Algorithm::Ed25519);
         let account = AccountId::new(key.public_key().clone());
