@@ -61,15 +61,10 @@ fn table_refused(reason: impl std::fmt::Display) -> Attempt<ValidationFail> {
     ValidationFail::NotPermitted(format!("multisig reservation table refused: {reason}")).into()
 }
 
-/// Encode the occurrences of the State at the cut for a checkpoint candidate. The key is
-/// the original occurrence, the value its mapped occurrence and its instruction hash.
-///
-/// This does not decide which proposals belong into the table. The validators sign its
-/// [`TairaReservationCommitment`], and [`verify_restored_reservations`] compares it.
-///
-/// # Errors
-/// Rejects an occurrence that has two uses, under the same or under different proposals.
-pub fn taira_reservation_rows(
+/// The reservation table for `slots`. The key is the original occurrence, the value its mapped
+/// occurrence and its instruction hash. No released program writes this table.
+#[cfg(test)]
+pub(super) fn taira_reservation_rows(
     slots: &BTreeMap<Hash, (Hash, Hash)>,
 ) -> Result<BTreeMap<StatePath, Vec<u8>>, Attempt<ValidationFail>> {
     let mut rows = BTreeMap::new();
@@ -93,10 +88,8 @@ pub fn taira_reservation_rows(
 
 /// Check every pair of the reservation table in `rows` and measure the table. Other keys
 /// are ignored. A table without rows has the count zero.
-///
-/// # Errors
-/// Rejects an incomplete pair, a row at a foreign key and bytes that are not canonical.
-pub fn measure_taira_reservations(
+#[cfg(test)]
+fn measure_taira_reservations(
     rows: &BTreeMap<StatePath, Vec<u8>>,
 ) -> Result<TairaReservationCommitment, Attempt<ValidationFail>> {
     measure(rows.iter().filter(|(k, _)| in_namespace(k)), |k| {
@@ -104,11 +97,9 @@ pub fn measure_taira_reservations(
     })
 }
 
-/// Require exactly the signed reservation table in a commissioned target.
-///
-/// # Errors
-/// Rejects missing rows (including total removal), extra rows and byte drift.
-pub fn verify_taira_reservations(
+/// Require exactly the signed reservation table.
+#[cfg(test)]
+fn verify_taira_reservations(
     rows: &BTreeMap<StatePath, Vec<u8>>,
     signed: &TairaReservationCommitment,
 ) -> Result<(), Attempt<ValidationFail>> {

@@ -90,8 +90,9 @@ digest in 48-bit limbs and eight canonical little-endian u64 pad words.
 [The two-block circuit](source.rs) uses [two custom gates](sha_gates.rs)
 and the same pad targets in all three equations. In the stable build
 the two slots cost 6,526 and 6,528 gates for this check, including
-input and output constraints. The inner hash
-covers the salted strided encoding. The late SHA-384 digest covers
+input and output constraints. The inner input to the wrapper is now a hiding commitment
+to the SHA-384 digest of the salted strided encoding. The late commitment
+hides another SHA-384 digest. That digest covers
 `KP/ROUTE/MASKED-UV/1`, a fresh 32-byte salt, n as a little-endian u64,
 then U followed by V in canonical extension coordinates.
 
@@ -101,6 +102,41 @@ For each point the circuit derives 20 repeated squares starting with t,
 two multipliers, eight pad weights, the public target and the adjusted
 target. The route study uses bounded sampling of canonical field words
 from fresh OS randomness for all five groups of masks and salts.
+
+## Hiding the two digests
+
+[The implementation](hiding.rs) applies a compressed variant of the
+[Halevi–Micali construction](https://people.csail.mit.edu/shaih/pubs/hm96.pdf)
+to each digest. Each digest M is eight base words containing 48 bits
+apiece. Draw independent uniform Goldilocks words A[8], B[13] and
+s[20] separately for each role. Use a one-byte role, 1 for the source
+and 2 for the product. Write field words as canonical little-endian u64
+and the intermediate hash Y as its 48 raw bytes.
+
+```text
+Y    = SHA384("KP/HM/R/1" || role || A || B)
+C[i] = M[i] + A[i] + Σ_{0≤j<13} s[i+j] B[j]
+seal = SHA384("KP/HM/C/1" || role || Y || s || C)
+```
+
+The source seal is private inside the existing wrapper. The product
+seal occupies the same 48-byte field as before. The prover reconstructs
+the two commitment preimages independently, multiplying by columns
+instead of rows. The 41 words per commitment never travel to the reader.
+The augmented source table uses domain `KP/TERMINAL/FRESH18/1` before
+`KP/TERMINAL/ENCODED/1`, the 32-byte salt, the u64 length and the
+canonical coefficients.
+
+For a fixed commitment preimage, opening Y to the same A and B fixes
+M given s and C. Ordinary binding requires collision resistance of the
+domain-separated hashes, including the hashes of the full vectors.
+The [finite counting argument](formal/README.md#hiding-the-digests)
+treats Y as an arbitrary 384-bit function of A and B. It bounds the
+statistical effect of each digest on its seal for fresh independent
+coins. It gives no proof of knowledge of any vector. The parent still
+checks only the source wrapper and uses the product seal for challenges.
+The test drops the coins after private correspondence checks. A real
+opening must verify these additional relations as well.
 
 ## One common remainder per vector
 
@@ -151,6 +187,75 @@ combined equations. It still needs a hiding opening that binds each
 remainder to its vector under the inner and late digests, including
 the support and encoding rules. A recipient has no private capture.
 
+## Computing all three remainders from the early source
+
+The [source view](support.rs) takes the number of private classes from
+the fixed layout. It checks the omitted suffix for zero. Its 434,019
+base words comprise 433,563 private classes, 346 outer masks, 92 labels
+and 18 free words. Occupancy never depends on the values in a witness.
+The two ordinary anchor words land at physical positions 983,778 and
+983,779. Each label with anchor k contributes its own weight minus the
+weight at physical anchor k. This subtraction applies to every occurrence
+of that anchor. The test reconstructs the full source, checks its digest
+and checks y using the transposed weights on the compact coordinates.
+
+The [direct calculation](middle.rs) computes the three cubics from those
+coordinates and the eight pads. All polynomial operations below can be
+performed modulo the same monic quartic M. Write a subproblem of length
+m as T A Gₘ = Dₐ + Tᵐ yₐ + T^(m+1) Hₐ, and similarly for B. D and H
+here exclude the pad cubics. A leaf has X = y equal to its input and
+both sides zero. At the next level put w = Tᵐ, r equal to the next
+point coordinate and q = 1 − r. The update is
+
+```text
+X = A + w B                    G₂ₘ = Gₘ (r + q w)
+D = r T Gₘ A + w (q Dₐ + r Dᵦ)
+y = q yₐ + r yᵦ
+H = q Gₘ B + q Hₐ + r Hᵦ
+```
+
+The cross term w(q T A Gₘ + r T B Gₘ) supplies the middle coefficient.
+The other terms have degrees strictly below 2m or strictly above 2m.
+No coordinate is inverted. Add L to D and R to H at the root. The
+circuit uses the resulting 12 private extension words. The test compares
+every one to independent long division of X, U and V. Only the direct
+calculation skips the materialized late vectors. The full prover still
+constructs and hashes both vectors before deriving the evaluation points.
+
+The public multiplication tables hold 15,680 bytes. Each live input
+chunk holds 1,024 base words. Only chunks that consist entirely of
+fixed padding are skipped. These are local array sizes, excluding
+recursion, worker stacks, the dense reference checks and the wallet.
+
+## One linear equation per parent
+
+[The packed check](linear_form.rs) uses the direct product E × E × K
+with z = (u, v, t) for the two quadratic points and the quartic point.
+Each equation stays in its own coordinates. With a = z G(z) and
+c = z^(n+1), the weights on X, U, V, L and R at index j are respectively
+
+```text
+a zʲ,  −zʲ,  −c zʲ,  zʲ,  c zʲ.
+```
+
+The target is zⁿ y. The first three vectors have n entries each and
+the last two have four each. A native pass over 3n + 8 coefficients uses
+two 1,024-entry power tables. In each active parent the circuit evaluates
+the same expression on the cubics by Horner's rule, sharing L − U and
+R − V across points. It checks four quadratic coordinates separately
+and keeps the parents separate. No batching randomness or new field
+assumption is needed for the identity. No opening is serialized.
+
+The diagnostic still lacks a public proof that the cubics belong to
+the two sealed inputs. Recomputing these SHA-384 digests in each parent
+with [the current compression circuit](source.rs) would need 65,537
+source blocks and 262,145 product blocks per parent. Each block has
+64 expansion sums, 160 round sums and eight feed-forward sums. A regular
+sum takes 11 sigma gates and three limb gates. A feed-forward sum takes
+three limb gates. At 3,160 gates per block, compression alone would
+require 2,070,950,240 gates across the two slots. This count applies to
+direct expansion with these gates only.
+
 ## Joint masking at fixed points
 
 For each t in (u, v, τ), form the eight weights
@@ -172,6 +277,46 @@ uniform pad words make the three **combined** masked sides jointly
 uniform in E² × K. The same conclusion applies separately to the
 adjusted targets. It excludes their simultaneous release, individual
 vectors, seals and adaptive query selection. No response is released.
+
+## Masking the individual evaluations
+
+[The encoder](sizing.patch) samples 18 more base words p at positions
+s through s+17 with s = 2²⁰ − 64. The entire aligned 32-word block has
+zero public weights. The first five point rounds have zero contribution
+from it. At fixed draws its subsequent influence on point messages is
+through the single quadratic word δ = Σⱼ χⱼ pⱼ, with χ the low five-bit
+basis. The previous 92 encoding masks and all 346 outer mask words remain.
+
+For a change to these 18 words, put
+
+```text
+P(t)   = Σⱼ pⱼ t^j
+H(t)   = Σⱼ pⱼ Σ_{k<j} χₖ t^(j−1−k)
+top    = (1−r₅) ∏_{i=6..19} rᵢ
+prefix = Σ_{k<s} χᵣ(k) t^(s−1−k)
+ΔX(t)  = t^s P(t)
+ΔV(t)  = prefix P(t) + top H(t)
+Δy     = top δ
+```
+
+[The native check and both slots](block_mask.rs) require nonzero top
+and 18 nonzero pivots without row swaps. The rows are the coordinates
+of P at u, v, τ, followed by H in the same order and the two coordinates
+of δ. The circuit builds H one column at a time by h₀ = 0 and
+hⱼ₊₁ = t hⱼ + χⱼ. It uses unit denominators for these guards in
+inactive slots. The host separately constructs the 26-column map to
+(y, X, U, V) using all 18 block and eight cubic directions. It sums the
+low triangle directly, then solves for the high part. A full-length
+test compares a dense linear combination with the actual convolution.
+
+At fixed accepted challenges and δ, the 18-word block leaves 16 free
+base coordinates for X and V at the three points. With fixed cubics
+these determine U. With all eight cubic words independently uniform
+and the earlier eight-column guard, all 24 coordinates are jointly
+uniform for fixed challenges. The actual outer wrapper depends on the
+cubics. The [conditional model](formal/README.md#individual-evaluations)
+keeps those cubics fixed when handling the wrapper. No individual
+response is sent. These statements exclude any future opening proof.
 
 ## Routing equation
 
@@ -236,9 +381,9 @@ of framing. It cannot authorize a payment.
 
 [The formal results](formal/README.md) cover the conditional interactive
 routing calculation, selector alignment, the direct product identity,
-the common reduction, fixed-point mask counts and local SHA-384 arithmetic.
+the common reduction, block masks, conditional hiding counts and local SHA-384 arithmetic.
 They assume correct terminal reads of one fixed public table. They do
-not prove hiding, Fiat–Shamir security, soundness of the other monetary
+not prove end-to-end hiding, Fiat–Shamir security, soundness of the other monetary
 rounds, quantum knowledge extraction or recursive composition. The
 auxiliary key has no monetary authority. A complete replacement would
 need to establish all of these properties and close the layout again
@@ -246,11 +391,11 @@ with both private opening verifiers present.
 
 ## Reproduction checks
 
-The three-leg test uses 23,428 pre-finalization gates and 25,088 aligned
+The three-leg test uses 23,870 pre-finalization gates and 25,344 aligned
 rows in the reduction. Alignment repeats constraints only in the public
 plan. The builder adds no-op rows, blinding and padding separately and
 checks an exact final degree of 32,768. The stable plan has ten gate
-families, 429,043 private classes before zero padding and 1,050,260
+families, 433,563 private classes before zero padding and 1,062,093
 nonzero routing entries. The 183 public words include both complete
 carries. The auxiliary FRI proof takes 131,586 bytes and stays local.
 Neither the unused rows nor the auxiliary proof count as an opening.
@@ -261,12 +406,17 @@ The routing timer includes these negative checks. Each Receive
 uses two distinct active parents. The log field `private_tensor_reads`
 counts the four original reads. The `quartic_circuit` line counts all
 six equations and 24 private extension words for the two slots.
-The separate role of the ordinary verifier is unchanged.
+The `middle_fold` line checks the 12 private coefficients against
+the dense reference for the current step. The `joint_form` line reports
+the eight base coordinates for the full linear check. Both are private
+prover checks. The separate role of the ordinary verifier is unchanged.
 
-The [conditional mask count](formal/README.md#joint-distribution-of-the-masked-words)
-covers the 3,264 bytes of masked messages. It also considers what
-would be disclosed by four evaluation words in the earlier gap study.
-The direct split has separate fixed-point counts for the individual
-point sets and for the combined sides. These analyses assume uniform
-masks at a fixed prefix. The two seals and
-the routing coordinates are outside the count.
+The [conditional count](formal/README.md#joint-distribution-of-the-masked-words)
+covers the 3,264 bytes of masked messages. The
+[joint count](formal/README.md#joint-count-with-both-masked-evaluations)
+includes those messages and the three evaluations each of X and V.
+It fixes the cubics and uses independent reference seals. In that
+model the first five challenges can depend on the visible messages.
+Preserving the low fold preserves the entire target tape. This
+excludes routing coordinates, any additional opening messages and
+the effect of conditioning on acceptance in the real wallet.

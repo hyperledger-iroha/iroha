@@ -736,6 +736,7 @@ fn the_block_budget_charges_one_reservation_and_the_copied_bytes_per_ballot() {
         check_block_ballot_budget(
             world.parameters(),
             |scope| world.parliament_anonymous_boards().get(scope),
+            |_| false,
             ballots.iter().copied(),
         )
     };

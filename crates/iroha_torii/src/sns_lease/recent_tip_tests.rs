@@ -155,7 +155,16 @@ fn lease_default_finality_allowance_handles_consecutive_maximum_payments_and_rel
     // Two genuine 10 MiB signed payments remain the current cut and its parent.
     // The generic 48 MB query split permanently refuses this valid original.
     assert_eq!(chain.height(), 3);
-    assert!(current_lease_tip(&view, 3, lease_source_limits(48_000_000), &budget).is_err());
+    let refused = current_lease_tip(&view, 3, lease_source_limits(48_000_000), &budget)
+        .err()
+        .unwrap();
+    // A busy pool gives this split for a moment only: the client must see that it can ask again.
+    assert!(matches!(
+        crate::native_projection_response::reduced_credit_refusal(refused),
+        Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+            iroha_data_model::query::error::QueryExecutionFail::CapacityLimit
+        ))
+    ));
     let original_limits = limits.decode_limits().unwrap();
     let old_limit = norito::core::DecodeBudgetContext::new(original_limits);
     assert!(

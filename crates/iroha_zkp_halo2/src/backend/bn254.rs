@@ -13,7 +13,7 @@ use halo2curves::{
     CurveExt as _,
     bn256::{Fr, G1, G1Affine},
     ff::{Field, FromUniformBytes, PrimeField},
-    group::{Group as HaloGroup, GroupEncoding},
+    group::{Curve as _, Group as HaloGroup, GroupEncoding},
     msm::msm_best,
 };
 /// Scalar field element over BN254 (`Fr`).
@@ -212,10 +212,10 @@ impl IpaBackend for Bn254Backend {
                 actual: scalars.len(),
             });
         }
-        let affine_bases = bases
-            .iter()
-            .map(|base| G1Affine::from(base.0))
-            .collect::<Vec<_>>();
+        // One shared inversion for all bases, not one inversion for each of them.
+        let projective = bases.iter().map(|base| base.0).collect::<Vec<_>>();
+        let mut affine_bases = vec![G1Affine::default(); bases.len()];
+        G1::batch_normalize(&projective, &mut affine_bases);
         let coeffs = scalars.iter().copied().map(Into::into).collect::<Vec<_>>();
         Ok(GroupElem::from_projective(msm_best(&coeffs, &affine_bases)))
     }

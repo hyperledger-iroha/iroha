@@ -46,6 +46,52 @@ pub(super) fn populate_store(config: &Config, blocks: u64) {
     drop(kura);
 }
 
+#[test]
+fn replay_and_storage_refuse_a_checkpoint_of_another_network() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = store_config(root.path());
+    populate_store(&config, 2);
+    let before = tree(root.path());
+    config.snapshot.upgrade_checkpoint =
+        iroha_config::parameters::user::SnapshotUpgradeCheckpoint {
+            height: Some(2),
+            block_hash: Some("01".repeat(32)),
+        };
+    let replay = check_replay_then(&config, |_| panic!("refused replay released an export"))
+        .map(|_| ())
+        .unwrap_err();
+    let floor = runtime_floor_attestation::replay_exact_checkpoint(&config, 1)
+        .map(|_| ())
+        .unwrap_err();
+    let storage = crate::compatibility_probe::check_storage(&config).unwrap_err();
+    for error in [format!("{replay:?}"), format!("{floor:?}"), storage] {
+        assert!(error.contains("only the original Taira network"), "{error}");
+    }
+    assert_eq!(tree(root.path()), before);
+}
+
+#[test]
+fn replayed_adoption_anchor_requires_the_operator_checkpoint_even_after_snapshot_restore() {
+    use iroha_config::parameters::user::UpgradeCheckpoint;
+    use iroha_core::state::upgrade_checkpoint::{
+        require_replayed_anchor, require_restored_adoption,
+    };
+    let store = iroha_core::sumeragi::certified_chain::AdoptedTairaStore::new(3, 3);
+    let state = store.state();
+    let network = state.network_id_ref();
+    let anchor = iroha_core::runtime::checkpoint::committed_anchor(&state.world_view()).unwrap();
+    let mut configured = UpgradeCheckpoint {
+        height: anchor.record.height,
+        block_hash: anchor.record.block_hash,
+    };
+    require_restored_adoption(state, network, Some(&configured), true).unwrap();
+    assert!(require_restored_adoption(state, network, Some(&configured), false).is_err());
+    require_replayed_anchor(state, network, Some(&configured)).unwrap();
+    assert!(require_replayed_anchor(state, network, None).is_err());
+    configured.block_hash[0] ^= 1;
+    assert!(require_replayed_anchor(state, network, Some(&configured)).is_err());
+}
+
 /// Every file under `root` with its bytes and modification time.
 pub(super) fn tree(root: &Path) -> BTreeMap<PathBuf, (Vec<u8>, SystemTime)> {
     let mut files = BTreeMap::new();

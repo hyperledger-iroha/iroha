@@ -1,7 +1,8 @@
 //! Count-first, allocation-bounded JSON serialization.
 use super::{
     JsonObjectKey, JsonSerialize, MAX_JSON_VALUE_NESTING_DEPTH, U128_DECIMAL_DIGITS, Value,
-    format_u128_decimal, native,
+    bounded_frame_hex::upper_hex_pair, canonical_base64::base64_digits, format_u128_decimal,
+    native,
 };
 use std::{
     alloc::{Layout, alloc},
@@ -73,22 +74,12 @@ pub trait JsonWriteSink {
     /// Append uppercase hex digits. Custom sinks can refuse each digit separately.
     #[doc(hidden)]
     fn write_upper_hex_digits(&mut self, bytes: &[u8]) -> Result<(), BoundedJsonError> {
-        for &byte in bytes {
-            for digit in super::bounded_frame_hex::upper_hex_pair(byte) {
-                self.push(char::from(digit))?;
-            }
-        }
-        Ok(())
+        write_digits_scalar(self, bytes, upper_hex_pair)
     }
-    /// Append complete base64 blocks, preserving each fallible character append.
+    /// Append complete standard Base64 blocks. The stream owns the final padding.
     #[doc(hidden)]
     fn write_base64_blocks(&mut self, blocks: &[[u8; 3]]) -> Result<(), BoundedJsonError> {
-        for &block in blocks {
-            for digit in super::canonical_base64::base64_digits(block) {
-                self.push(char::from(digit))?;
-            }
-        }
-        Ok(())
+        write_digits_scalar(self, blocks, base64_digits)
     }
     /// Write the separator and quoted wire name for a derived field.
     #[doc(hidden)]
@@ -130,6 +121,36 @@ pub trait JsonWriteSink {
         None
     }
 }
+
+fn write_digits_scalar<T: Copy, const N: usize>(
+    sink: &mut (impl JsonWriteSink + ?Sized),
+    input: &[T],
+    encode: impl Fn(T) -> [u8; N],
+) -> Result<(), BoundedJsonError> {
+    for &value in input {
+        for digit in encode(value) {
+            sink.push(char::from(digit))?;
+        }
+    }
+    Ok(())
+}
+
+/// Batch ASCII conversion without a second string proportional to the input.
+fn append_digits<T: Copy, const N: usize>(
+    output: &mut String,
+    input: &[T],
+    encode: impl Fn(T) -> [u8; N],
+) {
+    let mut batch = [[0; N]; 64];
+    for chunk in input.chunks(batch.len()) {
+        let used = &mut batch[..chunk.len()];
+        for (digits, &value) in used.iter_mut().zip(chunk) {
+            *digits = encode(value);
+        }
+        output.push_str(std::str::from_utf8(used.as_flattened()).expect("ASCII digits"));
+    }
+}
+
 pub(super) struct UnboundedJsonSink<'a> {
     output: &'a mut String,
 }
@@ -150,6 +171,18 @@ impl JsonWriteSink for UnboundedJsonSink<'_> {
     }
     fn write_string_content(&mut self, value: &str) -> Result<(), BoundedJsonError> {
         super::escape::write_content(value, self.output);
+        Ok(())
+    }
+    fn write_upper_hex_digits(&mut self, bytes: &[u8]) -> Result<(), BoundedJsonError> {
+        // Short prefixes cost less to append directly than to stage a batch.
+        if bytes.len() < 4 {
+            return write_digits_scalar(self, bytes, upper_hex_pair);
+        }
+        append_digits(self.output, bytes, upper_hex_pair);
+        Ok(())
+    }
+    fn write_base64_blocks(&mut self, blocks: &[[u8; 3]]) -> Result<(), BoundedJsonError> {
+        append_digits(self.output, blocks, base64_digits);
         Ok(())
     }
     fn reserve(&mut self, additional: usize) -> Result<(), BoundedJsonError> {
@@ -211,26 +244,33 @@ impl<'a> CheckedJsonSink<'a> {
         Ok(start..self.length)
     }
 
-    // Both alphabets emit fixed-width ASCII. Count complete groups without
-    // encoding them, or initialize their admitted destination directly.
     fn write_digits<T: Copy, const N: usize>(
         &mut self,
         input: &[T],
         encode: impl Fn(T) -> [u8; N],
     ) -> Result<(), BoundedJsonError> {
-        let count = input.len().min(self.remaining() / N);
-        let range = self.admit(count * N)?;
+        let length = input
+            .len()
+            .checked_mul(N)
+            .ok_or(BoundedJsonError::BodyTooLarge)?;
+        if length > self.remaining() {
+            // A serializer can resume after a refusal. Leave it at exactly
+            // the same digit as individual pushes, including inside a block.
+            if let Destination::Count { limit } = self.destination {
+                self.length = limit;
+                return Err(BoundedJsonError::BodyTooLarge);
+            }
+            return write_digits_scalar(self, input, encode);
+        }
+        // Only advance the cursor once every byte in the exact range is initialized.
+        let end = self.length + length;
         if let Destination::Exact(output) = &mut self.destination {
-            for (slot, &item) in output[range].chunks_exact_mut(N).zip(input) {
-                slot.write_copy_of_slice(&encode(item));
+            let (blocks, _) = output[self.length..end].as_chunks_mut::<N>();
+            for (digits, &value) in blocks.iter_mut().zip(input) {
+                digits.write_copy_of_slice(&encode(value));
             }
         }
-        // A cap inside a group must leave the same prefix and refusal as push.
-        if let Some(&next) = input.get(count) {
-            for digit in encode(next) {
-                self.push(char::from(digit))?;
-            }
-        }
+        self.length = end;
         Ok(())
     }
 
@@ -276,11 +316,11 @@ impl JsonWriteSink for CheckedJsonSink<'_> {
     }
 
     fn write_upper_hex_digits(&mut self, bytes: &[u8]) -> Result<(), BoundedJsonError> {
-        self.write_digits(bytes, super::bounded_frame_hex::upper_hex_pair)
+        self.write_digits(bytes, upper_hex_pair)
     }
 
     fn write_base64_blocks(&mut self, blocks: &[[u8; 3]]) -> Result<(), BoundedJsonError> {
-        self.write_digits(blocks, super::canonical_base64::base64_digits)
+        self.write_digits(blocks, base64_digits)
     }
 
     fn begin_container(&mut self) -> Result<(), BoundedJsonError> {
@@ -356,8 +396,8 @@ where
     // SAFETY: the exact pass writes each admitted range in order and its
     // final cursor covers the entire destination.
     let output = unsafe { output.assume_init() };
-    // The boxed sink only appends complete `&str` slices, UTF-8-encoded
-    // chars and ASCII digits. Its checked final length covers the destination.
+    // The sink only appends UTF-8 strings, encoded chars and ASCII digits.
+    // Its checked final length covers the whole destination.
     debug_assert!(std::str::from_utf8(&output).is_ok());
     Ok(output)
 }
@@ -722,6 +762,33 @@ pub(super) fn write_number_to<S: JsonWriteSink + ?Sized>(
         native::Number::F64(value) => write_f64_to(value, output),
     }
 }
+
+/// Format a native number, boolean or null for a typed parser. Reuse the
+/// checked value writer so exponent signs and nonfinite floats stay identical.
+pub(super) fn scalar_text<'a>(
+    value: &Value,
+    buffer: &'a mut [u8],
+) -> Result<&'a str, BoundedJsonError> {
+    struct ScalarSink<'a>(&'a mut [u8]);
+
+    impl JsonWriteSink for ScalarSink<'_> {
+        fn push(&mut self, value: char) -> Result<(), BoundedJsonError> {
+            self.push_str(value.encode_utf8(&mut [0; 4]))
+        }
+
+        fn push_str(&mut self, value: &str) -> Result<(), BoundedJsonError> {
+            std::io::Write::write_all(&mut self.0, value.as_bytes())
+                .map_err(|_| BoundedJsonError::BodyTooLarge)
+        }
+    }
+
+    let capacity = buffer.len();
+    let mut sink = ScalarSink(buffer);
+    write_value_to(value, &mut sink, 1)?;
+    let used = capacity - sink.0.len();
+    std::str::from_utf8(&buffer[..used]).map_err(|_| BoundedJsonError::LengthMismatch)
+}
+
 fn write_f64_to<S: JsonWriteSink + ?Sized>(
     value: f64,
     output: &mut S,
@@ -745,8 +812,33 @@ fn write_f64_to<S: JsonWriteSink + ?Sized>(
         output.push_str(formatted)
     }
 }
+/// Kept in this private module so custom writers always use their JSON text.
+pub struct Scalar(pub(super) Value);
+
+impl Scalar {
+    // Match number::parse, including the storage variant for positive signed
+    // integers and for wide inputs whose decimal text fits in a u64.
+    #[inline]
+    fn number(number: native::Number) -> Option<Self> {
+        use native::Number::{F64, I64, U64, U128};
+
+        Some(Self(Value::Number(match number {
+            I64(n) if n >= 0 => U64(n as u64),
+            U128(n) if n <= u128::from(u64::MAX) => U64(n as u64),
+            F64(_) => return None,
+            n => n,
+        })))
+    }
+}
+
 /// Typed, straight-line JSON writer with an opt-in checked sink path.
 pub trait FastJsonWrite {
+    /// Forward built-in scalar writers through the `JsonSerialize` blanket impl.
+    #[doc(hidden)]
+    #[inline]
+    fn __norito_fast_json_scalar(&self) -> Option<Scalar> {
+        None
+    }
     /// Fixed JSON object field order, when independent of the serialized value.
     ///
     /// Derived named structs report their emitted fields after renaming and
@@ -794,6 +886,14 @@ pub fn write_json_unbounded<T: FastJsonWrite + ?Sized>(value: &T, output: &mut S
         .expect("checked JSON writer must accept the unbounded sink");
 }
 impl FastJsonWrite for Value {
+    #[inline]
+    fn __norito_fast_json_scalar(&self) -> Option<Scalar> {
+        match *self {
+            Value::Bool(b) => b.__norito_json_scalar(),
+            Value::Number(n) => Scalar::number(n),
+            _ => None,
+        }
+    }
     fn write_json(&self, output: &mut String) {
         write_value_to(self, &mut UnboundedJsonSink::new(output), usize::MAX)
             .expect("an ordinary string accepts every JSON value");
@@ -812,6 +912,10 @@ impl<T: JsonSerialize + ?Sized> FastJsonWrite for Box<T> {
 }
 /// Bridge: any type with a typed writer can serve as a JSON serializer.
 impl<T: FastJsonWrite> JsonSerialize for T {
+    #[inline]
+    fn __norito_json_scalar(&self) -> Option<Scalar> {
+        self.__norito_fast_json_scalar()
+    }
     fn json_serialize(&self, output: &mut String) {
         self.write_json(output)
     }
@@ -820,6 +924,10 @@ impl<T: FastJsonWrite> JsonSerialize for T {
     }
 }
 impl JsonSerialize for bool {
+    #[inline]
+    fn __norito_json_scalar(&self) -> Option<Scalar> {
+        Some(Scalar(Value::Bool(*self)))
+    }
     fn json_serialize(&self, output: &mut String) {
         output.push_str(if *self { "true" } else { "false" });
     }
@@ -839,6 +947,10 @@ macro_rules! impl_nonzero_json {
     ($($ty:ty),+ $(,)?) => {$(impl_nonzero_json!(@one $ty);)+};
     (@one $ty:ty) => {
         impl JsonSerialize for $ty {
+            #[inline]
+            fn __norito_json_scalar(&self) -> Option<Scalar> {
+                self.get().__norito_json_scalar()
+            }
             fn json_serialize(&self, output: &mut String) {
                 self.get().json_serialize(output);
             }
@@ -971,6 +1083,10 @@ impl<T: JsonSerialize> JsonSerialize for Vec<T> {
 macro_rules! integer_writers {
     ($wide:ty, $write:ident, $checked:ident, $visit:ident; $($ty:ty),+ $(,)?) => {$(
         impl FastJsonWrite for $ty {
+            #[inline]
+            fn __norito_fast_json_scalar(&self) -> Option<Scalar> {
+                Scalar::number(native::Number::from(*self as $wide))
+            }
             fn write_json(&self, output: &mut String) {
                 super::$write(output, *self as $wide);
             }
@@ -1070,6 +1186,10 @@ impl FastJsonWrite for f64 {
     }
 }
 impl<T: FastJsonWrite + ?Sized> FastJsonWrite for &T {
+    #[inline]
+    fn __norito_fast_json_scalar(&self) -> Option<Scalar> {
+        (**self).__norito_fast_json_scalar()
+    }
     fn write_json(&self, output: &mut String) {
         (**self).write_json(output);
     }
@@ -1078,6 +1198,10 @@ impl<T: FastJsonWrite + ?Sized> FastJsonWrite for &T {
     }
 }
 impl<T: FastJsonWrite + ?Sized> FastJsonWrite for &mut T {
+    #[inline]
+    fn __norito_fast_json_scalar(&self) -> Option<Scalar> {
+        (**self).__norito_fast_json_scalar()
+    }
     fn write_json(&self, output: &mut String) {
         (**self).write_json(output);
     }
@@ -1385,6 +1509,72 @@ mod tests {
     }
 
     #[test]
+    fn binary_strings_preserve_every_digit_and_refusal_prefix() {
+        use crate::json::{write_base64_json_to, write_upper_hex_json_string_to};
+
+        struct Digits(String, usize);
+        impl JsonWriteSink for Digits {
+            fn push(&mut self, ch: char) -> Result<(), BoundedJsonError> {
+                if self.0.len() == self.1 {
+                    return Err(BoundedJsonError::AllocationFailed);
+                }
+                self.0.push(ch);
+                Ok(())
+            }
+            fn push_str(&mut self, _: &str) -> Result<(), BoundedJsonError> {
+                panic!("custom sinks must see individual digits")
+            }
+        }
+
+        fn check(
+            expected: &str,
+            write: impl Fn(&mut dyn JsonWriteSink) -> Result<(), BoundedJsonError>,
+        ) {
+            let mut text = String::new();
+            write(&mut UnboundedJsonSink::new(&mut text)).unwrap();
+            assert_eq!(text, expected);
+            for limit in 0..=expected.len() {
+                let fits = limit == expected.len();
+                let mut custom = Digits(String::new(), limit);
+                assert_eq!(
+                    write(&mut custom),
+                    fits.then_some(()).ok_or(BoundedJsonError::AllocationFailed)
+                );
+                assert_eq!(custom.0, expected[..limit]);
+
+                let mut count = CheckedJsonSink::new(Destination::Count { limit });
+                assert_eq!(
+                    write(&mut count),
+                    fits.then_some(()).ok_or(BoundedJsonError::BodyTooLarge)
+                );
+                assert_eq!(count.length, limit);
+                assert_exact_write(limit, &expected.as_bytes()[..limit], |exact| {
+                    assert_eq!(
+                        write(exact),
+                        fits.then_some(()).ok_or(BoundedJsonError::LengthMismatch)
+                    );
+                });
+            }
+        }
+
+        check("\"FF01\"", |out| {
+            write_upper_hex_json_string_to(&[255, 1], out)
+        });
+        let bytes: Vec<u8> = (0..=255).collect();
+        let hex: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
+        check(&format!("\"{hex}\""), |out| {
+            write_upper_hex_json_string_to(&bytes, out)
+        });
+        for tail in 0..=2 {
+            let mut bytes = [0xfb, 0xff, 0xbf].repeat(65);
+            bytes.extend_from_slice(&[0xff; 2][..tail]);
+            let padding = ["", "/w==", "//8="][tail];
+            let expected = format!("\"{}{padding}\"", "+/+/".repeat(65));
+            check(&expected, |out| write_base64_json_to(&bytes, out));
+        }
+    }
+
+    #[test]
     fn private_string_sinks_preserve_each_scalar_refusal_prefix() {
         // Keep an independent String destination with the default scalar escaping.
         struct ScalarReference {
@@ -1677,6 +1867,13 @@ mod tests {
             (Number::F64(f64::INFINITY), "null"),
         ] {
             assert_json_bytes(&Value::Number(number), expected);
+            let mut buf = [0; U128_DECIMAL_DIGITS];
+            let value = Value::Number(number);
+            assert_eq!(scalar_text(&value, &mut buf).unwrap(), expected);
+            assert_eq!(
+                scalar_text(&value, &mut buf[..expected.len() - 1]),
+                Err(BoundedJsonError::BodyTooLarge)
+            );
         }
         assert_json_bytes(&1.25e20_f64, "1.25e+20");
         assert_json_bytes(&f64::NAN, "null");

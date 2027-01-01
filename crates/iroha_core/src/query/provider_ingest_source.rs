@@ -612,6 +612,58 @@ mod tests {
     }
 
     #[test]
+    fn candidate_scan_authenticates_genesis_once_and_an_outer_meter_still_counts_each_read() {
+        use crate::{
+            query::provider_admission::{
+                GENESIS_MATERIAL_DECODES, ORIGINAL_GENESIS_READS,
+                with_finalized_provider_admission_records,
+            },
+            smartcontracts::isi::sorafs_provider_admission::test_fixture::NOW,
+        };
+        let (mut chain, [first, second], _) = native_admissions([30; 2]);
+        chain.commit_at((NOW + 1) * 1_000, Vec::new());
+        let view = chain.state().view();
+        // The second lookup of `first` follows a different provider and an unknown one.
+        let candidates = [first, second, ProviderId::new([0xAF; 32]), first];
+        let scan = || {
+            ORIGINAL_GENESIS_READS.with(|count| count.set(0));
+            GENESIS_MATERIAL_DECODES.with(|count| count.set(0));
+            let envelopes =
+                with_finalized_provider_admission_records(&view, NOW + 1, |_, eligible| {
+                    candidates.map(|provider| {
+                        eligible(provider)
+                            .unwrap()
+                            .map(|record| record.envelope().clone())
+                    })
+                })
+                .unwrap();
+            (
+                envelopes,
+                ORIGINAL_GENESIS_READS.with(std::cell::Cell::get),
+                GENESIS_MATERIAL_DECODES.with(std::cell::Cell::get),
+            )
+        };
+
+        let (envelopes, reads, decodes) = scan();
+        assert_eq!(reads, 1, "the council and every candidate share one read");
+        assert_eq!(decodes, 2, "each initial provider is decoded once");
+        assert_eq!(
+            envelopes,
+            candidates.map(|provider| {
+                read_finalized_provider_admission_v1(&view, provider, NOW + 1)
+                    .unwrap()
+                    .map(|record| record.envelope().clone())
+            })
+        );
+        assert!(envelopes[0].is_some() && envelopes[1].is_some() && envelopes[2].is_none());
+
+        // An outer allowance meters physical reads, so each head reads genesis again.
+        let (metered, reads, decodes) = with_native_check_read_limits(scan);
+        assert_eq!(metered, envelopes);
+        assert_eq!((reads, decodes), (4, 6));
+    }
+
+    #[test]
     fn provider_source_current_receipt_preserves_signed_genesis_admission_and_expiry() {
         use crate::smartcontracts::isi::sorafs_provider_admission::test_fixture::NOW;
         let (mut chain, providers, owner) = native_admissions([2; 2]);

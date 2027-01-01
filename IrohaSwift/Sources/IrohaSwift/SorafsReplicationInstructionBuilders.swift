@@ -452,7 +452,7 @@ public struct SorafsProviderIngestCompletionAuthorityV1: Equatable, Sendable {
                     account,
                     expectedPrefix: prefix
                 )
-                guard try address.toI105(networkPrefix: prefix) == account else {
+                guard address.toI105(networkPrefix: prefix) == account else {
                     throw SorafsReplicationInstructionBuilderError.invalidInstruction(
                         reason: "\(field) must be an exact canonical I105 account id"
                     )

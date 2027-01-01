@@ -1060,7 +1060,7 @@ private func canonicalFeeSponsorAddress(_ value: String) throws -> AccountAddres
     do {
         let prefix = try AccountAddress.inspectI105NetworkPrefix(value).chainDiscriminant
         let address = try AccountAddress.fromI105(value, expectedPrefix: prefix)
-        guard try address.toI105(networkPrefix: prefix) == value else {
+        guard address.toI105(networkPrefix: prefix) == value else {
             throw FeePaymentIntentError.invalidSponsorAccount(value)
         }
         return address

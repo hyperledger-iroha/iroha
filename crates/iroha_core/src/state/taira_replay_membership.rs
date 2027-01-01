@@ -7,8 +7,7 @@ use super::{
     storage_transactions::{TransactionsStorage, authority::TransactionMembershipSide},
 };
 
-// Match the isolated adoption importer's retained_history::MAX_ENTRIES. Keep
-// its predecessor codecs and their dependencies out of the node.
+// Bounds the export. It is far above the membership of the commissioned archive.
 const MAX_ENTRIES: usize = 1 << 24;
 
 impl State {

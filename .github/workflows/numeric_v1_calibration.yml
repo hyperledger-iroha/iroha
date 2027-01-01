@@ -36,6 +36,9 @@ concurrency:
   group: numeric-v1-release-calibration-${{ inputs.release_tag }}
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   calibration:
     name: ${{ matrix.name }}

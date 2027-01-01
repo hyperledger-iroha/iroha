@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 import copy
+import functools
 import hashlib
 import hmac
 import json
@@ -212,6 +213,18 @@ from iroha_torii_client.transaction_submission import (
     TRANSACTION_SUBMISSION_MAX_RESPONSE_BYTES_V1,
     TRANSACTION_SUBMISSION_ROUTE_V1,
 )
+from iroha_torii_client.transport_security import (
+    headers_carry_credentials as _headers_carry_credentials,
+)
+from iroha_torii_client.transport_security import (
+    require_allow_local_http as _require_allow_local_http,
+)
+from iroha_torii_client.transport_security import (
+    require_credential_transport as _require_credential_transport,
+)
+from iroha_torii_client.transport_security import (
+    require_request_transport as _require_request_transport,
+)
 
 from ._privacy_backends import (
     _require_production_verify_backend_label,
@@ -243,7 +256,7 @@ from .connect_models import (
     ConnectAppRecord,
     ConnectAppRegistryPage,
 )
-from .connect_transport import prepare_connect_websocket_request
+from .connect_transport import open_websocket, prepare_connect_websocket_request
 from .dataspaces import (
     DataspacePlan,
     DataspaceSpec,
@@ -11881,7 +11894,12 @@ class ToriiClient(
     _ToriiClientStreamingQueryMixin,
     _BaseToriiClient,
 ):
-    """Typed, fail-closed HTTP client for Torii's first-release API."""
+    """Typed, fail-closed HTTP client for Torii's first-release API.
+
+    ``auth_token``, ``api_token``, signed requests and Connect role tokens need an ``https``
+    base URL. ``allow_local_http=True`` also admits plain ``http`` and ``ws`` to a local
+    development node (``localhost``, a loopback address or a private IPv4 address).
+    """
 
     _economic_error_envelope = staticmethod(decode_typed_error_envelope_v1)
 
@@ -11907,6 +11925,7 @@ class ToriiClient(
         sorafs_alias_policy: Optional[Union[SorafsAliasPolicy, Mapping[str, Any]]] = None,
         sorafs_alias_warning: Optional[Callable[[SorafsAliasWarning], None]] = None,
         sorafs_alias_logger: Optional[logging.Logger] = None,
+        allow_local_http: bool = False,
     ) -> None:
         if session is not None and not isinstance(session, requests.Session):
             raise TypeError("session must be a requests.Session")
@@ -11965,6 +11984,11 @@ class ToriiClient(
             if api_token is None
             else _require_route_token(api_token, "api_token")
         )
+        _require_allow_local_http(allow_local_http)
+        if normalized_auth_token is not None or normalized_api_token is not None:
+            _require_credential_transport(
+                normalized_base_url, "ToriiClient", allow_local_http=allow_local_http
+            )
         normalized_backoff_initial = _require_non_negative_finite_float(
             backoff_initial,
             "backoff_initial",
@@ -11991,6 +12015,7 @@ class ToriiClient(
             local_signing_context=base_local_signing_context,
             canonical_request_auth=canonical_request_auth,
             timeout=normalized_timeout,
+            allow_local_http=allow_local_http,
         )
         try:
             _reject_session_route_secrets(self._session)
@@ -13876,7 +13901,7 @@ class ToriiClient(
                     "websocket-client is not installed. Install iroha-python with the `ws` extra "
                     "(`pip install iroha-python[ws]`) or add `websocket-client` to your environment."
                 )
-            factory = websocket.create_connection
+            factory = functools.partial(open_websocket, websocket.create_connection)
         ws_url = self.build_sorafs_orderbook_events_websocket_url(
             expected_finalized_height=expected_finalized_height,
             expected_finalized_block_hash_hex=expected_finalized_block_hash_hex,
@@ -13895,6 +13920,12 @@ class ToriiClient(
             combined_headers.update(headers)
         for key, value in combined_headers.items():
             header_list.append(f"{key}: {value}")
+        if _headers_carry_credentials(combined_headers):
+            _require_credential_transport(
+                ws_url,
+                "connect_sorafs_orderbook_events_websocket",
+                allow_local_http=self._allow_local_http,
+            )
 
         return factory(
             ws_url,
@@ -16074,8 +16105,18 @@ class ToriiClient(
                 alias_policy=self._sorafs_alias_policy,
                 alias_warning_hook=self._sorafs_alias_warning_hook,
                 alias_logger=self._sorafs_alias_logger,
+                allow_local_http=self._allow_local_http,
             )
 
+        _require_request_transport(
+            f"{self._base_url}{normalized_path}",
+            "ToriiClient",
+            session=self._session,
+            headers=signed_headers,
+            body=payload,
+            signed=signed_headers is not final_headers,
+            allow_local_http=self._allow_local_http,
+        )
         if isinstance(
             signed_headers,
             (_CanonicalRequestHeaderPlan, _OperatorRequestHeaderPlan),
@@ -19764,7 +19805,11 @@ class ToriiClient(
         headers: Optional[Mapping[str, str]] = None,
         subprotocols: Optional[Sequence[str]] = None,
     ):
-        """Open a Connect WebSocket (`/v1/connect/ws`). Requires `websocket-client`."""
+        """Open a Connect WebSocket (`/v1/connect/ws`). Requires `websocket-client`.
+
+        The role token needs `wss`, or `ws` to a local node of a client created with
+        `allow_local_http=True`.
+        """
 
         if websocket is None:  # pragma: no cover - dependency optional
             raise RuntimeError(
@@ -19779,9 +19824,11 @@ class ToriiClient(
             token,
             headers=headers,
             subprotocols=subprotocols,
+            allow_local_http=self._allow_local_http,
         )
 
-        return websocket.create_connection(
+        return open_websocket(
+            websocket.create_connection,
             ws_url,
             timeout=timeout,
             header=header_list or None,
@@ -20669,8 +20716,13 @@ def create_torii_client(
     sorafs_alias_policy: Optional[Union[SorafsAliasPolicy, Mapping[str, Any]]] = None,
     sorafs_alias_warning: Optional[Callable[[SorafsAliasWarning], None]] = None,
     sorafs_alias_logger: Optional[logging.Logger] = None,
+    allow_local_http: bool = False,
 ) -> ToriiClient:
-    """Create a client with deterministic config, then explicit keyword overrides."""
+    """Create a client with deterministic config, then explicit keyword overrides.
+
+    ``allow_local_http`` is an argument only: no config mapping or environment variable can
+    open plain HTTP for credentials.
+    """
 
     if resolved_config is not None and not isinstance(
         resolved_config, ResolvedToriiClientConfig
@@ -20753,4 +20805,5 @@ def create_torii_client(
         sorafs_alias_policy=policy_value,
         sorafs_alias_warning=sorafs_alias_warning,
         sorafs_alias_logger=sorafs_alias_logger,
+        allow_local_http=allow_local_http,
     )

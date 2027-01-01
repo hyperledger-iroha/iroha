@@ -10,8 +10,7 @@ pub(super) fn upper_hex_pair(byte: u8) -> [u8; 2] {
     [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 15)]]
 }
 
-// Keep the concrete String sink and digit loop in this crate so array writers
-// in downstream crates avoid a virtual call for each digit.
+// Keep array writers in downstream crates independent of the digit loop.
 pub(super) fn write_upper_hex_json_string(bytes: &[u8], output: &mut String) {
     super::write_with_unbounded_sink(output, |sink| write_upper_hex_json_string_to(bytes, sink));
 }
@@ -37,11 +36,11 @@ struct HexWriter<'a> {
 impl Write for HexWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if self.refusal.is_some() {
-            return Err(io::Error::other("JSON sink already refused frame hex"));
+            return Err(io::ErrorKind::Other.into());
         }
         if let Err(error) = self.output.write_upper_hex_digits(bytes) {
             self.refusal = Some(error);
-            return Err(io::Error::other("JSON sink refused frame hex"));
+            return Err(io::ErrorKind::Other.into());
         }
         Ok(bytes.len())
     }

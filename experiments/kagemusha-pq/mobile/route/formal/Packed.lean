@@ -117,9 +117,9 @@ theorem partition (o : Outer E) (v : Visible E) (x : Vec E 8) :
   · rintro ⟨rfl,rfl⟩
     simp only [latent,visible,extra,join_pair,invert]
 
-private def mass {I : Type} (xs : List I) (f : I → Nat) := (xs.map f).sum
+def mass {I : Type} (xs : List I) (f : I → Nat) := (xs.map f).sum
 
-private theorem mass_const {I : Type} (xs : List I) (c : Nat) :
+theorem mass_const {I : Type} (xs : List I) (c : Nat) :
     mass xs (fun _ => c) = xs.length*c := by
   induction xs with
   | nil => simp [mass]
@@ -128,7 +128,7 @@ private theorem mass_const {I : Type} (xs : List I) (c : Nat) :
     simp only [List.map_cons,List.sum_cons,List.length_cons,ih]
     rw [Nat.succ_mul,Nat.add_comm]
 
-private theorem parts {A I : Type} (xs : List A) (ys : List I)
+theorem parts {A I : Type} (xs : List A) (ys : List I)
     (test : A → Prop) (label : A → I) (nd : ys.Nodup) (full : ∀ i, i ∈ ys) :
     xs.countP (fun a => decide (test a)) =
       mass ys (fun i => xs.countP (fun a => decide (test a ∧ label a = i))) := by

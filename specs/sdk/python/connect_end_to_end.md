@@ -63,7 +63,7 @@ from iroha_python import (
     derive_ed25519_keypair_from_seed,
 )
 
-client = create_torii_client("http://127.0.0.1:8080", auth_token="admin-token")
+client = create_torii_client("http://127.0.0.1:8080", auth_token="admin-token", allow_local_http=True)
 pair = derive_ed25519_keypair_from_seed(b"demo-seed")
 authority = pair.account_id()
 
@@ -148,7 +148,7 @@ from iroha_python import (
     create_torii_client,
 )
 
-client = create_torii_client("http://127.0.0.1:8080", auth_token="admin-token")
+client = create_torii_client("http://127.0.0.1:8080", auth_token="admin-token", allow_local_http=True)
 network_id = NetworkId.parse(os.environ["IROHA_NETWORK_ID"])
 
 # Derive the only valid SID for this exact NetworkId, app key, and nonce.
@@ -273,7 +273,7 @@ telemetry-readiness portion of PY6.
 ```python
 from iroha_python import create_torii_client
 
-client = create_torii_client("http://127.0.0.1:8080", auth_token="admin-token")
+client = create_torii_client("http://127.0.0.1:8080", auth_token="admin-token", allow_local_http=True)
 
 # Peer inventory (matches `ToriiClient.list_peers_typed`)
 peers = client.list_peers_typed()
@@ -416,7 +416,7 @@ Fetch the canonical I105 literal and SVG for an account with
 ```python
 from iroha_python import create_torii_client
 
-client = create_torii_client("http://127.0.0.1:8080", auth_token="admin-token")
+client = create_torii_client("http://127.0.0.1:8080", auth_token="admin-token", allow_local_http=True)
 snapshot = client.get_explorer_account_qr_typed(
     "<i105-account-id>",
 )
@@ -442,7 +442,7 @@ mapping guide to keep XML payloads valid before handing them to Torii.
 from pathlib import Path
 from iroha_python import create_torii_client
 
-client = create_torii_client("http://127.0.0.1:8080", auth_token="iso-bridge")
+client = create_torii_client("http://127.0.0.1:8080", auth_token="iso-bridge", allow_local_http=True)
 iso_xml = Path("artifacts/iso/pacs008.xml").read_bytes()
 
 submission = client.submit_iso_pacs008_typed(iso_xml)

@@ -3,12 +3,13 @@
 mod tests {
     use super::{
         ExpectedFile, RootedDirectory, TWO_SLOT_LOST_FOUND_ENTRY_HARD_CAP_V1, TWO_SLOT_NAMES_V1,
-        TWO_SLOT_ZERO_DIGEST, TwoSlotBindingMaterialV1, TwoSlotCasOutcomeV1, TwoSlotInitFileLockV1,
-        TwoSlotInitializationWaitV1, TwoSlotRecordHeaderV1, TwoSlotSnapshotV1, TwoSlotStageV1,
-        TwoSlotStoreConfigV1, TwoSlotStoreV1, TwoSlotTryErrorV1, decode_two_slot_value,
-        encode_two_slot_value, initialize_two_slot_stage, open_existing_two_slot_store,
-        read_exact_file_region, two_slot_init_lock_name, two_slot_lost_found_name,
-        two_slot_stage_prefix, write_exact_file_region, write_two_slot_record_unlocked,
+        TWO_SLOT_ZERO_DIGEST, TwoSlotBindingMaterialV1, TwoSlotCasOutcomeV1,
+        TwoSlotCommitTrailerRegionV1, TwoSlotInitFileLockV1, TwoSlotInitializationWaitV1,
+        TwoSlotRecordHeaderV1, TwoSlotSnapshotV1, TwoSlotStageV1, TwoSlotStoreConfigV1,
+        TwoSlotStoreV1, TwoSlotTryErrorV1, decode_two_slot_value, encode_two_slot_value,
+        initialize_two_slot_stage, open_existing_two_slot_store, read_exact_file_region,
+        two_slot_init_lock_name, two_slot_lost_found_name, two_slot_stage_prefix,
+        write_exact_file_region, write_two_slot_record_unlocked,
     };
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     use std::cell::Cell;
@@ -493,8 +494,10 @@ mod tests {
         drop(writer_root);
         let reader_root = read_only_test_root(temp.path());
         let read_only_store =
-            super::open_existing_read_only_two_slot_store_v1(&reader_root, config.clone())
-                .expect("open exact store through read-only descriptors");
+            super::read_existing_two_slot_store_v1(&reader_root, config.clone(), |store| {
+                Ok(store.clone())
+            })
+            .expect("open exact store through read-only descriptors");
         let read_only_predecessor = read_only_store.load().expect("load read-only predecessor");
         for slot in &read_only_store.slots {
             let error =
@@ -526,6 +529,61 @@ mod tests {
             !temp.path().join(two_slot_init_lock_name(&absent)).exists(),
             "read-only loading must not create an initializer lock"
         );
+    }
+    #[test]
+    fn two_slot_committed_identity_follows_the_selected_record_without_its_payload() {
+        let temp = tempdir().expect("tempdir");
+        let config = two_slot_config("identity-store");
+        let writer_root = test_root(temp.path());
+        let store = writer_root
+            .open_or_create_two_slot_store_v1(config.clone(), b"first")
+            .expect("initialize writer store");
+        let reader_root = read_only_test_root(temp.path());
+        let identity = || reader_root.existing_two_slot_store_identity_v1(config.clone());
+        let mut current = store.load().expect("load initial record");
+        for payload in [b"second".as_slice(), b"third", b"fourth"] {
+            assert_eq!(
+                identity().expect("read committed identity"),
+                (current.generation(), current.record_digest())
+            );
+            current = store
+                .compare_and_swap(&current, payload)
+                .expect("commit successor");
+        }
+        let committed = (current.generation(), current.record_digest());
+        assert_eq!(identity().expect("read committed identity"), committed);
+
+        // An interrupted commit clears its slot's trailer; the other record stays selected.
+        let older = store
+            .slots
+            .iter()
+            .position(|slot| {
+                let trailer = read_exact_file_region(
+                    &slot.handle,
+                    store.layout.trailer_offset,
+                    store.layout.commit_trailer_region_bytes,
+                )
+                .expect("read trailer");
+                let region: TwoSlotCommitTrailerRegionV1 =
+                    decode_two_slot_value(&trailer, "test trailer").expect("decode trailer");
+                region.trailer.generation != committed.0
+            })
+            .expect("one slot holds the predecessor");
+        let cleared = vec![0; store.layout.commit_trailer_region_bytes];
+        write_exact_file_region(
+            &store.slots[older].handle,
+            store.layout.trailer_offset,
+            &cleared,
+        )
+        .expect("clear predecessor trailer");
+        assert_eq!(identity().expect("read committed identity"), committed);
+        write_exact_file_region(
+            &store.slots[1 - older].handle,
+            store.layout.trailer_offset,
+            &[0xA5; 8],
+        )
+        .expect("damage selected trailer");
+        assert!(identity().is_err(), "a damaged trailer names no record");
     }
     #[test]
     fn read_only_root_cannot_open_or_initialize_mutable_two_slot_store() {

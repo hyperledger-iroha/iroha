@@ -6,7 +6,7 @@ import org.hyperledger.iroha.sdk.testing.JvmApiInventory
 
 /** FFI projection fixture only; it has no native provider, attestation or qualified proof grant. */
 class KagemushaWalletEnrollmentV1Test {
-    @Test fun `session originals preserve exact BOI empty proof and CBSI proof and carry no Android root`() {
+    @Test fun `session originals preserve exact BOI empty proof and DPoP proof and carry no Android root`() {
         val token = byteArrayOf(1, 2)
         val boi = KagemushaWalletEnrollmentSessionOriginalsV1(token, byteArrayOf())
         token.fill(0)
@@ -17,9 +17,9 @@ class KagemushaWalletEnrollmentV1Test {
         assertTrue(boi.frames()[2].isEmpty())
         boi.frames()[0].fill(0)
         assertContentEquals(byteArrayOf(1, 2), boi.frames()[0])
-        val cbsi = KagemushaWalletEnrollmentSessionOriginalsV1(byteArrayOf(1), byteArrayOf(2))
-        assertContentEquals(byteArrayOf(2), cbsi.frames()[1])
-        assertTrue(cbsi.frames()[2].isEmpty())
+        val withProof = KagemushaWalletEnrollmentSessionOriginalsV1(byteArrayOf(1), byteArrayOf(2))
+        assertContentEquals(byteArrayOf(2), withProof.frames()[1])
+        assertTrue(withProof.frames()[2].isEmpty())
         for (bad in listOf(
             listOf(byteArrayOf(), byteArrayOf()),
             listOf(ByteArray(16_385), byteArrayOf()),

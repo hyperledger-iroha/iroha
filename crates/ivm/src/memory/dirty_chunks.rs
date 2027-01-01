@@ -104,14 +104,8 @@ impl DirtyChunks {
         *word |= mask;
     }
 
-    /// Mark a half-open range in place, counting only newly set bits.
-    pub(crate) fn insert_range(&mut self, range: std::ops::Range<usize>) {
-        fn mark(word: &mut u64, mask: u64) -> usize {
-            let added = (!*word & mask).count_ones();
-            *word |= mask;
-            added as usize
-        }
-
+    /// Mark a half-open leaf range in place, counting only previously clear bits.
+    pub(super) fn insert_range(&mut self, range: std::ops::Range<usize>) {
         assert!(
             range.start <= range.end && range.end <= self.chunks,
             "dirty range outside memory geometry"
@@ -121,19 +115,22 @@ impl DirtyChunks {
         }
         // Use the inclusive last bit so an aligned end never shifts by 64.
         let last = range.end - 1;
-        let first_word = range.start / 64;
-        let last_word = last / 64;
-        let head = u64::MAX << (range.start % 64);
-        let tail = u64::MAX >> (63 - last % 64);
-        let words = self.words.as_mut_slice();
-        if first_word == last_word {
-            self.count += mark(&mut words[first_word], head & tail);
-        } else {
-            self.count += mark(&mut words[first_word], head);
-            for word in &mut words[first_word + 1..last_word] {
-                self.count += mark(word, u64::MAX);
-            }
-            self.count += mark(&mut words[last_word], tail);
+        let words = &mut self.words.as_mut_slice()[range.start / 64..=last / 64];
+        let head_mask = u64::MAX << (range.start % 64);
+        let tail_mask = u64::MAX >> (63 - last % 64);
+        let mark = |word: &mut u64, mask: u64| {
+            let added = (!*word & mask).count_ones() as usize;
+            *word |= mask;
+            added
+        };
+        let [head, middle @ .., tail] = words else {
+            self.count += mark(&mut words[0], head_mask & tail_mask);
+            return;
+        };
+        self.count += mark(head, head_mask) + mark(tail, tail_mask);
+        for word in middle {
+            self.count += word.count_zeros() as usize;
+            *word = u64::MAX;
         }
     }
 

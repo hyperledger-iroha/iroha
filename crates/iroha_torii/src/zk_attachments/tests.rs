@@ -3128,6 +3128,61 @@ async fn gc_rechecks_expiry_after_waiting_for_a_repost() {
         super::ProverProcessingDecision::Suppress
     );
 }
+/// Store work waits for files and for the store gate. A request that did so on its async
+/// worker stopped every other request there; this runtime has only one.
+#[tokio::test]
+async fn requests_waiting_for_the_store_leave_the_async_worker_free() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let _guard = crate::data_dir::OverrideGuard::new(tmp.path());
+    ensure_test_config();
+    super::init_persistence().expect("attachment persistence preflight");
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let writer = std::thread::spawn(move || {
+        let _store_guard = super::attachment_store_write_lock();
+        held_tx.send(()).expect("the test waits for the writer");
+        // The bound ends a failing run, in which nothing can release this writer.
+        let _ = release_rx.recv_timeout(crate::test_utils::HOLD_LIMIT);
+    });
+    held_rx.await.expect("the writer holds the store");
+    let tenant = super::AttachmentTenant::anonymous();
+    let query = || crate::NoritoQuery(super::AttachmentListQuery::default());
+    let missing = || axum::extract::Path("00".repeat(32));
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    let mut requests = Box::pin(async {
+        tokio::join!(
+            super::handle_list_attachments_filtered(tenant.clone(), query()),
+            super::handle_count_attachments(tenant.clone(), query()),
+            super::handle_get_attachment(tenant.clone(), missing()),
+            super::handle_delete_attachment(tenant.clone(), missing()),
+            super::handle_post_attachment(
+                tenant.clone(),
+                headers,
+                axum::body::Bytes::from_static(br#"{"waits":true}"#),
+            ),
+        )
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut requests)
+            .await
+            .is_err(),
+        "the timer fires while every request waits for the store"
+    );
+    release_tx
+        .send(())
+        .expect("the writer still holds the store");
+    let (list, count, get, delete, post) = requests.await;
+    writer.join().expect("writer thread");
+    assert_eq!(list.into_response().status(), StatusCode::OK);
+    assert_eq!(count.into_response().status(), StatusCode::OK);
+    assert_eq!(get.into_response().status(), StatusCode::NOT_FOUND);
+    assert_eq!(delete.into_response().status(), StatusCode::NOT_FOUND);
+    assert_eq!(post.into_response().status(), StatusCode::CREATED);
+}
 #[tokio::test]
 async fn post_attachment_rejects_over_cardinality_zk1_before_persistence() {
     let tmp = tempfile::tempdir().expect("temp dir");

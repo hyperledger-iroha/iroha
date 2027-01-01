@@ -13,6 +13,9 @@ from typing import Any, Dict, Optional
 from urllib.parse import quote
 
 CANONICAL_OWNER = "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
+OTHER_CANONICAL_ACCOUNT = (
+    "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3"
+)
 CANONICAL_OWNER_HEADER = (
     "0x0401e8e885793cf8f8c9b48b2c06414ccadc8ca9490abe2fad79"
     "7c796e0104e177536156d6a62d923013882c2307bc486e10"

@@ -137,7 +137,7 @@ APPLE_ROOT_INPUTS = (
     "scripts/norito_bridge_local_integration.py",
 )
 APPLE_REQUIRED_ROOT_INPUTS = ("IrohaSwift/Package.resolved",)
-# CBSI consumes these Gradle builds directly through composite substitution, so
+# Downstream apps consume these Gradle builds directly through composite substitution, so
 # their shipping JVM sources must be bound alongside the native `.so` closure.
 ANDROID_ROOT_INPUTS = (
     "scripts/norito_bridge_local_integration.py",
@@ -463,38 +463,6 @@ _REVIEWED_PUBLIC_FIXTURE_INPUTS = frozenset({
     "crates/iroha_plonk/src/pcs/ipa/parameters/vesta-k12.params",
     "crates/iroha_plonk/src/pcs/ipa/parameters/vesta-k14.params",
     "crates/iroha_plonk/src/pcs/ipa/parameters/vesta-k16.params",
-    # Public safety records of the predecessor release, written with test keys. The
-    # current code cannot write them; their README states the origin and each digest.
-    "crates/iroha_sumeragi/src/safety/predecessor/fixtures/bls-fresh-next.record",
-    "crates/iroha_sumeragi/src/safety/predecessor/fixtures/bls-idle-first-seat-1.record",
-    "crates/iroha_sumeragi/src/safety/predecessor/fixtures/bls-idle-first-seat-2.record",
-    "crates/iroha_sumeragi/src/safety/predecessor/fixtures/bls-idle-first-seat-3.record",
-    "crates/iroha_sumeragi/src/safety/predecessor/fixtures/bls-idle-next.record",
-    "crates/iroha_sumeragi/src/safety/predecessor/fixtures/bls-lock-only.record",
-    "crates/iroha_sumeragi/src/safety/predecessor/fixtures/bls-prepare-and-lock.record",
-    "crates/iroha_sumeragi/src/safety/predecessor/fixtures/bls-prepare-signed.record",
-    "crates/iroha_sumeragi/src/safety/predecessor/fixtures/bls-prepare-unsigned.record",
-    "crates/iroha_sumeragi/src/safety/predecessor/fixtures/bls-proposal-signed.record",
-    "crates/iroha_sumeragi/src/safety/predecessor/fixtures/bls-proposal-unsigned.record",
-    "crates/iroha_sumeragi/src/safety/predecessor/fixtures/bls-timeout-certificate-with-prepare-qc.record",
-    "crates/iroha_sumeragi/src/safety/predecessor/fixtures/bls-timeout-with-prepare-qc.record",
-    "crates/iroha_sumeragi/src/safety/predecessor/fixtures/fake-fresh-next.record",
-    "crates/iroha_sumeragi/src/safety/predecessor/fixtures/fake-idle-first-late.record",
-    "crates/iroha_sumeragi/src/safety/predecessor/fixtures/fake-idle-first-seat-0.record",
-    "crates/iroha_sumeragi/src/safety/predecessor/fixtures/fake-idle-first-seat-1.record",
-    "crates/iroha_sumeragi/src/safety/predecessor/fixtures/fake-idle-first-seat-2.record",
-    "crates/iroha_sumeragi/src/safety/predecessor/fixtures/fake-idle-first-seat-3.record",
-    "crates/iroha_sumeragi/src/safety/predecessor/fixtures/fake-idle-first-view-0.record",
-    "crates/iroha_sumeragi/src/safety/predecessor/fixtures/fake-idle-next.record",
-    "crates/iroha_sumeragi/src/safety/predecessor/fixtures/fake-lock-only.record",
-    "crates/iroha_sumeragi/src/safety/predecessor/fixtures/fake-prepare-and-lock.record",
-    "crates/iroha_sumeragi/src/safety/predecessor/fixtures/fake-prepare-signed.record",
-    "crates/iroha_sumeragi/src/safety/predecessor/fixtures/fake-prepare-unsigned.record",
-    "crates/iroha_sumeragi/src/safety/predecessor/fixtures/fake-proposal-signed.record",
-    "crates/iroha_sumeragi/src/safety/predecessor/fixtures/fake-proposal-unsigned.record",
-    "crates/iroha_sumeragi/src/safety/predecessor/fixtures/fake-timeout-36.signature",
-    "crates/iroha_sumeragi/src/safety/predecessor/fixtures/fake-timeout-certificate-with-prepare-qc.record",
-    "crates/iroha_sumeragi/src/safety/predecessor/fixtures/fake-timeout-with-prepare-qc.record",
     "crates/ivm/fuzz/corpus/artifact_admission_v1/canonical_seed",
     "crates/ivm/fuzz/corpus/artifact_admission_v1/raw_malformed_seed",
     "crates/ivm/fuzz/corpus/numeric_v1/arithmetic_full_width_seed",

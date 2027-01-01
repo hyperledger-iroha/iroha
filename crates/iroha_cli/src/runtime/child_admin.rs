@@ -18,7 +18,7 @@ use iroha::data_model::{
     },
 };
 
-use super::{decode_hex_32, read_json, read_private_key};
+use super::{decode_hex_32, read_json, read_signing_key};
 use crate::{Run, RunContext};
 
 /// Prepare, sign, assemble and relay the founded child's administrator approval.
@@ -159,7 +159,8 @@ pub struct SignArgs {
     /// JSON ChildRuntimeAdminPlanV1 to sign without changing any field
     #[arg(long, value_name = "PATH")]
     plan: PathBuf,
-    /// Runtime-only private key file (multihash hex); its contents are never printed
+    /// Absolute path of an owner-only private key file (mode 0600 or 0400, multihash hex); its
+    /// contents are never printed
     #[arg(long, value_name = "PATH")]
     admin_key_file: PathBuf,
 }
@@ -169,7 +170,7 @@ impl Run for SignArgs {
         let state = self.state.read()?;
         let plan: ChildRuntimeAdminPlanV1 = read_json(&self.plan, "child administrator plan")?;
         check_plan(&state, &plan)?;
-        let key = iroha::crypto::KeyPair::from(read_private_key(&self.admin_key_file)?);
+        let key = read_signing_key(&self.admin_key_file)?;
         if state.policy.admins.binary_search(key.public_key()).is_err() {
             return Err(eyre!(
                 "the signing key is not in the reviewed administrator policy"

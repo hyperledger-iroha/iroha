@@ -711,18 +711,19 @@ def test_clock_and_review_gates_in_core_validation_files_are_detected(tmp_path: 
     decoder = (ROOT / scope).read_text()
     for tag in ("TairaGlobal", "NonGlobal"):
         assert f'"{tag}" => Ok(CertifiedResultScope::{tag})' in decoder
-    # The tracked tree: the clock readings are pinned, and no review gate exists there. The one
-    # row names the review panel of a civic filing, whose accounts committed State keeps.
+    # The tracked tree: the clock readings are pinned, and no review gate exists there. The only
+    # reviewers named are the committed officers of a civic policy, whose accounts are retained.
     # Every reading was read in repair round 3: phase and lock timings, one
     # telemetry duration, one directory stamp and the admission network time.
     timing = entry(CENSUS, "wall.core.execution_timing")
     assert timing["status"] == "not_a_gate" and timing["attribution"] == "read" and timing["sites"]
-    panel = entry(CENSUS, "voting.civic_review_panel")
-    assert panel["status"] == "not_a_gate" and panel["attribution"] == "read"
-    assert panel["sites"] == [
-        ["crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs", "core_review_gate", "reviewer", 1]
-    ]
-    assert [row for row in CENSUS_SITES if row[1] == "core_review_gate"] == panel["sites"]
+    officers = entry(CENSUS, "economics.civic_reviewers")
+    assert officers["status"] == "not_a_gate" and officers["attribution"] == "read"
+    bindings = "crates/iroha_core/src/smartcontracts/isi/producer_finance/bindings.rs"
+    assert officers["sites"] == [[bindings, "core_review_gate", "reviewer", 1]]
+    assert [row for row in CENSUS_SITES if row[1] == "core_review_gate"] == officers["sites"]
+    retained = "accounts.extend(policy.reviewers.into_iter().map(|r| r.account));"
+    assert retained in (ROOT / bindings).read_text()
 
 
 def test_installing_or_writing_pipeline_settings_in_production_is_detected(tmp_path: Path) -> None:
@@ -1509,21 +1510,6 @@ def test_crypto_policy_migration_does_not_close_qualification_or_retain_old_cata
             "                    return Err(crate::Error::HandshakeCryptoMismatch);") in peer
     assert any(test["name"] == "sm_syscalls_ignore_local_crypto_preferences"
                for test in local["tests"])
-
-
-def test_taira_cut_loader_has_separate_availability_and_local_resource_entries() -> None:
-    """The temporary archive loader reads node resources under the committed policy."""
-    feature = CENSUS["features"]["iroha_core"]["taira-cut"]
-    assert feature["class"] == "availability_gate" and feature["cfg_sites"] > 0
-    gate = entry(CENSUS, feature["entry"])
-    assert (gate["id"], gate["status"], gate["owner"]) == ("feature.taira_cut", "open", "F.4")
-    source = "crates/iroha_core/src/state/taira_successor/source.rs"
-    readers = entry(CENSUS, "cfg.zk.node_readers")
-    assert readers["status"] == "not_a_gate"
-    assert [source, "node_config_read", "zk", 1] in readers["sites"]
-    assert ".install_node_zk(self.zk.clone())" in (ROOT / source).read_text()
-    refusal = (ROOT / "crates/irohad/src/taira_cut_refusal.rs").read_text()
-    assert "!iroha_core::sumeragi::node::TAIRA_CUT_SOURCE" in refusal
 
 
 def test_native_lifecycle_evidence_does_not_hide_deployment_bootstrap_authority() -> None:

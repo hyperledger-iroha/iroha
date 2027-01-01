@@ -626,6 +626,25 @@ fn canonical_nonempty_strings(values: &[String]) -> bool {
         .all(|value| !value.is_empty() && value.trim() == value)
         && values.windows(2).all(|pair| pair[0] < pair[1])
 }
+/// Whether every manifest entry starts with at least one declared prefix.
+///
+/// The declaration and the manifest each hold as many keys as fit in a guest
+/// argument, tens of thousands of them, so the check must not compare every pair.
+/// The answer does not depend on the order of either list.
+#[must_use]
+pub fn touch_entries_match_prefixes(entries: &[String], prefixes: &[String]) -> bool {
+    let mut roots: Vec<&str> = prefixes.iter().map(String::as_str).collect();
+    roots.sort_unstable();
+    // Whatever starts with a prefix follows it directly in this order. A prefix
+    // that extends an earlier one therefore admits nothing more.
+    roots.dedup_by(|next, root| next.starts_with(*root));
+    entries.iter().all(|entry| {
+        roots
+            .partition_point(|root| *root <= entry.as_str())
+            .checked_sub(1)
+            .is_some_and(|nearest| entry.starts_with(roots[nearest]))
+    })
+}
 /// Validate the context-free shape and value invariants of a signed model handle.
 ///
 /// Current issuer authority, descriptor identity, freshness, and cumulative
@@ -958,6 +977,9 @@ pub fn compute_binding(descriptor: &AxtDescriptor) -> Result<[u8; 32], norito::E
 #[derive(Clone, Debug)]
 pub struct HostAxtState {
     descriptor: AxtDescriptor,
+    /// Whether the declared touches have strictly increasing data space ids.
+    /// Every descriptor accepted by [`validate_descriptor`] has.
+    touches_in_order: bool,
     binding: [u8; 32],
     expected_dsids: BTreeSet<DataSpaceId>,
     touches: BTreeMap<DataSpaceId, TouchManifest>,
@@ -968,8 +990,13 @@ impl HostAxtState {
     #[must_use]
     pub fn new(descriptor: AxtDescriptor, binding: [u8; 32]) -> Self {
         let expected_dsids = descriptor.dsid_set();
+        let touches_in_order = descriptor
+            .touches
+            .windows(2)
+            .all(|pair| pair[0].dsid < pair[1].dsid);
         Self {
             descriptor,
+            touches_in_order,
             binding,
             expected_dsids,
             touches: BTreeMap::new(),
@@ -989,6 +1016,20 @@ impl HostAxtState {
     pub fn expected_dsids(&self) -> &BTreeSet<DataSpaceId> {
         &self.expected_dsids
     }
+    /// [`AxtDescriptor::touch_for`] without a scan of a canonical descriptor.
+    ///
+    /// The number of declared touches is bounded only by the descriptor's size, and
+    /// a contract can record each one.
+    fn declared_touch(&self, dsid: &DataSpaceId) -> Option<&AxtTouchSpec> {
+        if !self.touches_in_order {
+            return self.descriptor.touch_for(dsid);
+        }
+        let touches = &self.descriptor.touches;
+        touches
+            .binary_search_by_key(dsid, |touch| touch.dsid)
+            .ok()
+            .map(|index| &touches[index])
+    }
     pub fn record_touch(
         &mut self,
         dsid: DataSpaceId,
@@ -1001,18 +1042,9 @@ impl HostAxtState {
         if !self.expected_dsids.contains(&dsid) {
             return Err(VMError::Trap(VmTrap::PermissionDenied));
         }
-        if let Some(spec) = self.descriptor.touch_for(&dsid) {
-            if !manifest
-                .read
-                .iter()
-                .all(|entry| spec.read.iter().any(|prefix| entry.starts_with(prefix)))
-            {
-                return Err(VMError::Trap(VmTrap::PermissionDenied));
-            }
-            if !manifest
-                .write
-                .iter()
-                .all(|entry| spec.write.iter().any(|prefix| entry.starts_with(prefix)))
+        if let Some(spec) = self.declared_touch(&dsid) {
+            if !touch_entries_match_prefixes(&manifest.read, &spec.read)
+                || !touch_entries_match_prefixes(&manifest.write, &spec.write)
             {
                 return Err(VMError::Trap(VmTrap::PermissionDenied));
             }
@@ -1119,19 +1151,22 @@ impl HostAxtState {
     /// Rejects missing declared material, duplicate signed issuer nonces or
     /// source transfer coordinates, and unavailable local index allocation.
     pub fn validate_commit(&self) -> Result<(), VMError> {
-        for dsid in &self.expected_dsids {
-            if self.descriptor.touch_for(dsid).is_some() && !self.touches.contains_key(dsid) {
-                return Err(VMError::Trap(VmTrap::PermissionDenied));
-            }
+        // The descriptor, not the gas price of a commit, bounds these lists, so
+        // each one is walked once instead of once per declared data space.
+        if self.descriptor.touches.iter().any(|spec| {
+            self.expected_dsids.contains(&spec.dsid) && !self.touches.contains_key(&spec.dsid)
+        }) {
+            return Err(VMError::Trap(VmTrap::PermissionDenied));
         }
+        let inline: BTreeSet<DataSpaceId> = self
+            .spends
+            .iter()
+            .map(|spend| spend.draft.intent.asset_dsid)
+            .collect();
         for dsid in &self.expected_dsids {
             // A signed spend carries its proof inline. A second proof for
             // the same data space would make the selected evidence ambiguous.
-            let inline = self
-                .spends
-                .iter()
-                .any(|spend| spend.draft.intent.asset_dsid == *dsid);
-            if self.proofs.contains_key(dsid) == inline {
+            if self.proofs.contains_key(dsid) == inline.contains(dsid) {
                 return Err(VMError::Trap(VmTrap::PermissionDenied));
             }
         }
@@ -1279,6 +1314,227 @@ mod tests {
             read: vec!["orders/item".into()],
             write: vec!["ledger/item".into()],
         }
+    }
+    #[test]
+    fn touch_prefix_check_agrees_with_every_pair_comparison() {
+        // Every subset of the strings up to length two over a two-letter alphabet,
+        // in both orders, so nested, equal and disjoint prefixes all occur.
+        let keys: Vec<String> = ["", "a", "aa", "ab", "b", "ba", "bb"]
+            .map(str::to_owned)
+            .to_vec();
+        let subset = |mask: usize| -> Vec<String> {
+            keys.iter()
+                .enumerate()
+                .filter(|(index, _)| mask & (1 << index) != 0)
+                .map(|(_, key)| key.clone())
+                .collect()
+        };
+        for prefix_mask in 0..1 << keys.len() {
+            let mut prefixes = subset(prefix_mask);
+            for _ in 0..2 {
+                for entry_mask in 0..1 << keys.len() {
+                    let entries = subset(entry_mask);
+                    let every_pair = entries
+                        .iter()
+                        .all(|entry| prefixes.iter().any(|prefix| entry.starts_with(prefix)));
+                    assert_eq!(
+                        touch_entries_match_prefixes(&entries, &prefixes),
+                        every_pair,
+                        "{entries:?} against {prefixes:?}"
+                    );
+                }
+                prefixes.reverse();
+            }
+        }
+    }
+    #[test]
+    fn commit_checks_agree_with_a_scan_per_dataspace() {
+        let fixture: norito::json::Value = norito::json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../iroha_data_model/tests/fixtures/axt_envelope_multi_ds.json"
+        )))
+        .expect("current signed-spend fixture JSON");
+        let spend: AxtAnchoredSpendV1 =
+            norito::json::from_value(fixture["spends"]["happy"][0].clone())
+                .expect("canonical signed spend");
+        let ids = [1_u64, 2].map(DataSpaceId::new);
+        let chosen = |mask: usize| {
+            ids.into_iter()
+                .enumerate()
+                .filter(move |(index, _)| mask & (1 << index) != 0)
+                .map(|(_, dsid)| dsid)
+        };
+        let mut accepted = 0;
+        // Every combination over two data spaces, declared or not: descriptor members,
+        // one or two touch declarations of each, recorded touches, proofs and one spend.
+        for case in 0..1_usize << 13 {
+            let part = |shift: usize| (case >> shift) & 3;
+            let mut state = HostAxtState::new(
+                AxtDescriptor {
+                    dsids: chosen(part(0)).collect(),
+                    touches: chosen(part(2))
+                        .chain(chosen(part(4)))
+                        .map(|dsid| AxtTouchSpec {
+                            dsid,
+                            read: Vec::new(),
+                            write: Vec::new(),
+                        })
+                        .collect(),
+                },
+                [0; 32],
+            );
+            for dsid in chosen(part(6)) {
+                state.touches.insert(
+                    dsid,
+                    TouchManifest {
+                        read: Vec::new(),
+                        write: Vec::new(),
+                    },
+                );
+            }
+            for dsid in chosen(part(8)) {
+                state
+                    .proofs
+                    .insert(dsid, proof_with_amount(dsid, Some(5), None));
+            }
+            if let Some(dsid) = [None, Some(ids[0]), Some(ids[1]), None][part(10)] {
+                let mut spend = spend.clone();
+                spend.draft.intent.asset_dsid = dsid;
+                state.spends.push(spend);
+            }
+            if case >> 12 != 0 {
+                state.descriptor.touches.reverse();
+            }
+            let scanned = state.expected_dsids.iter().all(|dsid| {
+                state.descriptor.touch_for(dsid).is_none() || state.touches.contains_key(dsid)
+            }) && state.expected_dsids.iter().all(|dsid| {
+                let inline = state
+                    .spends
+                    .iter()
+                    .any(|spend| spend.draft.intent.asset_dsid == *dsid);
+                state.proofs.contains_key(dsid) != inline
+            });
+            match state.validate_commit() {
+                Ok(()) => assert!(scanned, "{case:#x}"),
+                Err(VMError::Trap(VmTrap::PermissionDenied)) => assert!(!scanned, "{case:#x}"),
+                Err(error) => panic!("{case:#x}: {error:?}"),
+            }
+            accepted += usize::from(scanned);
+        }
+        assert!((100..8_000).contains(&accepted), "{accepted}");
+    }
+    /// Ten billion pairs take minutes; one pass over each list takes well under a second.
+    const LARGE_LIST: usize = 100_000;
+    const LARGE_LIST_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+    #[test]
+    fn large_touch_manifest_does_not_compare_every_pair() {
+        let dsid = DataSpaceId::new(1);
+        // Only the last declared prefix admits the entries.
+        let prefixes: Vec<String> = (0..LARGE_LIST)
+            .map(|index| format!("a{index:06}"))
+            .chain(["z".to_owned()])
+            .collect();
+        let entries: Vec<String> = (0..LARGE_LIST)
+            .map(|index| format!("z{index:06}"))
+            .collect();
+        let descriptor = AxtDescriptor {
+            dsids: vec![dsid],
+            touches: vec![AxtTouchSpec {
+                dsid,
+                read: prefixes.clone(),
+                write: prefixes,
+            }],
+        };
+        let mut state = HostAxtState::new(descriptor, [0; 32]);
+        let started = std::time::Instant::now();
+        state
+            .record_touch(
+                dsid,
+                TouchManifest {
+                    read: entries.clone(),
+                    write: entries,
+                },
+            )
+            .expect("every entry starts with the last prefix");
+        assert!(started.elapsed() < LARGE_LIST_LIMIT);
+    }
+    #[test]
+    fn declared_touch_is_the_first_match_in_every_declaration_order() {
+        // Every list of up to three declarations of three data spaces, so sorted,
+        // unsorted and repeated declarations all occur.
+        let ids = [1, 2, 3].map(DataSpaceId::new);
+        for code in 0..4_usize.pow(3) {
+            let declared = [code % 4, code / 4 % 4, code / 16];
+            let touches = declared
+                .into_iter()
+                .enumerate()
+                .filter(|(_, id)| *id != 0)
+                .map(|(position, id)| AxtTouchSpec {
+                    dsid: ids[id - 1],
+                    read: vec![format!("declared{position}")],
+                    write: Vec::new(),
+                })
+                .collect();
+            let descriptor = AxtDescriptor {
+                dsids: ids.to_vec(),
+                touches,
+            };
+            let state = HostAxtState::new(descriptor.clone(), [0; 32]);
+            for dsid in &ids {
+                assert_eq!(
+                    state.declared_touch(dsid),
+                    descriptor.touch_for(dsid),
+                    "{dsid:?} in {descriptor:?}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn recording_every_declared_touch_does_not_rescan_the_declarations() {
+        let count = u64::try_from(LARGE_LIST).unwrap();
+        let descriptor = AxtDescriptor {
+            dsids: (0..count).map(DataSpaceId::new).collect(),
+            touches: (0..count)
+                .map(|id| AxtTouchSpec {
+                    dsid: DataSpaceId::new(id),
+                    read: Vec::new(),
+                    write: Vec::new(),
+                })
+                .collect(),
+        };
+        let mut state = HostAxtState::new(descriptor, [0; 32]);
+        let empty = TouchManifest {
+            read: Vec::new(),
+            write: Vec::new(),
+        };
+        let started = std::time::Instant::now();
+        for id in 0..count {
+            state
+                .record_touch(DataSpaceId::new(id), empty.clone())
+                .expect("a declared touch");
+        }
+        assert!(started.elapsed() < LARGE_LIST_LIMIT);
+    }
+    #[test]
+    fn large_descriptor_commit_does_not_rescan_touches_for_each_dataspace() {
+        let count = u64::try_from(LARGE_LIST).unwrap();
+        let descriptor = AxtDescriptor {
+            dsids: (0..2 * count).map(DataSpaceId::new).collect(),
+            touches: (count..2 * count)
+                .map(|id| AxtTouchSpec {
+                    dsid: DataSpaceId::new(id),
+                    read: Vec::new(),
+                    write: Vec::new(),
+                })
+                .collect(),
+        };
+        let state = HostAxtState::new(descriptor, [0; 32]);
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            state.validate_commit(),
+            Err(VMError::Trap(VmTrap::PermissionDenied))
+        ));
+        assert!(started.elapsed() < LARGE_LIST_LIMIT);
     }
     #[test]
     fn touch_manifest_rejects_empty_whitespace_duplicate_and_unsorted_keys() {

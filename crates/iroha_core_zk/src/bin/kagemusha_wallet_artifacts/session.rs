@@ -67,21 +67,24 @@ fn exact(value: &Value, fields: &[&str]) -> io::Result<()> {
 }
 fn scope(runtime: &[u8], issuer: &str, audience: &str, platform: &str) -> io::Result<Scope> {
     let value = parse(runtime, RUNTIME_MAX, true)?;
-    exact(
-        &value,
-        &[
-            "schema",
-            "version",
-            "scheme_id",
-            "scheme_original_base64",
-            "enrollment_certificate_original_base64",
-            "artifact_signer_certificate_original_base64",
-            "artifact_manifest_original_base64",
-            "android",
-            "apple",
-            "sessions",
-        ],
-    )?;
+    // The runtime names one enrollment issuer, or each of its session rows does.
+    let shared_issuer = "enrollment_certificate_original_base64";
+    let shares_issuer = value.get(shared_issuer).is_some();
+    let mut fields = vec![
+        "schema",
+        "version",
+        "scheme_id",
+        "scheme_original_base64",
+        "artifact_signer_certificate_original_base64",
+        "artifact_manifest_original_base64",
+        "android",
+        "apple",
+        "sessions",
+    ];
+    if shares_issuer {
+        fields.push(shared_issuer);
+    }
+    exact(&value, &fields)?;
     if text(&value, "schema")? != "iroha.kagemusha.wallet-runtime.v1"
         || value.get("version").and_then(Value::as_u64) != Some(1)
     {
@@ -105,21 +108,22 @@ fn scope(runtime: &[u8], issuer: &str, audience: &str, platform: &str) -> io::Re
         return Err(invalid("unique selected session authority required"));
     }
     let row = selected[0];
-    exact(
-        row,
-        &[
-            "issuer",
-            "audience",
-            "requestOrigin",
-            "verificationKeyEd25519Base64",
-            "releaseOriginalBase64",
-            "androidClientApp",
-            "appleClientApp",
-            "enrollmentChallengePath",
-            "roles",
-            "requiredRole",
-        ],
-    )?;
+    let mut fields = vec![
+        "issuer",
+        "audience",
+        "requestOrigin",
+        "verificationKeyEd25519Base64",
+        "releaseOriginalBase64",
+        "androidClientApp",
+        "appleClientApp",
+        "enrollmentChallengePath",
+        "roles",
+        "requiredRole",
+    ];
+    if !shares_issuer {
+        fields.push("enrollmentCertificateOriginalBase64");
+    }
+    exact(row, &fields)?;
     let public: [u8; 32] = raw(row, "verificationKeyEd25519Base64", 32)?
         .try_into()
         .map_err(|_| invalid("Ed25519 key extent"))?;
@@ -206,7 +210,7 @@ fn scope(runtime: &[u8], issuer: &str, audience: &str, platform: &str) -> io::Re
         }
         (
             "apple",
-            KagemushaWalletAppIdentityV1::Apple { app_id },
+            identity @ KagemushaWalletAppIdentityV1::Apple { .. },
             KagemushaWalletEnrollmentPlatformV1::Apple {
                 attestation_root_sha256,
             },
@@ -220,12 +224,13 @@ fn scope(runtime: &[u8], issuer: &str, audience: &str, platform: &str) -> io::Re
                 ],
             )?;
             let root = raw(selected, "attestation_root_der_base64", 16_384)?;
-            if text(row, "appleClientApp")? != app_id
+            let client_app = text(row, "appleClientApp")?;
+            if !identity.is_named_by_client_app(client_app)
                 || BlobV1::of(&root).sha256 != *attestation_root_sha256
             {
                 return Err(invalid("Apple session identity/root"));
             }
-            (app_id.clone(), root)
+            (client_app.to_owned(), root)
         }
         _ => return Err(invalid("session platform mismatch")),
     };

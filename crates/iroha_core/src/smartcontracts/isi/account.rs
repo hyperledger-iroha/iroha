@@ -211,6 +211,19 @@ pub mod isi {
                 key,
                 value,
             } = self;
+            if key.as_ref() == crate::governance::application_poll::ENROLL
+                && crate::governance::application_poll::selected(&state_transaction.world)
+            {
+                let registration = value.try_into_any_norito::<String>().map_err(|_| {
+                    Error::InvariantViolation("expected hexadecimal application enrollment".into())
+                })?;
+                return crate::governance::application_poll::enroll(
+                    state_transaction,
+                    authority,
+                    &account_id,
+                    &registration,
+                );
+            }
             if key.as_ref() == iroha_data_model::validation_fee::RETAIL_FEE_ENROLLMENT_METADATA_KEY
             {
                 if value.try_into_any_norito::<bool>().ok() != Some(true) {
@@ -1201,7 +1214,10 @@ pub mod query {
     };
     use crate::{
         smartcontracts::{ValidQuery, ValidSingularQuery},
-        state::{StateReadOnly, WorldReadOnly},
+        state::{
+            StateReadOnly, WorldReadOnly,
+            range_bounds::{index_contains, index_members},
+        },
     };
     use eyre::Result;
     use iroha_crypto::PublicKey;
@@ -1510,58 +1526,51 @@ pub mod query {
         }
         candidates
     }
-    fn account_predicate_candidate_domain_ids(
+    /// Intersect ID and alias-domain clauses, keeping alternatives within a clause together.
+    fn account_predicate_candidates(
         world: &impl WorldReadOnly,
         predicate: &PredicateJson,
     ) -> Option<BTreeSet<AccountId>> {
-        let mut candidates: Option<BTreeSet<AccountId>> = None;
-        for cond in &predicate.equals {
-            if !account_field_is_domain(&cond.field) {
-                continue;
+        // Bound the smaller side across all clauses so probing stays linear in the input.
+        const MAX_PROBE_FANOUT: usize = 8;
+        let mut candidates = account_predicate_candidate_ids(predicate);
+        let domain_clauses = predicate
+            .equals
+            .iter()
+            .filter(|cond| account_field_is_domain(&cond.field))
+            .map(|cond| std::slice::from_ref(&cond.value))
+            .chain(
+                predicate
+                    .r#in
+                    .iter()
+                    .filter(|cond| account_field_is_domain(&cond.field))
+                    .map(|cond| cond.values.as_slice()),
+            );
+        let probe_ids = candidates.as_ref().is_some_and(|ids| {
+            ids.len() <= MAX_PROBE_FANOUT
+                || domain_clauses.clone().map(<[Value]>::len).sum::<usize>() <= MAX_PROBE_FANOUT
+        });
+        for values in domain_clauses {
+            if candidates.as_ref().is_some_and(BTreeSet::is_empty) {
+                break;
             }
-            let next = parse_account_domain_value(&cond.value)
-                .into_iter()
-                .flat_map(|domain| world.account_subjects_in_domain(&domain))
-                .collect::<BTreeSet<_>>();
-            intersect_account_id_candidates(&mut candidates, next);
-        }
-        for cond in &predicate.r#in {
-            if !account_field_is_domain(&cond.field) {
-                continue;
+            let domains = values.iter().filter_map(parse_account_domain_value);
+            if probe_ids && let Some(ids) = &mut candidates {
+                let keys = domains
+                    .filter_map(|domain| world.account_scope_domain_key(&domain))
+                    .collect::<Vec<_>>();
+                ids.retain(|id| {
+                    keys.iter()
+                        .any(|key| index_contains(world.account_scope_accounts(), key, id))
+                });
+            } else {
+                let next = domains
+                    .flat_map(|domain| world.account_subjects_in_domain(&domain))
+                    .collect();
+                intersect_account_id_candidates(&mut candidates, next);
             }
-            let next = cond
-                .values
-                .iter()
-                .filter_map(parse_account_domain_value)
-                .flat_map(|domain| world.account_subjects_in_domain(&domain))
-                .collect::<BTreeSet<_>>();
-            intersect_account_id_candidates(&mut candidates, next);
         }
         candidates
-    }
-    fn merge_account_candidate_sets(
-        ids: Option<BTreeSet<AccountId>>,
-        domains: Option<BTreeSet<AccountId>>,
-    ) -> Option<BTreeSet<AccountId>> {
-        match (ids, domains) {
-            (Some(ids), Some(domains)) => Some(
-                ids.into_iter()
-                    .filter(|account_id| domains.contains(account_id))
-                    .collect(),
-            ),
-            (Some(ids), None) => Some(ids),
-            (None, Some(domains)) => Some(domains),
-            (None, None) => None,
-        }
-    }
-    fn nonzero_asset_holders_for_definition(
-        world: &impl WorldReadOnly,
-        definition_id: &AssetDefinitionId,
-    ) -> BTreeSet<AccountId> {
-        world
-            .asset_definition_nonzero_holders_iter(definition_id)
-            .cloned()
-            .collect()
     }
     enum AccountSimpleIdPath {
         One(AccountId),
@@ -1790,14 +1799,9 @@ pub mod query {
                 };
                 return Ok(iter);
             }
-            let candidate_ids = merge_account_candidate_sets(
-                predicate_json
-                    .as_ref()
-                    .and_then(account_predicate_candidate_ids),
-                predicate_json
-                    .as_ref()
-                    .and_then(|predicate| account_predicate_candidate_domain_ids(world, predicate)),
-            );
+            let candidate_ids = predicate_json
+                .as_ref()
+                .and_then(|predicate| account_predicate_candidates(world, predicate));
             let id_only_predicate = predicate_json.as_ref().is_some_and(predicate_is_id_only);
             if let Some(candidates) = candidate_ids {
                 let iter: Box<dyn Iterator<Item = Account> + '_> =
@@ -1898,78 +1902,47 @@ pub mod query {
         ) -> std::result::Result<impl Iterator<Item = Account>, Error> {
             let asset_definition_id = self.asset_definition_id().clone();
             let world = state_ro.world();
+            let holders = world.asset_definition_nonzero_holders();
             let filter_payload = filter.json_payload();
             trace!(%asset_definition_id);
-            if filter_payload.is_none() {
-                let subjects = nonzero_asset_holders_for_definition(world, &asset_definition_id);
-                let iter: Box<dyn Iterator<Item = Account> + '_> =
-                    Box::new(subjects.into_iter().filter_map(move |subject| {
-                        let (account_id, account_value) =
-                            world.accounts().get_key_value(&subject)?;
-                        Some(account_from_entry(world, account_id, account_value))
-                    }));
-                return Ok(iter);
-            }
             let predicate_json = filter_payload.and_then(
                 iroha_data_model::query::json::predicate_json_candidate_plan_for_execution,
             );
-            let simple_id_path = predicate_json
-                .as_ref()
-                .and_then(account_predicate_simple_id_path);
-            if let Some(path) = simple_id_path {
-                let holders = nonzero_asset_holders_for_definition(world, &asset_definition_id);
-                let subjects = match path {
-                    AccountSimpleIdPath::One(account_id) => holders
-                        .contains(&account_id)
-                        .then_some(account_id)
-                        .into_iter()
-                        .collect::<Vec<_>>(),
-                    AccountSimpleIdPath::Set(account_ids) => account_ids
-                        .iter()
-                        .filter(|account_id| holders.contains(*account_id))
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                };
-                let iter: Box<dyn Iterator<Item = Account> + '_> =
-                    Box::new(subjects.into_iter().filter_map(move |subject| {
-                        let (account_id, account_value) =
-                            world.accounts().get_key_value(&subject)?;
-                        Some(account_from_entry(world, account_id, account_value))
-                    }));
-                return Ok(iter);
-            }
-            let candidate_ids = merge_account_candidate_sets(
-                predicate_json
-                    .as_ref()
-                    .and_then(account_predicate_candidate_ids),
-                predicate_json
-                    .as_ref()
-                    .and_then(|predicate| account_predicate_candidate_domain_ids(world, predicate)),
-            );
-            let id_only_predicate = predicate_json.as_ref().is_some_and(predicate_is_id_only);
-            let holders = nonzero_asset_holders_for_definition(world, &asset_definition_id);
-            let subjects = match candidate_ids.as_ref() {
-                Some(candidates) => candidates
-                    .iter()
-                    .filter(|account_id| holders.contains(*account_id))
-                    .cloned()
-                    .collect::<Vec<_>>(),
-                None => holders.into_iter().collect::<Vec<_>>(),
+            let candidates = predicate_json.as_ref().and_then(|predicate| {
+                account_predicate_simple_id_path(predicate).or_else(|| {
+                    account_predicate_candidates(world, predicate).map(AccountSimpleIdPath::Set)
+                })
+            });
+            let skip_filter = filter_payload.is_none()
+                || predicate_json.as_ref().is_some_and(predicate_is_id_only);
+            let project = move |subject: &AccountId| {
+                let (account_id, account_value) = world.accounts().get_key_value(subject)?;
+                if skip_filter {
+                    return Some(account_from_entry(world, account_id, account_value));
+                }
+                account_matches_filter(
+                    world,
+                    &filter,
+                    predicate_json.as_ref(),
+                    account_id,
+                    account_value,
+                )
             };
-            let iter: Box<dyn Iterator<Item = Account> + '_> =
-                Box::new(subjects.into_iter().filter_map(move |subject| {
-                    let (account_id, account_value) = world.accounts().get_key_value(&subject)?;
-                    if id_only_predicate {
-                        return Some(account_from_entry(world, account_id, account_value));
+            // Each definition has one ordered row per holder across all balance partitions.
+            let iter: Box<dyn Iterator<Item = Account> + '_> = if let Some(path) = candidates {
+                let probe = move |id: AccountId| {
+                    if !index_contains(holders, &asset_definition_id, &id) {
+                        return None;
                     }
-                    account_matches_filter(
-                        world,
-                        &filter,
-                        predicate_json.as_ref(),
-                        account_id,
-                        account_value,
-                    )
-                }));
+                    project(&id)
+                };
+                match path {
+                    AccountSimpleIdPath::One(id) => Box::new(std::iter::once(id).filter_map(probe)),
+                    AccountSimpleIdPath::Set(ids) => Box::new(ids.into_iter().filter_map(probe)),
+                }
+            } else {
+                Box::new(index_members(holders, &asset_definition_id).filter_map(project))
+            };
             Ok(iter)
         }
     }
@@ -3385,6 +3358,89 @@ pub mod query {
             assert_eq!(results, BTreeSet::from([acc1, acc2]));
         }
         #[test]
+        fn account_candidates_distinguish_unconstrained_and_empty_intersections() {
+            let world = World::default();
+            let view = world.view();
+            let candidates = |filter: CompoundPredicate<Account>| {
+                let predicate =
+                    iroha_data_model::query::json::predicate_json_candidate_plan_for_execution(
+                        filter.json_payload().unwrap(),
+                    )
+                    .unwrap();
+                account_predicate_candidates(&view, &predicate)
+            };
+            assert_eq!(
+                candidates(CompoundPredicate::<Account>::build(|p| p.exists("domain"))),
+                None
+            );
+            let id = checked_account_id();
+            for domain in ["", "wonderland.unknown", "wonderland"] {
+                let filter = CompoundPredicate::<Account>::build(|p| {
+                    p.equals("account", id.to_string()).equals("domain", domain)
+                });
+                assert_eq!(candidates(filter), Some(BTreeSet::new()));
+            }
+        }
+        #[test]
+        fn find_accounts_and_holders_intersect_ids_and_alias_domains() {
+            let wonderland = DomainId::try_new("wonderland", "universal").unwrap();
+            let oasis = DomainId::try_new("oasis", "universal").unwrap();
+            let definition = AssetDefinitionId::derive_from_components(
+                wonderland.clone(),
+                "coin".parse().unwrap(),
+            );
+            let holder = checked_account_id();
+            let other = checked_account_id();
+            let nonholder = checked_account_id();
+            let ids = [&holder, &other, &nonholder];
+            let world = World::with_assets(
+                [wonderland.clone(), oasis.clone()].map(|id| Domain::new(id).build(&holder)),
+                ids.map(|id| Account::new(id.clone()).build(id)),
+                [AssetDefinition::numeric(
+                    definition.clone(),
+                    "coin",
+                    iroha_data_model::asset::AssetBalancePolicy::Global,
+                    None,
+                )
+                .build(&holder)],
+                [&holder, &other]
+                    .map(|id| Asset::new(AssetId::new(definition.clone(), id.clone()), 1u32)),
+                [],
+            );
+            let state = account_fixture_state(
+                world,
+                Kura::blank_kura_for_testing(),
+                LiveQueryStore::start_test(),
+            );
+            let mut block = state.block(new_block_header(1, 0));
+            let mut stx = block.transaction();
+            for (id, name, domain) in [
+                (&holder, "hatter", &wonderland),
+                (&other, "merchant", &oasis),
+                (&nonholder, "rabbit", &wonderland),
+            ] {
+                stx.world
+                    .insert_account_alias_binding(&alias_in_domain(name, domain), id);
+            }
+            let filter = CompoundPredicate::<Account>::build(|p| {
+                p.in_values("account_id", ids.map(ToString::to_string))
+                    .equals("id.domain", wonderland.to_string())
+                    .in_values("account.domain", ["oasis", "wonderland"])
+            });
+            let accounts: BTreeSet<_> = FindAccounts
+                .execute(filter.clone(), &stx)
+                .unwrap()
+                .map(|account| account.id)
+                .collect();
+            assert_eq!(accounts, BTreeSet::from([holder.clone(), nonholder]));
+            let holders: Vec<_> = FindAccountsWithAsset::new(definition)
+                .execute(filter, &stx)
+                .unwrap()
+                .map(|account| account.id)
+                .collect();
+            assert_eq!(holders, [holder]);
+        }
+        #[test]
         fn find_accounts_applies_mixed_domain_and_metadata_predicate() {
             let kura = Kura::blank_kura_for_testing();
             let query_handle = LiveQueryStore::start_test();
@@ -3650,7 +3706,7 @@ pub mod query {
             })
             .execute(&ALICE_ID, &mut stx)
             .unwrap();
-            let zero_asset_id = AssetId::new(definition_id.clone(), zero_holder);
+            let zero_asset_id = AssetId::new(definition_id.clone(), zero_holder.clone());
             crate::smartcontracts::isi::asset::isi::seed_numeric_asset_balance_for_test(
                 &mut stx.world,
                 &zero_asset_id,
@@ -3663,8 +3719,21 @@ pub mod query {
             )
             .execute(&ALICE_ID, &mut stx)
             .unwrap();
-            let holders = nonzero_asset_holders_for_definition(&stx.world, &definition_id);
-            assert_eq!(holders, BTreeSet::from([nonzero_holder.clone()]));
+            assert!(
+                stx.world
+                    .asset_definition_nonzero_holders_iter(&definition_id)
+                    .eq([&nonzero_holder])
+            );
+            let zero = CompoundPredicate::<Account>::build(|p| {
+                p.equals("account_id", zero_holder.to_string())
+            });
+            assert!(
+                FindAccountsWithAsset::new(definition_id.clone())
+                    .execute(zero, &stx)
+                    .unwrap()
+                    .next()
+                    .is_none()
+            );
             stx.apply();
             state_block.commit_world_overlay_for_testing().unwrap();
             let view = state.view();
@@ -3674,6 +3743,77 @@ pub mod query {
                 .map(|account| account.id)
                 .collect();
             assert_eq!(results, vec![nonzero_holder]);
+        }
+        #[test]
+        fn find_accounts_with_asset_orders_and_deduplicates_partitioned_holders() {
+            use iroha_data_model::asset::{AssetBalancePolicy, AssetBalanceScope};
+            use iroha_model_base::topology::DataSpaceId;
+
+            let domain = DomainId::try_new("wonderland", "universal").unwrap();
+            let definition =
+                AssetDefinitionId::derive_from_components(domain.clone(), "coin".parse().unwrap());
+            let mut ids = [
+                checked_account_id(),
+                checked_account_id(),
+                checked_account_id(),
+            ];
+            ids.sort();
+            let [first, second, empty] = &ids;
+            let balance = |account: &AccountId, space, amount: u32| {
+                let scope = AssetBalanceScope::Dataspace(DataSpaceId::new(space));
+                Asset::new(
+                    AssetId::with_scope(definition.clone(), account.clone(), scope),
+                    amount,
+                )
+            };
+            let world = World::with_assets(
+                [Domain::new(domain.clone()).build(first)],
+                ids.iter().map(|id| Account::new(id.clone()).build(id)),
+                [AssetDefinition::numeric(
+                    definition.clone(),
+                    "coin",
+                    AssetBalancePolicy::DataspaceRestricted,
+                    Some(domain),
+                )
+                .build(first)],
+                [
+                    balance(second, 7, 2),
+                    balance(first, 7, 0),
+                    balance(first, 8, 1),
+                    balance(second, 8, 3),
+                    balance(empty, 7, 0),
+                ],
+                [],
+            );
+            let state = account_fixture_state(
+                world,
+                Kura::blank_kura_for_testing(),
+                LiveQueryStore::start_test(),
+            );
+            let view = state.view();
+            let query = |filter| {
+                FindAccountsWithAsset::new(definition.clone())
+                    .execute(filter, &view)
+                    .unwrap()
+                    .map(|account| account.id)
+                    .collect::<Vec<_>>()
+            };
+            let candidates = CompoundPredicate::<Account>::build(|p| {
+                p.in_values(
+                    "id",
+                    [second, empty, first, second].map(ToString::to_string),
+                )
+            });
+            assert_eq!(query(CompoundPredicate::PASS), ids[..2]);
+            assert_eq!(query(candidates), ids[..2]);
+            let single = CompoundPredicate::<Account>::build(|p| p.equals("id", first.to_string()));
+            assert_eq!(query(single.clone()), ids[..1]);
+            // Bounded execution disables candidate planning but must still apply the predicate.
+            iroha_data_model::query::json::with_bounded_predicate_json_execution(
+                4_096,
+                65_536,
+                || assert_eq!(query(single), ids[..1]),
+            );
         }
         #[test]
         fn find_accounts_with_asset_filters_by_domain_with_scope_index() {

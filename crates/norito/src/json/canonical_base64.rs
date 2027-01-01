@@ -29,6 +29,16 @@ impl<'a> Base64Writer<'a> {
             refusal: None,
         }
     }
+    // A short final block is zero-filled before extracting its six-bit digits.
+    #[inline]
+    fn emit_carry(&mut self) -> Result<(), BoundedJsonError> {
+        let mut digits = base64_digits(self.carry);
+        digits[self.carry_len + 1..].fill(b'=');
+        for digit in digits {
+            self.output.push(char::from(digit))?;
+        }
+        Ok(())
+    }
     fn write_bytes(&mut self, mut bytes: &[u8]) -> Result<(), BoundedJsonError> {
         if self.carry_len != 0 {
             let take = (3 - self.carry_len).min(bytes.len());
@@ -38,8 +48,7 @@ impl<'a> Base64Writer<'a> {
             if self.carry_len != 3 {
                 return Ok(());
             }
-            self.output
-                .write_base64_blocks(std::slice::from_ref(&self.carry))?;
+            self.emit_carry()?;
             self.carry_len = 0;
         }
         let (chunks, remainder) = bytes.as_chunks::<3>();
@@ -53,11 +62,7 @@ impl<'a> Base64Writer<'a> {
     fn finish(mut self) -> Result<(), BoundedJsonError> {
         if self.carry_len != 0 {
             self.carry[self.carry_len..].fill(0);
-            let mut digits = base64_digits(self.carry);
-            digits[self.carry_len + 1..].fill(b'=');
-            for digit in digits {
-                self.output.push(char::from(digit))?;
-            }
+            self.emit_carry()?;
         }
         Ok(())
     }
@@ -66,15 +71,12 @@ impl<'a> Base64Writer<'a> {
 impl Write for Base64Writer<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if self.refusal.is_some() {
-            return Err(io::Error::other(
-                "bounded JSON sink already rejected streamed base64",
-            ));
+            return Err(io::ErrorKind::Other.into());
         }
         if let Err(error) = self.write_bytes(bytes) {
             self.refusal = Some(error);
-            return Err(io::Error::other(
-                "bounded JSON sink rejected streamed base64",
-            ));
+            // Keep the typed refusal without allocating another error to signal it.
+            return Err(io::ErrorKind::Other.into());
         }
         Ok(bytes.len())
     }
@@ -109,6 +111,7 @@ pub fn write_base64_json_to(
 }
 /// Unbounded-destination counterpart of [`write_base64_json_to`].
 pub fn write_base64_json(bytes: &[u8], output: &mut String) {
+    output.reserve(bytes.len().div_ceil(3) * 4 + 2);
     let mut sink = UnboundedJsonSink::new(output);
     write_base64_json_to(bytes, &mut sink).expect("base64 JSON serialization must succeed");
 }

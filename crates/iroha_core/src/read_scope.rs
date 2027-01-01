@@ -99,7 +99,7 @@ mod tests {
             vec![
                 lane(0, "core", 0, LaneVisibility::Public),
                 lane(1, "bank", 5, LaneVisibility::Public),
-                lane(2, "cbsi", 6, LaneVisibility::Restricted),
+                lane(2, "reserve", 6, LaneVisibility::Restricted),
             ],
         )
         .unwrap()
@@ -131,7 +131,7 @@ mod tests {
             },
             DataSpaceMetadata {
                 id: DataSpaceId::new(6),
-                alias: "cbsi".to_owned(),
+                alias: "reserve".to_owned(),
                 description: None,
                 fault_tolerance: 1,
             },
@@ -215,7 +215,7 @@ mod tests {
         let conflict = build(
             "sbd",
             AssetBalancePolicy::DataspaceRestricted,
-            Some(DomainId::try_new("cash", "cbsi").unwrap()),
+            Some(DomainId::try_new("cash", "reserve").unwrap()),
         );
         assert!(home_dataspace(&view, &conflict).is_err());
     }

@@ -66,9 +66,8 @@ private func canonicalRequestV1TransportQuery(_ raw: String?) -> String? {
 }
 
 func canonicalRequestAccountHeaderValue(_ accountId: String) -> String? {
-    if let address = try? AccountAddress.parseEncoded(accountId),
-       let canonicalHex = try? address.canonicalHex() {
-        return canonicalHex
+    if let address = try? AccountAddress.parseEncoded(accountId) {
+        return address.canonicalHex()
     }
     guard !accountId.hasPrefix("0x"),
           accountId.utf8.count <= canonicalRequestMaxAliasLiteralBytesV1,

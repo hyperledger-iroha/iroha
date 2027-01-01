@@ -92,15 +92,20 @@ mapping of an `EventBox`. A broadcast `PipelineBatch` is expanded in its stored
 batch order. No SSE `id:` field is emitted.
 
 `/v1/contracts/events/sse` emits `event: contract_event` plus one JSON `data:`
-field carrying the same call-derived row as the contract events collection
+field carrying the same row as the contract events collection
 (see [Contract activity and native events](collection_queries.md#contract-activity-and-native-events)):
-rows are projected from committed `ContractCall` transactions, never from
-contract-emitted events, and `provenance` is always `derived`. The JSON
+rows are projected from the `ContractEmissionV1` records of committed execution
+outputs, never from a call alone, and `provenance` is always `emitted`. The JSON
 payload's `event_id` remains stable enough for consumer-side
 deduplication, but Torii does not interpret it as an SSE replay cursor and does
-not emit it as an SSE `id:` field. Duplicate committed/applied notifications for
-the same block height are suppressed within a connection; projected events are
-emitted in committed block/transaction order.
+not emit it as an SSE `id:` field. The stream follows the canonical successors of
+the committed State visible at admission, and projected events are emitted in
+committed block/transaction order. All subscribers share one read of each block, which
+waits for query memory of its own. A busy node thus delays events and ends no stream, and
+the wait and the read do not depend on how fast one client takes its data. A backlog beyond
+the history serving limit ends the stream with the terminal `stream_lagged`, a block whose
+events exceed the local read limits ends it with `stream_history_capacity`, and a height
+that cannot be read ends it with `stream_history_unavailable`.
 
 `/v1/accounts/{account_id}/history/sse` emits `event: movement` plus one JSON
 `data:` field per account-history row: exactly the row that
@@ -113,9 +118,12 @@ projected exactly once and rows are emitted oldest first. The optional
 `filter` query parameter uses the account-history collection grammar; `limit`,
 `cursor`, `sort`, `select`, `aggregate` and `include_total` are rejected with
 `400`. No SSE `id:` field is emitted. A height backlog beyond the history
-serving limit ends the stream with the terminal `stream_lagged`, a height that
-cannot be read ends it with `stream_history_unavailable`, and a query-memory
-refusal ends it with `stream_history_capacity`.
+serving limit ends the stream with the terminal `stream_lagged`, and a height that
+cannot be read ends it with `stream_history_unavailable`. At most four of these
+streams read at the same time. The others wait for their turn without query memory. A
+stream that is refused query memory leaves its turn to the others and asks again, so a busy
+node delays movements and ends no stream; meanwhile the backlog of the stream grows and its
+authorization is still rechecked. A client that takes no data keeps no turn beyond one read.
 
 An idle SSE connection receives this comment at most every 15 seconds:
 
@@ -163,7 +171,9 @@ Explorer block, transaction, and instruction streams suppress repeated or
 stale block heights within one connection, so paired committed/applied
 notifications cannot duplicate a block projection. If their bounded receiver
 lags, they emit a terminal `stream_lagged` event and close instead of silently
-skipping blocks.
+skipping blocks. A block keeps its query memory until the client has read its
+payloads. When a client address already holds its share of that memory, the next
+block of its streams waits; the bounded backlog ends the wait.
 
 ## Norito WebSocket framing
 

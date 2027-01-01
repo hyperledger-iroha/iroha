@@ -193,6 +193,18 @@ struct Frame {
     results: InitializedRegion,
     entry_stack_pointer: u64,
     entry_pc: u64,
+    /// Number of leading live frames, up to and including this one, that contain
+    /// every region starting below the stack. Set when the frame is installed.
+    frames_guarding_low_memory: usize,
+}
+
+impl Frame {
+    /// Whether this frame withholds bytes below the stack from its descendants.
+    fn guards_low_memory(&self) -> bool {
+        [self.stack.region, self.arguments, self.results.region]
+            .into_iter()
+            .any(|region| region.start < Memory::STACK_START && region.end != 0)
+    }
 }
 
 const _: () = assert!(size_of::<Frame>() <= crate::execution_memory::FRAME_SLOT_BYTES);
@@ -598,6 +610,7 @@ impl CallFrameMemory {
             results,
             entry_stack_pointer,
             entry_pc,
+            frames_guarding_low_memory: 0,
         })
     }
     fn reserve_frame_slot(&mut self) -> Result<(), VMError> {
@@ -605,7 +618,17 @@ impl CallFrameMemory {
     }
 
     fn push_prepared(&mut self, prepared: PreparedCallFrame) {
-        self.frames.insert_reserved(self.frames.len(), prepared.0);
+        let depth = self.frames.len();
+        let mut frame = prepared.0;
+        // Read from the regions themselves, however the frame was prepared.
+        frame.frames_guarding_low_memory = if frame.guards_low_memory() {
+            depth + 1
+        } else {
+            self.frames
+                .last()
+                .map_or(0, |parent| parent.frames_guarding_low_memory)
+        };
+        self.frames.insert_reserved(depth, frame);
     }
 
     #[cfg(test)]
@@ -653,14 +676,17 @@ impl CallFrameMemory {
         } else {
             // All other stack bytes, partially overlapping tables, and ancestor tables are
             // inaccessible. Ordinary heap/input/output permissions remain the Memory owner's job.
-            // Every ancestor is scanned: the check must not trust how a frame was installed.
+            // Only a frame with a region below the stack can overlap such a range. The frames
+            // up to the last one are scanned, so a deep chain does not slow every heap access.
             address < Memory::STACK_START
-                && !self.frames.iter().any(|ancestor| {
-                    ancestor.arguments.overlaps(range)
-                        || ancestor.results.region.overlaps(range)
-                        || ancestor.stack.region.overlaps(range)
-                })
                 && range.end <= Memory::STACK_START
+                && !self.frames[..frame.frames_guarding_low_memory]
+                    .iter()
+                    .any(|ancestor| {
+                        ancestor.arguments.overlaps(range)
+                            || ancestor.results.region.overlaps(range)
+                            || ancestor.stack.region.overlaps(range)
+                    })
         };
         if permitted {
             Ok(())
@@ -969,6 +995,187 @@ mod tests {
             assert!(denied(&frames, TOP - 64, 8, perm));
             assert!(denied(&frames, TOP - 160, 8, perm));
         }
+    }
+
+    #[test]
+    fn deep_call_chains_scan_only_frames_that_guard_low_memory() {
+        const DEEP_TOP: u64 = Memory::STACK_START + (1 << 17);
+        let mut frames = CallFrameMemory::default();
+        frames
+            .enter_root(
+                DEEP_TOP,
+                &callable(128),
+                tables(ARG, 1, RESULT, 1),
+                DEEP_TOP,
+            )
+            .unwrap();
+        let mut parent_stack = DEEP_TOP - 128;
+        for _ in 0..crate::limits::MAX_CONTRACT_CALL_DEPTH {
+            let (argument, result) = (parent_stack + 32, parent_stack + 48);
+            frames.record_write(argument, 8);
+            frames
+                .enter_child(
+                    parent_stack,
+                    &callable(64),
+                    tables(argument, 1, result, 1),
+                    DEEP_TOP,
+                )
+                .unwrap();
+            parent_stack -= 64;
+        }
+        let deepest = frames.frames.last().unwrap();
+        assert_eq!(deepest.frames_guarding_low_memory, 1);
+        assert!(frames.check_access(ARG, 8, Perm::READ).is_err());
+        assert!(frames.check_access(RESULT, 8, Perm::WRITE).is_err());
+        frames
+            .check_access(Memory::HEAP_START + 64, 8, Perm::WRITE)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_low_region_is_guarded_from_whichever_frame_installed_it() {
+        let mut frames = root();
+        let unguarded = Memory::HEAP_START + 4096;
+        frames.check_access(unguarded, 8, Perm::READ).unwrap();
+        // No checked entry path installs a nested table outside its caller's stack.
+        let low_table = CallFrameMemory::descriptor(
+            TOP - 128,
+            &callable(64),
+            tables(unguarded, 1, unguarded + 8, 1),
+            TOP,
+        )
+        .unwrap();
+        let low_table = frames.frame(low_table).unwrap();
+        frames.reserve_frame_slot().unwrap();
+        frames.push_prepared(PreparedCallFrame(low_table));
+        let (argument, result) = (TOP - 128 - 32, TOP - 128 - 16);
+        frames.record_write(argument, 8);
+        frames
+            .enter_child(
+                TOP - 192,
+                &callable(64),
+                tables(argument, 1, result, 1),
+                TOP,
+            )
+            .unwrap();
+        for address in [ARG, RESULT, unguarded, unguarded + 8] {
+            assert!(frames.check_access(address, 8, Perm::READ).is_err());
+        }
+        frames.check_access(unguarded + 16, 8, Perm::READ).unwrap();
+    }
+
+    /// The check with every live frame scanned for every range below the stack.
+    fn access_by_scanning_every_frame(
+        frames: &CallFrameMemory,
+        address: u64,
+        bytes: u64,
+        permission: Perm,
+    ) -> Result<(), VMError> {
+        let Some(frame) = frames.frames.last() else {
+            return Ok(());
+        };
+        let range = Region::new(address, bytes)?;
+        if bytes == 0 {
+            return Ok(());
+        }
+        let read = permission.contains(Perm::READ);
+        let write = permission.contains(Perm::WRITE);
+        let permitted = if frame.stack.region.contains(range) {
+            !read || frame.stack.initialized(range)
+        } else if frame.arguments.contains(range) {
+            read && !write
+        } else if frame.results.region.contains(range) {
+            write && !read
+        } else {
+            address < Memory::STACK_START
+                && !frames.frames.iter().any(|ancestor| {
+                    ancestor.arguments.overlaps(range)
+                        || ancestor.results.region.overlaps(range)
+                        || ancestor.stack.region.overlaps(range)
+                })
+                && range.end <= Memory::STACK_START
+        };
+        if permitted {
+            Ok(())
+        } else {
+            Err(VMError::Trap(VmTrap::MemoryAccessViolation {
+                addr: address as u32,
+                perm: permission,
+            }))
+        }
+    }
+
+    #[test]
+    fn access_checks_agree_with_a_scan_of_every_frame_for_arbitrary_regions() {
+        // xorshift64, so a failure is reproducible.
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut draw = |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        // Bytes on both sides of the stack base, where a region can also straddle it.
+        let window = |offset: u64| Memory::STACK_START - 64 + offset;
+        let denial = |result: &Result<(), VMError>| match result {
+            Ok(()) => None,
+            Err(VMError::Trap(VmTrap::MemoryAccessViolation { addr, perm })) => {
+                Some((*addr, *perm))
+            }
+            Err(error) => panic!("{error:?}"),
+        };
+        let mut seen = [0_usize; 2];
+        for _ in 0..200 {
+            let mut frames = CallFrameMemory::default();
+            for _ in 0..24 {
+                if draw(3) == 0 {
+                    frames.frames.pop();
+                } else {
+                    // Any region, also ones that no checked entry path installs: absent
+                    // tables, empty tables inside a range, and stacks in low memory.
+                    let mut region = |low: u64| {
+                        if draw(4) == 0 {
+                            Region { start: 0, end: 0 }
+                        } else {
+                            let offset = if draw(low) == 0 {
+                                draw(64)
+                            } else {
+                                64 + draw(56)
+                            };
+                            Region::new(window(offset), draw(9)).unwrap()
+                        }
+                    };
+                    let descriptor = FrameDescriptor {
+                        stack: region(6),
+                        arguments: region(3),
+                        results: region(3),
+                        entry_stack_pointer: 0,
+                        entry_pc: 0,
+                    };
+                    let frame = frames.frame(descriptor).unwrap();
+                    frames.reserve_frame_slot().unwrap();
+                    frames.push_prepared(PreparedCallFrame(frame));
+                    frames.record_write(window(draw(120)), 1 + draw(4));
+                }
+                for start in 0..128 {
+                    let bytes = [0, 1, 4, 8, 16][draw(5) as usize];
+                    let permission =
+                        [Perm::READ, Perm::WRITE, Perm::READ | Perm::WRITE][draw(3) as usize];
+                    let expected =
+                        access_by_scanning_every_frame(&frames, window(start), bytes, permission);
+                    let actual = frames.check_access(window(start), bytes, permission);
+                    assert_eq!(
+                        denial(&actual),
+                        denial(&expected),
+                        "{bytes} bytes at offset {start}, depth {}",
+                        frames.frames.len()
+                    );
+                    seen[usize::from(expected.is_err())] += 1;
+                }
+                assert!(frames.check_access(u64::MAX, 8, Perm::READ).is_err() || frames.is_empty());
+            }
+        }
+        assert!(seen.iter().all(|count| *count > 10_000), "{seen:?}");
     }
 
     #[test]

@@ -56,6 +56,10 @@ theorem registerZkAcePolicy_within (a : AccountId) (n : Option Nat) :
 
 isi "iroha.privacy.register_zk_ace_policy.v1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/privacy.rs::impl Execute for RegisterPrivacyZkAcePolicyV1", "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {",
     "crates/iroha_core/src/smartcontracts/isi/privacy.rs::fn require_admitted_zk_ace_protocol",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation",
     "crates/iroha_core_privacy/src/privacy_state/protocol_policy.rs::pub fn resolve_admitted_privacy_protocol_v1(",
@@ -76,6 +80,10 @@ theorem rotateZkAcePolicy_within (a : AccountId) (n : Option Nat) :
 
 isi "iroha.privacy.rotate_zk_ace_policy.v1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/privacy.rs::impl Execute for RotatePrivacyZkAcePolicyV1", "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {",
     "crates/iroha_core/src/smartcontracts/isi/privacy.rs::fn require_admitted_zk_ace_protocol",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation",
     "crates/iroha_core_privacy/src/privacy_state/protocol_policy.rs::pub fn resolve_admitted_privacy_protocol_v1(",
@@ -96,6 +104,10 @@ theorem revokeZkAcePolicy_within (a : AccountId) (n : Option Nat) :
 
 isi "iroha.privacy.revoke_zk_ace_policy.v1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/privacy.rs::impl Execute for RevokePrivacyZkAcePolicyV1", "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {",
     "crates/iroha_core/src/smartcontracts/isi/privacy.rs::fn require_admitted_zk_ace_protocol",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation",
     "crates/iroha_core_privacy/src/privacy_state/protocol_policy.rs::pub fn resolve_admitted_privacy_protocol_v1(",
@@ -116,6 +128,10 @@ theorem registerVegaIssuer_within (a : AccountId) (n : Option Nat) :
 
 isi "iroha.privacy.register_vega_issuer.v1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/privacy.rs::impl Execute for RegisterPrivacyVegaIssuerV1", "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {",
     "crates/iroha_core/src/smartcontracts/isi/privacy.rs::fn require_admitted_vega_protocol",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation",
     "crates/iroha_core_privacy/src/privacy_state/protocol_policy.rs::pub fn resolve_admitted_privacy_protocol_v1(",
@@ -134,6 +150,10 @@ theorem rotateVegaIssuer_within (a : AccountId) (n : Option Nat) :
 
 isi "iroha.privacy.rotate_vega_issuer.v1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/privacy.rs::impl Execute for RotatePrivacyVegaIssuerV1", "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {",
     "crates/iroha_core/src/smartcontracts/isi/privacy.rs::fn require_admitted_vega_protocol",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation",
     "crates/iroha_core_privacy/src/privacy_state/protocol_policy.rs::pub fn resolve_admitted_privacy_protocol_v1(",
@@ -152,6 +172,10 @@ theorem revokeVegaIssuer_within (a : AccountId) (n : Option Nat) :
 
 isi "iroha.privacy.revoke_vega_issuer.v1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/privacy.rs::impl Execute for RevokePrivacyVegaIssuerV1", "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::pub(super) fn ensure_privacy_governance",
+    "crates/iroha_core/src/smartcontracts/isi/privacy/governance_authorization.rs::fn has_exact_permission(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn account_holds(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {",
     "crates/iroha_core/src/smartcontracts/isi/privacy.rs::fn require_admitted_vega_protocol",
     "crates/iroha_core/src/state.rs::fn validate_privacy_action_reservation",
     "crates/iroha_core_privacy/src/privacy_state/protocol_policy.rs::pub fn resolve_admitted_privacy_protocol_v1(",

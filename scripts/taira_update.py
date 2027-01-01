@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Install completed Taira artifacts while preserving the current ledger and custody.
 
-Use handoff --help for the separate offline four-validator migration workflow.
 Use --plan-only for an offline preview or --deploy to stage the complete
 signed-source build and update all four validators. The phased workflow uses
 --prepare-artifacts followed by --apply-prepared with the same operation ID.
@@ -678,9 +677,6 @@ def observe_installation(args, deployment):
 
 
 def main():
-    if sys.argv[1:2] == ['handoff']:
-        from taira_update_handoff import main as handoff
-        return handoff(sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--deployment', type=Path, required=True)
     parser.add_argument('--prepared-result', type=Path)

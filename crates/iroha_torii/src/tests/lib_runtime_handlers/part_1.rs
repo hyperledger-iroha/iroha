@@ -2777,9 +2777,14 @@ fn mk_app_state_for_tests_with_native_scope(
         torii_proxy_http_ingress_envelope,
         torii_proxy_memory_inflight: Arc::new(tokio::sync::Semaphore::new(1)),
         torii_proxy_receiver_memory_inflight: Arc::new(tokio::sync::Semaphore::new(1)),
+        torii_proxy_receiver_body_inflight: ByteWeightedMemoryPool::new(
+            torii_proxy_http_ingress_envelope.body_bytes,
+        )
+        .expect("fixture proxy envelope admits a nonempty body"),
         query_ingress_inflight: Arc::new(tokio::sync::Semaphore::new(
             query_memory.ingress_slots.get(),
         )),
+        query_delivery_shares: super::query_delivery_shares(&query_fanout_inflight),
         query_fanout_inflight,
         app_routed_read_body_inflight: ByteWeightedMemoryPool::new(
             query_memory.routed_read_body_pool_bytes,

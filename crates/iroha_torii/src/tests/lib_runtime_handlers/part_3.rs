@@ -628,6 +628,42 @@ async fn certified_transaction_batch_invalid_later_signature_does_not_admit_pref
     );
     assert_eq!(app.queue.active_len(), 0);
 }
+#[cfg(feature = "connect")]
+#[tokio::test]
+async fn a_forwarded_submission_counts_against_the_registered_node_that_forwards_it() {
+    use super::ordinary_transaction_ingress::{forwarded_submission_source, submitted_by};
+    use iroha_core::queue::SubmissionSource;
+
+    let mut app = mk_app_state_for_tests_with_world(world_with_account(&ALICE_ID));
+    let registered = checked_torii_test_peer_id(0xbd, "registered forwarding node fixture");
+    let unknown = checked_torii_test_peer_id(0xbe, "unregistered forwarding node fixture");
+    {
+        let app = Arc::get_mut(&mut app).expect("unique forwarding fixture");
+        let mut topology = app.state.commit_topology.block();
+        topology.push(registered.clone());
+        topology.commit();
+    }
+    let address: std::net::IpAddr = "203.0.113.10".parse().expect("client address");
+    submitted_by(Some(address), async {
+        assert_eq!(
+            forwarded_submission_source(&app, Some(&registered)),
+            SubmissionSource::forwarder(&registered)
+        );
+        // Nobody can bring an allowance by making up a peer key.
+        for sender in [Some(&unknown), None] {
+            assert_eq!(
+                forwarded_submission_source(&app, sender),
+                SubmissionSource::client(address)
+            );
+        }
+    })
+    .await;
+    // The peer transport has no client address.
+    assert_eq!(
+        forwarded_submission_source(&app, Some(&unknown)),
+        SubmissionSource::default()
+    );
+}
 #[cfg(all(feature = "app_api", feature = "connect"))]
 #[tokio::test]
 async fn torii_delegated_reads_reject_online_only_observers() {

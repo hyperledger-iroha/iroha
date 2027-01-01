@@ -14,10 +14,6 @@ use iroha_data_model::{
     },
 };
 
-#[cfg(feature = "taira-cut")]
-#[path = "../taira_successor/source_walk.rs"]
-mod source_walk;
-
 /// Only this module can provide an authenticated observation to committee recovery.
 pub(in crate::state) struct TairaCertifiedBlock<'a> {
     header: &'a BlockHeader,

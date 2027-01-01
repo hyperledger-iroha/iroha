@@ -1005,6 +1005,15 @@ fn manifest_response_rejects_corrupt_pdp_commitment_sidecar() {
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }
 #[test]
+fn da_manifest_response_reports_a_ticket_without_a_manifest() {
+    let dir = tempdir().expect("dir");
+    let ticket = StorageTicketId::new([0x5A; 32]);
+    let error = da_manifest_response(dir.path(), &ticket, ResponseFormat::Json)
+        .expect_err("an unknown ticket has no manifest");
+    let response = axum::response::IntoResponse::into_response(error);
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+#[test]
 fn manifest_response_rejects_pdp_commitment_manifest_digest_mismatch() {
     let dir = tempdir().expect("dir");
     let (context, manifest_artifact, manifest_hash) = write_sample_manifest_artifact(dir.path());

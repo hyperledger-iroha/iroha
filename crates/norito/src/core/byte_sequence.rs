@@ -269,13 +269,7 @@ pub(super) fn decode_byte_element_sequence(
     note_payload_access(bytes, used);
     // The caller selects this path only for u8. Keep the same storage
     // admission before allocating the vector that the caller takes over.
-    let storage = reserve_decode_sequence_storage::<u8>(count)?;
-    let mut values = Vec::new();
-    values
-        .try_reserve(count)
-        .map_err(|_| Error::AllocationFailed {
-            bytes: limit_to_u64(storage),
-        })?;
+    let mut values = try_decode_exact_vec::<u8>(count)?;
     if count != 0 {
         // Every element enters the same single nesting level and leaves it again.
         drop(DecodeDepthGuard::enter()?);
@@ -287,7 +281,7 @@ pub(super) fn decode_byte_element_sequence(
 /// Decode the raw layout shared by `Vec<u8>` and dense byte sequences.
 pub(super) fn decode_raw_byte_sequence(bytes: &[u8]) -> Result<(Vec<u8>, usize), Error> {
     let (slice, end) = take_prefixed_slice(bytes, 0, read_seq_len_slice)?;
-    let mut raw = try_decode_vec_with_capacity::<u8>(slice.len())?;
+    let mut raw = try_decode_exact_vec::<u8>(slice.len())?;
     raw.extend_from_slice(slice);
     Ok((raw, end))
 }

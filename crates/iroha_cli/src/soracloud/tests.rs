@@ -65,24 +65,14 @@ fn config_set_token_file_is_exclusive_and_command_local() {
         args.api_token_file.as_deref(),
         Some(Path::new("private/token"))
     );
-    assert!(args.api_token.is_none());
-    let ServiceCommand::ConfigSet(args) = parse(&["--api-token", "inline"]).unwrap().command else {
-        panic!("expected config-set");
-    };
-    assert_eq!(args.api_token.as_deref(), Some("inline"));
-    assert!(args.api_token_file.is_none());
     assert!(parse(&[]).is_ok());
     assert!(parse(&["--api-token-file"]).is_err());
-    for extra in [
-        ["--api-token", "inline", "--api-token-file", "token"],
-        ["--api-token-file", "token", "--api-token", "inline"],
-        ["--api-token-file", "token", "--api-token-file", "other"],
-    ] {
-        assert_eq!(
-            parse(&extra).unwrap_err().kind(),
-            ErrorKind::ArgumentConflict
-        );
-    }
+    assert_eq!(
+        parse(&["--api-token-file", "token", "--api-token-file", "other"])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ArgumentConflict
+    );
     assert_eq!(
         ServiceParser::try_parse_from([
             "service",
@@ -96,6 +86,35 @@ fn config_set_token_file_is_exclusive_and_command_local() {
         .kind(),
         ErrorKind::UnknownArgument
     );
+}
+
+/// Local accounts can read process arguments, so no command may take the token itself.
+#[test]
+fn every_network_command_takes_its_token_from_a_file_only() {
+    use clap::{CommandFactory as _, ValueHint};
+
+    fn check(command: &clap::Command, path: &str, checked: &mut usize) {
+        let option = |name: &str| {
+            command
+                .get_arguments()
+                .find(|argument| argument.get_long() == Some(name))
+        };
+        assert!(option("api-token").is_none(), "{path}");
+        if option("torii-url").is_some() {
+            let file = option("api-token-file").unwrap_or_else(|| panic!("{path}"));
+            assert_eq!(file.get_value_hint(), ValueHint::AnyPath, "{path}");
+            *checked += 1;
+        }
+        for child in command.get_subcommands() {
+            check(child, &format!("{path} {}", child.get_name()), checked);
+        }
+    }
+
+    let command = crate::Args::command();
+    let soracloud = command.find_subcommand("soracloud").unwrap();
+    let mut checked = 0;
+    check(soracloud, "soracloud", &mut checked);
+    assert!(checked >= 40, "only {checked} network commands");
 }
 
 #[test]
@@ -135,30 +154,27 @@ fn config_set_token_file_bounds_and_failures_precede_submission() {
     let dir = PrivateDirectory::open_or_create(root.path().join("private")).unwrap();
     let path = dir.path().join("synthetic-token");
     let post = |_: Option<&str>| -> Result<()> { panic!("unexpected submission") };
-    let error = with_api_token(None, Some(&path), post).unwrap_err();
+    let error = with_api_token(Some(&path), post).unwrap_err();
     assert_eq!(
         format!("{error:#}"),
         "failed to read private --api-token-file"
     );
     dir.write_atomic("synthetic-token", b"fixture+X/9=\n", PublishMode::CreateNew)
         .unwrap();
-    with_api_token(None, Some(&path), |token| {
+    with_api_token(Some(&path), |token| {
         assert_eq!(token, Some("fixture+X/9="));
         Ok(())
     })
     .unwrap();
-    assert!(with_api_token(Some("inline"), Some(&path), post).is_err());
-    for inline in [None, Some("inline")] {
-        with_api_token(inline, None, |token| {
-            assert_eq!(token, inline);
-            Ok(())
-        })
-        .unwrap();
-    }
+    with_api_token(None, |token| {
+        assert_eq!(token, None);
+        Ok(())
+    })
+    .unwrap();
     let mut bytes = vec![b'x'; MAX_API_TOKEN_FILE_BYTES];
     dir.write_atomic("synthetic-token", &bytes, PublishMode::Replace)
         .unwrap();
-    with_api_token(None, Some(&path), |token| {
+    with_api_token(Some(&path), |token| {
         assert_eq!(token.unwrap().as_bytes(), bytes);
         Ok(())
     })
@@ -166,10 +182,10 @@ fn config_set_token_file_bounds_and_failures_precede_submission() {
     bytes.push(b'\n');
     dir.write_atomic("synthetic-token", &bytes, PublishMode::Replace)
         .unwrap();
-    assert!(with_api_token(None, Some(&path), post).is_err());
+    assert!(with_api_token(Some(&path), post).is_err());
     dir.write_atomic("synthetic-token", b"bad\r\n", PublishMode::Replace)
         .unwrap();
-    let error = with_api_token(None, Some(&path), post).unwrap_err();
+    let error = with_api_token(Some(&path), post).unwrap_err();
     assert_eq!(format!("{error:#}"), "invalid --api-token-file contents");
 }
 
@@ -184,7 +200,7 @@ fn api_token_file_is_removed_from_errors_that_echo_it() {
     dir.write_atomic("synthetic-token", token.as_bytes(), PublishMode::CreateNew)
         .unwrap();
     let failure = |body: String| {
-        with_api_token::<()>(None, Some(&path), |_| {
+        with_api_token::<()>(Some(&path), |_| {
             Err(eyre!("inner {body}").wrap_err("Torii refused the request"))
         })
         .unwrap_err()
@@ -214,19 +230,39 @@ fn config_set_token_file_refuses_shared_permissions_and_links() {
     let post = |_: Option<&str>| -> Result<()> { panic!("unexpected submission") };
     fs::write(&path, b"fixture").unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-    assert!(with_api_token(None, Some(&path), post).is_err());
+    assert!(with_api_token(Some(&path), post).is_err());
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-    with_api_token(None, Some(&path), |token| {
+    with_api_token(Some(&path), |token| {
         assert_eq!(token, Some("fixture"));
         Ok(())
     })
     .unwrap();
     symlink(&path, &alias).unwrap();
-    assert!(with_api_token(None, Some(&alias), post).is_err());
+    assert!(with_api_token(Some(&alias), post).is_err());
     fs::remove_file(&alias).unwrap();
     fs::hard_link(&path, &alias).unwrap();
     for linked in [&path, &alias] {
-        assert!(with_api_token(None, Some(linked), post).is_err());
+        assert!(with_api_token(Some(linked), post).is_err());
+    }
+}
+
+/// The private file that `--api-token-file` names in a test.
+struct TokenFile {
+    path: PathBuf,
+    _root: tempfile::TempDir,
+}
+
+fn token_file(token: &str) -> TokenFile {
+    use iroha_fs::{PrivateDirectory, PublishMode};
+
+    let root = tempfile::tempdir().unwrap();
+    let private = PrivateDirectory::open_or_create(root.path().join("private")).unwrap();
+    private
+        .write_atomic("token", token.as_bytes(), PublishMode::CreateNew)
+        .unwrap();
+    TokenFile {
+        path: private.path().join("token"),
+        _root: root,
     }
 }
 

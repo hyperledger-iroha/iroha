@@ -1,8 +1,8 @@
 //! Array-of-Structs (AoS) bodies for Norito's adaptive row encoding.
 //!
-//! Owned decoders and borrowed views share the same bounds-checked cursor.
-//! An owned decoder consumes an exact body. A view reads the declared rows
-//! from a prefix and validates each string when accessed.
+//! Owned decoders consume an exact body, using fixed chunks for integer
+//! rows and a bounds-checked cursor for variable-width rows. Views read the
+//! declared rows from a prefix and validate each string when accessed.
 //!
 //! Format
 //! - Standard bodies start with `[len][ver]`. Enum bodies omit the version byte.
@@ -102,7 +102,7 @@ impl<'a> Cursor<'a> {
 
     fn read_string(&mut self) -> Result<String, Error> {
         let text = std::str::from_utf8(self.read_bytes()?).map_err(|_| Error::InvalidUtf8)?;
-        Ok(text.to_owned())
+        core::try_copy_string_for_decode(text)
     }
 
     /// Views interpret any nonzero presence byte as set. Owned decoding
@@ -134,7 +134,7 @@ fn read_rows<'a, T, Row>(
     mut assemble: impl FnMut(u64, T, bool) -> Row,
 ) -> Result<Vec<Row>, Error> {
     let mut cursor = Cursor::new(body, offset, mode);
-    let mut rows = Vec::with_capacity(count);
+    let mut rows = core::try_decode_exact_vec(count)?;
     for _ in 0..count {
         let id = u64::from_le_bytes(cursor.read_array()?);
         let value = read_value(&mut cursor)?;
@@ -353,7 +353,33 @@ pub fn encode_rows_u64_u32_bool(rows: &[(u64, u32, bool)]) -> Vec<u8> {
 }
 /// Decode AoS rows `(u64, u32, bool)` from an ad-hoc body.
 pub fn decode_rows_u64_u32_bool(body: &[u8]) -> Result<Vec<(u64, u32, bool)>, Error> {
-    decode_rows(body, read_len_and_ver(body)?, Cursor::read_u32)
+    const WIDTH: usize = 8 + 4 + 1;
+    let (count, offset) = read_len_and_ver(body)?;
+    // Keep the budget check ahead of row errors, but allocate only for an exact body.
+    core::reserve_decode_sequence_storage::<(u64, u32, bool)>(count)?;
+    let (rows, tail) = body[offset..].as_chunks::<WIDTH>();
+    if rows.len() != count || !tail.is_empty() {
+        // Skip complete rows and report the first missing field or trailing byte.
+        let end = offset + rows.len().min(count) * WIDTH;
+        let mut cursor = Cursor::new(body, end, ReadMode::Owned);
+        if rows.len() >= count {
+            return Err(cursor.mismatch("unexpected trailing AoS bytes", 0));
+        }
+        cursor.take(8)?;
+        cursor.take(4)?;
+        return Err(cursor.mismatch("reading AoS byte", 1));
+    }
+    let mut out = core::try_exact_vec(count)?;
+    out.extend(rows.iter().map(|row| {
+        let (id, rest) = row.split_first_chunk::<8>().expect("complete AoS row ID");
+        let value = rest.first_chunk::<4>().expect("complete AoS row value");
+        (
+            u64::from_le_bytes(*id),
+            u32::from_le_bytes(*value),
+            row[WIDTH - 1] != 0,
+        )
+    }));
+    Ok(out)
 }
 // === (u64, bytes/str, bool) ===
 /// Encode AoS rows shaped as `(u64, &[u8], bool)` into an ad-hoc body.
@@ -362,23 +388,55 @@ pub fn encode_rows_u64_bytes_bool(rows: &[(u64, &[u8], bool)]) -> Vec<u8> {
 }
 /// Decode AoS rows `(u64, Vec<u8>, bool)` from an ad-hoc body.
 pub fn decode_rows_u64_bytes_bool(body: &[u8]) -> Result<Vec<(u64, Vec<u8>, bool)>, Error> {
-    decode_rows(body, read_len_and_ver(body)?, |cursor| {
-        Ok(cursor.read_bytes()?.to_vec())
-    })
+    decode_field_rows(
+        body,
+        core::try_copy_bytes_for_decode,
+        |id, data, _: [u8; 0], flag| (id, data, flag),
+    )
 }
+
+// Plain string rows give structural and budget errors precedence over bad
+// UTF-8. After the first invalid name keep reading and charging prefixes,
+// but skip further validation and copying. No partial result can escape.
+#[derive(Default)]
+struct PlainNames {
+    invalid_utf8: bool,
+}
+
+impl PlainNames {
+    #[inline]
+    fn copy(&mut self, bytes: &[u8]) -> Result<String, Error> {
+        if !self.invalid_utf8 {
+            if let Ok(text) = std::str::from_utf8(bytes) {
+                return core::try_copy_string_for_decode(text);
+            }
+            self.invalid_utf8 = true;
+        }
+        Ok(String::new())
+    }
+
+    fn finish<Row>(self, rows: Vec<Row>) -> Result<Vec<Row>, Error> {
+        if self.invalid_utf8 {
+            Err(Error::InvalidUtf8)
+        } else {
+            Ok(rows)
+        }
+    }
+}
+
 /// Encode AoS rows shaped as `(u64, &str, bool)` into an ad-hoc body.
 pub fn encode_rows_u64_str_bool(rows: &[(u64, &str, bool)]) -> Vec<u8> {
     encode_rows(rows, None)
 }
 /// Decode AoS rows `(u64, String, bool)` from an ad-hoc body.
 pub fn decode_rows_u64_str_bool(body: &[u8]) -> Result<Vec<(u64, String, bool)>, Error> {
-    decode_rows_u64_bytes_bool(body)?
-        .into_iter()
-        .map(|(id, bytes, flag)| {
-            let name = String::from_utf8(bytes).map_err(|_| Error::InvalidUtf8)?;
-            Ok((id, name, flag))
-        })
-        .collect()
+    let mut names = PlainNames::default();
+    let rows = decode_field_rows(
+        body,
+        |bytes| names.copy(bytes),
+        |id, name, _: [u8; 0], flag| (id, name, flag),
+    )?;
+    names.finish(rows)
 }
 // === (u64, bytes/str, u32, bool) ===
 /// Encode AoS rows shaped as `(u64, &[u8], u32, bool)` into an ad-hoc body.
@@ -389,16 +447,18 @@ pub fn encode_rows_u64_bytes_u32_bool(rows: &[(u64, &[u8], u32, bool)]) -> Vec<u
 // Read a leading run of equal, one-byte compact lengths with a fixed row stride.
 // Each complete row still admits its own declared length through the ordinary
 // prefix reader. A different prefix or incomplete row stays with the cursor.
-fn decode_equal_short_fields(
+fn decode_equal_short_fields<T, Row, const EXTRA: usize>(
     rows: &[u8],
     count: usize,
-    flags: u8,
-    out: &mut Vec<(u64, Vec<u8>, u32, bool)>,
+    decoder: core::SliceRecordDecoder<'_>,
+    out: &mut Vec<Row>,
+    copy: &mut impl FnMut(&[u8]) -> Result<T, Error>,
+    assemble: &impl Fn(u64, T, [u8; EXTRA], bool) -> Row,
 ) -> Result<usize, Error> {
     let Some(&length) = rows.get(8) else {
         return Ok(0);
     };
-    let stride = 8 + 1 + usize::from(length) + 4 + 1;
+    let stride = 8 + 1 + usize::from(length) + EXTRA + 1;
     if length >= 128 || rows.get(stride + 8) != Some(&length) {
         return Ok(0);
     }
@@ -407,42 +467,65 @@ fn decode_equal_short_fields(
         if row[8] != length {
             break;
         }
-        let admitted = core::read_len_from_slice_with_flags(&row[8..9], flags)?;
+        let admitted = decoder.read_field_len(&row[8..9])?;
         debug_assert_eq!(admitted, (usize::from(length), 1));
         let (id, rest) = row.split_first_chunk::<8>().expect("complete AoS row ID");
-        let (field, &[a, b, c, d, flag]) = rest[1..]
-            .split_last_chunk::<5>()
+        let (field, extra) = rest[1..rest.len() - 1]
+            .split_last_chunk::<EXTRA>()
             .expect("complete AoS row suffix");
-        out.push((
+        out.push(assemble(
             u64::from_le_bytes(*id),
-            field.to_vec(),
-            u32::from_le_bytes([a, b, c, d]),
-            flag != 0,
+            copy(field)?,
+            *extra,
+            row[stride - 1] != 0,
         ));
         consumed += stride;
     }
     Ok(consumed)
+}
+
+// After the field, three-column rows have only the flag. Four-column
+// rows have an extra little-endian u32 before it.
+fn decode_field_rows<T, Row, const EXTRA: usize>(
+    body: &[u8],
+    mut copy: impl FnMut(&[u8]) -> Result<T, Error>,
+    assemble: impl Fn(u64, T, [u8; EXTRA], bool) -> Row,
+) -> Result<Vec<Row>, Error> {
+    let (count, offset) = read_len_and_ver(body)?;
+    let mut cursor = Cursor::new(body, offset, ReadMode::Owned);
+    let mut out = core::try_decode_exact_vec(count)?;
+    if count >= 2 && core::compact_len_enabled_for_flags(cursor.flags) {
+        cursor.offset += core::with_slice_record_decoder(|decoder| {
+            decode_equal_short_fields(
+                &body[offset..],
+                count,
+                decoder,
+                &mut out,
+                &mut copy,
+                &assemble,
+            )
+        })?;
+    }
+    for _ in out.len()..count {
+        let id = u64::from_le_bytes(cursor.read_array()?);
+        let field = copy(cursor.read_bytes()?)?;
+        let extra = cursor.read_array()?;
+        let flag = cursor.read_byte()? != 0;
+        out.push(assemble(id, field, extra, flag));
+    }
+    cursor.finish()?;
+    Ok(out)
 }
 /// Decode AoS rows `(u64, Vec<u8>, u32, bool)` from an ad-hoc body.
 #[allow(clippy::type_complexity)]
 pub fn decode_rows_u64_bytes_u32_bool(
     body: &[u8],
 ) -> Result<Vec<(u64, Vec<u8>, u32, bool)>, Error> {
-    let (count, offset) = read_len_and_ver(body)?;
-    let mut cursor = Cursor::new(body, offset, ReadMode::Owned);
-    let mut out = Vec::with_capacity(count);
-    if count >= 2 && core::compact_len_enabled_for_flags(cursor.flags) {
-        cursor.offset += decode_equal_short_fields(&body[offset..], count, cursor.flags, &mut out)?;
-    }
-    for _ in out.len()..count {
-        let id = u64::from_le_bytes(cursor.read_array()?);
-        let bytes = cursor.read_bytes()?.to_vec();
-        let value = cursor.read_u32()?;
-        let flag = cursor.read_byte()? != 0;
-        out.push((id, bytes, value, flag));
-    }
-    cursor.finish()?;
-    Ok(out)
+    decode_field_rows(
+        body,
+        core::try_copy_bytes_for_decode,
+        |id, data, value, flag| (id, data, u32::from_le_bytes(value), flag),
+    )
 }
 /// Encode AoS rows shaped as `(u64, &str, u32, bool)` into an ad-hoc body.
 pub fn encode_rows_u64_str_u32_bool(rows: &[(u64, &str, u32, bool)]) -> Vec<u8> {
@@ -450,13 +533,13 @@ pub fn encode_rows_u64_str_u32_bool(rows: &[(u64, &str, u32, bool)]) -> Vec<u8> 
 }
 /// Decode AoS rows `(u64, String, u32, bool)` from an ad-hoc body.
 pub fn decode_rows_u64_str_u32_bool(body: &[u8]) -> Result<Vec<(u64, String, u32, bool)>, Error> {
-    decode_rows_u64_bytes_u32_bool(body)?
-        .into_iter()
-        .map(|(id, bytes, value, flag)| {
-            let name = String::from_utf8(bytes).map_err(|_| Error::InvalidUtf8)?;
-            Ok((id, name, value, flag))
-        })
-        .collect()
+    let mut names = PlainNames::default();
+    let rows = decode_field_rows(
+        body,
+        |bytes| names.copy(bytes),
+        |id, name, value, flag| (id, name, u32::from_le_bytes(value), flag),
+    )?;
+    names.finish(rows)
 }
 // === (u64, Option<&str>, bool) and (u64, Option<u32>, bool) ===
 /// Encode AoS rows `(u64, Option<&str>, bool)` using the standard ad‑hoc body.
@@ -607,10 +690,78 @@ mod tests {
     }
     #[test]
     fn aos_u32_bool_roundtrip() {
-        let rows: Vec<(u64, u32, bool)> = vec![(1, 5, true), (2, 17, false), (9, 0, true)];
-        let enc = encode_rows_u64_u32_bool(&rows);
-        let dec = decode_rows_u64_u32_bool(&enc).expect("decode");
-        assert_eq!(rows, dec);
+        let rows = [(1, 5, true), (2, 17, false), (9, 0, true)];
+        let many = [(u64::MAX, u32::MAX, true); 129];
+        for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+            let _layout = WireLayoutGuard::enter(layout);
+            for expected in [&[][..], &rows[..], &many[..]] {
+                let body = encode_rows_u64_u32_bool(expected);
+                let decoded = decode_rows_u64_u32_bool(&body).unwrap();
+                assert_eq!(decoded, expected);
+                assert_eq!(decoded.capacity(), expected.len());
+            }
+            let mut body = encode_rows_u64_u32_bool(&rows);
+            *body.last_mut().unwrap() = 2;
+            assert_eq!(decode_rows_u64_u32_bool(&body).unwrap(), rows);
+        }
+    }
+
+    #[test]
+    fn fixed_rows_report_the_first_incomplete_field_or_trailing_byte() {
+        for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+            let _layout = WireLayoutGuard::enter(layout);
+            // Four complete rows already meet the common minimum for five rows.
+            let mut body = encode_rows_u64_u32_bool(&[(1, 2, true); 5]);
+            let end = body.len();
+            let last = end - 13;
+            for len in 0..13 {
+                let error = decode_rows_u64_u32_bool(&body[..last + len]).unwrap_err();
+                let expected = match len {
+                    0..=7 => Error::length_mismatch_detail("reading AoS slice", last, 8, len),
+                    8..=11 => {
+                        Error::length_mismatch_detail("reading AoS slice", last + 8, 4, len - 8)
+                    }
+                    _ => Error::length_mismatch_detail("reading AoS byte", last + 12, 1, 0),
+                };
+                assert_eq!(error.to_string(), expected.to_string());
+            }
+            for extra in [1, 13, 14] {
+                body.resize(end + extra, 0);
+                let error = decode_rows_u64_u32_bool(&body).unwrap_err();
+                let expected =
+                    Error::length_mismatch_detail("unexpected trailing AoS bytes", end, 0, extra);
+                assert_eq!(error.to_string(), expected.to_string());
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_rows_charge_exact_storage_before_reporting_row_errors() {
+        let rows = [(1, 2, true), (3, 4, false)];
+        let body = encode_rows_u64_u32_bool(&rows);
+        let total = rows.len() + std::mem::size_of_val(&rows);
+        let run = |bytes: &[u8], budget| {
+            core::with_decode_limits_measured(core::DecodeLimits::new(2, 1, 2, budget, 8), || {
+                decode_rows_u64_u32_bool(bytes)
+            })
+        };
+        let (result, usage) = run(&body, total);
+        assert_eq!(result.unwrap(), rows);
+        assert_eq!(usage.total_elements(), rows.len());
+        assert_eq!(usage.total_allocated_bytes(), total);
+        let short = &body[..body.len() - 1];
+        let (result, usage) = run(short, total);
+        assert!(result.is_err());
+        assert_eq!(usage.total_allocated_bytes(), total);
+        for bytes in [&body[..], short] {
+            let (result, usage) = run(bytes, total - 1);
+            assert!(matches!(
+                result,
+                Err(Error::TotalAllocationExceeded { attempted, limit })
+                    if attempted == total as u64 && limit == (total - 1) as u64
+            ));
+            assert_eq!(usage.total_allocated_bytes(), rows.len());
+        }
     }
     #[test]
     fn aos_str_u32_bool_roundtrip() {
@@ -624,6 +775,122 @@ mod tests {
         let dec = decode_rows_u64_str_u32_bool(&enc).expect("decode");
         assert_eq!(rows_owned, dec);
     }
+
+    #[test]
+    fn plain_names_charge_once_and_defer_invalid_utf8_until_the_body_is_complete() {
+        fn check<Row: std::fmt::Debug + PartialEq>(
+            mut body: Vec<u8>,
+            expected: [Row; 2],
+            decode: impl Fn(&[u8]) -> Result<Vec<Row>, Error>,
+        ) {
+            let storage = 2 + 2 * size_of::<Row>();
+            let total = storage + 6;
+            let run = |body: &[u8], budget| {
+                core::with_decode_limits_measured(
+                    core::DecodeLimits::new(2, 3, 2, budget, 8),
+                    || decode(body),
+                )
+            };
+            let (result, usage) = run(&body, total);
+            let rows = result.unwrap();
+            assert_eq!(rows, expected);
+            assert_eq!(rows.capacity(), 2);
+            assert_eq!(usage.total_allocated_bytes(), total);
+
+            let first_name = core::len_prefix_len(2) + 1 + 8 + core::len_prefix_len(3);
+            body[first_name] = 0xff;
+            let (result, usage) = run(&body, total - 1);
+            assert!(matches!(
+                result,
+                Err(Error::TotalAllocationExceeded { attempted, limit })
+                    if attempted == total as u64 && limit == (total - 1) as u64
+            ));
+            assert_eq!(usage.total_allocated_bytes(), storage + 3);
+            let (result, usage) = run(&body, total);
+            assert!(matches!(result, Err(Error::InvalidUtf8)));
+            assert_eq!(usage.total_allocated_bytes(), total);
+            body.push(0);
+            let trailing = run(&body, total).0.unwrap_err();
+            let expected = Error::length_mismatch_detail(
+                "unexpected trailing AoS bytes",
+                body.len() - 1,
+                0,
+                1,
+            );
+            assert_eq!(trailing.to_string(), expected.to_string());
+        }
+        for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+            let _layout = WireLayoutGuard::enter(layout);
+            let names = [(1, "雪", true), (2, "abc", false)];
+            check(
+                encode_rows_u64_str_bool(&names),
+                names.map(|(id, name, flag)| (id, name.to_owned(), flag)),
+                decode_rows_u64_str_bool,
+            );
+            let names = [(1, "雪", 7, true), (2, "abc", 17, false)];
+            check(
+                encode_rows_u64_str_u32_bool(&names),
+                names.map(|(id, name, val, flag)| (id, name.to_owned(), val, flag)),
+                decode_rows_u64_str_u32_bool,
+            );
+        }
+    }
+
+    #[test]
+    fn borrowed_rows_admit_storage_before_reading_fields() {
+        let body = encode_rows_u64_bytes_bool(&[(1, b"abc", true)]);
+        let storage = 1 + size_of::<(u64, &[u8], bool)>();
+        let run = |budget| {
+            core::with_decode_limits_measured(core::DecodeLimits::new(1, 3, 1, budget, 8), || {
+                view_rows(
+                    &body,
+                    read_len_and_ver(&body)?,
+                    Cursor::read_bytes,
+                    |id, data, flag| (id, data, flag),
+                )
+            })
+        };
+        let (result, usage) = run(storage - 1);
+        assert!(matches!(
+            result,
+            Err(Error::TotalAllocationExceeded { attempted, .. }) if attempted == storage as u64
+        ));
+        assert_eq!(usage.total_allocated_bytes(), 1);
+        let (result, usage) = run(storage + 3);
+        let rows = result.unwrap();
+        assert_eq!(rows, [(1, b"abc".as_slice(), true)]);
+        assert!(body.as_ptr_range().contains(&rows[0].1.as_ptr()));
+        assert_eq!(usage.total_allocated_bytes(), storage + 3);
+    }
+
+    #[test]
+    fn three_column_short_fields_resume_at_the_first_different_or_incomplete_row() {
+        let _layout = WireLayoutGuard::enter(WireLayout::Compact);
+        let long = "雪".repeat(43);
+        for short in ["", "abc"] {
+            let rows = [
+                (u64::MAX, short, false),
+                (0, short, true),
+                (7, long.as_str(), false),
+                (9, "", true),
+            ];
+            let body = encode_rows_u64_str_bool(&rows);
+            assert_eq!(
+                decode_rows_u64_str_bool(&body).unwrap(),
+                rows.map(|(id, text, flag)| (id, text.to_owned(), flag))
+            );
+            assert_eq!(
+                decode_rows_u64_bytes_bool(&body).unwrap(),
+                rows.map(|(id, text, flag)| (id, text.as_bytes().to_vec(), flag))
+            );
+        }
+        let mut body = encode_rows_u64_str_bool(&[(1, "abc", true); 3]);
+        body.pop();
+        let error = decode_rows_u64_str_bool(&body).unwrap_err();
+        let expected = Error::length_mismatch_detail("reading AoS byte", body.len(), 1, 0);
+        assert_eq!(error.to_string(), expected.to_string());
+    }
+
     #[test]
     fn equal_short_fields_preserve_decode_charges_and_prefix_access() {
         use crate::core::DecodeLimits;
@@ -636,8 +903,9 @@ mod tests {
                 (91, &[1, 2, 3, 4], 0, true),
             ];
             let body = encode_rows_u64_bytes_u32_bool(rows);
-            let inspect = |bytes: &[u8], max_field, max_allocation| {
-                let limits = DecodeLimits::new(3, max_field, 3, max_allocation, 8);
+            let storage = rows.len() * size_of::<(u64, Vec<u8>, u32, bool)>();
+            let inspect = |bytes: &[u8], max_field, max_allocation: usize| {
+                let limits = DecodeLimits::new(3, max_field, 3, storage + max_allocation, 8);
                 core::with_payload_ctx_flags(bytes, layout.code(), || {
                     let (result, usage) = core::with_decode_limits_measured(limits, || {
                         decode_rows_u64_bytes_u32_bool(bytes)
@@ -659,7 +927,7 @@ mod tests {
                     .map(|(id, field, val, flag)| (*id, field.as_slice(), *val, *flag))
                     .eq(rows.iter().copied())
             );
-            assert_eq!((allocated, accessed), (15, 47));
+            assert_eq!((allocated, accessed), (storage + 15, 47));
 
             let (result, allocated, accessed) = inspect(&body, 3, 15);
             assert!(matches!(
@@ -669,16 +937,14 @@ mod tests {
                     limit: 3
                 })
             ));
-            assert_eq!((allocated, accessed), (3, 11));
+            assert_eq!((allocated, accessed), (storage + 3, 11));
             let (result, allocated, accessed) = inspect(&body, 4, 10);
             assert!(matches!(
                 result,
-                Err(Error::TotalAllocationExceeded {
-                    attempted: 11,
-                    limit: 10
-                })
+                Err(Error::TotalAllocationExceeded { attempted, limit })
+                    if attempted == (storage + 11) as u64 && limit == (storage + 10) as u64
             ));
-            assert_eq!((allocated, accessed), (7, 29));
+            assert_eq!((allocated, accessed), (storage + 7, 29));
 
             // A complete prefix still charges its field before a truncated body fails.
             let truncated = &body[..49];
@@ -688,7 +954,7 @@ mod tests {
                 format!("{:?}", result.unwrap_err()),
                 format!("{expected:?}")
             );
-            assert_eq!((allocated, accessed), (15, 47));
+            assert_eq!((allocated, accessed), (storage + 15, 47));
 
             // A mismatching final prefix resumes the ordinary variable-width parser.
             let mut varied = body[..46].to_vec();
@@ -697,11 +963,11 @@ mod tests {
             varied.extend_from_slice(&[0xfe, 0, 0, 0, 2]);
             let (result, allocated, accessed) = inspect(&varied, 128, 139);
             assert_eq!(result.unwrap()[2], (91, vec![0x81; 128], 254, true));
-            assert_eq!((allocated, accessed), (139, 48));
+            assert_eq!((allocated, accessed), (storage + 139, 48));
             varied[47] = 0;
             let (result, allocated, accessed) = inspect(&varied, 128, 139);
             assert!(matches!(result, Err(Error::LengthMismatch)));
-            assert_eq!((allocated, accessed), (11, 29));
+            assert_eq!((allocated, accessed), (storage + 11, 29));
         }
     }
     #[test]

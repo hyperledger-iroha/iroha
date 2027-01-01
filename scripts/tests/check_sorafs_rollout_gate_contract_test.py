@@ -28146,10 +28146,15 @@ def test_sorafs_proto_plan_documents_only_active_fixture_generators() -> None:
 
     assert documented_fixture_bins == expected_fixture_bins
     assert [name for name in documented_fixture_bins if name not in existing_bins] == []
+    assert "Do not document retired generator names as required workflow" in source
     assert "not defining a separate\n`sora-proto` codec outside Norito" in source
 
     # The order command needs a completed copy of its JSON, so its fixture directory owns it.
-    assert "](../fixtures/sorafs_manifest/replication_order/README.md)" in source
+    order_instructions = "fixtures/sorafs_manifest/replication_order/README.md"
+    assert f"](../{order_instructions})" in source
+    order_command = read(REPO_ROOT / order_instructions).split("```")[1]
+    assert documented_bins(order_command) == ["sorafs_manifest_builder"]
+
     # No fixture instructions may name a retired generator either.
     readmes = sorted((REPO_ROOT / "fixtures/sorafs_manifest").glob("*/README.md"))
     documented = {
@@ -28157,7 +28162,6 @@ def test_sorafs_proto_plan_documents_only_active_fixture_generators() -> None:
         for readme in readmes
         for name in documented_bins(read(readme))
     }
-    assert ("replication_order", "sorafs_manifest_builder") in documented
     assert sorted(item for item in documented if item[1] not in existing_bins) == []
 
 

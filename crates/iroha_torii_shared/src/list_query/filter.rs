@@ -209,6 +209,17 @@ impl FilterExpr {
         }
     }
 
+    /// Object and array literals can be sent only in a JSON filter tree.
+    pub(super) fn has_structured_literal(&self) -> bool {
+        let structured = |v: &Value| matches!(v, Value::Object(_) | Value::Array(_));
+        match self.arguments() {
+            Arguments::Nested(nodes) => nodes.iter().any(Self::has_structured_literal),
+            Arguments::Comparison(_, value) => structured(value),
+            Arguments::Membership(_, values) => values.iter().any(structured),
+            Arguments::Field(_) => false,
+        }
+    }
+
     /// Visit every leaf predicate in evaluation order.
     pub fn for_each_leaf<'a>(&'a self, visit: &mut impl FnMut(&'a FilterExpr)) {
         if let Arguments::Nested(nodes) = self.arguments() {
@@ -396,11 +407,7 @@ impl FilterBudget {
                 max: FILTER_MAX_TOTAL_MEMBERSHIP_VALUES,
             });
         }
-        if values
-            .iter()
-            .enumerate()
-            .any(|(index, value)| values[index + 1..].contains(value))
-        {
+        if has_duplicate_members(values) {
             return Err(FilterError::InvalidOperand {
                 field: field.0.clone(),
                 reason: "membership list values must be unique",
@@ -417,6 +424,47 @@ impl FilterBudget {
         }
         Ok(())
     }
+}
+
+/// Called after rejecting floats and charging the list. Keep the original order
+/// for serialization, and use at most 2 KiB of indices for a full list.
+fn has_duplicate_members(values: &[Value]) -> bool {
+    if values.len() < 16 || values.iter().any(|v| v.is_array() || v.is_object()) {
+        return values
+            .iter()
+            .enumerate()
+            .any(|(index, value)| values[index + 1..].contains(value));
+    }
+
+    // Norito compares integers across signed and unsigned representations.
+    // A decimal string, even "1", is distinct from every JSON number here.
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum Key<'a> {
+        Null,
+        Bool(bool),
+        Integer(i64),
+        Wide(u128),
+        Text(&'a str),
+    }
+    const { assert!(FILTER_MAX_MEMBERSHIP_VALUES <= u16::MAX as usize) };
+    let mut indices = [0u16; FILTER_MAX_MEMBERSHIP_VALUES];
+    let order = &mut indices[..values.len()];
+    for (slot, index) in order.iter_mut().zip(0u16..) {
+        *slot = index;
+    }
+    order.sort_unstable_by_key(|&index| match &values[usize::from(index)] {
+        Value::Null => Key::Null,
+        Value::Bool(flag) => Key::Bool(*flag),
+        Value::Number(n) => n.as_i64().map_or_else(
+            || Key::Wide(n.as_u128().expect("validated integer")),
+            Key::Integer,
+        ),
+        Value::String(text) => Key::Text(text),
+        Value::Array(_) | Value::Object(_) => unreachable!("structured list checked above"),
+    });
+    order
+        .windows(2)
+        .any(|pair| values[usize::from(pair[0])] == values[usize::from(pair[1])])
 }
 
 /// Whether a literal can take part in a numeric range comparison.
@@ -1003,6 +1051,87 @@ mod tests {
         let too_deep = FilterExpr::Or(vec![nested]);
         let error = too_deep.validate().unwrap_err();
         assert_eq!(decode(too_deep.to_json_value()).unwrap_err(), error);
+    }
+
+    #[test]
+    fn membership_duplicates_follow_norito_equality() {
+        let special = [
+            Value::from(i64::MIN),
+            Value::from(-1),
+            Value::from(1i64),
+            Value::from(1u64),
+            Value::from(1u128),
+            Value::from("1"),
+            Value::from("1.0"),
+            Value::from(u64::MAX),
+            Value::from(u128::from(u64::MAX)),
+            Value::from(u128::MAX - 1),
+            Value::from(u128::MAX),
+            Value::Null,
+            Value::Bool(true),
+            norito::json!([1, null]),
+            norito::json!({"a": [1]}),
+        ];
+        for a in &special {
+            for b in &special {
+                let mut values: Vec<_> = (10..42).rev().map(Value::from).collect();
+                values.insert(3, a.clone());
+                values.push(b.clone());
+                let duplicate = values
+                    .iter()
+                    .enumerate()
+                    .any(|(i, v)| values[i + 1..].contains(v));
+                let expr = FilterExpr::Nin("metadata.key".into(), values);
+                assert_eq!(expr.validate().is_err(), duplicate, "{a:?}, {b:?}");
+            }
+        }
+        let texts: Vec<_> = (0..FILTER_MAX_MEMBERSHIP_VALUES)
+            .map(|i| Value::from(format!("名-{}", i * 17 % FILTER_MAX_MEMBERSHIP_VALUES)))
+            .collect();
+        let expr = FilterExpr::In("id".into(), texts);
+        assert_eq!(decode(expr.to_json_value()).unwrap(), expr);
+    }
+
+    #[test]
+    fn membership_errors_keep_their_precedence() {
+        let mut values = vec![Value::Null; FILTER_MAX_MEMBERSHIP_VALUES + 1];
+        values[0] = Value::from(1.5);
+        let field = FieldPath::from("id");
+        let mut budget = FilterBudget::default();
+        assert!(matches!(
+            budget.membership(&FieldPath::from(""), &values),
+            Err(FilterError::InvalidField { .. })
+        ));
+        assert_eq!(
+            budget.membership(&field, &values),
+            reject_inexact_numbers(&field, &values[0])
+        );
+        values[0] = Value::Bool(true);
+        assert!(matches!(
+            budget.membership(&field, &values),
+            Err(FilterError::LimitExceeded {
+                limit: "membership list size",
+                ..
+            })
+        ));
+        assert_eq!(budget.membership_values, 0);
+        values.pop();
+        assert!(matches!(
+            budget.membership(&field, &values),
+            Err(FilterError::InvalidOperand {
+                reason: "membership list values must be unique",
+                ..
+            })
+        ));
+        assert_eq!(budget.membership_values, values.len());
+        budget.membership_values = FILTER_MAX_TOTAL_MEMBERSHIP_VALUES;
+        assert!(matches!(
+            budget.membership(&field, &values),
+            Err(FilterError::LimitExceeded {
+                limit: "total membership values",
+                ..
+            })
+        ));
     }
 
     #[test]

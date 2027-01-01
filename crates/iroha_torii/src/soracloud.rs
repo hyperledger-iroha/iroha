@@ -6347,42 +6347,44 @@ fn authoritative_app_infra_status_response(
         .transpose()?;
     let state_view = app.state.view();
     let world = state_view.world();
-    let mut apps = world
-        .soracloud_app_infra_states()
+    app_infra_status_from_tables(
+        world.soracloud_app_infra_states(),
+        world.soracloud_app_infra_audit_events(),
+        app_filter.as_ref(),
+        limit,
+    )
+}
+fn app_infra_status_from_tables(
+    states: &impl StorageReadOnly<Name, SoraAppInfraStateV1>,
+    audit_events: &impl StorageReadOnly<u64, SoraAppInfraAuditEventV1>,
+    app_filter: Option<&Name>,
+    limit: usize,
+) -> Result<AppInfraStatusResponse, SoracloudError> {
+    // Core writes and snapshot restoration enforce keys equal to app_name and
+    // sequence respectively. Both tables already iterate in canonical key order.
+    let apps = if let Some(name) = app_filter {
+        let state = states.get(name).ok_or_else(|| {
+            SoracloudError::not_found(format!(
+                "app `{name}` not found in authoritative Soracloud app infra state"
+            ))
+        })?;
+        vec![state.clone()]
+    } else {
+        states.iter().map(|(_, state)| state.clone()).collect()
+    };
+    let recent_audit_events = audit_events
         .iter()
-        .filter(|(_name, state)| {
-            app_filter
-                .as_ref()
-                .is_none_or(|filter| filter == &state.app_name)
-        })
-        .map(|(_name, state)| state.clone())
-        .collect::<Vec<_>>();
-    apps.sort_by(|left, right| left.app_name.as_ref().cmp(right.app_name.as_ref()));
-    if app_filter.is_some() && apps.is_empty() {
-        return Err(SoracloudError::not_found(format!(
-            "app `{}` not found in authoritative Soracloud app infra state",
-            app_name.unwrap_or_default()
-        )));
-    }
-    let mut recent_audit_events = world
-        .soracloud_app_infra_audit_events()
-        .iter()
-        .filter(|(_sequence, event)| {
-            app_filter
-                .as_ref()
-                .is_none_or(|filter| filter == &event.app_name)
-        })
-        .map(|(_sequence, event)| event.clone())
-        .collect::<Vec<_>>();
-    recent_audit_events.sort_by_key(|event| std::cmp::Reverse(event.sequence));
-    recent_audit_events.truncate(limit);
+        .rev()
+        .filter(|(_, event)| app_filter.is_none_or(|name| name == &event.app_name))
+        .take(limit)
+        .map(|(_, event)| event.clone())
+        .collect();
     Ok(AppInfraStatusResponse {
         schema_version: CONTROL_PLANE_SCHEMA_VERSION,
         app_count: u32::try_from(apps.len()).map_err(|_| {
             SoracloudError::internal("Soracloud app count exceeds the V1 u32 response range")
         })?,
-        audit_event_count: u32::try_from(world.soracloud_app_infra_audit_events().iter().count())
-            .map_err(|_| {
+        audit_event_count: u32::try_from(audit_events.len()).map_err(|_| {
             SoracloudError::internal(
                 "Soracloud app audit event count exceeds the V1 u32 response range",
             )
@@ -11418,6 +11420,7 @@ mod tests {
             Ok(())
         })
     }
+    mod app_infra_status;
     #[test]
     fn soracloud_query_limits_and_filters_are_exact_v1_values() {
         let app = mk_app_state_for_tests_with_world(iroha_core::state::World::default());

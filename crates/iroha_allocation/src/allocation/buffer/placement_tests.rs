@@ -85,3 +85,24 @@ fn partial_placement_never_exposes_or_drops_an_uninitialized_element() {
     assert_eq!(dropped.load(SeqCst), 1);
     assert_eq!(budget.reserved_bytes(), 0);
 }
+
+#[test]
+fn zeroed_backing_is_initialized_and_keeps_its_original_charge() {
+    let budget = AllocationBudget::new(4099);
+    let mut reservation = budget.try_reserve_bytes(4099).unwrap();
+    let mut zeroed = ChargedBuffer::zeroed_from_reservation(4097, &mut reservation).unwrap();
+    assert_eq!(zeroed.as_slice(), &[0; 4097]);
+    assert_eq!(zeroed.capacity(), 4097);
+    assert_eq!(reservation.remaining_bytes(), 2);
+    zeroed.as_mut_slice()[4096] = 9;
+    // An unaffordable request spends nothing; an empty one exposes nothing.
+    assert!(ChargedBuffer::<u8>::zeroed_from_reservation(3, &mut reservation).is_err());
+    assert_eq!(reservation.remaining_bytes(), 2);
+    let empty = ChargedBuffer::zeroed_from_reservation(0, &mut reservation).unwrap();
+    assert!(empty.as_slice().is_empty());
+    drop(reservation);
+    assert_eq!(budget.reserved_bytes(), 4097);
+    assert_eq!(zeroed.as_slice()[4096], 9);
+    drop(zeroed);
+    assert_eq!(budget.reserved_bytes(), 0);
+}

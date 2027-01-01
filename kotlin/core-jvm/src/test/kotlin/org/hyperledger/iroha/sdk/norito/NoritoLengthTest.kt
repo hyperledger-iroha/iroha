@@ -44,6 +44,43 @@ class NoritoLengthTest {
     }
 
     @Test
+    fun `map counts must fit their framed entries before allocation`() {
+        val adapter = NoritoAdapters.map(NoritoAdapters.stringAdapter(), NoritoAdapters.stringAdapter())
+        for (layout in listOf(WireLayout.COMPACT, WireLayout.FIXED, WireLayout.DENSE)) {
+            val value = mapOf("" to "", "key" to "value")
+            val encoded = NoritoCodec.encodeBare(value, adapter, layout)
+            assertEquals(value, NoritoCodec.decodeBare(encoded, adapter, layout))
+            val oversized = NoritoEncoder(layout).apply {
+                writeCount(Int.MAX_VALUE.toLong())
+                writeBytes(ByteArray(64))
+            }.toByteArray()
+            val error = assertFailsWith<IllegalArgumentException> {
+                NoritoCodec.decodeBare(oversized, adapter, layout)
+            }
+            assertEquals("Map count exceeds the payload", error.message)
+        }
+    }
+
+    @Test
+    fun `a small compressed frame cannot request an unbounded payload`() {
+        val adapter = NoritoAdapters.stringAdapter()
+        val frame = NoritoCodec.encode(
+            "value", "test::Text", adapter, NoritoCodec.DEFAULT_FLAGS, CompressionConfig.zstd(3),
+        )
+        assertEquals("value", NoritoCodec.decode(frame, adapter, "test::Text"))
+        // The header declares the decompressed length at bytes 23..31.
+        ByteBuffer.wrap(frame).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            .putLong(23, NoritoCompression.MAX_DECOMPRESSED_BYTES + 1L)
+        for (decode in listOf(
+            { NoritoCodec.decode(frame, adapter, "test::Text") },
+            { NoritoCodec.decode(ByteBuffer.wrap(frame), adapter, "test::Text") },
+        )) {
+            val error = assertFailsWith<IllegalArgumentException> { decode() }
+            assertEquals(true, error.message?.contains("the limit is"), error.message)
+        }
+    }
+
+    @Test
     fun `fixed lengths must fit the JVM buffer range`() {
         assertEquals(0L, fixedLength(0L).decoder().readLength(false))
         assertEquals(4L, fixedLength(4L).decoder().readLength(false))

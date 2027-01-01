@@ -97,6 +97,39 @@ def test_subscription_plan_command_signs_exact_body_once_without_redirect() -> N
     )
 
 
+def test_get_subscription_is_signed_only_with_canonical_auth() -> None:
+    session = RecordingSession()
+    for _ in range(3):
+        session.queue(StubResponse(status_code=404, payload=None))
+    captured: List[bytes] = []
+    auth = _auth(captured)
+    subscription_id = "sub-1$subscriptions"
+
+    client = ToriiClient("https://node.test", session=session)
+    assert client.get_subscription(subscription_id) is None
+    assert captured == []
+    assert "X-Iroha-Signature" not in (session.calls[0]["headers"] or {})
+
+    assert client.get_subscription(subscription_id, canonical_auth=auth) is None
+    configured = ToriiClient(
+        "https://node.test", session=session, canonical_request_auth=_auth(captured)
+    )
+    assert configured.get_subscription(subscription_id) is None
+
+    expected = canonical_network_request_signature_message(
+        NETWORK_ID,
+        "GET",
+        "/v1/subscriptions/sub-1%24subscriptions",
+        b"",
+        timestamp_ms=auth.timestamp_ms or 0,
+        nonce=auth.nonce or "",
+    )
+    assert captured == [expected, expected]
+    for call in session.calls[1:]:
+        assert call["headers"]["X-Iroha-Account"] == CANONICAL_OWNER_HEADER
+        assert call["allow_redirects"] is False
+
+
 def test_subscription_command_rejects_principal_mismatch_before_transport() -> None:
     session = RecordingSession()
     client = ToriiClient("https://node.test", session=session)

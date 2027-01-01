@@ -11,10 +11,10 @@ use std::{
     ptr,
 };
 
-use iroha_allocation::{AllocationCharge, ChargedShared, shared::Reserved};
+use iroha_allocation::{ChargedShared, shared::Reserved};
 
 use crate::{
-    AdmittedFanoutPermit, ByteWeightedMemoryPool, QueryFanoutMemoryEnvelope,
+    AdmittedFanoutPermit, ByteWeightedMemoryPool, FanoutControl, QueryFanoutMemoryEnvelope,
     QueryFanoutMemoryReservation,
     history_producer::{HistoryProducerOwner, ProducerBudget},
 };
@@ -275,7 +275,7 @@ fn query_memory_reclamation_refusal_ignores_an_unrelated_identical_layout() {
     let layout = AdmittedFanoutPermit::layout();
     let observation = ObservedQuery::start(&pool, Some(layout));
     // Allocate the very same shell without going through the query constructor.
-    let shell = Reserved::<AllocationCharge, _>::try_new(permit)
+    let shell = Reserved::<FanoutControl, _>::try_new(permit)
         .expect("an unrelated shell must not consume the permit refusal");
     observation.constructed();
     drop(shell);

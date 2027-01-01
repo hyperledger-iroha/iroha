@@ -179,6 +179,8 @@ mod tests {
             application_api::ASSETS_DEFINITIONS_QUERY_POST,
             application_api::NFTS_QUERY_POST,
             application_api::RWAS_QUERY_POST,
+            application_api::SUBSCRIPTIONS_PLANS_QUERY_POST,
+            application_api::SUBSCRIPTIONS_QUERY_POST,
             application_api::ACCOUNTS_BY_ACCOUNT_ID_ASSETS_QUERY_POST,
             application_api::ACCOUNTS_BY_ACCOUNT_ID_PERMISSIONS_QUERY_POST,
             application_api::TRANSACTIONS_QUERY_POST,
@@ -224,15 +226,6 @@ mod tests {
             repo.authentication(),
             AuthenticationPolicy::CanonicalAccountSignature
         );
-        for route in [
-            application_api::SUBSCRIPTIONS_PLANS_QUERY_POST,
-            application_api::SUBSCRIPTIONS_QUERY_POST,
-        ] {
-            assert_eq!(route.method(), HttpMethod::Post);
-            assert_eq!(route.effect(), RouteEffect::ReadOnly);
-            assert_eq!(route.admission(), AdmissionPolicy::Public);
-            assert_eq!(route.authentication(), AuthenticationPolicy::ToriiDefault);
-        }
     }
     #[test]
     fn diagnostic_status_routes_are_explicit() {
@@ -372,6 +365,18 @@ mod tests {
             application_api::NFTS_QUERY_POST,
             application_api::RWAS_GET,
             application_api::RWAS_QUERY_POST,
+            application_api::SUBSCRIPTIONS_PLANS_GET,
+            application_api::SUBSCRIPTIONS_PLANS_QUERY_POST,
+            application_api::SUBSCRIPTIONS_GET,
+            application_api::SUBSCRIPTIONS_QUERY_POST,
+            application_api::SUBSCRIPTIONS_BY_SUBSCRIPTION_ID_GET,
+            application_api::REPO_AGREEMENTS_GET,
+            application_api::BONDS_GET,
+            application_api::BONDS_BY_BOND_ID_GET,
+            application_api::BONDS_BY_BOND_ID_ENTITLEMENTS_GET,
+            application_api::CONFIDENTIAL_ASSETS_BY_DEFINITION_ID_TRANSITIONS_GET,
+            core::NFT_OFFER_LIST,
+            core::NFT_OFFER_GET,
             application_api::EXPLORER_ACCOUNTS_GET,
             application_api::EXPLORER_DOMAINS_GET,
             application_api::EXPLORER_ASSET_DEFINITIONS_GET,

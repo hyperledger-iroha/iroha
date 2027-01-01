@@ -263,9 +263,26 @@ impl<'kura> NativeCarrierAcquisition<'kura> {
         Ok(())
     }
 
+    // Archive verification may read the original bytes. No body, query projection,
+    // receipt or resident-parent shortcut can promote them to a current carrier.
+    fn require_current(&self) -> Result<(), ExecutionAttemptError<ChainReadError>> {
+        let kura: &Kura = match &self.kura {
+            KuraOwner::Borrowed(kura) => kura,
+            KuraOwner::Owned(kura) => kura,
+        };
+        if self.index < kura.first_readable_height() {
+            return Err(ChainReadError::Archived {
+                height: self.index.get() as u64,
+            }
+            .into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn complete(
         &mut self,
     ) -> Result<SharedSignedBlock, ExecutionAttemptError<ChainReadError>> {
+        self.require_current()?;
         let budget = self.budget.clone();
         budget.with_deferred_refund_notifications(|_| {
             self.prepare()?;
@@ -283,6 +300,7 @@ impl<'kura> NativeCarrierAcquisition<'kura> {
         &mut self,
         scope: Option<QueryWireScope>,
     ) -> Result<QueryBlockWire, ExecutionAttemptError<ChainReadError>> {
+        self.require_current()?;
         if self.index.get() == 1 || self.decoded.is_some() || scope.is_none() {
             return self.complete().map(QueryBlockWire::from);
         }
@@ -309,6 +327,7 @@ impl<'kura> NativeCarrierAcquisition<'kura> {
         &mut self,
         parent: Option<&Kura>,
     ) -> Result<MeasuredBlockWire, ExecutionAttemptError<ChainReadError>> {
+        self.require_current()?;
         if self.index.get() == 1 || self.decoded.is_some() {
             return self.complete().map(MeasuredBlockWire::from);
         }

@@ -9,9 +9,9 @@ use std::{
 };
 use tokio::{runtime::Runtime, time::Instant};
 const GENESIS_ACCOUNT_KEYS: &[&str] = &[
-    "accounts{domain=\"garden_of_live_flowers\"}",
-    "accounts{domain=\"genesis\"}",
-    "accounts{domain=\"wonderland\"}",
+    "accounts{domain=\"garden_of_live_flowers.universal\"}",
+    "accounts{domain=\"genesis.universal\"}",
+    "accounts{domain=\"wonderland.universal\"}",
 ];
 const TELEMETRY_REQUIRED_KEYS: &[&str] = &[
     "block_height",

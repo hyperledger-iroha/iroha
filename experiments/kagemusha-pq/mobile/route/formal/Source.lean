@@ -82,7 +82,8 @@ theorem count :
     blocks (15+16*8) = 2 ∧ gatesPerBlock = 3160 ∧
     blocks (21+21+32+8+8*1048576) = 65537 ∧
     blocks (20+32+8+2*16*1048576) = 262145 ∧
-    2*(65537+262145)*gatesPerBlock = 2070950240 := by decide
+    blocks (10+21*8) = 2 ∧ blocks (10+48+28*8) = 3 ∧
+    2*(65537+262145+2*(2+3))*gatesPerBlock = 2071013440 := by decide
 end Route.Source
 #print axioms Route.Source.canonical
 #print axioms Route.Source.split_unique

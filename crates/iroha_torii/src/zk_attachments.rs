@@ -3797,7 +3797,8 @@ async fn handle_post_attachment_inner(
         .and_then(|v| v.to_str().ok())
         .and_then(normalize_mime);
     let sanitize_start = Instant::now();
-    let sanitize_result = sanitize_attachment(declared_type.clone(), body.clone(), admission).await;
+    let sanitize_result =
+        sanitize_attachment(declared_type.clone(), body.clone(), admission.clone()).await;
     let sanitize_ms = u64::try_from(sanitize_start.elapsed().as_millis()).unwrap_or(u64::MAX);
     let telemetry = telemetry_handle();
     telemetry.with_metrics(|tel| tel.observe_torii_attachment_sanitize_ms(sanitize_ms));
@@ -3884,9 +3885,11 @@ async fn handle_post_attachment_inner(
         let h = iroha_crypto::Hash::new(&sanitized_body);
         hex::encode::<[u8; 32]>(h.into())
     };
-    let guard = quota_lock().lock().await;
+    // The proof slot moves with the work: a client that goes away cannot start another upload
+    // while this one is still being stored.
+    let owner = (quota_lock().lock().await, admission);
     answer_from_store(move || {
-        let _guard = guard;
+        let _owner = owner;
         store_attachment(
             &tenant,
             id,
@@ -4409,8 +4412,13 @@ async fn handle_get_attachment_inner(
             .into_response();
     };
     let read = {
-        let (tenant, id) = (tenant.clone(), clean.clone());
-        STORE_LANE.run(move || read_attachment(&tenant, &id)).await
+        let (tenant, id, admission) = (tenant.clone(), clean.clone(), admission.clone());
+        STORE_LANE
+            .run(move || {
+                let _admission = admission;
+                read_attachment(&tenant, &id)
+            })
+            .await
     };
     let (meta, bytes) = match read {
         Ok(Ok(attachment)) => attachment,

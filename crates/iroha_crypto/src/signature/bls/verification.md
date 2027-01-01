@@ -1,10 +1,13 @@
 # Contextual BLS single-signature verification
 
-Both BLS orientations use `canonical.rs` for checked, canonical, nonidentity
-point parsing and `uncached.rs` for the single-signature relation. The checked
-W3f/Ark decoder writes roundtrips into fixed 96-byte backing. Conversion to the
-fixed blstrs point representation also checks canonical encoding, subgroup and
-identity. The synchronous blst hash-to-curve call borrows the message without
+Both BLS orientations use `uncached.rs` for point decoding, for the
+single-signature relation and for same-message aggregates. The fixed blst core
+decides acceptance with one decode per point: only the canonical compressed
+encoding of a nonidentity point of the prime-order subgroup passes. For refused
+bytes `canonical.rs` runs the W3f/Ark decoder, whose roundtrip uses fixed
+96-byte backing, only to name the reason; its answer never makes the input
+acceptable. That reason must stay exact, because a refused consensus-key
+registration records its text in the block. The synchronous blst hash-to-curve call borrows the message without
 retaining it.
 
 The transcript is Iroha's existing W3f basic-ciphersuite prefix followed by
@@ -38,8 +41,11 @@ authenticated-State capture.
 exact upstream message points and allocation observation. Permanent
 `consolidation_tests.rs` controls assert a compact table of specified parser
 diagnostics, facade precedence, every compressed-flag family, field boundaries,
-suffixes, typed subgroup tripwires and retained-cache bypass. Shipping source
-contains no copied retired parser or single-signature verifier.
+suffixes, typed subgroup tripwires and retained-cache bypass. `uncached_tests.rs`
+also compares both decoders over generated encodings, including every prime
+component of both cofactors, and generated aggregates with the retired W3f
+relation, which is compiled for tests only. Shipping source contains no copied
+retired parser or single-signature verifier.
 
 ## Shared pairing product
 

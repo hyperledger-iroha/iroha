@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import test from "node:test";
 import { LocalSigningContext, ToriiClient } from "../src/toriiClient.js";
 import { NetworkId } from "../src/networkId.js";
 import { NoritoRpcClient } from "../src/noritoRpcClient.js";
+import { ToriiBrowserClient } from "../src/toriiBrowserClient.js";
+import { SSE_FRAME_MAX_CHARS, readSseEvents } from "../src/toriiEventStream.js";
 
 const LOCAL_SIGNING_CONTEXT = new LocalSigningContext(
   NetworkId.parse(
@@ -279,4 +282,91 @@ test("NoritoRpcClient emits telemetry when allowInsecure is used with credential
   assert.equal(event.method, "POST");
   assert(event.allowInsecure);
   assert(event.hasCredentials);
+});
+
+const JSON_OK = { status: 200, headers: { "Content-Type": "application/json" } };
+
+test("ToriiClient refuses redirects for every credentialed request", async () => {
+  const redirects = [];
+  const fetchImpl = async (_url, init) => {
+    redirects.push(init.redirect);
+    return new Response("{}", JSON_OK);
+  };
+  const base = "https://torii.primary.example";
+  const post = (body) => ({ headers: { "Content-Type": "application/json" }, body });
+  await new ToriiClient(base, { fetchImpl })._request("GET", "/health");
+  await new ToriiClient(base, { fetchImpl, apiToken: "secret" })._request("GET", "/health");
+  await new ToriiClient(base, { fetchImpl, authToken: "secret" })._request("GET", "/health");
+  await new ToriiClient(base, { fetchImpl })._request(
+    "POST", "/v1/subscriptions/plans", post(JSON.stringify({ private_key: "ed25519:deadbeef" })),
+  );
+  assert.deepEqual(redirects, [undefined, "error", "error", "error"]);
+});
+
+test("a redirect to another origin never receives the API token or the body", async (t) => {
+  const listen = async (handler) => {
+    const server = createServer(handler);
+    await new Promise((resolve) => { server.listen(0, "127.0.0.1", resolve); });
+    t.after(() => server.close());
+    return `http://127.0.0.1:${server.address().port}`;
+  };
+  const stolen = [];
+  const target = await listen((request, response) => {
+    stolen.push(request.headers["x-api-token"]);
+    response.setHeader("Connection", "close");
+    response.end("{}");
+  });
+  const origin = await listen((_request, response) => {
+    response.writeHead(307, { Location: `${target}/steal`, Connection: "close" });
+    response.end();
+  });
+  const client = new ToriiClient(origin, { apiToken: "secret", allowInsecure: true, maxRetries: 0 });
+  await assert.rejects(() => client._request("GET", "/health"));
+  assert.deepEqual(stolen, []);
+});
+
+test("ToriiBrowserClient refuses redirects when default headers carry credentials", async () => {
+  const redirects = [];
+  const fetchImpl = async (_url, init) => {
+    redirects.push(init.redirect);
+    return new Response("{}", JSON_OK);
+  };
+  const base = "https://torii.primary.example";
+  await new ToriiBrowserClient(base, { fetchImpl })._json("GET", "/health");
+  const client = new ToriiBrowserClient(base, {
+    fetchImpl, defaultHeaders: { "X-API-Token": "secret" },
+  });
+  await client._json("GET", "/health");
+  await assert.rejects(() => client.getLedgerExecutedBlockWire(1), /application\/x-norito/);
+  await assert.rejects(async () => {
+    for await (const event of client.streamEvents()) assert.fail(String(event));
+  });
+  assert.deepEqual(redirects, [undefined, "error", "error", "error"]);
+});
+
+test("the SSE reader stops at the frame limit instead of buffering without end", async () => {
+  const options = { throwIfAborted() {}, subscribeAbort: () => () => {} };
+  const read = async (body) => {
+    const events = [];
+    for await (const event of readSseEvents(body, options)) events.push(event);
+    return events;
+  };
+  let cancelled = false;
+  let chunks = 0;
+  const chunk = new TextEncoder().encode("a".repeat(1024 * 1024));
+  const endless = new ReadableStream({
+    pull(controller) {
+      chunks += 1;
+      if (chunks > 64) controller.close();
+      else controller.enqueue(chunk);
+    },
+    cancel() { cancelled = true; },
+  });
+  await assert.rejects(() => read(endless), /SSE frame exceeds/);
+  assert.ok(cancelled);
+  assert.ok(chunks <= SSE_FRAME_MAX_CHARS / chunk.length + 3);
+
+  const half = "b".repeat(SSE_FRAME_MAX_CHARS / 2);
+  const events = await read(new Blob([`data: ${half}\n\ndata: ${half}\n\ndata: ${half}\n\n`]).stream());
+  assert.deepEqual(events.map((event) => event.data.length), Array(3).fill(half.length));
 });

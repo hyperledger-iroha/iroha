@@ -328,40 +328,16 @@ height or result is embedded in this software.
 
 #### Check the original Taira archive
 
-The one-time adoption exporter reads predecessor proofs in a separate
-directory. It keeps all signed proposal and executed fields unchanged.
-It moves the existing BLS quorum into the current certificate container.
-It never writes Kura. Keep all originals and verify the resulting archive
-against the independently selected height, block hash and result.
-
-```sh
-cargo run --locked -p iroha_adoption_import --features adoption-tools --bin taira-proof-export -- \
-  "$NEW_DIR" "$ORIGINAL_PROOFS" 1 "$LAST_PREDECESSOR"
-cargo run --locked -p iroha_adoption_import --features adoption-tools --bin taira-verify-history -- \
-  "$NEW_DIR" "$LAST_PREDECESSOR" "$BLOCK_HASH_HEX" "$EXECUTION_RESULT_HEX"
-```
-
 The reader pins the exact signed genesis, checks the index-zero signer,
 recomputes the initial configuration fingerprint and follows the native
 epoch schedule. For a merged lane block it recovers the original proposal
 from the certified routing data before checking the payload and availability.
 Every successor needs an authenticated parent and full commit quorum.
 
-After both tip pins match, the verifier reports the published World at the
-preceding height. Compare a separately obtained snapshot with
-`predecessor_height`, `predecessor_block`, `predecessor_result` and
-`published_world_root` together. The successor's certified parent root
-binds that World after publication. A block's own execution root covers an
-earlier stage. To check the published World at height H, include and
-independently pin H+1. To pin the transition to current bodies, use
-`taira-verify-history --encoding-boundary` with the independent foundation
-checkpoint, a separate current proof directory and the block and result
-pins for A+1. The tool verifies that additional full current successor
-before writing `taira-encoding.norito`. See the
-[recovery prerequisites](sumeragi_pq_archive.md#recovery-prerequisites)
-for the complete command. Supply the resulting file to
+Supply the independently authenticated `taira-encoding.norito` to
 `iroha-stock taira-policy --encoding-boundary` for independent replay by
-validators and wallets.
+validators and wallets. See the
+[recovery prerequisites](sumeragi_pq_archive.md#recovery-prerequisites).
 
 The last block with the predecessor encoding can be much earlier than H.
 Supply unchanged current proofs for the intervening decisions. Height H
@@ -382,58 +358,21 @@ Run the [historical verifier](../../scripts/taira_parliament_archive/README.md)
 with `--emit-proposals` on the original finality frames and the three private
 lookup responses. Run the [TON suffix check](../../scripts/taira_sccp_suffix/README.md)
 on the original blocks from 21,669 through 22,412. Retain the signed finality
-evidence. The importer below checks the resulting fixed commitments independently
-and does not perform the genesis-to-tip quorum walk.
+evidence.
 
-```sh
-cargo run --locked -p iroha_adoption_import --features adoption-tools --bin taira-replay-parliament -- \
-  "$EVIDENCE" "$TIP_DIRECTORY"
-python3.11 -IB scripts/taira_parliament_archive/check_import.py \
-  "$CARGO_TARGET_DIR/debug/taira-replay-parliament" "$EVIDENCE" "$TIP_DIRECTORY"
-```
-
-Set `CARGO_TARGET_DIR` to the build directory. The second command checks that
-the importer rejects alterations and truncations of every input in private
-temporary copies. Both input directories must be absolute, canonical and mode 0700. Supply regular
-single-link files of mode 0600. The first contains `plan.bin`,
-`proposal-18071.bin`, `proposal-21669.bin`, `rows.norito`, `sccp.norito`
-and `destination.norito`. The second holds `immutable.norito`, the proof
-of the original registration and installation at 22,412, plus `tip.norito`, the separate
-24-position response at 22,412. It combines the 17 Parliament selectors
-with the seven effective SCCP keys, including the correctly encoded
-destination. The only changed selected value must be the light-client
-state independently predicted by the suffix check. Compare each batch with
-its own certified execution root. The 22,411 published snapshot uses the
-distinct parent root committed at 22,412.
-
-For the continuation through 22,415, authenticate the original signed
-decisions and feed the importer the three additional private directories
-in order. Each contains the same two sets of selectors as at 22,412. The
-importer binds the original frames and verifies the witnesses against the
-execution roots. It checks that exactly the TON client changed at each step
-and that its bytes match the independently replayed suffix.
+Then check the original signed decisions through 22,415.
 
 ```sh
 python3.11 -IB scripts/taira_parliament_archive/check_successor.py \
   --rustc "$RUSTC" --debug "$RETAINED_DEBUG" --history "$TIP_ARCHIVE" \
   --parent "$ORIGINAL_22412" --head "$ORIGINAL_22413" \
   --following "$ORIGINAL_22414" --following "$ORIGINAL_22415" --test
-python3.11 -IB scripts/taira_parliament_archive/check_import.py \
-  "$CARGO_TARGET_DIR/debug/taira-replay-parliament" "$EVIDENCE" "$TIP_DIRECTORY" \
-  "$PROOFS_22413" "$PROOFS_22414" "$PROOFS_22415"
 ```
 
 The signed parent at 22,414 commits to the published World at 22,413.
 Use that root when comparing a restored backup at 22,413. Keep the directory
 of original signed proofs separate from the converted archive.
 
-Use `taira_parliament::PublishedTairaCut::from_history` with the verified
-history through 22,411, the successor proof at 22,412 and the World root
-computed independently from the donor snapshot. Call
-`ArchivedExecution::reconcile` on separate scans of the original and restored
-historical tables at that cut. Each complete scan must contain exactly two
-attempts, two boards, ten registration rows and no due entries. Never
-populate either scan from the lookup replies.
 Keep the archived three-field purpose out of current governance dispatch.
 The replay checks two enacted outcomes. It cannot qualify the original
 purpose policy, TON V2 consensus rules, a successor World, a voting handoff

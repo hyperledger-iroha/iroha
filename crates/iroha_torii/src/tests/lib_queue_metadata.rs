@@ -243,6 +243,11 @@ mod tests_queue_metadata {
             ),
             (Native::Seen, StatusCode::TOO_MANY_REQUESTS, false),
             (Native::RateLimited, StatusCode::TOO_MANY_REQUESTS, false),
+            (
+                Native::LightClientRateLimited,
+                StatusCode::TOO_MANY_REQUESTS,
+                false,
+            ),
             (Native::Duplicate, StatusCode::CONFLICT, true),
             (
                 Native::Verification(Verify::BadSignature),

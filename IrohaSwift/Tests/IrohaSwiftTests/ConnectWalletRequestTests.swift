@@ -63,7 +63,7 @@ final class ConnectWalletRequestTests: XCTestCase {
         XCTAssertEqual(request.networkID.literal, fixture["network_id"] as? String)
         XCTAssertEqual(request.sid, fixture["sid_base64url"] as? String)
         XCTAssertEqual(request.sessionID.hexEncodedString(), fixture["sid_hex"] as? String)
-        XCTAssertEqual(request.appPublicKey.hexEncodedString(), fixture["app_pk_hex"] as? String)
+        XCTAssertEqual(request.appPublicKey?.hexEncodedString(), fixture["app_pk_hex"] as? String)
         XCTAssertEqual(request.nonce.hexEncodedString(), fixture["nonce_hex"] as? String)
         XCTAssertEqual(request.baseURL, baseURL)
         var exported = request.sessionID
@@ -121,6 +121,36 @@ final class ConnectWalletRequestTests: XCTestCase {
             XCTAssertFalse(String(describing: error).contains("sensitive-invalid-token"))
             XCTAssertFalse(error.localizedDescription.contains(relay))
         }
+    }
+
+    func testCompactLinkHasNoKeyOfItsOwnAndTheVersionSaysSo() throws {
+        let request = try parse(uri(["v": "2"], omitting: "app_pk"))
+        XCTAssertNil(request.appPublicKey)
+        XCTAssertEqual(request.sid, try parse().sid)
+        XCTAssertThrowsError(try parse(uri(["v": "2"])), "version 2 does not carry the key")
+        XCTAssertThrowsError(try parse(uri(omitting: "app_pk")), "version 1 must carry it")
+        XCTAssertThrowsError(try parse(uri(["v": "3"], omitting: "app_pk")))
+        for field in ["sid", "network_id", "nonce", "node", "role", "token", "relay"] {
+            var literal = try URLComponents(string: uri(["v": "2"], omitting: "app_pk"))!
+            literal.queryItems?.removeAll { $0.name == field }
+            XCTAssertThrowsError(try parse(XCTUnwrap(literal.string)), field)
+        }
+    }
+
+    func testCompactLinkTakesItsKeyFromTheOpenThatMatchesTheSID() throws {
+        let request = try parse(uri(["v": "2"], omitting: "app_pk"))
+        // A relay that puts its own key into a frame of this session is refused, and that does not use up the request.
+        let sid = try ConnectCrypto.deriveSessionID(networkID: network, appPublicKey: appKey, nonce: nonce)
+        var frame = try openBytes()
+        let key = try XCTUnwrap(frame.range(of: appKey))
+        frame.replaceSubrange(key, with: Data(repeating: 3, count: appKey.count))
+        XCTAssertThrowsError(try request.acceptOpen(frame))
+        XCTAssertNil(request.appPublicKey)
+        let open = try request.acceptOpen(openBytes())
+        XCTAssertEqual(open.appPublicKey, appKey)
+        XCTAssertEqual(request.appPublicKey, appKey)
+        XCTAssertEqual(request.sessionID, sid)
+        XCTAssertThrowsError(try request.acceptOpen(openBytes()))
     }
 
     func testRejectsMalformedAuthorityPathFragmentAndQuery() throws {

@@ -290,7 +290,7 @@ impl PreparedInstallation {
             _ => return Err(Failure::code(INVALID)),
         }
         financial_offer(&input)?;
-        let base = selected.authenticated_base()?;
+        let base = selected.authenticated_base();
         // Every carrier metadata, layout and transport-selection check runs on every attempt,
         // before the memoized admitted graph can be consulted (design §9.1).
         let metadata = CatalogMetadata::open(

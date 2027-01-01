@@ -112,6 +112,42 @@ public final class ConnectWalletRequestTests {
   }
 
   @Test
+  public void compactLinkTakesItsKeyFromTheOpenFrameThatMatchesTheSid() throws Exception {
+    final String uri = compactUri();
+    final ConnectWalletRequest request =
+        ConnectWalletRequest.parse(uri, new URI("https://default.sora.org"));
+    assert request.appPublicKey() == null : "a compact link has no key of its own";
+    expectProtocolFailure(
+        () -> request.buildApprovePreimage(sequence(1088, 1), "account", new byte[1], null, null));
+
+    // A relay that puts its own valid key into the frame is refused, and that does not use up the request.
+    final byte[] otherKey = ConnectCrypto.generateKeyPair().publicKey();
+    expectProtocolFailure(
+        () -> request.acceptOpen(ConnectFrameCodec.encodeOpenFrame(sid, otherKey, networkId)));
+    expectProtocolFailure(
+        () ->
+            request.acceptOpen(
+                ConnectFrameCodec.encodeOpenFrame(sid, appPublicKey, TestNetworkIds.fromSeed(7))));
+    assert request.appPublicKey() == null : "a refused frame leaves no key behind";
+
+    final byte[] openFrame = ConnectFrameCodec.encodeOpenFrame(sid, appPublicKey, networkId);
+    request.acceptOpen(openFrame);
+    assert Arrays.equals(appPublicKey, request.appPublicKey()) : "opened app key mismatch";
+    expectProtocolFailure(() -> request.acceptOpen(openFrame));
+
+    for (final String wrong :
+        new String[] {
+          canonicalUri(networkId, sid, appPublicKey).replace("&v=1&", "&v=2&"),
+          uri.replace("&v=2&", "&v=1&"),
+          uri.replace("&v=2&", "&v=3&"),
+          uri.replace("&v=2&", "&")
+        }) {
+      expectProtocolFailure(
+          () -> ConnectWalletRequest.parse(wrong, new URI("https://default.sora.org")));
+    }
+  }
+
+  @Test
   public void approvalRequiresOpenAndVerifiesExactBindings() throws Exception {
     final ConnectWalletRequest request = parseRequest();
     final byte[] walletCiphertext = sequence(1088, 99);
@@ -227,6 +263,12 @@ public final class ConnectWalletRequestTests {
   private ConnectWalletRequest parseRequest() throws Exception {
     return ConnectWalletRequest.parse(
         canonicalUri(networkId, sid, appPublicKey), new URI("https://default.sora.org"));
+  }
+
+  private String compactUri() throws Exception {
+    return canonicalUri(networkId, sid, appPublicKey)
+        .replace("&app_pk=" + b64(appPublicKey), "")
+        .replace("&v=1&", "&v=2&");
   }
 
   private String canonicalUri(

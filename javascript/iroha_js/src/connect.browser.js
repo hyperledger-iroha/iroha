@@ -509,6 +509,28 @@ export function resolveConnectLaunchUriForProtocol(
   return rewriteConnectUriProtocol(launchUri, protocol);
 }
 
+const CONNECT_QR_URI_VERSION = "2";
+const CONNECT_QR_URI_FIELDS = ["sid", "network_id", "nonce", "node", "role", "token", "relay"];
+
+/**
+ * The wallet link of a registered session for a QR code: version 2, which leaves out `app_pk`.
+ *
+ * An ML-KEM-768 key is four fifths of the version 1 link and makes a code too dense to scan well.
+ * The wallet takes the key from the application's `Open` frame instead. It must check there that `sid`
+ * is the hash of `network_id`, that key and `nonce`, so the relay cannot substitute the key.
+ */
+export function resolveConnectQrUri(session) {
+  const full = new URL(requireNonEmptyString(session?.wallet_uri, "session.wallet_uri")).searchParams;
+  if (full.get("v") !== "1" || full.get("role") !== "wallet" || !full.get("app_pk")) {
+    throw new Error("session.wallet_uri must be a version 1 wallet link");
+  }
+  const query = new URLSearchParams({ v: CONNECT_QR_URI_VERSION });
+  for (const field of CONNECT_QR_URI_FIELDS) {
+    query.set(field, requireNonEmptyString(full.get(field), `session.wallet_uri ${field}`));
+  }
+  return `iroha://connect?${query}`;
+}
+
 function mergeConnectProtocols(protocols, tokenProtocol) {
   if (protocols === undefined || protocols === null) {
     return [tokenProtocol];

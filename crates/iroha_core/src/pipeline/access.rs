@@ -1697,6 +1697,15 @@ where
     if let Some(sb) = any.downcast_ref::<SetKeyValueBox>() {
         match sb {
             SetKeyValueBox::Account(s) => {
+                // Different signers enroll into the same ledger-owned roster.
+                // Without a committed selection, conservatively serialize.
+                if s.key.as_ref() == crate::governance::application_poll::ENROLL
+                    && state_ro.is_none_or(|state| {
+                        crate::governance::application_poll::selected(state.world())
+                    })
+                {
+                    return AccessSet::global();
+                }
                 add_account_detail_rw(&mut set, &s.object, &s.key);
             }
             SetKeyValueBox::Domain(s) => {

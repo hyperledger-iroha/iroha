@@ -9,7 +9,7 @@ use iroha_data_model::{asset::AssetDefinitionId, nft::NftId, subscription::Subsc
 use iroha_torii_shared::subscriptions::{SubscriptionCancelMode, SubscriptionGetResponse};
 
 impl AccountClient {
-    /// Access subscription drafts bound to this account.
+    /// Access subscription reads and drafts bound to this account.
     #[must_use]
     pub fn subscriptions(&self) -> AccountSubscriptions<'_> {
         AccountSubscriptions {
@@ -26,7 +26,7 @@ pub struct Subscriptions<'a> {
     runtime: &'a RuntimeOwner,
 }
 
-/// Blocking unsigned subscription preparation on an account's owned runtime.
+/// Blocking signed subscription reads and unsigned preparation on an account's owned runtime.
 #[derive(Clone, Copy, Debug)]
 pub struct AccountSubscriptions<'a> {
     inner: crate::subscriptions::AccountSubscriptions<'a>,
@@ -55,6 +55,13 @@ impl Subscriptions<'_> {
 }
 
 impl AccountSubscriptions<'_> {
+    /// Read one subscription NFT with this account's canonical request signature.
+    ///
+    /// # Errors
+    /// Returns the asynchronous operation error or a typed blocking-runtime rejection.
+    pub fn get(&self, id: &NftId) -> Result<SubscriptionGetResponse> {
+        self.runtime.block_on(self.inner.get(id))?
+    }
     /// Prepare an unsigned plan registration under the bound account.
     ///
     /// # Errors

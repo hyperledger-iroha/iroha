@@ -23,6 +23,38 @@ final class TransportSecurityTests: XCTestCase {
         )
     }
 
+    func testRejectsEveryCredentialHeaderOverInsecureTransport() throws {
+        let url = try XCTUnwrap(URL(string: "http://example.com/v1/accounts/onboard"))
+        for name in ["Authorization", "X-API-Token", "X-Iroha-Onboarding-Token", "X-Iroha-Witness",
+                     "X-Iroha-Operator-Public-Key", "X-Iroha-Operator-Timestamp-Ms",
+                     "X-Iroha-Operator-Nonce", "X-Iroha-Operator-Signature"] {
+            XCTAssertNotNil(
+                IrohaTransportSecurity.httpViolation(context: "ToriiClient", baseURL: url, targetURL: url,
+                                                     headers: [name: "secret"], body: nil),
+                name
+            )
+        }
+        XCTAssertNil(IrohaTransportSecurity.httpViolation(context: "ToriiClient", baseURL: url, targetURL: url,
+                                                          headers: ["Accept": "application/json"], body: nil))
+    }
+
+    func testCredentialedTasksRefuseRedirects() throws {
+        let origin = try XCTUnwrap(URL(string: "https://torii.example/v1/connect/ws"))
+        let other = try XCTUnwrap(URL(string: "https://other.example/steal"))
+        let response = try XCTUnwrap(HTTPURLResponse(url: origin, statusCode: 307, httpVersion: nil,
+                                                     headerFields: ["Location": other.absoluteString]))
+        let socket = URLSessionConnectWebSocketTask(
+            session: .shared,
+            request: URLRequest(url: try XCTUnwrap(URL(string: "wss://torii.example/v1/connect/ws")))
+        )
+        defer { socket.task.cancel() }
+        let delegate = try XCTUnwrap(socket.task.delegate as? ToriiRejectRedirectTaskDelegate)
+        var followed: URLRequest? = URLRequest(url: other)
+        delegate.urlSession(.shared, task: socket.task, willPerformHTTPRedirection: response,
+                            newRequest: URLRequest(url: other)) { followed = $0 }
+        XCTAssertNil(followed)
+    }
+
     func testRejectsInsecureSeedBody() throws {
         let baseURL = try XCTUnwrap(URL(string: "http://example.com"))
         let targetURL = try XCTUnwrap(URL(string: "http://example.com/confidential"))

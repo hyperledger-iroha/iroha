@@ -81,6 +81,8 @@ struct SortField {
     name: String,
     order: Order,
     ty: FieldType,
+    /// A raw JSON value identifying a stored row must retain its exact spelling.
+    json_identity: bool,
 }
 
 /// Field resolution for filters and sorting: collection rows or aggregate rows.
@@ -382,9 +384,50 @@ fn literal_matches(field: &str, ty: FieldType, actual: &Value, literal: &Literal
     }
 }
 
-/// Compare a row's numeric scalar once across the membership list. Nulls and
-/// array-valued rows retain the same element and whole-value matching rules as equality.
+/// Sort only the compiled copy. JSON has mixed and whole-value equality rules,
+/// and `_hex` text uses case-insensitive equality.
+fn sorted_membership(field: &str, ty: FieldType, len: usize) -> bool {
+    len >= 32 && (ty == FieldType::Number || (ty == FieldType::String && !field.ends_with("_hex")))
+}
+
+/// Equality needs only a consistent search order. Comparing canonical Numeric
+/// parts directly avoids allocating to align the scales of wide decimals.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum MembershipKey<'a> {
+    Null,
+    Number(u32, &'a iroha_primitives::bigint::BigInt),
+    Text(&'a str),
+}
+
+fn membership_key(literal: &Literal) -> MembershipKey<'_> {
+    match literal {
+        Literal::Null => MembershipKey::Null,
+        Literal::Number(n) => MembershipKey::Number(n.scale(), n.mantissa()),
+        Literal::Text(text) => MembershipKey::Text(text),
+        _ => unreachable!("only typed number and text lists are sorted"),
+    }
+}
+
+/// Parse each numeric scalar once. Array-valued rows retain the same element
+/// and whole-value matching rules as equality.
 fn membership_matches(field: &str, ty: FieldType, actual: &Value, literals: &[Literal]) -> bool {
+    if sorted_membership(field, ty, literals.len()) {
+        let contains = |key: MembershipKey<'_>| {
+            literals
+                .binary_search_by(|literal| membership_key(literal).cmp(&key))
+                .is_ok()
+        };
+        return match (ty, actual) {
+            (_, Value::Array(items)) => items
+                .iter()
+                .any(|item| membership_matches(field, ty, item, literals)),
+            (_, Value::Null) => contains(MembershipKey::Null),
+            (FieldType::Number, _) => numeric(actual)
+                .is_some_and(|n| contains(MembershipKey::Number(n.scale(), n.mantissa()))),
+            (FieldType::String, Value::String(text)) => contains(MembershipKey::Text(text)),
+            _ => false,
+        };
+    }
     if ty == FieldType::Number
         && literals.len() > 1
         && matches!(actual, Value::Number(_) | Value::String(_))
@@ -603,10 +646,13 @@ fn compile_filter(
         }
         FilterExpr::In(field, values) | FilterExpr::Nin(field, values) => {
             let ty = resolve(field)?;
-            let literals = values
+            let mut literals = values
                 .iter()
                 .map(|value| leaf_literal(field, ty, value))
                 .collect::<Result<Vec<_>, _>>()?;
+            if sorted_membership(field.as_str(), ty, literals.len()) {
+                literals.sort_unstable_by(|a, b| membership_key(a).cmp(&membership_key(b)));
+            }
             if matches!(expr, FilterExpr::In(..)) {
                 Compiled::In(Path::new(field), ty, literals)
             } else {
@@ -624,11 +670,19 @@ fn compile_filter(
     })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+const NUMERIC_KEY_BYTES: usize = 256;
+const IDENTITY_NUMBER_BYTES: usize = NUMERIC_KEY_BYTES + size_of::<(Numeric, String)>();
+
+/// Variant order is the cross-type sort order. Each column uses a single
+/// numeric variant for all of its rows and the corresponding cursor value.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum SortValue {
     Null,
     Bool(bool),
     Number(Numeric),
+    // Keep the extra spelling outside ordinary sort slots. Only stored JSON
+    // identities need to break numeric ties by canonical spelling.
+    IdentityNumber(Box<(Numeric, String)>),
     Text(String),
     Other(String),
 }
@@ -636,20 +690,38 @@ enum SortValue {
 impl SortValue {
     fn from_value(
         value: &Value,
-        ty: FieldType,
+        field: &SortField,
         bytes: BytePolicy,
     ) -> Result<Self, CollectionError> {
         if value.is_null() {
             return Ok(Self::Null);
         }
-        if matches!(ty, FieldType::Number | FieldType::Json) && numeric_may_allocate(value) {
-            memory::ensure(256, bytes.scratch_bytes, "numeric ordering key")?;
+        if matches!(field.ty, FieldType::Number | FieldType::Json) && numeric_may_allocate(value) {
+            memory::ensure(
+                NUMERIC_KEY_BYTES,
+                bytes.scratch_bytes,
+                "numeric ordering key",
+            )?;
+            if let Some(number) = numeric(value) {
+                if !field.json_identity {
+                    return Ok(Self::Number(number));
+                }
+                memory::ensure(
+                    IDENTITY_NUMBER_BYTES,
+                    bytes.scratch_bytes,
+                    "JSON identity key",
+                )?;
+                let spelling = BytePolicy {
+                    scratch_bytes: bytes.scratch_bytes - IDENTITY_NUMBER_BYTES,
+                    ..bytes
+                }
+                .key(value)?;
+                return Ok(Self::IdentityNumber(Box::new((number, spelling))));
+            }
         }
         let text_key = |text: &str| Self::from_text(text, bytes);
-        match ty {
-            FieldType::Number => {
-                numeric(value).map_or_else(|| Self::other(value, bytes), |v| Ok(Self::Number(v)))
-            }
+        match field.ty {
+            FieldType::Number => Self::other(value, bytes),
             FieldType::String => value
                 .as_str()
                 .map_or_else(|| Self::other(value, bytes), text_key),
@@ -658,14 +730,9 @@ impl SortValue {
                 .map_or_else(|| Self::other(value, bytes), |v| Ok(Self::Bool(v))),
             FieldType::Json => value.as_bool().map_or_else(
                 || {
-                    numeric(value).map_or_else(
-                        || {
-                            value
-                                .as_str()
-                                .map_or_else(|| Self::other(value, bytes), text_key)
-                        },
-                        |number| Ok(Self::Number(number)),
-                    )
+                    value
+                        .as_str()
+                        .map_or_else(|| Self::other(value, bytes), text_key)
                 },
                 |flag| Ok(Self::Bool(flag)),
             ),
@@ -688,43 +755,14 @@ impl SortValue {
     /// string by its unescaped text.
     fn from_canonical_json(
         json: &str,
-        ty: FieldType,
+        field: &SortField,
         bytes: BytePolicy,
     ) -> Result<Self, CollectionError> {
         if matches!(json.as_bytes().first(), Some(b'{' | b'[')) {
             memory::ensure(json.len(), bytes.scratch_bytes, "ordering key")?;
             return Ok(Self::Other(json.to_owned()));
         }
-        Self::from_value(&decode_canonical_json(json)?, ty, bytes)
-    }
-
-    const fn rank(&self) -> u8 {
-        match self {
-            Self::Null => 0,
-            Self::Bool(_) => 1,
-            Self::Number(_) => 2,
-            Self::Text(_) => 3,
-            Self::Other(_) => 4,
-        }
-    }
-}
-
-impl Ord for SortValue {
-    fn cmp(&self, other: &Self) -> Ordering {
-        match (self, other) {
-            (Self::Bool(left), Self::Bool(right)) => left.cmp(right),
-            (Self::Number(left), Self::Number(right)) => left.cmp(right),
-            (Self::Text(left), Self::Text(right)) | (Self::Other(left), Self::Other(right)) => {
-                left.cmp(right)
-            }
-            _ => self.rank().cmp(&other.rank()),
-        }
-    }
-}
-
-impl PartialOrd for SortValue {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
+        Self::from_value(&decode_canonical_json(json)?, field, bytes)
     }
 }
 
@@ -1322,6 +1360,14 @@ fn effective_sort(
         bytes.scratch_bytes,
         "sort plan fields",
     )?;
+    let sort_field = |name: &str, order, ty| SortField {
+        name: name.to_owned(),
+        order,
+        ty,
+        json_identity: ty == FieldType::Json
+            && aggregate.is_none()
+            && spec.identity.contains(&name),
+    };
     for key in &query.sort {
         let Some((ty, sortable)) = schema.resolve(&key.key.0) else {
             return Err(unknown_field("sort", &schema, &key.key.0));
@@ -1335,11 +1381,7 @@ fn effective_sort(
             .with_actual(key.key.0.clone())
             .with_expected(schema.sortable_list()));
         }
-        fields.push(SortField {
-            name: key.key.0.clone(),
-            order: key.order,
-            ty,
-        });
+        fields.push(sort_field(&key.key.0, key.order, ty));
     }
     if fields.is_empty() {
         if let Some(plan) = aggregate {
@@ -1347,31 +1389,19 @@ fn effective_sort(
                 let ty = schema
                     .resolve(&field.0)
                     .map_or(FieldType::Json, |(ty, _)| ty);
-                fields.push(SortField {
-                    name: field.0.clone(),
-                    order: Order::Asc,
-                    ty,
-                });
+                fields.push(sort_field(&field.0, Order::Asc, ty));
             }
         } else {
             for (name, order) in spec.default_sort {
                 let ty = schema.resolve(name).map_or(FieldType::Json, |(ty, _)| ty);
-                fields.push(SortField {
-                    name: (*name).to_owned(),
-                    order: *order,
-                    ty,
-                });
+                fields.push(sort_field(name, *order, ty));
             }
         }
     }
     let mut append_identity = |name: &str| {
         if !fields.iter().any(|field| field.name == name) {
             let ty = schema.resolve(name).map_or(FieldType::Json, |(ty, _)| ty);
-            fields.push(SortField {
-                name: name.to_owned(),
-                order: Order::Asc,
-                ty,
-            });
+            fields.push(sort_field(name, Order::Asc, ty));
         }
     };
     if let Some(plan) = aggregate {
@@ -1406,6 +1436,19 @@ fn plan_aggregate(
         }
         if outputs.insert(group.0.clone(), ty).is_some() {
             return Err(invalid(format!("`group_by` lists `{}` twice", group.0)));
+        }
+    }
+    // A scalar and a child of that scalar cannot both survive insert_path.
+    // Losing either value also loses part of the group's cursor identity.
+    for group in &aggregate.group_by {
+        for (dot, _) in group.0.match_indices('.') {
+            let parent = &group.0[..dot];
+            if outputs.contains_key(parent) {
+                return Err(invalid(format!(
+                    "`group_by` field `{parent}` collides with its child `{}`",
+                    group.0
+                )));
+            }
         }
     }
     for metric in &aggregate.metrics {
@@ -1507,7 +1550,7 @@ fn key_from_values(
         let remaining = bytes.scratch_bytes - charge;
         let key = SortValue::from_value(
             value,
-            field.ty,
+            field,
             BytePolicy {
                 scratch_bytes: remaining,
                 ..bytes
@@ -1527,7 +1570,8 @@ fn key_from_values(
 fn sort_value_bytes(value: &SortValue) -> usize {
     match value {
         SortValue::Text(v) | SortValue::Other(v) => v.capacity(),
-        SortValue::Number(_) => 256,
+        SortValue::Number(_) => NUMERIC_KEY_BYTES,
+        SortValue::IdentityNumber(key) => IDENTITY_NUMBER_BYTES + key.1.capacity(),
         _ => 0,
     }
 }
@@ -1799,7 +1843,7 @@ impl Prepared<'_> {
     fn key_of(&self, row: &Map) -> Result<RowKey, CollectionError> {
         self.key_with(|field, bytes| {
             field_value(row, &field.name).map_or(Ok(SortValue::Null), |value| {
-                SortValue::from_value(value, field.ty, bytes)
+                SortValue::from_value(value, field, bytes)
             })
         })
     }
@@ -1812,7 +1856,7 @@ impl Prepared<'_> {
     ) -> Result<RowKey, CollectionError> {
         self.key_with(|field, bytes| {
             if field.name == fields.json {
-                SortValue::from_canonical_json(row.json, field.ty, bytes)
+                SortValue::from_canonical_json(row.json, field, bytes)
             } else if field.name == fields.text {
                 SortValue::from_text(row.text, bytes)
             } else {
@@ -2508,7 +2552,11 @@ fn group_key_text(
     ty: FieldType,
     bytes: BytePolicy,
 ) -> Result<String, CollectionError> {
-    let numeric_scratch = if numeric_may_allocate(value) { 256 } else { 0 };
+    let numeric_scratch = if numeric_may_allocate(value) {
+        NUMERIC_KEY_BYTES
+    } else {
+        0
+    };
     memory::ensure(numeric_scratch, bytes.scratch_bytes, "numeric group key")?;
     Ok(match value {
         Value::Null | Value::Bool(_) => bytes.key(value)?,
@@ -2817,7 +2865,7 @@ mod tests {
             resumed.key_of(&row).is_err(),
             "container bytes must coexist with the retained plan and cursor"
         );
-        assert!(SortValue::from_value(&Value::from(text), FieldType::String, limits.bytes).is_ok());
+        assert!(SortValue::from_value(&Value::from(text), &resumed.sort[0], limits.bytes).is_ok());
     }
 
     #[test]
@@ -3224,6 +3272,110 @@ mod tests {
                 assert_eq!(select_bytes(tested), select_bytes(reference));
             }
         }
+    }
+
+    #[test]
+    fn large_membership_matches_individual_equalities() {
+        use super::super::specs::CONTRACT_EVENTS;
+
+        let mut numbers: Vec<_> = (0..64).map(|i| Value::from((37 * i) % 64)).collect();
+        numbers.extend([
+            Value::from("3.00"),
+            Value::from("-2.500"),
+            Value::from(u128::MAX),
+            Value::from("12345678901234567890123456789012345678901234567890.01"),
+        ]);
+        let texts: Vec<_> = (0..64)
+            .map(|i| Value::from(format!("a{:02x}", (37 * i) % 64)))
+            .collect();
+        let mut metadata = texts.clone();
+        metadata.extend([
+            Value::Null,
+            Value::from("3.0"),
+            norito::json!({"a": 1}),
+            norito::json!([100, 200]),
+        ]);
+        let rows = [
+            Value::Null,
+            Value::Bool(true),
+            Value::from(3),
+            Value::from("3.000"),
+            Value::from("-2.5"),
+            Value::from(-2.5),
+            Value::from(u128::MAX.to_string()),
+            Value::from("12345678901234567890123456789012345678901234567890.010"),
+            Value::from("12345678901234567890123456789012345678901234567890.02"),
+            Value::from("a0d"),
+            Value::from("A0D"),
+            Value::from("a40"),
+            norito::json!([]),
+            norito::json!({"a": 1}),
+            norito::json!([100, 200]),
+            norito::json!([[100, 200]]),
+            norito::json!([false, ["bad", ["a22", 56]]]),
+        ];
+        for (spec, name, values) in [
+            (&ACCOUNT_ASSETS, "quantity", numbers),
+            (&ACCOUNT_TRANSACTIONS, "asset_ids", texts.clone()),
+            (&CONTRACT_EVENTS, "block_hash_hex", texts),
+            (&DOMAINS, "metadata.key", metadata),
+        ] {
+            let path = FieldPath::from(name);
+            let schema = Schema::Collection(spec);
+            let compile = |expr: FilterExpr| {
+                expr.validate().unwrap();
+                compile_filter("filter", &schema, &expr).unwrap()
+            };
+            let equalities = compile(FilterExpr::Or(
+                values
+                    .iter()
+                    .map(|v| FilterExpr::Eq(path.clone(), v.clone()))
+                    .collect(),
+            ));
+            let included = compile(FilterExpr::In(path.clone(), values.clone()));
+            let excluded = compile(FilterExpr::Nin(path, values));
+            let mut row = Map::new();
+            assert!(!included.matches(&row));
+            assert!(excluded.matches(&row));
+            for actual in &rows {
+                row.insert(name.to_owned(), actual.clone());
+                let expected = equalities.matches(&row);
+                assert_eq!(included.matches(&row), expected, "{row:?}");
+                assert_eq!(excluded.matches(&row), !expected, "{row:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn compiled_membership_preserves_cursor_order_and_plan_charge() {
+        let mut values: Vec<_> = (0..256).map(|i| Value::from(format!("id-{i}"))).collect();
+        let query = ListQuery::new().filter(FilterExpr::In("id".into(), values.clone()));
+        let charge = admit_query_plan(&DOMAINS, &query, LIMITS.bytes).unwrap();
+        let plan = prepare(&DOMAINS, "", &query, &LIMITS).unwrap();
+        assert_eq!(
+            plan.runtime_bytes().scratch_bytes,
+            LIMITS.bytes.scratch_bytes - charge
+        );
+        let mut tight = LIMITS;
+        tight.bytes.scratch_bytes = charge - 1;
+        assert_eq!(
+            prepare(&DOMAINS, "", &query, &tight).err(),
+            Some(memory::capacity("query plan"))
+        );
+
+        let cursor = plan.cursor_after(&domain("id-0", "alice", 1)).unwrap();
+        prepare(&DOMAINS, "", &query.clone().cursor(cursor.clone()), &LIMITS).unwrap();
+        values.reverse();
+        let reversed = ListQuery::new()
+            .filter(FilterExpr::In("id".into(), values))
+            .cursor(cursor);
+        assert_eq!(
+            prepare(&DOMAINS, "", &reversed, &LIMITS)
+                .err()
+                .unwrap()
+                .code,
+            "invalid_cursor"
+        );
     }
 
     #[test]
@@ -3848,6 +4000,18 @@ mod tests {
     }
 
     #[test]
+    fn equal_numeric_metadata_sorts_by_row_id() {
+        let rows = [
+            domain_with_metadata("bravo", norito::json!({"tier": "9"})),
+            domain_with_metadata("alpha", norito::json!({"tier": 9})),
+        ];
+        let query = ListQuery::new().sort_by(SortKey::asc("metadata.tier"));
+        let prepared = prepare(&DOMAINS, "", &query, &LIMITS).unwrap();
+        let page = prepared.execute(rows, &LIMITS).unwrap();
+        assert_eq!(ids(&page), ["alpha", "bravo"]);
+    }
+
+    #[test]
     fn aggregate_groups_follow_equality_and_reject_alias_collisions() {
         let rows = vec![
             domain_with_metadata("alpha", norito::json!({"tier": 5})),
@@ -3875,6 +4039,34 @@ mod tests {
         let err = prepare(&DOMAINS, "", &colliding, &LIMITS).err().unwrap();
         assert_eq!(err.code, "invalid_aggregate");
         assert!(err.message.contains("collides"), "{err}");
+    }
+
+    #[test]
+    fn group_paths_cannot_overwrite_each_other() {
+        let grouped = |fields: [&str; 2]| {
+            ListQuery::new().aggregate(AggregateSpec {
+                group_by: fields.into_iter().map(FieldPath::from).collect(),
+                metrics: vec![count_metric("n")],
+                having: None,
+            })
+        };
+        for fields in [
+            ["metadata.tier", "metadata.tier.rank"],
+            ["metadata.tier.rank", "metadata.tier"],
+        ] {
+            let query = grouped(fields);
+            let error = prepare(&DOMAINS, "", &query, &LIMITS)
+                .err()
+                .expect("overlapping fields");
+            assert_eq!(error.code, "invalid_aggregate");
+        }
+        for fields in [
+            ["metadata.tier", "metadata.tiers"],
+            ["metadata.tier.rank", "metadata.tier.label"],
+        ] {
+            let query = grouped(fields);
+            prepare(&DOMAINS, "", &query, &LIMITS).unwrap();
+        }
     }
 
     #[test]

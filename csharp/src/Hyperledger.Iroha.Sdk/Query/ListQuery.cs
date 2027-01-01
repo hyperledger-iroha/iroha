@@ -214,11 +214,11 @@ public sealed record ListQuery
     public string ToJson() => Encoding.UTF8.GetString(ToJsonUtf8Bytes());
 
     /// <summary>
-    /// The <c>GET</c> parameters in canonical order (not percent-encoded). Aggregates and filters with
-    /// object or array literals have no URL form.
+    /// The <c>GET</c> parameters in canonical order before percent encoding.
     /// </summary>
     /// <exception cref="ListQueryException">
-    /// <see cref="Aggregate"/> is set, or <see cref="Filter"/> has an object or array literal.
+    /// Use <c>POST /query</c> for aggregates, object or array filter literals
+    /// and selected field names containing commas.
     /// </exception>
     public IReadOnlyList<KeyValuePair<string, string>> ToQueryPairs()
     {
@@ -244,6 +244,11 @@ public sealed record ListQuery
 
         if (!Select.IsEmpty)
         {
+            if (Select.Any(static field => field.Value.Contains(',', StringComparison.Ordinal)))
+            {
+                throw new ListQueryException("select", "selected field names containing commas require POST /query");
+            }
+
             pairs.Add(new("select", string.Join(',', Select.Select(static field => field.Value))));
         }
 

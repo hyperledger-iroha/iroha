@@ -99,7 +99,7 @@ fn certified_publication_persists_a_ratified_anchor_without_node_configuration()
             )
             .unwrap(),
             selection: crate::runtime::release_catalog().unwrap().baseline_id,
-            authorization: [0; 32],
+            authorization: [6; 32],
         };
         let anchor = RuntimeAdoptionAnchorV1 {
             attestations: keys

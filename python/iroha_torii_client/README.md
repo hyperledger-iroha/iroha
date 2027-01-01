@@ -62,7 +62,11 @@ Collections: `domains`, `accounts`, `asset_definitions`, `nfts`, `rwas`,
 `POST <collection>/query`, is signed when `canonical_request_auth` is
 configured and is anonymous otherwise. The client applies `timeout` (default
 30 seconds) to every request, never follows redirects, and closes the HTTP
-session it created when used as a context manager or on `close()`. Rows
+session it created when used as a context manager or on `close()`. A request
+that carries a token, a signature or a private key needs an `https` base URL;
+`ToriiClient(..., allow_local_http=True)` also admits `http` to `localhost`, a
+loopback address or a private IPv4 address, for development, but not through a
+proxy on another machine. Rows
 decode the fields that identify them strictly (`id`; `account_id`, `asset`,
 `scope` and `quantity` for balances; `entrypoint_hash`, `block_height` and
 `block_index` for transactions); every other field may be null or absent and

@@ -638,6 +638,17 @@ final class ToriiListQueryTests: XCTestCase {
         )
     }
 
+    func testSelectedFieldContainingACommaRequiresPost() throws {
+        let query = ToriiListQuery(select: ["id", "metadata.city,label"])
+        XCTAssertEqual(String(decoding: try query.requestBody(), as: UTF8.self),
+                       #"{"select":["id","metadata.city,label"]}"#)
+        XCTAssertThrowsError(try query.queryItems()) { error in
+            XCTAssertEqual((error as? ToriiListQueryError)?.code, "invalid_select")
+        }
+        XCTAssertEqual(try ToriiListQuery(select: ["id", "metadata.city"]).queryItems(),
+                       [URLQueryItem(name: "select", value: "id,metadata.city")])
+    }
+
     func testStructuredLiteralsTravelOnlyInTheJSONForm() throws {
         let filter = ToriiField.metadata("tags") == ToriiFilterValue.array(["a", "b"])
         XCTAssertTrue(filter.hasStructuredLiterals)
@@ -1452,6 +1463,39 @@ final class ToriiEventStreamPolicyTests: XCTestCase {
         XCTAssertEqual(events[2], .data(ToriiEventNotice(category: "Data", event: "Asset", summary: "Asset(..)")))
         XCTAssertEqual(events[3], .other(ToriiEventNotice(category: "Other", event: "Time", summary: "Time(..)")))
         XCTAssertEqual(events[4], .other(ToriiEventNotice(category: "Pipeline", event: "Checkpoint", summary: nil)))
+    }
+
+    func testStreamEventsAcceptsALineOfSeveralMiB() async throws {
+        // Torii sends one explorer instruction, up to about 3 MiB by default, as one line.
+        let summary = String(repeating: "a", count: 3 * 1024 * 1024)
+        let body = Data("data: {\"category\":\"Data\",\"event\":\"Other\",\"summary\":\"\(summary)\"}\n\n".utf8)
+        let baseURL = CollectionQueryStubProtocol.register { request in
+            (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                             headerFields: ["Content-Type": "text/event-stream"])!, body)
+        }
+        var received = 0
+        for try await _ in client(baseURL: baseURL).streamEvents(filterText: "category = 'Data'") { received += 1 }
+        XCTAssertEqual(received, 1)
+    }
+
+    func testStreamEventsStopsAtTheEventLimit() async throws {
+        let limit = ToriiClient.eventStreamEventMaximumBytes
+        let endlessLine = Data(repeating: UInt8(ascii: "a"), count: limit + 1)
+        let line = Data(repeating: UInt8(ascii: "a"), count: limit / 8) + Data("\n".utf8)
+        let endlessEvent = (0..<9).reduce(into: Data()) { data, _ in data += line }
+        for body in [endlessLine, endlessEvent] {
+            let baseURL = CollectionQueryStubProtocol.register { request in
+                (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                                 headerFields: ["Content-Type": "text/event-stream"])!, body)
+            }
+            var iterator = client(baseURL: baseURL).streamEvents(filterText: "category = 'Data'").makeAsyncIterator()
+            await XCTAssertThrowsErrorAsync(try await iterator.next()) { error in
+                guard case let ToriiClientError.invalidPayload(reason) = error else {
+                    return XCTFail("expected invalidPayload, got \(error)")
+                }
+                XCTAssertTrue(reason.contains("size limit"), reason)
+            }
+        }
     }
 
     func testStreamEventsRejectsStructuredLiteralsBeforeConnecting() async throws {

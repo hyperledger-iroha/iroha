@@ -479,9 +479,11 @@ async fn serve(
     let key = crate::rate_limit_key(&headers, Some(remote.ip()), route.path(), principal);
     crate::rate_limit_requests_with_cost(&app, &key, crate::FINALITY_HEAVY_QUERY_RATE_COST).await?;
     let mut admission = crate::acquire_query_admission(app.as_ref(), true).await?;
+    let inherited = admission.fanout_memory.is_some();
     if let Some(response) = admit_memory(&app, selection, &mut admission)? {
         return Ok(response);
     }
+    let memory = admission.fanout_memory.clone().filter(|_| !inherited);
     let owner = HistoryProducerOwner::from_admission(&admission)?;
     let state = app.state.clone();
     let maximum = app
@@ -636,7 +638,8 @@ async fn serve(
             }),
         }
     })
-    .await?;
+    .await?
+    .release_working_set(&app, memory);
     crate::enforce_proof_egress(
         app.as_ref(),
         &headers,

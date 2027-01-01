@@ -557,8 +557,7 @@ test("IVM artifact browser leaf excludes Node and Buffer shims", async () => {
 test("bundle targets retain canonical module ownership and accurate byte inventories", async () => {
   const expected = new Map([
     // These three targets use noritoContractCodecs.js without noritoContractMetadata.js.
-    // Torii also includes Kaigi session calls, the deferred governance reads and the
-    // checks of economic reads.
+    // Torii also includes Kaigi session calls and defers governance and economic read checks.
     ["toriiClient.js", { modules: 208 }],
     // Game payouts also validate the destination's native account and controller.
     ["transactionCodec.js (browser)", { modules: 111 }],
@@ -638,7 +637,11 @@ test("bundle targets retain canonical module ownership and accurate byte invento
       const optional = splitMetrics.lazyChunks.find(({ specifier }) =>
         specifier === "./toriiOptional.js");
       assert.ok(optional, "the existing optional closure must remain audited");
-      for (const name of ["sorafsReplicationResponses.js", "governanceReadsV1.js"]) {
+      for (const name of [
+        "sorafsReplicationResponses.js",
+        "governanceReadsV1.js",
+        "economicReadsV1.js",
+      ]) {
         const owners = Object.keys(result.metafile.inputs).filter((input) =>
           input.split(/[/\\]/u).at(-1) === name);
         assert.equal(owners.length, 1, `${name} retains one owner`);

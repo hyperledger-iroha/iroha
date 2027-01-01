@@ -1,9 +1,9 @@
 //! Private metadata borrowed from authenticated native, portable or Taira ancestry.
 
 use super::*;
-use iroha_data_model::sumeragi_finality::PortableCertifiedBlockV1;
-#[cfg(feature = "taira-cut")]
-use iroha_data_model::sumeragi_finality::taira_history::TairaSourceAnchorV1;
+use iroha_data_model::sumeragi_finality::{
+    PortableCertifiedBlockV1, taira_history::TairaSourceAnchorV1,
+};
 
 /// Only authenticated ancestry can lend this metadata. It grants no body custody.
 pub(super) trait ParentServiceBlock {
@@ -26,10 +26,6 @@ pub(super) trait ParentServiceCurrent: ParentServiceBlock {}
 
 impl ParentServiceCurrent for CommittedBlock {}
 impl ParentServiceCurrent for PortableCertifiedBlockV1 {}
-/// The archived decision of A is the current service target only in the one-time run at the cut.
-/// The sole caller is the parent service of `taira_cut`, which selects it from the audited archive.
-#[cfg(feature = "taira-cut")]
-impl ParentServiceCurrent for TairaSourceAnchorV1 {}
 
 impl ParentServiceBlock for CommittedBlock {
     fn height(&self) -> u64 {
@@ -58,6 +54,36 @@ impl ParentServiceBlock for CommittedBlock {
     }
     fn commitment(&self) -> &ExecutionResultCommitment {
         CommittedBlock::commitment(self)
+    }
+}
+impl ParentServiceBlock for TairaSourceAnchorV1 {
+    fn height(&self) -> u64 {
+        TairaSourceAnchorV1::height(self)
+    }
+    fn block_hash(&self) -> HashOf<IrohaHeader> {
+        TairaSourceAnchorV1::block_hash(self)
+    }
+    fn core_hash(&self) -> Hash32 {
+        Hash32(TairaSourceAnchorV1::core_hash(self))
+    }
+    fn result(&self) -> Hash32 {
+        Hash32(TairaSourceAnchorV1::result(self))
+    }
+    fn header(&self) -> Option<&BlockHeader> {
+        Some(self.core_header())
+    }
+    fn iroha_header(&self) -> IrohaHeader {
+        TairaSourceAnchorV1::header(self)
+    }
+    fn root_scope(&self) -> SumeragiRootScope {
+        // Only a contiguous Taira global archive walk issues this type.
+        SumeragiRootScope::Global
+    }
+    fn active_result(&self) -> bool {
+        TairaSourceAnchorV1::active_result(self)
+    }
+    fn commitment(&self) -> &ExecutionResultCommitment {
+        TairaSourceAnchorV1::commitment(self)
     }
 }
 impl ParentServiceBlock for PortableCertifiedBlockV1 {

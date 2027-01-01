@@ -58,8 +58,8 @@ services:
     image: hyperledger/iroha:local
     init: true
     ports:
-      - 1337:1337
-      - 8080:8080
+      - 127.0.0.1:1337:1337
+      - 127.0.0.1:8080:8080
     pull_policy: never
     secrets:
       - iroha_genesis_public_key
@@ -127,8 +127,8 @@ services:
     image: hyperledger/iroha:local
     init: true
     ports:
-      - 1338:1338
-      - 8081:8081
+      - 127.0.0.1:1338:1338
+      - 127.0.0.1:8081:8081
     pull_policy: never
     secrets:
       - iroha_genesis_public_key
@@ -196,8 +196,8 @@ services:
     image: hyperledger/iroha:local
     init: true
     ports:
-      - 1339:1339
-      - 8082:8082
+      - 127.0.0.1:1339:1339
+      - 127.0.0.1:8082:8082
     pull_policy: never
     secrets:
       - iroha_genesis_public_key
@@ -265,8 +265,8 @@ services:
     image: hyperledger/iroha:local
     init: true
     ports:
-      - 1340:1340
-      - 8083:8083
+      - 127.0.0.1:1340:1340
+      - 127.0.0.1:8083:8083
     pull_policy: never
     secrets:
       - iroha_genesis_public_key

@@ -74,7 +74,9 @@ pub const MAX_JSON_BYTES: usize = 1_048_576;
 /// Maximum structural nesting depth of one [`Json`] document.
 pub const MAX_JSON_NESTING_DEPTH: usize = json::MAX_JSON_VALUE_NESTING_DEPTH;
 /// A wrapper around immutable, reference-counted text that contains exactly one
-/// canonical rendering of a valid JSON document.
+/// canonical rendering of a valid JSON document. Clones share the original
+/// backing except when it belongs to a measured aggregate, in which case
+/// they receive an independent copy.
 ///
 /// Use [`Json::new`] to serialize a value and establish the canonical lexical invariant.
 ///
@@ -88,7 +90,7 @@ pub const MAX_JSON_NESTING_DEPTH: usize = json::MAX_JSON_VALUE_NESTING_DEPTH;
 /// let values = BTreeMap::from([(Json::new("key"), 1_u8)]);
 /// let _ = norito::json::to_json(&values);
 /// ```
-#[derive(Clone, norito::NoritoSchema)]
+#[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_primitives::json::Json")]
 pub struct Json(SharedJsonText);
 // Canonical Json is one self-delimiting string field. The borrowed serializer
@@ -162,8 +164,8 @@ impl<'a> norito::core::DeserializePayload<'a> for Json {
 impl Json {
     /// Retain validated immutable JSON under the active ownership allowance.
     ///
-    /// An exact source allocation remains shared. Spare source capacity is
-    /// discarded with a fallible exact copy of the already canonical text.
+    /// Exact standalone text remains shared. Aggregate-owned text and text
+    /// with spare capacity use a fallible exact copy of the canonical bytes.
     /// Both paths charge the complete retained string and shared control backing before
     /// ownership; no parser graph is reconstructed.
     ///
@@ -171,32 +173,38 @@ impl Json {
     /// Returns an allocation refusal before the corresponding owner is created.
     #[doc(hidden)]
     pub fn try_clone_for_admission(&self) -> Result<Self, norito::Error> {
-        if self.0.capacity() != self.0.len() {
-            let bytes = self.0.len();
-            let allocation_bytes =
-                u64::try_from(bytes).map_err(|_| norito::Error::LengthMismatch)?;
-            norito::core::reserve_decode_allocation(bytes)?;
-            let mut value = String::new();
-            value
-                .try_reserve_exact(bytes)
-                .map_err(|_| norito::Error::AllocationFailed {
-                    bytes: allocation_bytes,
-                })?;
-            if value.capacity() != bytes {
-                return Err(norito::Error::AllocationFailed {
-                    bytes: allocation_bytes,
-                });
+        let bytes = self.0.len();
+        let exact = self.0.capacity() == bytes;
+        if exact {
+            // Preserve the single admission request even when sharing is forbidden.
+            let demand = bytes
+                .checked_add(SharedJsonText::layout().size())
+                .ok_or(norito::Error::LengthMismatch)?;
+            norito::core::reserve_decode_allocation(demand)?;
+            if !self.must_detach() {
+                return Ok(self.clone());
             }
-            value.push_str(self.0.as_str());
-            return Self::try_from_canonical_string(value);
+        } else {
+            norito::core::reserve_decode_allocation(bytes)?;
         }
-        let bytes = self
-            .0
-            .capacity()
-            .checked_add(SharedJsonText::layout().size())
-            .ok_or(norito::Error::LengthMismatch)?;
-        norito::core::reserve_decode_allocation(bytes)?;
-        Ok(self.clone())
+        let allocation_bytes = u64::try_from(bytes).map_err(|_| norito::Error::LengthMismatch)?;
+        let mut value = String::new();
+        value
+            .try_reserve_exact(bytes)
+            .map_err(|_| norito::Error::AllocationFailed {
+                bytes: allocation_bytes,
+            })?;
+        if value.capacity() != bytes {
+            return Err(norito::Error::AllocationFailed {
+                bytes: allocation_bytes,
+            });
+        }
+        value.push_str(self.0.as_str());
+        if exact {
+            Self::try_from_prepaid_string(value)
+        } else {
+            Self::try_from_canonical_string(value)
+        }
     }
 
     fn ensure_size(value: &str) -> Result<(), norito::Error> {
@@ -213,8 +221,10 @@ impl Json {
         Ok(())
     }
     fn try_from_canonical_string(value: String) -> Result<Self, norito::core::Error> {
-        let layout = SharedJsonText::layout();
-        norito::core::reserve_decode_allocation(layout.size())?;
+        norito::core::reserve_decode_allocation(SharedJsonText::layout().size())?;
+        Self::try_from_prepaid_string(value)
+    }
+    fn try_from_prepaid_string(value: String) -> Result<Self, norito::core::Error> {
         SharedJsonText::try_new(JsonText::untracked(value), None)
             .map(Self)
             .map_err(|(_value, _charge, error)| norito::Error::AllocationFailed {

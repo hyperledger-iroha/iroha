@@ -1284,6 +1284,11 @@ mod tests {
         );
         assert!(output.contains("2000"), "custom P2P port missing: {output}");
         assert!(output.contains("9000"), "custom API port missing: {output}");
+        assert!(
+            output
+                .contains("    ports:\n      - 127.0.0.1:2000:2000\n      - 127.0.0.1:9000:9000\n"),
+            "ports must be published on the loopback interface: {output}"
+        );
     }
     #[test]
     fn deterministic_peer_overrides_reject_invalid_and_reused_host_ports() {

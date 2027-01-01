@@ -145,6 +145,36 @@ impl Drop for Permit<'_> {
 }
 
 impl BallotVerifiers {
+    /// Application work shares the bounded admission pool. No Parliament verdict
+    /// or authenticated context is ever used for an application ballot.
+    pub(super) fn with_application_slot<R>(
+        &self,
+        bounds: &QueueAnonymousBallots,
+        now: u64,
+        frame: &CanonicalAnonymousBallotEnvelopeV1,
+        (payload, bits): (Digest512, u32),
+        verify: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let digest = iroha_data_model::governance::anonymous_ballot::digests::envelope_digest_v1(
+            frame.as_bytes(),
+        )
+        .ok()?;
+        if !self.0.lock().reserve(
+            bounds,
+            Priority(bits, Reverse(payload), Reverse(digest)),
+            now,
+        ) {
+            return None;
+        }
+        let _permit = Permit {
+            pool: self,
+            bounds,
+            digest,
+            completed: None,
+        };
+        Some(verify())
+    }
+
     /// A missing result is backpressure, including a coalesced submission whose
     /// proof is still in flight. Never tell Torii a ballot is resident on that basis.
     pub(super) fn verify(

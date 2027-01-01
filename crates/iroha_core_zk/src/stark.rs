@@ -633,15 +633,28 @@ fn stark_digest_v1(
     )
     .map(Into::into)
 }
+#[cfg(test)]
+std::thread_local! {
+    /// Tree digests the current test thread has hashed rather than reused.
+    static TREE_DIGESTS_HASHED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+/// Tree position of one digest: role, phase, oracle level, index and counter.
+type StarkDigestPositionV1 = (&'static [u8], &'static [u8], u64, u64, u64);
 /// Hashes the Merkle trees of one proof.
 ///
 /// A proof hashes thousands of leaves and nodes in a few domains, and the frames of one domain
 /// differ only in their index, counter and fields. The bytes that a domain's frames share are
 /// absorbed once; every digest equals the one-shot [`stark_digest_v1`].
+///
+/// [`Self::for_openings`] also returns a digest already computed for the same position and the
+/// same input bytes: the query chains of one envelope open overlapping paths, and each folded
+/// opening is opened again by the next layer.
 struct StarkTreeHasherV1<'a> {
     params: &'a StarkFriParamsV1,
     // At most two domains for every tree of the proof, so a scan finds one fast enough.
     prefixes: RefCell<Vec<StarkTreePrefixV1<'a>>>,
+    /// At most one entry per leaf or sibling that the bounded envelope carries.
+    opened: Option<RefCell<BTreeMap<StarkDigestPositionV1, (Vec<u8>, GoldilocksDigest384V1)>>>,
 }
 struct StarkTreePrefixV1<'a> {
     role: &'static [u8],
@@ -650,12 +663,24 @@ struct StarkTreePrefixV1<'a> {
     prefix: GoldilocksDigest384DomainPrefixV1<'a>,
 }
 impl<'a> StarkTreeHasherV1<'a> {
+    /// A hasher for building whole trees, where no position is hashed twice.
     fn new(params: &'a StarkFriParamsV1) -> Self {
         Self {
             params,
             prefixes: RefCell::default(),
+            opened: None,
         }
     }
+    /// A hasher for checking the openings of one envelope.
+    fn for_openings(params: &'a StarkFriParamsV1) -> Self {
+        Self {
+            opened: Some(RefCell::default()),
+            ..Self::new(params)
+        }
+    }
+    /// Hash `fields` at one tree position. The phase fixes the number of fields and all their
+    /// lengths, or, for a trace row, encodes the length first; equal concatenations are equal
+    /// fields.
     fn digest(
         &self,
         role: &'static [u8],
@@ -665,6 +690,16 @@ impl<'a> StarkTreeHasherV1<'a> {
         counter: u64,
         fields: &[&[u8]],
     ) -> Option<GoldilocksDigest384V1> {
+        let tree_position = (role, phase, level, index, counter);
+        if let Some(opened) = &self.opened
+            && let Some((input, digest)) = opened.borrow().get(&tree_position)
+            && fields
+                .iter()
+                .try_fold(input.as_slice(), |rest, field| rest.strip_prefix(*field))
+                .is_some_and(<[u8]>::is_empty)
+        {
+            return Some(*digest);
+        }
         let mut prefixes = self.prefixes.borrow_mut();
         let known = prefixes
             .iter()
@@ -691,10 +726,19 @@ impl<'a> StarkTreeHasherV1<'a> {
                 prefixes.len() - 1
             }
         };
-        prefixes[position]
+        let digest: GoldilocksDigest384V1 = prefixes[position]
             .prefix
             .hash_at_with_counter(index, counter, fields)
-            .map(Into::into)
+            .map(Into::into)?;
+        #[cfg(test)]
+        TREE_DIGESTS_HASHED.with(|hashed| hashed.set(hashed.get() + 1));
+        if let Some(opened) = &self.opened {
+            opened
+                .borrow_mut()
+                .entry(tree_position)
+                .or_insert_with(|| (fields.concat(), digest));
+        }
+        Some(digest)
     }
 }
 /// The fold challenges of one proof. Every query of a round uses the same one.
@@ -1939,7 +1983,7 @@ pub fn validate_stark_air_opening_commitment_roots_with_limits_v1(
     {
         return Err("opening Merkle path index mismatch");
     }
-    let hasher = StarkTreeHasherV1::new(params);
+    let hasher = StarkTreeHasherV1::for_openings(params);
     let row_leaf = stark_air_trace_leaf_hash(&hasher, &opening.row, opening_index)
         .ok_or("row leaf hash failed")?;
     if !merkle_verify_hash(
@@ -2017,7 +2061,7 @@ pub(crate) fn validate_stark_fri_query_shape_and_indices_with_limits_v1(
         queries.len(),
         total_domain,
     )?;
-    let hasher = StarkTreeHasherV1::new(params);
+    let hasher = StarkTreeHasherV1::for_openings(params);
     let mut challenges = StarkFriChallengesV1::new(params, transcript_label);
     for (chain, mut idx_layer) in queries.iter().zip(base_indices.iter().copied()) {
         if chain.len() != expected_chain_len {
@@ -2122,6 +2166,24 @@ pub fn validate_stark_fri_query_shape_for_base_indices_with_limits_v1(
     base_indices: &[usize],
     limits: &StarkVerifierLimits,
 ) -> Result<Vec<usize>, &'static str> {
+    validate_stark_fri_query_shape_for_base_indices_with_hasher(
+        &StarkTreeHasherV1::for_openings(params),
+        transcript_label,
+        roots,
+        queries,
+        base_indices,
+        limits,
+    )
+}
+fn validate_stark_fri_query_shape_for_base_indices_with_hasher(
+    hasher: &StarkTreeHasherV1<'_>,
+    transcript_label: &str,
+    roots: &[GoldilocksDigest384V1],
+    queries: &[Vec<FoldDecommitV1>],
+    base_indices: &[usize],
+    limits: &StarkVerifierLimits,
+) -> Result<Vec<usize>, &'static str> {
+    let params = hasher.params;
     validate_stark_transcript_label(transcript_label, effective_max_transcript_label_len(limits))
         .map_err(|_| "FRI transcript label invalid")?;
     let expected_chain_len = validate_params(params, roots.len(), queries.len(), limits)
@@ -2144,7 +2206,6 @@ pub fn validate_stark_fri_query_shape_for_base_indices_with_limits_v1(
         return Err(STARK_FRI_QUERY_INDEX_REPEATED_ERROR);
     }
     let fold_arity = usize::from(params.fold_arity);
-    let hasher = StarkTreeHasherV1::new(params);
     let mut challenges = StarkFriChallengesV1::new(params, transcript_label);
     for (chain, mut idx_layer) in queries.iter().zip(base_indices.iter().copied()) {
         if chain.len() != expected_chain_len {
@@ -2192,8 +2253,8 @@ pub fn validate_stark_fri_query_shape_for_base_indices_with_limits_v1(
                 .ok_or("FRI query current layer index overflow")?;
             let next_domain = StarkMerkleDomainV1::fri_layer(round + 1)
                 .ok_or("FRI query next layer index overflow")?;
-            if !fri_merkle_verify(&hasher, current_domain, current_root, y0, &decommit.path_y0)
-                || !fri_merkle_verify(&hasher, current_domain, current_root, y1, &decommit.path_y1)
+            if !fri_merkle_verify(hasher, current_domain, current_root, y0, &decommit.path_y0)
+                || !fri_merkle_verify(hasher, current_domain, current_root, y1, &decommit.path_y1)
             {
                 return Err("FRI query Merkle root mismatch");
             }
@@ -2205,7 +2266,7 @@ pub fn validate_stark_fri_query_shape_for_base_indices_with_limits_v1(
             if fri_fold_pair(y0, y1, beta, x) != Some(z) {
                 return Err("FRI query fold relation mismatch");
             }
-            if !fri_merkle_verify(&hasher, next_domain, next_root, z, &decommit.path_z) {
+            if !fri_merkle_verify(hasher, next_domain, next_root, z, &decommit.path_z) {
                 return Err("FRI query folded Merkle root mismatch");
             }
             layer_domain /= fold_arity;
@@ -3872,6 +3933,44 @@ pub fn prove_stark_fri_composition_envelope_bytes(
     norito::core::classify_decode_attempt(|| norito::encode_canonical(&envelope))
         .map_err(Into::into)
 }
+/// Check the number and the depth of all opened paths, which takes no hashing.
+///
+/// Every condition is required again where the path is used, so an envelope that fails here could
+/// never verify. Checking first keeps the reconstruction of whole committed trees for envelopes
+/// that carry all their openings.
+fn stark_openings_have_exact_shape(
+    chains: &[Vec<FoldDecommitV1>],
+    openings: &[StarkAirOpeningV1],
+    expected_chain_len: usize,
+    total_domain: usize,
+    limits: &StarkVerifierLimits,
+) -> bool {
+    let Some(depth) = log2_usize(total_domain) else {
+        return false;
+    };
+    openings.iter().all(|opening| {
+        [
+            &opening.row_path,
+            &opening.next_row_path,
+            &opening.composition_path,
+        ]
+        .into_iter()
+        .all(|path| merkle_path_depth_ok(path, depth, limits))
+    }) && chains.iter().all(|chain| {
+        // `validate_params` admits binary folding only: each round halves the layer.
+        chain.len() == expected_chain_len
+            && chain
+                .iter()
+                .zip((0..=depth).rev())
+                .all(|(decommit, depth)| {
+                    depth.checked_sub(1).is_some_and(|next_depth| {
+                        merkle_path_depth_ok(&decommit.path_y0, depth, limits)
+                            && merkle_path_depth_ok(&decommit.path_y1, depth, limits)
+                            && merkle_path_depth_ok(&decommit.path_z, next_depth, limits)
+                    })
+                })
+    })
+}
 /// One sampled AIR opening and the FRI query to which it must bind.
 #[derive(Clone, Copy)]
 struct StarkAirOpeningQuery<'a> {
@@ -4142,12 +4241,20 @@ fn verify_decoded_stark_fri_envelope_with_context(
         Some(value) if value != 0 => value,
         _ => return false,
     };
-    if !stark_air_context_matches_statement(&env.params, air, total_domain, context) {
+    if !stark_openings_have_exact_shape(
+        &env.proof.queries,
+        &air.openings,
+        expected_chain_len,
+        total_domain,
+        limits,
+    ) || !stark_air_context_matches_statement(&env.params, air, total_domain, context)
+    {
         return false;
     }
     let Some(query_roots) = stark_air_query_roots(&env.params, roots, Some(air)) else {
         return false;
     };
+    let hasher = StarkTreeHasherV1::for_openings(&env.params);
     let fold_arity = env.params.fold_arity as usize;
     let sampled_base_indices = match context {
         StarkAirVerificationContext::BfvFullBootstrapPublicPadding {
@@ -4165,8 +4272,8 @@ fn verify_decoded_stark_fri_envelope_with_context(
         },
         StarkAirVerificationContext::Explicit(explicit) => {
             if let Some(base_indices) = explicit.base_indices {
-                match validate_stark_fri_query_shape_for_base_indices_with_limits_v1(
-                    &env.params,
+                match validate_stark_fri_query_shape_for_base_indices_with_hasher(
+                    &hasher,
                     &env.transcript_label,
                     roots,
                     &env.proof.queries,
@@ -4200,7 +4307,6 @@ fn verify_decoded_stark_fri_envelope_with_context(
             Err(_) => return false,
         },
     };
-    let hasher = StarkTreeHasherV1::new(&env.params);
     let mut challenges = StarkFriChallengesV1::new(&env.params, &env.transcript_label);
     for (qi, (chain, base_index)) in env
         .proof

@@ -294,6 +294,14 @@ impl<T> ChargedBuffer<T> {
         capacity: usize,
         reservation: &mut AllocationReservation,
     ) -> Result<Self, PrepaidBufferError> {
+        Self::from_reservation_with(capacity, reservation, std::alloc::alloc)
+    }
+
+    fn from_reservation_with(
+        capacity: usize,
+        reservation: &mut AllocationReservation,
+        request: unsafe fn(Layout) -> *mut u8,
+    ) -> Result<Self, PrepaidBufferError> {
         let layout = Layout::array::<T>(capacity).map_err(|_| {
             PrepaidBufferError::Allocation(ChargedBufferError::Admission(
                 AllocationRefusal::DemandOverflow,
@@ -302,7 +310,7 @@ impl<T> ChargedBuffer<T> {
         let charge = reservation
             .try_split(layout)
             .map_err(PrepaidBufferError::Reservation)?;
-        Self::allocate(capacity, layout, charge).map_err(|_charge| {
+        Self::allocate_with(capacity, layout, charge, request).map_err(|_charge| {
             PrepaidBufferError::Allocation(ChargedBufferError::Allocator {
                 requested_bytes: layout.size(),
             })
@@ -317,13 +325,23 @@ impl<T> ChargedBuffer<T> {
         layout: Layout,
         charge: AllocationCharge,
     ) -> Result<Self, AllocationCharge> {
+        Self::allocate_with(capacity, layout, charge, std::alloc::alloc)
+    }
+
+    // `request` is the global allocator's `alloc` or `alloc_zeroed`.
+    fn allocate_with(
+        capacity: usize,
+        layout: Layout,
+        charge: AllocationCharge,
+        request: unsafe fn(Layout) -> *mut u8,
+    ) -> Result<Self, AllocationCharge> {
         let values = if layout.size() == 0 {
             Vec::new()
         } else {
             // SAFETY: layout is nonzero and checked above. The original credit
             // already covers exactly this global allocator request. A null
             // result installs no allocation and returns the original charge.
-            let pointer = unsafe { std::alloc::alloc(layout) };
+            let pointer = unsafe { request(layout) };
             if pointer.is_null() {
                 return Err(charge);
             }
@@ -465,6 +483,28 @@ impl<T> ChargedBuffer<T> {
     /// Unconsumed values are dropped with the drain; the backing stays charged.
     pub fn drain_all(&mut self) -> std::vec::Drain<'_, T> {
         self.values.drain(..)
+    }
+}
+
+impl ChargedBuffer<u8> {
+    /// Construct fully initialized zero bytes from a parent's original prepaid credit.
+    ///
+    /// The allocator supplies the zeroes, so fresh pages of a large image are not
+    /// written, or even mapped, before their first use.
+    ///
+    /// # Errors
+    /// Refuses exactly as [`Self::from_reservation`] does.
+    pub fn zeroed_from_reservation(
+        capacity: usize,
+        reservation: &mut AllocationReservation,
+    ) -> Result<Self, PrepaidBufferError> {
+        let mut buffer =
+            Self::from_reservation_with(capacity, reservation, std::alloc::alloc_zeroed)?;
+        // SAFETY: the allocation holds exactly `capacity` bytes, `alloc_zeroed`
+        // initialized all of them, and every bit pattern is a valid `u8`. An
+        // empty backing has length zero and exposes nothing.
+        unsafe { buffer.values.set_len(capacity) };
+        Ok(buffer)
     }
 }
 

@@ -134,6 +134,25 @@ fn json_depth_refusal_preserves_the_actual_attempt_owner() {
 }
 
 #[test]
+fn native_value_checks_late_peak_before_allocating_or_refilling_counts() {
+    let input = format!(
+        r#"[{}{{"a":[1,2,{{"b":true}}]}}]"#,
+        "[],".repeat(preflight::COUNT_SLOTS)
+    );
+    // The final boolean needs four levels beyond the root. A depth
+    // refusal must precede even the first array or parser-frame charge.
+    let (result, usage) =
+        crate::core::with_decode_limits_measured(DecodeLimits::new(256, 16, 256, 0, 3), || {
+            parse_value(&input)
+        });
+    assert_depth_refusal(result.unwrap_err(), 4, 3);
+    assert_eq!(usage.total_elements(), 0);
+    assert_eq!(usage.total_allocated_bytes(), 0);
+    let value = with_decode_limits_scope(depth_limit(4), || parse_value(&input)).unwrap();
+    assert_eq!(to_json(&value).unwrap(), input);
+}
+
+#[test]
 fn borrowed_and_skipped_values_check_the_peak_before_advancing_the_cursor() {
     let input = "  [[7]], 0";
     for mode in 0..3 {
@@ -205,4 +224,84 @@ fn lexical_decode_limit_mapping_counts_only_nested_values() {
         Some(preflight::JsonPreflightResource::NestingDepth)
     );
     assert_eq!(error.limit(), MAX_JSON_VALUE_NESTING_DEPTH);
+}
+
+#[test]
+fn hostile_nesting_is_refused_by_every_document_entry_point_on_a_small_stack() {
+    fn refused<T>(name: &str, sample: &str, result: Result<T, Error>) {
+        let error = result.err().unwrap_or_else(|| panic!("{name} accepted"));
+        assert!(
+            matches!(error, Error::NestingDepthExceeded { .. }),
+            "{name}: {error:?} for {}",
+            &sample[..8]
+        );
+    }
+
+    std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            for depth in [MAX_JSON_VALUE_NESTING_DEPTH + 1, 100_000] {
+                for sample in [
+                    format!("{}{}", "[".repeat(depth), "]".repeat(depth)),
+                    format!("{}0{}", r#"{"k":"#.repeat(depth), "}".repeat(depth)),
+                ] {
+                    refused("parse_value", &sample, parse_value(&sample));
+                    refused(
+                        "from_slice_value",
+                        &sample,
+                        from_slice_value(sample.as_bytes()),
+                    );
+                    refused("validate_json", &sample, validate_json(&sample));
+                    refused("Value", &sample, from_json::<Value>(&sample));
+                    refused("RawValue", &sample, from_json::<RawValue>(&sample));
+                    refused("Vec", &sample, from_json::<Vec<Value>>(&sample));
+                    refused("NestedProbe", &sample, from_json::<NestedProbe>(&sample));
+                    refused("fast", &sample, decode_fast(&sample));
+                    refused("smart", &sample, decode_smart(&sample));
+                    refused("skip", &sample, Parser::new(&sample).skip_value());
+                    refused(
+                        "skip lexical",
+                        &sample,
+                        Parser::new(&sample).skip_value_lexical(),
+                    );
+                    refused("raw", &sample, Parser::new(&sample).raw_value_slice());
+                    refused(
+                        "typed value",
+                        &sample,
+                        Value::json_deserialize(&mut Parser::new(&sample)),
+                    );
+                    refused(
+                        "canonical",
+                        &sample,
+                        validate_canonical_json_with_buffer(&sample, |length| {
+                            Ok::<_, Error>(vec![0_u8; length])
+                        }),
+                    );
+                    let mut reader = Reader::new(&sample);
+                    let error = loop {
+                        match reader.next_token() {
+                            Ok(Some(_)) => {}
+                            Ok(None) => panic!("Reader accepted"),
+                            Err(error) => break Err::<(), _>(error),
+                        }
+                    };
+                    refused("Reader", &sample, error);
+                }
+            }
+
+            // Clone, comparison, formatting and ordinary drop follow the tree.
+            // The admitted depth bounds each of them.
+            let wrappers = MAX_JSON_VALUE_NESTING_DEPTH - 1;
+            let deepest = format!("{}0{}", r#"{"k":"#.repeat(wrappers), "}".repeat(wrappers));
+            let value = parse_value(&deepest).unwrap();
+            let copy = value.clone();
+            assert_eq!(copy, value);
+            assert!(format!("{copy:?}").len() > wrappers);
+            assert_eq!(to_json(&copy).unwrap(), deepest);
+            drop(copy);
+            drop(value);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }

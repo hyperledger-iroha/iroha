@@ -138,6 +138,13 @@ isi "iroha.account.recovery.finalize" where
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub(crate) fn invalidate_outstanding_proposals(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub(crate) fn replace_account_controller(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_account_id(",
+    "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::fn remove_account_associated_permissions(",
+    "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::pub(crate) fn is_permission_account_associated(",
+    "crates/iroha_core/src/smartcontracts/isi/helpers.rs::pub fn remove_matching_permissions(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for_account(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for<'a, I>(",
+    "crates/iroha_core/src/state.rs::fn mark_dirty(&mut self, account:",
+    "crates/iroha_core/src/state.rs::fn mark_accounts_dirty<'a, I>(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn reconcile_multisig_transition("]
   model := exec
   characterization := [exec_ok]

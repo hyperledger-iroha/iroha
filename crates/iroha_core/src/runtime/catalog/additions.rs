@@ -22,7 +22,7 @@
 //! storage definition and interface of the baseline and of the additions before it. Additions are
 //! therefore activated in declaration order, except the explicitly independent additions (the
 //! repair, authority, restricted-read, anonymous Parliament, runtime lifecycle, multisig
-//! registration, Kaigi session, NPoS election, Inrou watermark, citizen referendum and
+//! registration, Kaigi session, NPoS election, Inrou watermark, application poll, citizen referendum and
 //! staking commission additions)
 //! whose dependencies are exactly the baseline. Published dependency
 //! descriptors never change after a selection contains them.
@@ -126,7 +126,17 @@ pub const ADDITIONS: &[Addition] = &[
     PRIVATE_FEE_CUSTODY,
     CITIZEN_REFERENDA_KEYLESS,
     PARLIAMENT_ECONOMICS,
+    APPLICATION_POLLS,
 ];
+
+/// Only this selected owner recognizes the self-enrollment metadata selector.
+/// Anonymous inputs still require the separately governed ballot entrypoint.
+pub const APPLICATION_POLLS: Addition = Addition {
+    module: "iroha.governance.application_polls.v1",
+    instructions: &[],
+    rebinds: &[iroha_data_model::isi::SetKeyValueBox::WIRE_ID],
+    storage: &[],
+};
 
 /// Signed, governed facility operations and their authenticated records.
 /// Selecting the service alone grants no spending power.

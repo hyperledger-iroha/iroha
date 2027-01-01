@@ -5,29 +5,6 @@ use iroha_allocation::AllocationBudget;
 use std::sync::Arc;
 
 #[test]
-fn range_marks_match_scalar_inserts_across_overlapping_and_partial_words() {
-    let chunks = 197;
-    let mut initial = DirtyChunks::new(chunks, None).unwrap();
-    initial.extend((0..chunks).step_by(7));
-    let mut actual = initial.try_copy(None).unwrap();
-    let mut expected = initial.try_copy(None).unwrap();
-    let backing = actual.words().as_ptr();
-    for start in 0..=chunks {
-        for end in start..=chunks {
-            actual.copy_from(&initial);
-            expected.copy_from(&initial);
-            expected.extend(start..end);
-            actual.insert_range(start..end);
-            actual.insert_range(start..end);
-            assert_eq!(actual.words(), expected.words(), "{start}..{end}");
-            assert_eq!(actual.len(), expected.len(), "{start}..{end}");
-        }
-    }
-    assert_eq!(actual.words().as_ptr(), backing);
-    DirtyChunks::new(0, None).unwrap().insert_range(0..0);
-}
-
-#[test]
 fn duplicate_indices_iterate_once_in_order_and_clear_keeps_backing() {
     for chunks in [0, 1, 63, 64, 65, 127, 128, 129] {
         let mut set = DirtyChunks::new(chunks, None).unwrap();
@@ -43,6 +20,39 @@ fn duplicate_indices_iterate_once_in_order_and_clear_keeps_backing() {
         assert!(set.is_empty());
         assert_eq!(set.iter().count(), 0);
         assert_eq!(set.words().as_ptr(), original);
+    }
+}
+
+#[test]
+fn range_masks_match_individual_inserts_with_overlap_and_partial_words() {
+    for (chunks, stride) in [
+        (0, 5),
+        (1, 5),
+        (63, 5),
+        (64, 5),
+        (65, 5),
+        (128, 5),
+        (193, 5),
+        (197, 7),
+    ] {
+        let mut seed = DirtyChunks::new(chunks, None).unwrap();
+        seed.extend((0..chunks).step_by(stride));
+        let mut bulk = DirtyChunks::new(chunks, None).unwrap();
+        let mut scalar = DirtyChunks::new(chunks, None).unwrap();
+        let original = bulk.words().as_ptr();
+        for start in 0..=chunks {
+            for end in start..=chunks {
+                bulk.copy_from(&seed);
+                scalar.copy_from(&seed);
+                scalar.extend(start..end);
+                for _ in 0..2 {
+                    bulk.insert_range(start..end);
+                    assert_eq!(bulk.words(), scalar.words(), "{start}..{end} of {chunks}");
+                    assert_eq!(bulk.len(), scalar.len(), "{start}..{end} of {chunks}");
+                }
+            }
+        }
+        assert_eq!(bulk.words().as_ptr(), original);
     }
 }
 
@@ -90,7 +100,7 @@ fn funded_bitmap_keeps_original_credit_through_shrink_and_final_borrower() {
     assert_eq!(set.iter().collect::<Vec<_>>(), [0, 64]);
     set.insert_range(0..65);
     assert_eq!(set.len(), 65);
-    assert_eq!(set.words(), &[u64::MAX, 1]);
+    assert_eq!(set.words(), [u64::MAX, 1]);
     set.clear();
     assert_eq!(budget.reserved_bytes(), 16);
     let owner = Arc::new(set);

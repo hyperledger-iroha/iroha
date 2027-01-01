@@ -1,7 +1,7 @@
 //! One decoder for borrowed strings, arena strings, raw token text and key hashes.
 use super::{
-    Arena, Error, KeyRef, Parser, StrRef, TapeWalker, check_json_string_length, exact_string,
-    key_hash::KeyHasher, pos_from_offset, preflight,
+    Arena, Error, HexError, KeyRef, Parser, StrRef, TapeWalker, check_json_string_length,
+    exact_string, hex_digit, hex_error, key_hash::KeyHasher, pos_from_offset, preflight,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -159,19 +159,35 @@ pub(super) struct MeasuredString<'a> {
     length: usize,
 }
 
-impl MeasuredString<'_> {
+/// Charge decoded UTF-8 bytes once, even when the input can be borrowed.
+pub(super) fn admit_string(length: usize) -> Result<(), Error> {
+    check_json_string_length(length)?;
+    crate::core::reserve_decode_allocation(length).map_err(Error::from_decode_resource)
+}
+
+impl<'a> MeasuredString<'a> {
     fn is_plain(&self) -> bool {
         // Every JSON escape, including a surrogate pair, shortens the spelling.
         self.length == self.raw.len()
     }
 
-    fn into_string(self) -> Result<String, Error> {
+    pub(super) fn into_string(self) -> Result<String, Error> {
         let bytes = self.write(exact_string::allocate, |bytes, _, chunk| {
             bytes.extend_from_slice(chunk);
             Ok(())
         })?;
         // SAFETY: the shared parser consumes UTF-8 input and validates every escape.
         Ok(unsafe { String::from_utf8_unchecked(bytes) })
+    }
+
+    /// Plain strings borrow the input and keep the same logical charge as escaped strings.
+    pub(super) fn into_cow(self) -> Result<std::borrow::Cow<'a, str>, Error> {
+        if self.is_plain() {
+            admit_string(self.length)?;
+            Ok(std::borrow::Cow::Borrowed(self.raw))
+        } else {
+            self.into_string().map(std::borrow::Cow::Owned)
+        }
     }
 
     fn into_buffer<B: AsMut<[u8]>, E: From<Error>>(
@@ -211,20 +227,26 @@ impl MeasuredString<'_> {
         mut write: impl FnMut(&mut B, usize, &[u8]) -> Result<(), E>,
     ) -> Result<B, E> {
         let length = self.length;
-        check_json_string_length(length)?;
-        crate::core::reserve_decode_allocation(length).map_err(Error::from_decode_resource)?;
+        admit_string(length)?;
         let mut buffer = allocate(length)?;
         if self.is_plain() {
             write(&mut buffer, 0, self.raw.as_bytes())?;
         } else {
-            let body = Body::content(self.raw, 0);
-            let written =
-                body.try_decode(|offset, chunk| write(&mut buffer, offset, chunk.as_bytes()))?;
-            if written != length {
-                return Err(Error::Message("JSON string preflight length differs".into()).into());
-            }
+            self.visit_escaped(|offset, chunk| write(&mut buffer, offset, chunk))?;
         }
         Ok(buffer)
+    }
+
+    fn visit_escaped<E: From<Error>>(
+        &self,
+        mut visit: impl FnMut(usize, &[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let body = Body::content(self.raw, 0);
+        let written = body.try_decode(|offset, chunk| visit(offset, chunk.as_bytes()))?;
+        if written != self.length {
+            return Err(Error::Message("JSON string preflight length differs".into()).into());
+        }
+        Ok(())
     }
 }
 
@@ -253,6 +275,40 @@ impl<'a> Parser<'a> {
     /// Parse a JSON string with escaping support.
     pub fn parse_string(&mut self) -> Result<String, Error> {
         self.read_string(MeasuredString::into_string)
+    }
+
+    pub(super) fn parse_hex_array<const N: usize>(&mut self) -> Result<[u8; N], Error> {
+        // Charge the decoded text and consume its closing quote before reporting
+        // any hex errors, just as parsing an owned string would.
+        let text = self.read_string(|text| {
+            admit_string(text.length)?;
+            Ok::<_, Error>(text)
+        })?;
+        if text.is_plain() {
+            return super::decode_hex(text.raw);
+        }
+        if text.length != N * 2 {
+            return Err(hex_error::<N>(HexError::Length, text.length));
+        }
+        let mut out = [0; N];
+        text.visit_escaped(|start, chunk| {
+            // An escape can split a digit pair. Keep the high nibble in its
+            // final slot and use decoded byte offsets for diagnostics.
+            for (offset, &byte) in (start..).zip(chunk) {
+                let digit = hex_digit(byte)
+                    .ok_or_else(|| hex_error::<N>(HexError::Digit { byte, offset }, text.length))?;
+                let slot = out
+                    .get_mut(offset / 2)
+                    .ok_or_else(|| Error::Message("JSON string preflight length differs".into()))?;
+                if offset.is_multiple_of(2) {
+                    *slot = digit << 4;
+                } else {
+                    *slot |= digit;
+                }
+            }
+            Ok::<_, Error>(())
+        })?;
+        Ok(out)
     }
 
     /// Decode a string into an exact caller-owned initialized byte destination.
@@ -447,4 +503,42 @@ pub fn unescape_json_string(s: &str) -> Result<String, Error> {
         .map_err(|_| Error::AllocationFailed)?;
     Body::content(s, 0).decode(|chunk| text.push_str(chunk))?;
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_digit_accepts_only_ascii_hexadecimal() {
+        for byte in 0..=u8::MAX {
+            let expected = char::from(byte).to_digit(16).map(|digit| digit as u8);
+            assert_eq!(hex_digit(byte), expected, "byte {byte}");
+        }
+    }
+
+    #[test]
+    fn hex_array_errors_match_an_owned_string_and_consume_the_same_token() {
+        for source in [
+            r#""Z12",0"#,
+            r#""\u005A12",0"#,
+            r#""00Zx",0"#,
+            r#""0\u0030\u005Ax",0"#,
+            r#""0é0",0"#,
+            r#""0\u00E90",0"#,
+            r#""\uD83D\uDE00",0"#,
+            r#""Z0\q",0"#,
+            r#""Z\u0xyz",0"#,
+        ] {
+            let mut reference = Parser::new(source);
+            let expected = reference
+                .parse_string()
+                .and_then(|text| crate::json::decode_hex::<2>(&text))
+                .unwrap_err();
+            let mut parser = Parser::new(source);
+            let actual = parser.parse_hex_array::<2>().unwrap_err();
+            assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{source}");
+            assert_eq!(parser.position(), reference.position(), "{source}");
+        }
+    }
 }

@@ -6,26 +6,11 @@ fn has_exact_permission(
     authority: &AccountId,
     required: &Permission,
 ) -> bool {
-    if state_transaction
-        .world
-        .account_permissions
-        .get(authority)
-        .is_some_and(|permissions| permissions.contains(required))
-    {
-        return true;
-    }
-    state_transaction
-        .world
-        .account_roles
-        .iter()
-        .filter_map(|(role_key, ())| {
-            if &role_key.account == authority {
-                state_transaction.world.roles.get(&role_key.id)
-            } else {
-                None
-            }
-        })
-        .any(|role| role.permissions().any(|permission| permission == required))
+    crate::smartcontracts::isi::helpers::account_holds(
+        &state_transaction.world,
+        authority,
+        |permission| permission == required,
+    )
 }
 pub(super) fn ensure_privacy_governance(
     authority: &AccountId,
@@ -99,6 +84,33 @@ mod governance_authorization_tests {
             Error::InvariantViolation(ref message)
                 if message.as_ref() == "not permitted: CanEnactGovernance"
         ));
+    }
+
+    /// The governance permission counts when the authority's own role carries it, and no other
+    /// account's role does.
+    #[test]
+    fn privacy_governance_accepts_only_the_authority_own_role() {
+        let state = state();
+        let mut block = state.block(header(2));
+        let mut transaction = block.transaction();
+        let role_id: iroha_data_model::role::RoleId = "PRIVACY".parse().expect("role id");
+        transaction.world.roles.insert(
+            role_id.clone(),
+            iroha_data_model::role::Role {
+                id: role_id.clone(),
+                permissions: [Permission::from(CanEnactGovernance)].into(),
+                permission_epochs: std::collections::BTreeMap::new(),
+            },
+        );
+        transaction.world.account_roles.insert(
+            crate::role::RoleIdWithOwner::new(ALICE_ID.clone(), role_id),
+            (),
+        );
+
+        ensure_privacy_governance(&ALICE_ID, &transaction)
+            .expect("the authority's own role carries the governance permission");
+        ensure_privacy_governance(&iroha_test_samples::BOB_ID, &transaction)
+            .expect_err("another account's role must not authorize");
     }
 
     #[test]

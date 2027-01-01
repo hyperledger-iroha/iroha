@@ -193,6 +193,38 @@ fn local_image_drop_zeroizes_the_full_exact_box_before_retention_refund() {
 }
 
 #[test]
+fn image_drop_erases_an_isolated_byte_in_any_block() {
+    let _serial = serial();
+    // One alignment step past a whole number of blocks leaves a short last block.
+    let stack_limit = Memory::MIN_STACK_SIZE + Memory::STACK_ALIGNMENT;
+    let bytes = Memory::image_bytes_for_stack_limit(stack_limit).unwrap();
+    assert_ne!(
+        bytes % super::BLOCK_BYTES,
+        0,
+        "the image ends in a short block"
+    );
+    for index in [
+        0,
+        super::BLOCK_BYTES - 1,
+        super::BLOCK_BYTES,
+        bytes / 2,
+        bytes - 1,
+    ] {
+        let mut memory = Memory::new_with_stack_limit(stack_limit).unwrap();
+        // Bypass the write API: disposal must not depend on leaf tracking.
+        memory.data[index] = 1;
+        let _watch = watch(
+            memory.data.as_ptr(),
+            Layout::array::<u8>(bytes).unwrap(),
+            0,
+            bytes,
+        );
+        drop(memory);
+        assert_erased_and_freed();
+    }
+}
+
+#[test]
 fn funded_image_drop_zeroizes_full_initialized_capacity_before_original_refund() {
     let _serial = serial();
     let budget = budget();

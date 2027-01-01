@@ -116,7 +116,7 @@ def test_create_and_delete_session() -> None:
     session = RecordingSession()
     session.queue(StubResponse(payload=response))
     session.queue(StubResponse(status_code=204))
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     session_info = client.create_connect_session(request)
     deleted = client.delete_connect_session(request["sid"], session_info.token_management)
@@ -138,7 +138,7 @@ def test_rejects_retired_or_unsupported_fields(field: str) -> None:
     request, _ = _session_fixture()
     request[field] = "retired"
     session = RecordingSession()
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     with pytest.raises(ValueError):
         client.create_connect_session(request)
@@ -152,7 +152,7 @@ def test_rejects_request_identity_substitution(field: str) -> None:
     alternate, _ = _session_fixture(network_seed=0xB5, app_seed=0x42, nonce_seed=0x52)
     request[field] = alternate[field]
     session = RecordingSession()
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     with pytest.raises(ValueError):
         client.create_connect_session(request)
@@ -171,7 +171,7 @@ def test_rejects_coherent_response_identity_substitution(
     _, substituted_response = _session_fixture(**alternate)
     session = RecordingSession()
     session.queue(StubResponse(payload=substituted_response))
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     with pytest.raises(ValueError, match="substituted request identity"):
         client.create_connect_session(request)
@@ -182,7 +182,7 @@ def test_rejects_duplicate_uri_identity_parameter() -> None:
     response["app_uri"] = f"{response['app_uri']}&sid={request['sid']}"
     session = RecordingSession()
     session.queue(StubResponse(payload=response))
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     with pytest.raises(ValueError, match="duplicate parameters"):
         client.create_connect_session(request)
@@ -193,7 +193,7 @@ def test_rejects_response_extension_field() -> None:
     response["ttl"] = 30
     session = RecordingSession()
     session.queue(StubResponse(payload=response))
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     with pytest.raises(ValueError, match="inexact field set"):
         client.create_connect_session(request)
@@ -208,7 +208,7 @@ def test_rejects_response_extension_field() -> None:
 )
 def test_delete_rejects_noncanonical_sid_or_token(sid: str, token: str) -> None:
     session = RecordingSession()
-    client = ToriiClient("http://node.test", session=session)
+    client = ToriiClient("https://node.test", session=session)
 
     with pytest.raises(ValueError, match="canonical unpadded base64url"):
         client.delete_connect_session(sid, token)

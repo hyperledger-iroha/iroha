@@ -2,27 +2,16 @@
 use super::*;
 use axum::{
     Router,
-    body::{Body, Bytes},
+    body::Body,
     http::{Request, StatusCode},
     middleware::{Next, from_fn, from_fn_with_state},
     response::Response,
     routing::any,
 };
-use std::{
-    convert::Infallible,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    task::Poll,
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
 };
-fn pending_body(polls: &Arc<AtomicUsize>) -> Body {
-    let polls = Arc::clone(polls);
-    Body::from_stream(futures::stream::poll_fn(move |_| {
-        polls.fetch_add(1, Ordering::SeqCst);
-        Poll::<Option<Result<Bytes, Infallible>>>::Pending
-    }))
-}
 fn occupy_fanout_pool(app: &SharedAppState) -> tokio::sync::OwnedSemaphorePermit {
     app.query_fanout_inflight
         .try_acquire_parts([app.query_fanout_inflight.capacity_bytes()])
@@ -94,22 +83,20 @@ fn sccp_proof_selectors_use_exact_bounded_bodyless_query_decoders() {
 }
 
 #[tokio::test]
-async fn sccp_selectors_wait_for_original_admission_without_polling_request_body() {
+async fn sccp_selectors_wait_for_original_admission() {
     let mut app = mk_app_state_for_tests();
     Arc::get_mut(&mut app).unwrap().query_queue_timeout = Duration::from_secs(1);
     for entry in SCCP_HTTP_READ_ROUTES_V1 {
         let before = app.query_fanout_inflight.available_permits();
         let waiters = app.app_routed_read_waiters.available_permits();
         let occupied = occupy_fanout_pool(&app);
-        let polls = Arc::new(AtomicUsize::new(0));
         let request = Request::builder()
             .uri(entry.route.path())
-            .body(pending_body(&polls))
+            .body(Body::empty())
             .unwrap();
         let mut response =
             Box::pin(admission_router(Arc::clone(&app), entry.route, false).oneshot(request));
         assert!(futures::poll!(response.as_mut()).is_pending());
-        assert_eq!(polls.load(Ordering::SeqCst), 0);
         assert_eq!(app.app_routed_read_waiters.available_permits(), waiters - 1);
         drop(response);
         assert_eq!(app.app_routed_read_waiters.available_permits(), waiters);

@@ -29,18 +29,20 @@ use iroha_sccp::{
     v1::evm_abi::TransferToTairaLogV1,
 };
 
-const NETWORK: SccpNetworkV1 = SccpNetworkV1::EthereumMainnet;
+pub(crate) const NETWORK: SccpNetworkV1 = SccpNetworkV1::EthereumMainnet;
 const PERIOD: u64 = 1_868;
 
-struct Fixture {
-    chain: CertifiedTestChain,
-    key: KeyPair,
-    advance: AdvanceSccpLightClientV1,
-    submit: SubmitSccpInboundMessageV1,
-    now: u64,
+/// A chain with an installed Ethereum light client, one genuine advance of it and a claim whose
+/// proof needs that advance.
+pub(crate) struct Fixture {
+    pub(crate) chain: CertifiedTestChain,
+    pub(crate) key: KeyPair,
+    pub(crate) advance: AdvanceSccpLightClientV1,
+    pub(crate) submit: SubmitSccpInboundMessageV1,
+    pub(crate) now: u64,
 }
 
-fn fixture() -> Fixture {
+pub(crate) fn fixture() -> Fixture {
     let source = SyntheticBeaconChainV1::mainnet();
     let slot = (PERIOD + 1) * 8_192;
     let now = source.slot_unix_ms(slot + 300);

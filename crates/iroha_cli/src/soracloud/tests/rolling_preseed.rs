@@ -209,6 +209,7 @@ fn exercise_online_host(
 
 #[test]
 fn rolling_preseed_requires_matching_signatures_and_exact_release_before_deploy() {
+    let token = token_file("token");
     let (dir, _) = service_fixture("rolling_preseed", InitTemplate::HttpService);
     let dir = dir.canonicalize().unwrap();
     let bundle_file = prepare_http_service_bundle(&dir, "deploy");
@@ -379,8 +380,7 @@ fn rolling_preseed_requires_matching_signatures_and_exact_release_before_deploy(
         receipt_out: Some(release.clone()),
         inrou_host_receipts: mixed,
         torii_url: Some(server.base_url.clone()),
-        api_token: Some("token".to_owned()),
-        api_token_file: None,
+        api_token_file: Some(token.path.clone()),
         timeout_secs: 5,
     }
     .run(MutationMode::Deploy, &authority, &publisher)

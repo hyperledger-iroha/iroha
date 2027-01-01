@@ -12345,6 +12345,54 @@
           }
         ]
       },
+      "ExplorerAccountQrSnapshot": {
+        "additionalProperties": false,
+        "properties": {
+          "canonical_id": {
+            "description": "Canonical I105 account ID from the request path.",
+            "type": "string"
+          },
+          "error_correction": {
+            "const": "M",
+            "type": "string"
+          },
+          "literal": {
+            "description": "Exact UTF-8 text encoded in the QR symbol. Equal to canonical_id.",
+            "type": "string"
+          },
+          "modules": {
+            "const": 192,
+            "description": "Display width and height in pixels, including the quiet zone.",
+            "type": "integer"
+          },
+          "network_prefix": {
+            "description": "Chain discriminant encoded by the I105 prefix.",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "qr_version": {
+            "description": "QR version selected for the UTF-8 payload.",
+            "maximum": 10,
+            "minimum": 5,
+            "type": "integer"
+          },
+          "svg": {
+            "description": "SVG image of the QR symbol.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "canonical_id",
+          "error_correction",
+          "literal",
+          "modules",
+          "network_prefix",
+          "qr_version",
+          "svg"
+        ],
+        "type": "object"
+      },
       "ExplorerAccountsPage": {
         "additionalProperties": false,
         "properties": {
@@ -73849,7 +73897,7 @@
     },
     "/v1/bonds": {
       "get": {
-        "description": "List registered native bond records with the collection query language: `filter`, `sort`, `select`, `limit`, `cursor` and `include_total`. Each item is the complete `BondRecord` (terms, effective schedule, lifecycle and per-cash-flow totals); holder entitlements are paged by `/v1/bonds/{bond_id}/entitlements`. Rows follow `sort`, then bond identifier order. See specs/finance/bond_ops.md and specs/torii/collection_queries.md.",
+        "description": "List registered native bond records with the collection query language: `filter`, `sort`, `select`, `limit`, `cursor` and `include_total`. Each item is the complete `BondRecord` (terms, effective schedule, lifecycle and per-cash-flow totals); holder entitlements are paged by `/v1/bonds/{bond_id}/entitlements`. Rows follow `sort`, then bond identifier order. See specs/finance/bond_ops.md and specs/torii/collection_queries.md. Without a request signature only bonds whose asset definition belongs to a public data space are listed; the signature of an account with a read grant adds the data spaces it may read.",
         "parameters": [
           {
             "description": "Text filter, e.g. `owned_by = \"sorau…\" and quantity >= 10.5`.",
@@ -73918,13 +73966,30 @@
                 }
               }
             },
-            "description": "Successful response"
+            "description": "Successful response",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [
           {},
           {
-            "IrohaApiToken": []
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalPublicKey": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
           }
         ],
         "summary": "List native bonds.",
@@ -73932,8 +73997,8 @@
           "Settlement"
         ],
         "x-iroha-route-auth": {
-          "admission": "public",
-          "authentication": "torii_default",
+          "admission": "dataspace_visible",
+          "authentication": "optional_canonical_account_signature",
           "schemaVersion": 1,
           "stableRouteId": "application.bonds_get"
         },
@@ -73942,7 +74007,7 @@
     },
     "/v1/bonds/{bond_id}": {
       "get": {
-        "description": "Fetch the authoritative native bond record of one bond asset definition (terms, effective schedule, lifecycle and per-cash-flow totals) as Norito JSON. See specs/finance/bond_ops.md.",
+        "description": "Fetch the authoritative native bond record of one bond asset definition (terms, effective schedule, lifecycle and per-cash-flow totals) as Norito JSON. See specs/finance/bond_ops.md. Without a request signature only bonds whose asset definition belongs to a public data space are visible; the signature of an account with a read grant adds the data spaces it may read. A bond that is not visible answers as one that does not exist.",
         "parameters": [
           {
             "description": "Canonical address literal of the bond asset definition.",
@@ -73963,16 +74028,33 @@
                 }
               }
             },
-            "description": "Successful response"
+            "description": "Successful response",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
           },
           "404": {
-            "description": "The asset definition has no registered bond record."
+            "description": "The asset definition has no registered bond record that this caller may read."
           }
         },
         "security": [
           {},
           {
-            "IrohaApiToken": []
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalPublicKey": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
           }
         ],
         "summary": "Fetch a native bond.",
@@ -73980,8 +74062,8 @@
           "Settlement"
         ],
         "x-iroha-route-auth": {
-          "admission": "public",
-          "authentication": "torii_default",
+          "admission": "dataspace_visible",
+          "authentication": "optional_canonical_account_signature",
           "schemaVersion": 1,
           "stableRouteId": "application.bonds_by_bond_id_get"
         },
@@ -73990,7 +74072,7 @@
     },
     "/v1/bonds/{bond_id}/entitlements": {
       "get": {
-        "description": "Page the record-date entitlements of one bond with the collection query language, in cash-flow then holder order. Each row is one holder's entitlement to one cash flow: units of record, the rounded payment and whether it was claimed. Filter on `index` or `holder` to read one cash flow or one holder. See specs/finance/bond_ops.md and specs/torii/collection_queries.md.",
+        "description": "Page the record-date entitlements of one bond with the collection query language, in cash-flow then holder order. Each row is one holder's entitlement to one cash flow: units of record, the rounded payment and whether it was claimed. Filter on `index` or `holder` to read one cash flow or one holder. See specs/finance/bond_ops.md and specs/torii/collection_queries.md. Without a request signature only bonds and holder accounts of public data spaces are visible; the signature of an account with a read grant adds the data spaces it may read. Rows of holders that are not visible are left out, and a bond that is not visible answers as one that does not exist.",
         "parameters": [
           {
             "description": "Canonical address literal of the bond asset definition.",
@@ -74068,16 +74150,33 @@
                 }
               }
             },
-            "description": "Successful response"
+            "description": "Successful response",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
           },
           "404": {
-            "description": "The asset definition has no registered bond record."
+            "description": "The asset definition has no registered bond record that this caller may read."
           }
         },
         "security": [
           {},
           {
-            "IrohaApiToken": []
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalPublicKey": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
           }
         ],
         "summary": "List a bond's record-date entitlements.",
@@ -74085,8 +74184,8 @@
           "Settlement"
         ],
         "x-iroha-route-auth": {
-          "admission": "public",
-          "authentication": "torii_default",
+          "admission": "dataspace_visible",
+          "authentication": "optional_canonical_account_signature",
           "schemaVersion": 1,
           "stableRouteId": "application.bonds_by_bond_id_entitlements_get"
         },
@@ -75059,7 +75158,7 @@
     },
     "/v1/confidential/assets/{definition_id}/transitions": {
       "get": {
-        "description": "Fetch confidential asset transition history for an asset definition.",
+        "description": "Fetch confidential asset transition history for an asset definition. Without a request signature only asset definitions of public data spaces are visible; the signature of an account with a read grant adds the data spaces it may read. A definition that is not visible answers as one that does not exist.",
         "parameters": [
           {
             "description": "Asset selector (unprefixed Base58 id or alias).",
@@ -75080,13 +75179,33 @@
                 }
               }
             },
-            "description": "Successful response"
+            "description": "Successful response",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such asset definition that this caller may read."
           }
         },
         "security": [
           {},
           {
-            "IrohaApiToken": []
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalPublicKey": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
           }
         ],
         "summary": "Fetch confidential asset transitions.",
@@ -75094,8 +75213,8 @@
           "Assets"
         ],
         "x-iroha-route-auth": {
-          "admission": "public",
-          "authentication": "torii_default",
+          "admission": "dataspace_visible",
+          "authentication": "optional_canonical_account_signature",
           "schemaVersion": 1,
           "stableRouteId": "application.confidential_assets_by_definition_id_transitions_get"
         },
@@ -83008,10 +83127,10 @@
     },
     "/v1/explorer/accounts/{account_id}/qr": {
       "get": {
-        "description": "Return a QR code for the account identifier.",
+        "description": "Return the exact I105 account ID and its QR symbol as SVG.",
         "parameters": [
           {
-            "description": "Canonical I105 account identifier or on-chain alias `name@domain.dataspace` / `name@dataspace`.",
+            "description": "Canonical I105 account ID for this network. Resolve any alias before making the request.",
             "in": "path",
             "name": "account_id",
             "required": true,
@@ -83023,14 +83142,13 @@
         "responses": {
           "200": {
             "content": {
-              "application/octet-stream": {
+              "application/json": {
                 "schema": {
-                  "format": "binary",
-                  "type": "string"
+                  "$ref": "#/components/schemas/ExplorerAccountQrSnapshot"
                 }
               }
             },
-            "description": "QR code payload.",
+            "description": "Account ID, chain discriminant and QR rendering.",
             "headers": {
               "Cache-Control": {
                 "description": "Authenticated responses which must never be retained.",
@@ -108379,10 +108497,10 @@
     },
     "/v1/nft-offers": {
       "get": {
-        "description": "Current native State projection. This response alone is not authenticated ledger finality or production cryptographic qualification.",
+        "description": "Current native State projection. This response alone is not authenticated ledger finality or production cryptographic qualification. Without a request signature only offers of NFTs in public data spaces are listed; the signature of an account with a read grant adds the data spaces it may read.",
         "parameters": [
           {
-            "description": "Exclusive offer hash. Scan at most 128 state keys and return at most 32 matching open offers.",
+            "description": "Exclusive offer hash. Pass at most 128 visible offers and return at most 32 matching open offers.",
             "in": "query",
             "name": "cursor",
             "required": false,
@@ -108410,7 +108528,17 @@
                 }
               }
             },
-            "description": "Current native projection."
+            "description": "Current native projection.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "description": "Invalid native selector or query."
@@ -108419,7 +108547,14 @@
         "security": [
           {},
           {
-            "IrohaApiToken": []
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalPublicKey": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
           }
         ],
         "summary": "List open native NFT offers.",
@@ -108427,8 +108562,8 @@
           "Applications"
         ],
         "x-iroha-route-auth": {
-          "admission": "public",
-          "authentication": "torii_default",
+          "admission": "dataspace_visible",
+          "authentication": "optional_canonical_account_signature",
           "schemaVersion": 1,
           "stableRouteId": "nft.offers.list"
         },
@@ -108472,7 +108607,7 @@
     },
     "/v1/nft-offers/{offer_id}": {
       "get": {
-        "description": "Current native State projection. This response alone is not authenticated ledger finality or production cryptographic qualification.",
+        "description": "Current native State projection. This response alone is not authenticated ledger finality or production cryptographic qualification. Without a request signature only offers of NFTs in public data spaces are visible; the signature of an account with a read grant adds the data spaces it may read. An offer that is not visible answers as one that does not exist.",
         "parameters": [
           {
             "in": "path",
@@ -108492,7 +108627,17 @@
                 }
               }
             },
-            "description": "Current native projection."
+            "description": "Current native projection.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "description": "Invalid native selector or query."
@@ -108504,7 +108649,14 @@
         "security": [
           {},
           {
-            "IrohaApiToken": []
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalPublicKey": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
           }
         ],
         "summary": "Read one native NFT offer.",
@@ -108512,8 +108664,8 @@
           "Applications"
         ],
         "x-iroha-route-auth": {
-          "admission": "public",
-          "authentication": "torii_default",
+          "admission": "dataspace_visible",
+          "authentication": "optional_canonical_account_signature",
           "schemaVersion": 1,
           "stableRouteId": "nft.offers.get"
         },
@@ -112642,7 +112794,7 @@
     },
     "/v1/repo/agreements": {
       "get": {
-        "description": "List repo agreements with the collection query language: `filter`, `sort`, `select`, `limit`, `cursor` and `include_total`. Rows follow `sort`, then the collection's identity order. Unknown parameters and fields are rejected. See specs/torii/collection_queries.md.",
+        "description": "List repo agreements with the collection query language: `filter`, `sort`, `select`, `limit`, `cursor` and `include_total`. Rows follow `sort`, then the collection's identity order. Unknown parameters and fields are rejected. See specs/torii/collection_queries.md. Without a request signature only agreements whose two asset legs belong to public data spaces are listed; the signature of an account with a read grant adds the data spaces it may read.",
         "parameters": [
           {
             "description": "Text filter, e.g. `owned_by = \"sorau…\" and quantity >= 10.5`.",
@@ -112711,13 +112863,30 @@
                 }
               }
             },
-            "description": "Successful response"
+            "description": "Successful response",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [
           {},
           {
-            "IrohaApiToken": []
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalPublicKey": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
           }
         ],
         "summary": "List repo agreements and settled tombstones",
@@ -112725,8 +112894,8 @@
           "Settlement"
         ],
         "x-iroha-route-auth": {
-          "admission": "public",
-          "authentication": "torii_default",
+          "admission": "dataspace_visible",
+          "authentication": "optional_canonical_account_signature",
           "schemaVersion": 1,
           "stableRouteId": "application.repo_agreements_get"
         },
@@ -112735,7 +112904,7 @@
     },
     "/v1/repo/agreements/query": {
       "post": {
-        "description": "Query repo agreements: the `GET` controls as a JSON body, plus `aggregate`. Rows follow `sort`, then the collection's identity order. See specs/torii/collection_queries.md.",
+        "description": "Query repo agreements: the `GET` controls as a JSON body, plus `aggregate`. Rows follow `sort`, then the collection's identity order. See specs/torii/collection_queries.md. Only agreements whose two asset legs belong to data spaces the signing account may read are returned.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -144591,7 +144760,7 @@
     },
     "/v1/subscriptions": {
       "get": {
-        "description": "Subscriptions with flat state fields and optional invoice and plan. Accepts filter, sort, select, limit, cursor and include_total. Returns {items,next_cursor,total?}; pass next_cursor as cursor until null.",
+        "description": "Subscriptions with flat state fields and optional invoice and plan. Accepts filter, sort, select, limit, cursor and include_total. Returns {items,next_cursor,total?}; pass next_cursor as cursor until null. Without a request signature only rows of public data spaces are visible; the signature of an account with a read grant adds the data spaces it may read. A subscription whose plan definition is not visible has a null plan.",
         "parameters": [
           {
             "description": "Text filter, e.g. `owned_by = \"sorau…\" and quantity >= 10.5`.",
@@ -144676,7 +144845,14 @@
         "security": [
           {},
           {
-            "IrohaApiToken": []
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalPublicKey": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
           }
         ],
         "summary": "List subscriptions.",
@@ -144684,8 +144860,8 @@
           "Subscriptions"
         ],
         "x-iroha-route-auth": {
-          "admission": "public",
-          "authentication": "torii_default",
+          "admission": "dataspace_visible",
+          "authentication": "optional_canonical_account_signature",
           "schemaVersion": 1,
           "stableRouteId": "application.subscriptions_get"
         },
@@ -144851,7 +145027,7 @@
     },
     "/v1/subscriptions/plans": {
       "get": {
-        "description": "Subscription plans. Accepts filter, sort, select, limit, cursor and include_total. Returns {items,next_cursor,total?}; pass next_cursor as cursor until null.",
+        "description": "Subscription plans. Accepts filter, sort, select, limit, cursor and include_total. Returns {items,next_cursor,total?}; pass next_cursor as cursor until null. Without a request signature only rows of public data spaces are visible; the signature of an account with a read grant adds the data spaces it may read.",
         "parameters": [
           {
             "description": "Text filter, e.g. `owned_by = \"sorau…\" and quantity >= 10.5`.",
@@ -144936,7 +145112,14 @@
         "security": [
           {},
           {
-            "IrohaApiToken": []
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalPublicKey": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
           }
         ],
         "summary": "List subscription plans.",
@@ -144944,8 +145127,8 @@
           "Subscriptions"
         ],
         "x-iroha-route-auth": {
-          "admission": "public",
-          "authentication": "torii_default",
+          "admission": "dataspace_visible",
+          "authentication": "optional_canonical_account_signature",
           "schemaVersion": 1,
           "stableRouteId": "application.subscriptions_plans_get"
         },
@@ -145111,7 +145294,7 @@
     },
     "/v1/subscriptions/plans/query": {
       "post": {
-        "description": "Subscription plans. Accepts the common CollectionQuery JSON body, including aggregate.",
+        "description": "Subscription plans. Accepts the common CollectionQuery JSON body, including aggregate. Without a request signature only rows of public data spaces are visible; the signature of an account with a read grant adds the data spaces it may read.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -145147,7 +145330,14 @@
         "security": [
           {},
           {
-            "IrohaApiToken": []
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalPublicKey": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
           }
         ],
         "summary": "Query SubscriptionPlan.",
@@ -145155,8 +145345,8 @@
           "Subscriptions"
         ],
         "x-iroha-route-auth": {
-          "admission": "public",
-          "authentication": "torii_default",
+          "admission": "dataspace_visible",
+          "authentication": "optional_canonical_account_signature",
           "schemaVersion": 1,
           "stableRouteId": "application.subscriptions_plans_query_post"
         },
@@ -145165,7 +145355,7 @@
     },
     "/v1/subscriptions/query": {
       "post": {
-        "description": "Subscriptions with flat state fields and optional invoice and plan. Accepts the common CollectionQuery JSON body, including aggregate.",
+        "description": "Subscriptions with flat state fields and optional invoice and plan. Accepts the common CollectionQuery JSON body, including aggregate. Without a request signature only rows of public data spaces are visible; the signature of an account with a read grant adds the data spaces it may read. A subscription whose plan definition is not visible has a null plan.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -145201,7 +145391,14 @@
         "security": [
           {},
           {
-            "IrohaApiToken": []
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalPublicKey": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
           }
         ],
         "summary": "Query Subscription.",
@@ -145209,8 +145406,8 @@
           "Subscriptions"
         ],
         "x-iroha-route-auth": {
-          "admission": "public",
-          "authentication": "torii_default",
+          "admission": "dataspace_visible",
+          "authentication": "optional_canonical_account_signature",
           "schemaVersion": 1,
           "stableRouteId": "application.subscriptions_query_post"
         },
@@ -145219,7 +145416,7 @@
     },
     "/v1/subscriptions/{subscription_id}": {
       "get": {
-        "description": "Fetch a subscription by NFT id.",
+        "description": "Fetch a subscription by NFT id. Without a request signature only subscriptions of public data spaces are visible; the signature of an account with a read grant adds the data spaces it may read. A subscription that is not visible answers as one that does not exist, and a plan whose definition is not visible is null.",
         "parameters": [
           {
             "description": "Subscription NFT identifier.",
@@ -145240,13 +145437,33 @@
                 }
               }
             },
-            "description": "Successful response"
+            "description": "Successful response",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such subscription that this caller may read."
           }
         },
         "security": [
           {},
           {
-            "IrohaApiToken": []
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalPublicKey": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
           }
         ],
         "summary": "Fetch a subscription.",
@@ -145254,8 +145471,8 @@
           "Subscriptions"
         ],
         "x-iroha-route-auth": {
-          "admission": "public",
-          "authentication": "torii_default",
+          "admission": "dataspace_visible",
+          "authentication": "optional_canonical_account_signature",
           "schemaVersion": 1,
           "stableRouteId": "application.subscriptions_by_subscription_id_get"
         },

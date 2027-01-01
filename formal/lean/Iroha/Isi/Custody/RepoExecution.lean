@@ -102,7 +102,9 @@ isi "iroha.repo" / "Initiate" where
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::impl PreparedNumericAssetMovementBatch",
     "crates/iroha_core/src/state.rs::pub(crate) fn insert_repo_agreement_entry(",
     "crates/iroha_core/src/smartcontracts/isi/settlement.rs::pub(super) fn ensure_bilateral_counterparty_consent(",
-    "crates/iroha_core/src/smartcontracts/isi/settlement.rs::fn settlement_consent_sources("]
+    "crates/iroha_core/src/smartcontracts/isi/settlement.rs::fn settlement_consent_sources(",
+    "crates/iroha_core/src/state.rs::fn account_roles_iter<'slf>(",
+    "crates/iroha_core/src/state/range_bounds.rs::impl<'role> RoleIdByAccountBounds<'role> {"]
   model := Opening.exec
   characterization := [Opening.exec_ok]
   effects := [Opening.exec_within]

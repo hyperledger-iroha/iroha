@@ -1025,7 +1025,7 @@ public enum CanonicalNorito {
                 trimmed,
                 expectedPrefix: chainDiscriminant
             )
-            let canonical = try address.toI105(
+            let canonical = address.toI105(
                 networkPrefix: chainDiscriminant
             )
             guard canonical.utf8.elementsEqual(trimmed.utf8) else {

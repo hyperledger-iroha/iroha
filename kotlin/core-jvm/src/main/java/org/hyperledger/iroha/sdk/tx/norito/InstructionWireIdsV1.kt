@@ -72,6 +72,7 @@ internal object InstructionWireIdsV1 {
         "iroha.game_partition.reserve_import.v1",
         "iroha.game_partition.seed.v1",
         "iroha.governance.citizen_referendum.create.v1",
+        "iroha.governance.economics.execute.v1",
         "iroha.governance.parliament.anonymous.attempt.create.v1",
         "iroha.governance.parliament.anonymous.runtime_upgrade.create.v1",
         "iroha.governance.parliament.anonymous.transition.submit.v1",

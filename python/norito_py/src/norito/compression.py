@@ -12,6 +12,8 @@ from .errors import DecodeError, LengthMismatchError, UnsupportedCompressionErro
 _COMPRESSION_ZSTD: Final[int] = 1
 _ZSTD_MIN_LEVEL: Final[int] = 1
 _ZSTD_MAX_LEVEL: Final[int] = 22
+# Largest decompressed payload, the default archive limit of the Rust decoder.
+_MAX_DECOMPRESSED_BYTES: Final[int] = 64 * 1024 * 1024
 
 _LEVEL_PROFILES: Final[
     dict[str, Tuple[Tuple[int, Optional[int], int], ...]]
@@ -127,16 +129,26 @@ def decompress_zstd(data: bytes, *, target_size: Optional[int] = None) -> bytes:
 
     Args:
         data: The compressed payload.
-        target_size: Optional hint for the expected uncompressed size. When
-            provided, the output is capped to this many bytes.
+        target_size: Expected uncompressed size. A frame of any other size is
+            refused.
+
+    Output above 64 MiB is refused before it is allocated: ``zstandard`` would
+    reserve whatever size the frame itself declares.
     """
 
     if _zstd is None:
         raise UnsupportedCompressionError(_COMPRESSION_ZSTD)
+    limit = _MAX_DECOMPRESSED_BYTES if target_size is None else target_size
+    if limit > _MAX_DECOMPRESSED_BYTES:
+        raise LengthMismatchError(_MAX_DECOMPRESSED_BYTES, limit)
     decompressor = _zstd.ZstdDecompressor()
     try:
+        # -1 means that the frame does not declare its size; `limit` then bounds it.
+        declared = _zstd.frame_content_size(data)
+        if declared > limit:
+            raise LengthMismatchError(limit, declared)
         payload = decompressor.decompress(
-            data, max_output_size=target_size or 0, allow_extra_data=False
+            data, max_output_size=limit, allow_extra_data=False
         )
     except _zstd.ZstdError as exc:
         raise DecodeError("invalid Zstandard payload", cause=exc) from exc

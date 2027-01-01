@@ -185,6 +185,8 @@ named_route_policy_test!(
                 application_api::ASSETS_DEFINITIONS_QUERY_POST,
                 application_api::NFTS_QUERY_POST,
                 application_api::RWAS_QUERY_POST,
+                application_api::SUBSCRIPTIONS_PLANS_QUERY_POST,
+                application_api::SUBSCRIPTIONS_QUERY_POST,
                 application_api::ACCOUNTS_BY_ACCOUNT_ID_TRANSACTIONS_QUERY_POST,
                 application_api::ACCOUNTS_BY_ACCOUNT_ID_ASSETS_QUERY_POST,
                 telemetry::ASSET_HOLDERS_QUERY,

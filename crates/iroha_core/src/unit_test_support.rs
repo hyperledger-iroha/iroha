@@ -298,10 +298,11 @@ pub(crate) fn prove_axt_bound_batch_with_tree_bytes(
     binding: &iroha_data_model::nexus::AxtFastpqBinding,
     tree_bytes: usize,
 ) -> Vec<u8> {
-    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    // The limit covers only producers that do not take turns here.
-    axt_fixture_proof_in_turn(
-        &TURN,
+    // The prover has one process-wide permit. A later libtest worker must not
+    // repeatedly beat an older fixture to that permit between busy retries.
+    static FIXTURES: parking_lot::FairMutex<()> = parking_lot::FairMutex::new(());
+    try_axt_fixture_proof(
+        &FIXTURES,
         tree_bytes,
         std::time::Duration::from_hours(2),
         |budget, reservation| {
@@ -311,28 +312,8 @@ pub(crate) fn prove_axt_bound_batch_with_tree_bytes(
     .expect("produce and self-verify the canonical masked AXT artifact")
 }
 
-/// Queue one fixture behind the others of this process, then produce it.
-///
-/// A full libtest run queues many multi-minute debug proofs on one process-wide
-/// permit, and the length of that queue depends on the host. Waiting for a turn
-/// is therefore unlimited: every fixture ahead of this one is making progress.
-fn axt_fixture_proof_in_turn(
-    turn: &std::sync::Mutex<()>,
-    tree_bytes: usize,
-    wait_limit: std::time::Duration,
-    produce: impl FnMut(
-        &iroha_allocation::AllocationBudget,
-        &mut iroha_allocation::AllocationReservation,
-    ) -> fastpq_prover::Result<Vec<u8>>,
-) -> fastpq_prover::Result<Vec<u8>> {
-    // The lock protects no state, so a fixture that panicked leaves it usable.
-    let _turn = turn
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    try_axt_fixture_proof(tree_bytes, wait_limit, produce)
-}
-
 fn try_axt_fixture_proof(
+    fixtures: &parking_lot::FairMutex<()>,
     tree_bytes: usize,
     wait_limit: std::time::Duration,
     mut produce: impl FnMut(
@@ -342,6 +323,9 @@ fn try_axt_fixture_proof(
 ) -> fastpq_prover::Result<Vec<u8>> {
     use std::time::{Duration, Instant};
 
+    // Wait in arrival order before starting the busy clock or reserving a
+    // tree. Keep the turn across retries if a non-fixture producer is active.
+    let _turn = fixtures.lock();
     let budget = iroha_allocation::AllocationBudget::new(tree_bytes);
     let start = Instant::now();
     let mut delay = Duration::from_millis(10);
@@ -378,9 +362,14 @@ mod tests {
         use fastpq_prover::Error;
         use std::time::Duration;
 
+        let fixtures = parking_lot::FairMutex::new(());
         let mut calls = 0;
-        let result =
-            super::try_axt_fixture_proof(64, Duration::from_secs(60), |budget, reservation| {
+        let result = super::try_axt_fixture_proof(
+            &fixtures,
+            64,
+            Duration::from_secs(60),
+            |budget, reservation| {
+                assert!(fixtures.try_lock().is_none());
                 calls += 1;
                 assert_eq!(budget.reserved_bytes(), 64);
                 assert_eq!(reservation.remaining_bytes(), 64);
@@ -391,31 +380,31 @@ mod tests {
                     2 => Err(Error::AllocationForeignPool),
                     _ => panic!("a non-busy failure must not be retried"),
                 }
-            });
+            },
+        );
         assert!(matches!(result, Err(Error::AllocationForeignPool)));
         assert_eq!(calls, 2);
-        let result = super::try_axt_fixture_proof(64, Duration::ZERO, |_, _| {
+        assert!(fixtures.try_lock().is_some());
+        let result = super::try_axt_fixture_proof(&fixtures, 64, Duration::ZERO, |_, _| {
             calls += 1;
             Err(Error::ProducerBusy)
         });
         assert!(matches!(result, Err(Error::ProducerBusy)));
         assert_eq!(calls, 3);
+        assert!(fixtures.try_lock().is_some());
     }
 
     #[test]
     fn axt_fixtures_produce_one_at_a_time_and_survive_a_failed_turn() {
         use fastpq_prover::Error;
         use std::{
-            sync::{
-                Mutex,
-                atomic::{AtomicBool, Ordering},
-            },
+            sync::atomic::{AtomicBool, Ordering},
             time::Duration,
         };
 
-        let turn = Mutex::new(());
+        let turn = parking_lot::FairMutex::new(());
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            super::axt_fixture_proof_in_turn(&turn, 64, Duration::ZERO, |_, _| {
+            super::try_axt_fixture_proof(&turn, 64, Duration::ZERO, |_, _| {
                 panic!("a fixture fails in its turn")
             })
         }));
@@ -429,8 +418,8 @@ mod tests {
                 .map(|id| {
                     let (turn, permit) = (&turn, &permit);
                     scope.spawn(move || {
-                        super::axt_fixture_proof_in_turn(turn, 64, Duration::ZERO, |_, _| {
-                            assert!(turn.try_lock().is_err(), "the turn is held");
+                        super::try_axt_fixture_proof(turn, 64, Duration::ZERO, |_, _| {
+                            assert!(turn.try_lock().is_none(), "the turn is held");
                             if permit.swap(true, Ordering::SeqCst) {
                                 return Err(Error::ProducerBusy);
                             }

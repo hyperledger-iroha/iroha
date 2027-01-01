@@ -3,7 +3,8 @@
 use super::{canonical, pairing::StackPairing};
 use crate::{Algorithm, Error};
 use blstrs::{G1Affine, G1Projective, G2Affine, G2Projective};
-use group::{Curve as _, prime::PrimeCurveAffine as _};
+use group::{Curve as _, Group as _, prime::PrimeCurveAffine as _};
+use std::collections::BTreeSet;
 
 /// The two existing Iroha BLS public-key/signature orientations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +74,16 @@ pub(super) enum Signature {
     Small(G1Affine),
 }
 
+impl Signature {
+    /// The canonical compressed encoding.
+    pub(super) fn to_bytes(&self) -> Vec<u8> {
+        match self {
+            Self::Normal(point) => point.to_compressed().to_vec(),
+            Self::Small(point) => point.to_compressed().to_vec(),
+        }
+    }
+}
+
 // w3f-bls 0.1.9 prefixes the Basic ciphersuite and MESSAGE_CONTEXT to the
 // message, then hashes with the single-byte DST [1]. These are augmentation
 // INPUT, not IETF/Ethereum ciphersuite DSTs.
@@ -94,34 +105,102 @@ fn g2(bytes: &[u8]) -> Option<G2Affine> {
     (!bool::from(point.is_identity()) && point.to_compressed() == *encoded).then_some(point)
 }
 
-/// Parse with the original canonical decoder and convert only checked bytes.
-pub(super) fn public_key(orientation: Orientation, bytes: &[u8]) -> Result<PublicKey, Rejection> {
-    match orientation {
-        Orientation::Normal => {
-            let (_, encoding) = canonical::public_key::<w3f_bls::ZBLS>(bytes)?;
-            g1(encoding.as_slice()).map(PublicKey::Normal)
+/// Decode a canonical nonidentity public key once.
+///
+/// The fixed core and the typed decoder accept the same bytes: the canonical compressed
+/// encoding of a nonidentity point of the prime-order subgroup. Acceptance therefore needs
+/// the fixed core alone. A refused input runs the typed decoder only to name the reason;
+/// whatever that decoder answers, the input stays refused. The reason still has to be exact:
+/// a refused consensus-key registration records its text in the block.
+pub(super) fn public_key(
+    orientation: Orientation,
+    bytes: &[u8],
+) -> Result<PublicKey, canonical::Failure> {
+    let point = match orientation {
+        Orientation::Normal => g1(bytes).map(PublicKey::Normal),
+        Orientation::Small => g2(bytes).map(PublicKey::Small),
+    };
+    point.ok_or_else(|| {
+        match orientation {
+            Orientation::Normal => canonical::public_key::<w3f_bls::ZBLS>(bytes).err(),
+            Orientation::Small => canonical::public_key::<w3f_bls::TinyBLS381>(bytes).err(),
         }
-        Orientation::Small => {
-            let (_, encoding) = canonical::public_key::<w3f_bls::TinyBLS381>(bytes)?;
-            g2(encoding.as_slice()).map(PublicKey::Small)
-        }
-    }
-    .ok_or_else(|| canonical::Failure::PublicKeyInvalid.into())
+        .unwrap_or(canonical::Failure::PublicKeyInvalid)
+    })
 }
 
-/// Parse the signature before a positive-verdict cache can be consulted.
-pub(super) fn signature(orientation: Orientation, bytes: &[u8]) -> Result<Signature, Rejection> {
-    match orientation {
-        Orientation::Normal => {
-            let (_, encoding) = canonical::signature::<w3f_bls::ZBLS>(bytes)?;
-            g2(encoding.as_slice()).map(Signature::Normal)
+/// Decode a canonical nonidentity signature once, before any positive-verdict cache is read.
+///
+/// Acceptance and refusal follow the same rule as [`public_key`].
+pub(super) fn signature(
+    orientation: Orientation,
+    bytes: &[u8],
+) -> Result<Signature, canonical::Failure> {
+    let point = match orientation {
+        Orientation::Normal => g2(bytes).map(Signature::Normal),
+        Orientation::Small => g1(bytes).map(Signature::Small),
+    };
+    point.ok_or_else(|| {
+        match orientation {
+            Orientation::Normal => canonical::signature::<w3f_bls::ZBLS>(bytes).err(),
+            Orientation::Small => canonical::signature::<w3f_bls::TinyBLS381>(bytes).err(),
         }
-        Orientation::Small => {
-            let (_, encoding) = canonical::signature::<w3f_bls::TinyBLS381>(bytes)?;
-            g1(encoding.as_slice()).map(Signature::Small)
+        .unwrap_or(canonical::Failure::SignatureInvalid)
+    })
+}
+
+/// Sum distinct canonical public keys into the key of a same-message aggregate.
+///
+/// The caller has verified a proof of possession for every key. Keys are read in order, so
+/// the first malformed or repeated key decides the refusal. An empty list and keys that sum
+/// to the identity are refused.
+pub(super) fn aggregate_public_keys(
+    orientation: Orientation,
+    keys: &[&[u8]],
+) -> Result<PublicKey, Rejection> {
+    let mut seen = BTreeSet::new();
+    let mut normal = G1Projective::identity();
+    let mut small = G2Projective::identity();
+    for &bytes in keys {
+        match public_key(orientation, bytes)? {
+            PublicKey::Normal(point) => normal += point,
+            PublicKey::Small(point) => small += point,
+        }
+        if !seen.insert(bytes) {
+            return Err(Rejection::Verification);
         }
     }
-    .ok_or_else(|| canonical::Failure::SignatureInvalid.into())
+    let (identity, sum) = match orientation {
+        Orientation::Normal => (normal.is_identity(), PublicKey::Normal(normal.to_affine())),
+        Orientation::Small => (small.is_identity(), PublicKey::Small(small.to_affine())),
+    };
+    if bool::from(identity) {
+        return Err(Rejection::Verification);
+    }
+    Ok(sum)
+}
+
+/// Sum canonical signatures over one message; an empty list or an identity sum is refused.
+pub(super) fn aggregate_signatures(
+    orientation: Orientation,
+    signatures: &[&[u8]],
+) -> Result<Signature, Rejection> {
+    let mut normal = G2Projective::identity();
+    let mut small = G1Projective::identity();
+    for bytes in signatures {
+        match signature(orientation, bytes)? {
+            Signature::Normal(point) => normal += point,
+            Signature::Small(point) => small += point,
+        }
+    }
+    let (identity, sum) = match orientation {
+        Orientation::Normal => (normal.is_identity(), Signature::Normal(normal.to_affine())),
+        Orientation::Small => (small.is_identity(), Signature::Small(small.to_affine())),
+    };
+    if bool::from(identity) {
+        return Err(Rejection::Verification);
+    }
+    Ok(sum)
 }
 
 /// Preserve generic `Signature::verify`'s public-key-first rejection order.

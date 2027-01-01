@@ -2548,7 +2548,6 @@ fn status_args_can_resolve_service_filter_from_manifest_pair() {
         container: Some(dir.join("container_manifest.json")),
         service: Some(dir.join("service_manifest.json")),
         torii_url: Some(server.base_url.clone()),
-        api_token: None,
         api_token_file: None,
         timeout_secs: 5,
     }
@@ -2596,7 +2595,6 @@ fn status_args_reject_conflicting_service_name_against_manifest_pair() {
         container: Some(dir.join("container_manifest.json")),
         service: Some(dir.join("service_manifest.json")),
         torii_url: Some(server.base_url.clone()),
-        api_token: None,
         api_token_file: None,
         timeout_secs: 5,
     }
@@ -2638,6 +2636,7 @@ fn resolve_required_workspace_service_name_requires_explicit_or_manifest_identit
 }
 #[test]
 fn config_status_args_can_resolve_service_name_from_manifest_pair() {
+    let token = token_file("token");
     let (dir, _) = service_fixture(
         "config_status_service_filter_from_manifest_pair",
         InitTemplate::HttpService,
@@ -2655,8 +2654,7 @@ fn config_status_args_can_resolve_service_name_from_manifest_pair() {
         service: Some(dir.join("service_manifest.json")),
         config_name: Some("demo_config".to_owned()),
         torii_url: Some(server.base_url.clone()),
-        api_token: Some("token".to_owned()),
-        api_token_file: None,
+        api_token_file: Some(token.path.clone()),
         timeout_secs: 5,
     }
     .run()
@@ -2671,9 +2669,11 @@ fn config_status_args_can_resolve_service_name_from_manifest_pair() {
         request.path,
         "/v1/soracloud/service/config/status?service_name=echo_console&config_name=demo_config"
     );
+    assert_eq!(request.api_token.as_deref(), Some("token"));
 }
 #[test]
 fn secret_status_args_can_resolve_service_name_from_manifest_pair() {
+    let token = token_file("token");
     let (dir, _) = service_fixture(
         "secret_status_service_filter_from_manifest_pair",
         InitTemplate::HttpService,
@@ -2691,8 +2691,7 @@ fn secret_status_args_can_resolve_service_name_from_manifest_pair() {
         service: Some(dir.join("service_manifest.json")),
         secret_name: Some("demo_secret".to_owned()),
         torii_url: Some(server.base_url.clone()),
-        api_token: Some("token".to_owned()),
-        api_token_file: None,
+        api_token_file: Some(token.path.clone()),
         timeout_secs: 5,
     }
     .run()
@@ -2739,7 +2738,6 @@ fn rollback_args_can_resolve_service_name_from_manifest_pair() {
         target_version: "0.8.0".to_owned(),
         receipt_out: None,
         torii_url: Some(server.base_url.clone()),
-        api_token: None,
         api_token_file: None,
         timeout_secs: 5,
     }
@@ -2811,7 +2809,6 @@ fn rollout_args_accept_deterministic_ivm_manifest_pair() {
         promote_to_percent: Some(100),
         governance_tx_hash: Hash::new(b"governance"),
         torii_url: Some(server.base_url.clone()),
-        api_token: None,
         api_token_file: None,
         timeout_secs: 5,
     }
@@ -2865,7 +2862,6 @@ fn rollout_args_reject_inrou_manifest_pair_before_network_request() {
         promote_to_percent: Some(100),
         governance_tx_hash: Hash::new(b"governance"),
         torii_url: Some(server.base_url.clone()),
-        api_token: None,
         api_token_file: None,
         timeout_secs: 5,
     }
@@ -2926,7 +2922,7 @@ fn hf_shared_lease_join_args_can_resolve_service_name_from_manifest_pair() {
         lease_asset_definition: hf_shared_lease_asset_definition().to_string(),
         base_fee: "0.00001".parse().expect("canonical exact base fee"),
         torii_url: Some(server.base_url.clone()),
-        api_token: None,
+        api_token_file: None,
         timeout_secs: 5,
     }
     .run(&authority, &key_pair)
@@ -2979,7 +2975,7 @@ fn hf_status_args_can_attach_service_plan_from_manifest_pair() {
         container: Some(dir.join("container_manifest.json")),
         service: Some(dir.join("service_manifest.json")),
         torii_url: Some(server.base_url.clone()),
-        api_token: None,
+        api_token_file: None,
         timeout_secs: 5,
     }
     .run()
@@ -3054,7 +3050,7 @@ fn hf_lease_leave_args_can_resolve_service_name_from_manifest_pair() {
         service: Some(dir.join("service_manifest.json")),
         apartment_name: None,
         torii_url: Some(server.base_url.clone()),
-        api_token: None,
+        api_token_file: None,
         timeout_secs: 5,
     }
     .run(&authority, &key_pair)
@@ -3113,7 +3109,7 @@ fn hf_lease_renew_args_can_resolve_service_name_from_manifest_pair() {
         lease_asset_definition: hf_shared_lease_asset_definition().to_string(),
         base_fee: "0.00001".parse().expect("canonical exact base fee"),
         torii_url: Some(server.base_url.clone()),
-        api_token: None,
+        api_token_file: None,
         timeout_secs: 5,
     }
     .run(&authority, &key_pair)

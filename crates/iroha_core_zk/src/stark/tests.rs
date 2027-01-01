@@ -512,8 +512,9 @@ fn six_lane_merkle_paths_bind_tree_role_and_indices() {
         .expect("Merkle levels");
     let root = merkle_root_from_levels(&levels).expect("Merkle root");
     let canonical_path = merkle_path_from_levels(0, &levels).expect("Merkle path");
+    let hasher = StarkTreeHasherV1::for_openings(&params);
     assert!(merkle_verify(
-        &StarkTreeHasherV1::new(&params),
+        &hasher,
         fri_domain,
         &root,
         leaf,
@@ -521,13 +522,399 @@ fn six_lane_merkle_paths_bind_tree_role_and_indices() {
     ));
     assert!(
         !merkle_verify(
-            &StarkTreeHasherV1::new(&params),
+            &hasher,
             StarkMerkleDomainV1::air_composition(),
             &root,
             leaf,
             &canonical_path,
         ),
         "the same opening must not verify under a different tree role"
+    );
+}
+/// Digests hashed if every opened path of `queries` were checked on its own.
+fn separately_hashed_openings(queries: &[Vec<FoldDecommitV1>]) -> usize {
+    queries
+        .iter()
+        .flatten()
+        .flat_map(|decommit| [&decommit.path_y0, &decommit.path_y1, &decommit.path_z])
+        .map(|path| 1 + path.siblings.len())
+        .sum()
+}
+/// Tree digests that `run` hashes on this thread.
+fn tree_digests_hashed(run: impl FnOnce()) -> usize {
+    let before = TREE_DIGESTS_HASHED.with(core::cell::Cell::get);
+    run();
+    TREE_DIGESTS_HASHED.with(core::cell::Cell::get) - before
+}
+fn binding_envelope(n_log2: u8, queries: u16, domain_tag: &str) -> StarkVerifyEnvelopeV1 {
+    let params = StarkFriParamsV1 {
+        version: 1,
+        n_log2,
+        blowup_log2: 2,
+        fold_arity: 2,
+        queries,
+        merkle_arity: 2,
+        domain_tag: domain_tag.to_owned(),
+    };
+    let bytes = prove_stark_fri_air_envelope_bytes(
+        params,
+        "IROHA-TEST-SHARED-PATHS".to_owned(),
+        "stark/fri/poseidon-x7-goldilocks-6x64-v1:shared-paths".to_owned(),
+        test_digest(0x31),
+    )
+    .expect("prove the Binding envelope");
+    norito::decode_from_bytes(&bytes).expect("decode the Binding envelope")
+}
+#[test]
+fn tree_digests_equal_independent_digests() {
+    let params = StarkFriParamsV1 {
+        version: 1,
+        n_log2: 4,
+        blowup_log2: 2,
+        fold_arity: 2,
+        queries: 2,
+        merkle_arity: 2,
+        domain_tag: "iroha:test:tree-digests".to_owned(),
+    };
+    let first = [0x11_u8; 48];
+    let second = [0x22_u8; 48];
+    for hasher in [
+        StarkTreeHasherV1::new(&params),
+        StarkTreeHasherV1::for_openings(&params),
+    ] {
+        for role in [
+            StarkMerkleTreeRoleV1::FriLayer,
+            StarkMerkleTreeRoleV1::AirTrace,
+        ] {
+            for (level, index, counter) in [(0, 0, 1), (0, 5, 1), (3, 5, 1), (3, 5, 2)] {
+                // The second pass meets positions that were hashed before, the exchanged fields
+                // a known position with other input.
+                for fields in [[&first[..], &second[..]], [&second[..], &first[..]]].repeat(2) {
+                    assert_eq!(
+                        hasher.digest(role.domain_tag(), b"node", level, index, counter, &fields,),
+                        stark_digest_v1(
+                            &params,
+                            role.domain_tag(),
+                            b"node",
+                            level,
+                            index,
+                            counter,
+                            &fields,
+                        )
+                    );
+                }
+            }
+        }
+    }
+}
+#[test]
+fn query_chains_hash_shared_paths_once() {
+    let envelope = binding_envelope(5, 12, "iroha:test:shared-paths-once");
+    let base_indices = envelope
+        .proof
+        .air
+        .as_ref()
+        .expect("AIR section")
+        .openings
+        .iter()
+        .map(|opening| usize::try_from(opening.index).expect("opening index fits usize"))
+        .collect::<Vec<_>>();
+    let hasher = StarkTreeHasherV1::for_openings(&envelope.params);
+    let hashed_by_check = || {
+        tree_digests_hashed(|| {
+            assert_eq!(
+                validate_stark_fri_query_shape_for_base_indices_with_hasher(
+                    &hasher,
+                    &envelope.transcript_label,
+                    &envelope.proof.commits.roots,
+                    &envelope.proof.queries,
+                    &base_indices,
+                    &StarkVerifierLimits::default(),
+                )
+                .as_ref(),
+                Ok(&base_indices)
+            );
+        })
+    };
+    let hashed = hashed_by_check();
+    let separate = separately_hashed_openings(&envelope.proof.queries);
+    assert!(
+        hashed * 3 < separate,
+        "{hashed} digests hashed for {separate} opened path elements"
+    );
+    // A second check of the same openings, as an explicit statement performs, hashes nothing.
+    assert_eq!(hashed_by_check(), 0);
+}
+#[test]
+fn envelopes_without_all_openings_are_refused_before_any_tree_is_rebuilt() {
+    let envelope = binding_envelope(4, 4, "iroha:test:missing-openings");
+    let limits = StarkVerifierLimits::default();
+    let refusal_cost = |forged: &StarkVerifyEnvelopeV1| {
+        tree_digests_hashed(|| {
+            assert!(!verify_decoded_stark_fri_envelope_with_limits(
+                forged, &limits
+            ));
+        })
+    };
+    let mut emptied_chain = envelope.clone();
+    emptied_chain.proof.queries[3].clear();
+    let mut short_fold_path = envelope.clone();
+    short_fold_path.proof.queries[3][1].path_z.siblings.pop();
+    let mut short_row_path = envelope.clone();
+    let air = short_row_path.proof.air.as_mut().expect("AIR section");
+    air.openings[3].next_row_path.siblings.pop();
+    for forged in [&emptied_chain, &short_fold_path, &short_row_path] {
+        assert_eq!(refusal_cost(forged), 0);
+    }
+    // With every opening present the committed trees are rebuilt, and the proof verifies.
+    let hashed = tree_digests_hashed(|| {
+        assert!(verify_decoded_stark_fri_envelope_with_limits(
+            &envelope, &limits
+        ));
+    });
+    assert!(hashed >= 2 * (2 * 16 - 1));
+}
+#[test]
+fn shared_paths_still_reject_every_changed_sibling() {
+    let envelope = binding_envelope(4, 8, "iroha:test:shared-paths-tamper");
+    let limits = StarkVerifierLimits::default();
+    assert!(verify_decoded_stark_fri_envelope_with_limits(
+        &envelope, &limits
+    ));
+    // The last chain opens the most nodes that earlier chains have already authenticated.
+    let last = envelope.proof.queries.len() - 1;
+    for round in 0..envelope.proof.queries[last].len() {
+        for path in 0..3 {
+            let depth = {
+                let decommit = &envelope.proof.queries[last][round];
+                [&decommit.path_y0, &decommit.path_y1, &decommit.path_z][path]
+                    .siblings
+                    .len()
+            };
+            for sibling in 0..depth {
+                let mut forged = envelope.clone();
+                let decommit = &mut forged.proof.queries[last][round];
+                let path = [
+                    &mut decommit.path_y0,
+                    &mut decommit.path_y1,
+                    &mut decommit.path_z,
+                ]
+                .into_iter()
+                .nth(path)
+                .expect("three opened paths");
+                mutate_test_digest(&mut path.siblings[sibling]);
+                assert!(
+                    !verify_decoded_stark_fri_envelope_with_limits(&forged, &limits),
+                    "round {round}, sibling {sibling} must stay bound to the committed root"
+                );
+            }
+        }
+    }
+}
+/// Check one opened path with every digest computed alone, as before digests were shared.
+fn separately_verified(
+    params: &StarkFriParamsV1,
+    domain: StarkMerkleDomainV1,
+    root: &GoldilocksDigest384V1,
+    leaf: Fp4,
+    path: &MerklePath,
+) -> bool {
+    let hash = |phase: &[u8], index: usize, depth: usize, fields: &[&[u8]]| {
+        stark_digest_v1(
+            params,
+            domain.role.domain_tag(),
+            phase,
+            domain.oracle_level,
+            u64::try_from(index).expect("small index"),
+            u64::try_from(depth).expect("small depth"),
+            fields,
+        )
+        .expect("bounded digest input")
+    };
+    let Some(mut index) = merkle_path_index(path) else {
+        return false;
+    };
+    let mut accumulated = hash(b"fp4-leaf", index, 0, &[&leaf.to_le_bytes()]);
+    for (depth, sibling) in path.siblings.iter().enumerate() {
+        index /= 2;
+        accumulated = if (path.dirs[depth / 8] >> (depth % 8)) & 1 == 0 {
+            hash(
+                b"node",
+                index,
+                depth + 1,
+                &[accumulated.as_ref(), sibling.as_ref()],
+            )
+        } else {
+            hash(
+                b"node",
+                index,
+                depth + 1,
+                &[sibling.as_ref(), accumulated.as_ref()],
+            )
+        };
+    }
+    accumulated == *root
+}
+/// Change one generated place of the query chains or the AIR openings.
+fn change_openings(envelope: &mut StarkVerifyEnvelopeV1, next: &mut impl FnMut(usize) -> usize) {
+    let chains = &mut envelope.proof.queries;
+    let (query, other) = (next(chains.len()), next(chains.len()));
+    if next(8) == 0 {
+        let air = envelope.proof.air.as_mut().expect("AIR section");
+        let opening = &mut air.openings[query];
+        let path = [
+            &mut opening.row_path,
+            &mut opening.next_row_path,
+            &mut opening.composition_path,
+        ]
+        .into_iter()
+        .nth(next(3))
+        .expect("three opened paths");
+        if next(2) == 0 {
+            path.siblings.pop();
+        } else if let Some(sibling) = path.siblings.last_mut() {
+            mutate_test_digest(sibling);
+        }
+        return;
+    }
+    let rounds = chains[query].len().min(chains[other].len());
+    if rounds == 0 {
+        return;
+    }
+    let round = next(rounds);
+    let foreign = chains[other][round].clone();
+    let decommit = &mut chains[query][round];
+    match next(8) {
+        0 => *decommit = foreign,
+        1 => core::mem::swap(&mut decommit.y0, &mut decommit.y1),
+        2 => {
+            chains[query].pop();
+        }
+        change => {
+            let (path, foreign) = [
+                (&mut decommit.path_y0, foreign.path_y0),
+                (&mut decommit.path_y1, foreign.path_y1),
+                (&mut decommit.path_z, foreign.path_z),
+            ]
+            .into_iter()
+            .nth(next(3))
+            .expect("three opened paths");
+            let depth = path.siblings.len();
+            match change {
+                3 => *path = foreign,
+                4 => {
+                    path.siblings.pop();
+                }
+                5 => path.siblings.extend(foreign.siblings.first().copied()),
+                6 if !path.dirs.is_empty() => path.dirs[0] ^= 1 << next(8),
+                _ if depth != 0 => mutate_test_digest(&mut path.siblings[next(depth)]),
+                _ => {}
+            }
+        }
+    }
+}
+#[test]
+fn generated_openings_decide_like_separately_hashed_paths() {
+    let envelope = binding_envelope(4, 4, "iroha:test:generated-openings");
+    let params = &envelope.params;
+    let limits = StarkVerifierLimits::default();
+    let expected_chain_len = envelope.proof.queries[0].len();
+    let base_indices = envelope
+        .proof
+        .air
+        .as_ref()
+        .expect("AIR section")
+        .openings
+        .iter()
+        .map(|opening| usize::try_from(opening.index).expect("opening index fits usize"))
+        .collect::<Vec<_>>();
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state % u64::try_from(bound).expect("small bound")).expect("small value")
+    };
+    let (mut verified, mut refused, mut misshapen) = (0, 0, 0);
+    for _ in 0..48 {
+        let mut forged = envelope.clone();
+        for _ in 0..next(4) {
+            change_openings(&mut forged, &mut next);
+        }
+        let roots = &forged.proof.commits.roots;
+        // One set of digests over every path of the envelope, whatever was hashed before.
+        let hasher = StarkTreeHasherV1::for_openings(params);
+        for (round, decommit) in forged
+            .proof
+            .queries
+            .iter()
+            .flat_map(|chain| chain.iter().enumerate())
+        {
+            for (layer, value, path) in [
+                (round, decommit.y0, &decommit.path_y0),
+                (round, decommit.y1, &decommit.path_y1),
+                (round + 1, decommit.z, &decommit.path_z),
+            ] {
+                let domain = StarkMerkleDomainV1::fri_layer(layer).expect("small layer");
+                let value = Fp4::from_wire(value).expect("canonical value");
+                assert_eq!(
+                    fri_merkle_verify(&hasher, domain, &roots[layer], value, path),
+                    separately_verified(params, domain, &roots[layer], value, path)
+                );
+            }
+        }
+        // The complete verdict is the conjunction of the checks made after the shape check, so
+        // that check refuses nothing which they accept.
+        let air = forged.proof.air.as_ref().expect("AIR section");
+        let chains_hold = validate_stark_fri_query_shape_for_base_indices_with_limits_v1(
+            params,
+            &forged.transcript_label,
+            roots,
+            &forged.proof.queries,
+            &base_indices,
+            &limits,
+        )
+        .is_ok();
+        let openings_hold = air
+            .openings
+            .iter()
+            .zip(&forged.proof.queries)
+            .zip(&base_indices)
+            .all(|((opening, chain), &base_index)| {
+                chain.first().is_some_and(|first_decommit| {
+                    verify_stark_air_opening(
+                        &StarkTreeHasherV1::for_openings(params),
+                        air,
+                        StarkAirOpeningQuery {
+                            opening,
+                            base_index,
+                            first_decommit,
+                        },
+                        1 << params.n_log2,
+                        &limits,
+                        StarkAirVerificationContext::Binding,
+                    )
+                })
+            });
+        let verdict = verify_decoded_stark_fri_envelope_with_limits(&forged, &limits);
+        assert_eq!(verdict, chains_hold && openings_hold);
+        if verdict {
+            verified += 1;
+        } else if stark_openings_have_exact_shape(
+            &forged.proof.queries,
+            &air.openings,
+            expected_chain_len,
+            1 << params.n_log2,
+            &limits,
+        ) {
+            refused += 1;
+        } else {
+            misshapen += 1;
+        }
+    }
+    assert!(
+        verified > 0 && refused > 0 && misshapen > 0,
+        "{verified} verified, {refused} refused, {misshapen} misshapen"
     );
 }
 #[test]

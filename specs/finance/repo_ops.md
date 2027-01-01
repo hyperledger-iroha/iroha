@@ -216,6 +216,18 @@ Torii repo records include:
 Python `RepoAgreementRecord` and JavaScript `ToriiRepoAgreement` expose those
 fields and reject a status that disagrees with the settlement timestamp.
 
+An agreement has no data space of its own. `GET /v1/repo/agreements` and
+`POST /v1/repo/agreements/query` show it to a reader who may read the asset
+definition and the balance scope of both `cash_source` and
+`collateral_custody_asset`. The `GET` route accepts an optional canonical
+account signature and shows public data spaces without one; the `POST` route
+requires a signature. A signed party to an agreement also sees it when both legs
+lie in data spaces where `GET /v1/accounts/{account_id}/assets` shows the party
+its own balances, for example a restricted data space that it joined with an
+account alias only. On the root of an independent data space a party needs that
+root's read grant like every other reader. Hidden agreements are left out of
+pages, totals, aggregates and cursors.
+
 ## Evidence checklist
 
 For every agreement, retain:

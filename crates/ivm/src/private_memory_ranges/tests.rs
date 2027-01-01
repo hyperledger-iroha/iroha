@@ -1,10 +1,76 @@
-//! Finite original-pool controls for interval growth, copies, reset and teardown.
+//! Private-byte overwrite semantics and original-pool controls for interval storage.
 
 use super::*;
 use crate::error::VmDeferral;
 use iroha_allocation::AllocationRefusal;
 
 const ROW_BYTES: usize = std::mem::size_of::<(u64, u64)>();
+
+#[test]
+fn every_eight_byte_overwrite_matches_private_byte_mask_on_both_backings() {
+    let budget = AllocationBudget::new(4 * ROW_BYTES);
+    for mut ranges in [
+        PrivateMemoryRanges::default(),
+        PrivateMemoryRanges::with_memory_budget(&budget),
+    ] {
+        for mask in 0_u16..256 {
+            let private_bytes = (0..8).filter(|&i| mask & (1 << i) != 0);
+            for start in 0..=8 {
+                for end in 0..=8 {
+                    ranges.clear();
+                    for i in private_bytes.clone() {
+                        ranges.try_insert(i..i + 1).unwrap();
+                    }
+                    let overwrite = start..end;
+                    ranges.try_remove(overwrite.clone()).unwrap();
+                    let pairs = ranges.pairs_for_testing();
+                    assert!(pairs.iter().all(|&(a, b)| a < b));
+                    assert!(pairs.windows(2).all(|w| w[0].1 < w[1].0));
+                    let expected = private_bytes.clone().filter(|i| !overwrite.contains(i));
+                    assert!(
+                        pairs.iter().flat_map(|&(a, b)| a..b).eq(expected),
+                        "mask={mask:08b}, overwrite={overwrite:?}, pairs={pairs:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fragmented_funded_overwrite_preserves_edges_and_reuses_capacity_for_a_split() {
+    let budget = AllocationBudget::new(4096 * ROW_BYTES);
+    let mut ranges = PrivateMemoryRanges::with_memory_budget(&budget);
+    ranges.try_reserve_capacity(4096).unwrap();
+    for i in 0..4096 {
+        ranges.try_insert(8 * i..8 * i + 4).unwrap();
+    }
+    let original = ranges.pairs_for_testing().to_vec();
+    budget.set_limit_bytes(0);
+    assert!(ranges.try_remove(1..3).is_err());
+    assert_eq!(ranges.pairs_for_testing(), original);
+
+    let penultimate = 8 * 4094;
+    let last = 8 * 4095;
+    ranges.try_remove(2..penultimate + 2).unwrap();
+    assert_eq!(
+        ranges.pairs_for_testing(),
+        &[(0, 2), (penultimate + 2, penultimate + 4), (last, last + 4)]
+    );
+    ranges.try_remove(last + 1..last + 3).unwrap();
+    assert_eq!(
+        ranges.pairs_for_testing(),
+        &[
+            (0, 2),
+            (penultimate + 2, penultimate + 4),
+            (last, last + 1),
+            (last + 3, last + 4)
+        ]
+    );
+    ranges.try_remove(0..last + 4).unwrap();
+    assert!(ranges.is_empty());
+    assert_eq!(budget.reserved_bytes(), 4096 * ROW_BYTES);
+}
 
 #[test]
 fn funded_growth_refusal_retains_ranges_and_allows_original_pool_retry() {

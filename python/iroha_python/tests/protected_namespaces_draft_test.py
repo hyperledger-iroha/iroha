@@ -27,7 +27,7 @@ PROTECTED_DRAFT = json.loads(
 def _operator_client(session: RecordingSession) -> ToriiClient:
     key_pair = Ed25519KeyPair.from_private_key(bytes([0x0B]) * 32)
     return ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         operator_signing_context=OperatorSigningContext(
             NetworkId.from_bytes(bytes([0xA5]) * 32), key_pair
@@ -43,7 +43,7 @@ def test_draft_protected_namespaces_signs_as_operator_and_returns_the_full_draft
     assert dataclasses.asdict(draft) == PROTECTED_DRAFT["response"]
     (call,) = session.calls
     assert call["method"] == "POST"
-    assert call["url"] == "http://node.test/v1/gov/protected-namespaces"
+    assert call["url"] == "https://node.test/v1/gov/protected-namespaces"
     assert json.loads(call["data"]) == PROTECTED_DRAFT["request"]
     headers = {name.lower() for name in call["headers"]}
     for part in ("public-key", "timestamp-ms", "nonce", "signature"):
@@ -71,7 +71,7 @@ def test_draft_protected_namespaces_checks_the_signable_payload_for_the_authorit
     session = RecordingSession(StubResponse(payload=response))
     key_pair = Ed25519KeyPair.from_private_key(bytes([0x0B]) * 32)
     other_network = ToriiClient(
-        "http://node.test",
+        "https://node.test",
         session=session,
         operator_signing_context=OperatorSigningContext(
             NetworkId.from_bytes(bytes([0x5B]) * 32), key_pair
@@ -103,5 +103,5 @@ def test_protected_namespaces_require_exact_ascii_tokens_before_dispatch(
 def test_draft_protected_namespaces_requires_an_operator_signer_before_dispatch() -> None:
     session = RecordingSession(StubResponse(payload=PROTECTED_DRAFT["response"]))
     with pytest.raises(ValueError, match="operator_signing_context"):
-        ToriiClient("http://node.test", session=session).draft_protected_namespaces(["apps"])
+        ToriiClient("https://node.test", session=session).draft_protected_namespaces(["apps"])
     assert session.calls == []

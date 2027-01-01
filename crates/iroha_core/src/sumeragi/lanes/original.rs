@@ -19,11 +19,6 @@ use iroha_sumeragi::{
 use norito::core as ncore;
 use std::io;
 
-pub mod cut;
-pub mod table;
-
-pub use table::{OriginalLaneRow, original_lane_rows};
-
 use super::{LaneResult, chain_hash};
 use crate::sumeragi::{durable_record_codec::field_range, schedule::ChainParamsRecord};
 

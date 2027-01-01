@@ -45,9 +45,6 @@ use iroha_sumeragi::{
 };
 use std::time::Duration;
 
-#[cfg(all(test, feature = "taira-cut"))]
-mod archived;
-
 /// World root on which every fixture block claims to have executed.
 pub(crate) const PARENT_WORLD: &[u8] = b"synthetic parent World";
 const FUNDING: usize = 256 * 1024 * 1024;

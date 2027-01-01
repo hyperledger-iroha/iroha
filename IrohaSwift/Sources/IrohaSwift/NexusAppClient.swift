@@ -442,7 +442,7 @@ public struct SwiftNexusTransactionCodec: NexusTransactionCodec {
                 value,
                 expectedPrefix: accountChainDiscriminant
             )
-            guard try address.toI105(chainDiscriminant: accountChainDiscriminant) == value else {
+            guard address.toI105(chainDiscriminant: accountChainDiscriminant) == value else {
                 throw NexusAppError(code: "invalid_account_id",
                                     message: "\(context) must use its exact canonical I105 form.")
             }
@@ -776,7 +776,7 @@ public final class NexusAppClient {
                 value,
                 expectedPrefix: config.accountChainDiscriminant
             )
-            guard try address.toI105(chainDiscriminant: config.accountChainDiscriminant) == value else {
+            guard address.toI105(chainDiscriminant: config.accountChainDiscriminant) == value else {
                 throw NexusAppError(code: "invalid_account_id",
                                     message: "\(context) must use its exact canonical I105 form.")
             }
@@ -1025,7 +1025,7 @@ private enum SwiftNexusTransferPayloadEncoder {
                 trimmed,
                 expectedPrefix: accountChainDiscriminant
             )
-            guard try address.toI105(networkPrefix: accountChainDiscriminant).utf8
+            guard address.toI105(networkPrefix: accountChainDiscriminant).utf8
                 .elementsEqual(trimmed.utf8) else {
                 throw CanonicalNoritoError.invalidAccountId(value)
             }

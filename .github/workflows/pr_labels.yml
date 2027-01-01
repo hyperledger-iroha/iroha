@@ -5,6 +5,9 @@ on:
   # because that event is a security risk under active exploitation.
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   labeler:
     permissions:

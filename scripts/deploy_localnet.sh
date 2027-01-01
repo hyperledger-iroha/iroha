@@ -38,6 +38,7 @@ Options:
   --queue-capacity-per-user <N> Override per-user transaction queue capacity (defaults to --queue-capacity when set)
   --queue-ttl-ms <MS>        Override queue transaction_time_to_live_ms (ms)
   --kura-blocks-in-memory <N> Override number of decoded Kura blocks retained by each peer
+  --ivm-cache-max-bytes <N>   Set the retained IVM cache limit in bytes per peer
   --logger-level <LEVEL>     Override logger.level in peer configs (e.g., warn)
   --logger-filter <SPEC>     Override logger.filter in peer configs
   --base-api-port <PORT>     Base Torii API port (default: 29080)
@@ -121,6 +122,7 @@ TARGET_DIR_OVERRIDE=""
 USE_CARGO_FAST=false
 FAST_ZERO_DEBUG=false
 FAST_NO_INCREMENTAL=false
+IVM_CACHE_MAX_BYTES=""
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 KURA_BLOCKS_IN_MEMORY="${IROHA_LOCALNET_KURA_BLOCKS_IN_MEMORY:-}"
 
@@ -129,7 +131,7 @@ while [[ $# -gt 0 ]]; do
     --iroha-dir|--out-dir|--peers|--seed|--block-cadence-ms|--consensus-mode|--perf-profile|\
     --queue-capacity|--queue-capacity-per-user|--queue-ttl-ms|--kura-blocks-in-memory|\
     --logger-level|--logger-filter|--base-api-port|--base-p2p-port|--bind-host|--public-host|\
-    --target-dir|--asset-id|--asset-name|--asset-alias|--telemetry-profile|--timeout)
+    --target-dir|--asset-id|--asset-name|--asset-alias|--telemetry-profile|--timeout|--ivm-cache-max-bytes)
       require_option_value "$1" "${2-}" ;;
   esac
   case "$1" in
@@ -180,6 +182,14 @@ while [[ $# -gt 0 ]]; do
       ;;
     --kura-blocks-in-memory)
       KURA_BLOCKS_IN_MEMORY="$2"
+      shift 2
+      ;;
+    --ivm-cache-max-bytes)
+      if [[ ! "$2" =~ ^(0|[1-9][0-9]*)$ ]]; then
+        echo "Expected a nonnegative integer for --ivm-cache-max-bytes" >&2
+        exit 2
+      fi
+      IVM_CACHE_MAX_BYTES="$2"
       shift 2
       ;;
     --logger-level)
@@ -817,6 +827,30 @@ if [[ -n "$LOGGER_LEVEL" || -n "$LOGGER_FILTER" ]]; then
         flush_logger()
       }
     ' "$cfg" > "${cfg}.tmp" && mv "${cfg}.tmp" "$cfg"
+  done
+fi
+
+# File-based validator startup ignores environment overrides. Set the local
+# resource limit in every peer's TOML before checking the final configuration.
+if [[ -n "$IVM_CACHE_MAX_BYTES" ]]; then
+  for cfg in "$OUT_DIR"/peer*.toml; do
+    [[ -f "$cfg" ]] || continue
+    awk -v bytes="$IVM_CACHE_MAX_BYTES" '
+      /^[[:space:]]*\[/ {
+        pipeline = ($0 ~ /^[[:space:]]*\[pipeline\][[:space:]]*$/)
+        if (pipeline) {
+          print
+          print "ivm_cache_max_bytes = " bytes
+          found = 1
+          next
+        }
+      }
+      pipeline && /^[[:space:]]*ivm_cache_max_bytes[[:space:]]*=/ { next }
+      { print }
+      END {
+        if (!found) print "\n[pipeline]\nivm_cache_max_bytes = " bytes
+      }
+    ' "$cfg" > "$cfg.tmp" && mv "$cfg.tmp" "$cfg"
   done
 fi
 

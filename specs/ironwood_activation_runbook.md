@@ -16,13 +16,14 @@ or pool bootstrap permission.
 
 Reconstruct Parliament at block 2,291 and account signing keys at 3,720.
 Their selection is `4ad0cef21e53e815a762b340c13f6e2ad123f6d79e6ffba80876334de1da077f`.
-Before the SoraFS repair, the combined Time and Ironwood draft accepts four predecessor selections.
-These are the anchor itself, the anchor with read delegation, the anchor with
-keyless citizen referenda, and the anchor with both additions in either order.
+Before the SoraFS repair, the combined Time and Ironwood draft accepts eight predecessor selections.
+These are the anchor with any combination of read delegation, keyless citizen
+referenda and [application polls](application_polls.md). The three additions commute.
 Selecting only keyless citizen referenda on the anchor yields `e29912b914a80f6ae1f9bd12824e1ddf63398198c6956621b3ca9ca1a12f45bf`.
 On 2536 the [certified SoraFS repair](sorafs/taira_repair_v1.md) can follow
 that exact keyless selection. The draft also recognizes the full reconstructed
-repair successor, with or without a subsequent governed read delegation.
+repair successor with any combination of subsequent governed read delegation and
+application polls. If the repair is needed, complete it before selecting either.
 It retains the repair kernel and retires the consumed repair instruction.
 The SoraFS decision cannot approve Time or Ironwood. The ordinary proposal,
 validator support and binding Parliament result remain necessary.

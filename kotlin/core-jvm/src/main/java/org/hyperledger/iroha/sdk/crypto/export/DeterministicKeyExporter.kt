@@ -39,6 +39,10 @@ private const val GCM_TAG_BITS = 128
 private const val ED25519_SPKI_SIZE = 44
 private const val DEFAULT_ARGON2_MEMORY_KIB = 64 * 1024
 private const val DEFAULT_ARGON2_ITERATIONS = 3
+
+// A bundle names its own iteration count and is not authenticated until the key is derived. Exports
+// write the default; the limit leaves room to raise it and bounds the work of one import.
+private const val MAX_ARGON2_ITERATIONS = 16
 private const val DEFAULT_ARGON2_PARALLELISM = 2
 private const val SALT_LENGTH_BYTES = KeyExportBundle.EXPECTED_SALT_LENGTH_BYTES
 private const val NONCE_LENGTH_BYTES = KeyExportBundle.EXPECTED_NONCE_LENGTH_BYTES
@@ -123,6 +127,9 @@ object DeterministicKeyExporter {
     fun importKeyPair(bundle: KeyExportBundle, passphrase: CharArray): KeyPairData {
         if (bundle.version != KeyExportBundle.VERSION_V4) {
             throw KeyExportException("Unsupported key export version: ${bundle.version}")
+        }
+        if (bundle.kdfWorkFactor !in 1..MAX_ARGON2_ITERATIONS) {
+            throw KeyExportException("KDF work factor must be 1..$MAX_ARGON2_ITERATIONS, got ${bundle.kdfWorkFactor}")
         }
         ensurePassphraseStrength(passphrase)
         if (isAllZero(bundle.nonce) || isAllZero(bundle.salt)) {
@@ -341,9 +348,6 @@ object DeterministicKeyExporter {
     ): ByteArray {
         if (salt.size != SALT_LENGTH_BYTES) {
             throw KeyExportException("Salt must be provided for key import")
-        }
-        if (workFactor <= 0) {
-            throw KeyExportException("Invalid KDF work factor: $workFactor")
         }
         return when (kdfKind) {
             KDF_KIND_ARGON2ID -> deriveArgon2Key(alias, passphrase, salt, workFactor)

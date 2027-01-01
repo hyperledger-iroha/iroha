@@ -207,7 +207,10 @@ For initial enrollment, trusted native startup constructs CoreZK `EnrollmentOwne
 from the approved scheme and exact policy originals; on Apple it also selects the pinned
 App Attestation root DER. Android selects no root original: its leaf-first `KeyMint` chain
 carries its own root, which the issuer matches by SPKI against the policy's root set. A
-policy naming an unimplemented or unqualified vendor adapter fails installation. Native
+policy naming an unimplemented or unqualified vendor adapter fails installation. A general
+application release names one enrollment issuer for all its session authorities, or one in each
+session row; a session enrolls only with the issuer its row selects. A row names the Apple app
+as its tokens do: the whole App ID, or its bundle ID alone. Native
 then registers `NativeEnrollmentRuntime` through `retain_native_enrollment`. The typed
 C/JNI enrollment begin accepts a retry ID, the account original, the account's 32-byte Ed25519
 key and the asset original, returning native-selected

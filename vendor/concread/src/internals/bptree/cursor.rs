@@ -958,13 +958,10 @@ impl<K: Clone + Ord + Debug, V: Clone> CursorWrite<K, V> {
             rmkeys.push(ki.clone());
         }
 
-        for kr in rmkeys.into_iter() {
+        // Each successful removal updates the cursor length.
+        for kr in rmkeys {
             let _ = self.remove(&kr);
         }
-
-        // Iterate over the remaining kv's to fix our k,v count.
-        let newsize = self.kv_iter().count();
-        self.length = newsize;
     }
 
     #[cfg(test)]

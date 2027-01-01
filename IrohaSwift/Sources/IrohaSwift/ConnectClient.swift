@@ -67,6 +67,8 @@ final class URLSessionConnectWebSocketTask: ConnectWebSocketTask {
 
     init(session: URLSession, request: URLRequest, maximumMessageSize: Int? = nil) {
         task = session.webSocketTask(with: request)
+        // The request carries the role token and must reach only the configured host.
+        task.delegate = ToriiRejectRedirectTaskDelegate.shared
         if let maximumMessageSize {
             task.maximumMessageSize = maximumMessageSize
         }

@@ -106,6 +106,8 @@ pub struct LifecycleBindingOwners {
     pub restricted_read: Option<definition::DefinitionId>,
     /// Separate owner of citizen referendum creation and both public ballot operations.
     pub citizen_referenda: Option<definition::DefinitionId>,
+    /// Separate owner of the metadata instruction on the application poll composition.
+    pub application_polls: Option<definition::DefinitionId>,
     /// Owner of the three Spartan interfaces and rebound wallet ledger after enactment.
     pub spartan: Option<definition::DefinitionId>,
     /// Owner of both C10 registration interfaces.
@@ -132,6 +134,7 @@ pub fn lifecycle_binding_owners(
     let mut permissions = [None; RESTRICTED_READ_WIRE_IDS.len()];
     let mut ballots = [None; CITIZEN_REFERENDUM_BALLOT_WIRE_IDS.len()];
     let mut citizen_referenda = None;
+    let mut metadata = None;
     let mut parliament = [None; PARLIAMENT_ANONYMOUS_WIRE_IDS.len()];
     let mut spartan = [None; KAGEMUSHA_SPARTAN_WIRE_IDS.len()];
     let mut c10 = [None; C10_WIRE_IDS.len()];
@@ -143,6 +146,8 @@ pub fn lifecycle_binding_owners(
             &mut ledger
         } else if binding.wire_id == SetAccountSigningKeyV1::WIRE_ID {
             &mut signing_key
+        } else if binding.wire_id == crate::isi::SetKeyValueBox::WIRE_ID {
+            &mut metadata
         } else if binding.wire_id
             == crate::isi::citizen_referendum::CreateCitizenReferendumV1::WIRE_ID
         {
@@ -197,7 +202,7 @@ pub fn lifecycle_binding_owners(
             return None;
         }
     }
-    let lifecycle = lifecycle.or(ledger)?;
+    let lifecycle = lifecycle.or(ledger).or(metadata)?;
     // Each fixed group is entirely absent or entirely present under one owner.
     for group in [
         &parliament[..],
@@ -213,11 +218,13 @@ pub fn lifecycle_binding_owners(
             return None;
         }
     }
-    // Before either rebind these are ordinary lifecycle wires. Only the
+    // Before rebinding these are ordinary lifecycle wires. Only the
     // Parliament signing-key profile has separately qualified compact witnesses.
     let restricted_read = permissions[0].filter(|owner| *owner != lifecycle);
+    let application_polls = metadata.filter(|owner| *owner != lifecycle);
     if ballots[0].filter(|owner| *owner != lifecycle) != citizen_referenda
-        || (restricted_read.is_some() || citizen_referenda.is_some()) && signing_key.is_none()
+        || (restricted_read.is_some() || citizen_referenda.is_some() || application_polls.is_some())
+            && signing_key.is_none()
     {
         return None;
     }
@@ -240,6 +247,7 @@ pub fn lifecycle_binding_owners(
         signing_key,
         restricted_read,
         citizen_referenda,
+        application_polls,
         spartan,
         c10,
         kernel,
@@ -259,6 +267,7 @@ pub fn lifecycle_binding_owners(
         signing_key,
         restricted_read,
         citizen_referenda,
+        application_polls,
         spartan,
         c10,
         kernel,
@@ -314,6 +323,7 @@ mod lifecycle_owner_tests {
                 signing_key: None,
                 restricted_read: None,
                 citizen_referenda: None,
+                application_polls: None,
                 spartan: None,
                 c10: None,
                 kernel: None,
@@ -336,6 +346,7 @@ mod lifecycle_owner_tests {
                 signing_key: None,
                 restricted_read: None,
                 citizen_referenda: None,
+                application_polls: None,
                 spartan: None,
                 c10: None,
                 kernel: None,
@@ -404,6 +415,36 @@ mod lifecycle_owner_tests {
         assert_eq!(lifecycle_binding_owners(&selection(duplicate)), None);
         root[1].wire_id.push_str(".unknown");
         assert_eq!(lifecycle_binding_owners(&selection(root)), None);
+    }
+
+    #[test]
+    fn application_poll_witness_requires_a_distinct_active_metadata_owner_and_signing_keys() {
+        let wire = crate::isi::SetKeyValueBox::WIRE_ID;
+        let keys = crate::isi::account_signing_key::SetAccountSigningKeyV1::WIRE_ID;
+        let mut root = vec![binding("iroha.log", 7), binding(wire, 7)];
+        root.extend(PARLIAMENT_ANONYMOUS_WIRE_IDS.map(|id| binding(id, 9)));
+        assert!(
+            lifecycle_binding_owners(&selection(root.clone()))
+                .unwrap()
+                .application_polls
+                .is_none()
+        );
+        root[1] = binding(wire, 20);
+        assert_eq!(lifecycle_binding_owners(&selection(root.clone())), None);
+        root.push(binding(keys, 17));
+        let mut selected = selection(root.clone());
+        let owners = lifecycle_binding_owners(&selected).unwrap();
+        assert_eq!(owners.lifecycle, DefinitionId([7; 32]));
+        assert_eq!(owners.application_polls, Some(DefinitionId([20; 32])));
+        selected.active.retain(|id| *id != DefinitionId([20; 32]));
+        assert_eq!(lifecycle_binding_owners(&selected), None);
+        let mut duplicate = root.clone();
+        duplicate.push(binding(wire, 20));
+        assert_eq!(lifecycle_binding_owners(&selection(duplicate)), None);
+        for owner in [9, 17] {
+            root[1] = binding(wire, owner);
+            assert_eq!(lifecycle_binding_owners(&selection(root.clone())), None);
+        }
     }
 
     #[test]
@@ -505,6 +546,7 @@ mod lifecycle_owner_tests {
                 signing_key: None,
                 restricted_read: None,
                 citizen_referenda: None,
+                application_polls: None,
                 spartan: Some(DefinitionId([11; 32])),
                 c10: None,
                 kernel: None,
@@ -552,6 +594,7 @@ mod lifecycle_owner_tests {
                         signing_key: None,
                         restricted_read: None,
                         citizen_referenda: None,
+                        application_polls: None,
                         spartan: None,
                         c10: c10.then_some(DefinitionId([12; 32])),
                         kernel: kernel.then_some(DefinitionId([13; 32])),
@@ -608,6 +651,7 @@ mod lifecycle_owner_tests {
                 signing_key: None,
                 restricted_read: None,
                 citizen_referenda: None,
+                application_polls: None,
                 spartan: Some(DefinitionId([11; 32])),
                 c10: Some(DefinitionId([12; 32])),
                 kernel: Some(DefinitionId([13; 32])),

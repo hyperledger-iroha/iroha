@@ -370,7 +370,6 @@ use crate::smartcontracts::isi::sorafs_authority::{
     SorafsAuthorityHeadV1, SorafsAuthorityLeaseV1, SorafsAuthorityProposalRecordV1,
 };
 pub(crate) mod taira_opening;
-pub mod taira_successor;
 pub mod upgrade_checkpoint;
 #[cfg(test)]
 mod world_view_admission_parameters_tests;
@@ -537,6 +536,7 @@ use crate::query::{
         QueryProjectionCheckpointPlanError, QueryProjectionCheckpointPublishPlan,
         QueryProjectionCheckpointShard, QueryProjectionUploadedShardArchive,
     },
+    projection_checkpoint_journal::QueryProjectionCheckpointJournalError,
     projection_shard::QueryProjectionShardArchive,
 };
 #[cfg(all(test, feature = "telemetry"))]
@@ -14202,6 +14202,18 @@ pub struct State {
     pub(crate) native_pending_evidence:
         parking_lot::Mutex<crate::sumeragi::evidence::NativeEvidencePool>,
 }
+#[cfg(any(test, feature = "iroha-core-tests"))]
+/// Failure to publish a projection checkpoint from uploaded archives.
+#[derive(Debug, thiserror::Error)]
+pub enum QueryProjectionCheckpointPublishError {
+    /// The uploaded archives did not form a valid publication plan.
+    #[error(transparent)]
+    Plan(#[from] QueryProjectionCheckpointPlanError),
+    /// The validated checkpoint could not be persisted.
+    #[error(transparent)]
+    Journal(#[from] QueryProjectionCheckpointJournalError),
+}
+
 struct LoadedStateJournals {
     query_index: QueryIndexJournal,
     query_projection_checkpoint: QueryProjectionCheckpointJournal,
@@ -25873,7 +25885,8 @@ impl WorldTransaction<'_, '_> {
             }
         }
     }
-    fn refresh_account_scope_directory_entry(&mut self, account_id: &AccountId) {
+    /// Recompute an account's data spaces and domain memberships, or remove them if it is gone.
+    pub(crate) fn refresh_account_scope_directory_entry(&mut self, account_id: &AccountId) {
         let previous = self.account_scope_directory.get(account_id).cloned();
         if let Some(entry) = derive_account_scope_directory_entry(self, account_id) {
             self.replace_account_scope_accounts_index_entry(
@@ -26038,6 +26051,7 @@ impl WorldTransaction<'_, '_> {
         };
         let Some(manifests) = self.space_directory_manifests.get(&uaid) else {
             self.uaid_dataspaces.remove(uaid);
+            self.refresh_account_scope_directory_entry(&account_id);
             return;
         };
         let mut bindings = UaidDataspaceBindings::default();
@@ -29536,19 +29550,28 @@ impl State {
     }
     #[cfg(any(test, feature = "iroha-core-tests"))]
     /// Persist the latest durable query projection checkpoint descriptor.
+    ///
+    /// Readers retain the previous snapshot until publication succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal error if the checkpoint cannot be encoded or persisted.
     pub fn persist_query_projection_checkpoint(
         &self,
         checkpoint: Option<QueryProjectionCheckpoint>,
-    ) {
+    ) -> Result<(), QueryProjectionCheckpointJournalError> {
         let _persistence_guard = self
             .query_projection_checkpoint_journal_persistence_lock
             .lock();
         let path = self.query_projection_checkpoint_journal_path();
-        let mut journal = self.query_projection_checkpoint_journal.write();
-        journal.set_latest(checkpoint);
         if path.as_os_str().is_empty() {
-            return;
+            self.query_projection_checkpoint_journal
+                .write()
+                .set_latest(checkpoint);
+            return Ok(());
         }
+        let mut candidate = QueryProjectionCheckpointJournal::new(path.clone());
+        candidate.set_latest(checkpoint);
         let tmp_path = path.with_extension("norito.tmp");
         let measure_bytes = |path: &Path| -> Option<u64> {
             match std::fs::metadata(path) {
@@ -29572,24 +29595,15 @@ impl State {
             .kura
             .begin_total_disk_usage_mutation()
             .with_resource_paths(vec![path.clone(), tmp_path.clone()]);
-        let persistence_succeeded = match journal.persist() {
-            Ok(()) => true,
-            Err(err) => {
-                warn!(
-                    ?err,
-                    path = %path.display(),
-                    "failed to persist query projection checkpoint journal"
-                );
-                false
-            }
-        };
+        // Account for any on-disk residue before returning a persistence failure.
+        let persistence = candidate.persist();
         let after_bytes = match (measure_bytes(&path), measure_bytes(&tmp_path)) {
             (Some(main), Some(tmp)) => Some(main.saturating_add(tmp)),
             _ => None,
         };
         if let (Some(before_bytes), Some(after_bytes)) = (before_bytes, after_bytes) {
             self.kura.update_disk_usage_delta(before_bytes, after_bytes);
-            if persistence_succeeded {
+            if persistence.is_ok() {
                 accounting_mutation.finish();
             } else {
                 // A measurable residue is not a completed journal publication.
@@ -29604,21 +29618,28 @@ impl State {
                 );
             }
         }
+        persistence?;
+        *self.query_projection_checkpoint_journal.write() = candidate;
+        Ok(())
     }
     #[cfg(any(test, feature = "iroha-core-tests"))]
     /// Build and persist a query projection checkpoint from the current index snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal error if the checkpoint cannot be encoded or persisted.
     pub fn publish_query_projection_checkpoint(
         &self,
         emitted_at_unix: u64,
         shards: Vec<QueryProjectionCheckpointShard>,
-    ) -> QueryProjectionCheckpoint {
+    ) -> Result<QueryProjectionCheckpoint, QueryProjectionCheckpointJournalError> {
         let checkpoint = QueryProjectionCheckpoint::from_index_status(
             self.query_index_status_snapshot(),
             emitted_at_unix,
             shards,
         );
-        self.persist_query_projection_checkpoint(Some(checkpoint.clone()));
-        checkpoint
+        self.persist_query_projection_checkpoint(Some(checkpoint.clone()))?;
+        Ok(checkpoint)
     }
     #[cfg(any(test, feature = "iroha-core-tests"))]
     /// Validate uploaded shard archives against the current query-index snapshot and
@@ -29654,13 +29675,13 @@ impl State {
     ///
     /// # Errors
     ///
-    /// Returns [`QueryProjectionCheckpointPlanError`] when the uploaded shards do not
-    /// form a coherent immutable checkpoint for the current query-index snapshot.
+    /// Returns [`QueryProjectionCheckpointPublishError::Plan`] for invalid archives or
+    /// [`QueryProjectionCheckpointPublishError::Journal`] if persistence fails.
     pub fn publish_query_projection_checkpoint_from_archives<I>(
         &self,
         emitted_at_unix: u64,
         uploads: I,
-    ) -> Result<QueryProjectionCheckpoint, QueryProjectionCheckpointPlanError>
+    ) -> Result<QueryProjectionCheckpoint, QueryProjectionCheckpointPublishError>
     where
         I: IntoIterator<Item = (QueryProjectionShardArchive, BlobDigest, StorageTicketId)>,
     {
@@ -29671,7 +29692,7 @@ impl State {
                 .map(QueryProjectionUploadedShardArchive::from),
         )?;
         let checkpoint = plan.into_checkpoint();
-        self.persist_query_projection_checkpoint(Some(checkpoint.clone()));
+        self.persist_query_projection_checkpoint(Some(checkpoint.clone()))?;
         Ok(checkpoint)
     }
     #[cfg(test)]
@@ -39664,14 +39685,6 @@ pub trait StateReadOnly: WorldStateSnapshot {
         {
             return Ok(Some(Duration::from_millis(native.creation_time_ms())));
         }
-        // The run at the cut: A is archived, and its audited header gives the clock.
-        #[cfg(feature = "taira-cut")]
-        if let Some(archived) = self.kura().taira_cut_tip().filter(|archived| {
-            u64::try_from(height).ok() == Some(archived.height())
-                && Some(archived.block_hash()) == self.latest_block_hash()
-        }) {
-            return Ok(Some(archived.header().creation_time()));
-        }
         Ok(self
             .latest_block()?
             .map(|block| block.header().creation_time()))
@@ -49519,26 +49532,6 @@ pub(crate) mod deserialize {
     use iroha_model_base::topology::LaneId;
     include!("state/deserialize_core.rs");
     include!("state/deserialize_world.rs");
-
-    /// Reopen a locally built World through the ordinary bounded index and
-    /// native validation path. A component has no certified height or tip.
-    pub(super) fn reopen_taira_world(
-        input: &str,
-        budget: &iroha_allocation::AllocationBudget,
-    ) -> Result<World, StateRestoreError> {
-        let ivm = IVM::new(0);
-        let map =
-            SnapshotJsonMap::parse_admitted(input, "world", canonical_world_field_order(), budget)?;
-        parse_world_for_chain(
-            budget,
-            map,
-            &IvmSeed {
-                ivm: &ivm,
-                _marker: PhantomData,
-            },
-            None,
-        )
-    }
 }
 include!("state/default_oracle.rs");
 #[cfg(test)]

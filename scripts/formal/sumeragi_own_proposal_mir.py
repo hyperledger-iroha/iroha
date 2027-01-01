@@ -706,7 +706,7 @@ bb62: _126 = WireMessage::Proposal(move _127); _156 = const false; _123 = Core::
 bb63: _156 = const false; _135 = &mut Core.out; _157 = const false; _137 = move _121; _162 = const false; _138 = move _3; _136 = Action::DisseminatePayload { peers: move _137, body: move _138 }; _134 = @Vec::<Action>::push(move _135, move _136) => bb64;
 bb64: _141 = &_110; _140 = <message::Proposal as Clone>::clone(move _141) => bb65;
 bb65: _139 = @Option::<message::Proposal>::Some(move _140); drop((Core.mine.0: @Option<message::Proposal>)) => bb66;
-bb66: (Core.mine.0: @Option<message::Proposal>) = move _139; _143 = copy Core.now; _142 = @Option::<u64>::Some(move _143); Core.proposal_sent_at = move _142; _145 = &Core.proposal; _144 = @Option::<machine::Held>::@heldOp(move _145) => bb68;
+bb66: (Core.mine.0: @Option<message::Proposal>) = move _139; _143 = copy Core.now; _142 = @Option::<u64>::Some(move _143); Core.proposal_sent_at = move _142; _145 = &Core.proposal; _144 = @Option::<Held>::@heldOp(move _145) => bb68;
 bb68: switchInt(move _144) -> [0: bb70, otherwise: bb69];
 bb69: _147 = @Option::<&types::PublicKey>::None; _155 = const false; _148 = move _110; _146 = proposal::<impl Core>::accept_proposal(copy _1, move _147, move _148, copy _9, copy _12) => bb109;
 bb70: _157 = const false; switchInt(copy _155) -> [0: bb71, otherwise: bb85];
@@ -885,12 +885,7 @@ propose.rs::request_authoring | FreshBuild.authoring = move _;
 propose.rs::on_payload_authored | _ = &mut FreshBuild.authoring;
 propose.rs::propose_block | drop(SafetyRecord.proposal);
 propose.rs::propose_block | SafetyRecord.proposal = move _;
-propose.rs::propose_block | SafetyRecord.proposal = move _;
-former | drop(SafetyRecord.proposal) -> [return: bb18, unwind terminate(cleanup)];
-predecessor::give_back | drop(SafetyRecord.proposal);
-predecessor::give_back | drop(SafetyRecord.proposal) -> [return: bb90, unwind terminate(cleanup)];
-predecessor::give_back | drop(SafetyRecord.proposal);
-predecessor::give_back | drop(SafetyRecord.proposal) -> [return: bb113, unwind terminate(cleanup)];""",
+propose.rs::propose_block | SafetyRecord.proposal = move _;""",
     'frame': """broadcast
 certified_results
 certified_results::{closure#0}

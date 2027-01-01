@@ -7,12 +7,12 @@
 //! the transport `N` (P2P in the node, in-memory in tests), the file record and body stores,
 //! Kura, the system clock and the State executor.
 
+#[cfg(test)]
+mod archive_end_tests;
 mod configuration;
 #[cfg(test)]
 mod portable_resume_tests;
 mod replay;
-#[cfg(test)]
-pub(crate) mod taira_cut_refusal_tests;
 pub use configuration::consensus_configuration_fingerprint;
 /// Offline replay check of a copied store with this build (`iroha3d --check-replay`).
 pub use replay::check as replay_check;
@@ -20,22 +20,6 @@ pub use replay::check as replay_check;
 pub(crate) use replay::original_source_fixture_for_test as isolated_replay_source_fixture_for_test;
 pub(crate) use replay::{IsolatedNativeReplay, IsolatedReplayError, ReplayedNativeTransport};
 pub use replay::{NativeReplaySeed, NativeReplaySeedError};
-// One-time source for the cut of the original Taira network. No node package enables it.
-#[cfg(feature = "taira-cut")]
-mod taira_cut;
-#[cfg(feature = "taira-cut")]
-pub use taira_cut::{
-    PreparedTairaCut, RunningTairaCut, TairaCutInputs, TairaCutTrial, prepare_at_taira_cut,
-};
-/// Whether this build carries the one-time source at A of the original Taira network.
-///
-/// True only with the Cargo feature `taira-cut`. A node package asserts at compile time that it
-/// is false: a build that selects a node together with the program of the cut would otherwise
-/// give the node that source, because Cargo unifies the features of one build.
-///
-/// TODO: delete this constant with the feature after the adoption.
-pub const TAIRA_CUT_SOURCE: bool = cfg!(feature = "taira-cut");
-
 use std::{
     path::PathBuf,
     sync::Arc,

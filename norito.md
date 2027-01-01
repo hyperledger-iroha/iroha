@@ -548,6 +548,15 @@ decoders accept canonical `[len = 1][byte]` runs in one pass with the same
 checks and charges in the original order; any other input takes the
 per-element decoder and its original rejection. The bytes are unchanged.
 
+Unmetered buffers and unbounded streams batch length-prefixed fields into
+fixed stack storage for vectors, arrays and borrowed element slices of
+other built-in fixed-width scalars.
+Each scalar uses its little-endian wire width, including eight bytes for
+pointer-sized integers. The encoder checks the total extent before issuing a
+fallible buffer reservation. An unbounded counter can use that extent directly.
+Arrays still omit the count. Exact scopes, recorded child lengths, scratch
+destinations, comparisons and metered work retain individual field writes.
+
 Element sequences of derived records whose only encoded field is a `[u8; N]`,
 `N <= 126`, emit their `[len = N + 1][len = N][N raw bytes]` elements from a
 stack block in the layouts with compact lengths. Bounded work and count scopes
@@ -583,6 +592,20 @@ elements. The slice readers for maps, sets, queues, lists and heaps reserve
 the destination before charging cumulative elements. Vector readers validate
 all framed element spans before reserving the destination. A zero charge
 still checks its layer limit.
+Raw and element-framed byte vectors, fixed-width scalar vectors, deques and
+binary heaps request exact destination capacity for the declared count.
+This avoids spare slots for short collections without changing the order or
+size of budget charges.
+
+For framed fixed-width scalars in vectors, deques, linked lists, sets and
+binary heaps, the slice reader checks every declared length before decoding
+values or inserting entries. A late framing error therefore precedes a
+duplicate set entry. Uniform prefixes let the reader compute field positions
+by stride. A single budget can admit the field bytes in one atomic charge.
+Nested budgets, tight limits and irregular framing use the ordered field
+walk so the first error and partial charges stay the same. Both paths retain
+the logical span charge without allocating a table of offsets. Diagnostic
+tracing still uses the general planner.
 
 Sequence plans follow the declared layout.
 
@@ -1076,11 +1099,19 @@ raw bytes only in dense layout. Count inspection checks the declared count
 and minimum extent without validating the elements or checksum. Collectors
 charge the same destination storage as slice decoders and reject duplicate
 set elements and map keys. Each decoded field must consume its entire span.
+The byte vector collector reads directly into its exact-sized destination,
+initializing it in bounded chunks. Streaming maps reuse separate key and
+value buffers. Each starts at the first nonempty field's size. A replacement
+can double the previous capacity for reuse, with spare capacity bounded by
+the field limit and the bytes left after this field. The full new capacity
+counts against the cumulative allocation budget before reading the body.
 
 A sequence can continue after an invalid value if the reader consumed its
 complete body. An incomplete body, malformed prefix or failed map field ends
 iteration. Call `finish()` to drain unread fields and verify framing and
-checksum, including for an empty map. Draining skips value decoding.
+checksum, including for an empty map. Draining checks field limits and
+charges declared field bytes without decoding values or allocating field
+storage. One fixed-size buffer suffices for all unread bodies.
 
 Explicitly unbounded low-level decode scopes remain an internal trusted-data
 concern; public byte-slice framed and exact-slice boundaries retain their
@@ -1141,8 +1172,11 @@ hiding beneath a typed outer object or array.
 
 Lexical preflight keeps one fixed-stack entry per open array or object. The
 native `Value` parser retains the first 64 container counts in opening order
-and refills this fixed buffer at the next unrecorded subtree. It still charges
-each count immediately before reserving that container's storage. Document
+and refills this fixed buffer at the next unrecorded subtree. Refills count
+direct separators outside strings in the already validated input. For up to
+four nested refills, the parser also caches the count of the longest container
+of at least 4 KiB at each depth to avoid repeated scans of large subtrees. It
+charges each count immediately before reserving that container's storage. Document
 and single-value scans reject trailing commas immediately. When counting
 entries for a typed visitor, the scanner leaves that error to the visitor
 to report on the next entry request or when the visitor finishes.
@@ -1150,8 +1184,26 @@ Preflight, the token reader and native value parsing share the number
 grammar. Range checks happen during conversion, so a reader can return
 the original spelling of a number outside the native range.
 
+Outside a decode scope, `json::to_value` can construct built-in integer and
+boolean values directly. It chooses the same number variant as parsing the
+decimal spelling. Custom writers, floating-point values and conversions under
+active decode limits still use the JSON parser.
+
+Rust `validate_json` and `Parser::skip_value` reuse the checked value boundary
+when there are no object entries and every number is an integer spelled in
+at most 19 bytes. Such integers fit even with a leading minus sign. Decimals,
+exponents and longer integers still pass through the native number parser.
+The semantic walk borrows plain object keys, decodes escaped keys once and
+compares their exact decoded text after each complete child. Up to four keys
+per object fit in its traversal frame. Wider objects use a fallibly reserved
+hash set. Under `DecodeLimits`, the frame stack and each table allocation
+are charged before reservation. Both borrowed and escaped keys retain the
+decoded byte charge and field limit.
+
 JSON decoding also enforces every active `DecodeLimits` nesting budget against
-the complete structure before allocating decoder storage. The root requires no
+the complete structure before allocating decoder storage. The iterative native
+`Value` parser and semantic skip use that peak check throughout the walk.
+Neither invokes user decoders or changes the inherited depth. The root requires no
 additional depth: a scalar or empty container fits a zero-depth budget, while
 each nested value consumes one level. A peak check preserves the original
 scope, relative depth and refusal provenance without advancing depth or
@@ -1170,11 +1222,17 @@ the input does not fund a second copy. Scalar and empty native `Value` variants
 need no element or heap charge. Transparent `Option` and `Box` conversions do
 not duplicate collection counts; `Box` still charges its own storage.
 
-The default `JsonDeserialize::json_from_value` adapter serializes its native
-`Value` input through the count-first bounded writer. Its exact temporary JSON
-buffer is charged to the active decode scope before allocation; the subsequent
-typed parser retains that scope and independently charges its destination owners.
-This complete-document scratch is not a single decoded string field.
+The built-in `Value` copier checks the entire tree's depth before charging
+storage and then copies the admitted children without rescanning subtrees.
+Scalar and empty roots check depth directly. Generic typed conversions keep
+their own depth checks.
+
+The default `JsonDeserialize::json_from_value` adapter renders native numbers,
+booleans and null into a checked 39-byte stack buffer. Other values use the
+count-first bounded writer. Both paths charge the exact temporary JSON length
+to the active decode scope before typed parsing. The typed parser retains that
+scope and independently charges its destination owners. The complete temporary
+document has no per-string field limit.
 
 The checked writers for native `Value` trees and already validated JSON text
 both admit an empty array or object at structural depth 33. A populated
@@ -1188,8 +1246,25 @@ active `max_field_bytes` limit.
 Escapes count their decoded bytes, including object keys and hexadecimal string
 fields; quoting and escape spelling do not add field bytes. The original scope
 and error provenance are retained. Existing owned-string allocation charges
-remain single charges. Arena and inline tape string readers borrow plain text.
-For escaped text they count decoded bytes before reserving space, then write
+remain single charges.
+
+URL values and owned URL keys check the field limit and charge the decoded
+UTF-8 length once before URL parsing. Plain text borrows the source.
+Escaped text uses an exact temporary string. Map readers separately charge
+the escaped key spelling they retain for duplicate diagnostics. The URL
+charge measures input bytes and excludes URL normalization and internal
+parser storage.
+
+JSON durations normalize excess nanoseconds into seconds. An addition that
+would exceed `Duration::MAX` returns a decode error.
+
+The JSON parser decodes fixed-size hexadecimal arrays from the validated
+string directly into the array. It preserves the logical string charge and
+checks the decoded length before interpreting digits, including across escape
+boundaries. A length mismatch needs no input-sized temporary string.
+
+Arena and inline tape string readers borrow plain text. For escaped text
+they count decoded bytes before reserving space, then write
 directly into the reusable arena. Key hashing and exact field matching consume
 the same decoded UTF-8 chunks without allocating a string. This field check does
 not replace arena allocation accounting
@@ -1208,9 +1283,13 @@ they successfully enter is released when the write returns, including byte,
 depth and unsupported-leaf refusals. A refused entry never releases an inherited
 level. Partial bytes and the exact original error remain with the sink owner;
 cleanup does not retry through an unbounded string or grant allocation credit.
-The streaming base64 writers retain the first sink refusal even if the binary
-serializer ignores the I/O error. They stop before any further digits, padding
-or closing quote.
+The built-in counter admits complete base64 and uppercase hexadecimal blocks
+by encoded length. The exact writer fills the admitted range directly. The
+ordinary string writer batches up to 256 ASCII bytes on the stack. Custom
+sinks still receive individual digits by default. All paths preserve the
+accepted prefix on refusal, including a cutoff inside a block. The streaming
+writers retain the first sink refusal even if the binary serializer ignores
+the I/O error. They stop before any further digits, padding or closing quote.
 Generated empty tuple enum variants retain their tuple pattern and canonical
 tag/content bytes.
 
@@ -2100,9 +2179,36 @@ NCB readers enforce the following rules.
   boundary. Equal adjacent offsets encode an empty field.
 - Trailing bytes after the NCB payload are rejected.
 
-Integer columns use little-endian words. Rust views can borrow fixed-width
-columns directly on suitably aligned little-endian inputs. They reconstruct
-the same values for unaligned inputs, big-endian hosts and delta columns.
+Integer columns use little-endian words. Rust views borrow fixed-width
+columns as byte arrays at any input alignment, including after the adaptive
+tag. `ids_slice()` exposes a native integer slice only for aligned fixed IDs
+on little-endian hosts. Indexed views store expanded delta columns.
+
+For `(u64, u32, bool)` blocks the Rust reader checks header padding, the
+minimum extent of both columns and the trailing flag bitmap before allocating. It
+keeps the flags outside the varint input. Owned decoding writes both columns
+directly into one row vector and charges only that storage and the row count.
+The decoder still checks each signed addition and the destination width.
+With a tight budget, an invalid bitmap fails before the row reservation,
+while a row-budget refusal can precede an invalid delta.
+
+Rust optional and enum blocks enforce `MAX_CACHE_ROWS` before expanding
+deltas. Indexed optional views cache the number of present values before
+each 256-row chunk. Sequential decoding consumes one dense value per set
+presence bit and skips that cache. The same row limit applies to both paths.
+
+Under `DecodeLimits`, Rust NCB decoders charge expanded integer columns,
+presence and tag indexes, the owned row vector and the bytes copied into
+its strings or byte vectors before each allocation. Reading the view charges
+the string blob separately. A borrowed dictionary stores each distinct name
+once. Materialization counts the UTF-8
+bytes of every occurrence, including repeated names in enum rows. The
+per-field limit applies to the encoded blob and the cumulative allocation
+limit covers the expanded result. Calling `materialize_ncb` on an existing
+view uses the allocation budget active at the time of the call.
+Four-column string views check dictionary codes on access. Owned decoding
+checks every code before allocating rows or copying names, including when
+no decode budget is active.
 
 Delta columns start with a fixed-width base when nonempty. Each following
 value stores its signed difference from the previous unsigned value as a
@@ -2124,9 +2230,10 @@ The Rust adaptive writer uses AoS if the combined string bytes exceed `u32`.
 Enum rows store one byte per tag after the IDs, with `0` for `Name` and
 `1` for `Code`. Each variant stores its values in row order in a separate
 four-byte-aligned column. Code deltas span intervening `Name` rows. The
-Rust writer reads both variants directly from the input. The Rust reader
-indexes each group of 64 tags with a name mask and the count of preceding
-names. It uses that same in-memory index for row lookups and filtered scans.
+Rust writer reads both variants directly from the input. After validating
+all tags, sequential decoding consumes the next name or code in row order.
+Only indexed views allocate and charge a name mask and preceding name count
+per 64 tags. Row lookups and filtered scans share that index.
 
 Rust AoS and NCB views both return `EnumBorrow` from `payload(i)`. A name
 borrows the input bytes, so callers can drop the view and pass the payload
@@ -2149,7 +2256,9 @@ length of the distinct names. Including padding before the following u32
 column, offsets cost `n + 1 + ceil(B/4)` four-byte words.
 A dictionary costs `n + d + 2 + ceil(U/4)` words, including its entry count,
 offsets and row codes. Ties use offsets. The encoder assigns codes in order
-of first occurrence. The four-column shape has a 1,024-entry dictionary cap
+of first occurrence. During hash lookup, consecutive references to the same
+string slice reuse its code. Equal text in distinct slices still gets the
+same code by content. The four-column shape has a 1,024-entry dictionary cap
 for automatic and explicit selection. Enum rows allow any representable
 dictionary size and also support explicitly forcing either layout. Their
 adaptive encoder can use a dictionary when the repeated names exceed the
@@ -2195,6 +2304,9 @@ The row count precedes a version byte (`0x01`) except in enum bodies, where
 the rows immediately follow the count. Owned decoders require an exact body.
 Borrowed views consume the declared rows from a prefix and validate UTF-8
 when the caller requests a name.
+For `(u64, u32, bool)` the Rust decoder admits the row-storage budget, then
+checks the exact body extent before allocating. It reads each 13-byte row
+as two little-endian integers and a flag.
 
 The Rust writer sizes each standalone AoS body before allocating it. The size
 includes the active length prefixes, discriminants and present fields. A small
@@ -2206,13 +2318,18 @@ When the row count exceeds the NCB `u32` limit, adaptive writers use AoS.
 
 The Python and Kotlin helpers use compact lengths. They check the row count
 against the remaining body before allocating rows, bound each variable-length
-field and reject malformed UTF-8 in names. In Rust, the owned three- and
-four-column string decoders check the complete byte-row structure, then
-validate UTF-8 while reusing each name's allocation.
+field and reject malformed UTF-8 in names. Rust charges row-vector storage
+for both views and owned rows under `DecodeLimits`. Each field prefix charges
+its declared bytes once. The owned three- and four-column plain string
+decoders validate names while reading rows. After invalid UTF-8 they skip
+further name copies and finish checking the body so structural and budget
+errors retain precedence.
+
 Compact field lengths below 128 occupy one byte, which the row writer appends
 directly. The count prefix already records the body's compact-length use.
-The four-column byte decoder can step through consecutive equal short fields
-using their common row width. It checks and accounts for each row's own prefix.
+Three- and four-column byte and string decoders can step through consecutive
+equal short fields using their common row width. They check and account for
+each row's own prefix.
 
 ## Derived Record Layout
 

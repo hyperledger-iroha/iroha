@@ -11112,9 +11112,9 @@ export declare class ToriiBrowserClient {
   getSccpCapabilitiesV1(options?: SccpPublicReadOptionsV1): Promise<SccpCapabilitiesV1>;
   /** Every native bond record (`GET /v1/bonds`). */
   listBonds(options?: BondRecordPageOptions): Promise<BondRecordPage>;
-  /** One native bond record (`GET /v1/bonds/{bond_id}`); null when the bond is not registered. */
+  /** One native bond record (`GET /v1/bonds/{bond_id}`); null when the reader sees no such bond. */
   getBond(bondId: string, options?: { signal?: AbortSignal }): Promise<BondRecordJson | null>;
-  /** One page of a bond's record-date entitlements (`GET /v1/bonds/{bond_id}/entitlements`); null when the bond is not registered. */
+  /** One page of a bond's record-date entitlements (`GET /v1/bonds/{bond_id}/entitlements`); null when the reader sees no such bond. */
   getBondEntitlements(
     bondId: string,
     options?: BondEntitlementPageOptions,
@@ -11513,13 +11513,13 @@ export declare class ToriiClient {
   getSccpRegistryV1(options?: SccpPublicReadOptionsV1): Promise<SccpRouteV1[]>;
   listSccpRecentMessagesV1(options?: SccpRecentMessagesOptionsV1): Promise<SccpRecentMessagesV1>;
   /** Every native bond record (`GET /v1/bonds`): terms, schedule, lifecycle and servicing state. */
-  listBonds(options?: BondRecordPageOptions): Promise<BondRecordPage>;
-  /** One native bond record (`GET /v1/bonds/{bond_id}`); null when the bond is not registered. */
-  getBond(bondId: string, options?: { signal?: AbortSignal }): Promise<BondRecordJson | null>;
-  /** One page of a bond's record-date entitlements (`GET /v1/bonds/{bond_id}/entitlements`); null when the bond is not registered. */
+  listBonds(options?: BondRecordPageOptions & CanonicalRequestOptions): Promise<BondRecordPage>;
+  /** One native bond record (`GET /v1/bonds/{bond_id}`); null when the reader sees no such bond. */
+  getBond(bondId: string, options?: CanonicalRequestOptions): Promise<BondRecordJson | null>;
+  /** One page of a bond's record-date entitlements (`GET /v1/bonds/{bond_id}/entitlements`); null when the reader sees no such bond. */
   getBondEntitlements(
     bondId: string,
-    options?: BondEntitlementPageOptions,
+    options?: BondEntitlementPageOptions & CanonicalRequestOptions,
   ): Promise<BondEntitlementPage | null>;
   resolveIdentifier(
     options: IdentifierResolutionRequestOptions,
@@ -12346,7 +12346,7 @@ export declare class ToriiClient {
   ): Promise<SubscriptionCreateResponse>;
   getSubscription(
     subscriptionId: string,
-    options?: { signal?: AbortSignal },
+    options?: CanonicalRequestOptions,
   ): Promise<SubscriptionGetResponse | null>;
   pauseSubscription(
     subscriptionId: string,

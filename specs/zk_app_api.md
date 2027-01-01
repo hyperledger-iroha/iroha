@@ -30,8 +30,12 @@ ledger paths:
   the deterministic V1 generators and callers cannot submit another parameter
   set. The complete derived parameter fingerprint is absorbed into the opening
   transcript. The route applies the finite `zk.ipa_commitment` diagnostic
-  bounds and `zk.max_verify_batch`, then admits work through Torii's general
-  and heavy-query limits before moving
+  bounds and `zk.max_verify_batch`. Each request costs one unit of the proof
+  rate limit; the decoded batch costs one unit for each started 256 domain
+  elements of every proof, capped to the burst and charged before the first
+  verification. A batch that is refused then keeps its first unit spent, and
+  `Retry-After` names the time until the bucket can pay the whole batch. The
+  route admits work through Torii's general and heavy-query limits before moving
   decoding and verification to a blocking worker; owned permits remain with
   that physical worker if the HTTP request is cancelled. Requests must declare
   exactly one `Content-Type`: `application/json` (optionally with the single
@@ -236,8 +240,8 @@ api_tokens = ["example-token-value-at-least-32-bytes"]
 proof_rate_per_minute = 120           # steady-state tokens/min (None to disable rate limiting)
 proof_burst = 60                      # burst tokens per endpoint key
 proof_max_body_bytes = 8_388_608      # maximum submission payload size (bytes)
-proof_body_max_inflight = 8           # aggregate pre-parse proof body admission
-proof_body_read_timeout_ms = 15000    # absolute deadline for each admitted proof body
+proof_body_max_inflight = 8           # authenticated proof bodies in work at once
+proof_body_read_timeout_ms = 15000    # absolute deadline for reading each proof body
 proof_max_list_limit = 200            # maximum allowed `limit` for proofs list
 proof_request_timeout_ms = 1000       # wall-clock timeout for list/count
 proof_cache_max_age_secs = 30         # Cache-Control max-age for proof fetches

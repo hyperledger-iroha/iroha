@@ -16,7 +16,6 @@ mod membership_storage;
 mod native_sidecar_transaction;
 mod runtime_boundary;
 mod sidecar_index_extents;
-pub mod taira_append;
 #[cfg(any(test, feature = "iroha-core-tests"))]
 pub(crate) mod taira_fixture;
 mod taira_history;
@@ -96,8 +95,6 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 pub use taira_history::TairaArchiveV1;
-#[cfg(feature = "taira-cut")]
-pub use taira_history::TairaCutPinsV1;
 impl From<CommittedBlock> for iroha_data_model::block::SharedSignedBlock {
     fn from(value: CommittedBlock) -> Self {
         value.into_shared()
@@ -168,6 +165,8 @@ std::thread_local! {
     pub(crate) static INDEX_TREE_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static INDEX_STRUCTURE_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static APPEND_FRAME_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Run once after the reader has released the resident chain and before it consults storage.
+    static AFTER_BLOCK_READ_SNAPSHOT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     /// Bodies this thread decoded after a storage read while it held the cold-decode lock and
     /// not the block-store lock.
     static FRAME_DECODES_OUTSIDE_STORE_LOCK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -5929,7 +5928,11 @@ impl Kura {
                 .checked_sub(1)
                 .and_then(|previous| data.known_hash(previous));
             let cached_block = data.cached_body(idx);
-            let should_cache = idx + self.blocks_in_memory.get() >= data.len();
+            // Strict startup and append already publish both hash indexes. Rechecking the
+            // chain length after an append would turn a valid read of its prefix into a miss.
+            // Only the read-only Fast store learns recent hashes on demand.
+            let should_cache = data.dense_entries().is_none()
+                && idx >= data.len().saturating_sub(self.blocks_in_memory.get());
             (
                 idx,
                 known_hash,
@@ -5939,6 +5942,10 @@ impl Kura {
                 data.len(),
             )
         };
+        #[cfg(test)]
+        if let Some(observe) = AFTER_BLOCK_READ_SNAPSHOT.take() {
+            observe();
+        }
         let expected_hash = known_hash
             .or_else(|| self.get_durable_block_hash(block_height))
             .ok_or(Error::CanonicalBlockWireMismatch {

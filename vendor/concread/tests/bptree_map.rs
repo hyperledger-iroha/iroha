@@ -131,3 +131,59 @@ fn bptree_remove_1() {
         assert!(bptree_map_write_tx.remove(&key).is_some());
     }
 }
+
+/// Run with `cargo test --release -p concread --test bptree_map benchmark_full_iterator_count -- --ignored --nocapture`.
+#[test]
+#[ignore = "optimized timing comparison"]
+fn benchmark_full_iterator_count() {
+    use std::hint::black_box;
+    use std::time::{Duration, Instant};
+
+    fn median_ns(expected: usize, count: impl Fn() -> usize) -> f64 {
+        let batch = |calls: usize| {
+            let start = Instant::now();
+            let mut sum = 0;
+            for _ in 0..calls {
+                sum += black_box(count());
+            }
+            let elapsed = start.elapsed();
+            assert_eq!(sum, expected * calls);
+            elapsed
+        };
+        // Short batches limit the effect of scheduler delays on a shared host.
+        let mut calls = 1;
+        while (0..3).any(|_| batch(calls) < Duration::from_micros(200)) {
+            calls *= 2;
+        }
+        let mut samples = [Duration::ZERO; 31];
+        for sample in &mut samples {
+            *sample = batch(calls);
+        }
+        samples.sort_unstable();
+        samples[samples.len() / 2].as_nanos() as f64 / calls as f64
+    }
+
+    fn compare<I: Iterator>(name: &str, expected: usize, make: impl Fn() -> I) {
+        // The default Iterator::count folds over every item. Keep that traversal
+        // as a reference even when the concrete iterator specializes count.
+        let scan = median_ns(expected, || make().fold(0, |n, _| n + 1));
+        let count = median_ns(expected, || make().count());
+        println!("{name} remaining={expected} fold={scan:.2} ns count={count:.2} ns");
+    }
+
+    for size in [0, 32, 4096, 65_536] {
+        let map: BptreeMap<usize, usize> = (0..size).map(|key| (key, key * 3)).collect();
+        let read = map.read();
+        compare("iter", size, || black_box(&read).iter());
+        compare("keys", size, || black_box(&read).keys());
+        compare("values", size, || black_box(&read).values());
+        if size >= 2 {
+            compare("mixed", size - 2, || {
+                let mut iter = black_box(&read).iter();
+                black_box(iter.next());
+                black_box(iter.next_back());
+                iter
+            });
+        }
+    }
+}

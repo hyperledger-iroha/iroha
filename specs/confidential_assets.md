@@ -123,7 +123,10 @@ asset id, the latest observed block height, the policy’s `current_mode`, the m
 effective at that height (conversion windows temporarily report `Convertible`), and the
 expected `vk_set_hash`/Poseidon/Pedersen parameter identifiers. Swift SDK consumers can call
 `ToriiClient.getConfidentialAssetPolicy` to receive the same data as typed DTOs without
-hand-written decoding. When a governance transition is pending the response also embeds:
+hand-written decoding. An unsigned request sees asset definitions of public data spaces. The
+signature of an account with a read grant adds the data spaces it may read, and a definition that
+is not visible answers like one that does not exist. When a governance transition is pending the
+response also embeds:
 
 - `transition_id` — audit handle returned by `ScheduleConfidentialPolicyTransition`.
 - `previous_mode`/`new_mode`.

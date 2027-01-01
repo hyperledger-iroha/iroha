@@ -153,6 +153,23 @@ fn bench_enum_decode(c: &mut Criterion) {
                 std::hint::black_box(decoded.len())
             })
         });
+        for (layout, body) in [
+            ("NCB_materialize", &ncb_bytes),
+            ("NCB_dict_delta_materialize", &ncb_dict_code_delta_bytes),
+        ] {
+            let mut tagged = vec![ncb::ADAPTIVE_ENUM_TAG_NCB];
+            tagged.extend_from_slice(body);
+            group.bench_function(BenchmarkId::new(layout, n), |b| {
+                b.iter_batched(
+                    || tagged.as_slice(),
+                    |bytes| {
+                        ncb::decode_rows_u64_enum_bool_adaptive(std::hint::black_box(bytes))
+                            .unwrap()
+                    },
+                    criterion::BatchSize::LargeInput,
+                )
+            });
+        }
         group.bench_with_input(BenchmarkId::new("NCB_enum_view_iter", n), &n, |b, _| {
             b.iter(|| {
                 let view = ncb::view_ncb_u64_enum_bool(&ncb_bytes).unwrap();

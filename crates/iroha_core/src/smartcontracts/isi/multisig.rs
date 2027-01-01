@@ -7,11 +7,10 @@ pub(crate) use fee_proposal::{
     fee_proposal_key_is_unused, read_pending_fee_proposal, read_registered_account_state,
     read_settled_fee_proposal,
 };
+#[cfg(test)]
+use reservations::taira_reservation_rows;
 pub(crate) use reservations::validate_reservation_history;
-pub use reservations::{
-    TairaReservationCommitment, measure_taira_reservations, taira_reservation_rows,
-    verify_restored_reservations, verify_taira_reservations,
-};
+pub use reservations::{TairaReservationCommitment, verify_restored_reservations};
 
 #[cfg(test)]
 pub(crate) use fee_proposal::install_executed_fee_proposal_fixture;
@@ -1040,12 +1039,20 @@ fn rekey_account_id(
             .smart_contract_state
             .insert(storage_key, norito::codec::Encode::encode(&record));
     }
+    // Even an account without aliases has a directory entry for its universal scope.
+    state_transaction
+        .world
+        .refresh_account_scope_directory_entry(old_account);
     if let Some(uaid) = account_value.uaid().copied() {
         state_transaction
             .world
             .uaid_accounts
             .insert(uaid, new_account.clone());
         state_transaction.rebuild_space_directory_bindings(uaid);
+    } else {
+        state_transaction
+            .world
+            .refresh_account_scope_directory_entry(new_account);
     }
     if let Some(sequence) = state_transaction
         .world
@@ -5351,6 +5358,12 @@ mod tests {
         );
         let new_key = checked_keypair();
         let new_account = new_account_id(&new_key);
+        let scope = tx
+            .world
+            .account_scope_directory()
+            .get(&old_account)
+            .cloned()
+            .expect("an unlabeled account has universal scope");
         rekey_account_id(&mut tx, &old_account, &new_account, Some(&domain_id))
             .expect("rekey should succeed");
         assert!(
@@ -5361,7 +5374,9 @@ mod tests {
             tx.world.account(&new_account).is_ok(),
             "new canonical account should be present after rekey"
         );
-        let _ = domain_id;
+        let directory = tx.world.account_scope_directory();
+        assert!(directory.get(&old_account).is_none());
+        assert_eq!(directory.get(&new_account), Some(&scope));
     }
     #[test]
     fn aliasless_rekey_removes_inbound_permissions_before_old_account_id_reuse() {
@@ -6390,7 +6405,7 @@ mod tests {
     fn multisig_register_uaid_binds_the_derived_id_and_rejects_identity_changes_or_adoption() {
         use iroha_data_model::nexus::UniversalAccountId;
         tx!(state, block, tx, World::new(), "multisig-uaid-registration");
-        let domain_id = DomainId::try_new("bsp", "cbsi").expect("domain");
+        let domain_id = DomainId::try_new("branch", "reserve").expect("domain");
         let owner = new_account_id(&checked_keypair());
         domain!(tx, owner, domain_id, "domain registration");
         account!(tx, owner, domain_id, owner, "owner registration");
@@ -6519,7 +6534,7 @@ mod tests {
             World::new(),
             "multisig-native-state-required"
         );
-        let domain_id = DomainId::try_new("bsp", "cbsi").expect("parse FI domain");
+        let domain_id = DomainId::try_new("branch", "reserve").expect("parse FI domain");
         let owner_id = new_account_id(&checked_keypair());
         domain!(tx, owner_id, domain_id, "domain registration");
         account!(tx, owner_id, domain_id, owner_id, "register owner");
@@ -6568,7 +6583,7 @@ mod tests {
             World::new(),
             "multisig-metadata-native-state-consistency"
         );
-        let domain_id = DomainId::try_new("bsp", "cbsi").expect("parse FI domain");
+        let domain_id = DomainId::try_new("branch", "reserve").expect("parse FI domain");
         let owner_id = new_account_id(&checked_keypair());
         domain!(tx, owner_id, domain_id, "domain registration");
         account!(tx, owner_id, domain_id, owner_id, "register owner");

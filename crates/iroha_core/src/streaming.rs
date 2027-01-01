@@ -4,7 +4,7 @@
 //! control-plane frames (key updates, content-key rotations) can be validated and made
 //! available to higher-level components.
 #[cfg(feature = "telemetry")]
-use crate::telemetry::StreamingTelemetry;
+use crate::telemetry::{StreamingFecParity, StreamingTelemetry};
 use crate::{
     IrohaNetwork, NetworkMessage,
     secure_file_metadata::{self, SecureMetadata},
@@ -75,6 +75,9 @@ use tokio::sync::broadcast;
 #[derive(Debug)]
 struct HeldSession {
     session: StreamingSession,
+    /// The viewer and publisher sessions of a single peer count independently.
+    #[cfg(feature = "telemetry")]
+    parity: Option<StreamingFecParity>,
     /// `None` for a session restored from the snapshot that has accepted nothing since: the
     /// snapshot does not record when a session was last active.
     last_active: Option<Instant>,
@@ -2099,6 +2102,8 @@ impl StreamingHandle {
             peer.id().clone(),
             HeldSession {
                 session,
+                #[cfg(feature = "telemetry")]
+                parity: None,
                 last_active: Some(now),
             },
         );
@@ -2127,13 +2132,9 @@ impl StreamingHandle {
     ///
     /// Feedback reports on a session that was negotiated before. It never opens one, so a
     /// peer that only sends feedback costs the node no session.
-    fn with_feedback_session<F, R>(
-        &self,
-        peer: &Peer,
-        mutate: F,
-    ) -> Result<R, StreamingProcessError>
+    fn with_feedback_session<F>(&self, peer: &Peer, mutate: F) -> Result<(), StreamingProcessError>
     where
-        F: FnOnce(&mut StreamingSession) -> Result<R, HandshakeError>,
+        F: FnOnce(&mut HeldSession) -> Result<(), HandshakeError>,
     {
         let role = if self.has_publisher_session(peer.id()) {
             CapabilityRole::Publisher
@@ -2150,9 +2151,9 @@ impl StreamingHandle {
                 .ok_or_else(|| StreamingProcessError::UnknownSession {
                     peer: peer.id().clone(),
                 })?;
-        let result = mutate(&mut held.session).map_err(StreamingProcessError::from)?;
+        mutate(held).map_err(StreamingProcessError::from)?;
         held.last_active = Some(Instant::now());
-        Ok(result)
+        Ok(())
     }
     fn map_for_role(&self, role: CapabilityRole) -> &RwLock<SessionMap> {
         match role {
@@ -2508,6 +2509,8 @@ impl StreamingHandle {
                 .entry(entry.peer.clone())
                 .or_insert_with(|| HeldSession {
                     session: StreamingSession::new(entry.role),
+                    #[cfg(feature = "telemetry")]
+                    parity: None,
                     last_active: None,
                 });
             if needs_install && let Some(material) = &self.key_material {
@@ -2577,24 +2580,28 @@ impl StreamingHandle {
         peer: &Peer,
         hint: &FeedbackHintFrame,
     ) -> Result<(), StreamingProcessError> {
-        self.with_feedback_session(peer, |session| session.process_feedback_hint(hint))
+        self.with_feedback_session(peer, |held| held.session.process_feedback_hint(hint))
     }
     fn handle_receiver_report(
         &self,
         peer: &Peer,
         report: &ReceiverReport,
     ) -> Result<(), StreamingProcessError> {
-        let parity =
-            self.with_feedback_session(peer, |session| session.process_receiver_report(report))?;
-        #[cfg(feature = "telemetry")]
-        if let Some(telemetry) = &self.telemetry {
-            telemetry.record_fec_parity(peer.id(), parity);
-            if let Some(diagnostics) = &report.sync_diagnostics {
-                telemetry.record_sync_diagnostics(diagnostics);
+        self.with_feedback_session(peer, |held| {
+            let parity = held.session.process_receiver_report(report)?;
+            // Update the gauge before another report or retirement can take this session.
+            #[cfg(feature = "telemetry")]
+            if let Some(telemetry) = &self.telemetry {
+                telemetry.record_fec_parity(&mut held.parity, parity);
             }
+            #[cfg(not(feature = "telemetry"))]
+            let _ = parity;
+            Ok(())
+        })?;
+        #[cfg(feature = "telemetry")]
+        if let (Some(telemetry), Some(diagnostics)) = (&self.telemetry, &report.sync_diagnostics) {
+            telemetry.record_sync_diagnostics(diagnostics);
         }
-        #[cfg(not(feature = "telemetry"))]
-        let _ = parity;
         if let Some(diagnostics) = &report.sync_diagnostics
             && let Some(violation) = self.sync_policy.violation(diagnostics)
         {
@@ -4139,6 +4146,8 @@ mod tests {
     fn retirement_takes_the_idlest_session_outside_the_protection_window() {
         let held = |role: CapabilityRole, last_active: Option<Instant>| HeldSession {
             session: StreamingSession::new(role),
+            #[cfg(feature = "telemetry")]
+            parity: None,
             last_active,
         };
         let peer_id = |index: usize| table_peer(index).id().clone();
@@ -4209,6 +4218,8 @@ mod tests {
     fn retirement_protects_only_the_sessions_of_connected_peers() {
         let held = |role: CapabilityRole, last_active: Option<Instant>| HeldSession {
             session: StreamingSession::new(role),
+            #[cfg(feature = "telemetry")]
+            parity: None,
             last_active,
         };
         let peer_id = |index: usize| table_peer(index).id().clone();
@@ -4873,6 +4884,76 @@ mod tests {
             .process_control_frame(&viewer_peer, &frame)
             .expect("valid manifest must be accepted");
     }
+    fn sample_receiver_report(stream_id: Hash) -> ReceiverReport {
+        ReceiverReport {
+            stream_id,
+            latest_segment: 8,
+            layer_mask: 0,
+            measured_throughput_kbps: 1_400,
+            rtt_ms: 45,
+            loss_percent_x100: 700,
+            decoder_buffer_ms: 100,
+            active_resolution: Resolution::R720p,
+            hdr_active: false,
+            ecn_ce_count: 0,
+            jitter_ms: 5,
+            delivered_sequence: 256,
+            parity_applied: 1,
+            fec_budget: 1,
+            sync_diagnostics: None,
+        }
+    }
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn fec_parity_occupancy_counts_both_roles_until_each_session_retires() {
+        let metrics = Arc::new(crate::telemetry::Metrics::default());
+        let uninstrumented = StreamingHandle::new();
+        let handle = uninstrumented
+            .clone()
+            .with_telemetry(StreamingTelemetry::new(Arc::clone(&metrics), true));
+        let peer = table_peer(0);
+        let report = ControlFrame::ReceiverReport(sample_receiver_report(hash_with(0x99)));
+        let occupancy = || {
+            ["0", "1", "2", "3", "4", "ge5"]
+                .iter()
+                .map(|bucket| {
+                    metrics
+                        .streaming_fec_parity_current
+                        .with_label_values(&[bucket])
+                        .get()
+                })
+                .sum::<u64>()
+        };
+        for (role, expected) in [(CapabilityRole::Viewer, 1), (CapabilityRole::Publisher, 2)] {
+            handle
+                .record_transport_capabilities(&peer, role, sample_resolution())
+                .expect("open session");
+            handle
+                .process_control_frame(&peer, &report)
+                .expect("report");
+            assert_eq!(occupancy(), expected);
+        }
+
+        // Both roles belong to the same peer. Retiring the older viewer leaves
+        // the publisher's report active, even through a handle without telemetry.
+        touch_table_sessions(&handle, 1..SNAPSHOT_MAX_ENTRIES_V1 - 1);
+        let later = Instant::now() + SESSION_RETIREMENT_PROTECTION + Duration::from_secs(1);
+        uninstrumented
+            .open_session(
+                &table_peer(SNAPSHOT_MAX_ENTRIES_V1),
+                CapabilityRole::Viewer,
+                later,
+                |_| Ok(()),
+            )
+            .expect("retire oldest session");
+        assert!(!holds_session(&handle, CapabilityRole::Viewer, &peer));
+        assert!(holds_session(&handle, CapabilityRole::Publisher, &peer));
+        assert_eq!(occupancy(), 1);
+        drop(handle);
+        assert_eq!(occupancy(), 1);
+        drop(uninstrumented);
+        assert_eq!(occupancy(), 0);
+    }
     #[test]
     fn feedback_frames_update_handle_parity() {
         let viewer_keys = checked_random_keypair();
@@ -4890,23 +4971,7 @@ mod tests {
             report_interval_ms: 0,
             parity_chunks: 0,
         };
-        let report = ReceiverReport {
-            stream_id: hint.stream_id,
-            latest_segment: 8,
-            layer_mask: 0,
-            measured_throughput_kbps: 1_400,
-            rtt_ms: 45,
-            loss_percent_x100: 700,
-            decoder_buffer_ms: 100,
-            active_resolution: Resolution::R720p,
-            hdr_active: false,
-            ecn_ce_count: 0,
-            jitter_ms: 5,
-            delivered_sequence: 256,
-            parity_applied: 1,
-            fec_budget: 1,
-            sync_diagnostics: None,
-        };
+        let report = sample_receiver_report(hint.stream_id);
         handle
             .process_control_frame(&viewer_peer, &ControlFrame::FeedbackHint(hint))
             .expect("feedback hint accepted");

@@ -1401,51 +1401,6 @@ impl<T> MerkleTree<T> {
             MerkleHashScheme::Sha256V1 => Self::pair_hash_sha256(l_node, r_node),
         }
     }
-    /// Parallel builder from typed leaf hashes using canonical pair-hash
-    /// semantics. This constructs the complete BFS array bottom-up, computing
-    /// parents in parallel per level. Semantics match the sequential
-    /// `FromIterator<HashOf<T>>` implementation.
-    #[cfg(feature = "rayon")]
-    pub fn from_typed_leaves_parallel<I>(leaves: I) -> Self
-    where
-        T: Send + Sync,
-        I: IntoIterator<Item = HashOf<T>>,
-    {
-        let leaves_vec: Vec<HashOf<T>> = leaves.into_iter().collect();
-        if leaves_vec.is_empty() {
-            return Self::default();
-        }
-        let n = leaves_vec.len();
-        let height = Self::height_from_n_leaves(n);
-        let pow2 = 1usize << height;
-        let capacity = (1usize << (height + 1)) - 1;
-        let offset = pow2 - 1; // index of first leaf in BFS layout
-        // Initialize BFS node array with None, then place leaves.
-        let mut nodes: Vec<Option<HashOf<T>>> = vec![None; capacity];
-        for (i, leaf) in leaves_vec.into_iter().enumerate() {
-            nodes[offset + i] = Some(Self::leaf_hash(&leaf));
-        }
-        // Compute parents bottom-up, in parallel per level.
-        for lvl in (0..height).rev() {
-            let start = (1usize << lvl) - 1;
-            let end = (1usize << (lvl + 1)) - 1; // exclusive upper bound
-            for i in start..end {
-                let li = (i << 1) + 1;
-                let ri = li + 1;
-                let l = nodes.get(li).and_then(|o| o.as_ref());
-                let r = nodes.get(ri).and_then(|o| o.as_ref());
-                nodes[i] = Self::pair_hash(l, r);
-            }
-        }
-        let complement = pow2 - n;
-        if complement > 0 {
-            nodes.truncate(nodes.len() - complement);
-        }
-        Self {
-            hash_scheme: MerkleHashScheme::ApplicationV1,
-            nodes,
-        }
-    }
 }
 impl<T> MerkleProof<T> {
     /// Construct a Merkle proof from a leaf index and an audit path.
@@ -3135,20 +3090,6 @@ mod tests {
                 | norito::core::Error::SequenceLengthExceeded { .. }
                 | norito::core::Error::AllocationFailed { .. }
         ));
-    }
-    #[cfg(feature = "rayon")]
-    #[test]
-    fn generic_parallel_equals_sequential() {
-        let leaves = test_hashes(17);
-        let seq: MerkleTree<()> = leaves.clone().into_iter().collect();
-        let par: MerkleTree<()> = MerkleTree::from_typed_leaves_parallel(leaves);
-        assert_eq!(seq.root(), par.root());
-        // Compare a few proofs for equality as well
-        for &idx in &[0u32, 4, 9, 16] {
-            let p1 = seq.get_proof(idx).expect("proof");
-            let p2 = par.get_proof(idx).expect("proof");
-            assert_eq!(p1.audit_path(), p2.audit_path());
-        }
     }
     #[test]
     fn into_audit_path_returns_path() {

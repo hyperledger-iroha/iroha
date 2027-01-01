@@ -49,12 +49,10 @@ async fn handle(app: crate::SharedAppState, request: Request<Body>) -> Result<Re
         .as_ref()
         .ok_or(IssuerError::Unavailable)?
         .clone();
-    // Admission precedes body collection and remains held while the blocking owner operates.
-    let permit = service
-        .slots
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| IssuerError::Unavailable)?;
+    // Refuse a busy service's surplus before its body is read.
+    if service.slots.is_closed() || service.slots.available_permits() == 0 {
+        return Err(IssuerError::Unavailable);
+    }
     let (parts, body) = request.into_parts();
     if parts.method != axum::http::Method::POST
         || parts.uri.path() != ENROLLMENT_SERVICE_ROUTE_V1
@@ -75,13 +73,30 @@ async fn handle(app: crate::SharedAppState, request: Request<Body>) -> Result<Re
     }
     crate::validate_bounded_content_length(&parts.headers, ENROLLMENT_SERVICE_REQUEST_MAX_BYTES_V1)
         .map_err(|_| IssuerError::Invalid)?;
-    let body = tokio::time::timeout(
+    // Anybody may open a request here. A stalled upload owns no slot, and its bytes are charged
+    // to the client's share of the pool for unverified bodies.
+    let body = match crate::read_unverified_body(
+        &app,
+        &parts.headers,
+        body,
+        ENROLLMENT_SERVICE_REQUEST_MAX_BYTES_V1,
         service.body_timeout,
-        axum::body::to_bytes(body, ENROLLMENT_SERVICE_REQUEST_MAX_BYTES_V1),
     )
     .await
-    .map_err(|_| IssuerError::Unavailable)?
-    .map_err(|_| IssuerError::Invalid)?;
+    {
+        Ok(body) => body.into_retained(),
+        Err(
+            crate::UnverifiedBodyError::Capacity
+            | crate::UnverifiedBodyError::Read(crate::BoundedBodyReadError::TimedOut),
+        ) => return Err(IssuerError::Unavailable),
+        Err(crate::UnverifiedBodyError::Read(_)) => return Err(IssuerError::Invalid),
+    };
+    // Admission remains held while the blocking owner operates.
+    let permit = service
+        .slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| IssuerError::Unavailable)?;
     let call = HttpCall {
         method: parts.method,
         uri: parts.uri,

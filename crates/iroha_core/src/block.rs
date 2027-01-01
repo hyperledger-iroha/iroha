@@ -3484,6 +3484,7 @@ pub(crate) mod valid {
     #[path = "admission_batching.rs"]
     mod admission_batching_tests;
     mod axt_spend;
+    mod axt_touch;
     #[cfg(test)]
     use super::event::{map_block_err_to_reason, map_sig_err_to_reason};
     use super::{event::emit_block_rejection, *};
@@ -4167,31 +4168,12 @@ pub(crate) mod valid {
                                 None,
                             ));
                         }
-                        if !touch
-                            .manifest
-                            .read
-                            .iter()
-                            .all(|entry| spec.read.iter().any(|prefix| entry.starts_with(prefix)))
+                        if let Some(outside) = axt_touch::outside_descriptor(&touch.manifest, spec)
                         {
                             return Err(make_env_error(
                                 envelope_lane,
                                 AxtRejectReason::Descriptor,
-                                "touch manifest read entry outside descriptor",
-                                Some(touch.dsid),
-                                None,
-                                None,
-                            ));
-                        }
-                        if !touch
-                            .manifest
-                            .write
-                            .iter()
-                            .all(|entry| spec.write.iter().any(|prefix| entry.starts_with(prefix)))
-                        {
-                            return Err(make_env_error(
-                                envelope_lane,
-                                AxtRejectReason::Descriptor,
-                                "touch manifest write entry outside descriptor",
+                                outside,
                                 Some(touch.dsid),
                                 None,
                                 None,
@@ -6697,6 +6679,19 @@ pub(crate) mod valid {
                         .world
                         .parliament_anonymous_boards
                         .get_before_block(scope)
+                },
+                |scope| {
+                    crate::runtime::application_polls_enabled(
+                        state_block.world.runtime_selection.get_before_block(),
+                    )
+                    .unwrap_or(false)
+                        && state_block
+                            .world
+                            .smart_contract_state
+                            .get_before_block(&crate::governance::application_poll::scope_key(
+                                scope,
+                            ))
+                            .is_some()
                 },
                 ballots,
             )

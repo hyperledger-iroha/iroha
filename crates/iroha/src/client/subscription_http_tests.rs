@@ -662,6 +662,38 @@ async fn all_eleven_operations_use_async_transport_and_exact_authority() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn account_reads_of_one_subscription_are_signed_and_public_reads_are_not() {
+    let base = client_with_base_url(base_url());
+    let responder_client = base.clone();
+    let (client, requests, _) = attach(
+        base,
+        move |snapshot| Ok(respond(&responder_client, snapshot)),
+        Duration::ZERO,
+    );
+    let account = client.account_client().unwrap();
+    client.subscriptions().get(&id()).await.unwrap();
+    let signed = account.subscriptions().get(&id()).await.unwrap();
+    assert_eq!(signed.subscription_id, id());
+    let requests = requests.lock().unwrap();
+    let [public, private] = requests.as_slice() else {
+        panic!("one request per read");
+    };
+    assert_eq!(public.url, private.url);
+    for snapshot in [public, private] {
+        assert_eq!(snapshot.method, Method::GET);
+        assert!(snapshot.body.is_empty());
+        assert_eq!(snapshot.max_response_bytes, 64 * 1024 * 1024);
+    }
+    assert!(
+        public
+            .headers
+            .iter()
+            .all(|(name, _)| !name.eq_ignore_ascii_case("X-Iroha-Signature"))
+    );
+    super::tests::assert_canonical_account_signed_request(&client, private);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn public_queries_remain_responsive_and_deadlines_cover_injected_transports() {
     let mut base = client_with_base_url(base_url());
     base.torii_request_timeout = Duration::from_millis(50);
@@ -1918,11 +1950,12 @@ fn blocking_subscription_contexts_reuse_async_dispatch_and_reject_nested_runtime
     let account = blocking::AccountClient::from_client(client.account_client().unwrap()).unwrap();
     account.subscriptions().prepare_pause(&id()).unwrap();
     account.clone().subscriptions().prepare_keep(&id()).unwrap();
+    account.subscriptions().get(&id()).unwrap();
     let public = blocking::Client::from_client(client).unwrap();
     public
         .list_page(&Collection::SubscriptionPlans, &ListQuery::new())
         .unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1943,7 +1976,7 @@ fn blocking_subscription_contexts_reuse_async_dispatch_and_reject_nested_runtime
         drop(account);
         drop(public);
     });
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
 }
 
 #[test]
@@ -1958,6 +1991,7 @@ fn subscription_context_futures_are_send_and_drafts_stay_compact() {
     require_send(client.list_page(&Collection::SubscriptionPlans, &ListQuery::new()));
     require_send(client.list_page(&Collection::Subscriptions, &ListQuery::new()));
     require_send(public.get(&id()));
+    require_send(private.get(&id()));
     require_send(private.prepare_plan(&plan_id(), &plan(client.account.clone())));
     require_send(private.prepare(&intent()));
     require_send(private.prepare_pause(&id()));

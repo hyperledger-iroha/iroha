@@ -362,6 +362,30 @@ proof target. The 2 MiB input ceiling is only an allocation bound.
 Include provisioning costs and signed grant bytes
 when evaluating a first-contact exchange that requires them.
 
+### Offline handoff size
+
+[The comparison tool](compare.py) reports the largest observed sum of
+Request, Payment and Credit from a single exchange. Acknowledgement
+verifies the returned Credit locally. The experimental records already
+include their signatures.
+
+The separate `projected_ipm1` lines show the space available under a
+10,033-byte budget per uncompressed [IPM1 message](../../specs/kagemusha_wallet_wire_v1.md#6-carriers).
+They reserve the maximum companion sizes. A negative margin indicates
+how many bytes must be removed.
+
+| Message | IPM1 header | Payload prefix | Maximum companion | Signed record budget |
+|---|---:|---:|---:|---:|
+| Request | 84 | 16 | 4,096 | 5,837 |
+| Payment | 84 | 16 | 2,048 | 7,885 |
+| Credit | 84 | 0 | 0 | 9,949 |
+
+For a known payer companion of C bytes the Payment budget is 9,933 − C.
+These projections assume a record of the measured length fits the
+operating envelope format. They do not establish interoperability or
+change the existing envelope checks. QR redundancy, encrypted channel
+framing and radio overhead are additional transport costs.
+
 ## Run locally
 
 Use an isolated Cargo target directory with the repository's normal Rust

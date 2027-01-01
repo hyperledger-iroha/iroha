@@ -157,12 +157,14 @@ test("packed canonical-request subpath executes securely and has strict DOM type
           timestampMs,
         }),
     );
-    // One nonce draw and two Ed25519 scalar-blinding draws retain the exact
-    // canonical nonce and deterministic signature over the signed message.
-    assert.deepEqual(entropyCalls, [16, 16, 16]);
+    // One nonce draw, two scalar blinding draws for the Ed25519 signature
+    // and one for deriving the public key carried in the header.
+    assert.deepEqual(entropyCalls, [16, 16, 16, 16]);
     assert.match(headers["X-Iroha-Nonce"], /^[0-9a-f]{32}$/u);
     assert.equal(headers["X-Iroha-Nonce"], requestEntropy[0].toString("hex"));
     assert.equal(headers["X-Iroha-Timestamp-Ms"], String(timestampMs));
+    const publicKey = publicKeyFromPrivate(privateKey, { algorithm: "ed25519" });
+    assert.equal(headers["X-Iroha-Public-Key"], publicKey.toString("base64"));
     const message = canonicalRequest.canonicalRequestSignatureMessage({
       networkId,
       method,
@@ -175,7 +177,7 @@ test("packed canonical-request subpath executes securely and has strict DOM type
       verifyEd25519(
         message,
         Buffer.from(headers["X-Iroha-Signature"], "base64"),
-        publicKeyFromPrivate(privateKey, { algorithm: "ed25519" }),
+        publicKey,
       ),
       true,
       "packed browser Ed25519 signature must verify over the exact canonical message",
@@ -233,8 +235,11 @@ test("packed canonical-request subpath executes securely and has strict DOM type
         "const networkId = NetworkId.fromBytes(Uint8Array.from({ length: 32 }, () => 0xa5));",
         "const signed: Uint8Array = canonicalRequestSignatureMessage({ networkId, method: \"POST\", path: \"/v1\", timestampMs: 1, nonce: \"nonce\" });",
         "const headers: CanonicalRequestHeaders = buildCanonicalRequestHeaders({ accountId: \"a@b\", networkId, method: \"POST\", path: \"/v1\", privateKey: new Uint8Array(32) });",
+        'const publicKeyHeader: string = headers["X-Iroha-Public-Key"];',
+        "void publicKeyHeader;",
         "const request: Promise<CanonicalJsonRequest> = buildCanonicalJsonRequest({",
         "  accountId: \"a@b\", networkId, path: \"/v1\", headers: new Headers(),",
+        "  publicKey: new Uint8Array(32),",
         "  sign(input: CanonicalJsonRequestSignerInput): Uint8Array {",
         "    const message: Uint8Array = input.message;",
         "    void message;",

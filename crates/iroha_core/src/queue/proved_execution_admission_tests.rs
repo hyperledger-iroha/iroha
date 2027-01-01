@@ -76,7 +76,7 @@ fn gossip_admission_refuses_ivm_proved_with_the_same_typed_error() {
     let admitted =
         fixture
             .queue
-            .admit_gossip_with_state(tx, &fixture.state, &single_default_plan());
+            .admit_gossip_with_state(tx, &fixture.state, &single_default_plan(), None);
     assert!(
         matches!(
             &admitted,

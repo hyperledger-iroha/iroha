@@ -744,7 +744,11 @@ def _unframe(value, adapter, schema):
     return result
 
 
-def _snapshot(session, method, url, headers, body, timeout, deadline_ns, max_body, media_type, alias=((), "", False, ())):
+def _snapshot(session, method, url, headers, body, timeout, deadline_ns, max_body, media_type, alias=((), "", False, ()),
+              allow_local_http=False):
+    # Imported here because the isolated worker loads this file and never takes a snapshot.
+    from iroha_torii_client.transport_security import require_request_transport
+
     state = _standard_session(session)
     _text_size(method, "method", _METHOD_LIMIT)
     _text_size(url, "URL")
@@ -786,6 +790,12 @@ def _snapshot(session, method, url, headers, body, timeout, deadline_ns, max_bod
         "alias_policy": list(alias[0]), "log_name": alias[1],
         "log_enabled": alias[2], "log_sinks": list(alias[3]),
     }
+    # The Session's `auth` is the default None here; `_standard_session` refuses any other.
+    require_request_transport(
+        url, "bounded Requests", session=types.SimpleNamespace(proxies=dict(values["proxies"])),
+        headers=dict(values["session_headers"] + values["headers"]), body=body, signed=False,
+        allow_local_http=allow_local_http,
+    )
     # Copy only the environment already visible to this process. Requests resolves
     # it once in the worker; caller headers/body are never copied into environment.
     return _frame(values, _REQUEST, _REQUEST_SCHEMA), dict(os.environ)
@@ -890,12 +900,15 @@ def _exchange(frame, deadline_ns, environment, inherited_fds=()):
         return _unframe(bytes(output), _RESPONSE, _RESPONSE_SCHEMA)
     except subprocess.TimeoutExpired as error:
         raise requests.Timeout("absolute Requests operation deadline expired") from error
+    except BrokenPipeError as error:
+        raise requests.ConnectionError("bounded Requests worker did not complete") from error
     finally:
         _retire(process)
 
 
 def send_bounded_request(*, session, method, url, headers, body, timeout, deadline_ns,
-                         max_body, media_type, alias_policy=None, alias_warning_hook=None, alias_logger=None):
+                         max_body, media_type, alias_policy=None, alias_warning_hook=None, alias_logger=None,
+                         allow_local_http=False):
     """Send once through Requests, return a finite closed response, reap the child.
 
     The deadline includes request preparation and worker startup/HTTP/body IPC.
@@ -908,7 +921,8 @@ def send_bounded_request(*, session, method, url, headers, body, timeout, deadli
     alias = _alias_snapshot(alias_policy, alias_warning_hook, alias_logger)
     # Admit the complete request before duplicating sinks. Duplicates freeze the
     # exact original open file descriptions; the parent never writes or flushes.
-    frame, environment = _snapshot(session, method, url, headers, body, timeout, deadline_ns, max_body, media_type, alias)
+    frame, environment = _snapshot(session, method, url, headers, body, timeout, deadline_ns, max_body, media_type, alias,
+                                   allow_local_http)
     inherited = []
     try:
         sinks = []
@@ -993,6 +1007,29 @@ def _prepare_request(session, request):
     return prepared, settings
 
 
+class _ExposedCredentials(ValueError):
+    """The prepared request would carry credentials in clear text to another machine."""
+
+
+def _refuse_exposed_credentials(prepared, proxies):
+    """Apply the credential rule to what only the worker sees: `.netrc` and environment proxies.
+
+    The parent already required `allow_local_http` for credentials that it could see.
+    """
+    if prepared.url.startswith("https://"):
+        return
+    # Imported for plain HTTP only, to keep the start of every other worker short.
+    from iroha_torii_client.transport_security import require_request_transport
+
+    try:
+        require_request_transport(
+            prepared.url, "bounded Requests", session=types.SimpleNamespace(proxies=proxies),
+            headers=prepared.headers, body=prepared.body, signed=False, allow_local_http=True,
+        )
+    except ValueError as error:
+        raise _ExposedCredentials(str(error)) from error
+
+
 def _worker():
     request_frame = sys.stdin.buffer.read(_FRAME_LIMIT + 1)
     request = _unframe(request_frame, _REQUEST, _REQUEST_SCHEMA)
@@ -1001,6 +1038,7 @@ def _worker():
         _remaining(request["deadline_ns"])
         with requests.Session() as session:
             prepared, settings = _prepare_request(session, request)
+            _refuse_exposed_credentials(prepared, settings["proxies"])
             _remaining(request["deadline_ns"])
             result.update(request_method=prepared.method, request_url=prepared.url,
                           request_headers=_pairs(prepared.headers, "prepared request headers"),
@@ -1051,6 +1089,9 @@ def _worker():
         result = _empty_result(1)
     except requests.RequestException:
         result = _empty_result(2)
+    except _ExposedCredentials as error:
+        result = _empty_result(5)
+        result["error_message"] = str(error)
     except (ValueError, TypeError):
         result = _empty_result(3)
     sys.stdout.buffer.write(_frame(result, _RESPONSE, _RESPONSE_SCHEMA))
