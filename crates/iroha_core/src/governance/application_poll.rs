@@ -22,6 +22,8 @@ use iroha_parliament_ballot::{
 use mv::storage::StorageReadOnly;
 use sha2::{Digest, Sha256};
 
+pub(crate) mod mldsa;
+
 /// Self-only SetKeyValue selector for the public enrollment transaction.
 pub(crate) const ENROLL: &str = "app_poll_register_v1";
 // Raw programs cannot write under sc/. A scoped caller always has a
@@ -208,6 +210,13 @@ pub(crate) fn enroll(
             "application poll requires its signer and the anonymous ballot service",
         ));
     }
+    if mldsa::required(&tx.world).map_err(|()| reject("invalid application poll owner"))?
+        && (!std::mem::take(&mut tx.direct_mldsa_poll_enrollment) || !mldsa::eligible_schedule(tx))
+    {
+        return Err(reject(
+            "poll requires direct ML-DSA-65 enrollment and consensus",
+        ));
+    }
     let mut payload = [0; 208];
     if value.len() != 416
         || value.bytes().any(|b| b.is_ascii_uppercase())
@@ -263,6 +272,9 @@ pub(crate) fn execute(
     let mut poll = lookup(&tx.world, &ballot.scope)
         .map_err(|()| refusal())?
         .ok_or(Failure::BlockInvalid(Invalid::UnknownScope))?;
+    if mldsa::required(&tx.world).map_err(|()| refusal())? && !mldsa::eligible_schedule(tx) {
+        return Err(Failure::BlockInvalid(Invalid::UnknownScope));
+    }
     application::precheck(&tx.network_id, envelope).map_err(classify)?;
     poll.verify(envelope).map_err(classify)?;
     let now = tx.block_unix_timestamp_ms();

@@ -1207,6 +1207,10 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
             std::collections::BTreeMap::from([(SetKeyValueBox::WIRE_ID, application_poll)]),
         ),
         (
+            crate::runtime::catalog::additions::MLDSA_APPLICATION_POLLS.module,
+            std::collections::BTreeMap::from([(SetKeyValueBox::WIRE_ID, application_poll)]),
+        ),
+        (
             crate::runtime::catalog::additions::INROU_WATERMARKS.module,
             std::collections::BTreeMap::from([(
                 crate::runtime::catalog::additions::INROU_WATERMARKS.rebinds[0],

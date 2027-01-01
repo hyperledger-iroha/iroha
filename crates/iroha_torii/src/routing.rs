@@ -34130,6 +34130,7 @@ struct ContractEventIndexCacheKey {
 #[derive(Default, Clone)]
 struct ContractEventIndex {
     cache_key: ContractEventIndexCacheKey,
+    retained_bytes: usize,
     items: Vec<ContractEventProjection>,
     by_authority: std::collections::HashMap<String, Vec<usize>>,
     by_contract_address: std::collections::HashMap<String, Vec<usize>>,
@@ -34822,9 +34823,7 @@ fn contract_event_projection(
         &emission.definition.payload_type,
         &emission.payload,
     )
-    .map_err(|error| {
-        conversion_error(format!("committed contract emission is malformed: {error}"))
-    })?;
+    .map_err(contract_event_index::payload_error)?;
     let (mut participants, asset_ids, numeric_fields) =
         collect_contract_event_payload_fields(&payload);
     participants.push(emission.caller.to_string());
@@ -34842,7 +34841,7 @@ fn contract_event_projection(
             output_index,
             emission_index,
             emission: norito::json::to_value(emission)
-                .map_err(|error| conversion_error(error.to_string()))?,
+                .map_err(contract_event_index::projection_error)?,
             block_height: height,
             block_hash_hex: block_hash.to_string(),
             result_ok: true,
@@ -42024,7 +42023,7 @@ fn authenticated_contract_emission_scope(
         || hash.to_string() != projection.execution_hash_hex
         || emission.contract.to_string() != projection.contract_address
         || emission.definition.name.as_ref() != projection.event_kind
-        || norito::json::to_value(emission).map_err(|error| conversion_error(error.to_string()))?
+        || norito::json::to_value(emission).map_err(contract_event_index::projection_error)?
             != projection.emission
     {
         return Err(conversion_error(

@@ -16383,6 +16383,8 @@ pub struct StateTransaction<'block, 'state> {
     pub(crate) current_direct_final_promotion_operation_origin: Option<
         iroha_data_model::sorafs::final_promotion_authority::FinalPromotionOperationOriginV1,
     >,
+    /// One-use authority for an exact, sole ML-DSA poll registration. Never persisted.
+    pub(crate) direct_mldsa_poll_enrollment: bool,
     /// Original buyer signature over one provider-signed delivery. Never persisted in State.
     pub(crate) direct_orderbook_ack:
         Option<crate::smartcontracts::isi::sorafs_orderbook::DirectOrderbookAck>,
@@ -42661,6 +42663,7 @@ impl<'state> StateBlock<'state> {
             current_direct_stream_token_reputation_payload: None,
             current_direct_reputation_policy_origin: None,
             current_direct_final_promotion_operation_origin: None,
+            direct_mldsa_poll_enrollment: false,
             direct_orderbook_ack: None,
             current_direct_musubi_pin_outbox_origin: None,
             current_direct_sorafs_admission_initialization: false,

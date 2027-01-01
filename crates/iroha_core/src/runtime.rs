@@ -159,6 +159,7 @@ pub fn activate_additions_for_testing(
         || through == catalog::additions::NPOS_ELECTION.module
         || through == catalog::additions::INROU_WATERMARKS.module
         || through == catalog::additions::APPLICATION_POLLS.module
+        || through == catalog::additions::MLDSA_APPLICATION_POLLS.module
         || through == catalog::additions::STAKING_COMMISSION.module
         || through == catalog::additions::PRIVATE_SPONSORSHIP.module
         || through == catalog::additions::PRIVATE_FEE_CUSTODY.module
@@ -197,6 +198,7 @@ pub fn activate_additions_for_testing(
                 || addition.module == catalog::additions::NPOS_ELECTION.module
                 || addition.module == catalog::additions::INROU_WATERMARKS.module
                 || addition.module == catalog::additions::APPLICATION_POLLS.module
+                || addition.module == catalog::additions::MLDSA_APPLICATION_POLLS.module
                 || addition.module == catalog::additions::STAKING_COMMISSION.module
                 || addition.module == catalog::additions::PRIVATE_SPONSORSHIP.module
                 || addition.module == catalog::additions::PRIVATE_FEE_CUSTODY.module

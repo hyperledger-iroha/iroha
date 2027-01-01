@@ -974,6 +974,7 @@ impl ReleaseCatalog {
                 || addition.module == additions::NPOS_ELECTION.module
                 || addition.module == additions::INROU_WATERMARKS.module
                 || addition.module == additions::APPLICATION_POLLS.module
+                || addition.module == additions::MLDSA_APPLICATION_POLLS.module
                 || addition.module == additions::STAKING_COMMISSION.module
                 || addition.module == additions::PRIVATE_FEE_CUSTODY.module
                 || addition.module == additions::PRIVATE_SPONSORSHIP.module
@@ -1075,6 +1076,7 @@ impl ReleaseCatalog {
         catalog.compile_single_rebind(additions::NPOS_ELECTION)?;
         catalog.compile_single_rebind(additions::INROU_WATERMARKS)?;
         catalog.compile_single_rebind(additions::APPLICATION_POLLS)?;
+        catalog.compile_single_rebind(additions::MLDSA_APPLICATION_POLLS)?;
         catalog.compile_single_rebind(additions::STAKING_COMMISSION)?;
         catalog.compile_single_rebind(additions::PRIVATE_FEE_CUSTODY)?;
         catalog.compile_single_rebind(additions::PRIVATE_SPONSORSHIP)?;
@@ -1141,6 +1143,7 @@ impl ReleaseCatalog {
         catalog.compile_single_rebind(additions::NPOS_ELECTION)?;
         catalog.compile_single_rebind(additions::INROU_WATERMARKS)?;
         catalog.compile_single_rebind(additions::APPLICATION_POLLS)?;
+        catalog.compile_single_rebind(additions::MLDSA_APPLICATION_POLLS)?;
         catalog.compile_single_rebind(additions::STAKING_COMMISSION)?;
         catalog.compile_single_rebind(additions::PRIVATE_FEE_CUSTODY)?;
         catalog.compile_single_rebind(additions::PRIVATE_SPONSORSHIP)?;
@@ -1840,6 +1843,8 @@ impl ReleaseCatalog {
             self.single_rebind_for(current, additions::INROU_WATERMARKS)?
         } else if module == additions::APPLICATION_POLLS.module {
             self.single_rebind_for(current, additions::APPLICATION_POLLS)?
+        } else if module == additions::MLDSA_APPLICATION_POLLS.module {
+            self.single_rebind_for(current, additions::MLDSA_APPLICATION_POLLS)?
         } else if module == additions::STAKING_COMMISSION.module {
             self.single_rebind_for(current, additions::STAKING_COMMISSION)?
         } else if module == additions::PRIVATE_SPONSORSHIP.module {
@@ -1966,7 +1971,9 @@ impl ReleaseCatalog {
             Some(additions::NPOS_ELECTION.rebinds[0])
         } else if module == additions::INROU_WATERMARKS.module {
             Some(additions::INROU_WATERMARKS.rebinds[0])
-        } else if module == additions::APPLICATION_POLLS.module {
+        } else if module == additions::APPLICATION_POLLS.module
+            || module == additions::MLDSA_APPLICATION_POLLS.module
+        {
             Some(additions::APPLICATION_POLLS.rebinds[0])
         } else if module == additions::STAKING_COMMISSION.module {
             Some(additions::STAKING_COMMISSION.rebinds[0])

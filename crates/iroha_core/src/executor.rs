@@ -7815,6 +7815,13 @@ impl Executor {
                 )?;
             let lifecycle_origin =
                 state_transaction.direct_trigger_lifecycle_origin(transaction, isi, index, true);
+            state_transaction.direct_mldsa_poll_enrollment =
+                crate::governance::application_poll::mldsa::direct_enrollment(
+                    transaction,
+                    authority,
+                    isi,
+                    &state_transaction.network_id,
+                );
             let result = state_transaction.with_trigger_lifecycle_origin(
                 lifecycle_origin,
                 |state_transaction| {
@@ -7846,6 +7853,7 @@ impl Executor {
             state_transaction.current_direct_final_promotion_operation_origin = None;
             state_transaction.current_direct_musubi_pin_outbox_origin = None;
             state_transaction.direct_orderbook_ack = None;
+            state_transaction.direct_mldsa_poll_enrollment = false;
             result?;
         }
         // 4) Charge gas fees when configured and the transaction specified a gas asset.
