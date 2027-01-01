@@ -16,6 +16,7 @@ use iroha::kaigi::{
 };
 use iroha_data_model::{
     account::AccountId,
+    soranet::RelayId,
     soranet::kaigi_route::{
         KaigiHubOpenV1, KaigiRouteCloseV1 as Close, KaigiRouteRecordKindV1 as Kind,
         route_public_key,
@@ -25,6 +26,7 @@ use tokio::time::{MissedTickBehavior, timeout};
 
 use super::Member;
 pub(super) use disclosure::validators;
+use network::JoinedRoute;
 use processes::Processes;
 pub(super) use processes::{Profile, Programs};
 
@@ -267,6 +269,75 @@ pub(super) struct Media {
     services: Processes,
 }
 
+/// Use the actual joined labels. An admission retry can rotate a seat to its
+/// second choice before the first exchange. Renewing a ticket is not a join.
+fn joined_paths(labels: [u32; 3], joins: &[JoinedRoute]) -> Result<[&JoinedRoute; 3]> {
+    ensure!(
+        BTreeSet::from(labels).len() == 3,
+        "duplicate live session label"
+    );
+    let find = |label| -> Result<_> {
+        let mut routes = joins.iter().filter(|route| route.label == label);
+        let joined = routes
+            .next()
+            .ok_or_else(|| eyre!("live label has no observed open and join"))?;
+        ensure!(routes.next().is_none(), "ambiguous session label");
+        Ok(joined)
+    };
+    Ok([find(labels[0])?, find(labels[1])?, find(labels[2])?])
+}
+
+/// Stop the exit carrying two live seats and require traffic on both exits.
+fn relay_split(paths: [&JoinedRoute; 3], relays: [RelayId; 2]) -> Result<(usize, [usize; 2])> {
+    ensure!(relays[0] != relays[1], "duplicate exit identity");
+    let mut seats = [Vec::new(), Vec::new()];
+    for (seat, path) in paths.iter().enumerate() {
+        let index = relays
+            .iter()
+            .position(|relay| *relay == path.relay_id)
+            .ok_or_else(|| eyre!("unrecognized live relay"))?;
+        seats[index].push(seat);
+    }
+    for (index, members) in seats.iter().enumerate() {
+        if let [first, second] = members.as_slice() {
+            return Ok((index, [*first, *second]));
+        }
+    }
+    bail!("both relays must carry live sessions before failover")
+}
+
+#[test]
+fn failover_uses_current_joins_even_after_a_route_retry() -> Result<()> {
+    let exits = [[1; 32], [2; 32]];
+    let joined = |label, exit: usize, opened_at| JoinedRoute {
+        label,
+        relay_id: exits[exit],
+        opened_at,
+    };
+    // The host retried through the guest's exit. The guest later left and rejoined.
+    let joins = [
+        joined(6, 0, 0),
+        joined(7, 1, 2),
+        joined(8, 0, 4),
+        joined(9, 1, 6),
+    ];
+    let paths = joined_paths([7, 8, 9], &joins)?;
+    assert_eq!(relay_split(paths, exits)?, (1, [0, 2]));
+    assert_eq!(
+        relay_split(joined_paths([6, 8, 9], &joins)?, exits)?,
+        (0, [0, 1])
+    );
+    assert!(joined_paths([7, 7, 8], &joins).is_err());
+    assert!(joined_paths([7, 8, 10], &joins).is_err());
+    let mut ambiguous = joins.to_vec();
+    ambiguous.push(joined(7, 0, 8));
+    assert!(joined_paths([7, 8, 9], &ambiguous).is_err());
+    assert!(relay_split(paths, [[1; 32], [3; 32]]).is_err());
+    let single = [joined(10, 0, 8), joined(11, 0, 10), joined(12, 0, 12)];
+    assert!(relay_split(joined_paths([10, 11, 12], &single)?, exits).is_err());
+    Ok(())
+}
+
 impl Media {
     pub(super) async fn open(programs: &Programs, seats: [Seat; 3]) -> Result<Self> {
         let services = Processes::start(programs).await?;
@@ -485,7 +556,15 @@ impl Media {
         self.exchange(1).await
     }
 
-    async fn returned(&mut self, affected: usize) -> Result<()> {
+    fn active_labels(&self) -> Result<[u32; 3]> {
+        let [host, member, guest] = self.parties.as_slice() else {
+            bail!("expected three live seats");
+        };
+        let live = |party: &Party| party.label.ok_or_else(|| eyre!("missing joined label"));
+        Ok([live(host)?, live(member)?, live(guest)?])
+    }
+
+    async fn returned(&mut self, affected: &[usize]) -> Result<()> {
         let labels: BTreeSet<_> = self
             .parties
             .iter()
@@ -498,10 +577,11 @@ impl Media {
         self.until(
             "affected sessions to reconnect with fresh labels",
             |parties| {
-                Ok(parties
-                    .iter()
-                    .take(affected)
-                    .all(|party| party.label.is_some_and(|label| !labels.contains(&label))))
+                Ok(affected.iter().all(|&index| {
+                    parties[index]
+                        .label
+                        .is_some_and(|label| !labels.contains(&label))
+                }))
             },
         )
         .await?;
@@ -524,24 +604,31 @@ impl Media {
                 .collect()
         };
         let relays = self.services.relays(false)?;
-        let prior = openings(&self.services.fixture, 0)?;
-        for relay in &relays {
-            ensure!(
-                prior.contains(relay.relay_id()),
-                "a relay carried no session"
-            );
-        }
-        let start = self.services.fixture.messages().len();
-        self.services.stop_primary().await?;
-        self.returned(2).await?;
+        ensure!(relays.len() == 2, "expected two relay processes");
+        let exits = [*relays[0].relay_id(), *relays[1].relay_id()];
+        let current = self.services.fixture.joins();
+        let (stopped, affected) =
+            relay_split(joined_paths(self.active_labels()?, &current)?, exits)?;
+        let survivor = exits[1 - stopped];
+        let start = self.services.fixture.message_count();
+        self.services.stop_relay(stopped).await?;
+        self.returned(&affected).await?;
         let new = openings(&self.services.fixture, start)?;
+        let joins = self.services.fixture.joins();
+        let paths = joined_paths(self.active_labels()?, &joins)?;
         ensure!(
-            new.len() >= 2 && new.iter().all(|id| id == relays[1].relay_id()),
-            "failover did not use the surviving relay"
+            new.len() >= 2
+                && new.iter().all(|id| *id == survivor)
+                && paths.iter().all(|route| route.relay_id == survivor)
+                && affected.iter().all(|&seat| paths[seat].opened_at >= start),
+            "both affected seats must open fresh sessions through the surviving relay"
+        );
+        eprintln!(
+            "KAIGI_MEDIA stopped_relay={stopped} affected_seats=2 new_sessions=2 survivor_seats=3"
         );
         let before: Vec<_> = self.parties.iter().map(|party| party.label).collect();
         self.services.restart_hub().await?;
-        self.returned(3).await?;
+        self.returned(&[0, 1, 2]).await?;
         let verified = self
             .parties
             .iter()

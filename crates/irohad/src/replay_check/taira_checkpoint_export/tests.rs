@@ -6,7 +6,9 @@ use super::*;
 use crate::replay_check::tests::{replay_certified_fixture, run_taira_case, store_config, tree};
 use clap::Parser as _;
 use iroha_core::sumeragi::{
-    certified_chain::AdoptedTairaStore, finality::build_proof, test_chain::TestChainConfig,
+    certified_chain::AdoptedTairaStore,
+    finality::{ProofError, build_proof},
+    test_chain::TestChainConfig,
 };
 use iroha_data_model::sumeragi_finality::{TairaCheckpointSummaryV1, pq::TAIRA_CHAIN_ID_V1};
 
@@ -226,12 +228,16 @@ fn check_export_replay_requirements() {
         tip_height: chain.height(),
         genesis_hash: chain.genesis().hash(),
     };
-    // The exporter checks the boundary before asking Core to build a checkpoint.
+    // Core requires an audited archive before the exporter can read its boundary.
     assert!(state.kura().taira_encoding_boundary().is_none());
     let error = prepare(&ordinary, 2, "refused.nrt").err().unwrap();
-    assert_eq!(error, "missing Taira archive boundary");
-    let error = build_taira_checkpoint(&state.view(), 2).unwrap_err();
-    assert!(error.to_string().contains("no audited archive"), "{error}");
+    let core_error = build_taira_checkpoint(&state.view(), 2).unwrap_err();
+    assert!(
+        matches!(&core_error, ProofError::Portable(reason)
+            if reason.0 == "this node has no audited archive of the original Taira network"),
+        "{core_error}"
+    );
+    assert_eq!(error, core_error.to_string());
 }
 
 #[test]

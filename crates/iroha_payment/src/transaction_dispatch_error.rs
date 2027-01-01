@@ -396,6 +396,14 @@ pub const DEFINITE_DISPATCH_ROWS: &[DefiniteDispatchRow] = {
             true,
             Refused,
         ),
+        // A private root executes contracts only through their exact address, never raw code.
+        definite(
+            400,
+            "address_bound_execution_required",
+            "PRTRY:ADDRESS_BOUND_EXECUTION_REQUIRED",
+            true,
+            Refused,
+        ),
         definite(
             400,
             "queue_unresolved_route",

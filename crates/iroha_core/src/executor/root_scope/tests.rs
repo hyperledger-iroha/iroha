@@ -179,7 +179,23 @@ fn private_contract_calls_require_exact_scope_and_raw_overlays_remain_closed() {
         );
     }
     let bytecode = IvmBytecode::from_compiled(vec![1]);
-    assert!(ensure_executable_scope(&mut tx, &Executable::Ivm(bytecode.clone())).is_err());
+    let raw = Executable::Ivm(bytecode.clone());
+    assert!(matches!(
+        ensure_executable_scope(&mut tx, &raw),
+        Err(ValidationFail::NotPermitted(reason)) if reason == ADDRESS_BOUND_EXECUTION_REQUIRED
+    ));
+    let private = execution_root_scope(&mut tx).unwrap();
+    let ordinary = Executable::Instructions(Vec::<InstructionBox>::new().into());
+    for (scope, executable, required) in [
+        (private, &raw, true),
+        (private, &ordinary, false),
+        (SumeragiRootScope::Global, &raw, false),
+    ] {
+        assert_eq!(
+            requires_address_bound_execution(scope, executable),
+            required
+        );
+    }
     assert!(
         ensure_executable_scope(
             &mut tx,

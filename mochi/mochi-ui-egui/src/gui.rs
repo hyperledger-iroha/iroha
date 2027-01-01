@@ -1118,7 +1118,7 @@ impl Desktop {
                             .transpose(),
                     });
                 Message::Attached {
-                    result: outcome.map(|status| attachment_summary(&status.attachment)),
+                    result: outcome.map(|status| attachment_notice(&status.attachment)),
                     refreshed,
                 }
             });
@@ -2470,14 +2470,25 @@ fn require_ready_localnet(phase: ManagedPhase, failure: Option<&str>) -> UiResul
     Err(message)
 }
 
+fn attachment_phase(status: &ManagedAttachmentStatus) -> &'static str {
+    if status.stage == ManagedAttachmentPhase::Attached && status.parent_confirmed.is_none() {
+        "awaiting verified receipt"
+    } else {
+        status.stage.as_str()
+    }
+}
+
+// The action banner persists while the parent card polls for newer receipts.
+fn attachment_notice(status: &ManagedAttachmentStatus) -> String {
+    if status.stage == ManagedAttachmentPhase::Attached && status.parent_confirmed.is_some() {
+        format!("Parent {} confirmed attachment.", status.network)
+    } else {
+        format!("Parent {} · {}", status.network, attachment_phase(status))
+    }
+}
+
 fn attachment_summary(status: &ManagedAttachmentStatus) -> String {
-    let phase =
-        if status.stage == ManagedAttachmentPhase::Attached && status.parent_confirmed.is_none() {
-            "awaiting verified receipt"
-        } else {
-            status.stage.as_str()
-        };
-    let mut summary = format!("Parent {} · {phase}", status.network);
+    let mut summary = format!("Parent {} · {}", status.network, attachment_phase(status));
     if let Some(confirmed) = &status.parent_confirmed {
         summary.push_str(&format!(
             " · last confirmed child block #{} in parent block #{}",
@@ -3545,6 +3556,7 @@ mod tests {
             attachment_summary(&status),
             "Parent installed · awaiting verified receipt"
         );
+        assert_eq!(attachment_notice(&status), attachment_summary(&status));
         status.stage = ManagedAttachmentPhase::Unavailable;
         status.parent_confirmed = Some(mochi_core::developer::ManagedConfirmedAnchor {
             parent_height: u64::MAX,
@@ -3558,6 +3570,33 @@ mod tests {
         assert!(summary.contains("unavailable"));
         assert!(summary.contains("last confirmed child block #7"));
         assert!(summary.contains(&u64::MAX.to_string()));
+        assert_eq!(attachment_notice(&status), "Parent installed · unavailable");
+    }
+
+    #[test]
+    fn attachment_notice_does_not_freeze_the_latest_receipt() {
+        let mut status = ManagedAttachmentStatus {
+            network: "fixture".into(),
+            stage: ManagedAttachmentPhase::Attached,
+            wallet_status: None,
+            local_successor: None,
+            parent_confirmed: Some(mochi_core::developer::ManagedConfirmedAnchor {
+                parent_height: 5,
+                child: iroha_data_model::private_dataspace::PrivateDataspaceCursor {
+                    height: 1,
+                    consensus_hash: [1; 32],
+                    result: [2; 32],
+                },
+            }),
+            failure: None,
+        };
+        let notice = attachment_notice(&status);
+        assert_eq!(notice, "Parent fixture confirmed attachment.");
+        let receipt = status.parent_confirmed.as_mut().unwrap();
+        receipt.parent_height = 6;
+        receipt.child.height = 2;
+        assert_eq!(notice, attachment_notice(&status));
+        assert!(attachment_summary(&status).ends_with("child block #2 in parent block #6"));
     }
 
     #[test]

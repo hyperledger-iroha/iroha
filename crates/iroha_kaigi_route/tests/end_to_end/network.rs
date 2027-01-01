@@ -15,7 +15,9 @@ use iroha_crypto::{
         puzzle,
     },
 };
-use iroha_data_model::soranet::kaigi_route::KaigiHubFrameV1 as Frame;
+use iroha_data_model::soranet::kaigi_route::{
+    KaigiHubFrameV1 as Frame, KaigiHubOpenV1, KaigiRouteRecordKindV1 as Kind,
+};
 use iroha_fs::{PrivateDirectory, PublishMode};
 use iroha_kaigi_route::{
     client::{RelayAdmission, RelayTarget},
@@ -31,7 +33,7 @@ use std::{
     net::SocketAddr,
     num::NonZeroU32,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tempfile::TempDir;
@@ -45,8 +47,6 @@ use tokio_tungstenite::{accept_async, client_async, tungstenite::Message};
 const RELAY_NAME: &str = "relay.test";
 const PUZZLE_SKEW_SECS: u64 = 300;
 const PUZZLE_TTL_SECS: u64 = 30;
-/// `KaigiRouteRecordKindV1::Frame` as the first byte of a hub message.
-const FRAME: u8 = 0;
 
 pub(crate) fn now_ms() -> u64 {
     let now = SystemTime::now()
@@ -289,11 +289,56 @@ impl Directory {
     }
 }
 
+/// A hub-confirmed seat paired with the opening ticket on that same connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct JoinedRoute {
+    pub(crate) label: u32,
+    pub(crate) relay_id: [u8; 32],
+    /// Zero-based index of the original `HubOpen` in `Fixture::messages`.
+    pub(crate) opened_at: usize,
+}
+
+#[derive(Default)]
+struct Capture {
+    messages: Vec<Vec<u8>>,
+    joins: Vec<JoinedRoute>,
+}
+
+impl Capture {
+    fn uplink(&mut self, opening: &OnceLock<usize>, bytes: &[u8]) {
+        // A renewal on the same socket is another HubOpen. Never move the first offset.
+        if bytes.first() == Some(&(Kind::HubOpen as u8)) {
+            let _ = opening.set(self.messages.len());
+        }
+        self.messages.push(bytes.to_vec());
+    }
+
+    fn downlink(&mut self, pending: &mut Option<&OnceLock<usize>>, bytes: &[u8]) {
+        // Look only until Joined. The tap never needs to decode media or renewal traffic here.
+        if let Some(&opened_at) = pending.and_then(OnceLock::get)
+            && bytes.first() == Some(&(Kind::Frame as u8))
+            && let Ok(Frame::Joined { label, .. }) = Frame::decode_wire(&bytes[1..])
+        {
+            *pending = None;
+            if let Ok(open) = KaigiHubOpenV1::decode_wire(&self.messages[opened_at][1..])
+                && open.ticket.body.renews.is_none()
+            {
+                self.joins.push(JoinedRoute {
+                    label,
+                    relay_id: open.ticket.body.relay_id,
+                    opened_at,
+                });
+            }
+        }
+        self.messages.push(bytes.to_vec());
+    }
+}
+
 /// Copies messages between relays and the hub, and keeps them.
 struct Tap {
     address: SocketAddr,
     hub: Mutex<Option<SocketAddr>>,
-    messages: Mutex<Vec<Vec<u8>>>,
+    capture: Mutex<Capture>,
     server: TlsAcceptor,
     client: TlsConnector,
 }
@@ -318,7 +363,7 @@ impl Tap {
         let tap = Arc::new(Self {
             address: listener.local_addr().expect("address"),
             hub: Mutex::new(None),
-            messages: Mutex::default(),
+            capture: Mutex::default(),
             server: TlsAcceptor::from(Arc::new(server)),
             client: TlsConnector::from(Arc::new(client)),
         });
@@ -353,15 +398,29 @@ impl Tap {
         let (hub, _) = client_async(format!("wss://{address}/"), hub).await.ok()?;
         let (mut to_relay, mut from_relay) = relay.split();
         let (mut to_hub, mut from_hub) = hub.split();
+        let opening = OnceLock::new();
         let up = async {
             while let Some(Ok(message)) = from_relay.next().await {
-                to_hub.send(self.keep(message)).await.ok()?;
+                if let Message::Binary(bytes) = &message {
+                    self.capture
+                        .lock()
+                        .expect("capture")
+                        .uplink(&opening, bytes);
+                }
+                to_hub.send(message).await.ok()?;
             }
             to_hub.close().await.ok()
         };
         let down = async {
+            let mut pending = Some(&opening);
             while let Some(Ok(message)) = from_hub.next().await {
-                to_relay.send(self.keep(message)).await.ok()?;
+                if let Message::Binary(bytes) = &message {
+                    self.capture
+                        .lock()
+                        .expect("capture")
+                        .downlink(&mut pending, bytes);
+                }
+                to_relay.send(message).await.ok()?;
             }
             to_relay.close().await.ok()
         };
@@ -371,13 +430,6 @@ impl Tap {
             _ = down => {}
         }
         Some(())
-    }
-
-    fn keep(&self, message: Message) -> Message {
-        if let Message::Binary(bytes) = &message {
-            self.messages.lock().expect("messages").push(bytes.to_vec());
-        }
-        message
     }
 }
 
@@ -477,7 +529,17 @@ impl Fixture {
 
     /// Every message that a relay and the hub exchanged.
     pub(crate) fn messages(&self) -> Vec<Vec<u8>> {
-        self.tap.messages.lock().expect("messages").clone()
+        self.tap.capture.lock().expect("capture").messages.clone()
+    }
+
+    /// The next message offset, without copying any captured payloads.
+    pub(crate) fn message_count(&self) -> usize {
+        self.tap.capture.lock().expect("capture").messages.len()
+    }
+
+    /// Successful joins in the order the hub sent them through the tap.
+    pub(crate) fn joins(&self) -> Vec<JoinedRoute> {
+        self.tap.capture.lock().expect("capture").joins.clone()
     }
 
     /// Complete inner frames in both directions, preserving the class and session label.
@@ -485,7 +547,7 @@ impl Fixture {
         self.messages()
             .iter()
             .filter_map(|message| message.split_first())
-            .filter(|(kind, _)| **kind == FRAME)
+            .filter(|(kind, _)| **kind == Kind::Frame as u8)
             .map(|(_, body)| Frame::decode_wire(body).expect("hub frame"))
             .collect()
     }
@@ -507,4 +569,109 @@ impl Fixture {
         collect(self.files.root.path(), &mut files);
         files
     }
+}
+
+#[tokio::test]
+async fn joins_pair_only_with_initial_opens_on_the_same_socket() {
+    use iroha_data_model::soranet::kaigi_route::{
+        KaigiRouteTicketBodyV1, KaigiRouteTicketV1, route_public_key,
+    };
+    use iroha_kaigi_route::hub::GrantTerms;
+
+    let fixture = Fixture::prepare().await;
+    let issuer = random(Algorithm::Ed25519);
+    let public = |key: &KeyPair| route_public_key(key.private_key()).expect("public key");
+    let grant = fixture
+        .identity
+        .grant(
+            &public(&issuer),
+            GrantTerms {
+                max_sessions: 3,
+                max_session_bytes: 1 << 20,
+                lifetime: Duration::from_secs(60),
+            },
+            1,
+        )
+        .expect("grant");
+    let open = |relay: &KeyPair, id: u8, renews| {
+        let relay_id = public(relay);
+        let body = KaigiRouteTicketBodyV1 {
+            channel_id: grant.body.channel_id,
+            relay_id,
+            route_id: grant.route_id(&relay_id).expect("route"),
+            session_id: [id; 32],
+            renews,
+            holder_public_key: public(&random(Algorithm::Ed25519)),
+            generation: 1,
+            may_broadcast: true,
+            max_bytes: grant.body.max_session_bytes,
+            valid_after_ms: 1,
+            open_before_ms: 1000,
+            expires_at_ms: 60_000,
+        };
+        let ticket = KaigiRouteTicketV1::sign(body, &grant, issuer.private_key()).expect("ticket");
+        let request = KaigiHubOpenV1::sign(grant.clone(), ticket, &[id; 32], relay.private_key())
+            .expect("opening");
+        let mut message = vec![Kind::HubOpen as u8];
+        message.extend(request.encode_wire().expect("open bytes"));
+        message
+    };
+    let joined = |label| {
+        let mut message = vec![Kind::Frame as u8];
+        message.extend(
+            Frame::Joined {
+                label,
+                peers: vec![],
+            }
+            .encode_wire()
+            .expect("join bytes"),
+        );
+        message
+    };
+    let first = random(Algorithm::Ed25519);
+    let second = random(Algorithm::Ed25519);
+    let a = OnceLock::new();
+    let b = OnceLock::new();
+    let mut a_pending = Some(&a);
+    let mut b_pending = Some(&b);
+    let capture = &fixture.tap.capture;
+    capture
+        .lock()
+        .expect("capture")
+        .uplink(&a, &open(&first, 1, None));
+    let cutoff = fixture.message_count();
+    {
+        let mut trace = capture.lock().expect("capture");
+        trace.uplink(&b, &open(&second, 2, None));
+        // A third connection opens but never joins. The other two finish out of order.
+        trace.uplink(&OnceLock::new(), &open(&first, 3, None));
+        trace.downlink(&mut b_pending, &joined(21));
+        let renewal = open(&second, 4, Some([2; 32]));
+        trace.uplink(&b, &renewal);
+        trace.downlink(&mut a_pending, &joined(22));
+        // Neither a second Joined nor a renewal passed off as an opening supplies evidence.
+        trace.downlink(&mut b_pending, &joined(23));
+        let invalid = OnceLock::new();
+        trace.uplink(&invalid, &renewal);
+        trace.downlink(&mut Some(&invalid), &joined(24));
+    }
+    assert_eq!(cutoff, 1);
+    assert_eq!(
+        fixture.joins(),
+        [
+            JoinedRoute {
+                label: 21,
+                relay_id: public(&second),
+                opened_at: cutoff
+            },
+            JoinedRoute {
+                label: 22,
+                relay_id: public(&first),
+                opened_at: 0
+            },
+        ]
+    );
+    assert_eq!(fixture.message_count(), 9);
+    assert_eq!(fixture.messages().len(), 9);
+    assert_eq!(fixture.frames().len(), 4);
 }

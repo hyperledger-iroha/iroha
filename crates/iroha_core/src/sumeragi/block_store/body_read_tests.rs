@@ -436,10 +436,11 @@ fn stored_certificate_allocator_refusal_keeps_original_read_and_retries() {
         crypto.clone(),
         root_scope,
     );
-    let (result, refused) =
-        refuse_one_layout_during(std::alloc::Layout::array::<u8>(8).unwrap(), || {
-            read.poll(&budget)
-        });
+    // Norito allocates exactly one signer bit per committee member, rounded up
+    // to whole bytes. The four-validator fixture requests a single byte.
+    let bitmap_bytes = source.config().committee.n().div_ceil(8);
+    let layout = std::alloc::Layout::array::<u8>(bitmap_bytes).unwrap();
+    let (result, refused) = refuse_one_layout_during(layout, || read.poll(&budget));
     assert!(
         refused,
         "the real canonical bitmap decoder must reach the physical allocator"
