@@ -89,7 +89,7 @@ def sample_persisted_record(index_record):
         "parties": {
             "originator_participant_id": "originator-bank",
             "counterparty_participant_id": "counterparty-bank",
-            "admitting_participant_id": "originator-bank",
+            "admitting_participant_id": index_record["admitting_participant_id"],
             "admitting_operator_key": "ed25519:operator-public-key",
             "originator_financial_id": "ORIGINATOR-BIC",
             "counterparty_financial_id": "COUNTERPARTY-BIC",
@@ -111,10 +111,11 @@ def sample_persisted_record(index_record):
     return with_digest(root, ADAPTER.PERSISTED_RECORD_DIGEST_FIELD)
 
 
-def sample_record(message_id="msg-1"):
+def sample_record(message_id="msg-1", sender="originator-bank"):
     record = {
+        "admitting_participant_id": sender,
         "message_id": message_id,
-        "filename": f"{ADAPTER.sha256_hex(message_id.encode('utf-8'))}.json",
+        "filename": ADAPTER._expected_message_filename(sender, message_id),
         "record_sha256": "",
         "state": "Accepted",
         "pacs002_code": "ACSP",
@@ -5061,8 +5062,34 @@ class IsoAuditNotaryAdapterTest(unittest.TestCase):
             )
 
             self.assertEqual(rc, 2)
-            self.assertIn("records[1].message_id duplicates", stderr)
+            self.assertIn("records[1].filename duplicates", stderr)
             self.assertNotIn("msg-1", stderr)
+
+    def test_message_ids_are_unique_per_sender(self):
+        records = [
+            sample_record("msg-1", sender)
+            for sender in ("originator-bank", "other-bank")
+        ]
+        index = {
+            "version": ADAPTER.INDEX_VERSION,
+            "record_count": 2,
+            "records": records,
+        }
+        index = with_digest(index, ADAPTER.INDEX_DIGEST_FIELD)
+        self.assertIs(ADAPTER.verify_audit_index(index), index)
+        self.assertNotEqual(records[0]["filename"], records[1]["filename"])
+
+        # A record listed under another sender names another file.
+        records[1]["admitting_participant_id"] = "third-bank"
+        with self.assertRaisesRegex(ADAPTER.AdapterError, "digest-addressed"):
+            ADAPTER.verify_audit_index(with_digest(index, ADAPTER.INDEX_DIGEST_FIELD))
+
+    def test_message_filename_separates_sender_from_id(self):
+        names = {
+            ADAPTER._expected_message_filename(sender, message_id)
+            for sender, message_id in (("ab", "c"), ("a", "bc"), ("1:a", "bc"))
+        }
+        self.assertEqual(len(names), 3)
 
     def test_digest_addressed_filename_must_match_index_digest(self):
         with tempfile.TemporaryDirectory() as raw_export:

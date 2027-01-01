@@ -34042,9 +34042,7 @@ struct TxProjection {
     authority: Option<String>,
     timestamp_ms: Option<u64>,
     entrypoint_kind: String,
-    entrypoint_hash: String,
     result_ok: bool,
-    memo: Option<String>,
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct AccountHistoryProjection {
@@ -34173,14 +34171,26 @@ impl HistoryTransaction for iroha_data_model::query::CommittedTransaction {
     fn entrypoint_hash(&self) -> &HashOf<TransactionEntrypoint> { &self.entrypoint_hash }
     fn result(&self) -> iroha_data_model::block::execution_output::TransactionResultRef<'_> { self.result() }
 }
+/// One committed Network transaction borrowed from its block.
 struct BorrowedNetworkTransaction<'a> {
     entrypoint: &'a TransactionEntrypoint,
-    entrypoint_hash: HashOf<TransactionEntrypoint>,
+    /// Computed when a reader first asks for it: most scanned rows are skipped without it.
+    entrypoint_hash: std::cell::OnceCell<HashOf<TransactionEntrypoint>>,
     result: iroha_data_model::block::execution_output::TransactionResultRef<'a>,
+}
+impl<'a> BorrowedNetworkTransaction<'a> {
+    fn new(
+        entrypoint: &'a TransactionEntrypoint,
+        result: iroha_data_model::block::execution_output::TransactionResultRef<'a>,
+    ) -> Self {
+        Self { entrypoint, entrypoint_hash: std::cell::OnceCell::new(), result }
+    }
 }
 impl HistoryTransaction for BorrowedNetworkTransaction<'_> {
     fn entrypoint(&self) -> &TransactionEntrypoint { self.entrypoint }
-    fn entrypoint_hash(&self) -> &HashOf<TransactionEntrypoint> { &self.entrypoint_hash }
+    fn entrypoint_hash(&self) -> &HashOf<TransactionEntrypoint> {
+        self.entrypoint_hash.get_or_init(|| self.entrypoint.hash())
+    }
     fn result(&self) -> iroha_data_model::block::execution_output::TransactionResultRef<'_> { self.result }
 }
 fn history_cache_anchor(height: usize, hash: Option<&str>) -> Result<Option<HashOf<BlockHeader>>> {
@@ -34259,9 +34269,7 @@ fn project_finalized_network_range<T>(
             let index = u32::try_from(index).map_err(|_| history_capacity_error())?;
             let (_, output) = block.network_execution_output_at(index)
                 .ok_or_else(|| conversion_error("validated Network output disappeared".into()))?;
-            let transaction = BorrowedNetworkTransaction {
-                entrypoint, entrypoint_hash: entrypoint.hash(), result: output.result(),
-            };
+            let transaction = BorrowedNetworkTransaction::new(entrypoint, output.result());
             let rows = project(height, &transaction);
             let count = projections.len().checked_add(rows.len()).ok_or_else(history_capacity_error)?;
             check_history_retention(count, maximum)?;
@@ -34729,6 +34737,20 @@ struct BoundContractCall {
     /// Canonical argument payload; present only when consensus bound the metadata.
     payload: Option<Value>,
 }
+/// The contract call that a committed transaction makes, if it makes one.
+fn contract_invocation(
+    tx: &impl HistoryTransaction,
+) -> Option<&iroha_data_model::transaction::executable::ContractInvocation> {
+    let signed = match tx.entrypoint() {
+        TransactionEntrypoint::External(signed) => signed,
+        TransactionEntrypoint::SealedReveal(reveal) => reveal.signed_transaction(),
+        TransactionEntrypoint::SealedCommitment(_) | TransactionEntrypoint::AnonymousBallot(_) => return None,
+    };
+    match signed.instructions() {
+        Executable::ContractCall(invocation) => Some(invocation),
+        _ => None,
+    }
+}
 /// Return the contract call a committed transaction executed, if any.
 ///
 /// Only a top-level [`Executable::ContractCall`] is a contract call, and its
@@ -34739,14 +34761,7 @@ struct BoundContractCall {
 /// key is read: `contract_module` and `contract_event_*` are never checked by
 /// consensus, so any signer could write them.
 fn bound_contract_call(tx: &impl HistoryTransaction) -> Option<BoundContractCall> {
-    let signed = match tx.entrypoint() {
-        TransactionEntrypoint::External(signed) => signed,
-        TransactionEntrypoint::SealedReveal(reveal) => reveal.signed_transaction(),
-        TransactionEntrypoint::SealedCommitment(_) | TransactionEntrypoint::AnonymousBallot(_) => return None,
-    };
-    let Executable::ContractCall(invocation) = signed.instructions() else {
-        return None;
-    };
+    let invocation = contract_invocation(tx)?;
     let metadata_bound =
         tx.result().as_ref().is_ok() && contract_call_metadata_names_invocation(tx, invocation);
     Some(BoundContractCall {
@@ -35525,6 +35540,7 @@ fn tx_matches_account_history_subject(
         }
     }
 }
+/// Project the fields that a page filter can decide without hashing or copying the row.
 fn project_tx(tx: &impl HistoryTransaction) -> TxProjection {
     // Use shared extractor to ensure parity with other filter/projection logic
     TxProjection {
@@ -35532,11 +35548,7 @@ fn project_tx(tx: &impl HistoryTransaction) -> TxProjection {
         timestamp_ms: tx_field_value(tx, "timestamp_ms").and_then(|s| s.parse::<u64>().ok()),
         entrypoint_kind: tx_field_value(tx, "entrypoint_kind")
             .unwrap_or_else(|| "unknown".to_owned()),
-        entrypoint_hash: format!("{}", tx.entrypoint_hash()),
         result_ok: tx.result().as_ref().is_ok(),
-        memo: tx_metadata_string(tx, "memo")
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty()),
     }
 }
 /// Project one committed contract call into a contract-activity row; see
@@ -35549,7 +35561,7 @@ fn contract_activity_projection_from_tx(
     Some(ContractActivityProjection {
         authority: base.authority,
         timestamp_ms: base.timestamp_ms,
-        entrypoint_hash: base.entrypoint_hash,
+        entrypoint_hash: tx.entrypoint_hash().to_string(),
         result_ok: base.result_ok,
         contract_address: call.contract_address,
         contract_alias: call.contract_alias,
@@ -35569,11 +35581,10 @@ pub(crate) fn output_fee_projection(
     let entrypoint = block
         .network_entrypoint_at(input_index as usize)
         .ok_or_else(|| conversion_error("emission output lost its Network input".into()))?;
-    Ok(tx_fee_projection(&BorrowedNetworkTransaction {
+    Ok(tx_fee_projection(&BorrowedNetworkTransaction::new(
         entrypoint,
-        entrypoint_hash: entrypoint.hash(),
-        result: output.result(),
-    }))
+        output.result(),
+    )))
 }
 
 fn tx_fee_projection(
@@ -46329,7 +46340,10 @@ mod hot_path_load_profile_tests {
                 *state.network_id_ref(),
                 Duration::from_secs(1),
                 Duration::from_secs(120),
-                NonZeroUsize::new(16_384).expect("nonzero hot-profile replay capacity"),
+                // One signer holds at most an eighth of the replay cache, and this profile signs
+                // every sample with one key.
+                NonZeroUsize::new(8 * (VERIFY_WARMUP_SAMPLES + VERIFY_SAMPLES))
+                    .expect("nonzero hot-profile replay capacity"),
             )
             .expect("valid hot-profile signed-query admission"),
         )
@@ -48954,11 +48968,7 @@ mod contract_feed_binding_tests {
         entrypoint: &'a TransactionEntrypoint,
         result: &'a TransactionResult,
     ) -> BorrowedNetworkTransaction<'a> {
-        BorrowedNetworkTransaction {
-            entrypoint,
-            entrypoint_hash: entrypoint.hash(),
-            result: result.into(),
-        }
+        BorrowedNetworkTransaction::new(entrypoint, result.into())
     }
     routing_test! { sync non_contract_transactions_never_reach_contract_feeds
         let ok = committed(true);
@@ -56917,8 +56927,21 @@ pub fn handle_v1_explorer_blocks_sync(
 // release cannot read those bodies, so it answers with the committed height and hash alone.
 #[cfg(all(test, feature = "app_api"))]
 routing_test! { async explorer_names_every_block_of_the_original_archive
-    let store = iroha_core::sumeragi::certified_chain::AdoptedTairaStore::new(3, 3);
+    let store = iroha_core::sumeragi::certified_chain::AdoptedTairaStore::new(3, 2);
     let first_current = store.last_archived() + 1;
+    // Kura can run ahead of the committed journal. Its last index entry is
+    // a candidate only and must not make that block visible to Explorer.
+    let pending = store.hash(first_current + 2);
+    assert!(store.kura().get_block_height_by_hash(pending).is_some());
+    let error = handle_v1_explorer_block_detail(
+        store.state().clone(),
+        MaybeTelemetry::disabled(),
+        DataspaceReadVisibility::all_for_tests(),
+        pending.to_string(),
+    )
+    .await
+    .expect_err("an indexed but uncommitted block has no public height");
+    assert_eq!(error.into_response().status(), StatusCode::NOT_FOUND);
     for height in 1..=first_current {
         let expected = norito::json::to_value(&store.hash(height)).expect("block hash JSON");
         for identifier in [height.to_string(), store.hash(height).to_string()] {
@@ -56969,6 +56992,7 @@ routing_test! { async explorer_blocks_falls_back_to_hash_only_committed_journal
         block_hashes.push_for_tests(second);
         block_hashes.commit_for_tests();
     }
+    assert_eq!(state.block_height_by_hash(second), None);
     let response = handle_v1_explorer_blocks(
         state.clone(),
         MaybeTelemetry::disabled(),
@@ -60437,7 +60461,11 @@ fn handle_v1_explorer_block_detail_sync(
         )?;
         let height = match lookup {
             ExplorerBlockIdentifier::Height(height) => height,
-            ExplorerBlockIdentifier::Hash(hash) => state.committed_block_height_for_hash(hash)
+            // State checks Kura's candidate against the journal. An unindexed block
+            // can still have a committed identity even when its body is unavailable.
+            ExplorerBlockIdentifier::Hash(hash) => state
+                .block_height_by_hash(hash)
+                .or_else(|| state.committed_block_height_for_hash(hash))
                 .ok_or_else(explorer_not_found)?,
         };
         let dto = explorer_history_block_row(state.as_ref(), height, visibility)?;
@@ -60644,8 +60672,8 @@ pub async fn handle_v1_nexus_public_lane_validators(
     }
     let world = view.world();
     let mut entries = Vec::new();
-    for (key, record) in world.public_lane_validators().iter() {
-        if key.0 == lane_id && public_lane_validator_record_matches_key(key, record) {
+    for (key, record) in world.public_lane_validators_in_lane(&lane_id) {
+        if public_lane_validator_record_matches_key(key, record) {
             entries.push(validator_record_to_json(record));
         }
     }
@@ -60718,20 +60746,10 @@ pub async fn handle_v1_nexus_public_lane_stake(
     }
     let world = view.world();
     let mut entries = Vec::new();
-    for (key, share) in world.public_lane_stake_shares().iter() {
-        let (lane, validator, _) = key;
-        if *lane != lane_id {
-            continue;
+    for (key, share) in world.public_lane_stake_shares_in_lane(lane_id, validator_filter.as_ref()) {
+        if public_lane_stake_share_matches_key(key, share) {
+            entries.push(stake_share_to_json(share));
         }
-        if !public_lane_stake_share_matches_key(key, share) {
-            continue;
-        }
-        if let Some(filter) = validator_filter.as_ref()
-            && validator != filter
-        {
-            continue;
-        }
-        entries.push(stake_share_to_json(share));
     }
     entries.sort_by(|lhs, rhs| lhs.0.cmp(&rhs.0));
     lane_items_response(
@@ -61118,6 +61136,137 @@ routing_test! { async public_lane_handlers_hide_future_created_autoscale_stale_r
     .expect("rewards handler should succeed")
     .into_response();
     assert_empty_public_lane_items(&public_lane_items_payload(rewards).await, future_lane);
+}
+#[cfg(all(test, feature = "app_api"))]
+#[tokio::test]
+async fn public_lane_listings_hold_only_the_rows_of_their_lane() {
+    let lanes = [LaneId::new(0), LaneId::new(1)];
+    let account = |seed| {
+        AccountId::new(
+            checked_routing_fixture_keypair(
+                seed,
+                Algorithm::Ed25519,
+                "public lane listing account",
+            )
+            .public_key()
+            .clone(),
+        )
+    };
+    let validators = [account(0x81), account(0x82)];
+    let stakers = [account(0x83), account(0x84)];
+    let peer = PeerId::new(
+        checked_routing_fixture_keypair(0x85, Algorithm::BlsNormal, "public lane listing peer")
+            .public_key()
+            .clone(),
+    );
+    let state = CoreState::new_for_testing(
+        iroha_core::state::World::default(),
+        Kura::blank_kura_for_testing(),
+        iroha_core::query::store::LiveQueryStore::start_test(),
+    );
+    let mut nexus = state.nexus_snapshot();
+    nexus.lane_catalog = iroha_data_model::nexus::LaneCatalog::new(
+        iroha_primitives::nonzero!(2_u32),
+        vec![
+            LaneConfig::default(),
+            LaneConfig {
+                id: lanes[1],
+                alias: "second-public-lane".to_owned(),
+                dataspace_id: DataSpaceId::UNIVERSAL,
+                visibility: iroha_data_model::nexus::LaneVisibility::Public,
+                ..LaneConfig::default()
+            },
+        ],
+    )
+    .expect("two public lanes");
+    {
+        let header = BlockHeader::new(iroha_primitives::nonzero!(1_u64), None, None, 0, 0);
+        let mut block = state.block(header);
+        let mut stx = block.transaction();
+        // The stake tells the lane and the validator of each row apart.
+        for lane_id in lanes {
+            for (index, validator) in (1_u32..).zip(&validators) {
+                let stake = Quantity::from(10 * lane_id.as_u32() + index);
+                stx.world.public_lane_validators_mut_for_testing().insert(
+                    (lane_id, validator.clone()),
+                    PublicLaneValidatorRecord {
+                        lane_id,
+                        validator: validator.clone(),
+                        peer_id: peer.clone(),
+                        stake_account: validator.clone(),
+                        total_stake: stake.clone(),
+                        self_stake: stake.clone(),
+                        metadata: Metadata::default(),
+                        status: PublicLaneValidatorStatus::Active,
+                        activation_height: 1,
+                        election_exit_height: None,
+                        deactivation_height: None,
+                    },
+                );
+                for staker in &stakers {
+                    stx.world.public_lane_stake_shares_mut_for_testing().insert(
+                        (lane_id, validator.clone(), staker.clone()),
+                        PublicLaneStakeShare {
+                            lane_id,
+                            validator: validator.clone(),
+                            staker: staker.clone(),
+                            lots: [(1, stake.clone())].into(),
+                            bonded: stake.clone(),
+                            pending_unbonds: BTreeMap::new(),
+                            metadata: Metadata::default(),
+                        },
+                    );
+                }
+            }
+        }
+        stx.apply();
+        block
+            .commit_world_overlay_for_testing()
+            .expect("commit the rows of both lanes");
+    }
+    state.install_synthetic_routing_snapshot_for_testing(nexus);
+    let state = Arc::new(state);
+    let amounts = |payload: &Value, field: &str| {
+        let mut amounts = payload["items"]
+            .as_array()
+            .expect("lane items")
+            .iter()
+            .map(|item| item[field].as_str().expect("amount").to_owned())
+            .collect::<Vec<_>>();
+        amounts.sort();
+        amounts
+    };
+    for (lane_id, first, second) in [(lanes[0], "1", "2"), (lanes[1], "11", "12")] {
+        let route = RoutingDecision::new(lane_id, DataSpaceId::UNIVERSAL);
+        let listed = handle_v1_nexus_public_lane_validators(
+            Arc::clone(&state),
+            route,
+            PublicLaneValidatorsQueryParams::default(),
+            MaybeTelemetry::disabled(),
+        )
+        .await
+        .expect("validators of an active lane")
+        .into_response();
+        let listed = public_lane_items_payload(listed).await;
+        assert_eq!(amounts(&listed, "total_stake"), [first, second]);
+        for (validator, expected) in [
+            (None, vec![first, first, second, second]),
+            (Some(validators[0].to_string()), vec![first, first]),
+            (Some(stakers[0].to_string()), Vec::new()),
+        ] {
+            let listed = handle_v1_nexus_public_lane_stake(
+                Arc::clone(&state),
+                route,
+                PublicLaneStakeQueryParams { validator },
+                MaybeTelemetry::disabled(),
+            )
+            .await
+            .expect("stake of an active lane")
+            .into_response();
+            let listed = public_lane_items_payload(listed).await;
+            assert_eq!(amounts(&listed, "bonded"), expected);
+        }
+    }
 }
 app_api_items! {
 fn validator_record_to_json(record: &PublicLaneValidatorRecord) -> (String, Value) {

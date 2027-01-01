@@ -518,7 +518,17 @@ impl StorageValidationCache {
         selection: &RootSelectionV1,
         check: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
-        let id = selection.id().map_err(|error| error.to_string())?;
+        // Catalog construction already encoded this exact value successfully. Its derived
+        // canonical codec has no separate allocation limit. Nested or metered encodings must
+        // still run, even on a cache hit, to preserve their charges and errors.
+        let id = if norito::core::unmetered_encode_root()
+            && let Ok(catalog) = super::release_catalog()
+            && selection == &catalog.baseline
+        {
+            catalog.baseline_id
+        } else {
+            selection.id().map_err(|error| error.to_string())?
+        };
         if let Some((_, result)) = self.0.iter().find(|(key, _)| *key == id) {
             return result.clone();
         }

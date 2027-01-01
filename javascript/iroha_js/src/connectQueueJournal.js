@@ -122,29 +122,26 @@ class MemoryJournalStore {
   }
 
   async append(entry, nowMs) {
-    this.queues[entry.direction].push(entry);
-    this.#prune(entry.direction, nowMs);
+    const queue = this.queues[entry.direction];
+    queue.push(entry);
+    const live = queue.filter((item) => item.expiresAtMs > nowMs);
+    live.splice(0, evictionCount(live, this.config));
+    this.queues[entry.direction] = live;
   }
 
   async read(direction, nowMs, popCount) {
-    this.#prune(direction, nowMs);
-    const valid = [];
+    // Only appends can exceed capacity. Check every TTL even after a pop
+    // fills its quota, since later entries can expire before earlier ones.
     const records = [];
-    for (const entry of this.queues[direction]) {
+    this.queues[direction] = this.queues[direction].filter((entry) => {
+      if (entry.expiresAtMs <= nowMs) return false;
+      if (records.length === popCount) return true;
       const record = decodeEntrySafe(entry);
-      if (!record) continue;
-      valid.push(entry);
+      if (!record) return false;
       records.push(record);
-    }
-    this.queues[direction] = popCount === undefined ? valid : valid.slice(popCount);
-    return popCount === undefined ? records : records.slice(0, popCount);
-  }
-
-  #prune(direction, nowMs) {
-    // Per-entry TTLs can expire out of insertion order.
-    const live = this.queues[direction].filter((entry) => entry.expiresAtMs > nowMs);
-    live.splice(0, evictionCount(live, this.config));
-    this.queues[direction] = live;
+      return popCount === undefined;
+    });
+    return records;
   }
 }
 

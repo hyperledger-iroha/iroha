@@ -99,6 +99,25 @@ fn iso20022_openapi_documents_party_scope_durable_admission_and_signed_xml() {
         }
     }
 
+    // A message id is unique per sender, so every read can name the sender.
+    for path in [
+        "/v1/iso20022/messages/{msg_id}",
+        "/v1/iso20022/messages/{msg_id}/camt029",
+        "/v1/iso20022/messages/{msg_id}/pacs002",
+        "/v1/iso20022/messages/{msg_id}/pacs004",
+        "/v1/iso20022/messages/{msg_id}/sese024",
+        "/v1/iso20022/messages/{msg_id}/sese025",
+    ] {
+        let sender = openapi_operation(&document, path, "get")["parameters"]
+            .as_array()
+            .expect("ISO read parameters")
+            .iter()
+            .find(|parameter| parameter["name"].as_str() == Some("sender"))
+            .unwrap_or_else(|| panic!("{path} has no sender"));
+        assert_eq!(sender["in"].as_str(), Some("query"), "{path}");
+        assert_eq!(sender["required"].as_bool(), Some(false), "{path}");
+    }
+
     let message_description = openapi_operation(&document, "/v1/iso20022/messages/{msg_id}", "get")
         ["description"]
         .as_str()
@@ -267,7 +286,7 @@ fn iso20022_v2_status_and_audit_responses_are_exact_and_bounded() {
         &[],
     );
     let audit_properties = component_properties(schemas, "Iso20022AuditIndexV2");
-    assert_eq!(audit_properties["version"]["const"].as_u64(), Some(2));
+    assert_eq!(audit_properties["version"]["const"].as_u64(), Some(4));
     assert_eq!(
         audit_properties["record_count"]["maximum"].as_u64(),
         Some(1024)
@@ -282,6 +301,7 @@ fn iso20022_v2_status_and_audit_responses_are_exact_and_bounded() {
         "Iso20022AuditIndexEntryV2",
         &[
             "message_id",
+            "admitting_participant_id",
             "filename",
             "record_sha256",
             "state",

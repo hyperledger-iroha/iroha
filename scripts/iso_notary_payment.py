@@ -59,9 +59,8 @@ def _verify_return(
 ) -> None:
     if type(report) is not dict or report.keys() != _RETURN_KEYS:
         raise ValueError(f"{label} must contain the exact reported return fields")
-    original_id = clean_text(
-        report["original_message_id"], f"{label}.original_message_id"
-    )
+    # The original has another sender, so it may carry the same message id as this return.
+    clean_text(report["original_message_id"], f"{label}.original_message_id")
     disposition = clean_text(report["disposition"], f"{label}.disposition")
     if report["reason_code"] is not None:
         clean_text(report["reason_code"], f"{label}.reason_code")
@@ -74,7 +73,6 @@ def _verify_return(
         or record["context"]["native_payment"] is not None
         or record["transaction_hash"] is not None
         or record["settled_at_ms"] is not None
-        or original_id == record["message_id"]
     ):
         raise ValueError(f"{label} is inconsistent with the enclosing return record")
 
@@ -234,7 +232,7 @@ class _OriginalBinding:
 
 
 def _bind_pending_return(
-    pending: dict[str, _OriginalBinding], source: dict[str, Any], label: str
+    pending: dict[tuple[str, str], _OriginalBinding], source: dict[str, Any], label: str
 ) -> None:
     report = source["context"]["reported_return"]
     if report is None or report["disposition"] != "pending_original":
@@ -249,10 +247,11 @@ def _bind_pending_return(
         report["original_payload_hash"],
         report["original_transaction_hash"],
     )
-    original_id = report["original_message_id"]
-    previous = pending.get(original_id)
+    # Message ids are unique per sender, and the originator sent the original payment.
+    original = (parties["originator_participant_id"], report["original_message_id"])
+    previous = pending.get(original)
     if previous is None:
-        pending[original_id] = binding
+        pending[original] = binding
         return
     if (
         previous.parties != binding.parties
@@ -326,7 +325,7 @@ def verify_payment_sources(
     read_source: Callable[[dict[str, Any], str], dict[str, Any] | None],
 ) -> bool:
     """Read each available source once and validate pending returns against their indexed originals."""
-    pending: dict[str, _OriginalBinding] = {}
+    pending: dict[tuple[str, str], _OriginalBinding] = {}
     missing = False
     # Visit reports first so only bindings needed by pending reports survive a source read.
     for offset, row in enumerate(rows):
@@ -341,7 +340,9 @@ def verify_payment_sources(
                 _bind_pending_return(pending, source, source_label)
             del source
     for offset, row in enumerate(rows):
-        binding = pending.pop(row.get("message_id"), None)
+        binding = pending.pop(
+            (row.get("admitting_participant_id"), row.get("message_id")), None
+        )
         source_label = f"{label}.records[{offset}].source"
         if row.get("message_type") == "pacs.004":
             if binding is not None:

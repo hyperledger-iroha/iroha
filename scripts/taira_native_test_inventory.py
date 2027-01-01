@@ -667,6 +667,7 @@ NATIVE_CORE_TEST_OWNERS = (
         'f40_disjoint_pair_retains_custody_until_a_third_store_reopens_in_view',
         'f40_full_disjoint_stores_recover_when_the_third_original_signer_returns',
         'f40_disjoint_full_stores_recover_with_fresh_capacity_on_one_quorum',
+        'f40_disjoint_full_stores_progress_without_new_capacity',
     )),
     ('native lane sample finalizer', 'sumeragi/lanes/step.rs', 'sumeragi/lanes/step/sample_owner_tests.rs', 'sample_owner_tests', 'sumeragi::lanes::step::sample_owner_tests', (
         'sample_finalizer_refusal_preserves_exact_source_and_retry_funds_only_suffix',

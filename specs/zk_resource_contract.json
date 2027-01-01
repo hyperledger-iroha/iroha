@@ -26248,7 +26248,7 @@
         ]
       },
       {
-        "reason": "Node-local work sizing compared by name: the parallel and GPU thresholds of digest finalization and the number of accelerator digests it recomputes on the CPU before accepting a batch (a mismatch only sends that node back to its CPU result), the candidate window of a history checkpoint, a peer cache, the partition count of query projections, a staging retry count, the top-holder count of a rendered list, and the scan and eviction batch sizes of the webhook queue and the prover report store. They size how one node does its own work or renders one response; no peer decides anything on them. Also the block quantum in which the telemetry status journal is classified and the five simultaneous representations of one signed-query body by which Torii divides an ingress memory slot. So are the manifest-chunk digit selection, grow and shrink thresholds and writer threads of a tiered State snapshot, the heights one background archive-finality audit slice verifies, the records and bytes one finalized provider-ingest retention compaction prunes, and the worker split of portable finality page verification. Likewise the payment count, word width and process-wide allocation budget of the optional transfer-digest preparation (a refused allocation or a longer payment hashes inline), the shortest unmerged tail of a quantity archive map, and the records per generation and shard of the node-local Ed25519 signature-evidence cache (a miss verifies in full). Likewise the size ratio above which a transaction-history lookup asks a locator-index entry for membership of its candidates instead of copying the entry: the heights found are the same either way.",
+        "reason": "Node-local work sizing compared by name: the parallel and GPU thresholds of digest finalization and the number of accelerator digests it recomputes on the CPU before accepting a batch (a mismatch only sends that node back to its CPU result), the candidate window of a history checkpoint, a peer cache, the partition count of query projections, a staging retry count, the top-holder count of a rendered list, and the scan and eviction batch sizes of the webhook queue and the prover report store. They size how one node does its own work or renders one response; no peer decides anything on them. Also the block quantum in which the telemetry status journal is classified and the five simultaneous representations of one signed-query body by which Torii divides an ingress memory slot. So are the manifest-chunk digit selection, grow and shrink thresholds and writer threads of a tiered State snapshot, the heights one background archive-finality audit slice verifies, the records and bytes one finalized provider-ingest retention compaction prunes, and the worker split of portable finality page verification. Likewise the payment count, word width and process-wide allocation budget of the optional transfer-digest preparation (a refused allocation or a longer payment hashes inline), the shortest unmerged tail of a quantity archive map, and the records per generation and shard of the node-local Ed25519 signature-evidence cache (a miss verifies in full). Kura uses PROBE_COST for a single locator entry and MEMBERSHIPS_PER_PROBE for a timestamp range to decide when to probe candidate heights. Probing and collecting the matching heights yield the same intersection. Neither ratio limits the results or changes metering.",
         "files": [
           {
             "path": "crates/iroha_core/src/fastpq/mod.rs",
@@ -26426,10 +26426,12 @@
           {
             "path": "crates/iroha_core/src/kura/canonical_cache_and_outbox.rs",
             "symbols": [
-              "PROBE_COST"
+              "PROBE_COST",
+              "MEMBERSHIPS_PER_PROBE"
             ],
             "exprs": {
-              "PROBE_COST": "256"
+              "PROBE_COST": "256",
+              "MEMBERSHIPS_PER_PROBE": "16"
             }
           }
         ]
@@ -31512,7 +31514,7 @@
         }
       },
       {
-        "reason": "How Torii divides its node-local tables among their users, so that one user cannot fill a table and thereby refuse everybody else: one owner holds at most an eighth of the nonces in a replay cache, but always at least 256 while the cache has room, and one client address holds a part of the pending operator challenges. The whole capacity of each table is listed or excluded separately. A refused caller can try again later or on another node, and no transaction, proof or block is judged by a share.",
+        "reason": "How Torii divides its node-local tables among their users, so that one user cannot fill a table and thereby refuse everybody else: one owner holds at most an eighth of the nonces in a replay cache, but always at least 256 while the cache has room, and one client address holds a part of the pending operator challenges. The data-availability compute lane admits four requests for each compute slot and gives one producer a quarter of these places, and one producer holds at most three times the tickets and the bytes of retained sources that it leaves free. The whole capacity of each table is listed or excluded separately. A refused caller can try again later or on another node, and no transaction, proof or block is judged by a share.",
         "files": [
           {
             "path": "crates/iroha_torii/src/bounded_replay_cache.rs",
@@ -31532,6 +31534,24 @@
             ],
             "exprs": {
               "CLIENT_SHARE_DIVISOR": "16"
+            }
+          },
+          {
+            "path": "crates/iroha_torii/src/da/compute_lane.rs",
+            "symbols": [
+              "PLACES_PER_SLOT"
+            ],
+            "exprs": {
+              "PLACES_PER_SLOT": "4"
+            }
+          },
+          {
+            "path": "crates/iroha_torii/src/da/source_quota.rs",
+            "symbols": [
+              "SHARE_OF_FREE"
+            ],
+            "exprs": {
+              "SHARE_OF_FREE": "3"
             }
           }
         ]
@@ -37097,7 +37117,7 @@
           ]
         },
         {
-          "reason": "The producer finance book admits draw periods at offsets 0 through 255 and tracks at most 1,024 producers and at most 1,024 distinct credit clusters. These are capacities of an individual economic State record. The enclosing transaction and any proof retain their separate limits.",
+          "reason": "The producer finance book admits draw periods at offsets 0 through 255 and tracks at most 1,024 distinct credit clusters and 1,024 producers with exposure. These are capacities of an individual economic State record. The enclosing transaction and any proof retain their separate limits.",
           "files": [
             {
               "path": "crates/iroha_core/src/smartcontracts/isi/producer_finance/book.rs",

@@ -24804,6 +24804,9 @@
         "additionalProperties": false,
         "description": "One bounded entry in the party-scoped durable ISO 20022 V2 audit index.",
         "properties": {
+          "admitting_participant_id": {
+            "$ref": "#/components/schemas/Iso20022ParticipantIdV2"
+          },
           "business_message_id": {
             "$ref": "#/components/schemas/Iso20022NullableRecordStringV2"
           },
@@ -24852,6 +24855,7 @@
           }
         },
         "required": [
+          "admitting_participant_id",
           "message_id",
           "filename",
           "record_sha256",
@@ -24890,7 +24894,7 @@
             "type": "array"
           },
           "version": {
-            "const": 2,
+            "const": 4,
             "description": "First-release durable audit-index schema version.",
             "type": "integer"
           }
@@ -94619,10 +94623,19 @@
         "description": "Return the V2 ISO 20022 message record, including immutable participant provenance, pinned profile/signature policy, and status history. Access is limited to either original participant or a separately configured audit-admin key.",
         "parameters": [
           {
-            "description": "ISO 20022 message id.",
+            "description": "ISO 20022 message id. It is unique per sender.",
             "in": "path",
             "name": "msg_id",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Participant id of the sender, the `admitting_participant_id` of the message. Without it the caller's own message is read first, then the only message with this id that the caller may read. A caller that received the id from several senders must name one.",
+            "in": "query",
+            "name": "sender",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -94712,10 +94725,19 @@
         "description": "Return party-scoped camt.029 XML from the durable V2 record, signed over the exact response bytes with the documented detached-signature headers.",
         "parameters": [
           {
-            "description": "ISO 20022 message id.",
+            "description": "ISO 20022 message id. It is unique per sender.",
             "in": "path",
             "name": "msg_id",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Participant id of the sender, the `admitting_participant_id` of the message. Without it the caller's own message is read first, then the only message with this id that the caller may read. A caller that received the id from several senders must name one.",
+            "in": "query",
+            "name": "sender",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -94814,10 +94836,19 @@
         "description": "Return party-scoped pacs.002 XML from the durable V2 record, signed over the exact response bytes with the documented detached-signature headers.",
         "parameters": [
           {
-            "description": "ISO 20022 message id.",
+            "description": "ISO 20022 message id. It is unique per sender.",
             "in": "path",
             "name": "msg_id",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Participant id of the sender, the `admitting_participant_id` of the message. Without it the caller's own message is read first, then the only message with this id that the caller may read. A caller that received the id from several senders must name one.",
+            "in": "query",
+            "name": "sender",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -94916,10 +94947,19 @@
         "description": "Return party-scoped pacs.004 XML from the durable V2 record, signed over the exact response bytes with the documented detached-signature headers.",
         "parameters": [
           {
-            "description": "ISO 20022 message id.",
+            "description": "ISO 20022 message id. It is unique per sender.",
             "in": "path",
             "name": "msg_id",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Participant id of the sender, the `admitting_participant_id` of the message. Without it the caller's own message is read first, then the only message with this id that the caller may read. A caller that received the id from several senders must name one.",
+            "in": "query",
+            "name": "sender",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -95018,10 +95058,19 @@
         "description": "Return party-scoped sese.024 XML from the durable V2 record, signed over the exact response bytes with the documented detached-signature headers.",
         "parameters": [
           {
-            "description": "ISO 20022 message id.",
+            "description": "ISO 20022 message id. It is unique per sender.",
             "in": "path",
             "name": "msg_id",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Participant id of the sender, the `admitting_participant_id` of the message. Without it the caller's own message is read first, then the only message with this id that the caller may read. A caller that received the id from several senders must name one.",
+            "in": "query",
+            "name": "sender",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -95120,10 +95169,19 @@
         "description": "Return party-scoped sese.025 XML from the durable V2 record, signed over the exact response bytes with the documented detached-signature headers.",
         "parameters": [
           {
-            "description": "ISO 20022 message id.",
+            "description": "ISO 20022 message id. It is unique per sender.",
             "in": "path",
             "name": "msg_id",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Participant id of the sender, the `admitting_participant_id` of the message. Without it the caller's own message is read first, then the only message with this id that the caller may read. A caller that received the id from several senders must name one.",
+            "in": "query",
+            "name": "sender",
+            "required": false,
             "schema": {
               "type": "string"
             }

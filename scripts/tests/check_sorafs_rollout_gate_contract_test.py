@@ -28122,11 +28122,13 @@ def test_unshipped_reserve_rent_live_control_plane_surface_is_not_exposed() -> N
 
 
 def test_sorafs_proto_plan_documents_only_active_fixture_generators() -> None:
+    def documented_bins(source: str) -> list[str]:
+        return re.findall(r"--bin\s+([A-Za-z0-9_-]+)", source)
+
     source = read(SORAFS_PROTO_PLAN)
-    documented_bins = re.findall(r"--bin\s+([A-Za-z0-9_-]+)", source)
     documented_fixture_bins = [
         name
-        for name in documented_bins
+        for name in documented_bins(source)
         if name.startswith("generate_")
         or name in {"provider_admission_fixtures", "sorafs_manifest_builder"}
     ]
@@ -28144,17 +28146,23 @@ def test_sorafs_proto_plan_documents_only_active_fixture_generators() -> None:
 
     assert documented_fixture_bins == expected_fixture_bins
     assert [name for name in documented_fixture_bins if name not in existing_bins] == []
-    # The plan delegates the replication order to the fixture's own instructions, which run
-    # the builder on a temporary copy and compare the bytes before any tracked file changes.
-    order_instructions = "fixtures/sorafs_manifest/replication_order/README.md"
-    assert f"(../{order_instructions})" in source
-    order_bins = re.findall(
-        r"--bin\s+([A-Za-z0-9_-]+)", read(REPO_ROOT / order_instructions).split("```")[1]
-    )
-    assert order_bins == ["sorafs_manifest_builder"]
-    assert "sorafs_manifest_builder" in existing_bins
     assert "Do not document retired generator names as required workflow" in source
     assert "not defining a separate\n`sora-proto` codec outside Norito" in source
+
+    # The order command needs a completed copy of its JSON, so its fixture directory owns it.
+    order_instructions = "fixtures/sorafs_manifest/replication_order/README.md"
+    assert f"](../{order_instructions})" in source
+    order_command = read(REPO_ROOT / order_instructions).split("```")[1]
+    assert documented_bins(order_command) == ["sorafs_manifest_builder"]
+
+    # No fixture instructions may name a retired generator either.
+    readmes = sorted((REPO_ROOT / "fixtures/sorafs_manifest").glob("*/README.md"))
+    documented = {
+        (readme.parent.name, name)
+        for readme in readmes
+        for name in documented_bins(read(readme))
+    }
+    assert sorted(item for item in documented if item[1] not in existing_bins) == []
 
 
 def test_sorafs_v1_builder_and_provider_advert_are_canonical_production_bins() -> None:

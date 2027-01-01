@@ -13310,15 +13310,24 @@ class ToriiClient(
         self,
         message_id: str,
         *,
+        sender: Optional[str] = None,
         timeout: Optional[float] = None,
     ) -> Optional[Any]:
-        """Fetch ISO bridge status via `GET /v1/iso20022/messages/{message_id}`."""
+        """Fetch ISO bridge status via `GET /v1/iso20022/messages/{message_id}`.
+
+        Message ids are unique per sender. Without ``sender``, Torii reads the caller's own
+        message first, then the only one with this id that the caller may read. Name the
+        sending participant when several used the same id.
+        """
 
         normalized_id = _require_non_empty_string(message_id, "message_id")
+        if sender is not None:
+            sender = _require_non_empty_string(sender, "sender")
         encoded_id = quote(normalized_id, safe="")
         payload = _get_iso_message_status(
             self,
             f"/v1/iso20022/messages/{encoded_id}",
+            sender=sender,
             timeout=timeout,
             context="get_iso_message_status",
         )
@@ -13330,11 +13339,12 @@ class ToriiClient(
         self,
         message_id: str,
         *,
+        sender: Optional[str] = None,
         timeout: Optional[float] = None,
     ) -> Optional[IsoSubmissionRecord]:
         """Typed wrapper for :meth:`get_iso_message_status`."""
 
-        payload = self.get_iso_message_status(message_id, timeout=timeout)
+        payload = self.get_iso_message_status(message_id, sender=sender, timeout=timeout)
         if payload is None:
             return None
         if not isinstance(payload, Mapping):
@@ -13347,6 +13357,7 @@ class ToriiClient(
         self,
         message_id: str,
         *,
+        sender: Optional[str] = None,
         poll_interval: float = _DEFAULT_ISO_POLL_INTERVAL_SECONDS,
         max_attempts: int = _DEFAULT_ISO_WAIT_ATTEMPTS,
         resolve_on_accepted: bool = False,
@@ -13356,6 +13367,8 @@ class ToriiClient(
         """Wait for rejection or settlement (Accepted with pacs.002 ACSC).
 
         Set ``resolve_on_accepted=True`` to return on acceptance before settlement.
+        ``sender`` names the participant whose message is meant, as in
+        :meth:`get_iso_message_status`.
         """
 
         normalized_id = _require_non_empty_string(message_id, "message_id")
@@ -13369,13 +13382,14 @@ class ToriiClient(
             },
             context="wait_for_iso_message_status",
         )
-        return self._poll_iso_message_status(normalized_id, None, **wait_kwargs)
+        return self._poll_iso_message_status(normalized_id, None, sender=sender, **wait_kwargs)
 
     def _poll_iso_message_status(
         self,
         message_id: str,
         payload_hash: Optional[str],
         *,
+        sender: Optional[str] = None,
         hash_reported: bool = False,
         poll_interval: float = _DEFAULT_ISO_POLL_INTERVAL_SECONDS,
         max_attempts: int = _DEFAULT_ISO_WAIT_ATTEMPTS,
@@ -13391,7 +13405,9 @@ class ToriiClient(
         attempts = 0
         while True:
             attempts += 1
-            status_payload = self.get_iso_message_status_typed(message_id, timeout=timeout)
+            status_payload = self.get_iso_message_status_typed(
+                message_id, sender=sender, timeout=timeout
+            )
             if status_payload is not None:
                 reported = status_payload.payload_hash
                 # A submit-and-wait knows the XML digest before Torii first reports it.

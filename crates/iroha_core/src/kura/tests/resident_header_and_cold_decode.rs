@@ -185,7 +185,7 @@ fn a_cold_reader_waits_for_the_cold_decode_lock_with_the_block_store_free() {
     // The reader runs before the wait below is taken as evidence. Every other wait in this
     // test ends as soon as its message arrives, so its limit only bounds a failure.
     started_rx
-        .recv_timeout(Duration::from_secs(30))
+        .recv_timeout(crate::unit_test_support::HANG_LIMIT)
         .expect("the cold reader starts");
     assert!(
         matches!(
@@ -209,7 +209,7 @@ fn a_cold_reader_waits_for_the_cold_decode_lock_with_the_block_store_free() {
             cached_tx.send(body.hash()).expect("report the cached read");
         })
     };
-    let cached = cached_rx.recv_timeout(Duration::from_secs(30));
+    let cached = cached_rx.recv_timeout(crate::unit_test_support::HANG_LIMIT);
     drop(decoding);
     assert_eq!(
         cached,
@@ -218,7 +218,7 @@ fn a_cold_reader_waits_for_the_cold_decode_lock_with_the_block_store_free() {
     );
     assert_eq!(
         cold_rx
-            .recv_timeout(Duration::from_secs(30))
+            .recv_timeout(crate::unit_test_support::HANG_LIMIT)
             .expect("the cold read ends once the cold-decode lock is free"),
         genesis_wire
     );

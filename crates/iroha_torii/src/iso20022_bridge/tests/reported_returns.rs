@@ -10,16 +10,16 @@ fn record_report_original(
     metadata.payload_hash = Some(sha256_hex(original_id.as_bytes()));
     assert!(runtime.check_and_record_inbound(original_id, &(metadata)));
     assert!(runtime.update_message_context(
-        original_id,
+        &originator_message(original_id),
         IsoMessageContext {
             settlement_amount: Some("10".to_owned()),
             settlement_currency: Some("USD".to_owned()),
             ..IsoMessageContext::default()
         }
     ));
-    runtime.mark_accepted(original_id, &hash);
+    runtime.mark_accepted(&originator_message(original_id), &hash);
     if settled {
-        assert!(runtime.mark_settled(original_id, SystemTime::now()));
+        assert!(runtime.mark_settled(&originator_message(original_id), SystemTime::now()));
     }
     hash
 }
@@ -28,14 +28,31 @@ fn record_settled_report_original(runtime: &Iso20022BridgeRuntime, original_id: 
     record_report_original(runtime, original_id, true)
 }
 
+/// A return that the counterparty bank sends back to the originator bank of the original.
 fn reported_return_message(
     original_id: &str,
     lifecycle_id: &str,
     amount: &str,
     currency: &str,
 ) -> ParsedMessage {
+    let header = return_header("DEUTDEFF");
+    return_message_with_header(&header, original_id, lifecycle_id, amount, currency)
+}
+
+/// The business header of a return from the counterparty bank to the bank `to`.
+fn return_header(to: &str) -> String {
+    format!("AppHdr/Fr/FIId/FinInstnId/BICFI=MARKDEFF\nAppHdr/To/FIId/FinInstnId/BICFI={to}\n")
+}
+
+fn return_message_with_header(
+    header: &str,
+    original_id: &str,
+    lifecycle_id: &str,
+    amount: &str,
+    currency: &str,
+) -> ParsedMessage {
     parse_message("pacs.004", format!(
-        "MsgId={lifecycle_id}\nCreDtTm=2025-01-01T00:00:00Z\nOrgnlGrpInf/OrgnlMsgId={original_id}\nTxInf[0]/OrgnlInstrId=external-instruction\nTxInf[0]/RtrdInstdAmt={amount}\nTxInf[0]/RtrdInstdAmtCcy={currency}\nTxInf[0]/RtrdRsn/Cd=AC01"
+        "{header}MsgId={lifecycle_id}\nCreDtTm=2025-01-01T00:00:00Z\nOrgnlGrpInf/OrgnlMsgId={original_id}\nTxInf[0]/OrgnlInstrId=external-instruction\nTxInf[0]/RtrdInstdAmt={amount}\nTxInf[0]/RtrdInstdAmtCcy={currency}\nTxInf[0]/RtrdRsn/Cd=AC01"
     ).as_bytes()).expect("parsed return")
 }
 
@@ -53,13 +70,17 @@ fn reported_return_journal_recovers_without_rewriting_original_settlement() {
     record_lifecycle(&runtime, lifecycle_id, "pacs.004");
     let parsed = reported_return_message(original_id, lifecycle_id, "5.00", "USD");
     let messages_dir = store.path().join("messages");
-    let original_path = messages_dir.join(message_filename(original_id));
+    let original_path = messages_dir.join(message_filename(&originator_message(original_id)));
     let original_bytes = fs::read(&original_path).expect("original durable bytes");
     let backup_dir = store.path().join("messages-backup");
     fs::rename(&messages_dir, &backup_dir).expect("move message store aside");
     fs::write(&messages_dir, b"block lifecycle materialization").expect("write blocker");
     let (outcome, report) = runtime
-        .apply_inbound_lifecycle_message_with_status(lifecycle_id, "pacs.004", &parsed)
+        .apply_inbound_lifecycle_message_with_status(
+            &counterparty_message(lifecycle_id),
+            "pacs.004",
+            &parsed,
+        )
         .expect("journal commits the return report");
     assert_eq!(outcome.action(), "recorded_return");
     assert_eq!(
@@ -76,7 +97,10 @@ fn reported_return_journal_recovers_without_rewriting_original_settlement() {
     assert!(!runtime.lifecycle_persistence_is_healthy());
     assert!(lifecycle_journal_path(store.path()).is_file());
     assert_eq!(
-        runtime.message_status(original_id).unwrap().pacs002_code(),
+        runtime
+            .message_status(&originator_message(original_id))
+            .unwrap()
+            .pacs002_code(),
         "ACSC"
     );
     fs::remove_file(&messages_dir).expect("remove blocker");
@@ -92,11 +116,14 @@ fn reported_return_journal_recovers_without_rewriting_original_settlement() {
         original_bytes
     );
     assert_eq!(
-        reloaded.message_status(original_id).unwrap().pacs002_code(),
+        reloaded
+            .message_status(&originator_message(original_id))
+            .unwrap()
+            .pacs002_code(),
         "ACSC"
     );
     let recovered = reloaded
-        .message_status(lifecycle_id)
+        .message_status(&counterparty_message(lifecycle_id))
         .expect("durable report");
     assert_eq!(
         recovered.reported_return_json(),
@@ -127,20 +154,24 @@ fn reported_return_rejects_terms_outside_original_payment() {
         );
         assert!(
             runtime
-                .apply_inbound_lifecycle_message("return-terms-report", "pacs.004", &parsed)
+                .apply_inbound_lifecycle_message(
+                    &counterparty_message("return-terms-report"),
+                    "pacs.004",
+                    &parsed
+                )
                 .is_err(),
             "accepted {amount} {currency}"
         );
         assert_eq!(
             runtime
-                .message_status("return-terms-original")
+                .message_status(&originator_message("return-terms-original"))
                 .unwrap()
                 .pacs002_code(),
             "ACSC"
         );
         assert_eq!(
             runtime
-                .message_status("return-terms-report")
+                .message_status(&counterparty_message("return-terms-report"))
                 .unwrap()
                 .status_label(),
             "Pending"
@@ -211,8 +242,11 @@ fn reported_return_uses_bound_payment_family_and_stricter_return_limit() {
                 &parsed,
                 b"return",
             );
-            let applied =
-                runtime.apply_inbound_lifecycle_message(&lifecycle_id, "pacs.004", &parsed);
+            let applied = runtime.apply_inbound_lifecycle_message(
+                &counterparty_message(&lifecycle_id),
+                "pacs.004",
+                &parsed,
+            );
             (preflight.is_ok(), applied.is_ok())
         };
         assert_eq!(
@@ -222,6 +256,62 @@ fn reported_return_uses_bound_payment_family_and_stricter_return_limit() {
         );
         assert_eq!(check(valid), (true, true), "{family} rejected {valid}");
     }
+}
+
+/// Two banks use one message id for payments whose families allow different precision.
+#[test]
+fn reported_return_limit_follows_the_payment_of_the_addressed_sender() {
+    let store = TempDir::new().expect("tempdir");
+    let (config, other_party) = config_with_other_bank(&store);
+    let mut runtime = Iso20022BridgeRuntime::from_config(&config)
+        .expect("cfg")
+        .expect("enabled");
+    let profile = Arc::make_mut(&mut runtime.profiles)
+        .get_mut("generic-iso20022")
+        .unwrap();
+    for entry in &mut profile.message_profiles {
+        let limit = match entry.message_type.as_str() {
+            "pacs.008" => 1,
+            "pacs.009" | "pacs.004" => 3,
+            _ => continue,
+        };
+        entry.amount_minor_units.insert("USD".to_owned(), limit);
+    }
+    let originator = fixture_key_pair(0xAB);
+    let counterparty = fixture_key_pair(0xAC);
+    for (operator, from, family) in [
+        (&originator, "DEUTDEFF", "pacs.008"),
+        (&other_party, "OTHRDEFF", "pacs.009"),
+    ] {
+        admit_payment(
+            &runtime,
+            operator,
+            from,
+            "PAY-1",
+            &inbound_metadata(from, family),
+        )
+        .expect("payment admitted");
+    }
+    // The handlers authorize a return before they check its profile.
+    let check = |header: &str, amount: &str| {
+        let profile = runtime.default_profile();
+        let parsed = return_message_with_header(header, "PAY-1", "RETURN-1", amount, "USD");
+        runtime
+            .authorize_lifecycle_submission(counterparty.public_key(), profile, "pacs.004", &parsed)
+            .ok()
+            .map(|_| {
+                runtime
+                    .validate_profile_submission(profile, "pacs.004", &parsed, b"return")
+                    .is_ok()
+            })
+    };
+    assert_eq!(check(&return_header("DEUTDEFF"), "5.01"), Some(false));
+    assert_eq!(check(&return_header("DEUTDEFF"), "5.1"), Some(true));
+    assert_eq!(check(&return_header("OTHRDEFF"), "5.001"), Some(true));
+    assert_eq!(check(&return_header("OTHRDEFF"), "5.0001"), Some(false));
+    // Without a known addressee the original is unknown, so the return is refused.
+    assert_eq!(check("", "5.1"), None);
+    assert_eq!(check(&return_header("NOBODEFF"), "5.1"), None);
 }
 
 #[test]
@@ -299,10 +389,17 @@ fn reported_return_record_rejects_invented_native_execution_after_restart() {
         "USD",
     );
     runtime
-        .apply_inbound_lifecycle_message("persist-return-report", "pacs.004", &parsed)
+        .apply_inbound_lifecycle_message(
+            &counterparty_message("persist-return-report"),
+            "pacs.004",
+            &parsed,
+        )
         .expect("record report");
-    let record = runtime.records.get("persist-return-report").unwrap();
-    let canonical = persisted_record_value("persist-return-report", &record);
+    let record = runtime
+        .records
+        .get(&counterparty_message("persist-return-report"))
+        .unwrap();
+    let canonical = persisted_record_value(&counterparty_message("persist-return-report"), &record);
     assert!(persisted_record_from_value(&canonical).is_some());
     for (field, value) in [
         ("ledger_tx_queued", JsonValue::from(true)),
@@ -335,12 +432,16 @@ fn reported_return_rejects_multiple_payment_legs() {
     let parsed = parse_message("pacs.004", b"MsgId=multi-return-report\nCreDtTm=2025-01-01T00:00:00Z\nOrgnlGrpInf/OrgnlMsgId=multi-return-original\nTxInf[0]/OrgnlInstrId=original-instr\nTxInf[0]/RtrdInstdAmt=5\nTxInf[0]/RtrdInstdAmtCcy=USD\nTxInf[0]/RtrdRsn/Cd=AC01\nTxInf[1]/OrgnlInstrId=other-instr\nTxInf[1]/RtrdInstdAmt=5\nTxInf[1]/RtrdInstdAmtCcy=USD\nTxInf[1]/RtrdRsn/Cd=AC01").expect("two return legs parse");
     assert!(
         runtime
-            .apply_inbound_lifecycle_message("multi-return-report", "pacs.004", &parsed)
+            .apply_inbound_lifecycle_message(
+                &counterparty_message("multi-return-report"),
+                "pacs.004",
+                &parsed
+            )
             .is_err()
     );
     assert_eq!(
         runtime
-            .message_status("multi-return-original")
+            .message_status(&originator_message("multi-return-original"))
             .unwrap()
             .pacs002_code(),
         "ACSC"
@@ -360,13 +461,17 @@ fn reported_return_pending_survives_restart_and_terminal_original_projection() {
         record_lifecycle(&runtime, "pending-report", "pacs.004");
         let parsed = reported_return_message("pending-original", "pending-report", "5", "USD");
         let (_, report) = runtime
-            .apply_inbound_lifecycle_message_with_status("pending-report", "pacs.004", &parsed)
+            .apply_inbound_lifecycle_message_with_status(
+                &counterparty_message("pending-report"),
+                "pacs.004",
+                &parsed,
+            )
             .unwrap();
         assert_eq!(report.status_label(), "Pending");
         assert_eq!(
             runtime
                 .pending_return_originals
-                .get("pending-original")
+                .get(&originator_message("pending-original"))
                 .as_deref(),
             Some(&1)
         );
@@ -382,19 +487,27 @@ fn reported_return_pending_survives_restart_and_terminal_original_projection() {
             assert!(runtime.mark_profiled_transaction_rejected(&hash, None));
         }
         let original_before = persisted_record_value(
-            "pending-original",
-            &runtime.records.get("pending-original").unwrap(),
+            &originator_message("pending-original"),
+            &runtime
+                .records
+                .get(&originator_message("pending-original"))
+                .unwrap(),
         );
         drop(runtime);
         let reloaded = Iso20022BridgeRuntime::from_config(&config)
             .unwrap()
             .unwrap();
         let pending = reloaded.pending_return_transactions();
-        assert_eq!(pending.get(&hash), Some(&vec!["pending-report".to_owned()]));
+        assert_eq!(
+            pending.get(&hash),
+            Some(&vec![counterparty_message("pending-report")])
+        );
         reloaded
             .resolve_pending_return_reports(&hash, &pending[&hash], applied)
             .unwrap();
-        let report = reloaded.message_status("pending-report").unwrap();
+        let report = reloaded
+            .message_status(&counterparty_message("pending-report"))
+            .unwrap();
         assert_eq!(
             report.reported_return_json()["disposition"].as_str(),
             Some(if applied {
@@ -413,12 +526,15 @@ fn reported_return_pending_survives_restart_and_terminal_original_projection() {
         assert!(
             !reloaded
                 .pending_return_originals
-                .contains_key("pending-original")
+                .contains_key(&originator_message("pending-original"))
         );
         assert_eq!(
             persisted_record_value(
-                "pending-original",
-                &reloaded.records.get("pending-original").unwrap()
+                &originator_message("pending-original"),
+                &reloaded
+                    .records
+                    .get(&originator_message("pending-original"))
+                    .unwrap()
             ),
             original_before
         );
@@ -441,16 +557,24 @@ fn reported_return_pending_pins_original_through_retention_and_restart() {
     record_lifecycle(&runtime, "pinned-report", "pacs.004");
     let parsed = reported_return_message("pinned-original", "pinned-report", "5", "USD");
     runtime
-        .apply_inbound_lifecycle_message("pinned-report", "pacs.004", &parsed)
+        .apply_inbound_lifecycle_message(
+            &counterparty_message("pinned-report"),
+            "pacs.004",
+            &parsed,
+        )
         .unwrap();
     assert!(runtime.mark_transaction_applied(&hash, SystemTime::now()));
     runtime
-        .try_transition_existing("pinned-original", |record| {
+        .try_transition_existing(&originator_message("pinned-original"), |record| {
             record.updated_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
         })
         .unwrap();
     runtime.compact_persisted_records();
-    assert!(runtime.message_status("pinned-original").is_some());
+    assert!(
+        runtime
+            .message_status(&originator_message("pinned-original"))
+            .is_some()
+    );
     assert!(matches!(
         runtime.admit_inbound(
             "over-capacity",
@@ -464,11 +588,15 @@ fn reported_return_pending_pins_original_through_retention_and_restart() {
     let reloaded = Iso20022BridgeRuntime::from_config(&config)
         .unwrap()
         .unwrap();
-    assert!(reloaded.message_status("pinned-original").is_some());
+    assert!(
+        reloaded
+            .message_status(&originator_message("pinned-original"))
+            .is_some()
+    );
     assert_eq!(
         reloaded
             .pending_return_originals
-            .get("pinned-original")
+            .get(&originator_message("pinned-original"))
             .as_deref(),
         Some(&1)
     );
@@ -479,13 +607,17 @@ fn reported_return_pending_pins_original_through_retention_and_restart() {
     assert!(
         !reloaded
             .pending_return_originals
-            .contains_key("pinned-original")
+            .contains_key(&originator_message("pinned-original"))
     );
     reloaded.compact_persisted_records();
-    assert!(reloaded.message_status("pinned-original").is_none());
+    assert!(
+        reloaded
+            .message_status(&originator_message("pinned-original"))
+            .is_none()
+    );
     assert_eq!(
         reloaded
-            .message_status("pinned-report")
+            .message_status(&counterparty_message("pinned-report"))
             .unwrap()
             .reported_return_json()["disposition"]
             .as_str(),
@@ -502,7 +634,11 @@ async fn reported_return_before_carrier_assignment_retains_binding_and_wakes_pro
     record_lifecycle(&runtime, "early-report", "pacs.004");
     let parsed = reported_return_message("early-original", "early-report", "5", "USD");
     let (_, report) = runtime
-        .apply_inbound_lifecycle_message_with_status("early-report", "pacs.004", &parsed)
+        .apply_inbound_lifecycle_message_with_status(
+            &counterparty_message("early-report"),
+            "pacs.004",
+            &parsed,
+        )
         .unwrap();
     assert_eq!(
         report.reported_return_json()["disposition"].as_str(),
@@ -517,7 +653,7 @@ async fn reported_return_before_carrier_assignment_retains_binding_and_wakes_pro
     .await
     .unwrap();
     assert!(runtime.update_message_context(
-        "early-original",
+        &originator_message("early-original"),
         IsoMessageContext {
             settlement_amount: Some("10".to_owned()),
             settlement_currency: Some("USD".to_owned()),
@@ -525,7 +661,7 @@ async fn reported_return_before_carrier_assignment_retains_binding_and_wakes_pro
         }
     ));
     let hash = "21".repeat(32);
-    runtime.mark_accepted("early-original", &hash);
+    runtime.mark_accepted(&originator_message("early-original"), &hash);
     tokio::time::timeout(
         crate::test_utils::HANG_LIMIT,
         runtime.projection_work_available(),
@@ -533,13 +669,13 @@ async fn reported_return_before_carrier_assignment_retains_binding_and_wakes_pro
     .await
     .unwrap();
     let pending = runtime.pending_return_transactions();
-    assert_eq!(pending[&hash], vec!["early-report"]);
+    assert_eq!(pending[&hash], vec![counterparty_message("early-report")]);
     runtime
         .resolve_pending_return_reports(&hash, &pending[&hash], true)
         .unwrap();
     assert_eq!(
         runtime
-            .message_status("early-report")
+            .message_status(&counterparty_message("early-report"))
             .unwrap()
             .reported_return_json()["original_transaction_hash"]
             .as_str(),
@@ -555,14 +691,24 @@ fn reported_return_pending_resolution_rechecks_exact_parties_terms_and_reference
         record_lifecycle(&runtime, "rechecked-report", "pacs.004");
         let parsed = reported_return_message("rechecked-original", "rechecked-report", "5", "USD");
         runtime
-            .apply_inbound_lifecycle_message("rechecked-report", "pacs.004", &parsed)
+            .apply_inbound_lifecycle_message(
+                &counterparty_message("rechecked-report"),
+                "pacs.004",
+                &parsed,
+            )
             .unwrap();
         // Deliberately model invalid source replacement/terms at the final journal boundary.
         if corruption == "precision" {
-            let mut record = runtime.records.get_mut("rechecked-report").unwrap();
+            let mut record = runtime
+                .records
+                .get_mut(&counterparty_message("rechecked-report"))
+                .unwrap();
             record.context.reported_return.as_mut().unwrap().amount = "5.001".to_owned();
         } else {
-            let mut original = runtime.records.get_mut("rechecked-original").unwrap();
+            let mut original = runtime
+                .records
+                .get_mut(&originator_message("rechecked-original"))
+                .unwrap();
             match corruption {
                 "amount" => original.context.settlement_amount = Some("4".to_owned()),
                 "currency" => original.context.settlement_currency = Some("EUR".to_owned()),
@@ -575,7 +721,9 @@ fn reported_return_pending_resolution_rechecks_exact_parties_terms_and_reference
         runtime
             .resolve_pending_return_reports(&hash, &pending[&hash], true)
             .unwrap();
-        let report = runtime.message_status("rechecked-report").unwrap();
+        let report = runtime
+            .message_status(&counterparty_message("rechecked-report"))
+            .unwrap();
         assert_eq!(
             report.reported_return_json()["disposition"].as_str(),
             Some("invalid_terms"),
@@ -598,7 +746,7 @@ fn reported_return_recovers_when_finalization_journal_fails_after_original_appli
     record_lifecycle(&runtime, "retry-report", "pacs.004");
     runtime
         .apply_inbound_lifecycle_message(
-            "retry-report",
+            &counterparty_message("retry-report"),
             "pacs.004",
             &reported_return_message("retry-original", "retry-report", "5", "USD"),
         )
@@ -609,7 +757,7 @@ fn reported_return_recovers_when_finalization_journal_fails_after_original_appli
     let original_path = store
         .path()
         .join("messages")
-        .join(message_filename("retry-original"));
+        .join(message_filename(&originator_message("retry-original")));
     let original_bytes = fs::read(&original_path).unwrap();
     let operations = store.path().join(ISO_PERSISTED_LIFECYCLE_OPERATION_DIR);
     let backup = store.path().join("operations-backup");
@@ -622,7 +770,7 @@ fn reported_return_recovers_when_finalization_journal_fails_after_original_appli
     );
     assert_eq!(
         runtime
-            .message_status("retry-report")
+            .message_status(&counterparty_message("retry-report"))
             .unwrap()
             .reported_return_json()["disposition"]
             .as_str(),
@@ -640,7 +788,7 @@ fn reported_return_recovers_when_finalization_journal_fails_after_original_appli
         .unwrap();
     assert_eq!(
         restored
-            .message_status("retry-report")
+            .message_status(&counterparty_message("retry-report"))
             .unwrap()
             .reported_return_json()["disposition"]
             .as_str(),
@@ -669,7 +817,7 @@ fn reported_return_authorization_survives_same_original_carrier_assignment() {
     );
     // The builder finishes between participant authorization and durable report admission.
     assert!(runtime.update_message_context(
-        "assigned-original",
+        &originator_message("assigned-original"),
         IsoMessageContext {
             settlement_amount: Some("10".to_owned()),
             settlement_currency: Some("USD".to_owned()),
@@ -677,11 +825,11 @@ fn reported_return_authorization_survives_same_original_carrier_assignment() {
         }
     ));
     let hash = "23".repeat(32);
-    runtime.mark_accepted("assigned-original", &hash);
+    runtime.mark_accepted(&originator_message("assigned-original"), &hash);
     record_lifecycle(&runtime, "assigned-report", "pacs.004");
     let (_, report) = runtime
         .apply_inbound_lifecycle_message_with_evidence(
-            "assigned-report",
+            &counterparty_message("assigned-report"),
             "pacs.004",
             &parsed,
             &authorization,
@@ -713,7 +861,7 @@ async fn reported_return_pre_carrier_rejection_recovers_as_local_observation_onl
         record_lifecycle(&runtime, "unsubmitted-report", "pacs.004");
         runtime
             .apply_inbound_lifecycle_message(
-                "unsubmitted-report",
+                &counterparty_message("unsubmitted-report"),
                 "pacs.004",
                 &reported_return_message("unsubmitted-original", "unsubmitted-report", "5", "USD"),
             )
@@ -727,17 +875,20 @@ async fn reported_return_pre_carrier_rejection_recovers_as_local_observation_onl
         runtime.resolve_unsubmitted_return_reports().unwrap();
         assert_eq!(
             runtime
-                .message_status("unsubmitted-report")
+                .message_status(&counterparty_message("unsubmitted-report"))
                 .unwrap()
                 .reported_return_json()["disposition"]
                 .as_str(),
             Some("pending_original")
         );
         if assigned {
-            runtime.mark_accepted("unsubmitted-original", &"24".repeat(32));
+            runtime.mark_accepted(
+                &originator_message("unsubmitted-original"),
+                &"24".repeat(32),
+            );
         }
         assert!(runtime.mark_rejected(
-            "unsubmitted-original",
+            &originator_message("unsubmitted-original"),
             Some("local payment construction failed".to_owned()),
             None
         ));
@@ -748,15 +899,20 @@ async fn reported_return_pre_carrier_rejection_recovers_as_local_observation_onl
         .await
         .unwrap();
         let before = persisted_record_value(
-            "unsubmitted-original",
-            &runtime.records.get("unsubmitted-original").unwrap(),
+            &originator_message("unsubmitted-original"),
+            &runtime
+                .records
+                .get(&originator_message("unsubmitted-original"))
+                .unwrap(),
         );
         drop(runtime);
         let restored = Iso20022BridgeRuntime::from_config(&config)
             .unwrap()
             .unwrap();
         restored.resolve_unsubmitted_return_reports().unwrap();
-        let report = restored.message_status("unsubmitted-report").unwrap();
+        let report = restored
+            .message_status(&counterparty_message("unsubmitted-report"))
+            .unwrap();
         assert_eq!(
             report.reported_return_json()["disposition"].as_str(),
             Some(if assigned {
@@ -770,7 +926,7 @@ async fn reported_return_pre_carrier_rejection_recovers_as_local_observation_onl
         assert_eq!(
             restored
                 .pending_return_originals
-                .contains_key("unsubmitted-original"),
+                .contains_key(&originator_message("unsubmitted-original")),
             assigned
         );
         if !assigned {
@@ -783,8 +939,11 @@ async fn reported_return_pre_carrier_rejection_recovers_as_local_observation_onl
         }
         assert_eq!(
             persisted_record_value(
-                "unsubmitted-original",
-                &restored.records.get("unsubmitted-original").unwrap()
+                &originator_message("unsubmitted-original"),
+                &restored
+                    .records
+                    .get(&originator_message("unsubmitted-original"))
+                    .unwrap()
             ),
             before
         );
@@ -803,7 +962,7 @@ async fn reported_return_repeated_original_rejection_does_not_republish() {
     record_lifecycle(&runtime, "waiting-report", "pacs.004");
     runtime
         .apply_inbound_lifecycle_message(
-            "waiting-report",
+            &counterparty_message("waiting-report"),
             "pacs.004",
             &reported_return_message("rejected-original", "waiting-report", "5", "USD"),
         )
@@ -812,7 +971,7 @@ async fn reported_return_repeated_original_rejection_does_not_republish() {
     assert!(runtime.mark_transaction_expired(&hash));
     assert_eq!(
         runtime
-            .message_status("rejected-original")
+            .message_status(&originator_message("rejected-original"))
             .unwrap()
             .rejection_reason_code(),
         Some("ED07")
@@ -820,23 +979,29 @@ async fn reported_return_repeated_original_rejection_does_not_republish() {
     assert!(runtime.mark_profiled_transaction_rejected(&hash, None));
     assert_eq!(
         runtime
-            .message_status("rejected-original")
+            .message_status(&originator_message("rejected-original"))
             .unwrap()
             .rejection_reason_code(),
         Some("PRTRY:TX_REJECTED")
     );
     runtime.projection_work_available().await;
     let before = persisted_record_value(
-        "rejected-original",
-        &runtime.records.get("rejected-original").unwrap(),
+        &originator_message("rejected-original"),
+        &runtime
+            .records
+            .get(&originator_message("rejected-original"))
+            .unwrap(),
     );
     // Leave report finalization pending, as after a refused report-journal publication.
     for _ in 0..4 {
         assert!(runtime.mark_profiled_transaction_rejected(&hash, None));
         assert_eq!(
             persisted_record_value(
-                "rejected-original",
-                &runtime.records.get("rejected-original").unwrap()
+                &originator_message("rejected-original"),
+                &runtime
+                    .records
+                    .get(&originator_message("rejected-original"))
+                    .unwrap()
             ),
             before
         );
@@ -850,13 +1015,13 @@ async fn reported_return_repeated_original_rejection_does_not_republish() {
         .await
     );
     let pending = runtime.pending_return_transactions();
-    assert_eq!(pending[&hash], vec!["waiting-report"]);
+    assert_eq!(pending[&hash], vec![counterparty_message("waiting-report")]);
     runtime
         .resolve_pending_return_reports(&hash, &pending[&hash], false)
         .unwrap();
     assert_eq!(
         runtime
-            .message_status("waiting-report")
+            .message_status(&counterparty_message("waiting-report"))
             .unwrap()
             .reported_return_json()["disposition"]
             .as_str(),

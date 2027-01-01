@@ -3313,8 +3313,8 @@ def test_indexed_beacon_requirement_gates_native_admission_and_production() -> N
     # validate_pending_slot keeps uniqueness, count equality and the monotonic cursor.
     (guard.EPOCH_BEACON_PATH, "    if world.global_beacon_pulse_slots().get(&slot).is_some()\n",
      "    if false\n"),
-    (guard.EPOCH_BEACON_PATH, "            != world.global_beacon_pulses().iter().count()",
-     "            > world.global_beacon_pulses().iter().count()"),
+    (guard.EPOCH_BEACON_PATH, "!= world.global_beacon_pulses().len()",
+     "> world.global_beacon_pulses().len()"),
     (guard.EPOCH_BEACON_PATH, ") <= (previous.height, previous.round)",
      ") < (previous.height, previous.round)"),
     (guard.EPOCH_BEACON_PATH,

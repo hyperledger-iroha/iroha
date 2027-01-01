@@ -121,14 +121,13 @@ fn authority_has_permission(
     authority: &AccountId,
     target: &Permission,
 ) -> bool {
-    match world.account_permissions_iter(authority) {
-        Ok(permissions) => {
-            let direct_match = permissions
-                .into_iter()
-                .any(|permission| permission == target);
-            if direct_match {
+    // A stale permission row must not grant direct access to a missing account.
+    let account_present = match world.account(authority) {
+        Ok(_) => {
+            if world.account_contains_inherent_permission(authority, target) {
                 return true;
             }
+            true
         }
         Err(error) => {
             iroha_logger::warn!(
@@ -138,8 +137,9 @@ fn authority_has_permission(
                 ?error,
                 "alias permission lookup could not load authority permissions"
             );
+            false
         }
-    }
+    };
     if world.account_roles_iter(authority).any(|role_id| {
         world
             .roles()
@@ -148,29 +148,20 @@ fn authority_has_permission(
     }) {
         return true;
     }
-    let direct_permissions: Vec<String> = world
-        .account_permissions()
-        .get(authority)
-        .map(|permissions| {
-            permissions
-                .iter()
-                .map(|permission| format!("{}:{}", permission.name(), permission.payload().get()))
-                .collect()
-        })
-        .unwrap_or_default();
-    let roles: Vec<String> = world
-        .account_roles_iter(authority)
-        .map(std::string::ToString::to_string)
-        .collect();
-    let account_present = world.accounts().get(authority).is_some();
-    // An account without this permission is an ordinary answer, not a node problem.
+    // An exact miss can still succeed at broader scope. Format grants only for debug events.
     iroha_logger::debug!(
         authority = %authority,
         account_present,
         target_name = %target.name(),
         target_payload = %target.payload().get(),
-        direct_permissions = ?direct_permissions,
-        roles = ?roles,
+        direct_permissions = ?world.account_permissions().get(authority)
+            .into_iter()
+            .flatten()
+            .map(|permission| format!("{}:{}", permission.name(), permission.payload().get()))
+            .collect::<Vec<_>>(),
+        roles = ?world.account_roles_iter(authority)
+            .map(std::string::ToString::to_string)
+            .collect::<Vec<_>>(),
         "alias permission lookup denied authority"
     );
     false
@@ -695,6 +686,43 @@ mod tests {
     }
     fn alias_storage() -> AliasStorage {
         AliasStorage::new(alias_attester(0xA2))
+    }
+    #[test]
+    fn missing_account_cannot_use_a_stale_direct_grant() {
+        let authority = owner();
+        let target = Permission::from(CanManageAccountAlias {
+            scope: AccountAliasPermissionScope::Dataspace(DataSpaceId::UNIVERSAL),
+        });
+        let mut world = crate::state::World::default();
+        world
+            .account_permissions_mut_for_testing()
+            .insert(authority.clone(), [target.clone()].into());
+        let view = world.view();
+        assert!(view.account_contains_inherent_permission(&authority, &target));
+        assert!(!authority_has_permission(&view, &authority, &target));
+    }
+    #[test]
+    fn direct_alias_grants_match_both_permission_name_and_exact_payload() {
+        use iroha_data_model::{Registrable, account::Account};
+        let authority = owner();
+        let mut world =
+            crate::state::World::with([], [Account::new(authority.clone()).build(&authority)], []);
+        let scope = |index| AccountAliasPermissionScope::Dataspace(DataSpaceId::new(index));
+        let grant = |index| {
+            Permission::from(CanManageAccountAlias {
+                scope: scope(index),
+            })
+        };
+        world
+            .account_permissions_mut_for_testing()
+            .insert(authority.clone(), (0..64).map(grant).collect());
+        let view = world.view();
+        for index in [0, 31, 63] {
+            assert!(authority_has_permission(&view, &authority, &grant(index)));
+        }
+        assert!(!authority_has_permission(&view, &authority, &grant(64)));
+        let resolve = Permission::from(CanResolveAccountAlias { scope: scope(31) });
+        assert!(!authority_has_permission(&view, &authority, &resolve));
     }
     #[test]
     fn original_alias_permission_construction_never_panics_under_local_json_refusal() {

@@ -4,9 +4,12 @@
 mod quota;
 use super::rs16::visit_chunk_commitments;
 use axum::http::StatusCode;
-use iroha_data_model::da::{
-    ingest::DaIngestRequest,
-    manifest::{ChunkRole, DaManifestV1},
+use iroha_data_model::{
+    account::AccountId,
+    da::{
+        ingest::DaIngestRequest,
+        manifest::{ChunkRole, DaManifestV1},
+    },
 };
 use iroha_fs::{
     FileSnapshot, OwnerDirectory, PrivateDirectory, PublishMode, ReaderDirectory, RetainedFile,
@@ -17,6 +20,13 @@ use std::{
     io::{self, Read as _},
     path::Path,
 };
+
+/// The fixed-size name of a producer in private DA storage.
+pub(super) fn producer_digest(owner: &AccountId) -> io::Result<blake3::Hash> {
+    norito::to_bytes(owner)
+        .map(|bytes| blake3::hash(&bytes))
+        .map_err(io::Error::other)
+}
 
 /// Write each physical data and parity shard before committing the local ingest receipt.
 /// A retry may reuse only identical bytes. The manifest digest is published last.
@@ -49,6 +59,9 @@ pub(super) fn retain(
         spool,
         manifest,
         *manifest_hash,
+        *producer_digest(&request.owner)
+            .map_err(storage_error)?
+            .as_bytes(),
         assigned,
         finalized,
         budget,

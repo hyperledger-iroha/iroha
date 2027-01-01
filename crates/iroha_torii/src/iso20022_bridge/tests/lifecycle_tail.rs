@@ -5,7 +5,7 @@ fn sese025_outbox_refuses_unsettled_or_incomplete_records() {
         .expect("enabled");
     assert!(runtime.check_and_record_message("sese.023:INCOMPLETE"));
     runtime.update_message_context(
-        "sese.023:INCOMPLETE",
+        &originator_message("sese.023:INCOMPLETE"),
         IsoMessageContext {
             settlement_amount: Some("15".to_owned()),
             settlement_currency: Some("USD".to_owned()),
@@ -18,13 +18,16 @@ fn sese025_outbox_refuses_unsettled_or_incomplete_records() {
         },
     );
     let pending = runtime
-        .message_status("sese.023:INCOMPLETE")
+        .message_status(&originator_message("sese.023:INCOMPLETE"))
         .expect("pending");
     let err = crate::iso_sese025_xml(&pending).expect_err("unsettled must fail");
     assert_outbox_error_contains(err, "requires a settled");
-    runtime.mark_settled("sese.023:INCOMPLETE", SystemTime::now());
+    runtime.mark_settled(
+        &originator_message("sese.023:INCOMPLETE"),
+        SystemTime::now(),
+    );
     runtime.update_message_context(
-        "sese.023:INCOMPLETE",
+        &originator_message("sese.023:INCOMPLETE"),
         IsoMessageContext {
             settlement_amount: Some("15".to_owned()),
             settlement_currency: Some("USD".to_owned()),
@@ -35,9 +38,12 @@ fn sese025_outbox_refuses_unsettled_or_incomplete_records() {
             ..IsoMessageContext::default()
         },
     );
-    runtime.mark_settled("sese.023:INCOMPLETE", SystemTime::now());
+    runtime.mark_settled(
+        &originator_message("sese.023:INCOMPLETE"),
+        SystemTime::now(),
+    );
     let incomplete = runtime
-        .message_status("sese.023:INCOMPLETE")
+        .message_status(&originator_message("sese.023:INCOMPLETE"))
         .expect("settled");
     let err = crate::iso_sese025_xml(&incomplete).expect_err("missing atomicity must fail");
     assert_outbox_error_contains(err, "plan_atomicity");
@@ -49,8 +55,10 @@ fn queued_message_reports_acsp() {
         .expect("enabled");
     let message_id = "m_queue";
     assert!(runtime.check_and_record_message(message_id));
-    runtime.mark_queued(message_id);
-    let status = runtime.message_status(message_id).expect("status");
+    runtime.mark_queued(&originator_message(message_id));
+    let status = runtime
+        .message_status(&originator_message(message_id))
+        .expect("status");
     assert_eq!(status.pacs002_code(), "ACSP");
     assert_eq!(status.derived_status(), Pacs002Status::Acsp);
 }
@@ -61,8 +69,10 @@ fn hold_message_reports_pdng() {
         .expect("enabled");
     let message_id = "m_hold";
     assert!(runtime.check_and_record_message(message_id));
-    runtime.mark_hold(message_id, Some("PDNG"));
-    let status = runtime.message_status(message_id).expect("status");
+    runtime.mark_hold(&originator_message(message_id), Some("PDNG"));
+    let status = runtime
+        .message_status(&originator_message(message_id))
+        .expect("status");
     assert_eq!(status.pacs002_code(), "PDNG");
     assert_eq!(status.hold_reason_code(), Some("PDNG"));
 }
@@ -73,29 +83,33 @@ fn terminal_public_mutators_do_not_regress_records() {
         .expect("enabled");
 
     assert!(runtime.check_and_record_message("settled-terminal"));
-    runtime.mark_accepted("settled-terminal", "tx-settled-terminal");
-    assert!(runtime.mark_settled("settled-terminal", SystemTime::now()));
-    assert!(!runtime.mark_hold("settled-terminal", Some("PDNG")));
-    assert!(!runtime.mark_queued("settled-terminal"));
+    runtime.mark_accepted(
+        &originator_message("settled-terminal"),
+        "tx-settled-terminal",
+    );
+    assert!(runtime.mark_settled(&originator_message("settled-terminal"), SystemTime::now()));
+    assert!(!runtime.mark_hold(&originator_message("settled-terminal"), Some("PDNG")));
+    assert!(!runtime.mark_queued(&originator_message("settled-terminal")));
     assert!(!runtime.mark_rejected(
-        "settled-terminal",
+        &originator_message("settled-terminal"),
         Some("late rejection".to_owned()),
         Some("RJCT"),
     ));
-    let settled = runtime.mark_accepted("settled-terminal", "tx-replacement");
+    let settled = runtime.mark_accepted(&originator_message("settled-terminal"), "tx-replacement");
     assert_eq!(settled.pacs002_code(), "ACSC");
     assert_eq!(settled.transaction_hash(), Some("tx-settled-terminal"));
 
     assert!(runtime.check_and_record_message("rejected-terminal"));
     assert!(runtime.mark_rejected(
-        "rejected-terminal",
+        &originator_message("rejected-terminal"),
         Some("definitive rejection".to_owned()),
         Some("BE01"),
     ));
-    assert!(!runtime.mark_hold("rejected-terminal", Some("PDNG")));
-    assert!(!runtime.mark_queued("rejected-terminal"));
-    assert!(!runtime.mark_settled("rejected-terminal", SystemTime::now()));
-    let rejected = runtime.mark_accepted("rejected-terminal", "tx-late-success");
+    assert!(!runtime.mark_hold(&originator_message("rejected-terminal"), Some("PDNG")));
+    assert!(!runtime.mark_queued(&originator_message("rejected-terminal")));
+    assert!(!runtime.mark_settled(&originator_message("rejected-terminal"), SystemTime::now()));
+    let rejected =
+        runtime.mark_accepted(&originator_message("rejected-terminal"), "tx-late-success");
     assert_eq!(rejected.pacs002_code(), "RJCT");
     assert_eq!(rejected.rejection_reason_code(), Some("BE01"));
     assert_eq!(rejected.transaction_hash(), None);
@@ -107,9 +121,11 @@ fn change_message_reports_acwc() {
         .expect("enabled");
     let message_id = "m_acwc";
     assert!(runtime.check_and_record_message(message_id));
-    runtime.add_change_reason_code(message_id, "VAL_DATE_SHIFT");
-    runtime.add_change_reason_code(message_id, "VAL_DATE_SHIFT");
-    let status = runtime.message_status(message_id).expect("status");
+    runtime.add_change_reason_code(&originator_message(message_id), "VAL_DATE_SHIFT");
+    runtime.add_change_reason_code(&originator_message(message_id), "VAL_DATE_SHIFT");
+    let status = runtime
+        .message_status(&originator_message(message_id))
+        .expect("status");
     assert_eq!(status.pacs002_code(), "ACWC");
     assert_eq!(
         status.change_reason_codes(),
@@ -123,12 +139,14 @@ fn transaction_rejection_marks_message() {
         .expect("enabled");
     let message_id = "m_reject";
     assert!(runtime.check_and_record_message(message_id));
-    runtime.mark_accepted(message_id, "tx-reject");
+    runtime.mark_accepted(&originator_message(message_id), "tx-reject");
     let reason = TransactionRejectionReason::LimitCheck(TransactionLimitError {
         reason: "too many instructions".to_owned(),
     });
     runtime.mark_profiled_transaction_rejected("tx-reject", Some((&reason).into()));
-    let status = runtime.message_status(message_id).expect("status");
+    let status = runtime
+        .message_status(&originator_message(message_id))
+        .expect("status");
     assert_eq!(status.pacs002_code(), "RJCT");
     assert_eq!(status.transaction_hash(), Some("tx-reject"));
     assert_eq!(status.rejection_reason_code(), Some("BE01"));
@@ -144,7 +162,7 @@ fn axt_rejection_produces_prtry_code_and_detail() {
         .expect("enabled");
     let message_id = "m_axt_reject";
     assert!(runtime.check_and_record_message(message_id));
-    runtime.mark_accepted(message_id, "tx-axt");
+    runtime.mark_accepted(&originator_message(message_id), "tx-axt");
     let ctx = AxtRejectContext {
         reason: AxtRejectReason::HandleEra,
         dataspace: Some(DataSpaceId::new(11)),
@@ -156,7 +174,9 @@ fn axt_rejection_produces_prtry_code_and_detail() {
     };
     let reason = TransactionRejectionReason::Validation(ValidationFail::AxtReject(ctx));
     runtime.mark_profiled_transaction_rejected("tx-axt", Some((&reason).into()));
-    let status = runtime.message_status(message_id).expect("status");
+    let status = runtime
+        .message_status(&originator_message(message_id))
+        .expect("status");
     assert_eq!(status.pacs002_code(), "RJCT");
     assert_eq!(status.rejection_reason_code(), Some("PRTRY:AXT_HANDLE_ERA"));
     let detail = status.detail().expect("detail");
@@ -184,9 +204,11 @@ fn transaction_expiry_marks_message() {
         .expect("enabled");
     let message_id = "m_expired";
     assert!(runtime.check_and_record_message(message_id));
-    runtime.mark_accepted(message_id, "tx-expired");
+    runtime.mark_accepted(&originator_message(message_id), "tx-expired");
     runtime.mark_transaction_expired("tx-expired");
-    let status = runtime.message_status(message_id).expect("status");
+    let status = runtime
+        .message_status(&originator_message(message_id))
+        .expect("status");
     assert_eq!(status.pacs002_code(), "RJCT");
     assert_eq!(status.transaction_hash(), Some("tx-expired"));
     assert_eq!(status.rejection_reason_code(), Some("ED07"));
@@ -225,7 +247,7 @@ fn lifecycle_pacs002_settles_known_original() {
         .expect("cfg")
         .expect("enabled");
     record_original(&runtime, "orig-1", "pacs.008");
-    runtime.mark_accepted("orig-1", "tx-orig-1");
+    runtime.mark_accepted(&originator_message("orig-1"), "tx-orig-1");
     let parsed = parse_message("pacs.002", b"MsgId=status-1\nOrgnlMsgId=orig-1\nTxSts=ACSC")
         .expect("pacs.002 parsed");
     let metadata = runtime
@@ -236,7 +258,7 @@ fn lifecycle_pacs002_settles_known_original() {
     assert_eq!(lifecycle_id, "status-1");
     assert!(runtime.check_and_record_inbound(&lifecycle_id, &(metadata)));
     let outcome = runtime
-        .apply_inbound_lifecycle_message(&lifecycle_id, "pacs.002", &parsed)
+        .apply_inbound_lifecycle_message(&originator_message(&lifecycle_id), "pacs.002", &parsed)
         .expect("lifecycle applied");
     assert_eq!(outcome.referenced_message_id(), Some("orig-1"));
     assert!(outcome.referenced_message_known());
@@ -244,14 +266,14 @@ fn lifecycle_pacs002_settles_known_original() {
     assert_eq!(outcome.action(), "marked_settled");
     assert_eq!(
         runtime
-            .message_status("status-1")
+            .message_status(&originator_message("status-1"))
             .expect("lifecycle status")
             .status_label(),
         "Accepted"
     );
     assert_eq!(
         runtime
-            .message_status("orig-1")
+            .message_status(&originator_message("orig-1"))
             .expect("original status")
             .pacs002_code(),
         "ACSC"
@@ -263,7 +285,10 @@ fn lifecycle_profile_mismatch_does_not_mutate_original() {
         .expect("cfg")
         .expect("enabled");
     record_original(&runtime, "profile-original", "pacs.008");
-    runtime.mark_accepted("profile-original", "tx-profile-original");
+    runtime.mark_accepted(
+        &originator_message("profile-original"),
+        "tx-profile-original",
+    );
     let parsed = parse_message(
         "pacs.002",
         b"MsgId=profile-status\nOrgnlMsgId=profile-original\nTxSts=ACSC",
@@ -283,12 +308,12 @@ fn lifecycle_profile_mismatch_does_not_mutate_original() {
     );
     assert!(runtime.check_and_record_inbound("profile-status", &(lifecycle_metadata)));
     let outcome = runtime
-        .apply_inbound_lifecycle_message("profile-status", "pacs.002", &parsed)
+        .apply_inbound_lifecycle_message(&originator_message("profile-status"), "pacs.002", &parsed)
         .expect("lifecycle recorded");
     assert_eq!(outcome.action(), "ignored_profile_mismatch");
     assert_eq!(
         runtime
-            .message_status("profile-original")
+            .message_status(&originator_message("profile-original"))
             .expect("original")
             .pacs002_code(),
         "ACSP"
@@ -307,12 +332,16 @@ fn lifecycle_rejects_settlement_without_an_original_transaction_hash() {
     .expect("pacs.002 parsed");
     record_lifecycle(&runtime, "in-flight-status", "pacs.002");
     let error = runtime
-        .apply_inbound_lifecycle_message("in-flight-status", "pacs.002", &parsed)
+        .apply_inbound_lifecycle_message(
+            &originator_message("in-flight-status"),
+            "pacs.002",
+            &parsed,
+        )
         .expect_err("settlement without an exact original transaction hash must fail closed");
     assert!(matches!(error, MsgError::ValidationFailed));
     assert_eq!(
         runtime
-            .message_status("in-flight-original")
+            .message_status(&originator_message("in-flight-original"))
             .expect("original")
             .pacs002_code(),
         "ACTC"
@@ -328,7 +357,7 @@ fn lifecycle_apply_returns_snapshot_before_retention_compaction() {
         .expect("enabled");
     runtime.store_retention = std::time::Duration::from_nanos(1);
     record_original(&runtime, "compact-lifecycle-original", "pacs.008");
-    assert!(runtime.mark_queued("compact-lifecycle-original"));
+    assert!(runtime.mark_queued(&originator_message("compact-lifecycle-original")));
     let parsed = parse_message(
         "pacs.002",
         b"MsgId=compact-lifecycle-response\nOrgnlMsgId=compact-lifecycle-original\nTxSts=ACSP",
@@ -338,7 +367,7 @@ fn lifecycle_apply_returns_snapshot_before_retention_compaction() {
 
     let (outcome, snapshot) = runtime
         .apply_inbound_lifecycle_message_with_status(
-            "compact-lifecycle-response",
+            &originator_message("compact-lifecycle-response"),
             "pacs.002",
             &parsed,
         )
@@ -351,7 +380,7 @@ fn lifecycle_apply_returns_snapshot_before_retention_compaction() {
     runtime.compact_persisted_records();
     assert!(
         runtime
-            .message_status("compact-lifecycle-response")
+            .message_status(&originator_message("compact-lifecycle-response"))
             .is_none()
     );
     assert_eq!(snapshot.status_label(), "Accepted");
@@ -369,12 +398,12 @@ fn lifecycle_pacs002_rejects_unknown_original() {
     record_lifecycle(&runtime, "orphan-status", "pacs.002");
 
     let error = runtime
-        .apply_inbound_lifecycle_message("orphan-status", "pacs.002", &parsed)
+        .apply_inbound_lifecycle_message(&originator_message("orphan-status"), "pacs.002", &parsed)
         .expect_err("an unknown payment original must fail closed");
     assert!(matches!(error, MsgError::ValidationFailed));
     assert_eq!(
         runtime
-            .message_status("orphan-status")
+            .message_status(&originator_message("orphan-status"))
             .expect("admitted lifecycle identity remains reserved")
             .status_label(),
         "Pending"
@@ -386,7 +415,7 @@ fn checked_in_pacs002_fixture_settles_known_original() {
         .expect("cfg")
         .expect("enabled");
     record_original(&runtime, "STATUS-ORIG-1", "pacs.008");
-    runtime.mark_accepted("STATUS-ORIG-1", "tx-status-orig-1");
+    runtime.mark_accepted(&originator_message("STATUS-ORIG-1"), "tx-status-orig-1");
     let parsed =
         parse_message("pacs.002", PACS002_FIXTURE_XML.as_bytes()).expect("pacs.002 fixture");
     let metadata = runtime
@@ -402,7 +431,7 @@ fn checked_in_pacs002_fixture_settles_known_original() {
     assert_eq!(lifecycle_id, "STATUS-FIXTURE-1");
     assert!(runtime.check_and_record_inbound(&lifecycle_id, &(metadata)));
     let outcome = runtime
-        .apply_inbound_lifecycle_message(&lifecycle_id, "pacs.002", &parsed)
+        .apply_inbound_lifecycle_message(&originator_message(&lifecycle_id), "pacs.002", &parsed)
         .expect("lifecycle applied");
     assert_eq!(outcome.referenced_message_id(), Some("STATUS-ORIG-1"));
     assert!(outcome.referenced_message_known());
@@ -410,14 +439,14 @@ fn checked_in_pacs002_fixture_settles_known_original() {
     assert_eq!(outcome.action(), "marked_settled");
     assert_eq!(
         runtime
-            .message_status("STATUS-ORIG-1")
+            .message_status(&originator_message("STATUS-ORIG-1"))
             .expect("original status")
             .pacs002_code(),
         "ACSC"
     );
     assert_eq!(
         runtime
-            .message_status(&lifecycle_id)
+            .message_status(&originator_message(&lifecycle_id))
             .expect("lifecycle status")
             .status_label(),
         "Accepted"
@@ -429,7 +458,10 @@ fn lifecycle_pacs002_uses_group_header_msgid_not_transaction_status_id() {
         .expect("cfg")
         .expect("enabled");
     record_original(&runtime, "orig-status-shadow", "pacs.008");
-    runtime.mark_accepted("orig-status-shadow", "tx-status-shadow");
+    runtime.mark_accepted(
+        &originator_message("orig-status-shadow"),
+        "tx-status-shadow",
+    );
     let payload = br#"
 <pacs:Document xmlns:pacs="urn:iso:std:iso:20022:tech:xsd:pacs.002.001.10">
   <pacs:FIToFIPmtStsRpt>
@@ -464,13 +496,13 @@ fn lifecycle_pacs002_uses_group_header_msgid_not_transaction_status_id() {
     assert!(!runtime.check_and_record_message("status-group-id"));
     assert!(runtime.check_and_record_message("status-transaction-shadow"));
     let outcome = runtime
-        .apply_inbound_lifecycle_message(&lifecycle_id, "pacs.002", &parsed)
+        .apply_inbound_lifecycle_message(&originator_message(&lifecycle_id), "pacs.002", &parsed)
         .expect("lifecycle applied");
     assert_eq!(outcome.referenced_message_id(), Some("orig-status-shadow"));
     assert_eq!(outcome.action(), "marked_settled");
     assert_eq!(
         runtime
-            .message_status("orig-status-shadow")
+            .message_status(&originator_message("orig-status-shadow"))
             .expect("original status")
             .pacs002_code(),
         "ACSC"
@@ -482,7 +514,10 @@ fn lifecycle_pacs002_ignores_non_payment_original() {
         .expect("cfg")
         .expect("enabled");
     record_original(&runtime, "orig-status-securities", "sese.023");
-    runtime.mark_accepted("orig-status-securities", "tx-status-securities");
+    runtime.mark_accepted(
+        &originator_message("orig-status-securities"),
+        "tx-status-securities",
+    );
     let parsed = parse_message(
         "pacs.002",
         b"MsgId=status-securities\nOrgnlMsgId=orig-status-securities\nTxSts=ACSC",
@@ -492,7 +527,7 @@ fn lifecycle_pacs002_ignores_non_payment_original() {
         Iso20022BridgeRuntime::lifecycle_message_id("pacs.002", &parsed).expect("lifecycle id");
     record_lifecycle(&runtime, &lifecycle_id, "pacs.002");
     let outcome = runtime
-        .apply_inbound_lifecycle_message(&lifecycle_id, "pacs.002", &parsed)
+        .apply_inbound_lifecycle_message(&originator_message(&lifecycle_id), "pacs.002", &parsed)
         .expect("lifecycle applied");
     assert_eq!(
         outcome.referenced_message_id(),
@@ -502,7 +537,7 @@ fn lifecycle_pacs002_ignores_non_payment_original() {
     assert_eq!(outcome.action(), "ignored_message_family_mismatch");
     assert_eq!(
         runtime
-            .message_status("orig-status-securities")
+            .message_status(&originator_message("orig-status-securities"))
             .expect("original status")
             .pacs002_code(),
         "ACSP"
@@ -523,20 +558,20 @@ fn lifecycle_pacs004_retains_unsettled_original_report() {
         Iso20022BridgeRuntime::lifecycle_message_id("pacs.004", &parsed).expect("lifecycle id");
     record_lifecycle(&runtime, &lifecycle_id, "pacs.004");
     let outcome = runtime
-        .apply_inbound_lifecycle_message(&lifecycle_id, "pacs.004", &parsed)
+        .apply_inbound_lifecycle_message(&counterparty_message(&lifecycle_id), "pacs.004", &parsed)
         .expect("lifecycle applied");
     assert_eq!(outcome.referenced_message_id(), Some("orig-return"));
     assert_eq!(outcome.lifecycle_reason_code(), Some("AC01"));
     assert_eq!(outcome.action(), "recorded_return");
     let original = runtime
-        .message_status("orig-return")
+        .message_status(&originator_message("orig-return"))
         .expect("original status");
     assert_eq!(original.status_label(), "Accepted");
     assert_eq!(original.pacs002_code(), "ACSP");
     assert_eq!(original.transaction_hash(), Some(original_hash.as_str()));
     assert!(original.settled_at().is_none());
     let lifecycle = runtime
-        .message_status("return-1")
+        .message_status(&counterparty_message("return-1"))
         .expect("lifecycle status");
     assert_eq!(lifecycle.status_label(), "Pending");
     assert_eq!(lifecycle.pacs002_code(), "ACTC");
@@ -562,11 +597,11 @@ fn settled_original_accepts_pacs004_return_without_losing_success_evidence() {
     .expect("pacs.004 parsed");
     record_lifecycle(&runtime, "late-return", "pacs.004");
     let outcome = runtime
-        .apply_inbound_lifecycle_message("late-return", "pacs.004", &parsed)
+        .apply_inbound_lifecycle_message(&counterparty_message("late-return"), "pacs.004", &parsed)
         .expect("late lifecycle recorded");
     assert_eq!(outcome.action(), "recorded_return");
     let original = runtime
-        .message_status("settled-return")
+        .message_status(&originator_message("settled-return"))
         .expect("settled original");
     assert_eq!(original.status_label(), "Accepted");
     assert_eq!(original.pacs002_code(), "ACSC");
@@ -581,7 +616,7 @@ fn rejected_original_rejects_late_success_without_transaction_evidence() {
         .expect("enabled");
     record_original(&runtime, "rejected-status", "pacs.008");
     assert!(runtime.mark_rejected(
-        "rejected-status",
+        &originator_message("rejected-status"),
         Some("definitive rejection".to_owned()),
         Some("BE01")
     ));
@@ -592,11 +627,11 @@ fn rejected_original_rejects_late_success_without_transaction_evidence() {
     .expect("pacs.002 parsed");
     record_lifecycle(&runtime, "late-success", "pacs.002");
     let error = runtime
-        .apply_inbound_lifecycle_message("late-success", "pacs.002", &parsed)
+        .apply_inbound_lifecycle_message(&originator_message("late-success"), "pacs.002", &parsed)
         .expect_err("late success without exact transaction evidence must fail closed");
     assert!(matches!(error, MsgError::ValidationFailed));
     let original = runtime
-        .message_status("rejected-status")
+        .message_status(&originator_message("rejected-status"))
         .expect("rejected original");
     assert_eq!(original.status_label(), "Rejected");
     assert_eq!(original.pacs002_code(), "RJCT");
@@ -616,7 +651,7 @@ fn checked_in_pacs004_fixture_records_linked_external_report() {
     assert_eq!(lifecycle_id, "RETURN-FIXTURE-1");
     record_lifecycle(&runtime, &lifecycle_id, "pacs.004");
     let outcome = runtime
-        .apply_inbound_lifecycle_message(&lifecycle_id, "pacs.004", &parsed)
+        .apply_inbound_lifecycle_message(&counterparty_message(&lifecycle_id), "pacs.004", &parsed)
         .expect("lifecycle applied");
     assert_eq!(outcome.referenced_message_id(), Some("ORIGINAL-008"));
     assert!(outcome.referenced_message_known());
@@ -624,7 +659,7 @@ fn checked_in_pacs004_fixture_records_linked_external_report() {
     assert_eq!(outcome.lifecycle_reason_code(), Some("AC01"));
     assert_eq!(outcome.action(), "recorded_return");
     let original = runtime
-        .message_status("ORIGINAL-008")
+        .message_status(&originator_message("ORIGINAL-008"))
         .expect("original status");
     assert_eq!(original.status_label(), "Accepted");
     assert_eq!(original.pacs002_code(), "ACSC");
@@ -632,7 +667,7 @@ fn checked_in_pacs004_fixture_records_linked_external_report() {
     assert_eq!(original.detail(), None);
     assert_eq!(
         runtime
-            .message_status(&lifecycle_id)
+            .message_status(&counterparty_message(&lifecycle_id))
             .expect("lifecycle status")
             .status_label(),
         "Accepted"
@@ -644,7 +679,7 @@ fn lifecycle_camt056_marks_known_original_cancellation_requested() {
         .expect("cfg")
         .expect("enabled");
     record_original(&runtime, "orig-cancel", "pacs.008");
-    runtime.mark_accepted("orig-cancel", "tx-cancel");
+    runtime.mark_accepted(&originator_message("orig-cancel"), "tx-cancel");
     let parsed = parse_message(
         "camt.056",
         b"Assgnmt/Id=cancel-2\nAssgnmt/CreDtTm=2025-01-01T00:00:00Z\nUndrlyg/TxInf/OrgnlGrpInf/OrgnlMsgId=orig-cancel\nUndrlyg/TxInf/CxlRsnInf/Rsn/Cd=CUST\nUndrlyg/TxInf/CxlRsnInf/AddtlInf=customer requested recall",
@@ -655,7 +690,7 @@ fn lifecycle_camt056_marks_known_original_cancellation_requested() {
     assert_eq!(lifecycle_id, "cancel-2");
     record_lifecycle(&runtime, &lifecycle_id, "camt.056");
     let outcome = runtime
-        .apply_inbound_lifecycle_message(&lifecycle_id, "camt.056", &parsed)
+        .apply_inbound_lifecycle_message(&originator_message(&lifecycle_id), "camt.056", &parsed)
         .expect("lifecycle applied");
     assert_eq!(outcome.referenced_message_id(), Some("orig-cancel"));
     assert!(outcome.referenced_message_known());
@@ -663,7 +698,7 @@ fn lifecycle_camt056_marks_known_original_cancellation_requested() {
     assert_eq!(outcome.lifecycle_reason_code(), Some("CUST"));
     assert_eq!(outcome.action(), "marked_cancellation_requested");
     let original = runtime
-        .message_status("orig-cancel")
+        .message_status(&originator_message("orig-cancel"))
         .expect("original status");
     assert_eq!(original.status_label(), "Accepted");
     assert_eq!(original.pacs002_code(), "ACSP");
@@ -677,7 +712,7 @@ fn lifecycle_camt056_marks_known_original_cancellation_requested() {
         original.change_reason_codes()
     );
     let lifecycle = runtime
-        .message_status("cancel-2")
+        .message_status(&originator_message("cancel-2"))
         .expect("lifecycle status");
     assert_eq!(lifecycle.status_label(), "Accepted");
     assert_eq!(
@@ -691,7 +726,7 @@ fn checked_in_camt056_fixture_marks_original_cancellation_requested() {
         .expect("cfg")
         .expect("enabled");
     record_original(&runtime, "CANCEL-ORIG-1", "pacs.008");
-    runtime.mark_accepted("CANCEL-ORIG-1", "tx-cancel-orig-1");
+    runtime.mark_accepted(&originator_message("CANCEL-ORIG-1"), "tx-cancel-orig-1");
     let parsed =
         parse_message("camt.056", CAMT056_FIXTURE_XML.as_bytes()).expect("camt.056 fixture");
     let lifecycle_id =
@@ -699,7 +734,7 @@ fn checked_in_camt056_fixture_marks_original_cancellation_requested() {
     assert_eq!(lifecycle_id, "CANCEL-FIXTURE-1");
     record_lifecycle(&runtime, &lifecycle_id, "camt.056");
     let outcome = runtime
-        .apply_inbound_lifecycle_message(&lifecycle_id, "camt.056", &parsed)
+        .apply_inbound_lifecycle_message(&originator_message(&lifecycle_id), "camt.056", &parsed)
         .expect("lifecycle applied");
     assert_eq!(outcome.referenced_message_id(), Some("CANCEL-ORIG-1"));
     assert!(outcome.referenced_message_known());
@@ -707,7 +742,7 @@ fn checked_in_camt056_fixture_marks_original_cancellation_requested() {
     assert_eq!(outcome.lifecycle_reason_code(), Some("CUST"));
     assert_eq!(outcome.action(), "marked_cancellation_requested");
     let original = runtime
-        .message_status("CANCEL-ORIG-1")
+        .message_status(&originator_message("CANCEL-ORIG-1"))
         .expect("original status");
     assert_eq!(original.status_label(), "Accepted");
     assert_eq!(original.pacs002_code(), "ACSP");
@@ -722,7 +757,7 @@ fn checked_in_camt056_fixture_marks_original_cancellation_requested() {
     );
     assert_eq!(
         runtime
-            .message_status(&lifecycle_id)
+            .message_status(&originator_message(&lifecycle_id))
             .expect("lifecycle status")
             .status_label(),
         "Accepted"
@@ -734,7 +769,10 @@ fn lifecycle_pacs004_ignores_non_payment_original() {
         .expect("cfg")
         .expect("enabled");
     record_original(&runtime, "orig-return-securities", "sese.023");
-    runtime.mark_accepted("orig-return-securities", "tx-return-securities");
+    runtime.mark_accepted(
+        &originator_message("orig-return-securities"),
+        "tx-return-securities",
+    );
     let parsed = parse_message(
         "pacs.004",
         b"MsgId=return-securities\nCreDtTm=2025-01-01T00:00:00Z\nOrgnlGrpInf/OrgnlMsgId=orig-return-securities\nTxInf[0]/OrgnlInstrId=instr-1\nTxInf[0]/RtrdInstdAmt=10.00\nTxInf[0]/RtrdInstdAmtCcy=USD\nTxInf[0]/RtrdRsn/Cd=AC01",
@@ -744,7 +782,7 @@ fn lifecycle_pacs004_ignores_non_payment_original() {
         Iso20022BridgeRuntime::lifecycle_message_id("pacs.004", &parsed).expect("lifecycle id");
     record_lifecycle(&runtime, &lifecycle_id, "pacs.004");
     let outcome = runtime
-        .apply_inbound_lifecycle_message(&lifecycle_id, "pacs.004", &parsed)
+        .apply_inbound_lifecycle_message(&counterparty_message(&lifecycle_id), "pacs.004", &parsed)
         .expect("lifecycle applied");
     assert_eq!(
         outcome.referenced_message_id(),
@@ -753,7 +791,7 @@ fn lifecycle_pacs004_ignores_non_payment_original() {
     assert!(outcome.referenced_message_known());
     assert_eq!(outcome.action(), "ignored_message_family_mismatch");
     let original = runtime
-        .message_status("orig-return-securities")
+        .message_status(&originator_message("orig-return-securities"))
         .expect("original status");
     assert_eq!(original.status_label(), "Accepted");
     assert_eq!(original.pacs002_code(), "ACSP");
@@ -766,7 +804,10 @@ fn lifecycle_pacs004_rejects_conflicting_original_references() {
         .expect("enabled");
     for original_id in ["orig-return-a", "orig-return-b"] {
         record_original(&runtime, original_id, "pacs.008");
-        runtime.mark_accepted(original_id, &format!("tx-{original_id}"));
+        runtime.mark_accepted(
+            &originator_message(original_id),
+            &format!("tx-{original_id}"),
+        );
     }
     let parsed = parse_message(
         "pacs.004",
@@ -777,12 +818,16 @@ fn lifecycle_pacs004_rejects_conflicting_original_references() {
         .expect_err("conflicting pacs.004 references must reject lifecycle id derivation");
     assert!(matches!(err, MsgError::ValidationFailed));
     let err = runtime
-        .apply_inbound_lifecycle_message("return-conflict", "pacs.004", &parsed)
+        .apply_inbound_lifecycle_message(
+            &originator_message("return-conflict"),
+            "pacs.004",
+            &parsed,
+        )
         .expect_err("conflicting pacs.004 references must not apply to either original");
     assert!(matches!(err, MsgError::ValidationFailed));
     for original_id in ["orig-return-a", "orig-return-b"] {
         let status = runtime
-            .message_status(original_id)
+            .message_status(&originator_message(original_id))
             .expect("candidate original remains recorded");
         assert_eq!(status.status_label(), "Accepted");
         assert_eq!(status.pacs002_code(), "ACSP");
@@ -803,13 +848,17 @@ fn lifecycle_camt056_rejects_unknown_original() {
         Iso20022BridgeRuntime::lifecycle_message_id("camt.056", &parsed).expect("lifecycle id");
     record_lifecycle(&runtime, &lifecycle_id, "camt.056");
     let error = runtime
-        .apply_inbound_lifecycle_message(&lifecycle_id, "camt.056", &parsed)
+        .apply_inbound_lifecycle_message(&originator_message(&lifecycle_id), "camt.056", &parsed)
         .expect_err("an unknown cancellation original must fail closed");
     assert!(matches!(error, MsgError::ValidationFailed));
-    assert!(runtime.message_status("missing-original").is_none());
+    assert!(
+        runtime
+            .message_status(&originator_message("missing-original"))
+            .is_none()
+    );
     assert_eq!(
         runtime
-            .message_status("cancel-1")
+            .message_status(&originator_message("cancel-1"))
             .expect("admitted lifecycle identity remains reserved")
             .status_label(),
         "Pending"
@@ -821,7 +870,10 @@ fn lifecycle_camt056_ignores_non_payment_original() {
         .expect("cfg")
         .expect("enabled");
     record_original(&runtime, "orig-cancel-securities", "sese.023");
-    runtime.mark_accepted("orig-cancel-securities", "tx-cancel-securities");
+    runtime.mark_accepted(
+        &originator_message("orig-cancel-securities"),
+        "tx-cancel-securities",
+    );
     let parsed = parse_message(
         "camt.056",
         b"Assgnmt/Id=cancel-securities\nAssgnmt/CreDtTm=2025-01-01T00:00:00Z\nUndrlyg/TxInf/OrgnlGrpInf/OrgnlMsgId=orig-cancel-securities\nUndrlyg/TxInf/CxlRsnInf/Rsn/Cd=CUST",
@@ -831,7 +883,7 @@ fn lifecycle_camt056_ignores_non_payment_original() {
         Iso20022BridgeRuntime::lifecycle_message_id("camt.056", &parsed).expect("lifecycle id");
     record_lifecycle(&runtime, &lifecycle_id, "camt.056");
     let outcome = runtime
-        .apply_inbound_lifecycle_message(&lifecycle_id, "camt.056", &parsed)
+        .apply_inbound_lifecycle_message(&originator_message(&lifecycle_id), "camt.056", &parsed)
         .expect("lifecycle applied");
     assert_eq!(
         outcome.referenced_message_id(),
@@ -840,7 +892,7 @@ fn lifecycle_camt056_ignores_non_payment_original() {
     assert!(outcome.referenced_message_known());
     assert_eq!(outcome.action(), "ignored_message_family_mismatch");
     let original = runtime
-        .message_status("orig-cancel-securities")
+        .message_status(&originator_message("orig-cancel-securities"))
         .expect("original status");
     assert_eq!(original.pacs002_code(), "ACSP");
     assert_eq!(original.hold_reason_code(), None);
@@ -853,7 +905,10 @@ fn lifecycle_camt056_rejects_conflicting_original_references() {
         .expect("enabled");
     for original_id in ["orig-cancel-a", "orig-cancel-b"] {
         record_original(&runtime, original_id, "pacs.008");
-        runtime.mark_accepted(original_id, &format!("tx-{original_id}"));
+        runtime.mark_accepted(
+            &originator_message(original_id),
+            &format!("tx-{original_id}"),
+        );
     }
     let parsed = parse_message(
         "camt.056",
@@ -864,12 +919,16 @@ fn lifecycle_camt056_rejects_conflicting_original_references() {
         .expect_err("conflicting camt.056 references must reject lifecycle id derivation");
     assert!(matches!(err, MsgError::ValidationFailed));
     let err = runtime
-        .apply_inbound_lifecycle_message("cancel-conflict", "camt.056", &parsed)
+        .apply_inbound_lifecycle_message(
+            &originator_message("cancel-conflict"),
+            "camt.056",
+            &parsed,
+        )
         .expect_err("conflicting camt.056 references must not apply to either original");
     assert!(matches!(err, MsgError::ValidationFailed));
     for original_id in ["orig-cancel-a", "orig-cancel-b"] {
         let status = runtime
-            .message_status(original_id)
+            .message_status(&originator_message(original_id))
             .expect("candidate original remains recorded");
         assert_eq!(status.status_label(), "Accepted");
         assert_eq!(status.pacs002_code(), "ACSP");
@@ -883,7 +942,7 @@ fn lifecycle_sese024_marks_prefixed_settlement_instruction_pending() {
         .expect("cfg")
         .expect("enabled");
     record_original(&runtime, "sese.023:settle-status", "sese.023");
-    assert!(runtime.mark_queued("sese.023:settle-status"));
+    assert!(runtime.mark_queued(&originator_message("sese.023:settle-status")));
     let parsed = parse_message(
         "sese.024",
         b"TxId=settle-status\nSttlmDt=2025-01-02\nSttlmSts=PEND\nRsnCd=NORE\nAddtlInf=awaiting matching",
@@ -894,7 +953,7 @@ fn lifecycle_sese024_marks_prefixed_settlement_instruction_pending() {
     assert_eq!(lifecycle_id, "sese.024:settle-status");
     record_lifecycle(&runtime, &lifecycle_id, "sese.024");
     let outcome = runtime
-        .apply_inbound_lifecycle_message(&lifecycle_id, "sese.024", &parsed)
+        .apply_inbound_lifecycle_message(&originator_message(&lifecycle_id), "sese.024", &parsed)
         .expect("lifecycle applied");
     assert_eq!(
         outcome.referenced_message_id(),
@@ -905,13 +964,13 @@ fn lifecycle_sese024_marks_prefixed_settlement_instruction_pending() {
     assert_eq!(outcome.lifecycle_reason_code(), Some("NORE"));
     assert_eq!(outcome.action(), "marked_pending");
     let original = runtime
-        .message_status("sese.023:settle-status")
+        .message_status(&originator_message("sese.023:settle-status"))
         .expect("settlement instruction status");
     assert_eq!(original.status_label(), "Pending");
     assert_eq!(original.pacs002_code(), "PDNG");
     assert_eq!(original.hold_reason_code(), Some("NORE"));
     let lifecycle = runtime
-        .message_status(&lifecycle_id)
+        .message_status(&originator_message(&lifecycle_id))
         .expect("lifecycle status");
     assert_eq!(lifecycle.status_label(), "Accepted");
     assert_eq!(
@@ -934,13 +993,17 @@ fn lifecycle_sese024_rejects_unknown_original() {
     assert_eq!(lifecycle_id, "sese.024:missing-status");
     record_lifecycle(&runtime, &lifecycle_id, "sese.024");
     let error = runtime
-        .apply_inbound_lifecycle_message(&lifecycle_id, "sese.024", &parsed)
+        .apply_inbound_lifecycle_message(&originator_message(&lifecycle_id), "sese.024", &parsed)
         .expect_err("an unknown settlement original must fail closed");
     assert!(matches!(error, MsgError::ValidationFailed));
-    assert!(runtime.message_status("sese.023:missing-status").is_none());
+    assert!(
+        runtime
+            .message_status(&originator_message("sese.023:missing-status"))
+            .is_none()
+    );
     assert_eq!(
         runtime
-            .message_status(&lifecycle_id)
+            .message_status(&originator_message(&lifecycle_id))
             .expect("admitted lifecycle identity remains reserved")
             .status_label(),
         "Pending"
@@ -952,7 +1015,10 @@ fn lifecycle_sese024_ignores_non_settlement_original() {
         .expect("cfg")
         .expect("enabled");
     record_original(&runtime, "sese.023:settle-status-wrong-family", "pacs.008");
-    runtime.mark_accepted("sese.023:settle-status-wrong-family", "tx-wrong-family");
+    runtime.mark_accepted(
+        &originator_message("sese.023:settle-status-wrong-family"),
+        "tx-wrong-family",
+    );
     let parsed = parse_message(
         "sese.024",
         b"TxId=settle-status-wrong-family\nSttlmSts=PEND\nRsnCd=NORE",
@@ -962,7 +1028,7 @@ fn lifecycle_sese024_ignores_non_settlement_original() {
         Iso20022BridgeRuntime::lifecycle_message_id("sese.024", &parsed).expect("lifecycle id");
     record_lifecycle(&runtime, &lifecycle_id, "sese.024");
     let outcome = runtime
-        .apply_inbound_lifecycle_message(&lifecycle_id, "sese.024", &parsed)
+        .apply_inbound_lifecycle_message(&originator_message(&lifecycle_id), "sese.024", &parsed)
         .expect("lifecycle applied");
     assert_eq!(
         outcome.referenced_message_id(),
@@ -971,7 +1037,7 @@ fn lifecycle_sese024_ignores_non_settlement_original() {
     assert!(outcome.referenced_message_known());
     assert_eq!(outcome.action(), "ignored_message_family_mismatch");
     let original = runtime
-        .message_status("sese.023:settle-status-wrong-family")
+        .message_status(&originator_message("sese.023:settle-status-wrong-family"))
         .expect("original status");
     assert_eq!(original.status_label(), "Accepted");
     assert_eq!(original.pacs002_code(), "ACSP");
@@ -994,12 +1060,16 @@ fn lifecycle_sese024_rejects_conflicting_settlement_references() {
         .expect_err("conflicting sese.024 references must reject lifecycle id derivation");
     assert!(matches!(err, MsgError::ValidationFailed));
     let err = runtime
-        .apply_inbound_lifecycle_message("sese.024:settle-status-a", "sese.024", &parsed)
+        .apply_inbound_lifecycle_message(
+            &originator_message("sese.024:settle-status-a"),
+            "sese.024",
+            &parsed,
+        )
         .expect_err("conflicting sese.024 references must not apply to either original");
     assert!(matches!(err, MsgError::ValidationFailed));
     for original_id in ["sese.023:settle-status-a", "sese.023:settle-status-b"] {
         let status = runtime
-            .message_status(original_id)
+            .message_status(&originator_message(original_id))
             .expect("candidate settlement remains recorded");
         assert_eq!(status.pacs002_code(), "ACTC");
         assert_eq!(status.hold_reason_code(), None);
@@ -1011,7 +1081,7 @@ fn lifecycle_sese025_confirms_prefixed_settlement_instruction() {
         .expect("cfg")
         .expect("enabled");
     record_original(&runtime, "sese.023:settle-1", "sese.023");
-    assert!(runtime.mark_queued("sese.023:settle-1"));
+    assert!(runtime.mark_queued(&originator_message("sese.023:settle-1")));
     let parsed = parse_message(
         "sese.025",
         b"TxId=settle-1\nSttlmDt=2025-01-02\nSttlmTpAndAddtlParams/SctiesMvmntTp=DELI\nSttlmTpAndAddtlParams/Pmt=APMT\nConfSts=ACCP\nSttlmQty=100\nSttlmAmt=25.00\nSttlmCcy=USD\nPlan/ExecutionOrder=DELIVERY_THEN_PAYMENT\nPlan/Atomicity=ALL_OR_NOTHING",
@@ -1022,13 +1092,13 @@ fn lifecycle_sese025_confirms_prefixed_settlement_instruction() {
     assert_eq!(lifecycle_id, "sese.025:settle-1");
     record_lifecycle(&runtime, &lifecycle_id, "sese.025");
     let outcome = runtime
-        .apply_inbound_lifecycle_message(&lifecycle_id, "sese.025", &parsed)
+        .apply_inbound_lifecycle_message(&originator_message(&lifecycle_id), "sese.025", &parsed)
         .expect("lifecycle applied");
     assert_eq!(outcome.referenced_message_id(), Some("sese.023:settle-1"));
     assert_eq!(outcome.action(), "marked_settled");
     assert_eq!(
         runtime
-            .message_status("sese.023:settle-1")
+            .message_status(&originator_message("sese.023:settle-1"))
             .expect("settlement instruction status")
             .pacs002_code(),
         "ACSC"
@@ -1040,7 +1110,10 @@ fn lifecycle_sese025_ignores_non_settlement_original() {
         .expect("cfg")
         .expect("enabled");
     record_original(&runtime, "sese.023:settle-wrong-family", "pacs.008");
-    runtime.mark_accepted("sese.023:settle-wrong-family", "tx-wrong-family");
+    runtime.mark_accepted(
+        &originator_message("sese.023:settle-wrong-family"),
+        "tx-wrong-family",
+    );
     let parsed = parse_message(
         "sese.025",
         b"TxId=settle-wrong-family\nSttlmDt=2025-01-02\nSttlmTpAndAddtlParams/SctiesMvmntTp=DELI\nSttlmTpAndAddtlParams/Pmt=APMT\nConfSts=ACCP\nSttlmQty=100\nSttlmAmt=25.00\nSttlmCcy=USD\nPlan/ExecutionOrder=DELIVERY_THEN_PAYMENT\nPlan/Atomicity=ALL_OR_NOTHING",
@@ -1050,7 +1123,7 @@ fn lifecycle_sese025_ignores_non_settlement_original() {
         Iso20022BridgeRuntime::lifecycle_message_id("sese.025", &parsed).expect("lifecycle id");
     record_lifecycle(&runtime, &lifecycle_id, "sese.025");
     let outcome = runtime
-        .apply_inbound_lifecycle_message(&lifecycle_id, "sese.025", &parsed)
+        .apply_inbound_lifecycle_message(&originator_message(&lifecycle_id), "sese.025", &parsed)
         .expect("lifecycle applied");
     assert_eq!(
         outcome.referenced_message_id(),
@@ -1060,7 +1133,7 @@ fn lifecycle_sese025_ignores_non_settlement_original() {
     assert_eq!(outcome.action(), "ignored_message_family_mismatch");
     assert_eq!(
         runtime
-            .message_status("sese.023:settle-wrong-family")
+            .message_status(&originator_message("sese.023:settle-wrong-family"))
             .expect("original status")
             .pacs002_code(),
         "ACSP"
@@ -1083,13 +1156,17 @@ fn lifecycle_sese025_rejects_conflicting_settlement_references() {
         .expect_err("conflicting sese.025 references must reject lifecycle id derivation");
     assert!(matches!(err, MsgError::ValidationFailed));
     let err = runtime
-        .apply_inbound_lifecycle_message("sese.025:settle-a", "sese.025", &parsed)
+        .apply_inbound_lifecycle_message(
+            &originator_message("sese.025:settle-a"),
+            "sese.025",
+            &parsed,
+        )
         .expect_err("conflicting sese.025 references must not apply to either original");
     assert!(matches!(err, MsgError::ValidationFailed));
     for original_id in ["sese.023:settle-a", "sese.023:settle-b"] {
         assert_eq!(
             runtime
-                .message_status(original_id)
+                .message_status(&originator_message(original_id))
                 .expect("candidate settlement remains recorded")
                 .pacs002_code(),
             "ACTC"

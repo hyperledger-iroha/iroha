@@ -473,13 +473,25 @@ fn typed_asset_absence_requires_complete_certified_snapshot_and_exact_native_key
     );
     let tip = certify(&snapshot);
     let verified = snapshot.authenticate(&tip).unwrap();
-    assert!(verified.verify_asset_definition_absent(&asset).is_err());
+    verified
+        .verify_asset_definition_key_present(&asset)
+        .unwrap();
+    assert_eq!(
+        verified.verify_asset_definition_absent(&asset),
+        Err(fail(
+            "Certified World snapshot contains the asset definition"
+        ))
+    );
     let other = crate::asset::AssetDefinitionId::derive_from_components(
         iroha_model_base::domain::DomainId::parse_fully_qualified("synthetic.is2").unwrap(),
         "OTHER".parse().unwrap(),
     );
     assert_ne!(asset, other);
     verified.verify_asset_definition_absent(&other).unwrap();
+    assert_eq!(
+        verified.verify_asset_definition_key_present(&other),
+        Err(fail("Certified canonical native table omits the exact key"))
+    );
     let mut omitted = snapshot.clone();
     omitted.entries.remove(0);
     // Omitting the selected row must fail certification before absence is available.
@@ -507,7 +519,111 @@ fn asset_absence_rejects_incompatible_field_kind_even_in_certified_synthetic_dat
     );
     let tip = certify(&snapshot);
     let verified = snapshot.authenticate(&tip).unwrap();
-    assert!(verified.verify_asset_definition_absent(&asset).is_err());
+    let field = "world.asset_definitions";
+    let wrong_kind = Err(fail("Selected canonical native field is not a table"));
+    assert_eq!(
+        verified.verify_asset_definition_absent(&asset),
+        Err(fail("Asset definition field is not a native table"))
+    );
+    assert_eq!(
+        verified.verify_asset_definition_key_present(&asset),
+        wrong_kind
+    );
+    assert_eq!(
+        verified.verify_native_table_key_absent(field, &asset),
+        wrong_kind
+    );
+    assert_eq!(
+        verified.verify_native_table_keys_complete::<u32>(field, &[]),
+        wrong_kind
+    );
+    assert_eq!(
+        verified.verify_table_keys_within::<u32>(field, &[]),
+        wrong_kind
+    );
+    // Caller input errors still take priority over the certified field kind.
+    assert_eq!(
+        verified.verify_native_table_keys_complete(field, &[1_u32, 1]),
+        Err(fail("Native table key originals repeat a canonical key"))
+    );
+    assert_eq!(
+        verified.verify_table_keys_within(field, &[1_u32, 1]),
+        Err(fail("Native table candidate domain repeats a key"))
+    );
+}
+
+#[test]
+fn verified_table_lookups_respect_field_boundaries_and_hash_order() {
+    let fields: [(&str, &[u32]); 3] = [
+        ("world.a", &[4]),
+        ("world.aa", &[3, 1, 2]),
+        ("world.b", &[2, 4]),
+    ];
+    let mut snapshot = WorldStateSnapshotV1 {
+        schema_hash: Hash::new(b"synthetic ordered tables"),
+        entries: Vec::new(),
+    };
+    for (field, keys) in fields {
+        for key in keys {
+            snapshot.entries.push(WorldStateSnapshotEntryV1 {
+                field_id: field.into(),
+                kind: WorldStateElementKindV1::Table,
+                key_hash: Some(world_state_value_hash_v1(key).unwrap()),
+                value_hash: Hash::new(b"synthetic value"),
+            });
+        }
+    }
+    snapshot
+        .entries
+        .sort_by(|a, b| (&a.field_id, a.key_hash).cmp(&(&b.field_id, b.key_hash)));
+    let verified = snapshot.authenticate(&certify(&snapshot)).unwrap();
+    for (field, keys) in fields {
+        for key in 1..=4 {
+            assert_eq!(
+                verified
+                    .verify_native_table_key_present(field, &key)
+                    .is_ok(),
+                keys.contains(&key)
+            );
+            assert_eq!(
+                verified.verify_native_table_key_absent(field, &key).is_ok(),
+                !keys.contains(&key)
+            );
+        }
+        verified
+            .verify_native_table_keys_complete(field, keys)
+            .unwrap();
+        verified
+            .verify_table_keys_within(field, &[4_u32, 3, 2, 1])
+            .unwrap();
+    }
+    for field in ["world.A", "world.ab", "world.z"] {
+        verified
+            .verify_native_table_key_absent(field, &2_u32)
+            .unwrap();
+        assert!(
+            verified
+                .verify_native_table_key_present(field, &2_u32)
+                .is_err()
+        );
+        verified
+            .verify_native_table_keys_complete::<u32>(field, &[])
+            .unwrap();
+        verified
+            .verify_table_keys_within::<u32>(field, &[])
+            .unwrap();
+    }
+    // A different key with the same cardinality must fail both checks.
+    assert!(
+        verified
+            .verify_native_table_keys_complete("world.aa", &[1_u32, 2, 4])
+            .is_err()
+    );
+    assert!(
+        verified
+            .verify_table_keys_within("world.aa", &[1_u32, 2, 4])
+            .is_err()
+    );
 }
 
 #[test]

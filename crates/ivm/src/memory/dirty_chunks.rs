@@ -106,13 +106,14 @@ impl DirtyChunks {
 
     /// Mark a half-open leaf range in place, counting only previously clear bits.
     pub(super) fn insert_range(&mut self, range: std::ops::Range<usize>) {
+        assert!(
+            range.start <= range.end && range.end <= self.chunks,
+            "dirty range outside memory geometry"
+        );
         if range.is_empty() {
             return;
         }
-        assert!(
-            range.end <= self.chunks,
-            "dirty leaf outside memory geometry"
-        );
+        // Use the inclusive last bit so an aligned end never shifts by 64.
         let last = range.end - 1;
         let words = &mut self.words.as_mut_slice()[range.start / 64..=last / 64];
         let head_mask = u64::MAX << (range.start % 64);

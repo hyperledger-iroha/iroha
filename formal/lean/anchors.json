@@ -5,7 +5,7 @@
   "crates/iroha_config/src/parameters/actual.rs::pub fn matches_metadata(": "202a5b812dec24ccbb6849a3266919f2a208a351689f4fb4999813dbb0089db4",
   "crates/iroha_config/src/parameters/actual.rs::pub fn validate_private_root_geometry(": "5cb96b23fd6f587e72eeb8d23adc3872fbb484ab90da9a24a58f59d032f9ac59",
   "crates/iroha_config/src/profile.rs::pub fn keyless_role_account(": "98149cfb324e3b924ed65f8f9f653f6f4e7030bd1ecdc7818ef46d2b9ee29847",
-  "crates/iroha_core/src/alias/mod.rs::fn authority_has_permission(": "db33b7cff01e42776c3d788f4690aefb9e7668ad6cdfbd21c5c17fb2f7114273",
+  "crates/iroha_core/src/alias/mod.rs::fn authority_has_permission(": "56261e2238d90c8b1df8cbae5ca3683c1daa4a2fcb91d8db712ed464e37753ba",
   "crates/iroha_core/src/alias/mod.rs::fn permission_target<T:": "91b3e7ef605e4e5bd4f4bf4ee194e89884f50dc0749d36aee0bb4497f722892c",
   "crates/iroha_core/src/alias/mod.rs::pub fn authority_can_manage_account_alias(": "25f7d858b243e8f6c82597b369e18290d50d65b13c9f2edf868bb4b9ce9dd955",
   "crates/iroha_core/src/alias/mod.rs::pub fn authority_can_manage_account_alias_scope(": "3e442eb0a66358e9049e02f8d401be79cec98bf03bccd7c1a97422246d77995f",

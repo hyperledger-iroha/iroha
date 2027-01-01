@@ -971,7 +971,8 @@ async fn check_full_spool_retry() -> Result<()> {
         layer
             .write(
                 ["torii", "da_ingest", "source_storage_budget_bytes"],
-                2 * ONE_TICKET,
+                // A pair leaves one ticket free. The producer's share refuses a third.
+                3 * ONE_TICKET,
             )
             .write(["torii", "da_ingest", "replication_policy"], policy);
     });
@@ -1014,7 +1015,7 @@ async fn check_full_spool_retry() -> Result<()> {
                 let reason = full.text().await?;
                 assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE, "{reason}");
                 assert!(
-                    reason.contains("retained source budget is full"),
+                    reason.contains("producer holds its share of the retained source budget"),
                     "{reason}"
                 );
                 for path in previous.iter().flat_map(|(_, receipt)| paths(receipt)) {

@@ -85,7 +85,7 @@ public enum ToriiCanonicalRequest {
         }
         let query = try canonicalQueryString(from: target.query)
         let digest = SHA256.hash(data: body ?? Data())
-        let rendered = "\(exactMethod.uppercased())\n\(target.path)\n\(query)\n\(hexString(from: digest))"
+        let rendered = "\(exactMethod.uppercased())\n\(target.path)\n\(query)\n\(HexEncoding.encode(digest))"
         return Data(rendered.utf8)
     }
 
@@ -260,9 +260,5 @@ public enum ToriiCanonicalRequest {
             return Int(leftBytes[index]) - Int(rightBytes[index])
         }
         return leftBytes.count - rightBytes.count
-    }
-
-    private static func hexString<D: Sequence>(from bytes: D) -> String where D.Element == UInt8 {
-        bytes.map { String(format: "%02x", $0) }.joined()
     }
 }

@@ -5326,8 +5326,8 @@ mod tests {
     }
 
     const PROVIDER_TEST_SETTINGS: DispatchSettings = DispatchSettings {
-        connect_timeout: Duration::from_secs(5),
-        request_timeout: Duration::from_secs(5),
+        connect_timeout: crate::test_utils::HANG_LIMIT,
+        request_timeout: crate::test_utils::HANG_LIMIT,
     };
     const APNS_ACCEPTED: &str = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
     const APNS_TOKEN_REFUSED: &str = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
@@ -5441,7 +5441,7 @@ mod tests {
                 .await;
             [first, second]
         };
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(crate::test_utils::HANG_LIMIT, async {
             tokio::join!(serve_apns_on_one_connection(&listener, replies), deliver)
         })
         .await

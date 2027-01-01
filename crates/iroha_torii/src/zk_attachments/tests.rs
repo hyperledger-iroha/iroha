@@ -537,13 +537,15 @@ fn quota_child_entry_budget_is_aggregate_across_tenants() {
         }
     }
 
-    let mut scan = super::AttachmentQuotaScanBudget::new(3);
-    assert!(
-        super::quota_metas_for_tenant(&first, &mut scan)
-            .expect("first tenant fits aggregate child-entry budget")
-            .is_empty()
+    let mut scan = super::AttachmentQuotaScanBudget::new(4);
+    assert_eq!(
+        super::AttachmentUsage::read(super::attachments_root_dir(), &mut scan)
+            .expect("both tenants fit the aggregate child-entry budget")
+            .count,
+        0
     );
-    let error = super::quota_metas_for_tenant(&second, &mut scan)
+    let mut scan = super::AttachmentQuotaScanBudget::new(3);
+    let error = super::AttachmentUsage::read(super::attachments_root_dir(), &mut scan)
         .expect_err("second tenant must share the first tenant's scan budget");
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert_eq!(
@@ -565,7 +567,7 @@ fn quota_scan_rejects_canonical_metadata_symlink() {
     symlink(&target, super::meta_path(&tenant, &id)).expect("create metadata symlink");
     let mut scan = super::AttachmentQuotaScanBudget::new(10);
 
-    let error = super::quota_metas_for_tenant(&tenant, &mut scan)
+    let error = super::AttachmentUsage::read(super::attachments_root_dir(), &mut scan)
         .expect_err("canonical metadata symlink must not be skipped");
     assert!(
         error.kind() == io::ErrorKind::InvalidData
@@ -587,15 +589,142 @@ fn global_quota_scan_rejects_canonical_tenant_symlink() {
         super::attachments_root_dir().join(&tenant_key),
     )
     .expect("create tenant symlink");
-    let submitting = super::AttachmentTenant("b".repeat(super::TENANT_KEY_HEX_LEN));
     let mut scan = super::AttachmentQuotaScanBudget::new(10);
 
-    let error = super::other_tenants_quota_usage(&submitting, &mut scan)
+    let error = super::AttachmentUsage::read(super::attachments_root_dir(), &mut scan)
         .expect_err("canonical tenant symlink must not be skipped");
     assert!(
         error.kind() == io::ErrorKind::InvalidData
             || matches!(error.raw_os_error(), Some(code) if code == libc::ELOOP || code == libc::ENOTDIR),
         "unexpected symlink refusal: {error}"
+    );
+}
+/// What the store under the current data directory retains, read from its files.
+fn stored_attachment_usage() -> super::AttachmentUsage {
+    super::AttachmentUsage::read(
+        super::attachments_root_dir(),
+        &mut super::AttachmentQuotaScanBudget::new(super::ATTACHMENT_TENANT_SCAN_MAX_ENTRIES),
+    )
+    .expect("read the stored attachments")
+}
+async fn post_json_attachment(tenant: &super::AttachmentTenant, body: &str) -> StatusCode {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    super::handle_post_attachment(
+        tenant.clone(),
+        headers,
+        axum::body::Bytes::copy_from_slice(body.as_bytes()),
+    )
+    .await
+    .into_response()
+    .status()
+}
+#[test]
+fn attachment_usage_counts_each_tenant_entry_once() {
+    let charge = |created_ms, size| super::AttachmentCharge { created_ms, size };
+    let mut usage = super::AttachmentUsage::default();
+    usage.retain("first", "a", charge(1, 10));
+    usage.retain("second", "a", charge(2, 20));
+    usage.retain("first", "a", charge(3, 15));
+    assert_eq!((usage.count, usage.bytes), (2, 35));
+    usage.release("first", "missing");
+    usage.release("missing", "a");
+    assert_eq!((usage.count, usage.bytes), (2, 35));
+    usage.release("first", "a");
+    usage.release("second", "a");
+    assert_eq!(usage, super::AttachmentUsage::default());
+}
+#[tokio::test]
+async fn attachment_admission_does_not_read_other_tenants_records_again() {
+    let _data_dir = crate::test_utils::TestDataDirGuard::new();
+    ensure_test_config();
+    let first = super::AttachmentTenant::from_account(&checked_attachment_account(0x61));
+    let second = super::AttachmentTenant::from_account(&checked_attachment_account(0x62));
+    let other = persist_canonical_test_attachment(&second, br#"{"tenant":"second"}"#, 1);
+    assert_eq!(
+        post_json_attachment(&first, r#"{"index":0}"#).await,
+        StatusCode::CREATED
+    );
+    let record = super::meta_path(&second, &other.id);
+    let saved = fs::read(&record).expect("read the other tenant's record");
+    fs::write(&record, b"{}").expect("damage the other tenant's record");
+    assert_eq!(
+        post_json_attachment(&first, r#"{"index":1}"#).await,
+        StatusCode::CREATED,
+        "an upload must not depend on reading another tenant's records"
+    );
+    fs::write(&record, saved).expect("restore the other tenant's record");
+    assert_eq!(
+        super::ATTACHMENT_USAGE.lock().as_ref(),
+        Some(&stored_attachment_usage()),
+        "the other tenant's record must still be counted"
+    );
+}
+#[tokio::test]
+async fn attachment_usage_follows_every_store_mutation() {
+    let _data_dir = crate::test_utils::TestDataDirGuard::new();
+    ensure_test_config();
+    let tenant = super::AttachmentTenant::from_account(&checked_attachment_account(0x63));
+    let assert_in_step = |step: &str| {
+        let usage = super::ATTACHMENT_USAGE.lock();
+        assert_eq!(usage.as_ref(), Some(&stored_attachment_usage()), "{step}");
+    };
+    for index in 0..10 {
+        let body = format!(r#"{{"index":{index}}}"#);
+        assert_eq!(
+            post_json_attachment(&tenant, &body).await,
+            StatusCode::CREATED
+        );
+        assert_in_step("upload");
+    }
+    assert_eq!(
+        post_json_attachment(&tenant, r#"{"index":3}"#).await,
+        StatusCode::CREATED
+    );
+    assert_in_step("repost");
+    assert_eq!(
+        post_json_attachment(&tenant, r#"{"index":10}"#).await,
+        StatusCode::CREATED
+    );
+    assert_in_step("eviction");
+    assert_eq!(super::list_all_ids(&tenant).len(), 10);
+
+    let removed = super::list_all_ids(&tenant).remove(0);
+    let response = super::handle_delete_attachment(tenant.clone(), super::AxumPath(removed))
+        .await
+        .into_response();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_in_step("deletion");
+
+    // A mutation that fails leaves the record in doubt, so the next upload counts from the disk.
+    let obstructed = canonical_test_meta(&tenant, br#"{"index":"obstructed"}"#);
+    let refused = AttachmentMeta {
+        size: 1,
+        ..obstructed.clone()
+    };
+    super::save_meta(&tenant, &refused).expect_err("an inconsistent record is never written");
+    assert_in_step("a refused record");
+    fs::create_dir(super::meta_path(&tenant, &obstructed.id)).expect("obstruct the record path");
+    super::save_meta(&tenant, &obstructed).expect_err("the record path is obstructed");
+    assert_eq!(*super::ATTACHMENT_USAGE.lock(), None);
+    fs::remove_dir(super::meta_path(&tenant, &obstructed.id)).expect("clear the record path");
+    assert_eq!(
+        post_json_attachment(&tenant, r#"{"index":11}"#).await,
+        StatusCode::CREATED
+    );
+    assert_in_step("an upload after a failed mutation");
+
+    let shutdown = iroha_futures::supervisor::ShutdownSignal::new();
+    super::collect_expired_attachments_once(&shutdown, Duration::from_secs(3_600))
+        .await
+        .expect("collect expired attachments");
+    assert_eq!(
+        *super::ATTACHMENT_USAGE.lock(),
+        None,
+        "each collection pass makes the next upload count from the disk"
     );
 }
 fn test_sanitizer_config(max_expanded_bytes: u64, max_archive_depth: u32) -> SanitizerConfig {

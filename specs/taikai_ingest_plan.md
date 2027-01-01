@@ -58,7 +58,8 @@ The source quota holds up to 4,096 tickets across all streams and other
 DA users. Each rendition consumes a ticket per fragment. The default
 4 GiB budget includes data, parity, staging and file overhead. At 30
 fragments per second the ticket limit alone allows about 137 seconds
-without reclamation. The default hot profile retains sources for 14 days.
+without reclamation, and one producer's share of three quarters allows about
+102 seconds. The default hot profile retains sources for 14 days.
 It cannot sustain that workload on one Torii instance.
 
 Use [the capacity check](../scripts/taikai_capacity.py) with measured

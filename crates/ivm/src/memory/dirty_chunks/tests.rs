@@ -25,9 +25,18 @@ fn duplicate_indices_iterate_once_in_order_and_clear_keeps_backing() {
 
 #[test]
 fn range_masks_match_individual_inserts_with_overlap_and_partial_words() {
-    for chunks in [0, 1, 63, 64, 65, 128, 193] {
+    for (chunks, stride) in [
+        (0, 5),
+        (1, 5),
+        (63, 5),
+        (64, 5),
+        (65, 5),
+        (128, 5),
+        (193, 5),
+        (197, 7),
+    ] {
         let mut seed = DirtyChunks::new(chunks, None).unwrap();
-        seed.extend((0..chunks).step_by(5));
+        seed.extend((0..chunks).step_by(stride));
         let mut bulk = DirtyChunks::new(chunks, None).unwrap();
         let mut scalar = DirtyChunks::new(chunks, None).unwrap();
         let original = bulk.words().as_ptr();

@@ -274,8 +274,7 @@ fn validate_pending_slot(
 ) -> Result<(), String> {
     let slot = (BeaconSessionId::for_network_v1(&current.network_id), height);
     if world.global_beacon_pulse_slots().get(&slot).is_some()
-        || world.global_beacon_pulse_slots().iter().count()
-            != world.global_beacon_pulses().iter().count()
+        || world.global_beacon_pulse_slots().len() != world.global_beacon_pulses().len()
     {
         return Err("native beacon witness repeats or contradicts committed pulse history".into());
     }
@@ -309,6 +308,26 @@ mod root_scope_tests {
     use iroha_data_model::{NetworkId, governance::types::GovernanceAttemptId};
     use iroha_model_base::topology::DataSpaceId;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn pending_slot_refuses_an_unmatched_earlier_history_row() {
+        let scope = SumeragiRootScope::Global;
+        let epoch =
+            crate::sumeragi::epoch::authenticated_genesis(&test_support::signed_genesis(scope))
+                .map(|genesis| genesis.into_parts().0)
+                .unwrap();
+        let mut world = test_support::world(scope);
+        assert_eq!(validate_pending_slot(&world.view(), &epoch, 8), Ok(()));
+        let session = BeaconSessionId::for_network_v1(&epoch.network_id);
+        world
+            .global_beacon_pulse_slots
+            .insert((session, 7), [1; 32]);
+        // The new slot is free, but the slot index has no corresponding pulse.
+        assert_eq!(
+            validate_pending_slot(&world.view(), &epoch, 8),
+            Err("native beacon witness repeats or contradicts committed pulse history".into())
+        );
+    }
 
     #[test]
     fn signed_private_genesis_has_no_global_control_or_provider_requirement() {

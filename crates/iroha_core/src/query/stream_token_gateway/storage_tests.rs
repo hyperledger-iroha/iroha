@@ -338,6 +338,39 @@ fn gateway_storage_policy_initialisation_roundtrip_and_exact_retry() {
 }
 
 #[test]
+fn gateway_row_binding_returns_the_current_head_and_rejects_partial_history() {
+    let state = state();
+    let network = state.network_id;
+    let policy = policy(network);
+    let gateway = policy.qualification.gateway_id;
+    let mut block = state.block(header());
+    let mut tx = block.transaction();
+    assert!(matches!(
+        WorldGatewayRows::load_current(tx.world(), &network, gateway),
+        Err(Error::Unavailable)
+    ));
+
+    let initial = initialise(&mut tx, &policy);
+    let record = admit(&mut tx, &policy, 1, "bound-reader");
+    let (rows, loaded) = WorldGatewayRows::load_current(tx.world(), &network, gateway).unwrap();
+    assert_ne!(loaded.head, initial.head);
+    assert_eq!(loaded, current(&tx, &policy));
+    let sequence = loaded.head.head.high_water_sequence;
+    assert!(matches!(
+        rows.read(&GatewayRowKey::Admission(sequence)),
+        Ok(Some(GatewayRow::Admission(row))) if row.record == record
+    ));
+
+    tx.world
+        .smart_contract_state
+        .remove(mutation_path(gateway, loaded.head.head.revision).unwrap());
+    assert!(matches!(
+        WorldGatewayRows::load_current(tx.world(), &network, gateway),
+        Err(Error::CorruptHistory)
+    ));
+}
+
+#[test]
 fn gateway_storage_admission_ack_and_release_commit_real_overlay_rows() {
     let state = state();
     let policy = policy(state.network_id);
