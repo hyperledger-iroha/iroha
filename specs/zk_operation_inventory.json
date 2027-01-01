@@ -9854,6 +9854,27 @@
     }
    },
    {
+    "id": "governance.application_poll.read",
+    "method": "GET",
+    "path": "/v1/gov/anonymous-ballots/polls/{session}",
+    "surface": "public",
+    "effect": "read",
+    "sdk": "false",
+    "product": "voting",
+    "does": "Read one anonymous application poll at a committed height: its window, credential commitments, counts and accepted records. It offers no lookup by voter or nullifier and carries no finality certificate.",
+    "operations": [],
+    "handler": {"path": "crates/iroha_torii/src/lib.rs", "symbol": "fn handler_gov_application_poll_read("},
+    "sdk_literal": "/v1/gov/anonymous-ballots/polls/",
+    "sdk_files": {
+     "rust": [],
+     "kotlin_java_android": [],
+     "swift": [],
+     "javascript": [],
+     "python": [],
+     "csharp": []
+    }
+   },
+   {
     "id": "governance.anonymous_ballot.attempt.read",
     "method": "GET",
     "path": "/v1/gov/anonymous-ballots/attempts/{governance_attempt_id}",
@@ -13369,7 +13390,7 @@
    {
     "product": "voting",
     "owner_paths": ["crates/iroha_core/src/governance"],
-    "census": {"blake2b": 9, "iroha_hash": 10},
+    "census": {"blake2b": 9, "iroha_hash": 9, "sha2_256": 2},
     "native": [
      {
       "role": "governance hash scheme",
@@ -13382,6 +13403,12 @@
       "algorithm": "First 32 bytes of Blake2b-512 over the domain, draw seed and bare Norito account encoding",
       "path": "crates/iroha_core/src/governance/draw/checked.rs",
       "symbol": "let mut writer = Writer(prefix.clone()); encode_score_input(account, &mut writer)?;"
+     },
+     {
+      "role": "application poll session, poll ID, enrolled account and accepted record",
+      "algorithm": "SHA-256 over the concatenated parts",
+      "path": "crates/iroha_core/src/governance/application_poll.rs",
+      "symbol": "fn digest(parts: &[&[u8]]) -> Id {"
      }
     ],
     "in_circuit": {"none": "No ballot or tally circuit is qualified; the standalone relations are refused."}
